@@ -17,7 +17,7 @@
   const path = $derived(profilesPath(project));
   const required = $derived(need('POST', path));
   let data = $state(null), choices = $state(null), loadError = $state(null), writeError = $state('');
-  let draft = $state(null), editing = $state(''), cloning = $state(false), rules = $state(''), rows = $state([]), asJson = $state(false), jsonErr = $state(''), sums = $state([]);
+  let nameTouched = $state(false), draft = $state(null), editing = $state(''), cloning = $state(false), rules = $state(''), rows = $state([]), asJson = $state(false), jsonErr = $state(''), sums = $state([]);
   const agents = $derived([...new Set([choices?.orchestrator, ...(choices?.agents ?? []).map(row => row.name)].filter(Boolean))]
     .map(name => ({value: name, label: name})));
   const skillName = id => choices?.skills?.find(skill => skill.id === id)?.name ?? 'Unavailable skill';
@@ -54,7 +54,7 @@
   onMount(load);
 
   function edit(row, clone = false) {
-    writeError = '';
+    writeError = ''; nameTouched = false;
     cloning = clone;
     editing = row?.id ?? '';
     draft = {
@@ -84,6 +84,18 @@
     }
     if (await write(() => cloning ? post(`${path}/${enc(editing)}/clone`, {name}) :
       editing ? put(`${path}/${enc(editing)}`, body) : post(path, body), 'Profile saved.', name)) draft = null;
+  }
+  // The General profile's memory and harness settings: a local draft, saved with one button (CC-10).
+  let general = $state(null), generalFor = '';
+  const generalRow = $derived(data?.profiles?.find(row => row.id === 'general'));
+  const generalKey = row => JSON.stringify([row?.memory_mode, row?.context_mode, row?.turn_meter]);
+  function resetGeneral(row) { general = row ? {memory_mode: row.memory_mode, context_mode: row.context_mode, turn_meter: !!row.turn_meter} : null; generalFor = generalKey(row); }
+  $effect(() => { const row = generalRow; if (generalKey(row) !== generalFor || !general) resetGeneral(row); });
+  async function saveGeneral(row, modePath, harnessPath) {
+    const next = $state.snapshot(general);
+    if (row.memory_mode && next.memory_mode !== row.memory_mode && !await write(() => put(modePath, {memory_mode: next.memory_mode}), 'Memory mode saved.', row.name)) return;
+    if (row.context_mode && (next.context_mode !== row.context_mode || next.turn_meter !== !!row.turn_meter))
+      await write(() => put(harnessPath, {context_mode: next.context_mode, turn_meter: next.turn_meter}), 'Harness settings saved.', row.name);
   }
   const profileSchedules = id => (data?.schedules ?? []).filter(schedule => schedule.profile_id === id);
 </script>
@@ -128,34 +140,41 @@
                 <pre class="dbody" tabindex="0" aria-label="Profile tool rules">{JSON.stringify(row.permissions.rules, null, 2)}</pre>
               </details>
             {/if}
-            {#if row.id === 'general' && row.memory_mode}
+            {#if row.id === 'general' && (row.memory_mode || row.context_mode) && general}
               {@const modePath = `${eventPath(project, row.id)}/mode`}
-              {@const modeRole = need('PUT', modePath)}
-              <label class="field"><span>Memory mode</span>
-                <select value={row.memory_mode} disabled={ui.busy || !!modeRole} onchange={async event => {
-                  const control = event.currentTarget, value = control.value;
-                  if (!await write(() => put(modePath, {memory_mode: value}), 'Memory mode saved.', row.name)) control.value = row.memory_mode;
-                }}>
-                  <option value="classic">Classic</option><option value="event_log">Event log</option>
-                </select>
-              </label>
-            {/if}
-            {#if row.id === 'general' && row.context_mode}
+              {@const modeRole = row.memory_mode ? need('PUT', modePath) : ''}
               {@const harnessPath = `${path}/general/harness`}
-              {@const harnessRole = need('PUT', harnessPath)}
-              <label class="field"><span>Context mode</span>
-                <select value={row.context_mode} disabled={ui.busy || !!harnessRole} onchange={async event => {
-                  const control = event.currentTarget;
-                  if (!await write(() => put(harnessPath, {context_mode: control.value, turn_meter: row.turn_meter}), 'Harness settings saved.', row.name)) control.value = row.context_mode;
-                }}>
-                  <option value="compaction">Compaction</option><option value="self_managed">Self-managed</option>
-                </select>
-              </label>
-              <label class="check"><input type="checkbox" checked={row.turn_meter} disabled={ui.busy || !!harnessRole} onchange={async event => {
-                const control = event.currentTarget;
-                if (!await write(() => put(harnessPath, {context_mode: row.context_mode, turn_meter: control.checked}), 'Harness settings saved.', row.name)) control.checked = row.turn_meter;
-              }} /> Show turn meter to the model</label>
-              <RoleNeed need={harnessRole} what="change harness settings" />
+              {@const harnessRole = row.context_mode ? need('PUT', harnessPath) : ''}
+              {@const memoryChanged = !!row.memory_mode && general.memory_mode !== row.memory_mode}
+              {@const harnessChanged = !!row.context_mode && (general.context_mode !== row.context_mode || general.turn_meter !== !!row.turn_meter)}
+              <!-- CC-10: the General settings save with one button. A memory mode change asks for confirmation first. -->
+              <form class="form general-settings" aria-label="General profile settings" data-general-settings onsubmit={event => { event.preventDefault(); if (!memoryChanged) saveGeneral(row, modePath, harnessPath); }}>
+                {#if row.memory_mode}
+                  <label class="field"><span>Memory mode</span>
+                    <select bind:value={general.memory_mode} disabled={ui.busy || !!modeRole}>
+                      <option value="classic">Classic</option><option value="event_log">Event log</option>
+                    </select>
+                  </label>
+                  {#if memoryChanged}<p class="note warn slim" role="status" data-memory-warn>A new memory mode changes how this project's agents keep and read memory from the next run.</p>{/if}
+                {/if}
+                {#if row.context_mode}
+                  <label class="field"><span>Context mode</span>
+                    <select bind:value={general.context_mode} disabled={ui.busy || !!harnessRole}>
+                      <option value="compaction">Compaction</option><option value="self_managed">Self-managed</option>
+                    </select>
+                  </label>
+                  <label class="check"><input type="checkbox" bind:checked={general.turn_meter} disabled={ui.busy || !!harnessRole} /> Show turn meter to the model</label>
+                {/if}
+                <div class="cluster">
+                  {#if memoryChanged}
+                    <ConfirmButton small danger={false} label="Save general settings" confirmLabel="Confirm: change the memory mode" disabled={ui.busy || !!modeRole || !!harnessRole && harnessChanged} onconfirm={() => saveGeneral(row, modePath, harnessPath)} />
+                  {:else}
+                    <button class="btn small" disabled={ui.busy || !harnessChanged || !!harnessRole} data-general-save>Save general settings</button>
+                  {/if}
+                  {#if memoryChanged || harnessChanged}<button type="button" class="btn small ghost" disabled={ui.busy} onclick={() => resetGeneral(row)}>Discard changes</button><span class="faint xs">Unsaved changes</span>{/if}
+                  <RoleNeed need={modeRole || harnessRole} what="change the general settings" />
+                </div>
+              </form>
             {/if}
             {#if row.id !== 'general'}
               <div class="cluster row-acts">
@@ -176,8 +195,8 @@
   <section class="panel" aria-labelledby="profile-edit">
     <header><h2 id="profile-edit">{cloning ? 'Clone profile' : editing ? 'Edit profile' : 'Create profile'}</h2></header>
     <form class="body form" onsubmit={event => { event.preventDefault(); save(); }}>
-      <label class="field"><span>Profile name</span><input bind:value={draft.name} required maxlength="48" /></label>
-      {#if nameProblem}<p class="hint bad-t" data-problem>{nameProblem}</p>{/if}
+      <label class="field"><span>Profile name</span><input bind:value={draft.name} required maxlength="48" aria-describedby={nameProblem ? 'profile-name-hint' : undefined} aria-invalid={nameProblem && nameTouched ? 'true' : undefined} onblur={() => (nameTouched = true)} oninput={() => (nameTouched = true)} /></label>
+      {#if nameProblem}<p class="hint" class:bad-t={nameTouched} id="profile-name-hint" data-problem>{nameProblem}</p>{/if}
       {#if cloning}<p class="hint">The clone copies settings. It starts with empty memory and no schedules.</p>
       {:else}
         <label class="field"><span>Description</span><textarea bind:value={draft.description} rows="2" maxlength="2000"></textarea></label>

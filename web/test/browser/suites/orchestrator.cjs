@@ -221,7 +221,7 @@ const SUITE = suite('orchestrator', [
     assert.match(await row('openai'), /OpenAI API key official openai protocol/); assert.match(await row('maybe'), /unverified/); assert.match(await row('gemini-cli'), /OAuth sign-in no sign-in here/); assert.match(await row('custom'), /Custom endpoint/);
     await pk.getByLabel('Search providers').fill('anthro'); assert.deepEqual(await pk.locator('[data-preset-pick]').evaluateAll(es => es.map(e => e.dataset.presetPick)), ['anthropic', 'custom']);
     await pk.locator('[data-preset-pick=anthropic]').click(); const form = t.page.locator('#pv-form'); await form.waitFor(); assert.equal(await pk.count(), 0, 'the picker stayed open');
-    assert.equal(await form.getByLabel('Name', {exact: true}).inputValue(), 'Anthropic'); assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), 'https://api.anthropic.com'); assert.equal(await form.getByRole('button', {name: 'Hosted'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByRole('button', {name: 'API key'}).getAttribute('aria-pressed'), 'true');
+    assert.equal(await form.getByLabel('Name (required)', {exact: true}).inputValue(), 'Anthropic'); assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), 'https://api.anthropic.com'); assert.equal(await form.getByRole('button', {name: 'Hosted'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByRole('button', {name: 'API key'}).getAttribute('aria-pressed'), 'true');
     const det = form.locator('[data-preset=anthropic]'); assert.match(await det.innerText(), /anthropic[\s\S]*https:\/\/api\.anthropic\.com[\s\S]*API key \(x-api-key header\)[\s\S]*verified[\s\S]*not a live check/); await t.shot(`or-preset-${t.vpName}.png`);
     await addProvider(t, 'local'); assert.equal(await form.getByRole('button', {name: 'Local'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByRole('button', {name: 'None'}).getAttribute('aria-pressed'), 'true');
     await noOverflow(t);
@@ -237,7 +237,7 @@ const SUITE = suite('orchestrator', [
     fakeProviders(t, PV, {presetStatus: 404}); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider', exact: true}).click(); const pk = t.page.locator('[data-provider-picker]');
     await pk.locator('[data-presets-absent]').waitFor(); assert.match(await pk.locator('[data-presets-absent]').innerText(), /no provider catalog/); assert.equal(await pk.locator('[data-preset-pick]').count(), 1);
     await addProvider(t, 'custom'); const form = t.page.locator('#pv-form');
-    await form.getByLabel('Name', {exact: true}).fill('Manual'); await form.getByLabel('Model').fill('m'); await form.getByLabel(/^Endpoint/).fill('https://m.example/v1'); await form.getByLabel(/API key/).fill(KEY); assert.ok(!(await form.getByRole('button', {name: 'Create provider'}).isDisabled()));
+    await form.getByLabel('Name (required)', {exact: true}).fill('Manual'); await form.getByLabel('Model').fill('m'); await form.getByLabel(/^Endpoint/).fill('https://m.example/v1'); await form.getByLabel(/API key/).fill(KEY); assert.ok(!(await form.getByRole('button', {name: 'Create provider'}).isDisabled()));
   }},
   {name: 'inline key: the key is typed in a password field, sent once as auth.inline, never displayed again; only presence is shown', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeProviders(t, PV); await cc(t, 'Providers'); await addProvider(t, 'openai'); const form = t.page.locator('#pv-form'), key = form.getByLabel(/^API key/);
@@ -251,7 +251,7 @@ const SUITE = suite('orchestrator', [
   }},
   {name: 'inline key: a refused create shows the controller error, does not echo the key and keeps nothing in the list (mocked 400)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeProviders(t, PV, {failCreate: 'invalid provider: hosted providers require an endpoint'}); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor(); await addProvider(t, 'custom'); const form = t.page.locator('#pv-form');
-    await form.getByLabel('Name', {exact: true}).fill('X'); await form.getByLabel('Model').fill('m'); await form.getByLabel(/^Endpoint/).fill('https://x.example'); await form.getByLabel(/^API key/).fill(KEY); await form.getByRole('button', {name: 'Create provider'}).click();
+    await form.getByLabel('Name (required)', {exact: true}).fill('X'); await form.getByLabel('Model').fill('m'); await form.getByLabel(/^Endpoint/).fill('https://x.example'); await form.getByLabel(/^API key/).fill(KEY); await form.getByRole('button', {name: 'Create provider'}).click();
     const bad = t.page.locator('.note.bad[role=alert]'); await bad.first().waitFor(); assert.match(await bad.first().innerText(), /hosted providers require an endpoint/); assert.ok(!(await t.page.locator('main').innerText()).includes(KEY)); assert.equal(await t.page.locator('[data-provider]').count(), 2); assert.equal(st.calls.length, 1);
   }},
   {name: 'inline key: Edit offers Keep and Replace; keeping sends the stored blob back untouched and never a value; the blob is not displayed', allowResourceErrors: true, noWaitRows: true, fn: async t => {
@@ -273,7 +273,7 @@ const SUITE = suite('orchestrator', [
   {name: 'WRITE inline key on the real controller: created from a preset, presence reported, the key and the blob never shown, Test passes as a configuration check', writes: true, needs: ['m79'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const name = uniq('Scratch inline'), bodies = []; t.page.on('request', r => { if (r.method() !== 'GET' && /\/api\/providers/.test(r.url())) bodies.push(r.postData() ?? ''); });
     await cc(t, 'Providers'); await addProvider(t, 'openai'); const form = t.page.locator('#pv-form');
-    assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), 'https://api.openai.com'); await form.getByLabel('Name', {exact: true}).fill(name); await form.getByLabel('Model').fill('scratch-model'); await form.getByLabel(/^API key/).fill(KEY); await form.getByRole('button', {name: 'Create provider'}).click();
+    assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), 'https://api.openai.com'); await form.getByLabel('Name (required)', {exact: true}).fill(name); await form.getByLabel('Model').fill('scratch-model'); await form.getByLabel(/^API key/).fill(KEY); await form.getByRole('button', {name: 'Create provider'}).click();
     const item = t.page.locator('[data-provider]', {hasText: name}); await item.waitFor(); await item.locator('[data-auth][data-tone=ok]').waitFor(); assert.match(await item.locator('[data-ref]').innerText(), /never shown/);
     const rec = (await call('GET', '/providers')).body.find(p => p.name === name); assert.equal(rec.auth.type, 'inline'); assert.ok(!JSON.stringify(rec).includes(KEY), 'the controller returned the plaintext key'); assert.deepEqual((await call('GET', `/providers/${rec.id}/auth`)).body, {status: 'present'});
     const dump = await t.page.evaluate(() => document.documentElement.outerHTML + JSON.stringify({...localStorage})); assert.ok(!dump.includes(KEY)); assert.ok(!dump.includes(rec.auth.secret.ciphertext), 'the encrypted blob is displayed');
@@ -495,12 +495,22 @@ const SUITE = suite('orchestrator', [
       await agentAuth(t, role, false); await cc(t, 'Agents');
       for (const scope of ['global', 'project']) {
         assert.equal(await panel(t).getByRole('button', {name: `Add ${scope} agent`, exact: true}).isEnabled(), role === 'operator');
-        if (!role) await panel(t).getByText(`Sign in as an Operator or higher in Control Center, Access to create a ${scope} agent.`).waitFor();
+        if (!role) { await panel(t).getByText(`Sign in as an Operator or higher for creating a ${scope} agent.`).waitFor(); assert.ok(await panel(t).locator('[data-signin-hint] [data-open-access]').first().isVisible(), 'CC-22: the sign-in hint offers Open Access'); }
         if (role === 'viewer') await explanation(panel(t), `About why creating a ${scope} agent is disabled`, /Needs the operator role/);
-        await panel(t).getByRole('button', {name: `Edit ${scope} agent ${scope}-worker`}).click();
+        // CC-6: an agent this principal cannot save opens as View, read-only, with Close instead of Save.
+        const canSave = role === 'operator' && scope === 'project';
+        await panel(t).getByRole('button', {name: `${canSave ? 'Edit' : 'View'} ${scope} agent ${scope}-worker`}).click();
         const dialog = t.page.getByRole('dialog');
-        assert.equal(await dialog.getByRole('button', {name: 'Save changes'}).isEnabled(), role === 'operator' && scope === 'project');
-        await dialog.getByRole('button', {name:'Cancel'}).click();
+        if (canSave) {
+          assert.ok(await dialog.getByRole('button', {name: 'Save changes'}).isEnabled());
+          assert.ok(await dialog.getByLabel('SOUL.md').evaluate(e => e === document.activeElement), 'CC-23: Edit focuses the first editable field');
+          await dialog.getByRole('button', {name:'Cancel'}).click();
+        } else {
+          assert.equal(await dialog.getByRole('button', {name: 'Save changes'}).count(), 0);
+          assert.ok(await dialog.getByLabel('SOUL.md').isDisabled(), 'a read-only agent has editable fields');
+          await dialog.locator('[data-agent-view-only]').waitFor();
+          await dialog.getByRole('button', {name:'Close', exact: true}).last().click();
+        }
       }
     }
   }},
@@ -513,10 +523,10 @@ const SUITE = suite('orchestrator', [
     for (const [scope, existing, path] of [['global', 'existing', '/agents/definitions/global/create'], ['project', 'local', `/projects/${P}/agents/create`]]) {
       const card = panel(t).locator(`[data-agent="${existing}"]:not([data-kind=inherited])`);
       assert.ok(await card.getByRole('button', {name: 'Delete'}).isDisabled());
-      await card.getByRole('button', {name: `Edit ${scope} agent ${existing}`}).click();
+      await card.getByRole('button', {name: `${scope === 'project' ? 'Edit' : 'View'} ${scope} agent ${existing}`}).click();
       const form = t.page.getByRole('dialog');
-      assert.equal(await form.getByRole('button', {name: 'Save changes'}).isEnabled(), scope === 'project');
-      await form.getByRole('button', {name: 'Cancel'}).press('Enter');
+      assert.equal(await form.getByRole('button', {name: 'Save changes'}).count(), scope === 'project' ? 1 : 0);
+      await form.getByRole('button', {name: scope === 'project' ? 'Cancel' : 'Close', exact: true}).last().press('Enter');
       const add = panel(t).getByRole('button', {name: `Add ${scope} agent`, exact: true});
       await add.scrollIntoViewIfNeeded();
       await t.shot(`agent-${scope}-add-${t.vpName}.png`);
@@ -535,7 +545,8 @@ const SUITE = suite('orchestrator', [
       await create.focus(); await t.shot(`agent-${scope}-form-${t.vpName}.png`); await t.page.keyboard.press('Enter');
       await panel(t).locator(`[data-agent="${name}"][data-kind="${scope}"]`).waitFor();
       assert.deepEqual(st.calls.at(-1), {m: 'POST', path, body: {name, soul_md: '', system_prompt: 'Write release notes.', model: '', tool_allow: [], scope: scope === 'project' ? {project: P} : 'global'}});
-      await t.page.getByRole('dialog', {name: `Edit ${scope} agent ${name}`}).getByRole('button', {name: 'Cancel'}).click();
+      // An Operator cannot edit a global agent, so after create the dialog turns read-only (CC-6).
+      await t.page.getByRole('dialog', {name: `${scope === 'project' ? 'Edit' : 'View'} ${scope} agent ${name}`}).getByRole('button', {name: scope === 'project' ? 'Cancel' : 'Close', exact: true}).last().click();
     }
   }},
   {name: 'agents: the orchestrator is a separate singleton; global agents, project agents and inherited agents are three separate lists', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

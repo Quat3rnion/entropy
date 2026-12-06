@@ -3,7 +3,9 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import {enc, noteStatus} from '../lib/api.js';
   import {credentialLabel, hostLabel} from '../lib/messagingGateway.js';
-  import {need, ui} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  import {ui} from '../lib/store.svelte.js';
+  import {blockOf} from '../lib/auth.js';
 
   let {platform, refresh} = $props();
   const uid = $props.id();
@@ -11,9 +13,11 @@
   const fields = $derived(platform.credentials ?? []);
   const credentials = $derived(fields.filter(f => credentialLabel(platform.platform, f.name)));
   const settings = $derived(fields.filter(f => !credentialLabel(platform.platform, f.name)));
-  const admin = $derived(ui.auth.required && !!ui.auth.principal?.id && ['admin', 'owner'].includes(ui.auth.principal.role));
-  const supported = $derived(credentials.length > 0 && credentials.every(f =>
-    !need('PUT', path(f.name), {signedIn: true}) && !need('DELETE', path(f.name), {signedIn: true})));
+  // The credential routes are signed_in: the controller wants a session with the Admin role, also while sign-in is off (CC-2).
+  const blocks = $derived(credentials.flatMap(f => [blockOf(ui.auth, 'PUT', path(f.name), {signedIn: true}), blockOf(ui.auth, 'DELETE', path(f.name), {signedIn: true})]));
+  const block = $derived(blocks.find(b => b === 'sign-in') ?? blocks.find(b => b && b !== 'unknown') ?? blocks.find(Boolean) ?? '');
+  const admin = $derived(!!ui.auth.principal && block !== 'sign-in' && block !== 'admin' && block !== 'owner');
+  const supported = $derived(credentials.length > 0 && !block);
   const editable = $derived(admin && supported && platform.config === null);
   let editing = $state(''), input = $state(), filled = $state(false), busy = $state(false), error = $state(''), retry = $state(), live = true;
 
@@ -71,7 +75,7 @@
     <p class="hint">The controller did not report credential status for this platform.</p>
   {:else}
     {#if !admin}
-      <p class="hint">Only a signed-in Admin or Owner can change credentials here.</p>
+      <p class="hint" data-cred-block={block}>{#if block === 'sign-in'}<RoleNeed need="sign-in" role="admin" what="changing credentials here" />{:else}Only an Admin or Owner can change credentials here.<RoleNeed need={block} what="changing credentials" />{/if}</p>
     {:else if !supported}
       <p class="note warn slim">This controller does not grant credential management for this platform.</p>
     {:else if platform.config !== null}

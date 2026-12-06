@@ -74,6 +74,7 @@
   const problems = $derived({
     name: f.name.trim() ? '' : 'Enter a name.',
     model: optionalModel || f.model.trim() ? '' : 'Enter the model name.',
+    // The controller stores a local provider without an endpoint, but never routes a request to it (controller.rs), so the form requires one.
     endpoint: endpointProblem(f.endpoint),
     ref: f.auth === 'inline' ? keyProblem(f.apiKey) : f.auth === 'env' ? envNameProblem(f.envVar) : f.auth === 'file' ? credentialPathProblem(f.filePath) : ''
   });
@@ -162,7 +163,7 @@
       {:else}
         <ul class="plain stack tight" aria-label="Providers">
           {#each list as p (p.id)}
-            {@const a = auth[p.id]}{@const dm = discoveredModels(p.models)}{@const info = a?.status ? authInfo(a.status) : null}{@const t = tests[p.id]}
+            {@const a = auth[p.id]}{@const dm = discoveredModels(p.models)}{@const info = a?.status ? authInfo(a.status) : null}{@const t = tests[p.id]}{@const putNeed = need('PUT', `/providers/${enc(p.id)}`)}{@const testNeed = need('POST', `/providers/${enc(p.id)}/test`)}{@const refreshNeed = need('POST', `/providers/${enc(p.id)}/models/refresh`)}
             <li class="item-card" data-provider={p.id}>
               <div class="between"><b>{p.name}</b>
                 <span class="badges">
@@ -175,16 +176,17 @@
                 <dt>Models</dt><dd data-models-line>{#if dm.length}<details class="disclosure inline"><summary>{dm.length} discovered</summary><ul class="plain mem-models" aria-label="Discovered models of {p.name}">{#each dm.slice(0, 80) as m (m)}<li><code>{m}</code></li>{/each}</ul>{#if p.models.length > 80}<p class="hint xs">{p.models.length - 80} more not listed.</p>{/if}</details>{:else if 'models' in p}<span class="muted">none discovered yet</span>{:else}<span class="muted">not reported by this controller</span>{/if}</dd>
                 {#if p.model_source}<dt>Model source</dt><dd>{p.model_source === 'models.dev' ? 'models.dev catalogue (not verified for this account)' : p.model_source === 'provider' ? 'Provider' : 'Unknown source'}</dd>{/if}
                 <dt>Protocol</dt><dd><code data-protocol>{protocolOf(p)}</code>{#if !p.protocol} <span class="faint">not reported by the controller, so openai applies</span>{/if}</dd>
-                <dt>Endpoint</dt><dd>{#if p.endpoint}<code class="wrap-any">{redactText(p.endpoint)}</code>{:else}<span class="muted">none (local provider)</span>{/if}</dd>
+                <dt>Endpoint</dt><dd>{#if p.endpoint}<code class="wrap-any">{redactText(p.endpoint)}</code>{:else}<span class="muted" data-no-endpoint>none. Requests are not sent to this provider until an endpoint is set.</span>{/if}</dd>
                 <dt>Credential</dt><dd><code class="wrap-any" data-ref>{authRef(p.auth)}</code>{#if p.auth?.type === 'env' || p.auth?.type === 'file'} <span class="faint">on the controller host</span>{/if}</dd>
                 <dt>Id</dt><dd><code class="faint">{shortId(p.id)}</code></dd>
               </dl>
               {#if a?.error}{@const pe = plainError(a.error)}<div class="hint err" data-auth-error><span>Could not check the credential. {pe.text}</span> <ErrorDetails detail={pe.detail} /></div>{/if}
               <div class="cluster" style="margin-top:var(--s-2)">
-                <button class="btn small" disabled={ui.busy} onclick={() => edit(p)} aria-label="Edit provider {p.name}">Edit</button>
-                <button class="btn small" disabled={ui.busy} onclick={() => toggle(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} provider {p.name}">{p.enabled ? 'Disable' : 'Enable'}</button>
-                <button class="btn small" disabled={t?.loading} onclick={() => test(p)} aria-label="Test provider {p.name}" title="Sends a real authenticated request to the endpoint">{t?.loading ? 'Testing...' : 'Test'}</button>
-                <button class="btn small" disabled={refreshes[p.id]?.loading} onclick={() => refreshModels(p)} aria-label="Refresh the models of {p.name}" title="Asks the endpoint which models it offers">{refreshes[p.id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
+                <button class="btn small" disabled={ui.busy || !!putNeed} onclick={() => edit(p)} aria-label="Edit provider {p.name}">Edit</button>
+                <button class="btn small" disabled={ui.busy || !!putNeed} onclick={() => toggle(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} provider {p.name}">{p.enabled ? 'Disable' : 'Enable'}</button>
+                <button class="btn small" disabled={t?.loading || !!testNeed} onclick={() => test(p)} aria-label="Test provider {p.name}" title="Sends a real authenticated request to the endpoint">{t?.loading ? 'Testing...' : 'Test'}</button>
+                <button class="btn small" disabled={refreshes[p.id]?.loading || !!refreshNeed} onclick={() => refreshModels(p)} aria-label="Refresh the models of {p.name}" title="Asks the endpoint which models it offers">{refreshes[p.id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
+                <RoleNeed need={putNeed || testNeed || refreshNeed} what="changing, testing and refreshing this provider" />
                 {#if signing_(p)}<button class="btn small" disabled={ui.busy || !!signNeed} onclick={() => { picking = false; shown = false; signer?.again(p); }} aria-label="Sign in to {p.name} again">Sign in again</button>
                   {#if a?.status?.status !== 'signed_out'}<ConfirmButton small label="Sign out" confirmLabel="Confirm sign out" disabled={ui.busy || !!signNeed} onconfirm={() => signOut(p)} />{/if}{/if}
                 <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(p)} />
@@ -238,7 +240,7 @@
             {#if preset.base_url.includes('<')}<p class="hint">The base URL has a placeholder in angle brackets. Replace it with your own value.</p>{/if}
           {/if}
         {/if}
-        <label class="field"><span>Name</span><input bind:value={f.name} required autocomplete="off" aria-invalid={f.name && problems.name ? 'true' : undefined}></label>
+        <label class="field"><span>Name (required)</span><input bind:value={f.name} required autocomplete="off" aria-invalid={f.name && problems.name ? 'true' : undefined}></label>
         <div class="field"><span id="pk-{uid}">Kind</span>
           <div class="seg" role="group" aria-labelledby="pk-{uid}">
             <button type="button" disabled={signing} aria-pressed={f.kind === 'hosted'} onclick={() => (f.kind = 'hosted')}>Hosted</button>
@@ -253,7 +255,7 @@
             <button type="button" class="btn small" disabled={refreshes[editing]?.loading} onclick={() => current && refreshModels(current)}>{refreshes[editing]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
             <span class="faint xs">{discoveredModels(current.models).length} discovered</span></div>
         {:else}
-          <label class="field"><span>Model</span><input bind:value={f.model} required autocomplete="off" spellcheck="false" placeholder="model name"></label>
+          <label class="field"><span>{optionalModel ? 'Model (optional)' : 'Model (required)'}</span><input bind:value={f.model} required={!optionalModel} autocomplete="off" spellcheck="false" placeholder="model name"></label>
           {#if editing}<div class="cluster">{#if current?.models?.length}<button type="button" class="btn small" onclick={() => (manualModel = false)}>Choose from the discovered models</button>{/if}
             <button type="button" class="btn small" disabled={refreshes[editing]?.loading} onclick={() => current && refreshModels(current)}>{refreshes[editing]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
             {#if current && 'models' in current && !current.models.length}<span class="faint xs">No models discovered yet.</span>{/if}</div>{/if}

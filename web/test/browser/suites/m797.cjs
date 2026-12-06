@@ -87,7 +87,7 @@ module.exports = suite('m797', [
     await panel.getByRole('button', {name: 'Save OAuth app'}).click();
     await panel.getByText('Register an OAuth app first.').waitFor({state: 'hidden'});
     assert.equal(calls[0][1].client_secret, 'fake-registration-secret');
-    assert.equal(await panel.getByLabel('Model', {exact: true}).count(), 0, 'OAuth does not ask for a model');
+    assert.equal(await panel.getByLabel(/^Model/).count(), 0, 'OAuth does not ask for a model');
     await panel.getByRole('button', {name: 'Start sign-in', exact: true}).click();
     await panel.getByText('ABCD-1234', {exact: true}).waitFor();
     assert(!('model' in calls.find(([op]) => op === 'start')[1]));
@@ -169,7 +169,7 @@ module.exports = suite('m797', [
       if (source === 'models.dev') {
         await card.getByRole('button', {name: 'Edit provider OpenRouter'}).click();
         const form = t.page.locator('#pv-form');
-        await form.getByLabel('Name', {exact: true}).fill('Renamed OpenRouter');
+        await form.getByLabel('Name (required)', {exact: true}).fill('Renamed OpenRouter');
         const save = form.getByRole('button', {name: 'Save changes'});
         assert(await save.isEnabled(), 'Renaming an OAuth provider must not require a default');
         assert.equal(await form.getByRole('combobox', {name: /model/i}).inputValue(), '');

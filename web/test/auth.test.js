@@ -100,3 +100,24 @@ test('401 handling: any API 401 notifies the listener, except sign-in and setup;
   } finally { stop(); globalThis.fetch = real; }
   assert.equal(seen.length, 2);
 });
+
+test('blockOf follows the controller: sign-in off opens ordinary routes; signed_in routes need a session and the role', async () => {
+  const {blockOf} = await import('../src/lib/auth.js');
+  const hints = [{method: 'PUT', path: '/api/messaging/{platform}/credentials/{field}', allowed: false, required: 'admin'}, {method: 'PUT', path: '/api/providers/{id}', allowed: true}];
+  // Sign-in off, nobody signed in: an ordinary route is open, a signed_in route asks for a sign-in.
+  assert.equal(blockOf({required: false}, 'PUT', '/providers/p1'), '');
+  assert.equal(blockOf({required: false}, 'PUT', '/messaging/discord/credentials/bot_token', {signedIn: true}), 'sign-in');
+  // Sign-in off, an Owner signed in: the role hints decide, not the switch (CC-2).
+  const owner = {required: false, principal: {name: 'o', role: 'owner'}, route_hints: [{...hints[0], allowed: true, required: undefined}]};
+  assert.equal(blockOf(owner, 'PUT', '/messaging/discord/credentials/bot_token', {signedIn: true}), '');
+  const operator = {required: false, principal: {name: 'p', role: 'operator'}, route_hints: hints};
+  assert.equal(blockOf(operator, 'PUT', '/messaging/discord/credentials/bot_token', {signedIn: true}), 'admin');
+  // Sign-in on: the role hints decide every route.
+  assert.equal(blockOf({required: true, principal: {name: 'p', role: 'operator'}, route_hints: hints}, 'PUT', '/providers/p1'), '');
+  assert.equal(blockOf({required: true, principal: {name: 'p', role: 'viewer'}, route_hints: [{method: 'PUT', path: '/api/providers/{id}', allowed: false, required: 'admin'}]}, 'PUT', '/providers/p1'), 'admin');
+});
+
+test('setup form asks to repeat the password before it reports a mismatch (CC-12)', () => {
+  assert.equal(setupProblem({name: 'a', password: 'x', confirm: ''}), 'Repeat the password.');
+  assert.match(setupProblem({name: 'a', password: 'x', confirm: 'y'}), /differ/);
+});

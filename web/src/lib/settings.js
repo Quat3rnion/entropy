@@ -13,6 +13,7 @@ export function passwordProblem(f) {
   if (!f.name.trim()) return 'Enter the user name.';
   if (!ROLES.includes(f.role)) return 'Choose a role.';
   if (!f.password.trim()) return 'Enter a password.';
+  if (!f.confirm) return 'Repeat the password.';
   if (f.password !== f.confirm) return 'The two passwords differ.';
   return '';
 }

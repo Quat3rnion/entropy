@@ -85,3 +85,7 @@ test('language servers: a PUT keeps the other field; an empty command clears wit
   assert.deepEqual(lspPayload({enabled: false, override: ''}, {command: 'rust-analyzer'}), {command: 'rust-analyzer', enabled: false});
   assert.equal(lspCommandProblem(''), ''); assert.equal(lspCommandProblem('/usr/local/bin/clangd'), ''); assert.match(lspCommandProblem('clangd --background'), /without arguments/); assert.match(lspCommandProblem('a;b'), /shell/);
 });
+
+test('password form asks to repeat the password before it reports a mismatch (CC-12)', () => {
+  assert.equal(passwordProblem({name: 'a', role: 'admin', password: 'x', confirm: ''}), 'Repeat the password.');
+});

@@ -1,0 +1,125 @@
+// Control Center review fixes (t_07d4e1b4): role gating, read-only agents, explicit saves, form hints and narrow tables.
+const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'cc-fixes');
+const {json} = require('./_shared.cjs');
+const {roles} = require('../../fixtures/controller-route-hints.json');
+
+const nav = t => t.page.getByRole('navigation', {name: 'Control Center sections'});
+const cc = async (t, name) => { await t.open({view: 'settings'}); await nav(t).getByRole('button', {name, exact: true}).click(); await t.page.waitForTimeout(250); };
+const panel = t => t.page.locator('#cc-panel');
+const signedIn = (t, role, required = true) => fake(t.page).route(['GET /api/auth/state'], r => json(r, {
+  required, env_forced: false, has_users: true, principal: {id: role, name: role, role}, route_hints: roles[role].hints}));
+const noOverflow = async t => assert.ok((await t.page.evaluate(() => document.documentElement.scrollWidth)) <= t.vp.width, 'the page scrolls sideways');
+
+const PROVIDERS = [
+  {id: 'prv-1111-aaaa', name: 'Hosted main', kind: 'hosted', model: 'big-1', endpoint: 'https://api.example/v1', auth: {type: 'env', var: 'MAIN_KEY'}, enabled: true, models: ['big-1']},
+  {id: 'prv-2222-bbbb', name: 'Mystery sign-in', kind: 'hosted', model: '', endpoint: 'https://vendor.example/v1', auth: {type: 'oauth'}, enabled: true, models: []}
+];
+function fakeProviders(t) {
+  fake(t.page).route(['GET /api/providers'], r => json(r, PROVIDERS));
+  fake(t.page).route(['GET /api/providers/{id}/auth'], r => json(r, {status: 'present'}));
+  fake(t.page).route(['GET /api/concurrency'], r => json(r, []));
+  fake(t.page).route(['GET /api/providers/presets/oauth'], r => json(r, [{id: 'gemini-cli', name: 'Gemini CLI', kind: 'gemini', base_url: 'https://g.example', auth: {type: 'oauth'}, verified: true, sign_in: {method: 'browser'}}]), {url: /\/api\/providers\/presets\/oauth$/});
+  fake(t.page).route(['GET /api/providers/oauth/settings'], r => json(r, {allow_claude: false, apps: {}}));
+}
+
+module.exports = suite('cc-fixes', [
+  {name: 'CC-3: an Operator with sign-in on sees provider Edit, Enable, Test and Refresh models disabled with the reason; an Admin can use them', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    for (const role of ['operator', 'admin']) {
+      await signedIn(t, role); fakeProviders(t); await cc(t, 'Providers');
+      const card = t.page.locator('[data-provider="prv-1111-aaaa"]'); await card.waitFor();
+      for (const name of ['Edit provider Hosted main', 'Disable provider Hosted main', 'Test provider Hosted main', 'Refresh the models of Hosted main'])
+        assert.equal(await card.getByRole('button', {name}).isDisabled(), role === 'operator', `${role}: ${name}`);
+      assert.equal(await card.locator('[data-role-need=admin]').count() > 0, role === 'operator');
+    }
+  }},
+  {name: 'CC-8: Sign in again on a provider without a reported preset shows an error and never opens another vendor', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await signedIn(t, 'admin'); fakeProviders(t); await cc(t, 'Providers');
+    await t.page.getByRole('button', {name: 'Sign in to Mystery sign-in again'}).click();
+    const signIn = t.page.locator('#provider-sign-in'); await signIn.waitFor();
+    assert.match(await signIn.getByRole('alert').innerText(), /did not report the sign-in preset of Mystery sign-in/);
+    assert.equal(await signIn.getByRole('button', {name: /Start sign-in/}).count(), 0, 'a sign-in can start with a guessed preset');
+    assert.ok(!(await signIn.innerText()).includes('Gemini'), 'the panel fell back to the Gemini preset');
+  }},
+  {name: 'CC-4: the schedule Enable/Disable button needs the Admin role like Run now and Delete', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const later = new Date(Date.now() + 3600e3).toISOString();
+    await signedIn(t, 'operator');
+    fake(t.page).route(['GET /api/schedules'], r => json(r, [{id: 'sch-00000001-aaaa', card_id: 'card-X', project_id: t.data.projectId, target: {type: 'card', id: 'card-X'}, kind: {type: 'interval', seconds: 3600}, enabled: true, next_at: later, last_at: null}]));
+    await cc(t, 'Schedules');
+    const btn = panel(t).getByRole('button', {name: /^Disable the schedule/}); await btn.waitFor();
+    assert.ok(await btn.isDisabled(), 'an Operator can toggle a schedule');
+  }},
+  {name: 'CC-10: the General profile settings save only with Save, and a memory mode change asks for confirmation', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const project = t.data.projectId, path = `/api/projects/${project}/profiles`, puts = [];
+    const base = {archived: false, description: '', avatar: '', agent: null, skill_ids: [], secret_refs: [], schedules: []};
+    const general = {...base, id: 'general', name: 'general', memory_mode: 'classic', context_mode: 'compaction', turn_meter: false, permissions: {default: 'deny', rules: [], order: 'last_match'}};
+    await fake(t.page).route(['GET /api/projects/{project}/profiles'], r => json(r, {profiles: [general], schedules: []}), {url: `**${path}`});
+    await fake(t.page).route(['GET /api/projects/{project}/profiles/choices'], r => json(r, {agents: [], orchestrator: 'orchestrator', skills: [], secret_refs: []}), {url: `**${path}/choices`});
+    await fake(t.page).route(['PUT /api/projects/{project}/profiles/{profile}/event-memory/mode'], r => { const b = r.request().postDataJSON(); puts.push(['mode', b]); general.memory_mode = b.memory_mode; return json(r, {memory_mode: b.memory_mode, recording: {state: 'on'}, has_history: false}); }, {url: `**${path}/general/event-memory/mode`});
+    await fake(t.page).route(['PUT /api/projects/{project}/profiles/general/harness'], r => { const b = r.request().postDataJSON(); puts.push(['harness', b]); Object.assign(general, b); return json(r, {context_mode: general.context_mode, turn_meter: general.turn_meter}); }, {url: `**${path}/general/harness`});
+    await cc(t, 'Profiles');
+    const form = t.page.getByRole('form', {name: 'General profile settings'}); await form.waitFor();
+    await form.getByLabel('Context mode').selectOption('self_managed'); await t.page.waitForTimeout(300);
+    assert.deepEqual(puts, [], 'a select change saved at once');
+    await form.getByRole('button', {name: 'Save general settings'}).click(); await t.page.waitForFunction(() => document.querySelectorAll('[data-general-settings] .faint').length === 0);
+    assert.deepEqual(puts, [['harness', {context_mode: 'self_managed', turn_meter: false}]]);
+    await form.getByLabel('Memory mode').selectOption('event_log'); await form.locator('[data-memory-warn]').waitFor();
+    const save = form.getByRole('button', {name: 'Save general settings'}); await save.click();
+    assert.equal(puts.length, 1, 'the memory mode changed without confirmation');
+    await form.getByRole('button', {name: 'Confirm: change the memory mode'}).click(); await t.page.waitForTimeout(400);
+    assert.deepEqual(puts.at(-1), ['mode', {memory_mode: 'event_log'}]);
+    await t.shot(`cc-profiles-general-${t.vpName}.png`); await noOverflow(t);
+  }},
+  {name: 'CC-13, CC-14, CC-15: the environment form has a heading, hides Create while open, starts with a neutral hint, and shows the image size in units', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const base = `**/api/projects/${t.data.projectId}/environment`;
+    await signedIn(t, 'admin');
+    await fake(t.page).route(['GET /api/projects/{project}/environments'], r => json(r, [{id: 'env-1', name: 'Rust toolchain', image: 'alpine:3.23', setup: 'true', build: {state: 'ready', revision: 'b'.repeat(64), log: '', size: 3456789012}, last_used: null}]), {url: `${base}s`});
+    await fake(t.page).route(['GET /api/projects/{project}/environments/secret-refs'], r => json(r, []), {url: `${base}s/secret-refs`});
+    await fake(t.page).route(['GET /api/projects/{project}/environment'], r => json(r, {environment_id: null}), {url: base});
+    await cc(t, 'Environments');
+    assert.match(await panel(t).locator('[data-image-size]').innerText(), /^3\.5\s?GB$/);
+    await panel(t).getByRole('button', {name: 'Create environment'}).click();
+    const form = panel(t).locator('[data-env-form]'); await form.waitFor();
+    assert.equal(await form.getByRole('heading', {level: 3}).innerText(), 'Create environment');
+    assert.equal(await panel(t).getByRole('button', {name: 'Create environment'}).count(), 0, 'Create stays visible while the form is open');
+    const hint = form.locator('[data-problem]'); assert.ok(!(await hint.evaluate(e => e.classList.contains('bad-t'))), 'the form opens with an error');
+    await form.getByLabel('Environment name').fill('x'); await form.getByLabel('Environment name').fill('');
+    assert.ok(await hint.evaluate(e => e.classList.contains('bad-t')), 'a touched empty name is not marked');
+    await t.shot(`cc-env-form-${t.vpName}.png`); await noOverflow(t);
+  }},
+  {name: 'CC-16: Messaging Connect sits on the field baseline and says why it is disabled', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await fake(t.page).json('GET /api/messaging', {platforms: [{platform: 'discord', credentials: [{name: 'token', stored: false}], state: 'disconnected', paired_users: [], failed_deliveries: 0, retry_at: null, config: null}]});
+    await cc(t, 'Messaging');
+    const why = t.page.locator('[data-connect-why]'); await why.waitFor();
+    assert.match(await why.innerText(), /Not ready: Choose the messaging project\./);
+    const pos = await t.page.evaluate(() => { const b = [...document.querySelectorAll('.connect-row button')].find(x => x.textContent.trim() === 'Connect').getBoundingClientRect(); const i = document.querySelector('.connect-project .combo-box').getBoundingClientRect(); return {bt: b.top, b: b.bottom, i: i.bottom}; });
+    // Same row: Connect ends on the field's bottom edge. Wrapped (narrow screens): Connect is fully below the field, never between label and field.
+    assert.ok(Math.abs(pos.b - pos.i) <= 2 || pos.bt >= pos.i, `Connect is not aligned with the field (${JSON.stringify(pos)})`);
+    await t.shot(`cc-messaging-${t.vpName}.png`); await noOverflow(t);
+  }},
+  {name: 'CC-9: at 1024 px the Runtime table shows every column without sideways scrolling', viewports: ['tablet'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await cc(t, 'Runtime');
+    const wrap = t.page.locator('.rt-wrap'); await wrap.waitFor();
+    assert.ok(await wrap.evaluate(e => e.scrollWidth <= e.clientWidth + 1), 'the Runtime table still scrolls sideways at 1024 px');
+    await t.shot('cc-runtime-tablet.png');
+  }},
+  {name: 'CC-7: an Owner changes a role by picking an existing user, not by typing a name', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const posts = [];
+    fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: false, env_forced: false, has_users: true, principal: {id: 'pri-0', name: 'owner-ana', role: 'owner'}}));
+    fake(t.page).route(['GET /api/auth/users'], r => json(r, [{id: 'pri-0', name: 'owner-ana', role: 'owner'}, {id: 'pri-1', name: 'bo', role: 'viewer'}]));
+    fake(t.page).route(['POST /api/auth/password'], r => { const b = r.request().postDataJSON(); posts.push(b); return json(r, {id: 'pri-1', name: b.name, role: b.role}); });
+    await cc(t, 'Access');
+    await t.page.locator('[data-user="bo"]').getByRole('button', {name: 'Change the role or password of bo'}).click();
+    const f = t.page.getByRole('form', {name: 'Set a password'});
+    assert.equal(await f.getByRole('group', {name: 'User'}).locator('[aria-pressed=true]').innerText(), 'Existing user');
+    assert.match(await f.locator('[data-auth-current]').innerText(), /Current role: viewer/);
+    assert.equal(await f.getByLabel(/^User name/).count(), 0, 'a typed name field is shown for an existing user');
+    await f.getByRole('button', {name: 'operator'}).click(); await f.getByLabel(/^New password/).fill('pw-1'); await f.getByLabel('Repeat the password').fill('pw-1');
+    await f.getByRole('button', {name: 'Set password'}).click(); await t.page.locator('[data-auth-done]').waitFor();
+    assert.deepEqual(posts, [{name: 'bo', role: 'operator', password: 'pw-1'}]);
+    // A new name that matches an existing user is refused, so a typo cannot silently change someone else.
+    await f.getByRole('button', {name: 'New user'}).click(); await f.getByLabel(/^User name/).fill('bo');
+    assert.match(await f.locator('[data-problem]').innerText(), /A user with this name exists/);
+  }},
+]);

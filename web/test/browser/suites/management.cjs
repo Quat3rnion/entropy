@@ -66,14 +66,14 @@ module.exports = suite('management', [
     fakeProviders(t, PV, {authFor: PV_AUTH}); await cc(t, 'Providers'); const items = t.page.locator('[data-provider]'); await items.nth(2).waitFor();
     assert.equal(await items.count(), 3); const a = items.nth(0), b = items.nth(1), c = items.nth(2);
     assert.match(await a.innerText(), /hosted[\s\S]*enabled[\s\S]*credential present[\s\S]*big-model-1[\s\S]*https:\/\/api\.example\/v1[\s\S]*env MAIN_KEY/i); assert.equal(await a.locator('[data-auth]').getAttribute('data-tone'), 'ok');
-    assert.match(await b.innerText(), /local[\s\S]*disabled[\s\S]*no credential needed[\s\S]*none \(local provider\)/i); assert.equal(await c.locator('[data-auth]').getAttribute('data-tone'), 'bad'); assert.match(await c.innerText(), /credential missing \(file:\/etc\/entropy\/backup\.key\)/);
+    assert.match(await b.innerText(), /local[\s\S]*disabled[\s\S]*no credential needed[\s\S]*none\. Requests are not sent to this provider until an endpoint is set/i); assert.equal(await c.locator('[data-auth]').getAttribute('data-tone'), 'bad'); assert.match(await c.innerText(), /credential missing \(file:\/etc\/entropy\/backup\.key\)/);
     assert.match(await panel(t).innerText(), /Secrets stay on the controller host/); await explanation(panel(t), 'About provider credentials and tests', /sends a real request with the credential/); await noOverflow(t); await t.shot(`mg-providers-${t.vpName}.png`);
   }},
   {name: 'Providers: references refuse secret-shaped text (variable NAME, file PATH, endpoint); the only secret field is the key input in key mode', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeProviders(t, PV, {authFor: PV_AUTH}); await cc(t, 'Providers'); await H.addProvider(t, 'custom'); const form = t.page.locator('#pv-form');
     assert.equal(await form.locator('input[type=password]').count(), 1, 'key mode has one password input'); assert.equal(await form.locator('textarea').count(), 0); await form.getByRole('button', {name: 'Environment variable'}).click(); assert.equal(await form.locator('input[type=password]').count(), 0, 'a password input is shown outside key mode');
-    const labels = await form.locator('label.field > span').allInnerTexts(); assert.deepEqual(labels.map(x => x.replace(/\s+/g, ' ')), ['Name', 'Model', 'Endpoint (required)', 'Environment variable NAME on the controller host']);
-    await form.getByLabel('Name', {exact: true}).fill('P'); await form.getByLabel('Model').fill('m'); await form.getByLabel(/^Endpoint/).fill('https://x.example/v1'); const env = form.getByLabel(/Environment variable NAME/), go = form.getByRole('button', {name: 'Create provider'});
+    const labels = await form.locator('label.field > span').allInnerTexts(); assert.deepEqual(labels.map(x => x.replace(/\s+/g, ' ')), ['Name (required)', 'Model (required)', 'Endpoint (required)', 'Environment variable NAME on the controller host']);
+    await form.getByLabel('Name (required)', {exact: true}).fill('P'); await form.getByLabel('Model').fill('m'); await form.getByLabel(/^Endpoint/).fill('https://x.example/v1'); const env = form.getByLabel(/Environment variable NAME/), go = form.getByRole('button', {name: 'Create provider'});
     for (const secret of ['sk-abcdefghijklmnop1234', 'ghp_abcdefghijklmnop1234', 'KEY=abc123', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789']) { await env.fill(secret); assert.ok(await go.isDisabled(), 'Create enabled for a secret-shaped value: ' + secret); assert.match(await form.locator('.hint.bad-t').innerText(), /secret|NAME|equals/i); }
     await env.fill('MY_KEY'); assert.ok(!(await go.isDisabled())); await form.getByRole('button', {name: 'File', exact: true}).click(); const file = form.getByLabel(/Credential file PATH/); await file.fill('sk-abcdefghijklmnop1234'); assert.ok(await go.isDisabled()); await file.fill('relative.key'); assert.ok(await go.isDisabled()); await file.fill('/etc/entropy/p.key'); assert.ok(!(await go.isDisabled()));
     await form.getByLabel(/^Endpoint/).fill('https://user:pw@x.example/v1'); assert.ok(await go.isDisabled()); assert.match(await form.locator('#pe-' + await form.getByLabel(/^Endpoint/).getAttribute('aria-describedby').then(x => x.replace('pe-', ''))).innerText(), /user name or password/);
@@ -83,7 +83,7 @@ module.exports = suite('management', [
     const st = fakeProviders(t, PV); await cc(t, 'Providers');
     const form = t.page.locator('#pv-form'), endpoint = form.getByRole('textbox', {name: /^Endpoint/});
     const create = form.getByRole('button', {name: 'Create provider'}), save = form.getByRole('button', {name: 'Save changes'});
-    await H.addProvider(t, 'local'); await form.getByLabel('Model', {exact: true}).fill('local-model');
+    await H.addProvider(t, 'local'); await form.getByLabel('Model (required)', {exact: true}).fill('local-model');
     await endpoint.click(); await t.page.keyboard.press('Tab'); await t.page.keyboard.press('Shift+Tab');
     assert.ok(await endpoint.evaluate(e => e === document.activeElement));
     await t.shot(`provider-endpoint-${t.vpName}.png`);
@@ -99,7 +99,7 @@ module.exports = suite('management', [
     await endpoint.fill('http://localhost:8088/v1'); await save.click();
     await form.waitFor({state: 'detached'}); assert.equal(st.calls.at(-1).body.endpoint, 'http://localhost:8088/v1');
 
-    await H.addProvider(t, 'openai'); await form.getByLabel('Model', {exact: true}).fill('hosted-model');
+    await H.addProvider(t, 'openai'); await form.getByLabel('Model (required)', {exact: true}).fill('hosted-model');
     await form.getByRole('button', {name: 'None', exact: true}).click();
     assert.equal(await endpoint.inputValue(), 'https://api.openai.com'); assert.ok(await create.isEnabled());
     await endpoint.fill(''); assert.ok(await create.isDisabled()); assert.ok(await endpoint.evaluate(e => e.validity.valueMissing));
@@ -107,7 +107,7 @@ module.exports = suite('management', [
   }},
   {name: 'Providers: create sends only references; edit sends id and the enabled flag; disable, test and delete use their endpoints (fake controller)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeProviders(t, PV, {authFor: PV_AUTH}); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(2).waitFor();
-    await H.addProvider(t, 'custom'); const form = t.page.locator('#pv-form'); await form.getByLabel('Name', {exact: true}).fill('New one'); await form.getByLabel('Model').fill('m-1'); await form.getByLabel(/^Endpoint/).fill('https://new.example/v1');
+    await H.addProvider(t, 'custom'); const form = t.page.locator('#pv-form'); await form.getByLabel('Name (required)', {exact: true}).fill('New one'); await form.getByLabel('Model').fill('m-1'); await form.getByLabel(/^Endpoint/).fill('https://new.example/v1');
     await form.getByRole('button', {name: 'Environment variable'}).click(); await form.getByLabel(/Environment variable NAME/).fill('NEW_KEY'); await form.getByRole('button', {name: 'Create provider'}).click(); await t.page.locator('.note.ok', {hasText: 'Provider created.'}).waitFor();
     assert.deepEqual(st.calls.at(-1), {m: 'POST', path: '/providers', body: {name: 'New one', kind: 'hosted', model: 'm-1', endpoint: 'https://new.example/v1', auth: {type: 'env', var: 'NEW_KEY'}, protocol: 'openai'}}); assert.equal(await t.page.locator('[data-provider]').count(), 4);
     await t.page.getByRole('button', {name: 'Edit provider Hosted main'}).click(); const f2 = t.page.locator('#pv-form'); assert.equal(await f2.getByLabel('Model').inputValue(), 'big-model-1'); assert.equal(await f2.getByLabel(/Environment variable NAME/).inputValue(), 'MAIN_KEY'); await f2.getByLabel('Model').fill('big-model-2'); await f2.getByRole('button', {name: 'Save changes'}).click();
@@ -138,7 +138,7 @@ module.exports = suite('management', [
   // ================= WRITE (scratch controller) =================
   {name: 'WRITE providers on the real controller: create with a reference, missing credential reported, edit, disable, delete; no secret reaches the API', writes: true, allowResourceErrors: true, fn: async t => {
     const name = 'Scratch provider ' + Date.now().toString(36), varName = 'ENTROPY_UI_TEST_MISSING_' + Date.now().toString(36).toUpperCase(); const bodies = []; t.page.on('request', r => { if (r.method() !== 'GET' && /\/api\/providers/.test(r.url())) bodies.push(r.postData() ?? ''); });
-    await cc(t, 'Providers'); await H.addProvider(t, 'custom'); const f = t.page.locator('#pv-form'); await f.getByLabel('Name', {exact: true}).fill(name); await f.getByLabel('Model').fill('scratch-model'); await f.getByLabel(/^Endpoint/).fill('https://scratch.example/v1'); await f.getByRole('button', {name: 'Environment variable'}).click(); await f.getByLabel(/Environment variable NAME/).fill(varName); await f.getByRole('button', {name: 'Create provider'}).click();
+    await cc(t, 'Providers'); await H.addProvider(t, 'custom'); const f = t.page.locator('#pv-form'); await f.getByLabel('Name (required)', {exact: true}).fill(name); await f.getByLabel('Model').fill('scratch-model'); await f.getByLabel(/^Endpoint/).fill('https://scratch.example/v1'); await f.getByRole('button', {name: 'Environment variable'}).click(); await f.getByLabel(/Environment variable NAME/).fill(varName); await f.getByRole('button', {name: 'Create provider'}).click();
     const item = t.page.locator('[data-provider]', {hasText: name}); await item.waitFor(); await item.locator('[data-auth]', {hasText: 'credential missing'}).waitFor(); assert.match(await item.locator('[data-auth]').innerText(), new RegExp('env:' + varName));
     await item.getByRole('button', {name: /^Test provider/}).click(); const v = item.locator('[data-test]'); await v.waitFor(); assert.ok(await v.evaluate(e => e.classList.contains('bad')), 'a missing credential passed the test'); assert.equal(await v.getAttribute('data-live'), 'yes'); assert.equal(await v.locator('[data-test-status]').textContent(), 'no HTTP response'); assert.match(await v.innerText(), /No request was sent[\s\S]*credential/i);
     await item.getByRole('button', {name: /^Edit provider/}).click(); await t.page.locator('#pv-form').getByLabel('Model').fill('scratch-model-2'); await t.page.locator('#pv-form').getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Provider updated.'}).waitFor(); assert.match(await item.innerText(), /scratch-model-2/);

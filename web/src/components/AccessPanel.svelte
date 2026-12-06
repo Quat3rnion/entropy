@@ -19,6 +19,9 @@
   let f = $state({name: '', password: '', confirm: ''}), formErr = $state(''), formBusy = $state(false);
   const setup = $derived(!a.has_users);
   const problem = $derived(setup ? setupProblem(f) : signInProblem(f));
+  // CC-12: a mismatch shows only after the user types the confirmation.
+  const mismatch = $derived(setup && !!f.confirm && f.password !== f.confirm);
+  let authPanel = $state();
   let users = $state(null), usersErr = $state(''), rowErr = $state({}), switchErr = $state(''), outErr = $state('');
 
   async function loadUsers() {
@@ -71,9 +74,9 @@
         {/if}
         <form class="form narrow" onsubmit={go} aria-label={setup ? 'Create the first owner' : 'Sign in'} data-access-form={setup ? 'setup' : 'signin'}>
           <label class="field"><span>{setup ? 'Owner name' : 'User name'}</span><input bind:value={f.name} autocomplete="username" spellcheck="false" autocapitalize="off" maxlength="120"></label>
-          <label class="field"><span>Password</span><input type="password" bind:value={f.password} autocomplete={setup ? 'new-password' : 'current-password'}></label>
-          {#if setup}<label class="field"><span>Repeat the password</span><input type="password" bind:value={f.confirm} autocomplete="new-password"></label>{/if}
-          {#if problem && (f.name || f.password || f.confirm)}<p class="hint bad-t" data-problem>{problem}</p>{/if}
+          <label class="field"><span>Password</span><input type="password" bind:value={f.password} autocomplete={setup ? 'new-password' : 'current-password'} aria-describedby={problem ? 'ac-problem' : undefined}></label>
+          {#if setup}<label class="field"><span>Repeat the password</span><input type="password" bind:value={f.confirm} autocomplete="new-password" aria-describedby={problem ? 'ac-problem' : undefined} aria-invalid={mismatch ? 'true' : undefined}></label>{/if}
+          {#if problem && (f.name || f.password || f.confirm)}<p class="hint" class:bad-t={mismatch} id="ac-problem" data-problem>{problem}</p>{/if}
           {#if formErr}<p class="note bad" role="alert" data-access-error>{formErr}</p>{/if}
           <div class="cluster"><button class="btn primary" disabled={formBusy || !!problem}>{setup ? 'Create owner and sign in' : 'Sign in'}</button></div>
         </form>
@@ -118,7 +121,7 @@
             {#each users as u (u.name)}
               <li class="item-card" data-user={u.name}>
                 <div class="between"><b class="wrap-any">{u.name}{#if u.name === me.name}<span class="faint"> (you)</span>{/if}</b><span class="badge plain" data-user-role>{u.role}</span></div>
-                <div class="cluster row-acts"><ConfirmButton small label="Remove" confirmLabel="Confirm remove {u.name}" disabled={ui.busy} onconfirm={() => remove(u)} /></div>
+                <div class="cluster row-acts"><button type="button" class="btn small" disabled={ui.busy} onclick={() => authPanel?.change(u.name)} aria-label="Change the role or password of {u.name}" data-user-change>Change role or password</button><ConfirmButton small label="Remove" confirmLabel="Confirm remove {u.name}" disabled={ui.busy} onconfirm={() => remove(u)} /></div>
                 {#if rowErr[u.name]}<p class="note bad" role="alert" data-row-error>{rowErr[u.name]}</p>{/if}
               </li>
             {/each}
@@ -126,6 +129,6 @@
         {/if}
       </div>
     </section>
-    <AuthPanel onsaved={loadUsers} />
+    <AuthPanel bind:this={authPanel} onsaved={loadUsers} {users} {usersErr} />
   {/if}
 </div>

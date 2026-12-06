@@ -33,7 +33,7 @@ async function openSettings(t, {role = 'admin', settings, patch} = {}) {
       ...state, ...settings?.(project)});
   });
   await t.open({view: 'settings'});
-  await t.page.getByRole('button', {name: 'Publication policy', exact: true}).click();
+  await t.page.getByRole('button', {name: 'Project workflow', exact: true}).click();
   const region = t.page.getByRole('region', {name: 'Automatic triage', exact: true});
   return {region, choice: region.getByRole('checkbox', {name: 'Enable automatic triage'}), save: region.getByRole('button', {name: 'Save automatic triage'}), writes};
 }
@@ -121,7 +121,7 @@ module.exports = suite('auto-triage', [
     const response = await t.ctx.request.get(`${t.BASE}api/projects/${encodeURIComponent(t.data.projectId)}/settings`);
     if (!response.ok() || 'auto_triage' in await response.json()) throw new Skip('requires a controller whose settings omit auto_triage');
     await t.open({view: 'settings'});
-    await t.page.getByRole('button', {name: 'Publication policy', exact: true}).click();
+    await t.page.getByRole('button', {name: 'Project workflow', exact: true}).click();
     const region = t.page.getByRole('region', {name: 'Automatic triage', exact: true});
     await region.getByText(/Automatic triage is unavailable/).waitFor();
     assert.equal(await region.getByRole('checkbox').count(), 0);

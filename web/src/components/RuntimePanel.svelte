@@ -25,8 +25,8 @@
         <dt>Health</dt><dd data-rt-health>{ui.health?.error ? `GET /api/health failed: ${ui.health.error}` : ui.health ? `${ui.health.status}, ${ui.health.ms ?? '?'} ms round trip, checked ${ui.health.at ? relTime(new Date(ui.health.at).toISOString(), ui.now) : 'not yet'}` : 'checking...'}</dd>
         <dt>This page reaches it at</dt><dd><code data-rt-origin>{origin}/api</code> <span class="faint">the same-origin proxy of this page, not the address the controller listens on</span></dd>
       </dl>
-      <div class="table-wrap free">
-        <table class="data" data-runtime-table>
+      <div class="table-wrap free rt-wrap">
+        <table class="data rt-table" data-runtime-table>
           <caption class="sr">Process-start settings of the controller and what this page can read</caption>
           <thead><tr><th scope="col">Setting</th><th scope="col" class="wrap">What it controls</th><th scope="col" class="wrap">What this page can read</th></tr></thead>
           <tbody>
@@ -67,3 +67,16 @@
     <div class="body"><p class="hint" data-otlp>OpenTelemetry export is configured on the host with <code>ENTROPY_OTLP_ENDPOINT</code>. The controller reports neither the endpoint nor whether it is set: <code>POST /api/otlp/export</code> answers "OTLP export is not configured" only when a span is sent, and this page sends none.</p></div>
   </section>
 </div>
+
+<style>
+  /* CC-9: at 1024 px the Control Center nav leaves too little room for three columns. Stack each row as a card when the panel, not
+     the window, is narrow, so the "What this page can read" column is never cut off. */
+  .rt-wrap { container-type: inline-size; }
+  @container (max-width: 640px) {
+    .rt-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+    .rt-table, .rt-table tbody, .rt-table tr, .rt-table td, .rt-table th[scope='row'] { display: block; width: 100%; }
+    .rt-table tr { padding: 10px var(--s-3); border-bottom: 1px solid var(--line); }
+    .rt-table td, .rt-table th[scope='row'] { white-space: normal; border: none; padding: 3px 0; text-align: left; max-width: none; min-width: 0; }
+    .rt-table td[data-label]::before, .rt-table th[scope='row'][data-label]::before { content: attr(data-label); display: block; font-size: var(--fs-xs); color: var(--muted); font-weight: 400; }
+  }
+</style>

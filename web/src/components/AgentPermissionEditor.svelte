@@ -120,7 +120,7 @@
 {:else}
   {#if savedFlag === 'unsaved'}
     <div class="note warn" role="status" data-saved-state="unsaved"><b>No saved policy for {agent}: deny-all default.</b> Nothing was ever saved for this agent, so the controller denies every tool. That is the default, not a choice someone made.
-      {#if !readOnly}<div class="cluster" style="margin-top:var(--s-2)"><button type="button" class="btn small primary" onclick={() => defSel?.focus()} data-create-policy>Create a policy</button><span class="faint xs">Choose a default and add rules below, then press Create policy.</span></div>{/if}</div>
+      {#if !readOnly}<p class="xs" style="margin-top:var(--s-2)">To save one, choose a default and add rules below, then press Create policy. <button type="button" class="link" onclick={() => defSel?.focus()} data-create-policy>Go to the policy form</button></p>{/if}</div>
   {:else if savedFlag === 'saved'}
     <p class="note info" role="status" data-saved-state="saved"><b>Saved policy.</b> A policy was saved for {agent}{saved?.default === 'deny' && !saved?.rules.length ? ', and it deliberately denies everything' : ''}.</p>
   {:else if savedErr}<p class="note warn" role="status" data-saved-state="unknown">Whether a policy was saved for {agent} could not be read ({savedErr}), so the page does not say which it is.</p>{/if}

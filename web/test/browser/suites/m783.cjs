@@ -99,7 +99,7 @@ module.exports = suite('m783', [
   {name: 'm783 project plan mode and the explicit card override save independently', needs: ['cards'], fn: async t => {
     const {card, calls} = await mock(t, 'admin');
     await t.open({view: 'settings'});
-    await t.page.getByRole('button', {name: 'Publication policy', exact: true}).click();
+    await t.page.getByRole('button', {name: 'Project workflow', exact: true}).click();
     const region = t.page.getByRole('region', {name: 'Plan mode', exact: true});
     await region.getByRole('checkbox', {name: 'Require a plan before changes'}).check();
     await region.getByRole('button', {name: 'Save plan mode'}).click();

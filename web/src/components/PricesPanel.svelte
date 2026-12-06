@@ -9,7 +9,7 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import {api, put, post, del, enc} from '../lib/api.js';
   import {ui, need, submit} from '../lib/store.svelte.js';
-  import {relTime} from '../lib/format.js';
+  import {relTime, clock} from '../lib/format.js';
   import {CAPABILITIES, discoveredModels, markedKeys, marker, isMarker} from '../lib/capabilities.js';
   import {PRICE_FIELDS, emptyOverride, overrideProblem, overrideBody, overrideForm, lookupText, fmtPrice, fmtInt} from '../lib/stats.js';
   let {providers = null, providersError = '', byModel = [], prefill = null, onchanged} = $props();
@@ -96,8 +96,8 @@
     {:else if !pricing}<p class="hint">Loading prices...</p>
     {:else}
       <dl class="kv small-kv" data-prices-status>
-        <dt>models.dev</dt><dd>{pricing.fetched_at ? `fetched ${relTime(pricing.fetched_at, ui.now)} (${pricing.fetched_at})` : 'never fetched'}</dd>
-        <dt>Known</dt><dd>{fmtInt(pricing.models_known)} models from {fmtInt(pricing.providers_known)} providers</dd>
+        <dt>models.dev</dt><dd>{#if pricing.fetched_at}fetched <time datetime={pricing.fetched_at} title={pricing.fetched_at}>{relTime(pricing.fetched_at, ui.now)}</time> <span class="faint">({clock(pricing.fetched_at)})</span>{:else}never fetched{/if}</dd>
+        <dt>Known</dt><dd>{fmtInt(pricing.models_known)} {pricing.models_known === 1 ? 'model' : 'models'} from {fmtInt(pricing.providers_known)} {pricing.providers_known === 1 ? 'provider' : 'providers'}</dd>
         {#if pricing.last_error}<dt>Last error</dt><dd><span class="bad-t wrap-any" data-prices-error>{pricing.last_error}</span></dd>{/if}
       </dl>
       {#if refreshMsg}<p class="note ok slim" role="status">{refreshMsg}</p>{/if}

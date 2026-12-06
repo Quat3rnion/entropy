@@ -50,7 +50,8 @@ module.exports = suite('concurrency', [
     assert.equal(await g.locator('[data-conc-live]').count(), 0, 'counters shown without a cap'); assert.ok(await g.locator('[data-conc-clear]').isDisabled());
     const o = conc(t, OAI.id); assert.equal(await o.locator('[data-conc-input]').inputValue(), '2'); assert.match(await o.locator('[data-conc-counters]').innerText(), /1 of 2 in flight, 3 waiting/);
     assert.match(await g.locator('[data-conc-about]').textContent(), /bounds the chat and scheduled-prompt requests[\s\S]*same time[\s\S]*card runs do not check the cap[\s\S]*chat fails fast with "Model busy"[\s\S]*scheduled prompt is queued[\s\S]*0 pauses chat and scheduled prompts[\s\S]*empty field means no limit/);
-    const w = g.locator('[data-conc-warn]'); assert.match(await w.innerText(), /low cap makes chat answer "Model busy"/); assert.ok(await w.evaluate(e => e.classList.contains('warn') && !e.classList.contains('bad')), 'the warning is not warning-toned');
+    assert.equal(await g.locator('[data-conc-warn]').count(), 0, 'CC-17: the low-cap warning shows without a cap');
+    const w = o.locator('[data-conc-warn]'); assert.match(await w.innerText(), /low cap makes chat answer "Model busy"/); assert.ok(await w.evaluate(e => e.classList.contains('warn') && !e.classList.contains('bad')), 'the warning is not warning-toned');
     const order = await card(t, GEM.id).evaluate(e => { const c = e.querySelector('[data-caps]'), n = e.querySelector('[data-conc]'); return c && n ? !!(c.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING) : 'missing'; }); assert.equal(order, true, 'Concurrency is not under Capabilities');
     await noOverflow(t); await o.scrollIntoViewIfNeeded(); await t.shot(`conc-cards-${t.vpName}.png`);
   }},

@@ -10,7 +10,9 @@
   import {ui, submit, refreshAgents, projectLabel} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId} from '../lib/format.js';
-  import {permissionAgents} from '../lib/orchestrator.js';
+  import {permissionAgents, PERMISSION_FIELDS} from '../lib/orchestrator.js';
+  // CC-11: the pending list carries no argument preview. Say so, and point to the resources when the controller sent them.
+  const hasResources = r => !isAgentChange(r.tool) && (r.resources ?? []).some(x => PERMISSION_FIELDS.some(f => x[f]));
   let agent = $state(''), editor = $state(), dirty = $state(false);
   let pending = $state(null), pendErr = $state(''), decideErr = $state(''), filter = $state('all');
   const choices = $derived(permissionAgents({orchestrator: ui.agentsGlobal?.name ?? 'orchestrator', agents: ui.agents ?? []}));
@@ -62,6 +64,8 @@
                 <time class="faint xs" datetime={r.created_at} title={clock(r.created_at)}>{relTime(r.created_at, ui.now)}</time></div>
               <dl class="kv small-kv">
                 {#if r.project}<dt>Project</dt><dd>{projectLabel(r.project)}</dd>{/if}
+                {#if r.session}<dt>Session</dt><dd><code class="faint" title={r.session}>{shortId(r.session)}</code></dd>{/if}
+                <dt>Arguments</dt><dd data-approval-args>{#if hasResources(r)}The resources below come from the arguments. {/if}<span class="muted">The controller does not send the arguments, only their hash.</span></dd>
                 <dt>Arguments hash</dt><dd><code class="wrap-any">{r.arguments_hash || 'none'}</code></dd><dt>Request</dt><dd><code class="faint">{shortId(r.id)}</code></dd>
               </dl>
               {#snippet actions(reviewedHash)}

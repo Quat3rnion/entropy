@@ -40,7 +40,7 @@
   const GROUPS = [
     ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['updates', 'Updates'], ['security', 'Security'], ['auth', 'Access'], ['notifications', 'Notifications'], ['messaging', 'Messaging'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers'], ['plugins', 'Plugins']]],
     ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Agents are global, and a project can override one by name.', [['providers', 'Providers'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
-    ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Publication policy'], ['forge-activity', 'Forge activity'], ['environments', 'Environments'], ['spending', 'Spending limits'], ['profiles', 'Profiles'], ['schedules', 'Schedules']]],
+    ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Project workflow'], ['forge-activity', 'Forge activity'], ['environments', 'Environments'], ['spending', 'Spending limits'], ['profiles', 'Profiles'], ['schedules', 'Schedules']]],
     ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
   ];
   // Sections whose changes need the admin role while sign-in is on (lib/auth.js mirrors the controller's table).
@@ -104,7 +104,7 @@
             <dt>Round trip</dt><dd>{ui.health?.ms != null ? `${ui.health.ms} ms` : 'not measured'} <span class="faint">measured by this browser</span></dd>
             <dt>Checked</dt><dd>{ui.health?.at ? relTime(new Date(ui.health.at).toISOString(), ui.now) : 'not yet'}</dd>
             <dt>Board refreshed</dt><dd>{ui.loadedAt ? relTime(new Date(ui.loadedAt).toISOString(), ui.now) : 'not yet'}</dd>
-            <dt>Polling</dt><dd>Every 5 seconds while the tab is visible. No push stream is used.</dd>
+            <dt>Polling</dt><dd>The board polls every 5 seconds while the tab is visible. Chat and live card runs read a stream.</dd>
             <dt>Thresholds</dt><dd>Round trip: amber from {THRESHOLDS.latencyMs[0]} ms, red from {THRESHOLDS.latencyMs[1]} ms. Board age: amber from {THRESHOLDS.boardAgeS[0]} s, red from {THRESHOLDS.boardAgeS[1]} s. These are interface thresholds, not controller policy.</dd>
           </dl>
         </div>
@@ -133,7 +133,7 @@
           <p class="muted">This page masks secrets before display.<InfoNote topic="the redaction policy" data-redaction-note>Before display, this page masks secrets in event details, raw event JSON, transcripts, trace events and extension configuration. It is a display filter in the browser. It does not replace redaction in the controller.</InfoNote></p>
           <ul class="plain stack tight">
             <li class="note">A field whose name contains key, token, secret, passw, authorization, credential or cookie shows <code>[redacted]</code>.</li>
-            {#each REDACTION_RULES as r (r.id)}<li class="note">{r.label}.</li>{/each}
+            {#each REDACTION_RULES as r (r.id)}<li class="note">{r.label[0].toUpperCase() + r.label.slice(1)}.</li>{/each}
           </ul>
           <label class="field"><span>Try the filter (text stays in this page)</span><textarea rows="2" bind:value={probeText}></textarea></label>
           <pre class="block" aria-label="Redacted result">{redactText(probeText)}</pre>
@@ -305,8 +305,8 @@
             </div>
           {/if}
           <p class="hint">Saved in this browser.<InfoNote topic="display settings">Every theme uses the same geometry. The choices are saved in this browser.</InfoNote></p>
-          <label class="field narrow"><span>Reviewer name</span><input bind:value={ui.reviewer} autocomplete="off" maxlength="120" data-reviewer></label>
-          <p class="hint">A label kept in this browser.<InfoNote topic="the reviewer name" data-reviewer-hint>Used when you approve a plan or request changes in Knowledge, and shared with that view. It is kept only in this browser (local storage), not on the controller, and it is a label, not a sign-in.</InfoNote></p>
+          <label class="field narrow"><span>Reviewer name</span><input bind:value={ui.reviewer} autocomplete="off" maxlength="120" data-reviewer aria-describedby="reviewer-hint"></label>
+          <p class="hint" id="reviewer-hint">A label kept in this browser.<InfoNote topic="the reviewer name" data-reviewer-hint>Used when you approve a plan or request changes in Knowledge, and shared with that view. It is kept only in this browser (local storage), not on the controller, and it is a label, not a sign-in.</InfoNote></p>
         </div>
       </section>
       <ThemeSettings part="custom" />

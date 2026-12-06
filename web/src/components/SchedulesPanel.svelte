@@ -107,7 +107,7 @@
               {/if}
               <div class="cluster row-acts">
                 <ConfirmButton small danger={false} label="Run now" confirmLabel="Confirm: run it now" disabled={ui.busy || !!adminNeed} onconfirm={() => runNow(s)} />
-                <button class="btn small" disabled={ui.busy} onclick={() => enable(s, !s.enabled)} aria-label="{s.enabled ? 'Disable' : 'Enable'} the schedule for {short(s)}">{s.enabled ? 'Disable' : 'Enable'}</button>
+                <button class="btn small" disabled={ui.busy || !!need('POST', `/schedules/${enc(s.id)}/enable`)} onclick={() => enable(s, !s.enabled)} aria-label="{s.enabled ? 'Disable' : 'Enable'} the schedule for {short(s)}">{s.enabled ? 'Disable' : 'Enable'}</button>
                 <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(s)} />
               </div>
             </li>

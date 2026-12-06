@@ -1,7 +1,8 @@
 <script>
   // Capabilities of one provider: the "capability:<key>" markers in its models list (PUT /api/providers/:id with the whole record).
   // A marking is a credential grant: any agent may then call the capability tool, and the call runs with THIS provider's credential.
-  import {ui, submit} from '../lib/store.svelte.js';
+  import {ui, submit, need} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
   import {put, enc} from '../lib/api.js';
   import {supportedCaps, markedKeys, capabilityPayload, sameKeys, capabilityEffect, CAPABILITIES, capProtocol} from '../lib/capabilities.js';
   import {protocolLabel} from '../lib/routing.js';
@@ -14,6 +15,7 @@
   const dirty = $derived(!sameKeys(keys, saved));
   const effect = $derived(capabilityEffect(provider, saved, auth));
   const unsupported = $derived(CAPABILITIES.filter(c => !supported.some(s => s.key === c.key)));
+  const putNeed = $derived(need('PUT', `/providers/${enc(provider.id)}`));
   const toggle = k => { keys = keys.includes(k) ? keys.filter(x => x !== k) : [...keys, k]; };
   async function save() {
     err = '';
@@ -34,6 +36,6 @@
   <p class="xs" data-caps-effect>{#if !effect.tools.length}No capability is marked: agents cannot use this provider for search or images.
     {:else if effect.live}Agents can call {#each effect.tools as t, i (t)}<code>{t}</code>{i < effect.tools.length - 1 ? ', ' : ''}{/each} with this provider now.
     {:else}Marked for {#each effect.tools as t, i (t)}<code>{t}</code>{i < effect.tools.length - 1 ? ', ' : ''}{/each}, but agents cannot use it yet: {effect.blockers.join(', ')}.{/if}</p>
-  <div class="cluster"><button type="button" class="btn small" disabled={ui.busy || !dirty} onclick={save} data-caps-save>Save capabilities</button>{#if dirty}<span class="faint xs">Unsaved changes</span>{/if}</div>
+  <div class="cluster"><button type="button" class="btn small" disabled={ui.busy || !dirty || !!putNeed} onclick={save} data-caps-save>Save capabilities</button><RoleNeed need={putNeed} what="saving capabilities" />{#if dirty}<span class="faint xs">Unsaved changes</span>{/if}</div>
   {#if err}<p class="note bad" role="alert" data-caps-error>{err}</p>{/if}
 </fieldset>

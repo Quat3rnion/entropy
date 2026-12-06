@@ -77,7 +77,7 @@ async function inspect(t, card) {
 
 async function settings(t) {
   await t.open({view: 'settings'});
-  await t.page.getByRole('button', {name: 'Publication policy', exact: true}).click();
+  await t.page.getByRole('button', {name: 'Project workflow', exact: true}).click();
   return t.page.getByRole('region', {name: 'Publication policy', exact: true});
 }
 

@@ -16,10 +16,12 @@ module.exports = suite('ids', [
     for (const v of VIEWS) { await t.go(v); await t.page.waitForTimeout(250); await add(v); }
     await t.go('sessions'); for (const id of ['traces', 'runs', 'broadcast', 'sessions']) { await t.page.locator('#st-' + id).click(); await t.page.waitForTimeout(150); await add('sessions/' + id); }
     await t.go('knowledge'); for (const id of ['notes', 'todos', 'plans', 'artifacts']) { await t.page.locator('#kn-' + id).click(); await t.page.waitForTimeout(150); await add('knowledge/' + id); }
-    await t.go('settings'); for (const s of ['Health', 'Security', 'Project location', 'Publication policy', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Display', 'Access', 'Schedules', 'Notifications', 'Runtime']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(100); await add('settings/' + s); }
+    await t.go('settings'); for (const s of ['Health', 'Security', 'Project location', 'Project workflow', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Display', 'Access', 'Schedules', 'Notifications', 'Runtime']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(100); await add('settings/' + s); }
     await t.go('board'); await t.openCreateForm(); for (const m of ['Create empty project', 'Enroll existing checkout', 'Clone from SSH remote']) { await t.createForm().getByRole('button', {name: m}).click(); await add('rail/' + m); }
     const unl = [...seen].filter(x => /\(unlabelled\)/.test(x)); assert.deepEqual(unl, [], 'unlabelled text fields');
-    const bad = [...seen].filter(x => ID_WORDS.test(x.split(': ').slice(1).join(': '))); assert.deepEqual(bad, [], 'id-like text fields');
+    // A plugin setting that names a host environment variable (such as "API key environment variable") is a name, not an ID.
+    const bad = [...seen].filter(x => { const l = x.split(': ').slice(1).join(': '); return ID_WORDS.test(l) && !/environment variable \[text\]$/i.test(l); });
+    assert.deepEqual(bad, [], 'id-like text fields');
     assert.equal(await t.page.getByText(/Open (an existing project )?by (project )?ID/i).count(), 0);
     assert.equal(await t.page.locator('input[type=password]').count(), 0);
     console.log(`#   ${seen.size} distinct free-text fields checked`);

@@ -20,6 +20,13 @@ export function needOf(auth, method, path, {signedIn = false} = {}) {
   });
   return hint?.allowed ? '' : (hint?.required ?? 'unknown');
 }
+// What blocks an action, by the controller's rule (server.rs authorize_route): with sign-in off, an ordinary route is open to everyone,
+// and a route marked signed_in still needs a session and the role. Returns '', 'sign-in', a role name, or 'unknown'.
+export function blockOf(auth, method, path, {signedIn = false} = {}) {
+  if (!auth?.required && !signedIn) return '';
+  if (!auth?.principal) return 'sign-in';
+  return needOf(auth, method, path, {signedIn});
+}
 export const needText = need => need === 'unknown' ? 'The controller did not report access for this action.' : need ? `Needs the ${need} role` : '';
 
 // ---- gate state ----
@@ -69,6 +76,7 @@ export function signInProblem(f) {
 export function setupProblem(f) {
   if (!String(f?.name ?? '').trim()) return 'Enter the owner name.';
   if (!f?.password) return 'Enter a password.';
+  if (!f.confirm) return 'Repeat the password.';
   if (f.password !== f.confirm) return 'The two passwords differ.';
   return '';
 }

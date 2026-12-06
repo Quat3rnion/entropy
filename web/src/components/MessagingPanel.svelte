@@ -107,13 +107,19 @@
             disabled={disabled} onconfirm={() => write(async () => { await del(path); pair = null; }, 'Platform disconnected. Pair again when you reconnect.')} />
         {/snippet}
         {#if !active.config || active.state === 'reconnect_required'}
-          <div class="cluster">
-            <Combo label="Messaging project" bind:value={project} options={projects} placeholder="Search projects"
-              loading={ui.projects === null && !ui.projectsError} error={ui.projectsError} empty="Create a project first." />
-            <button class="btn primary" disabled={disabled || !projects.some(row => row.value === project) || !active.credentials?.length || active.credentials.some(field => field.stored !== true)}
-              onclick={() => write(() => put(path, {project_id: project}), 'Connection requested.')}>Connect</button>
-            {#if active.config}{@render disconnect()}{/if}
+          {@const connectBlock = !projects.some(row => row.value === project) ? 'Choose the messaging project.'
+            : !active.credentials?.length ? 'The controller did not report the credentials of this platform.'
+            : active.credentials.some(field => field.stored !== true) ? 'Store every credential above first.' : ''}
+          <div class="connect-row">
+            <div class="connect-project"><Combo label="Messaging project" bind:value={project} options={projects} placeholder="Search projects"
+              loading={ui.projects === null && !ui.projectsError} error={ui.projectsError} empty="Create a project first." /></div>
+            <div class="cluster connect-acts">
+              <button class="btn primary" disabled={disabled || !!connectBlock} aria-describedby={connectBlock ? `connect-why-${tab}` : undefined}
+                onclick={() => write(() => put(path, {project_id: project}), 'Connection requested.')}>Connect</button>
+              {#if active.config}{@render disconnect()}{/if}
+            </div>
           </div>
+          {#if connectBlock}<p class="hint" id="connect-why-{tab}" data-connect-why>Not ready: {connectBlock}</p>{/if}
         {:else}
           <div class="cluster">
             <p class="hint wrap-any">Project: {projects.find(row => row.value === active.config.project_id)?.label ?? 'Unavailable'}</p>
@@ -176,3 +182,10 @@
     {/if}
   </div>
 </section>
+
+<style>
+  /* CC-16: the project search takes the free width, and Connect sits on the field's baseline, not between label and field. */
+  .connect-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s-2) var(--s-3); }
+  .connect-project { flex: 1 1 18rem; min-width: 0; }
+  .connect-acts { flex: 0 0 auto; }
+</style>

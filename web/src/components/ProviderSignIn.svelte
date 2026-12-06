@@ -14,6 +14,7 @@
   let error = $state(''), notice = $state(''), busy = $state(false);
   let choice = $state(''), name = $state(''), resource = $state(''), project = $state('');
   let client = $state(''), secret = $state(''), tenant = $state(''), callback = $state('');
+  let unknownPreset = $state('');
   let attempt = $state(null), pasted = $state(''), retry = $state(null), closeButton = $state();
   const route = '/providers/oauth';
   const callbackPath = '/api/providers/oauth/callback';
@@ -70,7 +71,7 @@
     return () => { cancelled = true; clearTimeout(timer); };
   });
   function choose(id) {
-    choice = id; name = presets?.find(p => p.id === id)?.name ?? '';
+    choice = id; name = presets?.find(p => p.id === id)?.name ?? ''; unknownPreset = '';
     resource = ''; project = ''; client = ''; secret = ''; tenant = ''; retry = null;
     callback = defaultCallback();
     error = ''; notice = ''; attempt = null; pasted = '';
@@ -124,9 +125,16 @@
     choose(id); show();
   }
   export async function again(p) {
-    const id = p.auth?.preset ?? 'gemini-cli';
+    // A legacy Antigravity record has no preset field; the controller maps it to the antigravity preset. Never guess another vendor (CC-8).
+    const id = p.auth?.preset || (p.auth?.type === 'antigravity' ? 'antigravity' : '');
     open = true;
     if (!presets) await load();
+    if (!id || (presets && !presets.some(x => x.id === id))) {
+      choose(''); retry = p; name = p.name; show();
+      unknownPreset = id ? `The controller lists no sign-in preset named ${id} for ${p.name}. Sign-in cannot start again from this page.`
+        : `The controller did not report the sign-in preset of ${p.name}, so this page cannot start its sign-in again. Remove the provider and add it again, or update the controller.`;
+      return;
+    }
     choose(id); retry = p; name = p.name; show();
   }
   async function copy(text, what) {
@@ -141,6 +149,7 @@
     <button type="button" bind:this={closeButton} class="btn small ghost" onclick={() => { open = false; attempt = null; retry = null; document.querySelector('[data-add-provider]')?.focus(); }}>Close</button>
   </header>
   <div class="body stack">
+    {#if unknownPreset}<p class="note bad" role="alert" data-unknown-preset>{unknownPreset}</p>{/if}
     {#if denied}<p class="hint">Sign in to Entropy as an operator to manage provider sign-in. If panel sign-in is off, turn it on in Control Center, Access.</p>{/if}
     {#if error}{@const pe = plainError(error)}<div class="note bad" role="alert"><p>{pe.text}</p><div class="cluster">{#if !presets}<button class="btn small" onclick={load}>Retry</button>{/if}<ErrorDetails detail={pe.detail} /></div></div>{/if}
     {#if notice}<p class="note" class:ok={attempt?.status === 'complete'} role="status">{notice}</p>{/if}

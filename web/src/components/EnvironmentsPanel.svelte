@@ -16,7 +16,15 @@
   const problem = $derived(environmentProblem(form));
   let rows = $state(null), refs = $state([]), edit = $state(null), form = $state(environmentForm());
   let error = $state(''), refError = $state(''), missing = $state(false), writeError = $state('');
-  let read = 0;
+  let read = 0, touched = $state(false);
+  // CC-15: show the image size in decimal units, as Docker does (1 MB = 1,000,000 bytes).
+  const UNITS = ['byte', 'kilobyte', 'megabyte', 'gigabyte', 'terabyte'];
+  function imageSize(n) {
+    let v = Number(n), i = 0;
+    while (v >= 1000 && i < UNITS.length - 1) { v /= 1000; i++; }
+    return new Intl.NumberFormat(undefined, {style: 'unit', unit: UNITS[i], unitDisplay: 'short', maximumFractionDigits: i ? 1 : 0}).format(v);
+  }
+  const editing = $derived(edit ? rows?.find(row => row.id === edit) : null);
 
   async function load(endpoint) {
     const token = ++read;
@@ -37,7 +45,8 @@
   function open(row) {
     edit = row?.id ?? '';
     form = environmentForm(row);
-    writeError = '';
+    writeError = ''; touched = false;
+    setTimeout(() => document.getElementById('env-form-h')?.focus(), 0);
   }
   async function save(event) {
     event.preventDefault();
@@ -81,7 +90,7 @@
             <dl class="kv">
               <dt>Source</dt><dd><code>{row.image ?? row.dockerfile}</code></dd>
               <dt>Last used</dt><dd>{row.last_used ? relTime(row.last_used) : 'Never'}</dd>
-              <dt>Image size</dt><dd>{row.build?.size == null ? 'Not available' : `${row.build.size.toLocaleString()} B`}</dd>
+              <dt>Image size</dt><dd data-image-size title={row.build?.size == null ? undefined : `${row.build.size.toLocaleString()} bytes`}>{row.build?.size == null ? 'Not available' : imageSize(row.build.size)}</dd>
             </dl>
             {#if row.build}
               <details><summary>Setup log</summary>
@@ -96,9 +105,10 @@
             </div>
           </div>
         {/each}
-        <div class="cluster"><button class="btn" disabled={disabled} onclick={() => open()}>Create environment</button><RoleNeed need={role} what="managing environments" /></div>
+        {#if edit === null}<div class="cluster"><button class="btn" disabled={disabled} onclick={() => open()}>Create environment</button><RoleNeed need={role} what="managing environments" /></div>{/if}
         {#if edit !== null}
-          <form class="form" onsubmit={save}>
+          <form class="form item-card env-form" onsubmit={save} oninput={() => (touched = true)} aria-labelledby="env-form-h" data-env-form>
+            <h3 id="env-form-h" tabindex="-1">{edit ? `Edit ${editing?.name ?? 'environment'}` : 'Create environment'}</h3>
             <label class="field"><span>Environment name</span><input bind:value={form.name} maxlength="100" {disabled} /></label>
             <label class="field"><span>Base source</span>
               <select bind:value={form.source} {disabled}><option value="image">Base image</option><option value="dockerfile">Repository Dockerfile</option></select>
@@ -141,7 +151,7 @@
               {/each}
               <div><button type="button" class="btn small" disabled={disabled || !refs.length} onclick={() => form.secrets.push({name:'', ref:''})}>Add secret reference</button></div>
             </fieldset>
-            {#if problem}<p class="hint bad-t" data-problem>{problem}</p>{/if}
+            {#if problem}<p class="hint" class:bad-t={touched} data-problem>{touched ? problem : `Not ready: ${problem}`}</p>{/if}
             <div class="cluster">
               <button class="btn primary" disabled={disabled || !!problem}>Save environment</button>
               <button type="button" class="btn" disabled={ui.busy} onclick={() => { edit = null; writeError = ''; }}>Cancel</button>
@@ -161,3 +171,8 @@
     </section>
   {/if}
 {/if}
+
+<style>
+  .env-form h3:focus { outline: none; }
+  .env-form h3:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>

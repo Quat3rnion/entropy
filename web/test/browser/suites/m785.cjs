@@ -85,7 +85,7 @@ module.exports = suite('m785', [
         return json(r, settings);
       }, {url: `**/api/projects/${t.data.projectId}/settings`});
       await t.open({view: 'settings'});
-      await t.page.getByRole('button', {name: 'Publication policy', exact: true}).click();
+      await t.page.getByRole('button', {name: 'Project workflow', exact: true}).click();
       const region = t.page.getByRole('region', {name: 'Repository map', exact: true});
       const budget = region.getByRole('spinbutton', {name: 'Estimated tokens'});
       const save = region.getByRole('button', {name: 'Save map budget'});

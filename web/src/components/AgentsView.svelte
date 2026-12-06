@@ -14,11 +14,16 @@
   import {phaseKey, targetLabel} from '../lib/phaseModels.js';
   import {ui, submit, need, refreshAgents, projectRows, projectLabel, goTo} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
-  const adminNeed = $derived(need('POST', '/agents'));
+  import {blockOf} from '../lib/auth.js';
+  const deleteNeed = name => need('DELETE', `/agents/${enc(name)}`);
   const globalCreatePath = '/agents/definitions/global/create';
   const projectAgentsPath = id => `/projects/${enc(id)}/agents`;
   const projectCreatePath = id => `${projectAgentsPath(id)}/create`;
-  const createNeed = path => ui.auth?.principal ? need('POST', path, {signedIn: true}) : 'operator';
+  // Create and edit routes are signed_in: the controller wants a session and the role even while panel sign-in is off.
+  // blockOf returns 'sign-in' when nobody is signed in; the role for that message comes from the controller's route table.
+  const createNeed = path => blockOf(ui.auth, 'POST', path, {signedIn: true});
+  const editBlock = (scope, project) => blockOf(ui.auth, 'PATCH', scope === 'project' ? projectAgentsPath(project) : '/agents/definitions', {signedIn: true});
+  const editRole = scope => (scope === 'project' ? 'operator' : 'admin');
   const globalCreateNeed = $derived(createNeed(globalCreatePath));
   const projectCreateNeed = $derived(createNeed(projectCreatePath(pid)));
   const saveOrchNeed = $derived(need('PUT', '/agents/global'));
@@ -33,9 +38,10 @@
   let ed = $state(null), a = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: []}), saveError = $state('');
   let policyDirty = $state(false);
   const editPath = form => form.scope === 'project' ? projectAgentsPath(form.project) : '/agents/definitions';
-  const formNeed = $derived(ed?.name
-    ? ui.auth?.principal ? need('PATCH', editPath(ed), {signedIn: true}) : ed.scope === 'project' ? 'operator' : 'admin'
+  const formNeed = $derived(ed?.name ? editBlock(ed.scope, ed.project)
     : ed?.scope === 'project' ? createNeed(projectCreatePath(ed.project)) : globalCreateNeed);
+  // CC-6: an agent that this principal cannot save opens read-only, and its card says View, not Edit.
+  const viewOnly = $derived(!!ed?.name && !!formNeed);
   let phaseProfile = $state(null), planner = $state(null), editor = $state(null), phaseError = $state('');
   const phaseDirty = $derived(phaseKey(planner) !== phaseKey(phaseProfile?.planner_model) || phaseKey(editor) !== phaseKey(phaseProfile?.editor_model));
   let oPending = $state([]), aPending = $state([]);
@@ -137,12 +143,15 @@
       <p class="small wrap-any">Planner: {targetLabel(d.planner_model) || 'not set'} · Editor: {targetLabel(d.editor_model) || 'not set'}</p>
     {/if}
     {#if kind !== 'inherited'}
+      {@const block = editBlock(scope, pid)}{@const delNeed = deleteNeed(d.name)}
       <div class="cluster" style="margin-top:var(--s-2)">
-        <button class="btn small" disabled={ui.busy} onclick={() => open(scope, d)} aria-label="Edit {scope} agent {d.name}">Edit</button>
+        <button class="btn small" disabled={ui.busy} onclick={() => open(scope, d)} aria-label="{block ? 'View' : 'Edit'} {scope} agent {d.name}" data-agent-open={block ? 'view' : 'edit'}>{block ? 'View' : 'Edit'}</button>
         <button class="btn small" disabled={ui.busy || !!phaseNeed} onclick={() => openPhase(d)} aria-label="Set phase models for {scope} agent {d.name}">Phase models</button>
         <RoleNeed need={phaseNeed} what="changing phase models" />
-        <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(d, scope)} />
+        <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!delNeed} onconfirm={() => remove(d, scope)} />
+        <RoleNeed need={delNeed} what="deleting this agent" />
       </div>
+      {#if block}<p class="hint xs" data-agent-readonly>{block === 'sign-in' ? `Read-only: editing needs a signed-in ${editRole(scope) === 'admin' ? 'Admin' : 'Operator'} or higher.` : block === 'unknown' ? 'Read-only: the controller did not report access for editing.' : `Read-only: editing needs the ${block} role.`}</p>{/if}
       {#if kind === 'override'}<p class="hint">Deleting this override makes the global agent apply again in this project.</p>{/if}
     {:else}<p class="hint">Defined globally. Edit it under Global agents.</p>{/if}
   </li>
@@ -182,7 +191,7 @@
     <header><h2 id="ag-h">Global agents {#if globals}<span class="count">{globals.length}</span>{/if}</h2>
       <button class="btn small primary" disabled={ui.busy || !!globalCreateNeed} onclick={() => open('global')}>Add global agent</button></header>
     <div class="body">
-      {#if !ui.auth?.principal}<p class="hint">Sign in as an Operator or higher in Control Center, Access to create a global agent.</p>{:else}<RoleNeed need={globalCreateNeed} what="creating a global agent" />{/if}
+      {#if globalCreateNeed === 'sign-in'}<p data-signin-hint><RoleNeed need="sign-in" role="operator" what="creating a global agent" /></p>{:else}<RoleNeed need={globalCreateNeed} what="creating a global agent" />{/if}
       <p class="hint">Global agents are inherited by every project.</p>
       {#if globalErr}<p class="note bad" role="alert">{globalErr.includes('(404)') ? 'This controller has no global agent endpoint (HTTP 404). ' : 'Global agents could not be read. '}{globalErr}</p>
       {:else if !globals}<p class="hint">Loading...</p>
@@ -195,7 +204,7 @@
     <header><h2 id="ap-h">Project agents</h2>
       <button class="btn small primary" disabled={ui.busy || !pid || !!projectCreateNeed} onclick={() => open('project')}>Add project agent</button></header>
     <div class="body">
-      {#if !ui.auth?.principal}<p class="hint">Sign in as an Operator or higher in Control Center, Access to create a project agent.</p>{:else if pid}<RoleNeed need={projectCreateNeed} what="creating a project agent" />{/if}
+      {#if projectCreateNeed === 'sign-in'}<p data-signin-hint><RoleNeed need="sign-in" role="operator" what="creating a project agent" /></p>{:else if pid}<RoleNeed need={projectCreateNeed} what="creating a project agent" />{/if}
       <Combo label="Project" bind:value={pid} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError} error={ui.projectsError && !rows.length ? ui.projectsError : ''}
         empty="The controller has no projects. Create one on the Projects page." placeholder="Search projects" />
       {#if !pid}<p class="hint">Choose a project to see its agents.</p>
@@ -233,27 +242,27 @@
     </Dialog>
   {/if}
   {#if ed}
-    <Dialog title="{ed.name ? 'Edit' : 'Add'} {ed.scope} agent{ed.name ? ` ${ed.name}` : ''}" variant="agent-editor" onclose={dismiss}>
+    <Dialog title="{ed.name ? (viewOnly ? 'View' : 'Edit') : 'Add'} {ed.scope} agent{ed.name ? ` ${ed.name}` : ''}" variant="agent-editor" onclose={dismiss}>
       <div class="agent-editor-form">
         <div class="agent-editor-fields">
           <form id="agent-definition" class="agent-editor-sections" oninput={() => (saveError = '')} onsubmit={e => { e.preventDefault(); if (!formProblem && !nameClash && !projClash) save(); }} aria-label="Agent definition" aria-busy={ui.busy}>
-            <fieldset class="form" disabled={ui.busy}>
+            <fieldset class="form" disabled={ui.busy || viewOnly}>
               <legend>Identity &amp; instructions</legend>
               <p class="hint">{ed.scope === 'global' ? 'Inherited by every project unless the project overrides it.' : `Defined in ${projectLabel(ed.project)}.`}</p>
               <div class="form tight">
-                <label class="field"><span>Name (case-sensitive)</span><input data-autofocus bind:value={a.name} maxlength={ed.name ? undefined : 96} required readonly={!!ed.name} aria-readonly={ed.name ? 'true' : undefined} autocomplete="off" spellcheck="false" aria-describedby={ed.name ? undefined : 'agent-name-hint'}></label>
+                <label class="field"><span>Name (case-sensitive)</span><input data-autofocus={ed.name ? undefined : true} bind:value={a.name} maxlength={ed.name ? undefined : 96} required readonly={!!ed.name} aria-readonly={ed.name ? 'true' : undefined} autocomplete="off" spellcheck="false" aria-describedby={ed.name ? undefined : 'agent-name-hint'}></label>
                 {#if !ed.name}<p class="hint" id="agent-name-hint" class:bad-t={nameClash || projClash}>{nameClash ? 'A global agent with this name exists. Choose a different name.' : projClash ? 'This project already has an agent with this name. Choose a different name.' : 'Choose a new name. It cannot match another agent in any project or the global list.'}</p>{/if}
               </div>
               <div class="split">
-                <label class="field"><span>SOUL.md</span><textarea rows="5" bind:value={a.soul_md}></textarea></label>
+                <label class="field"><span>SOUL.md</span><textarea rows="5" bind:value={a.soul_md} data-autofocus={ed.name && !viewOnly ? true : undefined}></textarea></label>
                 <label class="field"><span>System prompt (required)</span><textarea rows="5" bind:value={a.system_prompt} required></textarea></label>
               </div>
             </fieldset>
-            <fieldset class="form" disabled={ui.busy}>
+            <fieldset class="form" disabled={ui.busy || viewOnly}>
               <legend>Model</legend>
               <AgentModelField label="Agent model" bind:value={a.model} {providers} error={provErr} onretry={loadProviders} onproviders={openProviders} />
             </fieldset>
-            <fieldset class="form" disabled={ui.busy}>
+            <fieldset class="form" disabled={ui.busy || viewOnly}>
               <legend>Tool permissions</legend>
               <p class="hint">The allowlist does not grant permission. The controller also checks the policy for this agent name.</p>
               {#key ed.name}
@@ -276,7 +285,13 @@
           {#if ed.created}<p class="hint" role="status">Agent created. Its definition and controller policy are saved separately.</p>{/if}
           {#if saveError}<p class="note bad" role="alert">{saveError}</p>{/if}
           {#if formProblem && (a.name || ed.name)}<p class="hint" class:bad-t={a.name && !ed.name && /Use letters/.test(formProblem)}>Not ready: {formProblem}</p>{/if}
-          <div class="cluster"><button form="agent-definition" class="btn primary" disabled={ui.busy || !!formProblem || nameClash || projClash || !!formNeed}>{ui.busy ? 'Saving…' : ed.name ? 'Save changes' : 'Create agent'}</button>{#if formNeed && !ui.auth?.principal}<span class="hint">Sign in as {formNeed === 'admin' ? 'an Admin' : 'an Operator'} or higher to save.</span>{:else}<RoleNeed need={formNeed} what="saving this agent" />{/if}<button type="button" class="btn" disabled={ui.busy} onclick={dismiss}>Cancel</button></div>
+          {#if viewOnly}
+            <p class="hint" data-agent-view-only>Read-only. {#if formNeed === 'sign-in'}<RoleNeed need="sign-in" role={editRole(ed.scope)} what="saving changes to this agent" />{:else}<RoleNeed need={formNeed} what="saving this agent" />{/if}</p>
+            <div class="cluster"><button type="button" class="btn" onclick={dismiss}>Close</button></div>
+          {:else}
+            <div class="cluster"><button form="agent-definition" class="btn primary" disabled={ui.busy || !!formProblem || nameClash || projClash || !!formNeed}>{ui.busy ? 'Saving…' : ed.name ? 'Save changes' : 'Create agent'}</button>{#if formNeed === 'sign-in'}<RoleNeed need="sign-in" role="operator" what="creating this agent" />{:else}<RoleNeed need={formNeed} what="saving this agent" />{/if}<button type="button" class="btn" disabled={ui.busy} onclick={dismiss}>Cancel</button></div>
+          {/if}
+
         </div>
       </div>
     </Dialog>

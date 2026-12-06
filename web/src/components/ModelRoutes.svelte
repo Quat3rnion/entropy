@@ -69,8 +69,8 @@
 </script>
 
 {#snippet refreshRow(id)}
-  {#if id}{@const p = provider(id)}{@const n = refreshNote(id)}
-    <div class="cluster" data-model-refresh={id}><button type="button" class="btn small" disabled={refresh[id]?.loading} onclick={() => refreshModels(id)} aria-label="Refresh the models of {p?.name ?? 'this provider'}">{refresh[id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
+  {#if id}{@const p = provider(id)}{@const n = refreshNote(id)}{@const refreshNeed = need('POST', `/providers/${enc(id)}/models/refresh`)}
+    <div class="cluster" data-model-refresh={id}><button type="button" class="btn small" disabled={refresh[id]?.loading || !!refreshNeed} onclick={() => refreshModels(id)} aria-label="Refresh the models of {p?.name ?? 'this provider'}">{refresh[id]?.loading ? 'Refreshing...' : 'Refresh models'}</button><RoleNeed need={refreshNeed} what="refreshing models" />
       <span class="faint xs" data-model-count>{(p?.models ?? []).filter(m => !String(m).startsWith('capability:')).length ? `${p.models.filter(m => !String(m).startsWith('capability:')).length} discovered` : 'none discovered yet'}</span>
       {#if n && !refresh[id]?.loading}<span class="xs {n.tone === 'bad' ? 'bad-t' : 'ok-t'}" role="status" data-refresh-note>{n.text}</span>{/if}</div>
   {/if}

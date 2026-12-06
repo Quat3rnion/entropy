@@ -102,12 +102,20 @@ module.exports = suite('m798', [
       await fake(t.page).json('GET /api/messaging', {platforms: [row]});
       const panel = await open(t);
       await panel.getByText(mode === 'unsupported' ? /does not grant credential management/ :
-        row.config ? /Disconnect the platform before changing credentials/ : /Only a signed-in Admin or Owner/).waitFor();
+        row.config ? /Disconnect the platform before changing credentials/ : mode === 'anonymous' ? /Sign in as an Admin or higher for changing credentials here/ : /Only an Admin or Owner can change credentials/).waitFor();
       assert.equal(await panel.locator('input[type=password], input[type=hidden]').count(), 0);
       assert.equal(await panel.getByRole('button', {name: /(?:Add|Replace|Remove) bot token/}).count(), 0);
       if (row.config) await panel.getByRole('button', {name: 'Disconnect', exact: true}).waitFor({timeout: 2500});
     },
   })),
+  {name: 'messaging credentials: CC-2 an Owner signed in while sign-in is off can add a token, as the controller allows', fn: async t => {
+    const hints = require('../../fixtures/controller-route-hints.json').roles.owner.hints;
+    await fake(t.page).json('GET /api/auth/state', {required: false, has_users: true, env_forced: false, principal: {id: 'owner', name: 'owner', role: 'owner'}, route_hints: hints});
+    await fake(t.page).json('GET /api/messaging', {platforms: [platform]});
+    const panel = await open(t);
+    await panel.getByRole('button', {name: /^(?:Add|Replace) bot token$/}).waitFor({timeout: 3000});
+    assert.equal(await panel.getByText(/Only a/).count(), 0);
+  }},
   {name: 'messaging credentials: an older controller without messaging access hints offers no actions', fn: async t => {
     await fake(t.page).json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
       principal: {id: 'admin', name: 'Admin', role: 'admin'}, route_hints: []});
