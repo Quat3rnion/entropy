@@ -93,7 +93,7 @@ test('401 handling: any API 401 notifies the listener, except sign-in and setup;
     await assert.rejects(post('/auth/login', {name: 'a', password: 'b'}), e => e.status === 401 && /invalid credentials/.test(e.message));
     await assert.rejects(post('/auth/setup', {}), /\(401\)/);
     assert.deepEqual(seen, ['/board'], 'a wrong password is not an expired session');
-    await assert.rejects(post('/providers', {}), e => e.status === 403 && e.message === '/providers: the admin role is required (403)' && e.detail.required === 'admin');
+    await assert.rejects(post('/providers', {}), e => e.status === 403 && e.message === 'the admin role is required' && e.path === '/providers' && e.technical === '/providers answered HTTP 403' && e.detail.required === 'admin');
     assert.deepEqual(seen, ['/board']);
     const r = await probe('/probe'); assert.equal(r.status, 401); assert.deepEqual(seen, ['/board', '/probe']);
     assert.deepEqual(await api('/ok'), {fine: true});

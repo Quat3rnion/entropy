@@ -124,7 +124,7 @@ module.exports = suite('routing', [
   }},
   {name: 'model routes: a controller refusal on save is shown, the form stays and the list does not change; a refused delete is shown and the route stays (mocked 400)', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const rt = await openAgents(t, {routes: {seed: [R_WORKER], failPost: 'invalid route: provider is not configured', failDelete: 'route is in use'}}); await routeCard(t, 'worker').getByRole('button', {name: 'Edit the route for worker'}).click(); await form(t).getByRole('button', {name: 'Save changes'}).click();
-    await t.page.locator('.note.bad[role=alert]').filter({hasText: 'invalid route'}).waitFor(); assert.match(await t.page.locator('.note.bad[role=alert]').filter({hasText: 'invalid route'}).first().innerText(), /provider is not configured \(400\)/); assert.equal(await form(t).count(), 1); assert.equal(rt.list.length, 1);
+    await t.page.locator('.note.bad[role=alert]').filter({hasText: 'invalid route'}).waitFor(); assert.match(await t.page.locator('.note.bad[role=alert]').filter({hasText: 'invalid route'}).first().innerText(), /provider is not configured/); assert.equal(await form(t).count(), 1); assert.equal(rt.list.length, 1);
     await form(t).getByRole('button', {name: 'Cancel'}).click(); const c = routeCard(t, 'worker'); await c.getByRole('button', {name: 'Delete'}).click(); assert.equal(rt.deletes.length, 0, 'deleted on the first click'); await c.getByRole('button', {name: 'Confirm delete'}).click();
     await t.page.locator('.note.bad[role=alert]').filter({hasText: 'route is in use'}).first().waitFor(); assert.equal(await routeCard(t, 'worker').count(), 1);
   }},
@@ -220,7 +220,7 @@ module.exports = suite('routing', [
     const tone = await sys.evaluate(e => getComputedStyle(e).borderLeftColor); const ok = await conv(t).locator('.msg[data-role=user]').first().evaluate(e => getComputedStyle(e).borderLeftColor); assert.notEqual(tone, ok); await t.shot(`mr-error-${t.vpName}.png`); await noOverflow(t);
   }},
   {name: 'chat error: an HTTP error from the controller is still shown as a refused message and keeps the text; a later good reply works', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    let n = 0; await chatSetup(t, {handler: () => (n++ === 0 ? {__status: 400, error: 'provider prv-1 is disabled'} : answer('fine'))}); await composer(t).fill('a'); await t.page.keyboard.press('Enter'); await conv(t).locator('[data-chat-error]').waitFor(); assert.match(await conv(t).locator('[data-chat-error]').innerText(), /refused this message: .*provider prv-1 is disabled \(400\)/);
+    let n = 0; await chatSetup(t, {handler: () => (n++ === 0 ? {__status: 400, error: 'provider prv-1 is disabled'} : answer('fine'))}); await composer(t).fill('a'); await t.page.keyboard.press('Enter'); await conv(t).locator('[data-chat-error]').waitFor(); assert.match(await conv(t).locator('[data-chat-error]').innerText(), /refused this message: .*provider prv-1 is disabled/);
     assert.equal(await composer(t).inputValue(), 'a', 'the text was dropped'); await t.page.keyboard.press('Enter'); await conv(t).locator('.msg[data-role=assistant]').waitFor(); assert.match(await conv(t).locator('[data-model]').innerText(), /big-1/);
   }},
   {name: 'chat: slash commands keep their deterministic control response and name no model', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {

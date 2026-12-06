@@ -37,6 +37,7 @@ names.push('ops-fixes');
 names.push('ui-auto');
 names.push('board-ui');
 names.push('cc-fixes');
+names.push('shell-fixes');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 const unknown = requested.filter(n => !names.includes(n));
 if (unknown.length) { console.error(`unknown browser suites: ${unknown.join(', ')}`); process.exit(2); }

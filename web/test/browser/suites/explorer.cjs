@@ -82,7 +82,7 @@ module.exports = suite('explorer', [
     const e = need(await projectRoot(t), 'my file.txt'); await openFiles(t); assert.equal(await item(t, e.path).locator('.badge', {hasText: 'special name'}).count(), 0, 'no badge before an error');
     await item(t, e.path).click(); await t.page.locator('main [aria-label="Contents of my file.txt"], main .note.bad[role=alert]').first().waitFor();
     const alert = t.page.locator('main .note.bad[role=alert]');
-    if (await alert.count()) { assert.match(await alert.innerText(), /Could not read my file\.txt: .*400/); assert.equal(await t.page.locator('main [data-special-name]').count(), 1); }
+    if (await alert.count()) { assert.match(await alert.innerText(), /Could not read my file\.txt/); assert.equal(await t.page.locator('main [data-special-name]').count(), 1); }
     else assert.match(await t.page.getByLabel('Contents of my file.txt').innerText(), /name with a space/);
     await item(t, need(await projectRoot(t), 'my dir').path).click(); await t.page.waitForTimeout(400);
     if (await t.page.locator('main .note.bad[role=alert]', {hasText: 'Could not list my dir'}).count()) assert.equal(await t.page.locator('main [data-special-name]').count(), 1, 'the directory error has the special-name hint (CD-12)');
@@ -204,7 +204,7 @@ module.exports = suite('explorer', [
   }},
   {name: 'kanban drag: a refused move goes back to its column and shows the controller error and a rejected receipt (mocked 400)', boardMode: 'kanban', needs: ['cards'], allowResourceErrors: true, fn: async t => {
     const c = readyCard(t); await mockMove(t, r => json(r, {error: 'invalid transition Ready -> Running'}, 400)); await t.open(); await card(t, c.id).waitFor(); await dragTo(t, c.id, 'running');
-    const bad = t.page.locator('.note.bad[role=alert]', {hasText: 'invalid transition'}); await bad.waitFor(); const txt = await bad.innerText(); assert.match(txt, /invalid transition Ready -> Running/); assert.match(txt, /400/); assert.equal(await t.page.locator('.note.ok').count(), 0);
+    const bad = t.page.locator('.note.bad[role=alert]', {hasText: 'invalid transition'}); await bad.waitFor(); const txt = await bad.innerText(); assert.match(txt, /invalid transition Ready -> Running/); assert.ok(!/\/cards\/|\(400\)/.test(txt), 'BD-4: path or status in the message'); await bad.locator('summary').click(); assert.match(await bad.locator('code').innerText(), /\/move answered HTTP 400/); assert.equal(await t.page.locator('.note.ok').count(), 0);
     await t.page.waitForFunction(id => !!document.querySelector(`.k-col[data-status="ready"] [data-card="${id}"]`), c.id, {timeout: 4000}); assert.equal(await col(t, 'running').locator(`[data-card="${c.id}"]`).count(), 0);
     await t.shot('ex-kanban-rollback.png'); await t.go('settings'); await t.page.locator('.cc-nav').getByRole('button', {name: /action log/}).click(); assert.match(await t.page.locator('#cc-panel').innerText(), /rejected[\s\S]*invalid transition Ready -> Running/);
   }},

@@ -330,7 +330,7 @@ module.exports = suite('m733', [
     await t.page.locator('[data-stats-absent]').waitFor(); assert.match(await t.page.locator('[data-stats-absent]').innerText(), /no statistics endpoint \(404\)/);
     assert.equal(await t.page.locator('[data-stats-absent]').getAttribute('role'), 'status'); assert.match(await t.page.locator('[data-prices-absent]').innerText(), /no pricing endpoint \(404\)/);
     assert.equal(await t.page.locator('[data-tile]').count(), 0, 'no tiles without data');
-    mode = 500; await t.page.locator('[data-stats-refresh]').click(); const e = t.page.locator('[data-stats-error]'); await e.waitFor(); assert.match(await e.innerText(), /stats database is locked \(500\)/); assert.equal(await e.getAttribute('role'), 'alert');
+    mode = 500; await t.page.locator('[data-stats-refresh]').click(); const e = t.page.locator('[data-stats-error]'); await e.waitFor(); assert.match(await e.innerText(), /stats database is locked/); assert.equal(await e.getAttribute('role'), 'alert');
     mode = 200; await e.getByRole('button', {name: 'Retry'}).click(); await t.page.locator('[data-stats-empty]').waitFor();
     assert.match(await t.page.locator('[data-stats-models]').innerText(), /No model was used/);
     await t.shot('m733-states-desktop.png');

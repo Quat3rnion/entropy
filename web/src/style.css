@@ -177,7 +177,16 @@ kbd { border: 1px solid var(--line-strong); border-radius: var(--r-sm); padding:
 .seg > button[aria-selected='true'], .seg > button[aria-pressed='true'], .seg > button.on { background: var(--accent-soft); color: var(--text); border-color: var(--accent); }
 .seg > button .count { margin-left: 0; }
 .seg > button:disabled { opacity: 0.45; cursor: not-allowed; }
-.seg.scroll { overflow-x: auto; scrollbar-width: thin; }
+/* An overflowing segmented row shows an edge shadow on the side that has more buttons (SH-8, BD-3). The two covers scroll with the content
+   (background-attachment: local) and hide the shadows when that edge is reached. */
+.seg.scroll { overflow-x: auto; scrollbar-width: thin;
+  background: linear-gradient(to right, var(--bg) 35%, transparent) left / 28px 100% no-repeat local,
+    linear-gradient(to left, var(--bg) 35%, transparent) right / 28px 100% no-repeat local,
+    linear-gradient(to right, var(--line-strong), transparent) left / 14px 100% no-repeat scroll,
+    linear-gradient(to left, var(--line-strong), transparent) right / 14px 100% no-repeat scroll,
+    var(--bg); }
+/* The card inspector is narrow and has many tabs: wrap them into rows, so every tab is visible. */
+.drawer .seg.scroll[role='tablist'] { display: flex; flex-wrap: wrap; overflow: visible; padding-bottom: 2px; background: var(--bg); }
 /* WebKitGTK draws overlay scrollbars on top of the content (GitHub issue #3): a scrolling tab row keeps room under its labels. Toolbar
    rows that sit beside an input keep the input's height, so the room is for tab lists only. */
 .seg.scroll[role='tablist'] { padding-bottom: 8px; }
@@ -204,7 +213,7 @@ input[type='checkbox'], input[type='radio'] { width: 16px; height: 16px; margin:
 .sel { display: inline-block; } .sel select { width: auto; min-width: 8em; max-width: 100%; }
 .search { flex: 1 1 220px; min-width: 0; display: block; }
 .form { display: grid; gap: var(--s-3); align-content: start; }
-.inline-form { display: flex; flex-wrap: wrap; gap: var(--s-2) var(--s-3); align-items: end; } .inline-form .field { flex: 1 1 220px; }
+.inline-form { display: flex; flex-wrap: wrap; gap: var(--s-2) var(--s-3); align-items: end; } .inline-form > .field, .inline-form > .combo { flex: 1 1 220px; }
 .narrow { max-width: 64ch; }
 
 /* Status: tinted badge, label always present, shape varies so colour is not the only cue */
@@ -376,6 +385,7 @@ details.disclosure.flat > summary { padding-left: 14px; }
 .rail, .drawer { position: sticky; z-index: var(--z-side); top: var(--chrome-h); height: calc(100dvh - var(--chrome-h) - var(--foot-h)); overflow-y: auto; min-width: 0; background: var(--bg); }
 .rail { border-right: 1px solid var(--line-soft); padding: var(--s-3); display: flex; flex-direction: column; gap: var(--s-3); }
 .drawer { border-left: 1px solid var(--line-soft); padding: var(--s-3); }
+.drawer:focus { outline: none; } .drawer:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .rail .panel > header { min-height: var(--head-h-sm); padding: var(--s-1) var(--s-3); }
 .rail .panel > .body { padding: var(--s-1); }
 .rail-item { display: flex; align-items: center; gap: var(--s-2); width: 100%; min-height: 30px; padding: 3px var(--s-2); border: 0; background: transparent; border-radius: var(--r-sm); text-align: left; cursor: pointer; }
@@ -433,6 +443,7 @@ details.disclosure.flat > summary { padding-left: 14px; }
   .drawer { width: 100%; z-index: var(--z-drawer-sheet); top: 0; }
   .hide-s { display: none !important; } .show-s { display: inline; }
   .rail-tools.show-s { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+  .rail-close.show-s { display: flex; justify-content: flex-end; position: sticky; top: calc(-1 * var(--s-3)); z-index: 1; margin: calc(-1 * var(--s-3)) calc(-1 * var(--s-3)) calc(-1 * var(--s-2)); padding: var(--s-2) var(--s-3); background: var(--surface); border-bottom: 1px solid var(--line-soft); }
   .topbar .picker { order: 0; }
   .main { padding: var(--s-3); }
   .topbar { padding: var(--s-2) var(--s-3); }
@@ -446,7 +457,19 @@ details.disclosure.flat > summary { padding-left: 14px; }
 }
 .err { color: var(--bad); }
 
-.live:empty { margin-bottom: calc(var(--s-4) * -1); }
+/* Toast region (App.svelte): fixed over the bottom of the main column, clear of the footer and the drawer. It takes no layout space (AI-18). */
+.live.toast { position: fixed; z-index: var(--z-celebrate); left: calc(var(--rail-w) + var(--s-4)); bottom: calc(var(--foot-h) + var(--s-3)); width: max-content; max-width: min(560px, calc(100vw - var(--rail-w) - 2 * var(--s-4))); pointer-events: none; }
+.live.toast > .note { margin: 0; }
+/* The toast lets clicks through, except on its Dismiss button, and the page gets room at its end, so no control stays under it. */
+.live.toast button { pointer-events: auto; }
+:root:has(.live.toast > .note) .main { padding-bottom: calc(var(--s-4) + 72px); }
+/* On a phone the bottom holds fixed controls (the chat composer and Send), so the toast shows at the top, under the header and job strip. */
+@media (max-width: 760px) {
+  .live.toast { top: calc(var(--chrome-h) + var(--s-2)); bottom: auto; left: var(--s-3); right: var(--s-3); max-width: none; width: auto; }
+  :root:has(.live.toast > .note) .main { padding-bottom: var(--s-3); }
+}
+.fail-banner { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s-1) var(--s-3); }
+.fail-banner > p { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .rail-item code { flex: none; white-space: nowrap; }
 .rail-item > .faint { flex: none; white-space: nowrap; }
 
@@ -463,10 +486,11 @@ details.disclosure.flat > summary { padding-left: 14px; }
 /* Searchable select (Combo.svelte) */
 .combo { position: relative; display: flex; flex-direction: column; gap: var(--s-1); min-width: 0; }
 .combo > label.field > span { font-size: var(--fs-sm); font-weight: 500; color: var(--text-2); }
-.combo > label.field { margin: 0; }
+.combo > label.field { margin: 0; flex: none; }
 .combo-box { position: relative; min-width: 0; }
 .combo-box input { padding-right: 28px; text-overflow: ellipsis; }
-.combo-box .caret { position: absolute; right: 12px; top: 50%; width: 6px; height: 6px; margin-top: -5px; border-right: 1.6px solid var(--text-2); border-bottom: 1.6px solid var(--text-2); transform: rotate(45deg); pointer-events: none; }
+/* .caret is also the chat streaming cursor (a blinking block); a combobox chevron must not take that background or animation (SH-3). */
+.combo-box > .combo-caret, .combo-box > .caret { display: block; background: none; animation: none;  position: absolute; right: 12px; top: 50%; width: 6px; height: 6px; margin-top: -5px; border-right: 1.6px solid var(--text-2); border-bottom: 1.6px solid var(--text-2); transform: rotate(45deg); pointer-events: none; }
 .combo-box .clear { position: absolute; right: 24px; top: 50%; transform: translateY(-50%); min-width: 22px; min-height: 22px; border: 0; background: transparent; color: var(--text-2); cursor: pointer; border-radius: var(--r-sm); }
 .combo-list { position: fixed; z-index: var(--z-popover); margin: 0; padding: var(--s-1); list-style: none; overflow: auto; overscroll-behavior: contain; background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-md); }
 .combo-list li { display: flex; flex-direction: column; padding: 6px var(--s-3); border-radius: var(--r-sm); cursor: pointer; min-width: 0; }
@@ -577,7 +601,7 @@ pre.file { max-height: 64vh; white-space: pre; overflow: auto; }
 .proj-item[aria-current='true'] { background: var(--accent-soft); border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
 .proj-item:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .pi-top { display: flex; align-items: flex-start; gap: var(--s-2); min-width: 0; } .pi-name { flex: 1 1 auto; font-weight: 600; min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
-.pi-cur { flex: none; } .pi-sub { display: block; font-size: var(--fs-xs); color: var(--muted); min-width: 0; }
+.pi-cur { flex: none; } .pi-sub { display: block; font-size: var(--fs-xs); color: var(--text-2); min-width: 0; }
 .pi-sub code { color: var(--text-2); }
 
 /* Rendered Markdown */
@@ -928,7 +952,7 @@ dialog.dialog::backdrop { background: var(--scrim); }
 .udiff .dl { display: block; padding: 0 var(--s-3) 0 calc(var(--s-3) - 3px); min-width: max-content; border-left: 3px solid transparent; }
 .udiff .dl[data-k='add'] { background: var(--diff-add-bg); color: var(--text); border-left-color: var(--ok); }
 .udiff .dl[data-k='del'] { background: var(--diff-del-bg); color: var(--text); border-left-color: var(--bad); }
-.udiff .dl[data-k='hunk'] { background: var(--info-bg); color: var(--info); }
+.udiff .dl[data-k='hunk'] { background: var(--info-bg); color: color-mix(in srgb, var(--info) 80%, var(--text)); } /* plain --info is 4.1:1 on the tint in light themes (CD-8) */
 .udiff .dl[data-k='meta'] { color: var(--muted); }
 .diff figcaption .link { margin-left: auto; }
 .git-new { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: var(--s-2); align-items: end; }
@@ -1013,6 +1037,9 @@ dialog.dialog::backdrop { background: var(--scrim); }
 .info-btn:hover, .info-btn[aria-expanded='true'] { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
 .info-btn:active { background: var(--accent-soft); }
 .info-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.info-btn.solo { display: inline-flex; gap: var(--s-1); width: auto; padding: 0 var(--s-2) 0 3px; margin-inline: 0; font-size: var(--fs-xs); }
+.info-btn.solo > svg { flex: none; }
+.info-solo { color: var(--text-2); white-space: nowrap; } .info-btn.solo:hover .info-solo, .info-btn.solo[aria-expanded='true'] .info-solo { color: var(--text); }
 .info-pop { position: fixed; inset: auto; margin: 0; z-index: var(--z-popover); box-sizing: border-box; height: auto; width: max-content; max-width: min(320px, calc(100vw - 2 * var(--s-2)));
   overflow: auto; overscroll-behavior: contain; padding: var(--s-2) var(--s-3); border: 1px solid var(--line-strong); border-radius: var(--r-md);
   background: var(--surface); color: var(--text-2); font-size: var(--fs-sm); font-weight: 400; line-height: 1.45; text-align: start; text-transform: none; letter-spacing: normal; white-space: normal; overflow-wrap: anywhere; }
@@ -1393,6 +1420,21 @@ code.tc-t { white-space: normal; }
 .st-tile { display: grid; align-content: start; gap: var(--s-1); min-width: 0; padding: var(--pad-card); border: 1px solid var(--line-soft); border-radius: var(--r-tile); background: var(--surface-2); }
 .st-tile dt { font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-2); }
 .st-tile dd { margin: 0; display: grid; gap: 2px; min-width: 0; }
+/* Usage tiles (UsageTiles.svelte: Sessions and Control Center, Usage). Same tile language as .st-tile; output speed leads and is larger (CC-1, OP-2). */
+.u-strip { display: grid; gap: var(--s-2); min-width: 0; }
+.u-strip > .hint { margin: 0; }
+.u-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr)); gap: var(--gap-in); margin: 0; }
+.u-tile { display: grid; align-content: start; gap: var(--s-1); min-width: 0; padding: var(--s-2) var(--s-3); border: 1px solid var(--line-soft); border-left: 3px solid var(--line-strong); border-radius: var(--r-tile); background: var(--surface-2); }
+.u-tile[data-tone='ok'] { border-left-color: var(--ok); } .u-tile[data-tone='info'] { border-left-color: var(--info); }
+.u-tile.lead { background: var(--surface); border-color: var(--ok-line); border-left-color: var(--ok); }
+.u-tile dt { font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-2); overflow-wrap: anywhere; }
+.u-tile dd { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--s-1); min-width: 0; }
+.u-tile dd > .block { flex-basis: 100%; }
+.u-val { font-size: var(--fs-title); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); overflow-wrap: anywhere; }
+.u-tile.lead .u-val { font-size: var(--fs-lg); }
+.u-val.unk { color: var(--text-2); font-weight: 500; font-style: italic; font-size: var(--fs-sm); }
+.u-unit { font-size: var(--fs-xs); color: var(--text-2); }
+.u-strip.compact .u-tiles { grid-template-columns: repeat(auto-fill, minmax(min(100%, 128px), 1fr)); }
 .st-val { font-size: var(--fs-lg); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); overflow-wrap: anywhere; }
 .unk { color: var(--muted); font-style: italic; }
 .st-val.unk { font-weight: 500; }
@@ -1506,7 +1548,7 @@ section.sub[data-status='stopped'] { border-left-color: var(--warn); } section.s
 .msgl[data-selected='true'] { border-color: var(--accent); }
 .msgl:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .msgl-h { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); min-width: 0; font-size: var(--fs-sm); }
-.msgl-dir { color: var(--muted); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+.msgl-dir { color: var(--text-2); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
 .msgl-route { min-width: 0; overflow-wrap: anywhere; }
 .msgl-to, .msgl-ch { overflow-wrap: anywhere; }
 .msgl-read { font-size: var(--fs-xs); color: var(--text-2); white-space: nowrap; }
@@ -1847,3 +1889,8 @@ details.err-detail > code { display: block; margin-top: var(--s-1); font-size: v
 .pp-item.pp-custom { border-style: dashed; }
 .pp-none { padding: var(--s-2) var(--s-3); }
 @media (max-width: 640px) { .pp-item { grid-template-columns: minmax(0, 1fr); } }
+
+/* Contrast (SH-11, CH-15, CD-9): --muted is 4.0 to 4.5:1 on tinted and selected rows. Small metadata there uses --text-2. */
+.jobs .chip > .faint, .msgl .faint,
+:is(.sel, [aria-current='true'], [aria-selected='true'], [data-selected='true'], .msg[data-role='user'], .transcript > li[data-role='user'], .transcript > li[data-role='operator']) .faint { color: var(--text-2); }
+.chip-kind { flex: none; font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-2); }

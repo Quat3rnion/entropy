@@ -74,6 +74,10 @@
   let launching = $state('');
   let bestOfActive = $state(false);
   function markLaunching(id, active) { if (active) launching = id; else if (launching === id) launching = ''; }
+  // The card the operator started an automatic run on here. Its form stays mounted when the card turns running (BD-6), so the outcome the
+  // controller sent (for example "Already running") stays readable instead of disappearing with the form.
+  let autoRanOn = $state('');
+  const markAutoRun = (id, active) => { if (active) autoRanOn = id; markLaunching(id, active); };
   $effect(() => {
     if (ui.tab !== 'knowledge' || !ui.selected || !ui.project) return;
     const id = ui.selected; artifacts = null; artifactErr = '';
@@ -124,7 +128,7 @@
         {#if card.phone_workspace_notice}<p class="note info">{card.phone_workspace_notice}</p>{/if}
         {#if card.plan}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
         {#if !card.recipe && !card.phone_workspace_notice}{#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}{/if}
-        {#if !bestOfActive && !card.waiting_on_model && autoRunOffered(card.status)}<CardAutoRun {card} onrunning={markLaunching} />
+        {#if !bestOfActive && !card.waiting_on_model && (autoRunOffered(card.status) || autoRanOn === card.id)}<CardAutoRun {card} onrunning={markAutoRun} />
         {:else if !bestOfActive && card.status === 'running'}<p class="hint xs" data-autorun-hidden>A run is in progress, so an automatic run is not offered.</p>{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
       {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}

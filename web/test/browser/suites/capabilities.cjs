@@ -56,7 +56,7 @@ module.exports = suite('capabilities', [
   }},
   {name: 'capabilities: a refused save shows the controller error in the card; a model refresh that drops the markers puts them back with one PUT and says so', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeProv(t, [GEM], {putFail: 'models must be a list'}); await cc(t, 'Providers'); const g = card(t, GEM.id); await g.locator('[data-cap="image_edit"] input').check(); await g.locator('[data-caps-save]').click(); await g.locator('[data-caps-error]').waitFor();
-    assert.match(await g.locator('[data-caps-error]').innerText(), /models must be a list \(400\)/); st.putFail = '';
+    assert.match(await g.locator('[data-caps-error]').innerText(), /models must be a list/); st.putFail = '';
     await g.getByRole('button', {name: /Refresh the models/}).click(); await g.locator('[data-caps-restored]').waitFor(); assert.match(await g.locator('[data-caps-restored]').innerText(), /dropped the capability markings \(web_search\)[\s\S]*put back/);
     const restore = st.calls.filter(c => c.m === 'PUT').at(-1); assert.deepEqual(restore.body.models, ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3-pro', 'capability:web_search']); assert.ok(await g.locator('[data-cap="web_search"] input').isChecked());
   }},
@@ -89,7 +89,7 @@ module.exports = suite('capabilities', [
   {name: 'gitlab: a failed settings read is an alert with Retry, both in the connection panel and where the lists would be; Retry reads again', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     let n = 0; await fake(t.page).route(['GET /api/projects/{project}/forge'], r => { n++; return n < 3 ? json(r, {error: 'forge store is locked'}, 500) : json(r, {project_id: t.data.projectId, gitlab_project: null, token_var: null, account: null, default_branch: null, updated_at: new Date().toISOString()}); });
     await fake(t.page).route(['GET /api/projects/{project}/forge/links'], r => json(r, [])); await t.open({view: 'gitlab'}); const e = t.page.locator('[data-gl-lists-error]'); await e.waitFor();
-    assert.equal(await e.getAttribute('role'), 'alert'); assert.ok(await e.evaluate(x => x.classList.contains('bad'))); assert.match(await e.innerText(), /need the GitLab settings[\s\S]*Request failed \(500\)/); assert.equal(await t.page.locator('[data-settings-error]').getAttribute('role'), 'alert');
+    assert.equal(await e.getAttribute('role'), 'alert'); assert.ok(await e.evaluate(x => x.classList.contains('bad'))); assert.match(await e.innerText(), /need the GitLab settings[\s\S]*Request failed/); assert.equal(await t.page.locator('[data-settings-error]').getAttribute('role'), 'alert');
     await t.shot(`cap-gitlab-retry-${t.vpName}.png`); await noOverflow(t); await e.getByRole('button', {name: 'Retry'}).click(); await t.page.waitForTimeout(300); await t.page.locator('[data-settings-retry]').click(); await t.page.getByRole('heading', {name: 'Controller host sign-in'}).waitFor(); assert.equal(await e.count(), 0);
   }},
   {name: 'lsp: an empty language list explains that the controller declares no languages; the 404 note stays separate', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

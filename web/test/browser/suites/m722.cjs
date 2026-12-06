@@ -51,7 +51,8 @@ function fakeQueue(t, depths, {status = 200, drain = {ran: 2, failed: 1}, drainS
 }
 
 // A card the auto-run control is offered for, from the live board.
-const runnable = t => t.data.cards.find(c => !['done', 'canceled', 'archived'].includes(c.status));
+// BD-6: the Inspector offers Run automatically only on cards that can start a run (not running, finished or plan_ready).
+const runnable = t => t.data.cards.find(c => !['done', 'canceled', 'archived', 'plan_ready', 'running'].includes(c.status));
 function fakeAutoRun(t, card, outcome, {status = 200} = {}) {
   const st = {calls: [], card: {...card}};
   fake(t.page).route(['POST /api/cards/{card}/auto-run'], r => {
@@ -106,7 +107,7 @@ module.exports = suite('m722', [
     await box.getByRole('button', {name: 'Create route'}).click(); await box.locator('[data-chat-route-done]').waitFor(); assert.deepEqual(st.calls.at(-1).body, {key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []});
     await fake(t.page).unroute(['GET /api/model-routes', 'POST /api/model-routes', 'GET /api/model-routes/{key}']); st = fakeRoutes(t, [{key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []}], {postError: 'key, provider and model are required'});
     await H.chatOpen(t); await pickRoute(t, /Main \/ small-2/); await box.locator('[data-chat-route-save]').click();
-    const e = box.locator('[data-chat-route-save-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'alert'); assert.match(await e.innerText(), /key, provider and model are required \(400\)/); await t.shot('m722-chat-route-error.png');
+    const e = box.locator('[data-chat-route-save-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'alert'); assert.match(await e.innerText(), /key, provider and model are required/); await t.shot('m722-chat-route-error.png');
     await fake(t.page).unroute(['GET /api/model-routes', 'POST /api/model-routes', 'GET /api/model-routes/{key}']); fakeRoutes(t, [{key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []}], {readBack: {key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []}});
     await H.chatOpen(t); await pickRoute(t, /Main \/ small-2/); await box.locator('[data-chat-route-save]').click(); await e.waitFor(); assert.match(await e.innerText(), /reading it back shows Main \/ big-1/);
   }},
@@ -128,7 +129,7 @@ module.exports = suite('m722', [
     await fake(t.page).unroute(['GET /api/queue', 'POST /api/queue/drain']); fakeQueue(t, [], {status: 500}); await q.locator('[data-queue-refresh]').click();
     const e = q.locator('[data-queue-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'alert'); assert.match(await e.innerText(), /queue store unavailable/); assert.equal(await e.getByRole('button', {name: 'Retry'}).count(), 1);
     await fake(t.page).unroute(['GET /api/queue', 'POST /api/queue/drain']); fakeQueue(t, [{provider_id: P1.id, depth: 2}], {drainStatus: 400}); await e.getByRole('button', {name: 'Retry'}).click(); await q.locator('[data-queue-row]').waitFor();
-    await q.locator('[data-queue-drain]').click(); const d = q.locator('[data-queue-drain-error]'); await d.waitFor(); assert.match(await d.innerText(), /drain refused \(400\)/);
+    await q.locator('[data-queue-drain]').click(); const d = q.locator('[data-queue-drain-error]'); await d.waitFor(); assert.match(await d.innerText(), /drain refused/);
   }},
   // ---------- 4. auto-run ----------
   {name: 'm722 card: Run automatically POSTs max_attempts (default 3), a review outcome is success-toned with checks, and the status badge follows card_state', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, fn: async t => {
@@ -158,7 +159,7 @@ module.exports = suite('m722', [
     }
     await fake(t.page).unroute(['POST /api/cards/{card}/auto-run']); await fake(t.page).unroute(['GET /api/cards/{card}']); fakeAutoRun(t, c, {}, {status: 400});
     await openCard(t); const a = drawer(t).locator('[data-autorun]'); await a.locator('[data-autorun-go]').click(); const e = a.locator('[data-autorun-error]'); await e.waitFor();
-    assert.equal(await e.getAttribute('role'), 'alert'); assert.match(await e.innerText(), /no enrolled directory \(400\)/);
+    assert.equal(await e.getAttribute('role'), 'alert'); assert.match(await e.innerText(), /no enrolled directory/);
   }},
   // ---------- live ----------
   {name: 'm722 live read-only: Providers shows Queued work from GET /api/queue, Agents lists live provider models, Chat shows the live chat route state', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {

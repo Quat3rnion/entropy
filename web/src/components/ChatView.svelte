@@ -470,7 +470,8 @@
     .console .c-head > .c-proj { order: 1; flex: 1 1 0; min-width: 0; overflow: hidden; }
     .console .c-head > .c-modes { order: 2; }
     .console .c-head > .c-break { order: 3; display: block; flex-basis: 100%; height: 0; }
-    .console .c-head > :global(.cpop) { order: 4; flex: 1 1 0; min-width: 0; }
+    /* The two buttons share the second row; the run state wraps below, so a value (the active profile) never shrinks to nothing. */
+    .console .c-head > :global(.cpop) { order: 4; flex: 1 1 calc(50% - var(--s-2)); min-width: 0; }
     .console .c-head > :global(.cpop > .cpop-btn) { width: 100%; }
     .console .c-head :global(.cpop-v) { flex: 1 1 auto; text-align: start; }
     .console .c-head > .badge { order: 5; }

@@ -11,6 +11,14 @@
   const uid = 'in-' + Math.random().toString(36).slice(2, 8);
   const label = $derived(triggerLabel || noteLabel(topic));
   let btn = $state(), panel = $state(), pos = $state(''), pinned = false, enter, leave;
+  // AI-16, CD-19, OP-20: a note that is the only content of its paragraph would be a bare "i" on its own line. Then the trigger also shows
+  // its name ("About runs") as visible text, so sighted users see what it explains.
+  let solo = $state(false);
+  $effect(() => {
+    const own = btn?.parentElement, box = own?.parentElement;
+    if (trigger || !box || !['P', 'DIV', 'LI'].includes(box.tagName)) return;
+    solo = ![...box.childNodes].some(n => n !== own && (n.textContent ?? '').trim());
+  });
   const OPEN_DELAY = 300, CLOSE_DELAY = 150;
 
   function place() {
@@ -58,9 +66,9 @@
 </script>
 
 <span class="info-note" data-info-note>
-  <button bind:this={btn} type="button" class={trigger ? btnClass : 'info-btn'} aria-label={label} aria-expanded={open} aria-controls={uid} aria-describedby={open ? uid : undefined}
+  <button bind:this={btn} type="button" class={trigger ? btnClass : solo ? 'info-btn solo' : 'info-btn'} aria-label={label} aria-expanded={open} aria-controls={uid} aria-describedby={open ? uid : undefined}
     data-info-trigger onclick={toggle} onpointerenter={hoverIn} onpointerleave={hoverOut} onblur={e => { if (!panel?.contains(e.relatedTarget)) hide(); }}>
-    {#if trigger}{@render trigger()}{:else}<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false"><circle cx="8" cy="4" r="1.3" fill="currentColor"/><rect x="6.9" y="6.5" width="2.2" height="7" rx="1" fill="currentColor"/></svg>{/if}
+    {#if trigger}{@render trigger()}{:else}<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false"><circle cx="8" cy="4" r="1.3" fill="currentColor"/><rect x="6.9" y="6.5" width="2.2" height="7" rx="1" fill="currentColor"/></svg>{#if solo}<span class="info-solo" data-info-solo>{label}</span>{/if}{/if}
   </button>
   <span bind:this={panel} id={uid} role="tooltip" popover="manual" class="info-pop" style={pos} data-info-pop data-open={open}
     onpointerenter={hoverIn} onpointerleave={hoverOut} {...rest}>{@render children?.()}</span>

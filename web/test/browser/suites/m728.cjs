@@ -237,7 +237,7 @@ module.exports = suite('m728', [
     await t.page.getByRole('button', {name: 'Close inspector'}).click(); await t.openDrawer('Card never ran'); const nr = t.page.locator('[data-card-transcript]'); await nr.locator('summary', {hasText: 'never ran'}).waitFor(); await nr.locator('summary').click();
     assert.match(await nr.locator('[data-transcript-empty]').innerText(), /Never ran/); await nr.scrollIntoViewIfNeeded(); await t.shot(`m728-card-never-${t.vpName}.png`);
     await t.page.getByRole('button', {name: 'Close inspector'}).click(); await t.openDrawer('Card with a broken transcript'); const er = t.page.locator('[data-transcript-error]'); await er.waitFor(); assert.equal(await er.getAttribute('role'), 'alert');
-    assert.match(await er.innerText(), /session store is locked \(500\)/); await noOverflow(t);
+    assert.match(await er.innerText(), /session store is locked/); await noOverflow(t);
   }},
   {name: 'm728 sessions view: tool entries use the same rows, with no raw JSON by default', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const at = new Date(Date.now() - 60000).toISOString();

@@ -1,5 +1,6 @@
 // Pure helpers for the Providers and Extensions pages (M7.8). No network, no DOM.
 import {REDACTION_RULES, shortId} from './format.js';
+import {errorDetail} from './api.js';
 
 // ---- Providers: credential REFERENCES only ----
 // A value that looks like a secret is refused in every reference field, so a pasted key never leaves the browser.
@@ -175,14 +176,17 @@ export function listQuery(kind, scope, project) {
   return '/extensions?' + q.join('&');
 }
 
-// api() throws "PATH: MESSAGE (STATUS)". For an operator the message is the sentence; the path and the status go to a Details disclosure.
-// Text in another shape (a network failure, a timeout) is kept as it is, with no detail.
+// For an operator the message is the sentence; the path and the status go to a Details disclosure.
+// api() errors carry the path and status (err.technical, errorDetail()); the message can still end in " (404)" (see lib/api.js), which is removed here.
+// The older "PATH: MESSAGE (STATUS)" shape is still read. Text in another shape (a network failure) is kept as it is.
 export function plainError(error) {
   const raw = String(error?.message ?? error ?? '').trim();
   const m = /^(\/[^\s:]*): ([\s\S]*?) \((\d{3})\)$/.exec(raw);
-  if (!m) return {text: raw, detail: '', status: 0};
-  const text = m[2].trim();
-  return {text, detail: `${m[1]} answered HTTP ${m[3]}`, status: Number(m[3])};
+  if (m) return {text: m[2].trim(), detail: `${m[1]} answered HTTP ${m[3]}`, status: Number(m[3])};
+  const tail = /^([\s\S]*?) \((\d{3})\)$/.exec(raw);
+  const detail = errorDetail(error);
+  const status = Number(error?.status) || (tail ? Number(tail[2]) : 0) || Number(/HTTP (\d{3})$/.exec(detail)?.[1] ?? 0);
+  return {text: tail ? tail[1].trim() : raw, detail, status};
 }
 
 // ---- Add provider picker (M7.40) ----

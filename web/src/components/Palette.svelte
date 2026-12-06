@@ -22,10 +22,14 @@
   const shown = $derived(commands.filter(c => c.label.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 30));
   $effect(() => { if (ui.palette) { opener = document.activeElement; q = ''; idx = 0; tick().then(() => input?.focus()); } });
   function close() { ui.palette = false; opener?.focus?.(); }
+  // Keep the active option in view while the arrow keys move it (SH-5).
+  function reveal() { tick().then(() => document.getElementById(`pal-${idx}`)?.scrollIntoView({block: 'nearest'})); }
   function key(e) {
     if (e.key === 'Escape') { e.preventDefault(); close(); }
-    else if (e.key === 'ArrowDown') { e.preventDefault(); idx = Math.min(idx + 1, shown.length - 1); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); idx = Math.max(idx - 1, 0); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); idx = Math.min(idx + 1, shown.length - 1); reveal(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); idx = Math.max(idx - 1, 0); reveal(); }
+    else if (e.key === 'Home' && e.ctrlKey) { e.preventDefault(); idx = 0; reveal(); }
+    else if (e.key === 'End' && e.ctrlKey) { e.preventDefault(); idx = Math.max(0, shown.length - 1); reveal(); }
     else if (e.key === 'Enter') { e.preventDefault(); const c = shown[idx]; if (c) { ui.palette = false; c.run(); } }
     else if (e.key === 'Tab') { e.preventDefault(); input?.focus(); }
   }

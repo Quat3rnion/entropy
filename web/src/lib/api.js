@@ -9,18 +9,71 @@ export function noteStatus(path, status) {
   if (status === 401 && !/^\/auth\/(login|setup)(\?|$)/.test(path)) unauthorized.forEach(fn => { try { fn(path); } catch { /* a listener must not break the request */ } });
 }
 
+// Error text for people. err.message is the controller's reason only: no request path, no project or card ID from the URL, and no HTTP status.
+// The path and the status stay on the error (err.path, err.status) and in err.technical ("PATH answered HTTP 400"), for a Details disclosure.
+// Exception, for compatibility: 401, 404 and 409 keep a " (401)", " (404)" or " (409)" suffix, because views store err.message as text and
+// test it for these codes (an absent endpoint, an expired session, a conflict). A view that reads err.status does not need the suffix.
+const KEEP_CODE = new Set([401, 404, 409]);
+
+// Many views keep only err.message (a string). errorDetail() finds the technical detail for such a string again: the last messages are kept here.
+const recent = new Map();
+function remember(message, technical) {
+  if (!message || !technical) return;
+  recent.delete(message); recent.set(message, technical);
+  if (recent.size > 50) recent.delete(recent.keys().next().value);
+}
+
+/** Keep the technical detail of an error under its (possibly reworded) message, so errorDetail(message) finds it later. */
+export function keepDetail(error) { if (error && typeof error === 'object') remember(String(error.message ?? ''), errorDetail(error)); }
+
+/** The technical detail (request path and HTTP status, or the browser's network error) for an error or for its message text. */
+export function errorDetail(error) {
+  if (!error) return '';
+  if (typeof error === 'object' && typeof error.technical === 'string') return error.technical;
+  // A caller that rewords an api() error keeps the original as `cause` (new Error(text, {cause}) or Object.assign).
+  if (typeof error === 'object' && error.cause && error.cause !== error) { const t = errorDetail(error.cause); if (t) return t; }
+  const text = String(error?.message ?? error);
+  const newest = [...recent].reverse();
+  for (const [msg, tech] of newest) if (text === msg) return tech;
+  for (const [msg, tech] of newest) if (text.endsWith(msg)) return tech; // a view put its own words before the message
+  return '';
+}
+
+function failure(message, {path, status = 0, body = {}, technical, name}) {
+  const err = new Error(message);
+  if (name) err.name = name;
+  err.status = status; err.path = path; err.detail = body; err.technical = technical;
+  remember(message, technical);
+  return err;
+}
+
+/** The plain message for an HTTP failure. Exported for tests. */
+export function httpMessage(status, body, statusText = '') {
+  const reason = String(body?.error || body?.message || '').trim()
+    || (status === 404 ? 'not found' : status >= 500 ? 'the controller had an internal error' : String(statusText || '').trim().toLowerCase() || 'the controller refused the request');
+  return KEEP_CODE.has(status) ? `${reason} (${status})` : reason;
+}
+
 export async function api(path, options = {}) {
-  const res = await fetch('/api' + path, {
-    ...options,
-    headers: typeof options.body === 'string' ? {'Content-Type': 'application/json'} : {},
-    signal: options.signal ?? AbortSignal.timeout(options.timeout ?? 12000)
-  });
+  const timeout = options.timeout ?? 12000;
+  let res;
+  try {
+    res = await fetch('/api' + path, {
+      ...options,
+      headers: typeof options.body === 'string' ? {'Content-Type': 'application/json'} : {},
+      signal: options.signal ?? AbortSignal.timeout(timeout)
+    });
+  } catch (e) {
+    // A caller that aborts its own request gets the AbortError back unchanged.
+    if (e?.name === 'AbortError' && options.signal?.aborted) throw e;
+    const timedOut = e?.name === 'TimeoutError';
+    throw failure(timedOut ? `The controller did not answer within ${Math.round(timeout / 1000)} seconds.` : 'The controller could not be reached. Check the connection and try again.',
+      {path, technical: `${path}: ${e?.message || e}`, name: timedOut ? 'TimeoutError' : undefined});
+  }
   if (!res.ok) {
-    const detail = await res.json().catch(() => ({}));
+    const body = await res.json().catch(() => ({}));
     noteStatus(path, res.status);
-    const err = new Error(`${path}: ${detail.error || res.statusText || 'request failed'} (${res.status})`);
-    err.status = res.status; err.detail = detail;
-    throw err;
+    throw failure(httpMessage(res.status, body, res.statusText), {path, status: res.status, body, technical: `${path} answered HTTP ${res.status}`});
   }
   return res.json();
 }
@@ -44,9 +97,9 @@ export async function probe(path) {
   try {
     const res = await fetch('/api' + path, {signal: AbortSignal.timeout(8000)});
     if (!res.ok) noteStatus(path, res.status);
-    if (!res.ok) return {ok: false, status: res.status, data: null, error: `${path}: HTTP ${res.status}`};
+    if (!res.ok) return {ok: false, status: res.status, data: null, error: httpMessage(res.status, await res.json().catch(() => ({})), res.statusText)};
     return {ok: true, status: res.status, data: await res.json().catch(() => null), error: ''};
   } catch (err) {
-    return {ok: false, status: 0, data: null, error: `${path}: ${err.message}`};
+    return {ok: false, status: 0, data: null, error: 'The controller could not be reached.'};
   }
 }

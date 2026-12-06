@@ -108,7 +108,7 @@ module.exports = suite('lsp', [
   }},
   {name: 'lsp: a refused PUT shows the controller error in its row and changes nothing; HTTP 404 from an older controller is a status note, a failed read an alert', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeLsp(t, {failPut: "unknown language 'rust'"}); await panel(t); const r = row(t, 'rust'); await r.locator('[data-lsp-toggle]').click(); await r.locator('[data-lsp-row-error]').waitFor();
-    assert.match(await r.locator('[data-lsp-row-error]').innerText(), /unknown language 'rust' \(400\)/); assert.equal(await r.getAttribute('data-state'), 'installed'); assert.equal(st.puts.length, 1);
+    assert.match(await r.locator('[data-lsp-row-error]').innerText(), /unknown language 'rust'/); assert.equal(await r.getAttribute('data-state'), 'installed'); assert.equal(st.puts.length, 1);
     await fake(t.page).unroute(['GET /api/lsp', 'PUT /api/lsp/{language}']); fakeLsp(t, {status: 404}); await t.page.getByRole('button', {name: 'Check installed servers'}).click(); await t.page.locator('[data-lsp-error]').waitFor();
     assert.equal(await t.page.locator('[data-lsp-error]').getAttribute('role'), 'status'); assert.match(await t.page.locator('[data-lsp-error]').innerText(), /no language server endpoint \(HTTP 404\)/);
     await fake(t.page).unroute(['GET /api/lsp', 'PUT /api/lsp/{language}']); fakeLsp(t, {status: 500}); await t.page.getByRole('button', {name: 'Check installed servers'}).click(); await t.page.waitForFunction(() => document.querySelector('[data-lsp-error]')?.getAttribute('role') === 'alert');

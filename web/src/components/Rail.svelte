@@ -5,11 +5,17 @@
   import {ui, cards, dispatchTick, projectFocusTarget, openProject, closeProject, selectCard, projectRows, activeTheme, themePair, useMode} from '../lib/store.svelte.js';
   import {tick} from 'svelte';
   import {shortId, relTime, liveSession, shortPath, remoteLabel, filterProjects} from '../lib/format.js';
+  // `inert`: App sets it while the inspector is a full-screen sheet (760px and narrower).
+  let {inert = false} = $props();
   const inWork = $derived(cards().filter(c => ['running', 'review', 'blocked', 'paused'].includes(c.status)));
   const live = $derived((ui.sessions ?? []).filter(liveSession));
   const railSessions = $derived([...(ui.sessions ?? [])].filter(s => !ui.archived.includes(s.id))
     .sort((a, b) => (ui.pinned.includes(b.id) - ui.pinned.includes(a.id)) || (liveSession(b) - liveSession(a)) || String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, 8));
   const label = r => r.name || shortId(r.id);
+  // SH-13: macOS uses Command+K (App.svelte accepts Ctrl and Meta).
+  const mac = typeof navigator !== 'undefined' && /mac/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? '');
+  // Views that show NoProject, with its full Get started list, while no project is open.
+  const NO_PROJECT_VIEWS = new Set(['board', 'chat', 'queue', 'activity', 'recipes', 'hosts', 'files', 'git', 'gitlab', 'knowledge', 'conversations', 'workstations']);
   const plist = $derived(projectRows());
   const current = $derived(ui.projects?.find(r => r.id === ui.project));
   let pq = $state(''), railEl = $state(), listEl = $state(), opened = false;
@@ -38,9 +44,9 @@
   function openSession(id) { ui.view = 'sessions'; ui.session = id; ui.rail = false; }
 </script>
 
-<nav class="rail" id="workspace" class:open={ui.rail} aria-label="Workspace" bind:this={railEl}>
+<nav class="rail" id="workspace" class:open={ui.rail} aria-label="Workspace" bind:this={railEl} {inert}>
+  <div class="rail-close show-s"><button type="button" class="btn small ghost" onclick={() => (ui.rail = false)} data-rail-close>Close navigation</button></div>
   <RailNav />
-  <Readiness variant="card" />
   <section class="panel" aria-labelledby="rail-projects">
     <header><h2 id="rail-projects" class="eyebrow">Projects {#if plist.rows.length}<span class="count">{pq.trim() ? `${shownProjects.length} of ${plist.rows.length}` : plist.rows.length}</span>{/if}</h2>
       <button id="rail-all-projects" class="btn small ghost" aria-current={ui.view === 'projects' ? 'page' : undefined} onclick={allProjects}>All projects</button></header>
@@ -65,6 +71,9 @@
       {:else if plist.source === 'controller'}<p class="hint" style="padding: var(--s-2)">The controller has no projects yet. Create one on the Projects page: choose All projects.</p>{/if}
     </div>
   </section>
+
+  <!-- SH-9: below Projects, so the project list stays near the top; not shown while the main panel already shows the full list (NoProject). -->
+  {#if !(!ui.project && NO_PROJECT_VIEWS.has(ui.view))}<Readiness variant="card" />{/if}
 
   {#if ui.project}
     <section class="panel" aria-labelledby="rail-loc">
@@ -118,7 +127,7 @@
     </div>
   </div>
   <div class="cluster rail-foot">
-    <button class="btn small ghost" onclick={() => { ui.rail = false; ui.palette = true; }} aria-keyshortcuts="Control+K" title="Open the command palette (Ctrl+K)">Commands <kbd>Ctrl K</kbd></button>
+    <button class="btn small ghost" onclick={() => { ui.rail = false; ui.palette = true; }} aria-keyshortcuts={mac ? 'Meta+K' : 'Control+K'} title="Open the command palette ({mac ? 'Command+K' : 'Ctrl+K'})">Commands <kbd>{mac ? '\u2318K' : 'Ctrl K'}</kbd></button>
     {#if ui.project}<button class="btn small ghost" onclick={closeProject}>Close project</button>{/if}
   </div>
 </nav>

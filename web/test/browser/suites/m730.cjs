@@ -81,7 +81,7 @@ module.exports = suite('m730', [
     await noOverflow(t);
     // A request the page did not disable: the controller answers 403 and the normal error note shows its text.
     await t.openCreateForm(); await t.createForm().getByRole('textbox', {name: 'Project name'}).fill('m730-denied'); await t.createForm().getByRole('button', {name: 'Create project'}).click();
-    const fail = t.page.locator('.note.bad[role=alert]', {hasText: 'Request failed.'}); await fail.waitFor(); assert.match(await fail.innerText(), /\/projects: the operator role is required \(403\)/);
+    const fail = t.page.locator('.note.bad[role=alert]', {hasText: 'Request failed.'}); await fail.waitFor(); assert.match(await fail.innerText(), /Request failed\. the operator role is required/);
     if (t.vpName === 'mobile') await t.page.keyboard.press('Escape');
     // Header menu, keyboard only: focus the chip, Enter opens it with focus inside, Escape closes it and focus returns.
     const chip = t.page.locator('[data-user-btn]'); assert.equal(await chip.locator('[data-role-chip]').innerText(), 'viewer');
@@ -169,7 +169,7 @@ module.exports = suite('m730', [
       // 7. A 403 from the real controller, shown inline: Create project on the Projects page.
       await p2.locator('#rail-all-projects').click(); const pf = p2.locator('[data-pj-create]'); await pf.waitFor(); if (await pf.locator('details').getAttribute('open') === null) await pf.locator('summary').click();
       await pf.getByRole('textbox', {name: 'Project name'}).fill('m730-denied'); await pf.getByRole('button', {name: 'Create project'}).click();
-      const fail = p2.locator('.note.bad[role=alert]', {hasText: 'Request failed.'}); await fail.waitFor(); assert.match(await fail.innerText(), /\/projects: the operator role is required \(403\)/);
+      const fail = p2.locator('.note.bad[role=alert]', {hasText: 'Request failed.'}); await fail.waitFor(); assert.match(await fail.innerText(), /Request failed\. the operator role is required/);
       if (SHOT()) await p2.screenshot({path: SHOT('m730-w-viewer-403.png')});
       // 8. Sign out from the header menu.
       await p2.locator('[data-user-btn]').click(); await p2.locator('[data-sign-out]').click(); await p2.locator('[data-signin]').waitFor();

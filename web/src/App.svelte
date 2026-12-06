@@ -31,6 +31,8 @@
   import Fireworks from './components/Fireworks.svelte';
   import {lightbox} from './lib/lightbox.svelte.js';
   import SignIn from './components/SignIn.svelte';
+  import ErrorDetails from './components/ErrorDetails.svelte';
+  import {errorDetail} from './lib/api.js';
   import {ui, startPolling, selectCard, focusProjects, projectLabel, loadAuth} from './lib/store.svelte.js';
   import {viewLabel} from './lib/nav.js';
   import {gateOf} from './lib/auth.js';
@@ -49,8 +51,33 @@
     ui.view = 'settings'; ui.cc = 'updates'; ui.rail = false;
     await tick(); document.getElementById('updates-heading')?.focus();
   }
-  const drawerOpen = $derived(!!ui.selected && ['board', 'queue', 'activity'].includes(ui.view));
+  // The inspector shows a card of the open project only. Without a project it does not open (SH-2).
+  const drawerOpen = $derived(!!ui.selected && !!ui.project && ['board', 'queue', 'activity'].includes(ui.view));
+  // At 760px and narrower the rail and the inspector are full-height sheets over the page. While one is open it is modal: the rest of the
+  // page is inert (no focus, hidden from assistive technology), so Tab stays in the sheet (SH-6, SH-7). The inspector sheet takes focus when it opens and gives it back when it closes.
+  const NARROW = '(max-width: 760px)';
+  let narrow = $state(typeof matchMedia !== 'undefined' && matchMedia(NARROW).matches);
+  $effect(() => { const mq = matchMedia(NARROW), set = () => (narrow = mq.matches); set(); mq.addEventListener('change', set); return () => mq.removeEventListener('change', set); });
+  const railSheet = $derived(narrow && ui.rail);
+  const cardSheet = $derived(narrow && drawerOpen && !ui.rail);
+  let drawerEl = $state(), sheetOpener = null;
+  $effect(() => {
+    if (!cardSheet) return;
+    untrack(() => {
+      sheetOpener = drawerEl?.contains(document.activeElement) ? sheetOpener : document.activeElement;
+      // The sheet itself takes focus: the inspector re-renders its content while the card loads, so a button inside could lose it again.
+      tick().then(() => { if (drawerEl && !drawerEl.contains(document.activeElement)) drawerEl.focus(); });
+    });
+    return () => {
+      const back = sheetOpener; sheetOpener = null;
+      tick().then(() => { if (back?.isConnected && back.offsetParent !== null && !drawerEl?.contains(document.activeElement)) back.focus(); });
+    };
+  });
+  $effect(() => { if (footEl) footEl.inert = railSheet || cardSheet; });
   $effect(() => { ui.view; ui.notice = ''; });
+  // A success toast goes away after 10 seconds, but not while the pointer or the focus is on it.
+  let hold = $state(false);
+  $effect(() => { if (!ui.notice || hold) return; const t = setTimeout(() => (ui.notice = ''), 10000); return () => clearTimeout(t); });
   // Header and footer heights feed sticky offsets. clientHeight rounds to whole pixels, which left the
   // rail 1px under the footer when the real height was fractional, so measure the border box instead.
   let chromeEl = $state(), footEl = $state();
@@ -61,10 +88,16 @@
     return () => stops.forEach(f => f());
   });
 
+  const otherModal = () => [...document.querySelectorAll('dialog[open], [role=dialog][aria-modal=true]')].some(d => !d.matches('.palette'));
   function typing(t) { return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable); }
   function keydown(e) {
     if (gate !== 'app') return;
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); ui.palette = !ui.palette; return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      // A modal dialog makes the rest of the page inert: the palette would open behind it, out of reach (SH-4). Close the dialog first.
+      if (!ui.palette && otherModal()) return;
+      ui.palette = !ui.palette; return;
+    }
     if (e.key === 'Escape' && !ui.palette) {
       if (document.querySelector('[role=dialog]')) return; // the open dialog owns Escape
       if (ui.rail) { ui.rail = false; return; }
@@ -81,26 +114,22 @@
 {#if gate === 'signin'}<SignIn />
 {:else if gate === 'loading'}<p class="boot-note muted" role="status" data-auth-loading>Connecting to the controller…</p>
 {:else}
-<a class="skip" href="#main">Skip to content</a>
-<a class="skip skip2" href="#workspace" onclick={e => { e.preventDefault(); focusProjects(); }}>Skip to projects</a>
+<a class="skip" href="#main" inert={railSheet || cardSheet}>Skip to content</a>
+<a class="skip skip2" inert={railSheet || cardSheet} href="#workspace" onclick={e => { e.preventDefault(); focusProjects(); }}>Skip to projects</a>
 
-<div class="chrome" bind:this={chromeEl}>
+<div class="chrome" bind:this={chromeEl} inert={railSheet || cardSheet}>
   <Header />
   <JobStrip />
 </div>
 
 <div class="app" class:has-drawer={drawerOpen}>
-  <Rail />
+  <Rail inert={cardSheet} />
   {#if ui.rail}<!-- svelte-ignore a11y_click_events_have_key_events -->
     <div class="scrim rail-scrim" role="presentation" onclick={() => (ui.rail = false)}></div>{/if}
-  <main id="main" class="main" tabindex="-1">
+  <main id="main" class="main" tabindex="-1" inert={railSheet || cardSheet}>
     <div class="stack" id="view-panel">
       {#if ui.view !== 'settings'}<h1 class="sr" id="page-title">{viewName}{ui.project ? `: ${projectLabel(ui.project)}` : ''}</h1>{/if}
-      <div class="live" aria-live="polite" role="status">
-        {#if ui.busy}<p class="note info">Sending request...</p>
-        {:else if ui.notice}<p class="note ok"><b>Accepted.</b> {ui.notice} <button class="btn ghost small" onclick={() => (ui.notice = '')}>Dismiss</button></p>{/if}
-      </div>
-      {#if ui.failure}<p class="note bad" role="alert"><b>Request failed.</b> {ui.failure} <button class="btn ghost small" onclick={() => (ui.failure = '')}>Dismiss</button></p>{/if}
+      {#if ui.failure}<div class="note bad fail-banner" role="alert"><p><b>Request failed.</b> {ui.failure}</p><span class="cluster"><ErrorDetails detail={errorDetail(ui.failure)} label="Request details" /><button class="btn ghost small" onclick={() => (ui.failure = '')}>Dismiss</button></span></div>{/if}
       {#if update.newer && !(ui.view === 'settings' && ui.cc === 'updates')}
         <div class="note info between"><span><b>Panel update available:</b> {update.release.version}{update.release.prerelease ? ' (pre-release)' : ''}</span>
           <button class="btn small" onclick={showUpdates}>View update</button></div>
@@ -129,9 +158,14 @@
     </div>
   </main>
   {#if drawerOpen}
-    <aside class="drawer" aria-label="Card inspector"><Inspector /></aside>
+    <aside class="drawer" aria-label="Card inspector" bind:this={drawerEl} inert={railSheet} tabindex={cardSheet ? -1 : undefined}><Inspector /></aside>
   {/if}
 </div>
+  <!-- AI-18: progress and success are a toast over the page, so they never move the controls. A failure stays in the flow, where it is read. -->
+  <div class="live toast" aria-live="polite" role="status" onpointerenter={() => (hold = true)} onpointerleave={() => (hold = false)} onfocusin={() => (hold = true)} onfocusout={() => (hold = false)}>
+    {#if ui.busy}<p class="note info">Sending request...</p>
+    {:else if ui.notice}<p class="note ok"><b>Accepted.</b> {ui.notice} <button class="btn ghost small" onclick={() => (ui.notice = '')}>Dismiss</button></p>{/if}
+  </div>
 <HealthFooter bind:el={footEl} />
 <Palette />
 {#if lightbox.open}<Lightbox />{/if}

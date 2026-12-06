@@ -35,7 +35,7 @@ module.exports = suite('m784', [
     const form = drawer.getByRole('form', {name: 'Card spending limit'});
     await form.getByRole('textbox', {name: 'Card limit (USD)'}).fill('12');
     await form.getByRole('button', {name: 'Save card limit'}).click();
-    await t.page.locator('.main .live > .note.ok').filter({hasText: 'Spending limits saved.'}).waitFor();
+    await t.page.locator('.live.toast > .note.ok').filter({hasText: 'Spending limits saved.'}).waitFor();
     assert.equal(current().limits.limit_usd, 12);
     await noOverflow(t);
     await t.shot(`m784-card-${t.vpName}.png`);
@@ -58,7 +58,7 @@ module.exports = suite('m784', [
     await form.getByRole('textbox', {name: 'Daily project limit (USD)', exact: true}).fill('4.50');
     await form.getByRole('checkbox', {name: 'Pause on unpriced calls when a limit applies'}).check();
     await form.getByRole('button', {name: 'Save project limits'}).click();
-    await t.page.locator('.main .live > .note.ok').filter({hasText: 'Spending limits saved.'}).waitFor();
+    await t.page.locator('.live.toast > .note.ok').filter({hasText: 'Spending limits saved.'}).waitFor();
     assert.deepEqual(limits, {limit_usd: 20, daily_limit_usd: 4.5, block_unpriced: true});
     await noOverflow(t);
     await t.shot(`m784-project-${t.vpName}.png`);

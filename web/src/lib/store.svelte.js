@@ -1,4 +1,4 @@
-import {api, post, put, del, readAll, enc, onUnauthorized} from './api.js';
+import {api, post, put, del, readAll, enc, onUnauthorized, keepDetail} from './api.js';
 import {initialAuth, authReduce, roleOf, needOf, credentials} from './auth.js';
 import * as prefs from './prefs.js';
 import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard} from './format.js';
@@ -316,6 +316,7 @@ export async function submit(fn, okMessage = '', target = '', {concurrent = fals
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(true, ui.notice, target));
     return true;
   } catch (e) {
+    keepDetail(e); // a reworded error (for example a board move refusal) keeps its "Request details"
     ui.failure = e.message;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, e.message, target));
     return false;

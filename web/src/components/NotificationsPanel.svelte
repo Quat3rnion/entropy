@@ -24,6 +24,9 @@
   const known = id => !!id && (ui.cardList ?? []).some(c => c.id === id);
   const markRead = n => { actionErr = ''; return submit(async () => { await post(`/notifications/${enc(n.id)}/read`, {}); await load(); }, 'Marked read.', n.title).then(ok => { if (!ok) actionErr = ui.failure; return ok; }); };
   const openCard = id => { ui.view = 'board'; selectCard(id); };
+  // SH-10: the controller writes full IDs into the text. Show a loaded card by its title and any other ID in its short form; the full text stays in the tooltip.
+  const FULL_ID = /\b(card|attempt|run|ses|prj)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g;
+  const readable = text => text.replace(FULL_ID, id => { const c = id.startsWith('card-') && (ui.cardList ?? []).find(x => x.id === id); return c ? `"${c.title}"` : shortId(id); });
 </script>
 
 <section class="panel" aria-labelledby="nt-h">
@@ -40,9 +43,9 @@
           <li class="item-card" class:unread={!n.read} data-note={n.id} data-read={String(n.read)} data-kind={n.kind}>
             <div class="between"><b data-note-title>{redactText(n.title)}</b>
               <span class="badges"><span class="badge" data-tone={noteTone(n.kind)}><span class="shape" aria-hidden="true"></span>{n.kind}</span>
-                <span class="badge" data-tone={n.read ? 'unknown' : 'info'} data-read-state><span class="shape" aria-hidden="true"></span>{n.read ? 'read' : 'unread'}</span></span></div>
-            {#if n.body}<p class="pre-wrap" data-note-body>{redactText(n.body)}</p>{/if}
-            <p class="xs faint"><time datetime={n.at} title={clock(n.at)}>{relTime(n.at, ui.now)}</time>{#if n.card_id} | card <code>{shortId(n.card_id)}</code>{/if}{#if n.session_id} | session <code>{shortId(n.session_id)}</code>{/if}</p>
+                <span class="badge" data-tone={n.read ? 'unknown' : 'accent'} data-read-state><span class="shape" aria-hidden="true"></span>{n.read ? 'read' : 'unread'}</span></span></div>
+            {#if n.body}<p class="pre-wrap" data-note-body title={redactText(n.body)}>{readable(redactText(n.body))}</p>{/if}
+            <p class="xs faint"><time datetime={n.at} title={clock(n.at)}>{relTime(n.at, ui.now)}</time>{#if n.card_id}{' '}| card <code>{shortId(n.card_id)}</code>{/if}{#if n.session_id}{' '}| session <code>{shortId(n.session_id)}</code>{/if}</p>
             <div class="cluster row-acts">
               {#if !n.read}<button class="btn small" disabled={ui.busy} onclick={() => markRead(n)} aria-label="Mark {redactText(n.title)} as read">Mark read</button>{/if}
               {#if known(n.card_id)}<button class="btn small" onclick={() => openCard(n.card_id)}>Open the card</button>{/if}

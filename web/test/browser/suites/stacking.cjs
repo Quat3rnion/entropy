@@ -97,6 +97,8 @@ module.exports = suite('stacking', [
     assert.ok(r.drawer.bottom <= r.foot.top + 1, `drawer bottom ${r.drawer.bottom} runs under the footer ${r.foot.top}`);
     if (t.vpName === 'tablet') assert.ok(r.drawer.top >= r.header.bottom - 1 || r.drawer.top >= (r.jobs ? r.jobs.bottom : r.header.bottom) - 1, 'drawer runs under the header');
     const cov = await t.page.evaluate(coveredShare, '.drawer'); assert.equal(cov.ok, cov.total, 'drawer covered by ' + cov.bad.join(', '));
+    // The sheet makes the footer inert (SH-6), and inert elements are not hit-testable. Check the paint order without it.
+    await t.page.evaluate(() => { document.querySelector('.foot').inert = false; });
     const foot = await t.page.evaluate(coveredShare, '.foot'); assert.ok(foot.ok >= foot.total - 1, 'footer is covered by ' + foot.bad.join(', '));
     await t.shot(`after-drawer-${t.vpName}.png`);
   }},
@@ -117,7 +119,9 @@ module.exports = suite('stacking', [
   {name: 'many job chips and a 120 character project name do not break the header (mocked)', viewports: ['desktop', 'tablet', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const long = 'A very long project name that keeps going and going so that the picker and the header have to cope with it 1234567890';
     await fake(t.page).route(['GET /api/projects'], r => json(r, t.data.projects.map((p, i) => i === 0 ? {...p, name: long} : p)));
-    await fake(t.page).route(['GET /api/runs'], r => json(r, Array.from({length: 14}, (_, i) => fakeRun(i))));
+    // SH-1: a run on a card that is not loaded is not a job chip, so the strip is filled with live sessions.
+    const at = new Date().toISOString();
+    await fake(t.page).route(['GET /api/sessions'], r => json(r, Array.from({length: 14}, (_, i) => ({id: `ses-mock-${i}`, agent: 'worker', project: t.data.projectId, profile_id: 'general', goal: `Mocked live session with a rather long goal ${i}`, status: 'running', created_at: at, updated_at: at}))));
     await t.open(); await t.page.waitForFunction(() => document.querySelectorAll('.jobs .chip').length >= 14, null, {timeout: 12000});
     const m = await t.page.evaluate(() => ({sw: document.documentElement.scrollWidth, chrome: document.querySelector('.chrome').getBoundingClientRect().height, jobs: document.querySelector('.jobs').getBoundingClientRect().height, strip: (() => { const c = document.querySelector('.jobs .chips'); return {sw: c.scrollWidth, cw: c.clientWidth}; })()}));
     assert.ok(m.sw <= t.vp.width, `page overflows: ${m.sw}`); assert.ok(m.chrome < 230, `header grew to ${m.chrome}px`); assert.ok(m.jobs < 60, `job strip wrapped to ${m.jobs}px`); assert.ok(m.strip.sw > m.strip.cw, 'chips should scroll inside the strip');

@@ -99,7 +99,7 @@
       aria-describedby={reason || hint ? `${uid}-h` : undefined}
       disabled={disabled || loading || options.length === 0} placeholder={open ? (selectedLabel || placeholder) : placeholder}
       value={open ? q : selectedLabel} oninput={e => { q = e.currentTarget.value; typed(); }} onfocus={show} onclick={() => { if (!open) show(); }} onkeydown={key}>
-    <span class="caret" aria-hidden="true"></span>
+    <span class="combo-caret" aria-hidden="true"></span>
     {#if clearable && chosen.length && !multiple}<button type="button" class="clear" aria-label="Clear {label}" onclick={clear}>x</button>{/if}
   </div>
   {#if open && options.length}

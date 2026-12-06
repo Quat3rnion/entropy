@@ -10,9 +10,16 @@
     value = tabs[next].id; onchange?.(value);
     queueMicrotask(() => document.getElementById(`${idPrefix}-${tabs[next].id}`)?.focus());
   }
+  // A tab list wider than its box scrolls (style.css gives .seg.scroll an edge shadow as the cue). Keep the selected tab in view.
+  let list = $state();
+  $effect(() => { const id = value; const b = list?.querySelector(`[role=tab][aria-selected=true]`); if (!id || !b || list.scrollWidth <= list.clientWidth) return;
+    // Scroll the list only, never the page (scrollIntoView would also move the page vertically).
+    const lr = list.getBoundingClientRect(), br = b.getBoundingClientRect();
+    if (br.left < lr.left) list.scrollLeft -= lr.left - br.left + 16; else if (br.right > lr.right) list.scrollLeft += br.right - lr.right + 16;
+  });
 </script>
 
-<div class="seg scroll" role="tablist" aria-label={label}>
+<div class="seg scroll" role="tablist" aria-label={label} bind:this={list}>
   {#each tabs as t, i (t.id)}
     <button role="tab" id="{idPrefix}-{t.id}" aria-selected={value === t.id} aria-controls="{idPrefix}-panel"
       tabindex={value === t.id ? 0 : -1} class:on={value === t.id}

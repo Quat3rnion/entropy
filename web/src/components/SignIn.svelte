@@ -11,6 +11,9 @@
   const setup = $derived(!ui.auth.has_users);
   let f = $state({name: '', password: '', confirm: ''}), err = $state(''), busy = $state(false), nameEl = $state();
   const problem = $derived(setup ? setupProblem(f) : signInProblem(f));
+  // SH-15: the hint says why the button is disabled; the fields and the button point to it.
+  const showProblem = $derived(!!problem && !!(f.name || f.password || f.confirm));
+  const hintId = $derived(showProblem ? 'si-problem' : undefined);
 
   async function go(e) {
     e.preventDefault();
@@ -37,12 +40,12 @@
         <InfoNote topic="sign-in">{#if setup}The host starts the controller with <code>ENTROPY_REQUIRE_AUTH</code> on, and no user exists yet. The first user is an owner. An owner adds the other users in Control Center, Access.{:else}Sign-in is on for this controller{ui.auth.env_forced ? ': the host sets ENTROPY_REQUIRE_AUTH' : ': an owner turned it on'}. Your role decides what you can change. The session is a cookie that this page cannot read.{/if}</InfoNote></span>
       {#if ui.auth.expired}<p class="note warn" role="status" data-expired>Your session ended. Sign in again to go back to {viewLabel(ui.view)}.</p>{/if}
       <form class="form" onsubmit={go} aria-labelledby="si-h" novalidate>
-        <label class="field"><span>{setup ? 'Owner name' : 'User name'}</span><input id="si-name" bind:this={nameEl} bind:value={f.name} autocomplete="username" spellcheck="false" autocapitalize="off" maxlength="120" required></label>
-        <label class="field"><span>Password</span><input id="si-pass" type="password" bind:value={f.password} autocomplete={setup ? 'new-password' : 'current-password'} required></label>
-        {#if setup}<label class="field"><span>Repeat the password</span><input type="password" bind:value={f.confirm} autocomplete="new-password" required></label>{/if}
-        {#if problem && (f.name || f.password || f.confirm)}<p class="hint bad-t" data-problem>{problem}</p>{/if}
+        <label class="field"><span>{setup ? 'Owner name' : 'User name'}</span><input id="si-name" aria-describedby={hintId} bind:this={nameEl} bind:value={f.name} autocomplete="username" spellcheck="false" autocapitalize="off" maxlength="120" required></label>
+        <label class="field"><span>Password</span><input id="si-pass" aria-describedby={hintId} type="password" bind:value={f.password} autocomplete={setup ? 'new-password' : 'current-password'} required></label>
+        {#if setup}<label class="field"><span>Repeat the password</span><input type="password" aria-describedby={hintId} bind:value={f.confirm} autocomplete="new-password" required></label>{/if}
+        {#if showProblem}<p class="hint bad-t" id="si-problem" role="status" data-problem>{problem}</p>{/if}
         {#if err}<p class="note bad" role="alert" data-signin-error>{err}</p>{/if}
-        <button class="btn primary si-go" disabled={busy || !!problem} aria-busy={busy}>{busy ? (setup ? 'Creating…' : 'Signing in…') : setup ? 'Create owner and sign in' : 'Sign in'}</button>
+        <button class="btn primary si-go" aria-describedby={hintId} disabled={busy || !!problem} aria-busy={busy}>{busy ? (setup ? 'Creating…' : 'Signing in…') : setup ? 'Create owner and sign in' : 'Sign in'}</button>
       </form>
     </div>
   </section>

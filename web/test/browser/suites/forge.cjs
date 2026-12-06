@@ -197,7 +197,7 @@ module.exports = suite('forge', [
   }},
   {name: 'gitlab issues: a GitLab error from the controller is an alert; an empty answer says what filter found nothing', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeForge(t, {settings: CONFIGURED, token: OK_TOKEN, issues: []}); await gl(t); await t.page.locator('[data-no-items]').waitFor(); assert.match(await t.page.locator('[data-no-items]').innerText(), /No opened issues/);
-    st.token = 'GitLab returned HTTP 403: forbidden'; await t.page.locator('[data-refresh-items]').click(); await t.page.locator('[data-items-error]').waitFor(); assert.match(await t.page.locator('[data-items-error]').innerText(), /HTTP 403: forbidden \(400\)/);
+    st.token = 'GitLab returned HTTP 403: forbidden'; await t.page.locator('[data-refresh-items]').click(); await t.page.locator('[data-items-error]').waitFor(); assert.match(await t.page.locator('[data-items-error]').innerText(), /HTTP 403: forbidden/);
   }},
   {name: 'gitlab detail: opening an item shows its description and comments as sanitised Markdown with author and time; hostile remote text never runs; a comment error is shown', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeForge(t, {settings: CONFIGURED, token: OK_TOKEN, issues: [ISSUE(7, {description: EVIL, labels: ['bug'], assignees: ['bo'], milestone: 'v1'}), ISSUE(8)], comments: {'issue:7': [{id: 1, author: 'bo', body: '**First** reply', created_at: at}, {id: 2, author: 'cy', body: EVIL, created_at: at}], 'issue:8': 'GitLab returned HTTP 500: boom'}});
@@ -206,7 +206,7 @@ module.exports = suite('forge', [
     assert.match(await d.locator('[data-comment="1"]').innerText(), /bo[\s\S]*ago[\s\S]*First reply/); assert.equal(await d.locator('[data-comment="1"] strong').innerText(), 'First'); assert.equal(await d.locator('script').count(), 0); assert.equal(await d.locator('a[href^="javascript"]').count(), 0);
     assert.equal(await t.page.evaluate(() => window.__forgePwned ?? 0), 0, 'remote HTML ran'); assert.ok(!(await d.innerText()).includes('hunter2hunter2'), 'a secret in remote text was not redacted'); assert.match(await d.innerText(), /Assignees[\s\S]*bo[\s\S]*Milestone[\s\S]*v1/);
     assert.equal(await d.locator('[data-web-url]').getAttribute('rel'), 'noopener noreferrer'); await t.shot(`gl-detail-${t.vpName}.png`); await noOverflow(t);
-    await t.page.locator('[data-item="8"] .fr-open').click(); await t.page.locator('[data-comments-error]').waitFor(); assert.match(await t.page.locator('[data-comments-error]').innerText(), /HTTP 500: boom \(400\)/);
+    await t.page.locator('[data-item="8"] .fr-open').click(); await t.page.locator('[data-comments-error]').waitFor(); assert.match(await t.page.locator('[data-comments-error]').innerText(), /HTTP 500: boom/);
   }},
 
   // ================= actions =================
@@ -221,7 +221,7 @@ module.exports = suite('forge', [
     assert.match(await row.innerText(), /!3[\s\S]*draft[\s\S]*conflicts[\s\S]*pipeline failed[\s\S]*feature\/3 → main/); await row.locator('[data-link-toggle]').click(); const card = C(t); await pick(t, 'Card to link !3 to', new RegExp('^' + card.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     await row.locator('[data-link-confirm]').click(); await row.locator('[data-linked-ok]').waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'POST', path: `/cards/${card.id}/forge/link`, body: {kind: 'merge_request', gitlab_project: '42', iid: 3, gitlab_origin: 'https://git.example'}}); assert.match(await row.locator('[data-linked]').innerText(), new RegExp('Linked to\\s+' + card.title.slice(0, 20).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     await t.page.getByRole('group', {name: 'State'}).getByRole('button', {name: 'merged'}).click(); await t.page.waitForFunction(() => document.querySelectorAll('[data-forge-items=merge_request] [data-item]').length === 1); assert.ok(st.gets.at(-1).includes('state=merged'));
-    st.failLink = 'not found: projects/42/merge_requests/4'; const r4 = t.page.locator('[data-item="4"]'); await r4.locator('[data-link-toggle]').click(); await pick(t, 'Card to link !4 to', /./); await r4.locator('[data-link-confirm]').click(); await r4.locator('[data-row-error]').waitFor(); assert.match(await r4.locator('[data-row-error]').innerText(), /not found: projects\/42\/merge_requests\/4 \(400\)/);
+    st.failLink = 'not found: projects/42/merge_requests/4'; const r4 = t.page.locator('[data-item="4"]'); await r4.locator('[data-link-toggle]').click(); await pick(t, 'Card to link !4 to', /./); await r4.locator('[data-link-confirm]').click(); await r4.locator('[data-row-error]').waitFor(); assert.match(await r4.locator('[data-row-error]').innerText(), /not found: projects\/42\/merge_requests\/4/);
     await t.shot(`gl-mrs-${t.vpName}.png`); await noOverflow(t);
   }},
 
@@ -239,7 +239,7 @@ module.exports = suite('forge', [
   {name: 'gitlab links: a sync the controller refuses shows its error; with no links Sync is off and the empty state says how to make one', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeForge(t, {settings: CONFIGURED, token: OK_TOKEN}); await gl(t); await t.page.locator('#gl-links').click(); await t.page.locator('[data-no-links]').waitFor(); assert.ok(await t.page.locator('[data-sync]').isDisabled());
     st.links.push({id: 'flnk-x', card_id: C(t).id, project_id: P(t), kind: 'issue', gitlab_project: '42', iid: 1, web_url: '', title: 'x', state: 'opened', created_at: at, updated_at: at}); st.token = 'no token: set GITLAB_TOKEN on the controller host'; await t.page.getByRole('button', {name: 'Refresh'}).last().click(); await t.page.locator('[data-link]').waitFor();
-    await t.page.locator('[data-sync]').click(); await t.page.locator('[data-sync-error]').waitFor(); assert.match(await t.page.locator('[data-sync-error]').innerText(), /Sync stopped\.[\s\S]*no token: set GITLAB_TOKEN on the controller host \(400\)/);
+    await t.page.locator('[data-sync]').click(); await t.page.locator('[data-sync-error]').waitFor(); assert.match(await t.page.locator('[data-sync-error]').innerText(), /Sync stopped\.[\s\S]*no token: set GITLAB_TOKEN on the controller host/);
   }},
 
   // ================= inspector and board =================

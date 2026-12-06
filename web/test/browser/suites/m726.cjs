@@ -136,7 +136,7 @@ module.exports = suite('m726', [
     await ask(t, 'broken'); await ev(t, 'delta', 'Half'); await ev(t, 'error', 'upstream closed the connection'); const e = asst(t).locator('[data-stream-error]'); await e.waitFor();
     assert.equal(await e.getAttribute('role'), 'alert'); assert.match(await e.innerText(), /upstream closed the connection/); assert.match(await asst(t).locator('[data-answer]').innerText(), /Half/);
     await t.page.evaluate(() => { window.__sse.refuse = 'project prj-x does not exist'; }); await composer(t).fill('refused'); await t.page.keyboard.press('Enter'); const r = conv(t).locator('[data-chat-error]'); await r.waitFor();
-    assert.match(await r.innerText(), /refused this message: \/chat\/stream: project prj-x does not exist \(400\)/); assert.equal(await composer(t).inputValue(), 'refused', 'a refused message was dropped from the composer');
+    assert.match(await r.innerText(), /refused this message: \/chat\/stream: project prj-x does not exist/); assert.equal(await composer(t).inputValue(), 'refused', 'a refused message was dropped from the composer');
     await noOverflow(t); await view(t); await t.shot(`m726-errors-${t.vpName}.png`);
   }},
   {name: 'm726 at 360px: a long model name, long arguments and a long answer fit with no sideways scroll; the chip wraps in the header', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

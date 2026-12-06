@@ -318,7 +318,8 @@ export function activeJobs({cards = [], sessions = [], runs = []} = {}) {
     jobs.push({key: 'card-' + c.id, kind: 'card', id: c.id, label: c.title, sub: run ? `worker ${run.worker}` : runsKnown ? 'no run record: no worker reports' : 'run record not loaded', heartbeat: run?.last_heartbeat ?? null, orphan, live: !!run});
     byCard.delete(c.id);
   }
-  for (const r of byCard.values()) jobs.push({key: 'run-' + r.id, kind: 'run', id: r.card_id, label: cards.find(c => c.id === r.card_id)?.title ?? 'run ' + shortId(r.id), sub: `worker ${r.worker}`, heartbeat: r.last_heartbeat, orphan: false, live: true});
+  // An open run whose card is not loaded (no project open, or a card of another project) is not listed: this page cannot tell whether
+  // its card still runs, and the chip could open only a card outside the open project (SH-1, SH-2).
   for (const s of sessions.filter(liveSession)) jobs.push({key: 'ses-' + s.id, kind: 'session', id: s.id, label: s.goal || s.agent, sub: `${s.agent} ${s.status}`, heartbeat: null, orphan: false, live: true});
   return jobs;
 }

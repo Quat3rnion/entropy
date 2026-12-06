@@ -21,6 +21,7 @@
       {#each jobs as j (j.key)}
         <button class="chip" data-tone={j.orphan ? 'warn' : j.orphan === null ? 'unknown' : j.kind === 'session' ? 'info' : 'accent'} data-orphan={j.orphan === true ? '' : undefined} data-stalled-job={j.stalled ? '' : undefined} onclick={() => open(j)} title="Open {j.kind === 'session' ? 'session' : 'card'}">
           <span class="shape" aria-hidden="true" style={j.live ? 'animation: pulse 2s var(--ease) infinite' : undefined}></span>
+          <span class="chip-kind">{j.kind === 'session' ? 'Session' : 'Card'}</span>
           <span class="truncate">{j.label}</span>
           <span class="faint xs nowrap">{j.sub}{j.heartbeat ? `, beat ${relTime(j.heartbeat, ui.now)}` : ''}</span>
         </button>

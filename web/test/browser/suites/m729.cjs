@@ -201,7 +201,7 @@ module.exports = suite('m729', [
     assert.equal(await txt('q-3', '[data-queue-name]'), 'A schedule that no longer exists'); assert.ok(!/sch-gone/.test(await txt('q-3', '[data-queue-name]')), 'a raw id is the main label');
     assert.notEqual(await txt('q-1', '[data-queue-project]'), p, 'the project shows as a raw id'); assert.match(await txt('q-1', '[data-queue-at]'), /^3h ago$/);
     assert.equal(await q.locator('[data-queue-total]').innerText(), '4'); assert.equal(await q.locator('[data-queue-legacy]').count(), 0);
-    const ce = q.locator('[data-queue-cards-error]'); await ce.waitFor(); assert.match(await ce.innerText(), /card store is locked \(500\)/); assert.equal(await ce.getAttribute('role'), 'alert'); assert.ok(!/elsewhere/.test(await ce.innerText()), 'cards were read for a project no card item needs');
+    const ce = q.locator('[data-queue-cards-error]'); await ce.waitFor(); assert.match(await ce.innerText(), /card store is locked/); assert.equal(await ce.getAttribute('role'), 'alert'); assert.ok(!/elsewhere/.test(await ce.innerText()), 'cards were read for a project no card item needs');
     assert.equal(await txt('q-9', '[data-queue-name]'), 'A card whose title is not loaded'); assert.equal(await txt('q-9', 'code'), 'far'); assert.match(await txt('q-1', '.qw-meta'), / · queued 3h ago$/);
     await noOverflow(t); await q.scrollIntoViewIfNeeded(); await t.shot(`m729-queue-${t.vpName}.png`);
     // Two steps, by keyboard: the first press arms, the second sends DELETE; the list reloads.
@@ -210,7 +210,7 @@ module.exports = suite('m729', [
     assert.deepEqual(st.deletes, ['q-2']); assert.ok(st.gets > gets, 'the queue was not read again'); assert.match(await q.locator('[data-queue-cancel-result]').innerText(), /Cancelled Nightly dependency audit\./);
     // A refused cancel shows the controller's error at the row.
     await it('q-3').getByRole('button', {name: 'Cancel'}).click(); await it('q-3').getByRole('button', {name: 'Confirm cancel'}).click();
-    const e = it('q-3').locator('[data-row-error]'); await e.waitFor(); assert.match(await e.innerText(), /queue store is locked \(500\)/); assert.equal(await it('q-3').count(), 1);
+    const e = it('q-3').locator('[data-row-error]'); await e.waitFor(); assert.match(await e.innerText(), /queue store is locked/); assert.equal(await it('q-3').count(), 1);
     // Last item gone: the empty state.
     await it('q-1').getByRole('button', {name: 'Cancel'}).click(); await it('q-1').getByRole('button', {name: 'Confirm cancel'}).click(); await it('q-1').waitFor({state: 'detached'});
     st.items = []; other.length = 0; await q.locator('[data-queue-refresh]').click(); await q.locator('[data-queue-empty]').waitFor(); await noOverflow(t); await t.shot(`m729-queue-empty-${t.vpName}.png`);

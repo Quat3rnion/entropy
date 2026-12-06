@@ -27,7 +27,7 @@ module.exports = suite('git', [
   {name: 'git: Git is a main view before GitLab; with no enrolled directory it says so, says what to do, and links to Project location', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
     await fake(t.page).route(['GET /api/git/overview'], r => json(r, {error: 'the project has no enrolled directory'}, 400)); await git(t);
     const tabs = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())); assert.equal(tabs[tabs.indexOf('Git') + 1], 'Forge'); assert.equal(tabs[tabs.indexOf('Git') - 1], 'Files');
-    const e = t.page.locator('[data-git-nodir]'); await e.waitFor(); assert.match(await e.innerText(), /No directory is enrolled[\s\S]*Project location[\s\S]*the project has no enrolled directory \(400\)/); assert.equal(await t.page.locator('#git-timeline').count(), 0, 'tabs shown with no checkout');
+    const e = t.page.locator('[data-git-nodir]'); await e.waitFor(); assert.match(await e.innerText(), /No directory is enrolled[\s\S]*Project location[\s\S]*the project has no enrolled directory/); assert.equal(await t.page.locator('#git-timeline').count(), 0, 'tabs shown with no checkout');
     await t.shot(`git-nodir-${t.vpName}.png`); await noOverflow(t); await e.getByRole('button', {name: 'Open Project location'}).click(); await t.page.waitForTimeout(300); assert.ok(await t.page.getByRole('heading', {name: /Project location|Creating a project/}).first().isVisible());
   }},
   {name: 'git: when the loaded project list says no directory is enrolled, no git request is made; Ask the controller again asks and shows its answer', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
@@ -93,7 +93,7 @@ module.exports = suite('git', [
     await git(t); await t.page.locator('[data-commit="aaa1111"] .git-open').click(); const d = t.page.locator('[data-git-commit]'); await d.locator('.udiff').waitFor();
     assert.match(await d.locator('.udiff').innerText(), /<script>window\.__gitPwned=1<\/script>/); assert.equal(await d.locator('.udiff script, .udiff img').count(), 0); assert.equal(await t.page.evaluate(() => window.__gitPwned ?? 0), 0);
     assert.match(await d.locator('[data-diff-truncated]').innerText(), /longer than 256 KB/); assert.match(await d.locator('[data-file="logo.png"]').innerText(), /binary/); assert.match(await d.innerText(), /HEAD -> main[\s\S]*tag v1/);
-    await t.page.locator('[data-commit="bbb2222"] .git-open').click(); await t.page.locator('[data-commit-error]').waitFor(); assert.match(await t.page.locator('[data-commit-error]').innerText(), /bad object \(400\)/);
+    await t.page.locator('[data-commit="bbb2222"] .git-open').click(); await t.page.locator('[data-commit-error]').waitFor(); assert.match(await t.page.locator('[data-commit-error]').innerText(), /bad object/);
   }},
 
   {name: 'git: null line counts show as not counted (never +0 -0); a merge commit with no patch lines has no Diff target and says so; history clears the open commit (CD-2, CD-3, CD-13)', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);

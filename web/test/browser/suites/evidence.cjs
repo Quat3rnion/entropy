@@ -35,12 +35,12 @@ module.exports = suite('evidence', [
     await tab(t, /^Patch/).click(); assert.match(await panel(t).innerText(), /Patch unavailable/);
     await tab(t, /^Activity/).click(); assert.match(await panel(t).innerText(), /Events unavailable/);
     await tab(t, 'Overview').click(); assert.match(await panel(t).innerText(), /Attempts unavailable/);
-    assert.match(await panel(t).locator('.note.bad[role=alert]').first().innerText(), /500/); await t.shot('after-unavailable.png');
+    assert.match(await panel(t).locator('.note.bad[role=alert]').first().innerText(), /boom/); // the status is detail, not message (AI-10) await t.shot('after-unavailable.png');
   }},
   {name: 'failed board and card-list reads are visible errors, not an empty board (mocked 500)', needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await fake(t.page).route(['GET /api/board'], r => json(r, {error: 'board is locked'}, 500), {url: '**/api/board*'}); await fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, {error: 'cards locked'}, 500), {url: '**/api/projects/*/cards'});
     await t.open(); await t.page.locator('.note.bad[role=alert]').first().waitFor(); const text = await t.page.locator('main').innerText();
-    assert.match(text, /board: .*board is locked.*500/s); assert.equal(await t.page.getByText('No cards yet').count(), 0, 'an empty-state claim was shown for a failed read');
+    assert.match(text, /board: .*board is locked/s); assert.equal(await t.page.getByText('No cards yet').count(), 0, 'an empty-state claim was shown for a failed read');
     const c = t.combo('Open a card'); assert.ok(await c.isDisabled()); assert.match(await t.page.locator('.combo').filter({has: c}).locator('.hint').innerText(), /Could not load: .*cards locked/);
     assert.match(await t.page.locator('.foot').innerText(), /\d+ visible errors?/); await t.shot('after-board-error.png');
   }},

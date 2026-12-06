@@ -31,7 +31,7 @@ module.exports = suite('m725', [
     await b.hover(); await t.page.waitForTimeout(80); assert.equal(await isOpen(b), false, 'opened without a delay');
     await pop.waitFor({state: 'visible'}); assert.equal(await isOpen(b), true);
     assert.equal(await b.getAttribute('aria-describedby'), await b.getAttribute('aria-controls'));
-    assert.match(await pop.innerText(), /controller picks one itself|route_key|provider_id/);
+    assert.match(await pop.innerText(), /controller picks (one|the model) itself|route_key|provider_id/);
     await pop.hover(); await t.page.waitForTimeout(300); assert.equal(await isOpen(b), true, 'moving onto the popup closed it');
     await t.shot(`m725-hover-${t.vpName}.png`);
     await t.page.mouse.move(5, 5); await pop.waitFor({state: 'hidden'}); assert.equal(await isOpen(b), false);
