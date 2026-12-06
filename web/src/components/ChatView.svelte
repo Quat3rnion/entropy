@@ -516,7 +516,8 @@
     {@const d = decisions[p.requestId]}{@const rk = 'appr:' + t.id + ':' + i}{@const cmd = typeof p.args?.command === 'string' ? p.args.command : ''}
     {@const creationSignIn = p.name === 'agent_create' && !['operator', 'admin', 'owner'].includes(ui.auth.principal?.role)}
     {@const change = isAgentChange(p.name)}
-    {@const decisionDisabled = creationSignIn || !p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)}
+    {@const decided = d?.state === 'approved' || d?.state === 'denied'}
+    {@const decisionDisabled = creationSignIn || !p.requestId || decided || d?.state === 'sending'}
     <div class="appr" data-chat-approval={p.requestId} data-state={d?.state ?? (p.orphan ? 'orphan' : 'pending')}>
       <div class="between"><span class="cluster"><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>approval</span><b>Allow <code>{p.name}</code>?</b></span>
         <InfoNote topic="tool approvals">The tool policy says Ask for this tool, so the controller waits for your decision before it runs the call. The run waits about 45 seconds, then reports that the tool awaits approval.</InfoNote></div>
@@ -541,11 +542,12 @@
           {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
         </div>
       {/snippet}
-      {#if change}<AgentChangeReview requestId={p.requestId} tool={p.name} {actions} />
+      {#if change}
+        {#if !decided}<AgentChangeReview requestId={p.requestId} tool={p.name} {actions} />{/if}
       {:else}{@render actions()}{/if}
-      {#if d?.state === 'approved' || d?.state === 'denied'}<p class="note slim {d.state === 'approved' ? 'ok' : 'warn'}" role="status" data-decision>{d.state === 'approved' ? 'Approved.' : 'Denied.'} The controller accepted the decision.</p>
+      {#if decided}<p class="note slim {d.state === 'approved' ? 'ok' : 'warn'}" role="status" data-decision>{d.state === 'approved' ? 'Approved.' : 'Denied.'} The controller accepted the decision.</p>
       {:else if d?.state === 'failed'}<p class="note bad slim" role="alert" data-decision-error>The decision was not recorded: {d.error}</p>{/if}
-      {#if p.orphan && d?.state !== 'approved' && d?.state !== 'denied'}<p class="note warn slim" role="status" data-orphan>The answer finished while this call waited, so the run continued without it. A decision now updates the approval request only.</p>{/if}
+      {#if p.orphan && !decided}<p class="note warn slim" role="status" data-orphan>The answer finished while this call waited, so the run continued without it. A decision now updates the approval request only.</p>{/if}
       {#if !p.requestId}<p class="hint xs">The controller sent no request id, so this call cannot be decided here. Use Control Center, Tool permissions.</p>{/if}
     </div>
   {/if}

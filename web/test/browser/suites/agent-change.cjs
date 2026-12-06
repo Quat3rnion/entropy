@@ -22,11 +22,12 @@ function policyRow(project) {
     ]}}};
   return edit;
 }
-async function pending(t, rows) {
+async function pending(t, rows, {removeDecided = false} = {}) {
   const calls = [], fake = controller(t.page, 'agent-change');
   await fake.route(['GET /api/permissions/pending'], r => json(r, rows));
   await fake.route(['POST /api/permissions/approvals/{id}/approve', 'POST /api/permissions/approvals/{id}/deny'], r => {
     calls.push([r.params.id, r.request().postDataJSON()]);
+    if (removeDecided) rows = rows.filter(row => row.id !== r.params.id);
     return json(r, {id: r.params.id, state: r.op.key.endsWith('/approve') ? 'approved' : 'denied'});
   });
   return calls;
@@ -87,7 +88,7 @@ module.exports = suite('agent-change', [
     await H.agentAuth(t, 'operator', false); H.fakeChat(t);
     const del = row('delete', 'agent_delete', t.data.projectId);
     del.proposal = {...del.proposal, scope: 'global', project_id: null};
-    const calls = await pending(t, [del, policyRow(t.data.projectId), {...del, id: 'mismatch', tool: 'agent_edit'}]);
+    const calls = await pending(t, [del, policyRow(t.data.projectId), {...del, id: 'mismatch', tool: 'agent_edit'}], {removeDecided: true});
     const stream = ['mismatch', 'not-on-list', 'policy', 'delete'].map(id =>
       `event: approval\ndata: ${JSON.stringify({id, name: id === 'policy' ? 'agent_edit' : 'agent_delete', request_id: id,
         arguments: {...del.proposal, name: 'untrusted stream target'}, arguments_hash: '0'.repeat(64),
@@ -113,6 +114,12 @@ module.exports = suite('agent-change', [
     await t.page.keyboard.press('Enter');
     await card.locator('[data-decision]').waitFor();
     assert.deepEqual(calls, [['delete', {reviewed_hash: hash}]]);
+    // Zen re-renders the review after the accepted request leaves the pending list.
+    await t.page.locator('.c-head [data-zen-toggle]').click();
+    await card.locator('[data-decision]').waitFor();
+    await card.getByText(/Loading the agent change/).waitFor({state: 'hidden'});
+    assert.doesNotMatch(await card.innerText(), /Approval is unavailable/);
+    assert.equal(await card.getByRole('button', {name: 'Approve', exact: true}).count(), 0);
     for (const id of ['mismatch', 'not-on-list']) {
       const item = t.page.locator(`[data-chat-approval="${id}"]`);
       assert.ok(await item.getByRole('button', {name: 'Approve'}).isDisabled());
