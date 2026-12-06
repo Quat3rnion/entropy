@@ -394,6 +394,10 @@ operations! {
         ("POST", "/api/workstations/{project}/{agent}/snapshot", Admin),
         ("POST", "/api/workstations/{project}/{agent}/prune", Admin),
     }
+    WorkstationSnapshots {
+        ("GET", "/api/workstations/{project}/{agent}/snapshots", Admin, NoBody, "200", "WorkstationSnapshots"),
+        ("POST", "/api/workstations/{project}/{agent}/snapshots/restore", Admin, Json("WorkstationRestoreRequest"), "200", "WorkstationRestoreResult"; max_body_bytes [1024]),
+    }
 
     // goals
     GetGoalsId {

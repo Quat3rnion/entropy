@@ -1107,6 +1107,105 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/users/{name}/role": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * PATCH auth/users/{name}/role
+         * @description Requires a signed-in Owner. Changes the role without changing the password. A lower role revokes the user's sessions; other changes keep them.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    name: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["UserRoleUpdate"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Principal"];
+                    };
+                };
+                /** @description Sign-in is missing or invalid. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The caller does not have the required role. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description User not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The last Owner cannot change to a lower role. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 1024 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
     "/api/board": {
         parameters: {
             query?: never;
@@ -21166,6 +21265,139 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/workstations/{project}/{agent}/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * GET workstations/{project}/{agent}/snapshots
+         * @description Lists snapshot metadata for this workstation. Requires Admin when sign-in is enabled.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    project: string;
+                    agent: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["WorkstationSnapshots"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/workstations/{project}/{agent}/snapshots/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST workstations/{project}/{agent}/snapshots/restore
+         * @description Replaces the workstation home and overlay from a snapshot of this workstation. Requires Admin when sign-in is enabled. Does not restore terminal state.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    project: string;
+                    agent: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["WorkstationRestoreRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["WorkstationRestoreResult"];
+                    };
+                };
+                /** @description Workstation or snapshot not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The workstation is in use, the request was already recorded, or an earlier restore needs host inspection. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 1024 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -22104,6 +22336,31 @@ export interface components {
             /** @description Optional response field for compatibility. The current controller omits it; clients can derive it from output_tokens and latency_ms. */
             output_tokens_per_second?: number | null;
             records: number;
+        };
+        UserRoleUpdate: {
+            /** @enum {string} */
+            role: "viewer" | "operator" | "admin" | "owner";
+        };
+        WorkstationRestoreRequest: {
+            id: string;
+            /**
+             * Format: uuid
+             * @description Use one UUID per confirmed restore. The controller does not run a recorded request again.
+             */
+            request_id: string;
+        };
+        WorkstationRestoreResult: {
+            id: string;
+        };
+        WorkstationSnapshots: {
+            snapshots: {
+                /** Format: date-time */
+                created_at: string;
+                id: string;
+                /** @enum {string} */
+                scope: "home_and_overlay";
+                size_bytes: number;
+            }[];
         };
     };
     responses: never;

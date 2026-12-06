@@ -104,22 +104,44 @@ module.exports = suite('cc-fixes', [
     assert.ok(await wrap.evaluate(e => e.scrollWidth <= e.clientWidth + 1), 'the Runtime table still scrolls sideways at 1024 px');
     await t.shot('cc-runtime-tablet.png');
   }},
-  {name: 'CC-7: an Owner changes a role by picking an existing user, not by typing a name', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const posts = [];
-    fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: false, env_forced: false, has_users: true, principal: {id: 'pri-0', name: 'owner-ana', role: 'owner'}}));
-    fake(t.page).route(['GET /api/auth/users'], r => json(r, [{id: 'pri-0', name: 'owner-ana', role: 'owner'}, {id: 'pri-1', name: 'bo', role: 'viewer'}]));
+  {name: 'CC-7: an Owner changes the role of an existing user without setting a password', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const posts = [], changes = [], owner = {id: 'pri-0', name: 'owner-ana', role: 'owner'}, bo = {id: 'pri-1', name: 'bo', role: 'viewer'};
+    await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: false, env_forced: false, has_users: true, principal: owner, route_hints: roles.owner.hints}));
+    await fake(t.page).route(['GET /api/auth/users'], r => json(r, [owner, bo]));
+    await fake(t.page).route(['PATCH /api/auth/users/{name}/role'], r => {
+      const body = r.request().postDataJSON();
+      changes.push({name: r.params.name, body});
+      if (r.params.name === owner.name) return json(r, {error: 'The last Owner cannot change to a lower role.'}, 409);
+      bo.role = body.role;
+      return json(r, bo);
+    });
     fake(t.page).route(['POST /api/auth/password'], r => { const b = r.request().postDataJSON(); posts.push(b); return json(r, {id: 'pri-1', name: b.name, role: b.role}); });
     await cc(t, 'Access');
     await t.page.locator('[data-user="bo"]').getByRole('button', {name: 'Change the role or password of bo'}).click();
-    const f = t.page.getByRole('form', {name: 'Set a password'});
+    const f = t.page.getByRole('form', {name: 'Change role or password'});
     assert.equal(await f.getByRole('group', {name: 'User'}).locator('[aria-pressed=true]').innerText(), 'Existing user');
     assert.match(await f.locator('[data-auth-current]').innerText(), /Current role: viewer/);
     assert.equal(await f.getByLabel(/^User name/).count(), 0, 'a typed name field is shown for an existing user');
-    await f.getByRole('button', {name: 'operator'}).click(); await f.getByLabel(/^New password/).fill('pw-1'); await f.getByLabel('Repeat the password').fill('pw-1');
+    await f.getByRole('button', {name: 'operator'}).click();
+    await f.getByRole('button', {name: 'Save role'}).click();
+    await t.page.locator('[data-auth-done]').filter({hasText: 'Role changed for bo to operator.'}).waitFor();
+    await t.page.locator('[data-user="bo"] [data-user-role]').filter({hasText: 'operator'}).waitFor();
+    assert.deepEqual(changes, [{name: 'bo', body: {role: 'operator'}}]);
+    assert.deepEqual(posts, [], 'saving a role also set a password');
+    await f.getByRole('button', {name: 'viewer'}).click();
+    await f.getByText(/Lowering the role ends/).waitFor();
+    await f.getByLabel(/^New password/).fill('pw-1'); await f.getByLabel('Repeat the password').fill('pw-1');
     await f.getByRole('button', {name: 'Set password'}).click(); await t.page.locator('[data-auth-done]').waitFor();
+    // Setting a password alone does not apply an unsaved role choice.
     assert.deepEqual(posts, [{name: 'bo', role: 'operator', password: 'pw-1'}]);
+    await t.page.locator('[data-user="owner-ana"]').getByRole('button', {name: 'Change the role or password of owner-ana'}).click();
+    await f.getByRole('button', {name: 'admin'}).click();
+    await f.getByRole('button', {name: 'Save role'}).click();
+    await f.getByRole('alert').filter({hasText: 'The last Owner cannot change to a lower role.'}).waitFor();
     // A new name that matches an existing user is refused, so a typo cannot silently change someone else.
-    await f.getByRole('button', {name: 'New user'}).click(); await f.getByLabel(/^User name/).fill('bo');
-    assert.match(await f.locator('[data-problem]').innerText(), /A user with this name exists/);
+    await f.getByRole('button', {name: 'New user'}).click();
+    const create = t.page.getByRole('form', {name: 'Set a password'});
+    await create.getByLabel(/^User name/).fill('bo');
+    assert.match(await create.locator('[data-problem]').innerText(), /A user with this name exists/);
   }},
 ]);

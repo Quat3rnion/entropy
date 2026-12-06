@@ -1,8 +1,7 @@
 <script>
   // Workstations (M770): the persistent computer each agent sees in the open project, with its home, its root filesystem layer (the overlay)
-  // and its terminals. Reads GET /api/workstations?project=<id>; reset, snapshot and prune are admin writes. The controller has no route to
-  // list or restore snapshots, so a snapshot ID is shown when it is taken and the page says that a restore needs host access. Sizes the controller did not send stay
-  // "unknown", never 0. See GLOSSARY.md for Workstation, Home, Terminal and Terminal state.
+  // and its terminals. Reset, snapshot, restore and prune are Admin actions. Sizes the controller did not send stay "unknown", never 0.
+  // See GLOSSARY.md for Workstation, Home, Terminal and Terminal state.
   import {untrack} from 'svelte';
   import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
@@ -11,10 +10,12 @@
   import {api, post} from '../lib/api.js';
   import {ui, submit, need} from '../lib/store.svelte.js';
   import {shortId, redactText} from '../lib/format.js';
-  import {mapWorkstations, workstationsPath, workstationPath, fmtBytes, pctText, resetPartsFor, defaultPart, resetPart, exitText, exitTone} from '../lib/workstations.js';
+  import {mapWorkstations, mapWorkstationSnapshots, newRestoreRequestId, workstationsPath, workstationPath, fmtBytes, pctText, resetPartsFor, defaultPart, resetPart, exitText, exitTone} from '../lib/workstations.js';
 
   let list = $state(null), err = $state(''), absent = $state(false), loading = $state(false), token = 0;
   let parts = $state({}), rowErr = $state({}), snaps = $state({}), done = $state({});
+  let snapshotLists = $state({}), showSnapshots = $state({});
+  const snapshotLoads = new Map();
 
   async function load() {
     const project = ui.project; if (!project) return;
@@ -28,10 +29,45 @@
       if (e.status === 404) { absent = true; err = ''; list = null; } else { absent = false; err = e.message; }
     } finally { if (t === token) loading = false; }
   }
-  $effect(() => { ui.project; untrack(() => { list = null; err = ''; absent = false; rowErr = {}; snaps = {}; done = {}; load(); }); });
+  $effect(() => { ui.project; untrack(() => { list = null; err = ''; absent = false; rowErr = {}; snaps = {}; done = {}; snapshotLists = {}; showSnapshots = {}; snapshotLoads.clear(); load(); }); });
 
   const key = w => `${w.project}\u0000${w.agent}`;
   const partOf = w => { const p = parts[key(w)] ?? defaultPart(w); return resetPartsFor(w).find(x => x.value === p && !x.disabled) ? p : defaultPart(w); };
+  const snapshotPath = (w, op = 'snapshots') => workstationPath(w.project || ui.project, w.agent, op);
+
+  async function loadSnapshots(w) {
+    const k = key(w), request = Symbol();
+    snapshotLoads.set(k, request);
+    snapshotLists[k] = {loading: true};
+    try {
+      const data = await api(snapshotPath(w));
+      if (snapshotLoads.get(k) === request) snapshotLists[k] = {rows: mapWorkstationSnapshots(data)};
+    } catch (e) {
+      if (snapshotLoads.get(k) === request) snapshotLists[k] = {
+        error: e.status === 404 ? 'Snapshot list is not available for this workstation.' : `Could not read snapshots: ${e.message}`
+      };
+    }
+  }
+  function toggleSnapshots(w) {
+    const k = key(w);
+    showSnapshots[k] = !showSnapshots[k];
+    if (showSnapshots[k]) loadSnapshots(w);
+  }
+  function restore(w, snapshot) {
+    const project = ui.project, k = key(w);
+    rowErr[k] = ''; done[k] = ''; snaps[k] = '';
+    return submit(async () => {
+      try {
+        await post(snapshotPath(w, 'snapshots/restore'), {id: snapshot.id, request_id: newRestoreRequestId()});
+      } catch (e) {
+        if (project === ui.project) rowErr[k] = `Restore failed: ${e.message}`;
+        throw e;
+      }
+      if (project !== ui.project) return;
+      done[k] = `Snapshot restored: ${snapshot.id}`;
+      await load();
+    }, `Snapshot of the workstation of ${w.agent} restored.`, w.agent);
+  }
 
   function reset(w) {
     const k = key(w), part = partOf(w), label = resetPart(part).label;
@@ -44,13 +80,15 @@
     }, `${label} of the workstation of ${w.agent} reset.`, w.agent);
   }
   function snapshot(w) {
-    const k = key(w); rowErr[k] = ''; done[k] = '';
+    const project = ui.project, k = key(w); rowErr[k] = ''; done[k] = '';
     return submit(async () => {
       let r;
       try { r = await post(workstationPath(w.project || ui.project, w.agent, 'snapshot'), {}); }
       catch (e) { rowErr[k] = `Snapshot failed: ${e.message}`; throw e; }
+      if (project !== ui.project) return;
       snaps[k] = typeof r?.id === 'string' && r.id ? r.id : '';
       done[k] = snaps[k] ? '' : 'The controller took a snapshot but returned no ID.';
+      if (showSnapshots[k]) await loadSnapshots(w);
     }, `Snapshot of the workstation of ${w.agent} taken.`, w.agent);
   }
   // Prune removes the Cargo, npm and pip caches from the home (POST .../prune). The controller answers with the new summary.
@@ -88,6 +126,9 @@
               {@const resetNeed = need('POST', workstationPath(w.project || ui.project, w.agent, 'reset'))}
               {@const snapNeed = need('POST', workstationPath(w.project || ui.project, w.agent, 'snapshot'))}
               {@const pruneNeed = need('POST', workstationPath(w.project || ui.project, w.agent, 'prune'))}
+              {@const snapshotsNeed = need('GET', snapshotPath(w))}
+              {@const restoreNeed = need('POST', snapshotPath(w, 'snapshots/restore'))}
+              {@const snapshotList = snapshotLists[k]}
               <li class="item-card ws-card" data-workstation={w.agent} aria-labelledby="ws-a-{wi}">
                 <div class="between">
                   <h3 class="ws-agent wrap-any" id="ws-a-{wi}">{w.agent}</h3>
@@ -150,12 +191,37 @@
                     <ConfirmButton label="Prune caches" confirmLabel="Confirm prune caches" disabled={!!pruneNeed || ui.busy} onconfirm={() => prune(w)} />
                     <RoleNeed need={pruneNeed} what="prune" />
                   </span>
-                  <p class="hint xs ws-lost" id="ws-lost-{wi}" data-ws-lost>{part.lost} This cannot be undone. A snapshot keeps a copy on the controller host; this page cannot list or restore snapshots, and a restore needs host access.</p>
+                  <p class="hint xs ws-lost" id="ws-lost-{wi}" data-ws-lost>{part.lost} This cannot be undone. A snapshot keeps a copy of the home and overlay on the controller host.</p>
                   <p class="hint xs" data-ws-prune-hint>Prune caches removes the Cargo, npm and pip caches from the home. Tools download them again when they need them.</p>
                 </div>
+                <div class="stack tight">
+                  <div class="cluster">
+                    <button type="button" class="btn small" aria-expanded={!!showSnapshots[k]} disabled={!!snapshotsNeed} onclick={() => toggleSnapshots(w)}>{showSnapshots[k] ? 'Hide snapshots' : 'View snapshots'}</button>
+                    <RoleNeed need={snapshotsNeed} what="view snapshots" />
+                  </div>
+                  {#if showSnapshots[k] && !snapshotsNeed}
+                    {#if snapshotList?.loading}<p class="hint" role="status">Loading snapshots…</p>
+                    {:else if snapshotList?.error}<div class="note warn" role="status">{snapshotList.error} <button type="button" class="btn small" onclick={() => loadSnapshots(w)}>Retry</button></div>
+                    {:else if !snapshotList?.rows?.length}<p class="hint">No snapshots for this workstation.</p>
+                    {:else}
+                      <ul class="plain stack tight" aria-label="Snapshots of {w.agent}">
+                        {#each snapshotList.rows as s (s.id)}
+                          <li class="item-card stack tight" data-ws-snapshot-row>
+                            <code class="wrap-any">{s.id}</code>
+                            <p class="hint xs">{#if s.created}<time datetime={s.created}>{new Date(s.created).toLocaleString()}</time>{:else}Unknown time{/if} · {fmtBytes(s.size)} · {s.scope || 'Unknown scope'}</p>
+                            <div class="cluster">
+                              <ConfirmButton label="Restore snapshot" confirmLabel="Confirm: replace home and overlay" small disabled={!!restoreNeed || ui.busy || !s.scope} onconfirm={() => restore(w, s)} />
+                              <RoleNeed need={restoreNeed} what="restore snapshot" />
+                            </div>
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  {/if}
+                </div>
                 {#if rowErr[k]}<p class="note bad slim" role="alert" data-row-error>{rowErr[k]}</p>{/if}
-                {#if snaps[k]}<p class="note ok slim" role="status" data-ws-snapshot>Snapshot taken: <code class="wrap-any">{snaps[k]}</code>. Write down this ID: the controller keeps the snapshot as <code>workstation-snapshots/{snaps[k]}.tar</code> in its state folder, and this page shows the ID only until you leave it.</p>{/if}
-                {#if done[k]}<p class="note ok slim" role="status" data-ws-done>{done[k]}</p>{/if}
+                {#if snaps[k]}<p class="note ok slim" role="status" data-ws-snapshot>Snapshot taken: <code class="wrap-any">{snaps[k]}</code></p>{/if}
+                {#if done[k]}<p class="note ok slim wrap-any" role="status" data-ws-done>{done[k]}</p>{/if}
               </li>
             {/each}
           </ul>

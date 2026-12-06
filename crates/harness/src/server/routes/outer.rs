@@ -293,6 +293,9 @@ group! {
     DeleteAuthUsersName {
         ("DELETE", "/api/auth/users/{name}", Owner),
     }
+    PatchAuthUsersNameRole {
+        ("PATCH", "/api/auth/users/{name}/role", Owner, Json("UserRoleUpdate"), "200", "Principal"; signed_in; max_body_bytes [1024]),
+    }
 }
 
 group! {

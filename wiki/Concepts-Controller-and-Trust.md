@@ -17,6 +17,12 @@ the sandbox, do not rely on the sandbox's filesystem or network restrictions.
 
 Keep the controller on a trusted host. Protect its state directory because it can contain credentials, session records, and project data. Set up the first owner on loopback and turn sign-in on in **Control Center → Access**. Check that a signed-out browser asks you to sign in. Only then expose the controller through a trusted HTTPS reverse proxy.
 
+A signed-in Owner can open **Access**, select **Change role or password** for a user, and use **Save role**. This does not change the password. A promotion keeps active sessions and gives them the new role. A demotion ends all sessions for that user. The controller refuses to demote the last Owner. API clients use `PATCH /api/auth/users/{name}/role`:
+
+```json
+{"role":"operator"}
+```
+
 Treat repository files, issue text, plugin packages, and remote tool output as untrusted input. Review code and grants before you enable extensions. Keep SSH keys on the controller host, outside project files and transcripts.
 
 For role and route details, see [Control Center settings](https://github.com/Quat3rnion/entropy/blob/main/docs/settings.md), the [HTTP API reference](https://github.com/Quat3rnion/entropy/blob/main/docs/api-reference.md), and [SECURITY.md](https://github.com/Quat3rnion/entropy/blob/main/SECURITY.md).

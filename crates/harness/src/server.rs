@@ -278,6 +278,51 @@ impl Api {
             }
             #[cfg(not(target_os = "linux"))]
             PostWorkstationsProjectAgentReset => not_found("not found"),
+            #[cfg(target_os = "linux")]
+            WorkstationSnapshots => {
+                use crate::workstation::{
+                    RestoreRequest, Workstation, RESTORE_ALREADY_RECORDED, RESTORE_BUSY,
+                    RESTORE_UNKNOWN, SNAPSHOT_NOT_FOUND,
+                };
+
+                let project = percent_decode(parts[2]);
+                let agent = percent_decode(parts[3]);
+                let state = &self.controller.dir;
+                let workstation = match self.workstation_sandbox(&project).and_then(|sandbox| {
+                    Workstation::open(
+                        state,
+                        &project,
+                        &agent,
+                        &sandbox.settings.workstation,
+                        false,
+                    )
+                }) {
+                    Ok(workstation) => workstation,
+                    Err(err) if err == "workstation not found" => return not_found(&err),
+                    Err(err) => return bad(&err),
+                };
+                if method == "GET" {
+                    return match workstation.snapshots(state) {
+                        Ok(rows) => ok(json!({"snapshots": rows})),
+                        Err(err) => bad(&err),
+                    };
+                }
+                let Ok(request) = serde_json::from_str::<RestoreRequest>(body) else {
+                    return bad("Supply a snapshot ID and a request UUID.");
+                };
+                match workstation.restore(state, &self.controller.effects, &request) {
+                    Ok(()) => ok(json!({"id": request.id})),
+                    Err(err) => match err.as_str() {
+                        SNAPSHOT_NOT_FOUND => not_found(&err),
+                        RESTORE_BUSY | RESTORE_UNKNOWN | RESTORE_ALREADY_RECORDED => {
+                            (409, json!({"error": err}).to_string())
+                        }
+                        _ => bad(&err),
+                    },
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            WorkstationSnapshots => not_found("not found"),
             PostProjects => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(v) => v,
@@ -402,6 +447,9 @@ impl Api {
                     payload["password"].as_str().unwrap_or(""),
                 ) {
                     Ok(principal) => ok(json!(principal)),
+                    Err(err) if err == crate::auth::LAST_OWNER_DEMOTION => {
+                        (409, json!({"error": err}).to_string())
+                    }
                     Err(err) => bad(&err),
                 }
             }
@@ -4903,6 +4951,24 @@ impl Api {
                     Ok(true) => ok(json!({"removed": name})),
                     Ok(false) => not_found(&name),
                     Err(err) => (409, json!({"error": err}).to_string()),
+                }
+            }
+            PatchAuthUsersNameRole => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct RoleUpdate {
+                    role: crate::auth::Role,
+                }
+                let Ok(update) = serde_json::from_str::<RoleUpdate>(body) else {
+                    return bad("Supply only a role: viewer, operator, admin, or owner.");
+                };
+                match auth.set_role(&percent_decode(parts[3]), update.role) {
+                    Ok(Some(principal)) => ok(json!(principal)),
+                    Ok(None) => not_found("User not found."),
+                    Err(err) if err == crate::auth::LAST_OWNER_DEMOTION => {
+                        (409, json!({"error": err}).to_string())
+                    }
+                    Err(err) => (500, json!({"error": err}).to_string()),
                 }
             }
         }

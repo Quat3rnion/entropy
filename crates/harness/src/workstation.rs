@@ -2,7 +2,7 @@
 //! base layer. The shared home and cache writes use a separate flock.
 
 use crate::sandbox::{Sandbox, WorkstationSettings};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -16,6 +16,13 @@ use std::sync::Mutex;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 100;
 const MIN_MERGE_LIMIT: u64 = 8 * 1024 * 1024;
+const RESTORE_PENDING: &str = "restore-pending";
+pub(crate) const RESTORE_BUSY: &str =
+    "The workstation is in use. Wait for its runs and commands to finish.";
+pub(crate) const RESTORE_UNKNOWN: &str = "An earlier restore did not finish. Ask the controller host administrator to check the workstation.";
+pub(crate) const RESTORE_ALREADY_RECORDED: &str =
+    "This restore request was already recorded. It will not run again.";
+pub(crate) const SNAPSHOT_NOT_FOUND: &str = "Snapshot not found for this workstation.";
 
 #[derive(Clone)]
 pub(crate) struct Workstation {
@@ -28,10 +35,26 @@ pub(crate) struct Workstation {
 
 pub(crate) struct Run {
     workstation: Workstation,
+    _activity: File,
     dir: Option<PathBuf>,
     base: Tree,
     generation: String,
     merged: Mutex<bool>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Snapshot {
+    id: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+    size_bytes: u64,
+    scope: &'static str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreRequest {
+    pub(crate) id: String,
+    pub(crate) request_id: uuid::Uuid,
 }
 
 #[derive(Serialize)]
@@ -107,7 +130,7 @@ fn copy(source: &Path, dest: &Path) -> Result<(), String> {
     }
 }
 
-fn lock(path: &Path) -> Result<File, String> {
+fn flock(path: &Path, mode: libc::c_int) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -115,17 +138,36 @@ fn lock(path: &Path) -> Result<File, String> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(error)?;
+        .open(path)?;
     loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
             return Ok(file);
         }
         let err = io::Error::last_os_error();
         if err.kind() != ErrorKind::Interrupted {
-            return Err(error(err));
+            return Err(err);
         }
     }
+}
+
+fn lock(path: &Path) -> Result<File, String> {
+    flock(path, libc::LOCK_EX).map_err(error)
+}
+
+fn try_exclusive(path: &Path) -> Result<File, String> {
+    flock(path, libc::LOCK_EX | libc::LOCK_NB).map_err(|err| {
+        if err.kind() == ErrorKind::WouldBlock {
+            RESTORE_BUSY.into()
+        } else {
+            error(err)
+        }
+    })
+}
+
+fn valid_snapshot_id(id: &str) -> bool {
+    id.strip_prefix("ws-")
+        .and_then(|suffix| uuid::Uuid::parse_str(suffix).ok())
+        .is_some_and(|uuid| id == format!("ws-{uuid}"))
 }
 
 fn component(value: &str) -> Result<String, String> {
@@ -165,6 +207,7 @@ impl Workstation {
         if create {
             private_dir(&dir).map_err(error)?;
             let _guard = lock(&dir.join("base.lock"))?;
+            check_restore_pending(&dir)?;
             private_dir(&dir.join("home")).map_err(error)?;
             let inbox = dir.join("home/inbox");
             if inbox
@@ -193,6 +236,7 @@ impl Workstation {
     }
 
     pub(crate) fn begin(&self, sandbox: &Sandbox, reset_overlay: bool) -> Result<Run, String> {
+        let activity = flock(&self.dir.join("activity.lock"), libc::LOCK_SH).map_err(error)?;
         let _home = self.home_lock()?;
         let _lock = lock(&self.dir.join("base.lock"))?;
         if reset_overlay {
@@ -203,6 +247,7 @@ impl Workstation {
         if !sandbox.overlay_available(&self.dir) {
             return Ok(Run {
                 workstation: self.clone(),
+                _activity: activity,
                 dir: None,
                 generation,
                 base: Tree::new(),
@@ -216,6 +261,7 @@ impl Workstation {
             copy(&self.dir.join("upper"), &dir.join("upper"))?;
             Ok(Run {
                 workstation: self.clone(),
+                _activity: activity,
                 dir: Some(dir.clone()),
                 base,
                 generation,
@@ -288,6 +334,8 @@ impl Workstation {
         let _guard = lock(&self.dir.join("base.lock"))?;
         let root = state.join("workstation-snapshots");
         private_dir(&root).map_err(error)?;
+        let markers = self.dir.join("snapshots");
+        private_dir(&markers).map_err(error)?;
         let id = format!("ws-{}", uuid::Uuid::new_v4());
         let dest = root.join(format!("{id}.tar"));
         let file = OpenOptions::new()
@@ -300,19 +348,192 @@ impl Workstation {
             .args(["--xattrs", "--format=pax", "-cf", "-", "-C"])
             .arg(&self.dir)
             .args(["home", "upper"])
-            .stdout(file)
+            .stdout(file.try_clone().map_err(error)?)
             .stderr(Stdio::null())
             .status()
             .map_err(error);
-        if result.is_ok_and(|status| status.success()) {
-            return Ok(id);
+        let result = result
+            .and_then(|status| {
+                status.success().then_some(()).ok_or_else(|| {
+                    "Could not snapshot the workstation within the time limit.".into()
+                })
+            })
+            .and_then(|()| {
+                file.sync_all().map_err(error)?;
+                File::open(&root)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(error)?;
+                // Publish the archive only for this workstation. Old archives lack
+                // this binding and cannot be selected by the API.
+                File::create_new(markers.join(&id)).map_err(error)?;
+                File::open(&markers)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(error)
+            });
+        if result.is_err() {
+            let _ = fs::remove_file(markers.join(&id));
+            let _ = fs::remove_file(dest);
         }
-        let _ = fs::remove_file(&dest);
-        Err("could not snapshot workstation within the limit".into())
+        result.map(|()| id)
+    }
+
+    fn snapshot_file(&self, state: &Path, id: &str) -> Result<File, String> {
+        if !valid_snapshot_id(id) || !self.dir.join("snapshots").join(id).is_file() {
+            return Err(SNAPSHOT_NOT_FOUND.into());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(
+                state
+                    .join("workstation-snapshots")
+                    .join(format!("{id}.tar")),
+            )
+            .map_err(|err| {
+                if err.kind() == ErrorKind::NotFound {
+                    SNAPSHOT_NOT_FOUND.into()
+                } else {
+                    error(err)
+                }
+            })?;
+        if !file.metadata().map_err(error)?.is_file() {
+            return Err(SNAPSHOT_NOT_FOUND.into());
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn snapshots(&self, state: &Path) -> Result<Vec<Snapshot>, String> {
+        let dirs = match fs::read_dir(self.dir.join("snapshots")) {
+            Ok(dirs) => dirs,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(error(err)),
+        };
+        let mut snapshots = Vec::new();
+        for entry in dirs {
+            let Ok(id) = entry.map_err(error)?.file_name().into_string() else {
+                continue;
+            };
+            let file = match self.snapshot_file(state, &id) {
+                Ok(file) => file,
+                Err(err) if err == SNAPSHOT_NOT_FOUND => continue,
+                Err(err) => return Err(err),
+            };
+            let metadata = file.metadata().map_err(error)?;
+            snapshots.push(Snapshot {
+                id,
+                created_at: metadata.modified().map_err(error)?.into(),
+                size_bytes: metadata.len(),
+                scope: "home_and_overlay",
+            });
+        }
+        snapshots.sort_unstable_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        Ok(snapshots)
+    }
+
+    pub(crate) fn restore(
+        &self,
+        state: &Path,
+        effects: &crate::effect::EffectLedger,
+        request: &RestoreRequest,
+    ) -> Result<(), String> {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+
+        let archive = self.snapshot_file(state, &request.id)?;
+        // Hold the exclusive activity lock through the swap. The shared form
+        // is held for each Run, including time between shell commands.
+        let _activity = try_exclusive(&self.dir.join("activity.lock"))?;
+        let _home = try_exclusive(&self.dir.join("home.lock"))?;
+        let _base = lock(&self.dir.join("base.lock"))?;
+        check_restore_pending(&self.dir)?;
+        let request_id = request.request_id.to_string();
+        let key = crate::effect::effect_key(&[
+            "workstation.restore",
+            &self.project,
+            &self.agent,
+            &request_id,
+        ]);
+        if effects.get(&key)?.is_some() {
+            return Err(RESTORE_ALREADY_RECORDED.into());
+        }
+        let stage = self.dir.join(RESTORE_PENDING);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .map_err(error)?;
+        let exchange = |part| {
+            renameat_with(
+                CWD,
+                stage.join(part),
+                CWD,
+                self.dir.join(part),
+                RenameFlags::EXCHANGE,
+            )
+            .map_err(error)
+        };
+        // A crash after the first exchange leaves the prior directories in
+        // staging. Block further writes instead of guessing what to replay.
+        let mut unknown = false;
+        let result = (|| {
+            let status = host("/usr/bin/tar")
+                .args([
+                    "--xattrs",
+                    "--no-same-owner",
+                    "--no-same-permissions",
+                    "-xf",
+                    "-",
+                    "-C",
+                ])
+                .arg(&stage)
+                .args(["--", "home", "upper"])
+                .stdin(archive)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(error)?;
+            if !status.success()
+                || !["home", "upper"].iter().all(|part| {
+                    stage
+                        .join(part)
+                        .symlink_metadata()
+                        .is_ok_and(|meta| meta.is_dir())
+                })
+            {
+                return Err("Could not extract the workstation snapshot.".into());
+            }
+            let station = File::open(&self.dir).map_err(error)?;
+            station.sync_all().map_err(error)?;
+            effects.begin(&key, &request.id)?;
+            exchange("upper")?;
+            unknown = true;
+            if let Err(err) = exchange("home") {
+                if exchange("upper").is_ok() {
+                    unknown = false;
+                }
+                return Err(err);
+            }
+            for name in ["quota-blocked", "conflicts.json"] {
+                match fs::remove_file(self.dir.join(name)) {
+                    Ok(()) => (),
+                    Err(err) if err.kind() == ErrorKind::NotFound => (),
+                    Err(err) => return Err(error(err)),
+                }
+            }
+            station.sync_all().map_err(error)?;
+            effects.complete(&key, &request.id)?;
+            unknown = false;
+            Ok(())
+        })();
+        if unknown {
+            return Err(RESTORE_UNKNOWN.into());
+        }
+        fs::remove_dir_all(stage).map_err(error)?;
+        result
     }
 
     fn home_lock(&self) -> Result<File, String> {
-        lock(&self.dir.join("home.lock"))
+        let guard = lock(&self.dir.join("home.lock"))?;
+        check_restore_pending(&self.dir)?;
+        Ok(guard)
     }
 
     fn inbox(&self) -> Result<PathBuf, String> {
@@ -564,6 +785,14 @@ impl Workstation {
             );
         }
         Ok(brief)
+    }
+}
+
+fn check_restore_pending(dir: &Path) -> Result<(), String> {
+    match dir.join(RESTORE_PENDING).symlink_metadata() {
+        Ok(_) => Err(RESTORE_UNKNOWN.into()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(error(err)),
     }
 }
 

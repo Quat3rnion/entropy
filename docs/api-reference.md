@@ -580,7 +580,8 @@ Response rules:
 | PUT | `/api/auth/settings` | Owner. Body `{required}`. Returns `{required}`. Returns 409 when you turn sign-in on and no owner exists, and when you turn it off while `ENTROPY_REQUIRE_AUTH` is set. |
 | GET | `/api/auth/users` | Owner. Returns `[{id, name, role}]`. It never returns password data. |
 | DELETE | `/api/auth/users/:name` | Owner. Removes one user. Removal of the last owner returns 409. |
-| POST | `/api/auth/password` | Owner. Body `{name, password, role}`. Creates a user or changes the password and role of a user. |
+| PATCH | `/api/auth/users/:name/role` | Signed-in Owner, even when sign-in is optional. Body `{role}`. Returns `{id, name, role}`. The password does not change. A lower role ends the user's sessions. A promotion or the same role keeps them. Returns 404 if the user does not exist and 409 if the user is the last Owner and the new role is lower. |
+| POST | `/api/auth/password` | Owner. Body `{name, password, role}`. Creates a user or changes the password and role of a user. Changes end the user's sessions. The last Owner cannot change to a lower role. |
 | GET | `/api/auth/session?token=` | Public. Returns the principal for the token, or 401. |
 | POST | `/api/auth/revoke` | Body `{token}`. Revokes that token and returns `{revoked: true}`. |
 | GET | `/api/health` | Public health check. |
@@ -609,4 +610,4 @@ least role that the request needs. The roles are ordered:
 A request without a session returns 401 `{"error": "sign in required"}`. A
 role that is too low returns 403, for example
 `{"error": "the admin role is required", "required": "admin", "role": "operator"}`.
-When sign-in is off, the controller does not check roles.
+When sign-in is off, routes that explicitly require sign-in still check roles.

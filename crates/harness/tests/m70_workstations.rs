@@ -214,6 +214,124 @@ fn quota_reset_snapshot_prune_and_api_roles() {
 }
 
 #[test]
+fn snapshot_list_and_restore_are_scoped_and_require_admin() {
+    use harness::auth::Role;
+    use serde_json::{json, Value};
+
+    let mut f = fixture::TerminalFixture::new();
+    let overlay = overlay_available(&f);
+    let install = if overlay {
+        "; echo saved > /opt/item"
+    } else {
+        ""
+    };
+    assert!(f
+        .shell(&format!("echo saved > \"$HOME/item\"{install}"))
+        .starts_with("exit 0 "));
+    f.ctx.owner = "other".into();
+    assert!(f.shell("true").starts_with("exit 0 "));
+    f.ctx.owner = "worker".into();
+    let api = harness::server::Api::new(f.controller.clone());
+    let project = f.ctx.services.project.as_deref().unwrap();
+    let path = format!("/api/workstations/{project}/worker/snapshots");
+    let other = format!("/api/workstations/{project}/other/snapshots");
+    let auth = &f.controller.auth;
+    let owner = auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    auth.set_password("operator", Role::Operator, "fixture-password")
+        .unwrap();
+    auth.set_required(true).unwrap();
+    let operator = auth
+        .authenticate("operator", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let call = |method: &str, route: &str, body: &str, token: &str| {
+        api.handle_with_auth(method, route, body, Some(token))
+    };
+    assert_eq!(call("GET", &path, "", &operator.token).0, 403);
+    assert_eq!(
+        call("POST", &format!("{path}/restore"), "{}", &operator.token).0,
+        403
+    );
+    let (status, body) = call("GET", &path, "", &owner.token);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"snapshots":[]})
+    );
+    let (status, body) = call(
+        "POST",
+        &format!("/api/workstations/{project}/worker/snapshot"),
+        "{}",
+        &owner.token,
+    );
+    assert_eq!(status, 200, "{body}");
+    let snapshot: Value = serde_json::from_str(&body).unwrap();
+    let id = snapshot["id"].as_str().unwrap();
+
+    let (status, body) = call("GET", &path, "", &owner.token);
+    assert_eq!(status, 200, "{body}");
+    let listed = serde_json::from_str::<Value>(&body).unwrap();
+    let row = &listed["snapshots"][0];
+    assert_eq!(row["id"], id);
+    assert_eq!(row["scope"], "home_and_overlay");
+    assert!(row["size_bytes"].as_u64().unwrap() > 0);
+    assert!(chrono::DateTime::parse_from_rfc3339(row["created_at"].as_str().unwrap()).is_ok());
+    assert_eq!(row.as_object().unwrap().len(), 4, "metadata only: {row}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&call("GET", &other, "", &owner.token).1).unwrap(),
+        json!({"snapshots":[]})
+    );
+
+    let request = json!({"id":id,"request_id":uuid::Uuid::new_v4()}).to_string();
+    let restore = format!("{path}/restore");
+    assert_eq!(
+        call("POST", &format!("{other}/restore"), &request, &owner.token).0,
+        404
+    );
+    let remove_install = if overlay { "; rm /opt/item" } else { "" };
+    assert!(f
+        .shell(&format!(
+            "echo changed > \"$HOME/item\"; touch \"$HOME/new\"{remove_install}"
+        ))
+        .starts_with("exit 0 "));
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            f.shell("touch started; for i in $(seq 100); do test ! -f release || exit 0; sleep 0.1; done; exit 1")
+        });
+        let started = f.repo.path("started");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(started.exists(), "the workstation command did not start");
+        let (status, body) = call("POST", &restore, &request, &owner.token);
+        f.repo.write("release", "");
+        assert!(running.join().unwrap().starts_with("exit 0 "));
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("workstation is in use"), "{body}");
+    });
+    let (status, body) = call("POST", &restore, &request, &owner.token);
+    assert_eq!(status, 200, "{body}");
+    let output = f.shell("test ! -e \"$HOME/new\" && cat \"$HOME/item\"");
+    assert!(output.contains("\nsaved\n"), "{output}");
+    if overlay {
+        assert!(f.shell("cat /opt/item").contains("\nsaved\n"));
+    } else {
+        report_overlay_not_run(
+            "snapshot_list_and_restore_are_scoped_and_require_admin: overlay restore",
+        );
+    }
+    assert!(f
+        .shell("echo newer > \"$HOME/item\"")
+        .starts_with("exit 0 "));
+    assert_eq!(call("POST", &restore, &request, &owner.token).0, 409);
+    assert!(f.shell("cat \"$HOME/item\"").contains("\nnewer\n"));
+}
+
+#[test]
 fn fallback_keeps_home_without_writable_system_installs() {
     const FLAG: &str = "ENTROPY_TEST_M70_FALLBACK";
     if std::env::var_os(FLAG).is_none() {

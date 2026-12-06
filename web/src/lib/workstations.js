@@ -11,6 +11,25 @@ const int = v => (typeof v === 'number' && Number.isInteger(v) ? v : null);
 export const workstationsPath = project => `/workstations?project=${encodeURIComponent(project)}`;
 export const workstationPath = (project, agent, op) => `/workstations/${encodeURIComponent(project)}/${encodeURIComponent(agent)}/${op}`;
 
+export function mapWorkstationSnapshots(d) {
+  if (!Array.isArray(d?.snapshots)) return [];
+  return d.snapshots.filter(s => str(s?.id)).map(s => ({
+    id: s.id,
+    created: Number.isFinite(Date.parse(str(s.created_at))) ? s.created_at : '',
+    size: count(s.size_bytes),
+    scope: s.scope === 'home_and_overlay' ? 'Home and overlay' : ''
+  }));
+}
+
+export function newRestoreRequestId() {
+  // getRandomValues also works on a trusted local HTTP connection.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 /** Bytes as people read them: 0 B, 512 B, 1.5 KiB, 12.0 MiB, 2.00 GiB. Unknown is "unknown". */
 export function fmtBytes(n) {
   if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return 'unknown';

@@ -1,4 +1,38 @@
 {
+  "WorkstationSnapshots": {
+    "type": "object",
+    "required": ["snapshots"],
+    "properties": {
+      "snapshots": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["id", "created_at", "size_bytes", "scope"],
+          "properties": {
+            "id": {"type": "string"},
+            "created_at": {"type": "string", "format": "date-time"},
+            "size_bytes": {"type": "integer", "minimum": 0},
+            "scope": {"type": "string", "enum": ["home_and_overlay"]}
+          }
+        }
+      }
+    }
+  },
+  "WorkstationRestoreRequest": {
+    "type": "object",
+    "required": ["id", "request_id"],
+    "properties": {
+      "id": {"type": "string"},
+      "request_id": {"type": "string", "format": "uuid", "description": "Use one UUID per confirmed restore. The controller does not run a recorded request again."}
+    }
+  },
+  "WorkstationRestoreResult": {
+    "type": "object",
+    "required": ["id"],
+    "properties": {
+      "id": {"type": "string"}
+    }
+  },
   "ConnectedForgeProvider": {
     "type": "string",
     "enum": ["forgejo", "gitea", "codeberg"]
@@ -550,6 +584,14 @@
       "path",
       "allowed"
     ]
+  },
+  "UserRoleUpdate": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["role"],
+    "properties": {
+      "role": {"type": "string", "enum": ["viewer", "operator", "admin", "owner"]}
+    }
   },
   "Principal": {
     "type": "object",

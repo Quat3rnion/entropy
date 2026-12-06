@@ -13,4 +13,18 @@ Creating or viewing a card does not start it. A Ready card can still wait for ca
 
 Do not treat a missing check as success. Inspect the transcript and patch, then use [Review and Publish](Review-and-Publish) if the attempt is ready for review.
 
+## Restore a workstation
+
+On a Linux controller, open **Workstations** in the project. Use **Take snapshot** to save the agent's home and overlay. Use **View snapshots** to see the snapshot IDs, dates, sizes, and scope. When sign-in is on, these actions require Admin or Owner.
+
+Select **Restore snapshot** on the correct row. Confirm only if you want to replace the current home and overlay. The restore does not change the project checkout or saved terminal state. If the workstation is in use, wait for its runs and commands to finish. If the controller reports an unfinished restore, ask the controller host administrator to inspect it before you try again.
+
+API clients can list metadata at `GET /api/workstations/{project}/{agent}/snapshots`. To restore, send `POST /api/workstations/{project}/{agent}/snapshots/restore` with the snapshot ID and a request UUID:
+
+```json
+{"id":"ws-92e84450-f4ce-432f-8bdb-c5f4c3380e98","request_id":"39abd123-1281-43a3-9c18-88d7ac71045a"}
+```
+
+Use one UUID per confirmed restore. The controller does not run a recorded request again. Snapshots from before this feature have no workstation record and do not appear in the list.
+
 See [Cards and the Board](Concepts-Cards-and-the-Board), [Card Run Lifecycle](Concepts-Card-Run-Lifecycle), and the [kanban workflow guide](https://github.com/Quat3rnion/entropy/blob/main/docs/kanban-workflow.md).

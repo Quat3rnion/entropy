@@ -88,6 +88,20 @@ pub fn document() -> Value {
             operation["responses"]["404"] =
                 error_response("The project or its enrolled Git checkout is unavailable.");
         }
+        if output == "WorkstationSnapshots" {
+            operation["description"] = json!("Lists snapshot metadata for this workstation. Requires Admin when sign-in is enabled.");
+        }
+        if path == "/api/auth/users/{name}/role" {
+            operation["description"] = json!("Requires a signed-in Owner. Changes the role without changing the password. A lower role revokes the user's sessions; other changes keep them.");
+            operation["responses"]["404"] = error_response("User not found.");
+            operation["responses"]["409"] =
+                error_response("The last Owner cannot change to a lower role.");
+        }
+        if output == "WorkstationRestoreResult" {
+            operation["description"] = json!("Replaces the workstation home and overlay from a snapshot of this workstation. Requires Admin when sign-in is enabled. Does not restore terminal state.");
+            operation["responses"]["404"] = error_response("Workstation or snapshot not found.");
+            operation["responses"]["409"] = error_response("The workstation is in use, the request was already recorded, or an earlier restore needs host inspection.");
+        }
         if path == "/api/updates" {
             operation["description"] = json!("Checks for public Entropy releases at most once every 24 hours. Returns the shared result, including the result of any due check. Sign in is required when enabled.");
         }

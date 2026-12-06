@@ -5,11 +5,13 @@ use argon2::{
     Argon2,
 };
 use chrono::{DateTime, Utc};
-use rusqlite::{params, types::Type, Connection, OptionalExtension, Row};
+use rusqlite::{params, types::Type, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
 use uuid::Uuid;
+
+pub(crate) const LAST_OWNER_DEMOTION: &str = "The last Owner cannot change to a lower role.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -106,8 +108,15 @@ impl AuthStore {
             .hash_password(password.as_bytes())
             .map_err(|_| "Could not hash the password.".to_string())?
             .to_string();
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction().map_err(storage_error)?;
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        if role != Role::Owner {
+            if let Some(principal) = principal_by_name(&tx, name)? {
+                check_demotion(&tx, principal.role, role)?;
+            }
+        }
         let principal = tx
             .query_row(
                 "INSERT INTO auth_principals (id, name, role, password_hash)
@@ -126,6 +135,35 @@ impl AuthStore {
         .map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
         Ok(principal)
+    }
+
+    /// Change a role without replacing its password. Revoke sessions for a demotion.
+    pub fn set_role(&self, name: &str, role: Role) -> Result<Option<Principal>, String> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let Some(mut principal) = principal_by_name(&tx, name)? else {
+            return Ok(None);
+        };
+        check_demotion(&tx, principal.role, role)?;
+        if role != principal.role {
+            tx.execute(
+                "UPDATE auth_principals SET role = ?1 WHERE id = ?2",
+                params![role.key(), principal.id],
+            )
+            .map_err(storage_error)?;
+            if role < principal.role {
+                tx.execute(
+                    "DELETE FROM auth_sessions WHERE principal_id = ?1",
+                    [&principal.id],
+                )
+                .map_err(storage_error)?;
+            }
+            principal.role = role;
+        }
+        tx.commit().map_err(storage_error)?;
+        Ok(Some(principal))
     }
 
     pub fn authenticate(&self, name: &str, password: &str) -> Result<Option<Session>, String> {
@@ -150,17 +188,19 @@ impl AuthStore {
         // Two independent UUIDv4 values give the bearer token 244 random bits.
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let created_at = Utc::now();
-        // Do not issue a session if the credentials changed during verification.
+        // Do not issue a session if the credentials or role changed during verification.
         let inserted = self
             .conn()
             .execute(
                 "INSERT INTO auth_sessions (token_hash, principal_id, created_at)
-                 SELECT ?1, id, ?2 FROM auth_principals WHERE id = ?3 AND password_hash = ?4",
+                 SELECT ?1, id, ?2 FROM auth_principals
+                 WHERE id = ?3 AND password_hash = ?4 AND role = ?5",
                 params![
                     token_hash(&token).as_slice(),
                     created_at.to_rfc3339(),
                     principal.id,
-                    hash
+                    hash,
+                    principal.role.key()
                 ],
             )
             .map_err(storage_error)?;
@@ -308,6 +348,32 @@ impl AuthStore {
         }
         Ok(principal)
     }
+}
+
+fn principal_by_name(conn: &Connection, name: &str) -> Result<Option<Principal>, String> {
+    conn.query_row(
+        "SELECT id, name, role FROM auth_principals WHERE name = ?1",
+        [name],
+        read_principal,
+    )
+    .optional()
+    .map_err(storage_error)
+}
+
+fn check_demotion(conn: &Connection, before: Role, after: Role) -> Result<(), String> {
+    if before == Role::Owner && after < Role::Owner {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM auth_principals WHERE role = 'owner'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        if count <= 1 {
+            return Err(LAST_OWNER_DEMOTION.into());
+        }
+    }
+    Ok(())
 }
 
 fn read_principal(row: &Row<'_>) -> rusqlite::Result<Principal> {

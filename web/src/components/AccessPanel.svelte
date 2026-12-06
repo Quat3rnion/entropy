@@ -3,7 +3,7 @@
   //   no user yet           -> create the first owner (POST /api/auth/setup), which also signs in;
   //   users, nobody signed in, sign-in off -> a sign-in form, so an owner can manage access;
   //   signed in             -> the account (name, role, Sign out);
-  //   owner                 -> the sign-in switch (PUT /api/auth/settings), the user list (GET/DELETE /api/auth/users) and the add/update form.
+  //   owner                 -> the sign-in switch, the user list, and the form for role and password changes.
   // The controller decides every change; its errors (409 and others) show inline, unchanged. No password is ever read back.
   import {onMount} from 'svelte';
   import InfoNote from './InfoNote.svelte';

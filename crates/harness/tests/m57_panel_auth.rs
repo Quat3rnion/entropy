@@ -389,6 +389,130 @@ fn roles_limit_actions_when_sign_in_is_on() {
 }
 
 #[test]
+fn only_an_owner_can_change_a_role_without_a_password() {
+    use harness::auth::Role;
+
+    let controller = Controller::open_fixture(&Controller::scratch("m57-role-update"), 1).unwrap();
+    let owner = controller
+        .auth
+        .setup_owner("ada", "owner-password")
+        .unwrap()
+        .unwrap();
+    let user = controller
+        .auth
+        .set_password("Bo / Ops", Role::Admin, "bo-password")
+        .unwrap();
+    let api = Api::new(Arc::new(controller));
+    let name = "Bo%20%2F%20Ops";
+    let path = format!("/api/auth/users/{name}/role");
+    let change = |path: &str, payload: &str, token: Option<&str>| {
+        api.handle_with_auth("PATCH", path, payload, token)
+    };
+    let bo1 = login(&api, &user.name, "bo-password");
+    let bo2 = login(&api, &user.name, "bo-password");
+
+    // The new operation requires a signed-in Owner even in local mode.
+    assert_eq!(change(&path, r#"{"role":"owner"}"#, None).0, 401);
+    assert_eq!(change(&path, r#"{"role":"owner"}"#, Some(&bo1)).0, 403);
+    assert_eq!(
+        change(
+            "/api/auth/users/ada/role",
+            r#"{"role":"admin"}"#,
+            Some(&owner.token)
+        )
+        .0,
+        409
+    );
+    assert_eq!(
+        api.handle_with_auth(
+            "POST",
+            "/api/auth/password",
+            r#"{"name":"ada","role":"viewer","password":"new-password"}"#,
+            Some(&owner.token)
+        )
+        .0,
+        409
+    );
+    assert_eq!(
+        change(&path, r#"{"role":"invalid"}"#, Some(&owner.token)).0,
+        400
+    );
+    assert_eq!(
+        change(
+            &path,
+            r#"{"role":"owner","password":"ignored"}"#,
+            Some(&owner.token)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        change(
+            "/api/auth/users/missing/role",
+            r#"{"role":"owner"}"#,
+            Some(&owner.token)
+        )
+        .0,
+        404
+    );
+
+    assert_eq!(
+        api.handle_with_auth(
+            "PUT",
+            "/api/auth/settings",
+            r#"{"required":true}"#,
+            Some(&owner.token)
+        )
+        .0,
+        200
+    );
+    let (status, body) = change(&path, r#"{"role":"owner"}"#, Some(&owner.token));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        parsed(&body),
+        json!({"id":user.id,"name":user.name,"role":"owner"})
+    );
+    assert_eq!(
+        change(&path, r#"{"role":"owner"}"#, Some(&owner.token)).0,
+        200
+    );
+    assert_eq!(
+        api.handle_with_auth("GET", "/api/auth/users", "", Some(&bo1))
+            .0,
+        200
+    );
+    assert_eq!(
+        api.handle_with_auth("GET", "/api/auth/users", "", Some(&bo2))
+            .0,
+        200
+    );
+    let bo3 = login(&api, &user.name, "bo-password");
+
+    assert_eq!(
+        change(&path, r#"{"role":"viewer"}"#, Some(&owner.token)).0,
+        200
+    );
+    for token in [bo1, bo2, bo3] {
+        assert_eq!(
+            api.handle_with_auth("GET", "/api/projects", "", Some(&token))
+                .0,
+            401
+        );
+    }
+    let bo = login(&api, &user.name, "bo-password");
+    assert_eq!(
+        api.handle_with_auth("GET", "/api/auth/users", "", Some(&bo))
+            .0,
+        403
+    );
+    assert_eq!(
+        api.handle_with_auth("GET", "/api/auth/users", "", Some(&owner.token))
+            .0,
+        200
+    );
+}
+
+#[test]
 fn logout_revokes_the_session() {
     let api = api("m57-logout");
     api.handle_with_auth(
