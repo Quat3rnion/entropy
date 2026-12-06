@@ -69,14 +69,23 @@ fn independent_tool_calls_run_concurrently_and_keep_order() {
             .map(|call| ModelResponse::ToolCalls(vec![call.clone()]))
             .collect()
     };
-    // Bracket the parallel sample to reduce variation from cache warmup.
-    let before = measure(serial_responses());
-    let parallel = measure(vec![ModelResponse::ToolCalls(calls.clone())]);
-    let after = measure(serial_responses());
-    let serial = (before + after) / 2;
+    // Shared CI runners add scheduler noise of several hundred
+    // milliseconds to a single sample. Interleave the samples and compare
+    // the fastest of each kind, so one slow sample cannot fail the test.
+    let mut parallel = Duration::MAX;
+    let mut serial = Duration::MAX;
+    for _ in 0..3 {
+        serial = serial.min(measure(serial_responses()));
+        parallel = parallel.min(measure(vec![ModelResponse::ToolCalls(calls.clone())]));
+    }
+    serial = serial.min(measure(serial_responses()));
     println!("parallel {parallel:?}; serial baseline {serial:?}");
+    // Each run also has per-call work that stays serial in the parent, so
+    // full overlap measures about 0.70 of the serial time on a quiet host.
+    // Serial execution measures about 1.0. The 0.85 limit keeps a clear
+    // margin on both sides.
     assert!(
-        parallel < serial.mul_f64(0.75),
+        parallel < serial.mul_f64(0.85),
         "the reads should overlap: parallel {parallel:?}, serial {serial:?}"
     );
 }
