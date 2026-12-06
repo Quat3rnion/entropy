@@ -8,7 +8,7 @@ Use this wiki to install Entropy, set up a project, run a card, and review its r
 
 ## Release status
 
-Entropy pre-releases are for evaluation. Keep a backup of existing state. The M8.4 release gate remains open. Read the [v0.2.1 release notes](https://github.com/Quat3rnion/entropy/blob/main/docs/release-notes/v0.2.1.md) for changes and limits.
+Entropy pre-releases are for evaluation. Keep a backup of existing state. The M8.4 release gate remains open. Read the [v0.2.2 release notes](https://github.com/Quat3rnion/entropy/blob/main/docs/release-notes/v0.2.2.md) for changes and limits.
 
 Treat `not_run` as missing evidence, not as a pass. The controller does not replay an effect when it cannot confirm that effect's result. Review [Known Gaps](Known-Gaps) before you rely on publication or recovery.
 
