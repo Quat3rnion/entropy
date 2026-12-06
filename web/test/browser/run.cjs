@@ -25,6 +25,7 @@ names.push('m799');
 names.push('m798');
 names.push('chat-restore');
 names.push('agent-change');
+names.push('agent-policy');
 names.push('updates');
 names.push('connected-forge');
 names.push('github-connection');

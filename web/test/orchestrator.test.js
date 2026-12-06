@@ -111,6 +111,14 @@ test('permission editor round-trips resource fields and the last matching rule w
   assert.equal(evaluatePermission(set, 'read', {path: 'src/dir/[x]?.rs', project: 'p2'}).rule, 2);
   assert.equal(sameSet(set, {...set, rules: rules.toReversed()}), false);
 });
+test('a policy read, preview and unrelated save preserve significant spaces in a resource matcher', () => {
+  const rules = [{tool: 'read', path: 'docs/note* ', permission: 'allow'}];
+  const set = permissionSet({default: 'deny', rules});
+  assert.equal(evaluatePermission(set, 'read', {path: 'docs/notes'}).permission, 'deny');
+  assert.equal(evaluatePermission(set, 'read', {path: 'docs/notes '}).permission, 'allow');
+  assert.deepEqual(permissionPayload('ask', set.rules).rules, rules);
+  assert.equal(sameSet(set, {...set, rules: [{...rules[0], path: 'docs/note*'}]}), false);
+});
 test('agent groups: overrides, project-only and inherited are separate', () => {
   const globals = [{name: 'reviewer', scope: 'global'}, {name: 'writer', scope: 'global'}], P = {project: 'prj-1'};
   const list = [{name: 'reviewer', scope: P}, {name: 'writer', scope: 'global'}, {name: 'local-only', scope: P}];

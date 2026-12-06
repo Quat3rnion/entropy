@@ -28,9 +28,11 @@ API:
 | GET | `/api/agents/definitions/global` | Inheritable global definitions. |
 | POST | `/api/agents/definitions/global` | Create a global definition. |
 | POST | `/api/agents/definitions/global/create` | Create a new global agent as Operator or higher. Does not replace a definition. |
+| PATCH | `/api/agents/definitions` | Edit an existing global agent in place as a signed-in Admin or Owner. |
 | GET | `/api/projects/:id/agents` | Effective project definitions. |
 | POST | `/api/projects/:id/agents` | Save a project definition. |
 | POST | `/api/projects/:id/agents/create` | Create a new agent in this project as Operator or higher. Does not replace a definition. |
+| PATCH | `/api/projects/:id/agents` | Edit an existing agent in this project as a signed-in Operator or higher. |
 | DELETE | `/api/agents/:name?scope=global\|<project>` | Remove one definition. |
 | GET | `/api/agents/global` | Orchestrator singleton. `is_default` is true when its definition matches the built-in default. |
 | PUT | `/api/agents/global` | Update the singleton. |

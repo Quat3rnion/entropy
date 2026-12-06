@@ -264,6 +264,22 @@ impl AgentRegistry {
         Ok(())
     }
 
+    /// Replace an existing named definition without changing its inheritance.
+    fn replace_named(&self, def: &AgentDefinition) -> Result<bool, String> {
+        let project_id = scope_key(&def.scope)?;
+        let definition = encode_named_edit(def)?;
+        let _bindings = self.lock_bindings()?;
+        let changed = self
+            .conn()?
+            .execute(
+                "UPDATE scoped_agent_definitions SET definition=?3
+                 WHERE project_id=?1 AND name=?2",
+                params![project_id, def.name, definition],
+            )
+            .map_err(storage_error)?;
+        Ok(changed == 1)
+    }
+
     /// Register a fresh named identity without changing any existing row.
     /// Permissions are keyed by name, so a new identity cannot shadow another
     /// scope. Global definitions created here are inherited by projects.
@@ -577,6 +593,15 @@ impl AgentRegistry {
 }
 
 impl crate::controller::Controller {
+    /// Update the exact named definition for a trusted panel caller.
+    pub(crate) fn replace_named_agent(&self, def: &AgentDefinition) -> Result<bool, String> {
+        if let AgentScope::Project(project) = &def.scope {
+            self.board.project(project).map_err(|err| err.to_string())?;
+        }
+        self.validate_agent_phase_targets(def)?;
+        self.agents.replace_named(def)
+    }
+
     /// Create a named identity without changing existing definitions or granting tools.
     pub fn create_named_agent(&self, def: &AgentDefinition) -> Result<AgentDefinition, String> {
         if let AgentScope::Project(project) = &def.scope {

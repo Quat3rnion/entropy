@@ -14,9 +14,18 @@ Stop if the health check fails, a required provider is unavailable, or the worke
 
 To add a reusable agent, open **Control Center → Agents** as an Operator or
 higher. Add a global agent for all projects, or select a project and add an
-agent for that project only. You can also ask the orchestrator in a recorded
-General chat. Check the proposed definition and approve it before Entropy
-saves it. This does not start the agent.
+agent for that project only. Set its model, standing instructions, and tool
+allowlist in the agent editor. Leave the model empty to let the caller choose.
+The allowlist limits which tools the agent can use. It does not grant access.
+
+After you create the agent, a signed-in Admin or Owner can set its **Allow**,
+**Ask**, and **Deny** policy in the same editor. Select **Create policy** or
+**Save policy** to save the rules separately. The controller applies the policy
+to the agent's name. Definitions with the same name share the policy.
+
+You can also ask the orchestrator in a recorded General chat. Check the
+proposed definition and approve it before Entropy saves it. Creating an agent
+does not start it.
 
 ## Return to a chat
 

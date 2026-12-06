@@ -499,6 +499,19 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn all_tool_policy_write_routes_require_admin() {
+        for route in operations()
+            .filter(|route| route.method == "PUT" && route.path.starts_with("/api/permissions/"))
+        {
+            assert!(
+                matches!(route.access, Access::Role(Role::Admin)),
+                "Policy write must require Admin: {}",
+                route.path
+            );
+        }
+    }
+
+    #[test]
     fn catalogue_entries_have_unique_methods_and_paths_and_declare_shapes() {
         let mut seen = HashSet::new();
         let mut prior: Vec<&Route> = Vec::new();

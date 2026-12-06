@@ -132,7 +132,7 @@ function permissionRule(rule) {
   const result = {tool: rule.tool.trim(), permission};
   for (const field of PERMISSION_FIELDS) {
     const value = rule[field];
-    if (typeof value === 'string' && value.trim()) result[field] = rule.literal ? value : value.trim();
+    if (typeof value === 'string' && value.trim()) result[field] = value;
   }
   if (rule.literal === true) result.literal = true;
   if (typeof rule.project === 'string' && rule.project) result.project = rule.project;

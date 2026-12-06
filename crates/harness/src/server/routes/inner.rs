@@ -117,6 +117,9 @@ operations! {
     PostProjectsProjectAgents {
         ("POST", "/api/projects/{project}/agents", Operator),
     }
+    PatchProjectsProjectAgents {
+        ("PATCH", "/api/projects/{project}/agents", Operator, Json("AgentDefinition"), "200", "AgentDefinition"; signed_in; max_body_bytes [MAX_DEFINITION_BYTES]),
+    }
     PostProjectsProjectAgentsCreate {
         ("POST", "/api/projects/{project}/agents/create", Operator, Json("AgentDefinition"), "201", "AgentDefinition"; signed_in; max_body_bytes [MAX_DEFINITION_BYTES]),
     }
@@ -581,7 +584,7 @@ operations! {
         ("GET", "/api/permissions/{agent}", Viewer),
     }
     PutPermissionsAgent {
-        ("PUT", "/api/permissions/approvals", Operator),
+        ("PUT", "/api/permissions/approvals", Admin),
         ("PUT", "/api/permissions/{agent}", Admin),
     }
     PostPermissionsAgentRequest {
@@ -795,6 +798,9 @@ operations! {
     // agents
     GetAgentsDefinitionsGlobal {
         ("GET", "/api/agents/definitions/global", Viewer),
+    }
+    PatchAgentsDefinitions {
+        ("PATCH", "/api/agents/definitions", Admin, Json("AgentDefinition"), "200", "AgentDefinition"; signed_in; max_body_bytes [MAX_DEFINITION_BYTES]),
     }
     PostAgentsDefinitionsGlobal {
         ("POST", "/api/agents/definitions/global", Admin),

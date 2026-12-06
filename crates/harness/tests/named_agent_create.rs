@@ -1,4 +1,4 @@
-//! Create-only registration through the panel HTTP API.
+//! Create-only registration and exact edits through the panel HTTP API.
 
 use harness::auth::Role;
 use harness::controller::Controller;
@@ -17,6 +17,83 @@ fn payload(name: &str, scope: Value) -> Value {
         "name": name, "soul_md": "Careful.", "system_prompt": "Review.",
         "model": "", "tool_allow": ["read"], "scope": scope
     })
+}
+
+#[test]
+fn patch_updates_the_exact_named_definition_in_place() {
+    const GLOBAL_EDIT: &str = "/api/agents/definitions";
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("agent-edit-api"), 1).unwrap());
+    let project = controller.board.create_project("Agent editing").unwrap();
+    let project_edit = format!("/api/projects/{}/agents", project.id);
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    controller
+        .auth
+        .set_password("operator", Role::Operator, "fixture-password")
+        .unwrap();
+    let operator = controller
+        .auth
+        .authenticate("operator", "fixture-password")
+        .unwrap()
+        .unwrap();
+    assert!(!controller.auth.required().unwrap());
+    let api = Api::new(controller);
+    let request = |method, path, input: &Value, token: Option<&str>, expected| {
+        let (status, body) = api.handle_with_auth(method, path, &input.to_string(), token);
+        assert_eq!(status, expected, "{method} {path}: {body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+
+    let mut global = payload("reviewer", json!("global"));
+    request("POST", GLOBAL_CREATE, &global, Some(&owner.token), 201);
+    global["system_prompt"] = json!("Check the changes.");
+    global["tool_allow"] = json!(["search"]);
+    request("PATCH", GLOBAL_EDIT, &global, None, 401);
+    request("PATCH", GLOBAL_EDIT, &global, Some(&operator.token), 403);
+    assert_eq!(
+        request("PATCH", GLOBAL_EDIT, &global, Some(&owner.token), 200),
+        global
+    );
+    let mut local = payload("reviewer", json!({"project": project.id}));
+    request("PATCH", &project_edit, &global, Some(&operator.token), 400);
+    request("PATCH", GLOBAL_EDIT, &local, Some(&owner.token), 400);
+    request("PATCH", &project_edit, &local, None, 401);
+    request("PATCH", &project_edit, &local, Some(&operator.token), 404);
+    request("POST", &project_edit, &local, Some(&operator.token), 201);
+    local["system_prompt"] = json!("Review this project.");
+    local["tool_allow"] = json!(["read", "search"]);
+    assert_eq!(
+        request("PATCH", &project_edit, &local, Some(&operator.token), 200),
+        local
+    );
+    let mut invalid = local.clone();
+    invalid["planner_model"] = json!({"route": "missing"});
+    assert!(
+        request("PATCH", &project_edit, &invalid, Some(&operator.token), 400)["error"]
+            .as_str()
+            .unwrap()
+            .contains("selected model route does not exist")
+    );
+    let renamed = payload("renamed", json!("global"));
+    request("PATCH", GLOBAL_EDIT, &renamed, Some(&owner.token), 404);
+    assert_eq!(
+        request(
+            "GET",
+            "/api/agents/definitions/global",
+            &Value::Null,
+            None,
+            200
+        ),
+        json!([global])
+    );
+    assert_eq!(
+        request("GET", &project_edit, &Value::Null, None, 200),
+        json!([local])
+    );
 }
 
 #[test]

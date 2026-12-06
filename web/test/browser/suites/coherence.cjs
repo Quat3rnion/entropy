@@ -152,6 +152,16 @@ module.exports = suite('coherence', [
   }},
 
   // ================= permissions =================
+  {name: 'permissions: editing a matcher does not save the policy until Save policy is pressed', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const st = H.fakePerm(t, {sets: {reviewer: {default: 'ask', rules: [{tool: 'read', permission: 'allow', path: 'src/**'}]}}});
+    await H.cc(t, 'Tool permissions'); await pick(t, 'Agent', /^reviewer/);
+    const path = t.page.getByRole('textbox', {name: 'Path', exact: true});
+    await path.fill('docs/**'); await path.press('Enter');
+    await t.page.getByRole('button', {name: 'Save policy', exact: true}).focus();
+    assert.deepEqual(st.calls, [], 'Enter in a resource field must not send a policy');
+    await t.page.keyboard.press('Enter'); await t.page.locator('.note.ok', {hasText: 'Permissions saved for reviewer.'}).waitFor();
+    assert.deepEqual(st.calls, [{m: 'PUT', path: 'reviewer', body: {default: 'ask', order: 'last_match', rules: [{tool: 'read', permission: 'allow', path: 'docs/**'}]}}]);
+  }},
   {name: 'permissions: an agent with no saved policy says so (deny-all default) and offers Create a policy; a deliberately saved deny says it was saved; the first save is allowed without edits', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const st = H.fakePerm(t, {sets: {worker: {default: 'deny', rules: []}}}); await fake(t.page).route(['GET /api/permissions/{agent}/saved'], r => json(r, {agent: new URL(r.request().url()).pathname.split('/').at(-2), saved: new URL(r.request().url()).pathname.split('/').at(-2) === 'worker'}));
     await H.cc(t, 'Tool permissions'); await pick(t, 'Agent', /^reviewer/); const u = t.page.locator('[data-saved-state=unsaved]'); await u.waitFor(); assert.match(await u.innerText(), /No saved policy for reviewer: deny-all default[\s\S]*That is the default, not a choice someone made/); assert.ok(!(await t.page.locator('[data-save]').isDisabled()), 'the first save is not allowed'); assert.equal(await t.page.locator('[data-save]').innerText(), 'Create policy'); await t.shot(`co-perm-unsaved-${t.vpName}.png`); await noOverflow(t);

@@ -2147,6 +2147,25 @@ impl Api {
                 Ok(agents) => ok(json!(agents)),
                 Err(err) => bad(&err),
             },
+            PatchAgentsDefinitions | PatchProjectsProjectAgents => {
+                use crate::agents::{AgentDefinition, AgentScope};
+                let definition: AgentDefinition = match serde_json::from_str(body) {
+                    Ok(definition) => definition,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let scope = match operation {
+                    PatchProjectsProjectAgents => AgentScope::Project(percent_decode(parts[2])),
+                    _ => AgentScope::Global,
+                };
+                if definition.scope != scope {
+                    return bad("The agent definition does not match the route scope.");
+                }
+                match self.controller.replace_named_agent(&definition) {
+                    Ok(true) => ok(json!(definition)),
+                    Ok(false) => not_found("No named agent is stored in this exact scope."),
+                    Err(err) => bad(&err),
+                }
+            }
             PostAgentsDefinitionsGlobal => {
                 let definition: crate::agents::AgentDefinition = match serde_json::from_str(body) {
                     Ok(definition) => definition,

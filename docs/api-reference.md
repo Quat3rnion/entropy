@@ -108,12 +108,14 @@ initialization with an unknown result.
 | PUT | `/api/agents/global` | Update the singleton. |
 | GET, POST | `/api/agents/definitions/global` | Global definitions. |
 | POST | `/api/agents/definitions/global/create` | Create a fresh global agent. Requires Operator or higher. |
+| PATCH | `/api/agents/definitions` | Replace an existing named global definition in place. Requires a signed-in Admin or Owner. |
 | GET, POST | `/api/projects/:id/agents` | Effective project definitions. |
 | POST | `/api/projects/:id/agents/create` | Create a fresh agent in this project. Requires Operator or higher. |
+| PATCH | `/api/projects/:id/agents` | Replace an existing definition in this exact project. Requires a signed-in Operator or higher. |
 | DELETE | `/api/agents/:name?scope=` | Delete a definition. |
 | GET, POST | `/api/model-routes` | List or save model routes with fallbacks. |
 | GET, DELETE | `/api/model-routes/:key` | Read or delete one route. |
-| GET, PUT | `/api/permissions/:agent` | Policy with `{default, order, rules}`. See [Tool permissions](agents-and-models.md#tool-permissions). |
+| GET, PUT | `/api/permissions/:agent` | Name-based policy with `{default, order, rules}`. Writes require Admin or Owner when sign-in is enabled. See [Tool permissions](agents-and-models.md#tool-permissions). |
 | POST | `/api/permissions/:agent/request` | Create an approval request. |
 | GET | `/api/permissions/pending?agent=` | Pending approvals. Signed-in Operators or higher also get exact previews for pending agent edits and deletions. |
 | POST | `/api/permissions/approvals/:id/{approve,deny}` | Decide. Approval accepts `{"remember":"once"}` (default), `session`, or `project`, as listed in `remember_options`. For an agent edit or deletion, sign in as an Operator or higher and send `reviewed_hash` equal to the preview row's `arguments_hash` to approve once. |
