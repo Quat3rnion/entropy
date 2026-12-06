@@ -21142,7 +21142,7 @@ export interface components {
         ProjectSettings: {
             /** @description The selected specialist profile ID, or null when none is selected. If the profile or its agent changes, an admin must select it again. */
             auto_review_profile: string | null;
-            /** @description Whether this project has opted in to automatic triage. Off for new and existing projects until enabled. */
+            /** @description Whether automatic triage is enabled. Defaults to true unless this project has saved false. */
             auto_triage: boolean;
         } & {
             [key: string]: unknown;
@@ -21158,7 +21158,7 @@ export interface components {
         ProjectSettingsPut: {
             /** @description Select an active specialist in this project with a named agent. Omit or set to null to clear the selection. */
             auto_review_profile?: string | null;
-            /** @description Set to true to enable automatic triage. Omit or set to false to disable it. */
+            /** @description Set to true to enable automatic triage or false to disable it. Omit to keep the current value. */
             auto_triage?: boolean;
         } & {
             [key: string]: unknown;

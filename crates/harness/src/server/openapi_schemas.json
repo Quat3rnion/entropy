@@ -368,11 +368,11 @@
   "Project": {"type":"object","required":["id","name","created_at"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"created_at":{"type":"string","format":"date-time"},"directory":{"type":["string","null"]},"git_url":{"type":["string","null"]},"default_branch":{"type":["string","null"]},"instructions":{"type":"array","items":{"type":"string"}}}},
   "NewProject": {"type":"object","required":["name"],"properties":{"name":{"type":"string"}}},
   "ProjectSettings": {"type":"object","required":["auto_triage","auto_review_profile"],"additionalProperties":true,"properties":{
-    "auto_triage":{"type":"boolean","description":"Whether this project has opted in to automatic triage. Off for new and existing projects until enabled."},
+    "auto_triage":{"type":"boolean","description":"Whether automatic triage is enabled. Defaults to true unless this project has saved false."},
     "auto_review_profile":{"type":["string","null"],"description":"The selected specialist profile ID, or null when none is selected. If the profile or its agent changes, an admin must select it again."}
   }},
   "ProjectSettingsPut": {"type":"object","additionalProperties":true,"properties":{
-    "auto_triage":{"type":"boolean","description":"Set to true to enable automatic triage. Omit or set to false to disable it."},
+    "auto_triage":{"type":"boolean","description":"Set to true to enable automatic triage or false to disable it. Omit to keep the current value."},
     "auto_review_profile":{"type":["string","null"],"description":"Select an active specialist in this project with a named agent. Omit or set to null to clear the selection."}
   }},
   "ProjectSettingsPatch": {"type":"object","additionalProperties":true,"properties":{

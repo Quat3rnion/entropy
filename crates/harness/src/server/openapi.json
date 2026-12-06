@@ -2355,7 +2355,7 @@
             ]
           },
           "auto_triage": {
-            "description": "Whether this project has opted in to automatic triage. Off for new and existing projects until enabled.",
+            "description": "Whether automatic triage is enabled. Defaults to true unless this project has saved false.",
             "type": "boolean"
           }
         },
@@ -2393,7 +2393,7 @@
             ]
           },
           "auto_triage": {
-            "description": "Set to true to enable automatic triage. Omit or set to false to disable it.",
+            "description": "Set to true to enable automatic triage or false to disable it. Omit to keep the current value.",
             "type": "boolean"
           }
         },

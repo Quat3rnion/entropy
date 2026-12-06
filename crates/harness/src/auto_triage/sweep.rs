@@ -169,11 +169,21 @@ mod tests {
     }
 
     #[test]
-    fn enabled_project_triages_once_and_disabled_project_does_not_contact_model() {
+    fn default_on_project_triages_once_and_opted_out_project_does_not_contact_model() {
         let controller =
             Controller::open_fixture(&Controller::scratch("auto-triage-sweep"), 1).unwrap();
         let enabled = controller.board.create_project("Automatic").unwrap();
         let manual = controller.board.create_project("Manual").unwrap();
+        controller
+            .board
+            .set_project_settings(
+                &manual.id,
+                &ProjectSettings {
+                    auto_triage: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let source = controller
             .board
             .create_triage_card(&enabled.id, "Show a total", "Show totals for each page", 0)
@@ -206,29 +216,12 @@ mod tests {
             })
             .unwrap();
 
-        controller.sweep_auto_triage().unwrap();
-        assert!(server.try_recv().unwrap().is_none());
-        assert_eq!(
-            controller.board.card(&source.id).unwrap().status,
-            CardStatus::Triage
-        );
-        controller
-            .board
-            .set_project_settings(
-                &enabled.id,
-                &ProjectSettings {
-                    auto_triage: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
                 let request = server
                     .recv_timeout(Duration::from_secs(4))
                     .unwrap()
-                    .expect("the opted-in card needs one planner request");
+                    .expect("the default-enabled card needs one planner request");
                 let text = json!({
                     "kind": "single",
                     "specification": {
@@ -255,6 +248,12 @@ mod tests {
             CardStatus::Triage
         );
         assert!(controller.board.attempts(&source.id).unwrap().is_empty());
+        assert!(controller
+            .board
+            .events(&untouched.id)
+            .unwrap()
+            .iter()
+            .all(|event| !event.kind.starts_with("auto_triage.")));
         controller.sweep_auto_triage().unwrap();
         assert!(server.try_recv().unwrap().is_none());
     }

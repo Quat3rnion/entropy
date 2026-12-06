@@ -34,7 +34,7 @@ pub struct Policy {
     pub browser_allowlist: Vec<String>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectSettings {
     pub offline: bool,
@@ -58,6 +58,24 @@ pub struct ProjectSettings {
     pub workstation: WorkstationSettings,
     #[serde(skip_serializing_if = "crate::messaging::TransferSettings::is_default")]
     pub transfers: crate::messaging::TransferSettings,
+}
+
+impl Default for ProjectSettings {
+    fn default() -> Self {
+        Self {
+            offline: false,
+            local_only: false,
+            plan_mode: false,
+            auto_triage: true,
+            auto_review_profile: None,
+            auto_review_binding: None,
+            repo_map_budget: None,
+            sandbox: Policy::default(),
+            verification_command: None,
+            workstation: WorkstationSettings::default(),
+            transfers: crate::messaging::TransferSettings::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

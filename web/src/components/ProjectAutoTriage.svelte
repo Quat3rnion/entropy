@@ -39,7 +39,7 @@
     {:else if typeof current !== 'boolean'}
       <p class="note warn" role="status">Automatic triage is unavailable. The controller did not report this setting.</p>
     {:else}
-      <p class="hint" id="auto-triage-help">The controller plans work for cards in triage, then dispatches eligible work to agents when project policies allow. The publication policy stays the same.</p>
+      <p class="hint" id="auto-triage-help">Automatic triage is on by default. To turn it off for this project, uncheck the box and save. The controller plans cards in triage. Workers still need an approved reviewer, and project policies still apply.</p>
       <form class="form" onsubmit={save}>
         <label class="check"><input type="checkbox" bind:checked={enabled} {disabled} aria-describedby="auto-triage-help" onchange={() => { message = error = ''; }}> Enable automatic triage</label>
         <div class="cluster">

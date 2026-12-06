@@ -5616,6 +5616,11 @@ fn apply_project_settings(
         current.extend(payload);
         Value::Object(current)
     } else {
+        // A replacement of the other project settings is not a request to
+        // change the saved authorization for automatic triage.
+        payload
+            .entry("auto_triage")
+            .or_insert_with(|| json!(settings.auto_triage));
         Value::Object(payload)
     };
     let updated: crate::sandbox::ProjectSettings =

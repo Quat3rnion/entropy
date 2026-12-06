@@ -30,7 +30,7 @@ fn login(api: &Api, name: &str, password: &str) -> String {
 }
 
 #[test]
-fn automatic_triage_requires_project_admin_opt_in_and_persists() {
+fn automatic_triage_defaults_on_and_preserves_admin_opt_out() {
     use harness::auth::Role;
 
     let dir = Controller::scratch("m57-auto-triage");
@@ -73,30 +73,30 @@ fn automatic_triage_requires_project_admin_opt_in_and_persists() {
         let (status, body) = api.handle_with_auth(method, path, body, Some(token));
         (status, parsed(&body))
     };
-    let fail_to_enable = call(
+    let denied = call(
         &api,
         "PATCH",
         &legacy_settings,
-        r#"{"auto_triage":true}"#,
+        r#"{"auto_triage":false}"#,
         &operator,
     );
-    assert_eq!(fail_to_enable.0, 403, "{}", fail_to_enable.1);
+    assert_eq!(denied.0, 403, "{}", denied.1);
     for path in [&legacy_settings, &new_settings] {
         let (status, body) = call(&api, "GET", path, "", &operator);
         assert_eq!(status, 200, "{body}");
-        assert_eq!(body["auto_triage"], false, "{body}");
+        assert_eq!(body["auto_triage"], true, "{body}");
     }
 
-    let (status, enabled) = call(
+    let (status, disabled) = call(
         &api,
         "PATCH",
         &legacy_settings,
-        r#"{"auto_triage":true}"#,
+        r#"{"auto_triage":false}"#,
         &admin,
     );
-    assert_eq!(status, 200, "{enabled}");
-    assert_eq!(enabled["auto_triage"], true);
-    assert_eq!(enabled["local_only"], true);
+    assert_eq!(status, 200, "{disabled}");
+    assert_eq!(disabled["auto_triage"], false);
+    assert_eq!(disabled["local_only"], true);
     let (status, patched) = call(
         &api,
         "PATCH",
@@ -105,7 +105,7 @@ fn automatic_triage_requires_project_admin_opt_in_and_persists() {
         &admin,
     );
     assert_eq!(status, 200, "{patched}");
-    assert_eq!(patched["auto_triage"], true);
+    assert_eq!(patched["auto_triage"], false);
     assert_eq!(patched["plan_mode"], true);
     for invalid in [Value::Null, json!("false"), json!(0), json!([]), json!({})] {
         let payload = json!({"auto_triage":invalid, "plan_mode":false}).to_string();
@@ -120,21 +120,35 @@ fn automatic_triage_requires_project_admin_opt_in_and_persists() {
     );
     assert_eq!(
         call(&api, "GET", &new_settings, "", &operator).1["auto_triage"],
-        false
+        true
     );
-    let (status, disabled) = call(
+    let (status, replaced) = call(
+        &api,
+        "PUT",
+        &legacy_settings,
+        r#"{"plan_mode":false}"#,
+        &admin,
+    );
+    assert_eq!(status, 200, "{replaced}");
+    assert_eq!(replaced["auto_triage"], false);
+    assert_eq!(replaced["plan_mode"], false);
+    assert_eq!(
+        call(&open(), "GET", &legacy_settings, "", &operator),
+        (200, replaced),
+    );
+    let (status, enabled) = call(
         &api,
         "PATCH",
         &legacy_settings,
-        r#"{"auto_triage":false}"#,
+        r#"{"auto_triage":true}"#,
         &admin,
     );
-    assert_eq!(status, 200, "{disabled}");
-    assert_eq!(disabled["auto_triage"], false);
+    assert_eq!(status, 200, "{enabled}");
+    assert_eq!(enabled["auto_triage"], true);
     drop(api);
     assert_eq!(
         call(&open(), "GET", &legacy_settings, "", &operator),
-        (200, disabled),
+        (200, enabled),
     );
 }
 

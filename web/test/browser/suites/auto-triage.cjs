@@ -19,7 +19,7 @@ async function openSettings(t, {role = 'admin', settings, patch} = {}) {
   await fake.route('GET /api/auth/state', r => json(r, {
     required: true, env_forced: false, has_users: true, principal: {id: role, name: role, role},
   }));
-  const state = {auto_triage: false, auto_review_profile: null};
+  const state = {auto_triage: true, auto_review_profile: null};
   const writes = [];
   await fake.route(['GET /api/projects/{project}/settings', 'PATCH /api/projects/{project}/settings'], async r => {
     const project = r.params.project;
@@ -77,10 +77,11 @@ module.exports = suite('auto-triage', [
       [t.data.projectId, {auto_review_profile: 'audit'}], [t.data.projectId, {auto_review_profile: 'audit'}], [t.data.projectId, {auto_review_profile: null}],
     ]);
   }},
-  {name: 'automatic triage saves only the explicit project choice by keyboard', needs: ['project'], viewports: ['desktop', 'mobile'], fn: async t => {
+  {name: 'automatic triage lets an admin opt out and re-enable it for the project', needs: ['project'], viewports: ['desktop', 'mobile'], fn: async t => {
     const {region, choice, save, writes} = await openSettings(t);
     await choice.waitFor({timeout: 3000});
-    assert.equal(await choice.isChecked(), false);
+    assert.ok(await choice.isChecked());
+    assert.match(await region.locator('#auto-triage-help').innerText(), /on by default.*uncheck.*save/i);
     assert.ok(await save.isDisabled());
     await choice.focus();
     await t.page.keyboard.press('Space');
@@ -91,13 +92,15 @@ module.exports = suite('auto-triage', [
     await t.shot(`auto-triage-${t.vpName}.png`);
     await t.page.keyboard.press('Enter');
     await region.getByText('Automatic triage saved.').waitFor();
-    assert.ok(await choice.isChecked());
+    assert.equal(await choice.isChecked(), false);
     assert.ok(await save.isDisabled());
-    assert.deepEqual(writes, [[t.data.projectId, {auto_triage: true}]]);
-    await choice.uncheck();
+    assert.deepEqual(writes, [[t.data.projectId, {auto_triage: false}]]);
+    await choice.check();
     await save.click();
     await region.getByText('Automatic triage saved.').waitFor();
-    assert.deepEqual(writes[1], [t.data.projectId, {auto_triage: false}]);
+    assert.ok(await choice.isChecked());
+    assert.ok(await save.isDisabled());
+    assert.deepEqual(writes, [[t.data.projectId, {auto_triage: false}], [t.data.projectId, {auto_triage: true}]]);
   }},
   ...['viewer', 'operator'].map(role => ({
     name: `automatic triage is read-only for ${role}`, needs: ['project'], fn: async t => {
@@ -151,10 +154,10 @@ module.exports = suite('auto-triage', [
   }},
   {name: 'automatic triage keeps a rejected change editable', needs: ['project'], allowResourceErrors: true, fn: async t => {
     const {region, choice, save} = await openSettings(t, {patch: r => json(r, {error: 'Setting rejected.'}, 403)});
-    await choice.check();
+    await choice.uncheck();
     await save.click();
     await region.getByRole('alert').getByText('Setting rejected.').waitFor();
-    assert.ok(await choice.isChecked());
+    assert.equal(await choice.isChecked(), false);
     assert.ok(await save.isEnabled());
   }},
   ...['automatic triage', 'reviewer'].map(setting => ({name: `${setting} does not show the previous project’s save in the new project`, needs: ['multiproject'], fn: async t => {

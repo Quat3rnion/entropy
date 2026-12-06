@@ -822,6 +822,7 @@ mod tests {
         let source = board
             .create_triage_card(&project.id, "Source", "Original request", 2)
             .unwrap();
+        set_enabled(&board, &project.id, false);
         assert!(board.claim_auto_triage(&source).unwrap().is_none());
         set_enabled(&board, &project.id, true);
         let prerequisite = board

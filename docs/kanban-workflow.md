@@ -23,9 +23,11 @@ archive a card and create a remediation child linked to it.
 
 ## Automatic project workflow
 
-The automatic workflow is opt-in for each project. A triage pass can specify
-one card, split larger work into linked Todo cards, or ask the operator for
-clarification. The pass cannot edit the checkout or use worker tools.
+Automatic triage is on by default. To opt out for a project, clear
+**Enable automatic triage** in Control Center and save. An existing saved
+off setting stays off. A triage pass can specify one card, split larger work
+into linked Todo cards, or ask the operator for clarification. The pass
+cannot edit the checkout or use worker tools.
 A split keeps its source card as a tracker; the child cards wait only for
 their actual dependencies.
 
