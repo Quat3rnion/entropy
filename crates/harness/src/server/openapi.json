@@ -105,6 +105,14 @@
           }
         ]
       },
+      "ApiEquivalentCost": {
+        "description": "Standard API-equivalent estimate in USD, not a charge or part of a spending limit. Includes only eligible recorded Codex requests without a provider-reported cost. It uses the current saved provider configuration and cached OpenAI API prices. Null means no eligible request could be priced.",
+        "minimum": 0,
+        "type": [
+          "number",
+          "null"
+        ]
+      },
       "Approval": {
         "properties": {
           "arguments": {},
@@ -2650,6 +2658,77 @@
         ],
         "type": "object"
       },
+      "StatsReport": {
+        "additionalProperties": true,
+        "properties": {
+          "by_model": {
+            "items": {
+              "additionalProperties": true,
+              "properties": {
+                "api_equivalent_cost": {
+                  "$ref": "#/components/schemas/ApiEquivalentCost"
+                },
+                "model_id": {
+                  "type": "string"
+                },
+                "provider_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "api_equivalent_cost",
+                "provider_id",
+                "model_id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "by_provider": {
+            "items": {
+              "additionalProperties": true,
+              "properties": {
+                "api_equivalent_cost": {
+                  "$ref": "#/components/schemas/ApiEquivalentCost"
+                },
+                "provider_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "api_equivalent_cost",
+                "provider_id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "totals": {
+            "additionalProperties": true,
+            "properties": {
+              "api_equivalent_cost": {
+                "$ref": "#/components/schemas/ApiEquivalentCost"
+              }
+            },
+            "required": [
+              "api_equivalent_cost"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "totals",
+          "by_model",
+          "by_provider"
+        ],
+        "type": "object"
+      },
       "StopSession": {
         "properties": {
           "project_id": {
@@ -2869,6 +2948,65 @@
           "tag",
           "prerelease",
           "url"
+        ],
+        "type": "object"
+      },
+      "UsageReport": {
+        "properties": {
+          "api_equivalent_cost": {
+            "$ref": "#/components/schemas/ApiEquivalentCost"
+          },
+          "cache_read_tokens": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_write_tokens": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cost": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "estimated": {
+            "type": "boolean"
+          },
+          "input_tokens": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "latency_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "output_tokens": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "output_tokens_per_second": {
+            "description": "Optional response field for compatibility. The current controller omits it; clients can derive it from output_tokens and latency_ms.",
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "records": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "input_tokens",
+          "output_tokens",
+          "cache_read_tokens",
+          "cache_write_tokens",
+          "latency_ms",
+          "records",
+          "cost",
+          "api_equivalent_cost"
         ],
         "type": "object"
       }
@@ -20217,12 +20355,78 @@
     },
     "/api/stats": {
       "get": {
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "range",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "bucket",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "provider",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "model",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "phase",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/StatsReport"
+                }
               }
             },
             "description": "Successful controller response."
@@ -20694,12 +20898,29 @@
     },
     "/api/usage": {
       "get": {
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "session",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "agent",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/UsageReport"
+                }
               }
             },
             "description": "Successful controller response."

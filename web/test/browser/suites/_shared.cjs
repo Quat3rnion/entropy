@@ -48,6 +48,13 @@ const json = (route, body, status = 200) => {
   return route.fulfill({status, contentType: 'application/json', body: JSON.stringify(body)});
 };
 
+// Keep the legacy scalar cost that the project chip expects. The typed
+// fields still follow the Stats contract, including both group arrays.
+const projectStats = ({cost = 0, requests = 0, unpriced_requests = 0} = {}) => ({
+  totals: {cost, requests, unpriced_requests, api_equivalent_cost: null},
+  by_model: [], by_provider: []
+});
+
 // What the controller answers for a card with no spend and no running attempt (read from a scratch controller, main a4a58af).
 // Catch-all card fixtures answer these two typed reads with the real shapes.
 const NO_SPEND = {spend: {known_usd: 0, priced_calls: 0, unpriced_calls: 0}, warning: false, paused: null, unsaved_child_edits: false, limits: {limit_usd: null}, paused_attempts_with_edits: 0, parent_remaining_usd: null, paused_children_with_edits: 0};
@@ -64,4 +71,4 @@ async function explanation(scope, label, text) {
   await note.waitFor({state: 'hidden'});
 }
 
-module.exports = {assertListPlaced, rects, assertDisjoint, fakeRun, json, explanation, NO_SPEND, emptyCardRead};
+module.exports = {assertListPlaced, rects, assertDisjoint, fakeRun, json, projectStats, explanation, NO_SPEND, emptyCardRead};

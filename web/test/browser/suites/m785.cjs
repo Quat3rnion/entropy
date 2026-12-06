@@ -1,7 +1,7 @@
 const {suite, assert} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'm785');
-const {json} = require('./_shared.cjs');
+const {json, projectStats} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
 const map = {
@@ -15,7 +15,7 @@ module.exports = suite('m785', [
     viewports: ['desktop', 'mobile'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
       const project = 'prj-m785';
       await fake(t.page).route(['GET /api/projects/summary'], r => json(r, [{id: project, name: 'Map fixture', directory: '/srv/map', cards: {by_status: {}}}]));
-      await fake(t.page).route(['GET /api/stats'], r => json(r, {totals: {cost: 0, requests: 0}}), {url: '**/api/stats?*'});
+      await fake(t.page).route(['GET /api/stats'], r => json(r, projectStats()), {url: '**/api/stats?*'});
       let requests = 0;
       await fake(t.page).route(['GET /api/projects/{project}/repo-map'], r => {
         assert.equal(r.request().method(), 'GET');

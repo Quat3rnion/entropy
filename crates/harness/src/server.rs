@@ -3148,19 +3148,31 @@ impl Api {
                 Err(err) => bad(&err),
             },
             GetUsage => {
-                let project = query_param(path, "project");
-                let agent = query_param(path, "agent");
+                use crate::usage::UsageSelection;
                 let session = query_param(path, "session");
-                let summary = if let Some(id) = session {
-                    self.controller.usage.summary_for_session(&id)
-                } else if let Some(id) = agent {
-                    self.controller.usage.summary_for_agent(&id)
+                let agent = query_param(path, "agent");
+                let selection = if let Some(id) = session.as_deref() {
+                    UsageSelection::Session(id)
+                } else if let Some(id) = agent.as_deref() {
+                    UsageSelection::Agent(id)
                 } else {
-                    let _ = project;
-                    self.controller.usage.summary_all()
+                    UsageSelection::All
                 };
-                match summary {
-                    Ok(summary) => ok(json!(summary)),
+                let providers = match self.controller.providers.list() {
+                    Ok(providers) => providers,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let comparison = self.controller.pricing.codex_comparison(&providers);
+                match self
+                    .controller
+                    .usage
+                    .summary_selected(selection, comparison.as_ref())
+                {
+                    Ok((summary, api_equivalent_cost)) => {
+                        let mut summary = json!(summary);
+                        summary["api_equivalent_cost"] = json!(api_equivalent_cost);
+                        ok(summary)
+                    }
                     Err(err) => bad(&err),
                 }
             }

@@ -14,14 +14,32 @@ impl SurrealStorage {
         Self(db)
     }
 
-    fn summary(&self, condition: &str, params: Value) -> Result<UsageSummary, String> {
+    fn summary(
+        &self,
+        condition: &str,
+        params: Value,
+        comparison: Option<&CodexComparison<'_>>,
+    ) -> Result<(UsageSummary, Option<f64>), String> {
         #[derive(Deserialize)]
         struct Row {
             sample: UsageSample,
             estimated: bool,
+            id: Option<String>,
+            attempt_id: Option<String>,
+            provider_id: Option<String>,
+            model_id: Option<String>,
+            requests: Option<u64>,
+            errors: Option<u64>,
         }
+        let extra = if comparison.is_some() {
+            ", data.usage.id AS id, data.usage.attempt_id AS attempt_id,
+               data.details.provider_id AS provider_id, data.details.model_id AS model_id,
+               data.details.requests AS requests, data.details.errors AS errors"
+        } else {
+            ""
+        };
         let rows: Vec<Row> = self.0.read().value(
-            &format!("SELECT data.usage.sample AS sample, data.details.estimated AS estimated FROM entropy_usage {condition}"),
+            &format!("SELECT data.usage.sample AS sample, data.details.estimated AS estimated{extra} FROM entropy_usage {condition}"),
             params,
         )?;
         let mut total = UsageSample {
@@ -29,8 +47,26 @@ impl SurrealStorage {
             ..UsageSample::default()
         };
         let mut estimated = false;
+        let mut api_equivalent = None;
         let records = rows.len();
         for row in rows {
+            let cost = comparison.and_then(|prices| {
+                prices.cost(
+                    &row.sample,
+                    CodexUsage {
+                        id: row.id.as_deref()?,
+                        attempt_id: row.attempt_id.as_deref()?,
+                        provider_id: row.provider_id.as_deref(),
+                        model_id: row.model_id.as_deref(),
+                        requests: row.requests?,
+                        errors: row.errors?,
+                        estimated: row.estimated,
+                    },
+                )
+            });
+            if let Some(cost) = cost {
+                *api_equivalent.get_or_insert(0.0) += cost;
+            }
             total = total
                 .checked_add(&row.sample)
                 .ok_or("usage ledger: summary counter overflow")?;
@@ -39,16 +75,19 @@ impl SurrealStorage {
         if total.cost.is_some_and(|cost| !cost.is_finite()) {
             return Err("usage ledger: summary cost overflow".into());
         }
-        Ok(UsageSummary {
-            input_tokens: total.input_tokens,
-            output_tokens: total.output_tokens,
-            cache_read_tokens: total.cache_read_tokens,
-            cache_write_tokens: total.cache_write_tokens,
-            cost: if records == 0 { None } else { total.cost },
-            latency_ms: total.latency_ms,
-            records,
-            estimated,
-        })
+        Ok((
+            UsageSummary {
+                input_tokens: total.input_tokens,
+                output_tokens: total.output_tokens,
+                cache_read_tokens: total.cache_read_tokens,
+                cache_write_tokens: total.cache_write_tokens,
+                cost: if records == 0 { None } else { total.cost },
+                latency_ms: total.latency_ms,
+                records,
+                estimated,
+            },
+            api_equivalent,
+        ))
     }
 }
 
@@ -288,10 +327,21 @@ impl UsageStorage for SurrealStorage {
         Ok(ids.iter().filter_map(|id| rows.get(id).cloned()).collect())
     }
 
-    fn summary_for_session(&self, session_id: &str) -> Result<UsageSummary, String> {
-        if session_id == "chat" {
-            return self.summary("WHERE data.usage.session_id='chat' OR string::starts_with(data.usage.session_id,'chat:')", json!({}));
-        }
+    fn summary_selected(
+        &self,
+        selection: UsageSelection<'_>,
+        comparison: Option<&CodexComparison<'_>>,
+    ) -> Result<(UsageSummary, Option<f64>), String> {
+        let session_id = match selection {
+            UsageSelection::All => return self.summary("", json!({}), comparison),
+            UsageSelection::Agent(agent) => return self.summary(
+                "WHERE data.usage.agent=$agent", json!({"agent":agent}), comparison
+            ),
+            UsageSelection::Session("chat") => return self.summary(
+                "WHERE data.usage.session_id='chat' OR string::starts_with(data.usage.session_id,'chat:')", json!({}), comparison
+            ),
+            UsageSelection::Session(session_id) => session_id,
+        };
         let mut family = HashSet::from([session_id.to_string()]);
         let mut frontier = vec![session_id.to_string()];
         while !frontier.is_empty() {
@@ -307,15 +357,8 @@ impl UsageStorage for SurrealStorage {
         self.summary(
             "WHERE data.usage.session_id IN $family",
             json!({"family":family}),
+            comparison,
         )
-    }
-
-    fn summary_for_agent(&self, agent: &str) -> Result<UsageSummary, String> {
-        self.summary("WHERE data.usage.agent=$agent", json!({"agent":agent}))
-    }
-
-    fn summary_all(&self) -> Result<UsageSummary, String> {
-        self.summary("", json!({}))
     }
 
     fn export_json(&self) -> Result<String, String> {

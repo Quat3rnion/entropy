@@ -873,7 +873,7 @@ operations! {
 
     // stats
     GetStats {
-        ("GET", "/api/stats", Viewer),
+        ("GET", "/api/stats", Viewer, NoBody, "200", "StatsReport"; query ["range", "from", "to", "bucket", "project", "provider", "model", "kind", "phase"]),
     }
 
     // pricing
@@ -895,7 +895,7 @@ operations! {
 
     // usage
     GetUsage {
-        ("GET", "/api/usage", Viewer),
+        ("GET", "/api/usage", Viewer, NoBody, "200", "UsageReport"; query ["session", "agent"]),
     }
     GetUsageExport {
         ("GET", "/api/usage/export", Viewer),

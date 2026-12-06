@@ -19609,7 +19609,17 @@ export interface paths {
         /** GET stats */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    range?: string;
+                    from?: string;
+                    to?: string;
+                    bucket?: string;
+                    project?: string;
+                    provider?: string;
+                    model?: string;
+                    kind?: string;
+                    phase?: string;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -19617,12 +19627,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["StatsReport"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -20231,7 +20241,10 @@ export interface paths {
         /** GET usage */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    session?: string;
+                    agent?: string;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -20239,12 +20252,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["UsageReport"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -20535,6 +20548,8 @@ export interface components {
             model: string;
             provider_id: string;
         };
+        /** @description Standard API-equivalent estimate in USD, not a charge or part of a spending limit. Includes only eligible recorded Codex requests without a provider-reported cost. It uses the current saved provider configuration and cached OpenAI API prices. Null means no eligible request could be priced. */
+        ApiEquivalentCost: number | null;
         Approval: {
             arguments: unknown;
             id: string;
@@ -21226,6 +21241,28 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        StatsReport: {
+            by_model: ({
+                api_equivalent_cost: components["schemas"]["ApiEquivalentCost"];
+                model_id: string;
+                provider_id: string | null;
+            } & {
+                [key: string]: unknown;
+            })[];
+            by_provider: ({
+                api_equivalent_cost: components["schemas"]["ApiEquivalentCost"];
+                provider_id: string | null;
+            } & {
+                [key: string]: unknown;
+            })[];
+            totals: {
+                api_equivalent_cost: components["schemas"]["ApiEquivalentCost"];
+            } & {
+                [key: string]: unknown;
+            };
+        } & {
+            [key: string]: unknown;
+        };
         StopSession: {
             project_id?: string;
         };
@@ -21287,6 +21324,19 @@ export interface components {
             url: string;
             /** @description Semantic version without the optional v prefix. */
             version: string;
+        };
+        UsageReport: {
+            api_equivalent_cost: components["schemas"]["ApiEquivalentCost"];
+            cache_read_tokens: number;
+            cache_write_tokens: number;
+            cost: number | null;
+            estimated?: boolean;
+            input_tokens: number;
+            latency_ms: number;
+            output_tokens: number;
+            /** @description Optional response field for compatibility. The current controller omits it; clients can derive it from output_tokens and latency_ms. */
+            output_tokens_per_second?: number | null;
+            records: number;
         };
     };
     responses: never;

@@ -56,6 +56,18 @@ function fakeNotes(t, seed = [], {failRead = '', status = 200} = {}) {
 const cardsOf = t => t.data.cards.filter(c => c.status !== 'archived');
 
 module.exports = suite('settings', [
+  {name: 'subscription usage estimate does not replace the reported cost in Settings', viewports: ['desktop', 'mobile'], noWaitRows: true, fn: async t => {
+    fake(t.page).route(['GET /api/usage'], r => json(r, {records: 1, input_tokens: 100, output_tokens: 60,
+      cache_read_tokens: 0, cache_write_tokens: 0, latency_ms: 900, cost: null, api_equivalent_cost: 0.0024}));
+    await t.open({view: 'settings'});
+    const usageButton = nav(t).getByRole('button', {name: 'Usage', exact: true});
+    await usageButton.press('Enter');
+    const cost = t.page.getByRole('group', {name: 'Usage of all sessions'}).locator('[data-tile="cost"]');
+    await cost.scrollIntoViewIfNeeded();
+    assert.match(await cost.innerText(), /not reported/);
+    assert.match(await cost.innerText(), /API-equivalent estimate[\s:]*\$0\.0024\s*\(not charged\)/i);
+    await noOverflow(t); await t.shot(`estimate-usage-${t.vpName}.png`);
+  }},
   // ================= navigation =================
   {name: 'control center: Access, Notifications, Messaging, Runtime and Plugins are in Controller, Schedules and Profiles are in Project; every group keeps its label', viewports: ['desktop', 'tablet', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeNotes(t, [NT(1), NT(2, {read: true})]); await t.open({view: 'settings'});

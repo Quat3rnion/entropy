@@ -128,7 +128,7 @@ module.exports = suite('stacking', [
   {name: 'usage ring stays hit-testable and inside its panel (mocked session and usage)', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const s = {id: 'ses-mock-1', agent: 'worker', project: t.data.projectId, profile_id: 'general', goal: 'Mocked session for the ring', status: 'running', created_at: new Date().toISOString(), updated_at: new Date().toISOString()};
     await fake(t.page).route(['GET /api/sessions'], r => json(r, [s]));
-    await fake(t.page).route(['GET /api/usage'], r => json(r, {records: 3, input_tokens: 1000, output_tokens: 200, cache_read_tokens: 3000, cache_write_tokens: 0, cost: null, latency_ms: 10}));
+    await fake(t.page).route(['GET /api/usage'], r => json(r, {records: 3, input_tokens: 1000, output_tokens: 200, cache_read_tokens: 3000, cache_write_tokens: 0, cost: null, api_equivalent_cost: null, latency_ms: 10}));
     for (const u of ['transcript', 'injections']) await fake(t.page).route(['GET /api/sessions/{session}/injections', 'GET /api/sessions/{session}/transcript'], r => json(r, []), {url: `**/api/sessions/ses-mock-1/${u}`});
     await t.open({view: 'sessions'});
     await t.combo('Session').click(); await t.page.locator('ul[role=listbox] > li').first().click(); await t.page.locator('.ring').first().waitFor(); await t.page.waitForFunction(() => document.querySelector('.ring b')?.textContent !== 'n/a', null, {timeout: 8000});

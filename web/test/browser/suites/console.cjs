@@ -9,7 +9,7 @@ const H = require('./orchestrator.cjs').helpers;
 const {fakeChat, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, call} = H;
 const at = new Date().toISOString();
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };
-const U = (o = {}) => ({input_tokens: 1200, output_tokens: 5400, cache_read_tokens: 800, cache_write_tokens: 100, cost: 0.1234, latency_ms: 90000, records: 4, output_tokens_per_second: 60, ...o});
+const U = (o = {}) => ({input_tokens: 1200, output_tokens: 5400, cache_read_tokens: 800, cache_write_tokens: 100, cost: 0.1234, api_equivalent_cost: null, latency_ms: 90000, records: 4, output_tokens_per_second: 60, ...o});
 const tile = (t, k) => t.page.locator(`[data-tile="${k}"]`);
 const style = (loc, prop) => loc.evaluate((e, p) => getComputedStyle(e)[p], prop);
 const ok = (name, out) => ({text: `${name}\nread succeeded: ${out}`, commands: [], skills: [], tool_calls: ['read'], actions: [{type: 'run_tool', data: {name: 'read', arguments: {path: '/a'}}}]});

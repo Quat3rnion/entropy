@@ -17,6 +17,12 @@ Add an inference provider before you assign a card that needs a model. Provider 
 
 If no relevant model list is available from either source, Entropy does not add the provider.
 
+## Compare Codex usage with API pricing
+
+Usage and Statistics can show an **API-equivalent estimate** for measured requests through the Codex subscription. This is what the tokens would cost at standard OpenAI API rates. It is not a charge and does not count toward spending limits.
+
+Entropy uses the current saved provider configuration and requires an exact model in the OpenAI section of its cached models.dev catalogue. It includes cached input when it selects a prompt tier. For `gpt-6.2-sol`, the [long-prompt rate](https://developers.openai.com/api/docs/pricing) applies above 272,000 input tokens. Entropy skips requests without measured prompt tokens or a clear API price. A cost the provider reported stays separate. A previous provider configuration or price is not preserved in the estimate.
+
 ## Set a provider concurrency cap
 
 1. Open Control Center. Select Providers. Find the provider. Expected result: its Concurrency controls are visible.

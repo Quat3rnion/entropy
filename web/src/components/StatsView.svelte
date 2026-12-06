@@ -8,6 +8,7 @@
   import StatsChart from './StatsChart.svelte';
   import StatsHeatmap from './StatsHeatmap.svelte';
   import StatsTable from './StatsTable.svelte';
+  import ApiEquivalentEstimate from './ApiEquivalentEstimate.svelte';
   import PricesPanel from './PricesPanel.svelte';
   import {api} from '../lib/api.js';
   import {ui} from '../lib/store.svelte.js';
@@ -176,10 +177,11 @@
         {#if emptyRange}<p class="note info" role="status" data-stats-empty>No requests were recorded in this range. Zero here means nothing recorded.</p>{/if}
         <dl class="st-tiles">
           <div class="st-tile" data-tile="cost">
-            <dt>Cost <InfoNote topic="how cost is counted" data-cost-note>Prices: <b>{data.pricing?.source || 'unknown source'}</b>{data.pricing?.fetched_at ? `, fetched ${data.pricing.fetched_at}` : ', never fetched'}{data.pricing?.models_known !== undefined ? `, ${fmtInt(data.pricing.models_known)} models known` : ''}.{#if data.pricing?.last_error} Last error: {data.pricing.last_error}.{/if} Cost includes model calls, provider image and search. An unpriced request has an unknown cost. When some requests are unpriced, the cost shown is the known subtotal.</InfoNote></dt>
+            <dt>Cost <InfoNote topic="how cost is counted" data-cost-note>Prices: <b>{data.pricing?.source || 'unknown source'}</b>{data.pricing?.fetched_at ? `, fetched ${data.pricing.fetched_at}` : ', never fetched'}{data.pricing?.models_known !== undefined ? `, ${fmtInt(data.pricing.models_known)} models known` : ''}.{#if data.pricing?.last_error} Last error: {data.pricing.last_error}.{/if} Cost includes model calls, provider image and search. An unpriced request has an unknown cost. When some requests are unpriced, the cost shown is the known subtotal. The separate API-equivalent estimate shows what measured subscription usage would cost at known API rates. It does not count toward spending limits.</InfoNote></dt>
             <dd><span class="st-val" class:unk={cost?.total === null || cost?.total === undefined} data-value>{fmtUSD(cost?.total)}</span>
               {#if unpriced}<span class="st-sub" data-tone="warn" data-unpriced><span class="shape" aria-hidden="true">▲</span>{plural(unpriced, 'unpriced request')}{cost?.total !== null && cost?.total !== undefined ? ' not included' : ''}</span>{/if}
-              <span class="st-sub">in {fmtUSD(cost?.input)} · out {fmtUSD(cost?.output)} · cache r {fmtUSD(cost?.cache_read)} · cache w {fmtUSD(cost?.cache_write)} · reasoning {fmtUSD(cost?.reasoning)}</span></dd></div>
+              <span class="st-sub">in {fmtUSD(cost?.input)} · out {fmtUSD(cost?.output)} · cache r {fmtUSD(cost?.cache_read)} · cache w {fmtUSD(cost?.cache_write)} · reasoning {fmtUSD(cost?.reasoning)}</span>
+              <ApiEquivalentEstimate value={T.api_equivalent_cost} /></dd></div>
           <div class="st-tile" data-tile="tokens"><dt>Tokens</dt>
             <dd><span class="st-val" data-value>{fmtTokens(rowTokens(T))}</span><span class="st-sub">in {fmtTokens(T.input)} · out {fmtTokens(T.output)} · reasoning {fmtTokens(T.reasoning)}</span></dd></div>
           <div class="st-tile" data-tile="cache"><dt>Cache <InfoNote topic="the cache figures">Hit rate is the share of input-side tokens read from the cache. Savings is what those reads would have cost at the input price, less what they cost.</InfoNote></dt>
@@ -241,6 +243,7 @@
                 {#if !r.priced}<button class="btn small st-setprice" onclick={() => setPrice(r)} data-set-price={`${r.provider_id}/${r.model_id}`}>Set price</button>{/if}
               {:else if c.key === 'price_source'}{@const b = sourceBadge(r.price_source)}<span class="badge" data-tone={b.tone} title={b.title} data-source={b.label}><span class="shape" aria-hidden="true"></span>{b.label}</span>
               {:else if c.key === 'costTotal'}<span class:unk={r.costTotal === null}>{r.priced ? fmtUSD(r.costTotal) : 'unknown'}</span>
+                <ApiEquivalentEstimate value={r.api_equivalent_cost} />
               {:else if c.key === 'avg_latency_ms' || c.key === 'avg_ttft_ms'}<span class:unk={r[c.key] === null}>{fmtMs(r[c.key])}</span>
               {:else if c.key === 'output_tps'}<span class:unk={r[c.key] === null}>{fmtTps(r[c.key])}</span>
               {:else if c.key === 'requests'}{fmtInt(r.requests)}{#if r.errors}<span class="cell-sub bad-t">{plural(r.errors, 'error')}</span>{/if}
@@ -279,6 +282,7 @@
                     {#if r.project_id}<button class="cell-title link" onclick={() => filterProject(r.project_id)} aria-pressed={filters.project === r.project_id} data-project-filter={r.project_id}>{r.name || projectName(r.project_id)}</button>
                     {:else}<span class="cell-title muted">Unassigned</span><span class="cell-sub">work with no project</span>{/if}
                   {:else if c.key === 'cost'}<span class:unk={r.cost === null}>{fmtUSD(r.cost)}</span>
+                    <ApiEquivalentEstimate value={r.api_equivalent_cost} />
                   {:else if c.key === 'priced_share'}<span class:unk={r.priced_share === null}>{fmtPct(r.priced_share)}</span>
                   {:else if c.key === 'rate'}{fmtPct(r.rate)}
                   {:else if c.key === 'tokens'}{fmtTokens(r.tokens)}

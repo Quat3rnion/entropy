@@ -4,7 +4,7 @@ use crate::provider_config::{ProviderConfig, ProviderKind, ProviderProtocol};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -12,7 +12,70 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use url::{Host, Url};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Standard API comparison for Codex models with an exact API catalogue
+/// entry. Historical rows identify a saved provider, not its old URL.
+pub(crate) struct CodexComparison<'a> {
+    providers: BTreeSet<&'a str>,
+    prices: BTreeMap<String, Price>,
+}
+
+pub(crate) struct CodexUsage<'a> {
+    pub id: &'a str,
+    pub attempt_id: &'a str,
+    pub provider_id: Option<&'a str>,
+    pub model_id: Option<&'a str>,
+    pub requests: u64,
+    pub errors: u64,
+    pub estimated: bool,
+}
+
+impl CodexComparison<'_> {
+    pub(crate) fn cost(
+        &self,
+        sample: &crate::usage::UsageSample,
+        usage: CodexUsage<'_>,
+    ) -> Option<f64> {
+        if !usage
+            .provider_id
+            .is_some_and(|id| self.providers.contains(id))
+            || sample.cost.is_some()
+            || usage.estimated
+            || usage.errors != 0
+            || usage.requests != 1
+        {
+            return None;
+        }
+        let cached = sample
+            .cache_read_tokens
+            .checked_add(sample.cache_write_tokens)?;
+        // Per-request rows store uncached input. Old chat attempts stored the
+        // gross prompt count. Multi-request rows cannot select a prompt tier.
+        let input = if !usage.id.starts_with("request-") && usage.attempt_id.starts_with("chat-") {
+            sample.input_tokens.checked_sub(cached)?
+        } else {
+            sample.input_tokens
+        };
+        let prompt = input.checked_add(cached)?;
+        if prompt == 0 {
+            return None;
+        }
+        let rates = self.prices.get(usage.model_id?)?.rates(prompt);
+        let charge = |tokens, rate: Option<f64>| {
+            if tokens == 0 {
+                Some(0.0)
+            } else {
+                Some((tokens as f64 / 1_000_000.0) * rate?)
+            }
+        };
+        let cost = charge(input, Some(rates.input))?
+            + charge(sample.output_tokens, Some(rates.output))?
+            + charge(sample.cache_read_tokens, rates.cache_read)?
+            + charge(sample.cache_write_tokens, rates.cache_write)?;
+        cost.is_finite().then_some(cost)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rates {
     pub input: f64,
     pub output: f64,
@@ -84,6 +147,39 @@ pub struct Price {
 }
 
 impl Price {
+    fn standard_api_comparison(&self) -> Option<Self> {
+        let valid = |rates: &Rates| {
+            rates.valid()
+                && rates.input > 0.0
+                && rates.output > 0.0
+                && rates.reasoning.is_none()
+                && rates.per_call.is_none()
+        };
+        let mut thresholds = BTreeSet::new();
+        if self.free
+            || !valid(&self.rates)
+            || self.tiers.iter().any(|t| {
+                t.tier.kind != "context"
+                    || t.tier.size == 0
+                    || !thresholds.insert(t.tier.size)
+                    || !valid(&t.rates)
+            })
+        {
+            return None;
+        }
+        // The OpenAI catalogue can duplicate a documented context tier in
+        // the older >200K field. Use the explicit threshold (for example
+        // 272K for GPT-6.2 Sol). Reject an uncorroborated legacy tariff.
+        if let Some(legacy) = &self.context_over_200k {
+            if !matches!(self.tiers.as_slice(), [tier] if tier.rates == *legacy) {
+                return None;
+            }
+        }
+        let mut price = self.clone();
+        price.context_over_200k = None;
+        Some(price)
+    }
+
     pub fn rates(&self, prompt_tokens: u64) -> Rates {
         if self.free {
             return Rates::default();
@@ -570,6 +666,37 @@ impl Pricing {
             )
             .map(|n| n != 0)
             .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn codex_comparison<'a>(
+        &self,
+        providers: &'a [ProviderConfig],
+    ) -> Option<CodexComparison<'a>> {
+        let endpoint = crate::provider_presets::get("codex")?.base_url;
+        let providers: BTreeSet<_> = providers
+            .iter()
+            .filter(|p| {
+                p.kind == ProviderKind::Hosted
+                    && p.protocol == ProviderProtocol::OpenAI
+                    && p.auth.oauth_preset() == Some("codex")
+                    && p.endpoint.as_deref() == Some(endpoint)
+            })
+            .map(|p| p.id.as_str())
+            .collect();
+        if providers.is_empty() {
+            return None;
+        }
+        let cached = self.cached.read().unwrap_or_else(|err| err.into_inner());
+        let chat_models = cached.book.chat_models.get("openai")?;
+        let prices: BTreeMap<_, _> = cached
+            .book
+            .providers
+            .get("openai")?
+            .iter()
+            .filter(|(model, _)| chat_models.binary_search(model).is_ok())
+            .filter_map(|(model, price)| Some((model.clone(), price.standard_api_comparison()?)))
+            .collect();
+        (!prices.is_empty()).then_some(CodexComparison { providers, prices })
     }
 
     pub fn lookup(

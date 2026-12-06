@@ -133,6 +133,217 @@ fn call(api: &Api, method: &str, path: &str, body: Value, status: u16) -> Value 
 }
 
 #[test]
+fn historical_codex_api_equivalent_is_not_reported_spend() {
+    assert_historical_codex_comparison(State::with_external(false));
+}
+
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
+#[test]
+fn historical_codex_api_equivalent_with_embedded_storage() {
+    let state = State::with_external(false);
+    std::fs::write(
+        state.0.join("storage.toml"),
+        "backend = 'surreal-embedded'\n",
+    )
+    .unwrap();
+    assert_historical_codex_comparison(state);
+}
+
+fn assert_historical_codex_comparison(state: State) {
+    use harness::usage::{UsageDetails, UsageRecord, UsageSample};
+
+    let catalog_path = state.0.join("models-dev.json");
+    let mut catalog: Value =
+        serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+    catalog["openai"]["models"]["gpt-6.2-sol"] = json!({"cost": {
+        "input":2,"output":10,"cache_read":0.1,"cache_write":2.5,
+        "context_over_200k":{"input":4,"output":15,"cache_read":0.2,"cache_write":5},
+        "tiers":[{"input":4,"output":15,"cache_read":0.2,"cache_write":5,
+                  "tier":{"type":"context","size":272000}}]
+    }});
+    catalog["openai"]["models"]["gpt-5.3-codex"] =
+        json!({"cost":{"input":1.75,"cache_read":0.175,"output":14}});
+    catalog["openai"]["models"]["tiered"] = json!({"cost":{
+        "input":1,"output":10,
+        "tiers":[{"input":2,"output":20,"tier":{"type":"context","size":100000}}]
+    }});
+    catalog["openai"]["models"]["ambiguous"] = json!({"cost":{
+        "input":1,"output":10,"context_over_200k":{"input":2,"output":20}
+    }});
+    std::fs::write(catalog_path, catalog.to_string()).unwrap();
+    let api = state.api();
+    let project = api
+        .controller
+        .board
+        .create_project("Subscription")
+        .unwrap()
+        .id;
+    let model = "gpt-6.2-sol";
+    for (id, endpoint, auth) in [
+        (
+            "subscription",
+            "https://chatgpt.com/backend-api/codex",
+            json!({"type":"oauth","preset":"codex"}),
+        ),
+        (
+            "compatible",
+            "https://example.com/backend-api/codex",
+            json!({"type":"oauth","preset":"codex"}),
+        ),
+        (
+            "same-endpoint",
+            "https://chatgpt.com/backend-api/codex",
+            json!({"type":"none"}),
+        ),
+        (
+            "openai-api",
+            "https://api.openai.com/v1",
+            json!({"type":"none"}),
+        ),
+    ] {
+        api.controller
+            .providers
+            .upsert(
+                &serde_json::from_value(json!({
+                    "id":id,"name":id,"kind":"hosted","model":model,"protocol":"openai",
+                    "endpoint":endpoint,"auth":auth,"enabled":true,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    let codex = "subscription";
+    for (id, provider, key, input, cache) in [
+        ("short", codex, model, 262_000, 10_000),
+        ("long", codex, model, 262_001, 10_000),
+        ("legacy", codex, model, 272_000, 10_000),
+        ("reported", codex, model, 1000, 0),
+        ("gateway", "compatible", model, 1000, 0),
+        ("not-oauth", "same-endpoint", model, 1000, 0),
+        ("api", "openai-api", model, 1000, 0),
+        ("alias", codex, "GPT-6.2-SOL", 1000, 0),
+        ("estimate", codex, model, 1000, 0),
+        ("aggregate", codex, model, 300_000, 0),
+        ("failed", codex, model, 1000, 0),
+        ("flat", codex, "gpt-5.3-codex", 1000, 0),
+        ("tiered", codex, "tiered", 100_001, 0),
+        ("ambiguous", codex, "ambiguous", 250_000, 0),
+        ("unmeasured", codex, model, 0, 0),
+    ] {
+        let agent = match id {
+            "short" | "long" => "worker",
+            "flat" | "tiered" | "legacy" => id,
+            _ => "other",
+        };
+        api.controller
+            .usage
+            .record_with_details(
+                &UsageRecord {
+                    id: if id == "legacy" {
+                        "usage-legacy".into()
+                    } else {
+                        format!("request-{id}")
+                    },
+                    session_id: if id == "long" { "child" } else { id }.into(),
+                    attempt_id: format!("chat-{id}"),
+                    agent: agent.into(),
+                    model: format!("{provider}:{key}"),
+                    recorded_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                    sample: UsageSample {
+                        input_tokens: input,
+                        output_tokens: 100,
+                        cache_read_tokens: cache,
+                        cache_write_tokens: if id == "legacy" { 5_000 } else { 0 },
+                        cost: (id == "reported").then_some(0.25),
+                        ..Default::default()
+                    },
+                },
+                &UsageDetails {
+                    project_id: (agent == "worker").then(|| project.clone()),
+                    provider_id: Some(provider.into()),
+                    model_id: Some(key.into()),
+                    parent_session_id: (id == "long").then(|| "short".into()),
+                    reasoning_tokens: 40,
+                    estimated: id == "estimate",
+                    requests: if id == "aggregate" { 2 } else { 1 },
+                    errors: u64::from(id == "failed"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    let assert_cost = |value: &Value, expected: f64| {
+        assert!(
+            (value.as_f64().expect("API-equivalent estimate") - expected).abs() < 1e-9,
+            "{value}"
+        );
+    };
+    // The first row is exactly 272K including cached tokens; the second is
+    // one token over. Reasoning is already included in completion tokens.
+    let expected = 1.577504;
+    let flat = call(&api, "GET", "/api/usage?agent=flat", Value::Null, 200);
+    assert_cost(&flat["api_equivalent_cost"], 0.00315);
+    let tiered = call(&api, "GET", "/api/usage?agent=tiered", Value::Null, 200);
+    assert_cost(&tiered["api_equivalent_cost"], 0.202002);
+    let legacy = call(&api, "GET", "/api/usage?agent=legacy", Value::Null, 200);
+    assert_cost(&legacy["api_equivalent_cost"], 0.5285);
+    let all = expected + 0.5285 + 0.00315 + 0.202002;
+    let stats = call(&api, "GET", "/api/stats?to=2026-01-02", Value::Null, 200);
+    assert_cost(&stats["totals"]["api_equivalent_cost"], all);
+    assert_cost(&stats["totals"]["cost"]["total"], 0.253);
+    let model_stats = stats["by_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["provider_id"] == "subscription" && row["model_id"] == model)
+        .unwrap();
+    assert_cost(&model_stats["api_equivalent_cost"], expected + 0.5285);
+    assert_eq!(model_stats["price_source"], "reported");
+    assert_eq!(model_stats["cost"]["total"], 0.25);
+    let provider_stats = stats["by_provider"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["provider_id"] == "subscription")
+        .unwrap();
+    assert_cost(&provider_stats["api_equivalent_cost"], all);
+
+    for (path, amount) in [
+        ("/api/usage", all),
+        ("/api/usage?agent=worker", expected),
+        ("/api/usage?session=short", expected),
+    ] {
+        let usage = call(&api, "GET", path, Value::Null, 200);
+        assert_cost(&usage["api_equivalent_cost"], amount);
+        assert!(usage["cost"].is_null());
+    }
+    let spending = call(
+        &api,
+        "GET",
+        &format!("/api/projects/{project}/spending"),
+        Value::Null,
+        200,
+    );
+    assert_eq!(
+        spending["spend"],
+        json!({"known_usd":0.0,"priced_calls":0,"unpriced_calls":2})
+    );
+    assert_eq!(
+        call(&api, "GET", "/api/usage?agent=other", Value::Null, 200)["api_equivalent_cost"],
+        Value::Null
+    );
+    let export = call(&api, "GET", "/api/usage/export", Value::Null, 200);
+    let short = export["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "request-short")
+        .unwrap();
+    assert!(short["sample"]["cost"].is_null());
+}
+
+#[test]
 fn pricing_maps_host_and_operator_override_but_not_local() {
     let state = State::new();
     let api = state.api();

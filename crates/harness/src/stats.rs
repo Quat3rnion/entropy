@@ -269,6 +269,7 @@ struct Counts {
     cache_read: u64,
     cache_write: u64,
     cost: Cost,
+    api_equivalent_cost: Option<f64>,
     priced: u64,
     tool_calls: u64,
     tool_errors: u64,
@@ -281,6 +282,12 @@ struct Counts {
 }
 
 impl Counts {
+    fn add_comparison(&mut self, cost: Option<f64>) {
+        if let Some(cost) = cost {
+            self.api_equivalent_cost = Some(self.api_equivalent_cost.unwrap_or(0.0) + cost);
+        }
+    }
+
     fn add(&mut self, row: &StatsRecord, input_tokens: u64, cost: &Cost, savings: Option<f64>) {
         let d = &row.details;
         let s = &row.usage.sample;
@@ -460,6 +467,7 @@ fn aggregate(
     all: bool,
 ) -> Result<Value, String> {
     let providers = controller.providers.list().map_err(|e| e.to_string())?;
+    let comparison = controller.pricing.codex_comparison(&providers);
     let provider_names: BTreeMap<_, _> = providers.iter().map(|p| (p.id.as_str(), p)).collect();
     let projects = controller.board.projects().map_err(|e| e.to_string())?;
     let project_names: BTreeMap<_, _> = projects
@@ -505,6 +513,20 @@ fn aggregate(
             provider_id.and_then(|id| provider_names.get(id).copied()),
         );
         let (cost, source, savings) = price_record(row, input_tokens, matched);
+        let api_equivalent = comparison.as_ref().and_then(|price| {
+            price.cost(
+                &u.sample,
+                pricing::CodexUsage {
+                    id: &u.id,
+                    attempt_id: &u.attempt_id,
+                    provider_id,
+                    model_id: d.model_id.as_deref(),
+                    requests: d.requests,
+                    errors: d.errors,
+                    estimated: d.estimated,
+                },
+            )
+        });
         let t = range.bucket.floor(u.recorded_at);
         if let Some(capability) = model_id
             .strip_prefix("capability:")
@@ -527,7 +549,11 @@ fn aggregate(
                 model_counts.price_source = source.into();
             }
             model_counts.counts.add(row, input_tokens, &cost, savings);
+            model_counts.counts.add_comparison(api_equivalent);
         }
+        total.add_comparison(api_equivalent);
+        let provider_group = provider_counts.entry(provider_id).or_default();
+        provider_group.add_comparison(api_equivalent);
         let p = project_counts.entry(d.project_id.as_deref()).or_default();
         if !u.session_id.is_empty() {
             sessions.insert(u.session_id.as_str());
@@ -541,7 +567,7 @@ fn aggregate(
             &mut total,
             buckets.entry(t).or_default(),
             heat.entry(u.recorded_at.date_naive()).or_default(),
-            provider_counts.entry(provider_id).or_default(),
+            provider_group,
             &mut p.counts,
             kinds.entry(d.kind.as_str()).or_default(),
             agents.entry(u.agent.as_str()).or_default(),
@@ -613,12 +639,14 @@ fn aggregate(
         json!({"provider_id":provider,"provider_name":provider_name(provider),"model_id":id,"label":model.label,
                "requests":g.requests,"errors":g.errors,"input":g.input,"output":g.output,"reasoning":g.reasoning,
                "cache_read":g.cache_read,"cache_write":g.cache_write,"cost":g.cost(),
+               "api_equivalent_cost":g.api_equivalent_cost,
                "priced":g.cost.total.is_some(),"price_source":if model.price_source.is_empty() {"unknown"} else {&model.price_source},
                "avg_latency_ms":g.avg_latency(),"avg_ttft_ms":g.avg_ttft(),"output_tps":g.tps()})
     }).collect();
     let by_provider: Vec<_> = provider_counts.iter().map(|(&id, g)| json!({
         "provider_id": id, "name": provider_name(id), "requests": g.requests, "tokens": g.tokens(),
-        "cost": g.total(), "priced_share": ratio(g.priced, g.requests)
+        "cost": g.total(), "priced_share": ratio(g.priced, g.requests),
+        "api_equivalent_cost": g.api_equivalent_cost
     })).collect();
     let by_capability: Vec<_> = capabilities
         .iter()
@@ -689,6 +717,7 @@ fn aggregate(
             "input":total.input,"output":total.output,"reasoning":total.reasoning,"cache_read":total.cache_read,
             "cache_write":total.cache_write,"cache_hit_rate":ratio(total.cache_read, total.input + total.cache_read),
             "cache_savings":total.savings.or_else(|| (total.rows == 0).then_some(0.0)), "cost":total.cost(),
+            "api_equivalent_cost":total.api_equivalent_cost,
             "priced_requests":total.priced,"unpriced_requests":total.requests - total.priced,
             "tool_calls":total.tool_calls,"tool_errors":total.tool_errors,
             "avg_latency_ms":total.avg_latency(),"avg_ttft_ms":total.avg_ttft(),"output_tps":total.tps()

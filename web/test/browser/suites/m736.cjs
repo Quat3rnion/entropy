@@ -4,7 +4,7 @@
 const {suite, assert, Skip} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'm736');
-const {json} = require('./_shared.cjs');
+const {json, projectStats} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };
@@ -31,7 +31,7 @@ async function fakeProjects(t, {summary, stats, status = 200} = {}) {
     const id = u.searchParams.get('project'), i = rows.findIndex(x => x.id === id);
     if (stats) return stats(r, id, i);
     if (i === 2) return json(r, {error: 'stats store unavailable'}, 500);
-    return json(r, {totals: COST[i] ?? {cost: null, requests: 0, unpriced_requests: 0}});
+    return json(r, projectStats(COST[i] ?? {cost: null}));
   }, {url: /\/api\/stats\?/});
   return st;
 }
@@ -172,7 +172,7 @@ module.exports = suite('m736', [
     await t.page.unrouteAll({behavior: 'ignoreErrors'});
     let fail = true;
     await fake(t.page).route(['GET /api/projects/summary'], r => (fail ? json(r, {error: 'database is locked'}, 500) : json(r, [])));
-    await fake(t.page).route(['GET /api/stats'], r => json(r, {totals: {cost: 0, requests: 0, unpriced_requests: 0}}), {url: /\/api\/stats\?/});
+    await fake(t.page).route(['GET /api/stats'], r => json(r, projectStats()), {url: /\/api\/stats\?/});
     await t.page.reload(); await t.page.locator('[data-pj-error]').waitFor();
     assert.match(await t.page.locator('[data-pj-error]').innerText(), /database is locked/);
     fail = false; await t.page.locator('[data-pj-error]').getByRole('button', {name: 'Retry'}).click();

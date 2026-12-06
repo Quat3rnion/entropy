@@ -1,5 +1,6 @@
 //! Durable token, cost, and latency measurements for model attempts.
 
+use crate::pricing::{CodexComparison, CodexUsage};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, types::Type, Connection, Params, Row};
 use serde::{Deserialize, Serialize};
@@ -169,6 +170,12 @@ pub struct UsageSummary {
     pub estimated: bool,
 }
 
+pub(crate) enum UsageSelection<'a> {
+    All,
+    Agent(&'a str),
+    Session(&'a str),
+}
+
 impl UsageSummary {
     /// Output tokens per second across recorded runs. None when the timing
     /// or token data is unknown, so the UI can show `unknown` honestly.
@@ -223,14 +230,27 @@ UsageLedger(UsageStorage, SqliteUsageLedger) -> String;
     /// Latest snapshots for several ids of one scope; ids never measured are
     /// absent from the result.
     pub fn contexts(&self, scope: &str, ids: &[String]) -> Result<Vec<ContextSnapshot>, String>;
-    pub fn summary_for_session(&self, session_id: &str) -> Result<UsageSummary, String>;
-    pub fn summary_for_agent(&self, agent: &str) -> Result<UsageSummary, String>;
-    pub fn summary_all(&self) -> Result<UsageSummary, String>;
+    pub(crate) fn summary_selected(&self, selection: UsageSelection<'_>, comparison: Option<&CodexComparison<'_>>) -> Result<(UsageSummary, Option<f64>), String>;
     /// Export a JSON array of records, ordered by timestamp and then ID.
     pub fn export_json(&self) -> Result<String, String>;
 }
 
 impl UsageLedger {
+    pub fn summary_for_session(&self, session_id: &str) -> Result<UsageSummary, String> {
+        self.summary_selected(UsageSelection::Session(session_id), None)
+            .map(|(summary, _)| summary)
+    }
+
+    pub fn summary_for_agent(&self, agent: &str) -> Result<UsageSummary, String> {
+        self.summary_selected(UsageSelection::Agent(agent), None)
+            .map(|(summary, _)| summary)
+    }
+
+    pub fn summary_all(&self) -> Result<UsageSummary, String> {
+        self.summary_selected(UsageSelection::All, None)
+            .map(|(summary, _)| summary)
+    }
+
     /// Insert a new record. Duplicate IDs and counters outside SQLite's signed
     /// integer range return errors.
     pub fn record(&self, record: &UsageRecord) -> Result<(), String> {
@@ -717,28 +737,31 @@ impl SqliteUsageLedger {
         Ok(out)
     }
 
-    fn summary_for_session(&self, session_id: &str) -> Result<UsageSummary, String> {
-        if session_id == "chat" {
-            return self.summary("WHERE session_id = 'chat' OR session_id GLOB 'chat:*'", []);
+    fn summary_selected(
+        &self,
+        selection: UsageSelection<'_>,
+        comparison: Option<&CodexComparison<'_>>,
+    ) -> Result<(UsageSummary, Option<f64>), String> {
+        match selection {
+            UsageSelection::All => self.summary("", [], comparison),
+            UsageSelection::Agent(agent) => self.summary("WHERE agent = ?1", [agent], comparison),
+            UsageSelection::Session("chat") => self.summary(
+                "WHERE session_id = 'chat' OR session_id GLOB 'chat:*'",
+                [],
+                comparison,
+            ),
+            UsageSelection::Session(session_id) => self.summary(
+                "WHERE session_id IN (
+                    WITH RECURSIVE family(id) AS (
+                        VALUES (?1)
+                        UNION
+                        SELECT u.session_id FROM usage_records u JOIN family f ON u.parent_session_id = f.id
+                    ) SELECT id FROM family
+                )",
+                [session_id],
+                comparison,
+            ),
         }
-        self.summary(
-            "WHERE session_id IN (
-                WITH RECURSIVE family(id) AS (
-                    VALUES (?1)
-                    UNION
-                    SELECT u.session_id FROM usage_records u JOIN family f ON u.parent_session_id = f.id
-                ) SELECT id FROM family
-             )",
-            [session_id],
-        )
-    }
-
-    fn summary_for_agent(&self, agent: &str) -> Result<UsageSummary, String> {
-        self.summary("WHERE agent = ?1", [agent])
-    }
-
-    fn summary_all(&self) -> Result<UsageSummary, String> {
-        self.summary("", [])
     }
 
     fn export_json(&self) -> Result<String, String> {
@@ -779,12 +802,22 @@ impl SqliteUsageLedger {
         serde_json::to_string(&records).map_err(ledger_error)
     }
 
-    fn summary(&self, filter: &str, bindings: impl Params) -> Result<UsageSummary, String> {
+    fn summary(
+        &self,
+        filter: &str,
+        bindings: impl Params,
+        comparison: Option<&CodexComparison<'_>>,
+    ) -> Result<(UsageSummary, Option<f64>), String> {
         let conn = self.lock()?;
+        let extra = if comparison.is_some() {
+            ", id, attempt_id, provider_id, model_id, requests, errors"
+        } else {
+            ""
+        };
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                        cost, latency_ms, estimated FROM usage_records {filter}"
+                        cost, latency_ms, estimated{extra} FROM usage_records {filter}"
             ))
             .map_err(ledger_error)?;
         let mut rows = stmt.query(bindings).map_err(ledger_error)?;
@@ -794,27 +827,61 @@ impl SqliteUsageLedger {
         };
         let mut records = 0;
         let mut estimated = false;
+        let mut api_equivalent = None;
         while let Some(row) = rows.next().map_err(ledger_error)? {
             let sample = UsageSample::from_row(row, 0).map_err(ledger_error)?;
+            let row_estimated = row.get::<_, bool>(6).map_err(ledger_error)?;
+            if let Some(prices) = comparison {
+                let cost = prices.cost(
+                    &sample,
+                    CodexUsage {
+                        id: row
+                            .get_ref(7)
+                            .and_then(|v| Ok(v.as_str()?))
+                            .map_err(ledger_error)?,
+                        attempt_id: row
+                            .get_ref(8)
+                            .and_then(|v| Ok(v.as_str()?))
+                            .map_err(ledger_error)?,
+                        provider_id: row
+                            .get_ref(9)
+                            .and_then(|v| Ok(v.as_str_or_null()?))
+                            .map_err(ledger_error)?,
+                        model_id: row
+                            .get_ref(10)
+                            .and_then(|v| Ok(v.as_str_or_null()?))
+                            .map_err(ledger_error)?,
+                        requests: unsigned(row, 11).map_err(ledger_error)?,
+                        errors: unsigned(row, 12).map_err(ledger_error)?,
+                        estimated: row_estimated,
+                    },
+                );
+                if let Some(cost) = cost {
+                    *api_equivalent.get_or_insert(0.0) += cost;
+                }
+            }
             total = total
                 .checked_add(&sample)
                 .ok_or("usage ledger: summary counter overflow")?;
             records += 1;
-            estimated |= row.get::<_, bool>(6).map_err(ledger_error)?;
+            estimated |= row_estimated;
         }
         if total.cost.is_some_and(|cost| !cost.is_finite()) {
             return Err("usage ledger: summary cost overflow".into());
         }
-        Ok(UsageSummary {
-            input_tokens: total.input_tokens,
-            output_tokens: total.output_tokens,
-            cache_read_tokens: total.cache_read_tokens,
-            cache_write_tokens: total.cache_write_tokens,
-            cost: if records == 0 { None } else { total.cost },
-            latency_ms: total.latency_ms,
-            records,
-            estimated,
-        })
+        Ok((
+            UsageSummary {
+                input_tokens: total.input_tokens,
+                output_tokens: total.output_tokens,
+                cache_read_tokens: total.cache_read_tokens,
+                cache_write_tokens: total.cache_write_tokens,
+                cost: if records == 0 { None } else { total.cost },
+                latency_ms: total.latency_ms,
+                records,
+                estimated,
+            },
+            api_equivalent,
+        ))
     }
 }
 

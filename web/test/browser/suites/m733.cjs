@@ -45,7 +45,7 @@ function fixture(pid, pname) {
   return {
     range: {from: iso(start), to: iso(today + DAY), bucket: 'day'},
     totals: {requests: tot.requests, errors: tot.errors, error_rate: tot.errors / tot.requests, sessions: 14, cards: 9, active_days: heatmap.length, input: tot.input, output: tot.output, reasoning: tot.reasoning,
-      cache_read: tot.cache_read, cache_write: tot.cache_write, cache_hit_rate: 0.6122, cache_savings: 1.874,
+      cache_read: tot.cache_read, cache_write: tot.cache_write, cache_hit_rate: 0.6122, cache_savings: 1.874, api_equivalent_cost: null,
       cost: {input: +(total * 0.3).toFixed(4), output: +(total * 0.55).toFixed(4), cache_read: +(total * 0.1).toFixed(4), cache_write: +(total * 0.05).toFixed(4), reasoning: null, total},
       priced_requests: tot.requests - tot.unpriced, unpriced_requests: tot.unpriced, tool_calls: 412, tool_errors: 7, avg_latency_ms: 2310, avg_ttft_ms: null, output_tps: 41.3},
     series,
@@ -57,8 +57,8 @@ function fixture(pid, pname) {
         cost: {input: 0.3, output: 0.6, cache_read: 0.05, cache_write: null, reasoning: 0.01, total: +(total * 0.3).toFixed(4)}, priced: true, price_source: 'override', avg_latency_ms: 1900, avg_ttft_ms: null, output_tps: 35.7},
       {provider_id: 'halogen', provider_name: 'Halogen', model_id: 'halogen-v2-abliterated', label: 'halogen-v2-abliterated', requests: tot.unpriced, errors: 0, input: Math.round(tot.input * 0.1), output: Math.round(tot.output * 0.1), reasoning: 0, cache_read: Math.round(tot.cache_read * 0.1), cache_write: 0,
         cost: {input: null, output: null, cache_read: null, cache_write: null, reasoning: null, total: null}, priced: false, price_source: 'unknown', avg_latency_ms: null, avg_ttft_ms: null, output_tps: null}
-    ],
-    by_provider: [{provider_id: 'anthropic', name: 'Anthropic', requests: 140, tokens: 600000, cost: +(total * 0.7).toFixed(4), priced_share: 1}, {provider_id: 'openrouter', name: 'OpenRouter', requests: 70, tokens: 300000, cost: +(total * 0.3).toFixed(4), priced_share: 1}, {provider_id: 'halogen', name: 'Halogen', requests: tot.unpriced, tokens: 90000, cost: null, priced_share: 0}],
+    ].map(row => ({...row, api_equivalent_cost: null})),
+    by_provider: [{provider_id: 'anthropic', name: 'Anthropic', requests: 140, tokens: 600000, cost: +(total * 0.7).toFixed(4), priced_share: 1}, {provider_id: 'openrouter', name: 'OpenRouter', requests: 70, tokens: 300000, cost: +(total * 0.3).toFixed(4), priced_share: 1}, {provider_id: 'halogen', name: 'Halogen', requests: tot.unpriced, tokens: 90000, cost: null, priced_share: 0}].map(row => ({...row, api_equivalent_cost: null})),
     by_project: [{project_id: pid, name: pname, requests: 150, tokens: 700000, cost: +(total * 0.8).toFixed(4), cards: 6, sessions: 9}, {project_id: INFRA.id, name: INFRA.name, requests: 60, tokens: 220000, cost: +(total * 0.2).toFixed(4), cards: 3, sessions: 4}, {project_id: null, name: null, requests: 24, tokens: 70000, cost: null, cards: 0, sessions: 1}],
     by_kind: [{kind: 'chat', requests: 120, tokens: 500000, cost: +(total * 0.5).toFixed(4)}, {kind: 'card', requests: 100, tokens: 450000, cost: +(total * 0.45).toFixed(4)}, {kind: 'schedule', requests: 14, tokens: 40000, cost: null}],
     by_agent: [{agent: 'orchestrator', requests: 120, tokens: 500000, cost: +(total * 0.5).toFixed(4)}, {agent: 'reviewer', requests: 114, tokens: 490000, cost: +(total * 0.5).toFixed(4)}],
@@ -101,6 +101,29 @@ const waitQuery = async (t, st, fn, what) => { for (let i = 0; i < 40; i++) { if
 const tile = (t, k) => t.page.locator(`[data-tile=${k}]`);
 
 module.exports = suite('m733', [
+  {name: 'm733 subscription usage shows an API-equivalent estimate separately from cost', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = mock(t), {totals, by_model, by_provider} = st.fx;
+    totals.api_equivalent_cost = 4.5;
+    Object.assign(by_model[2], {provider_id: 'codex', provider_name: 'Codex', model_id: 'gpt-5.4', label: 'GPT-5.4', api_equivalent_cost: 4.5});
+    Object.assign(by_provider[2], {provider_id: 'codex', name: 'Codex', api_equivalent_cost: 4.5});
+    by_model.push({...by_model[2], model_id: 'free-override', label: 'Free override', api_equivalent_cost: 0});
+    await open(t); await ready(t);
+    const cost = tile(t, 'cost');
+    const estimate = /API-equivalent estimate[\s:]*\$4\.50\s*\(not charged\)/i;
+    assert.match(await cost.innerText(), estimate);
+    assert.equal(await cost.locator('[data-value]').innerText(), `$${totals.cost.total.toFixed(2)}`);
+    assert.match(await cost.locator('[data-unpriced]').innerText(), /unpriced requests not included/);
+    for (const [table, id] of [['model', 'codex/gpt-5.4'], ['provider', 'codex']]) {
+      const cell = t.page.locator(`[data-stats-table="${table}"] [data-row="${id}"] td[data-label="Cost"]`);
+      const text = await cell.innerText();
+      assert.match(text, /unknown/); assert.match(text, estimate);
+    }
+    const models = t.page.locator('[data-stats-table="model"]');
+    assert.match(await models.locator('[data-row="codex/free-override"]').innerText(), /API-equivalent estimate[\s:]*\$0\.00/i);
+    assert.doesNotMatch(await models.locator('[data-row="anthropic/claude-sonnet-4-5"]').innerText(), /API-equivalent/i);
+    assert.doesNotMatch(await t.page.locator('[data-stats-table="provider"] [data-row="anthropic"]').innerText(), /API-equivalent/i);
+    await cost.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`estimate-stats-${t.vpName}.png`);
+  }},
   {name: 'm733 provider capability spend appears separately from models', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = mock(t);
     st.fx.by_capability = [

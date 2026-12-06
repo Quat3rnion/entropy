@@ -29,7 +29,7 @@ function fakeAtt(t, {seed = [], failPost = '', hideList = false, failDelete = ''
   return st;
 }
 async function open(t, opts = {}) {
-  const chat = fakeChat(t, {sessions: [SESS(SID, 'Upload chat')], usage: {input_tokens: 1, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, cost: null, latency_ms: 10, records: 1, output_tokens_per_second: 20}, ...(opts.chat ?? {})});
+  const chat = fakeChat(t, {sessions: [SESS(SID, 'Upload chat')], usage: {input_tokens: 1, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, cost: null, api_equivalent_cost: null, latency_ms: 10, records: 1, output_tokens_per_second: 20}, ...(opts.chat ?? {})});
   const att = fakeAtt(t, opts.att); await chatOpen(t); if (opts.session !== false) { await H.pick(t, 'Record in session', /Upload chat/); await t.page.waitForTimeout(250); } return {chat, att};
 }
 const file = (t, name, content, type = 'text/plain') => t.page.locator('[data-file-input]').setInputFiles({name, mimeType: type, buffer: Buffer.isBuffer(content) ? content : Buffer.from(content)});
