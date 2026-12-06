@@ -65,6 +65,11 @@ module.exports = suite('m740', [
     // Plain text filters by name first and by description; a known tool is chosen with the keyboard.
     await p2.fill(''); await p2.pressSequentially('file'); await list(t).waitFor(); assert.deepEqual((await optionTexts(t)).slice(0, 3), ['Use pattern "file"', 'grep', 'read']);
     await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter'); assert.equal(await p2.inputValue(), 'read');
+    // The list follows the field when the page moves under it (layout, anchoring), and the operator scrolling closes it.
+    await p2.click(); await list(t).waitFor(); await t.page.evaluate(() => scrollBy(0, -40)); await t.page.waitForTimeout(150);
+    const gap = await t.page.evaluate(() => document.querySelector('ul.rp-list')?.getBoundingClientRect().top - document.activeElement.closest('.combo-box').getBoundingClientRect().bottom);
+    assert.ok(gap >= 0 && gap <= 8, 'the list did not stay with the field after a scroll: ' + gap);
+    await t.page.mouse.move(5, 300); await t.page.mouse.wheel(0, 120); await list(t).waitFor({state: 'detached'}); await p2.click(); await list(t).waitFor();
     await p2.fill('tests'); await t.page.keyboard.press('Escape'); await list(t).waitFor({state: 'detached'}); assert.equal(await p2.inputValue(), 'tests', 'Escape lost the text');
     await panel(t).locator('.rule').nth(2).getByLabel('Permission').selectOption('allow');
     await panel(t).getByRole('button', {name: 'Save policy'}).click(); await t.page.locator('.note.ok', {hasText: 'Permissions saved for reviewer.'}).waitFor();

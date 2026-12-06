@@ -709,7 +709,10 @@ form.install { margin-top: var(--s-2); padding-top: var(--s-2); border-top: 1px 
 }
 
 /* Tool permissions and agents (M7.9) */
-.rules { display: grid; gap: var(--s-2); margin: 0; padding: 0; list-style: none; container-type: inline-size; }
+.rules { display: grid; gap: var(--s-2); margin: 0; padding: 0; list-style: none; }
+/* The rule rows query their parent, not the list: with the list as the container, Chromium kept a stale zero height after a
+   field in a row changed, so every rule vanished and an open picker closed on the resulting scroll. */
+:has(> .rules) { container-type: inline-size; }
 .rule { display: grid; grid-template-columns: minmax(0, 1fr) minmax(8em, 12em) auto; align-items: end; gap: var(--s-2) var(--s-3); padding: var(--s-2); border: 1px solid var(--line-soft); border-radius: var(--r-tile); background: var(--bg); min-width: 0; }
 .rule .field { margin: 0; min-width: 0; }
 .rule .hint { grid-column: 1 / -1; margin: 0; }

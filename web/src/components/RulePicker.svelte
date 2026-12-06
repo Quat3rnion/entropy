@@ -99,14 +99,25 @@
     const flip = below < 180 && above > below, room = Math.max(96, Math.min(320, flip ? above : below));
     pos = `left:${left}px;width:${width}px;max-height:${room}px;` + (flip ? `bottom:${vh - box.top + gap}px;` : `top:${box.bottom + gap}px;`);
   }
+  // The list is fixed, so it follows the field: a scroll moves it, and so does a change of the field's place after typing (a note
+  // above or below appears or goes away, and the browser anchors or clamps the scroll position). Those scrolls come from layout, not from
+  // the operator, and the event can arrive frames later, so a scroll event alone does not close the list. The operator scrolling (wheel or
+  // touch outside the list) closes it, and so does the field leaving the viewport.
+  const fieldBox = () => root?.querySelector('.combo-box')?.getBoundingClientRect();
   function show() { if (disabled || readonly) return; place(); open = true; active = 0; }
   function hide() { open = false; }
+  $effect(() => { text; entries.length; untrack(() => { if (open) place(); }); });
   $effect(() => {
     if (!open) return;
     const outside = e => { if (!root?.contains(e.target) && !listEl?.contains(e.target)) hide(); };
-    const scrolled = e => { if (!listEl?.contains(e.target)) hide(); };
+    const scrolled = e => { if (listEl?.contains(e.target)) return; const box = fieldBox(); if (!box || box.bottom < 0 || box.top > window.innerHeight) hide(); else place(); };
+    const gesture = e => { if (!listEl?.contains(e.target)) hide(); };
     window.addEventListener('pointerdown', outside, true); window.addEventListener('scroll', scrolled, true); window.addEventListener('resize', hide);
-    return () => { window.removeEventListener('pointerdown', outside, true); window.removeEventListener('scroll', scrolled, true); window.removeEventListener('resize', hide); };
+    window.addEventListener('wheel', gesture, {capture: true, passive: true}); window.addEventListener('touchmove', gesture, {capture: true, passive: true});
+    return () => {
+      window.removeEventListener('pointerdown', outside, true); window.removeEventListener('scroll', scrolled, true); window.removeEventListener('resize', hide);
+      window.removeEventListener('wheel', gesture, {capture: true}); window.removeEventListener('touchmove', gesture, {capture: true});
+    };
   });
   $effect(() => { if (active > entries.length - 1) active = Math.max(0, entries.length - 1); });
 
