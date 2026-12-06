@@ -1,9 +1,13 @@
+import {PERMISSIONS, PERMISSION_FIELDS} from './orchestrator.js';
+import {toolExact, toolJsonFragment} from './tool-text.js';
+
 export const isAgentChange = tool => tool === 'agent_edit' || tool === 'agent_delete';
 export function approvalBody(tool, verb, remember, reviewedHash) {
   if (verb !== 'approve') return {};
   const body = remember ? {remember} : {};
   if (isAgentChange(tool)) {
     if (!hash(reviewedHash)) throw new Error('Review the exact agent change before approval.');
+    if (remember && remember !== 'once') throw new Error('An agent change can only be approved once.');
     body.reviewed_hash = reviewedHash;
   }
   return body;
@@ -17,14 +21,39 @@ const phase = v => v === null || (keys(v, ['route']) && nonempty(v.route))
 const definition = v => keys(v, ['system_prompt', 'soul_md', 'model', 'planner_model', 'editor_model'])
   && ['system_prompt', 'soul_md', 'model'].every(k => typeof v[k] === 'string') && phase(v.planner_model) && phase(v.editor_model);
 
+// Do not reuse the editable policy draft here: it fills defaults and normalizes rules.
+function policyRule(r, order) {
+  if (!PERMISSIONS.includes(r?.permission)) return false;
+  if (keys(r, ['pattern', 'permission'])) return typeof r.pattern === 'string';
+  // Rust checks Unicode White_Space (not JavaScript's \s); never trim the matcher.
+  return order !== 'legacy' && typeof r.tool === 'string' && r.tool.length > 0 && !/\p{White_Space}/u.test(r.tool)
+    && Object.keys(r).every(k => k === 'tool' || k === 'permission'
+      || (k === 'literal' && typeof r.literal === 'boolean')
+      || (k === 'project' && typeof r.project === 'string' && r.project.length > 0)
+      || (PERMISSION_FIELDS.includes(k) && typeof r[k] === 'string' && /\P{White_Space}/u.test(r[k])));
+}
+function policyState(v) {
+  if (!keys(v, ['saved', 'policy']) || typeof v.saved !== 'boolean') return false;
+  const p = v.policy;
+  return (keys(p, ['default', 'rules']) || (keys(p, ['default', 'rules', 'order']) && ['legacy', 'last_match'].includes(p.order)))
+    && PERMISSIONS.includes(p.default) && Array.isArray(p.rules) && p.rules.every(r => policyRule(r, p.order));
+}
+const proposalKeys = ['kind', 'scope', 'project_id', 'name', 'before_revision', 'before', 'after'];
+
 // Only the pending request contains an operator preview. A stream tool call or a
 // partially populated object is never a substitute, even if it includes a hash.
 export function exactAgentReview(row, id, tool) {
   const p = row?.proposal;
   if (!isAgentChange(tool) || !id || row?.id !== id || row.tool !== tool || row.state !== 'pending' || !hash(row.arguments_hash)
-    || !keys(p, ['kind', 'scope', 'project_id', 'name', 'before_revision', 'before', 'after']) || p.kind !== tool
-    || !nonempty(p.name) || !hash(p.before_revision) || !(p.scope === 'global' ? p.project_id === null : p.scope === 'project' && nonempty(p.project_id))
-    || !definition(p.before) || !(tool === 'agent_delete' ? p.after === null : definition(p.after))) return null;
-  const text = JSON.stringify(p, null, 2);
-  return /\[redacted/i.test(text) ? null : {text, hash: row.arguments_hash, name: p.name, scope: p.scope};
+    || p?.kind !== tool || !nonempty(p.name) || !hash(p.before_revision)
+    || !(p.scope === 'global' ? p.project_id === null : p.scope === 'project' && nonempty(p.project_id))) return null;
+  const policy = Object.hasOwn(p, 'policy_scope');
+  if (policy) {
+    if (tool !== 'agent_edit' || !keys(p, [...proposalKeys, 'policy_scope']) || p.policy_scope !== 'agent_name'
+      || !policyState(p.before) || !policyState(p.after) || !p.after.saved) return null;
+  } else if (!keys(p, proposalKeys) || !definition(p.before) || !(tool === 'agent_delete' ? p.after === null : definition(p.after))) return null;
+  let text = toolJsonFragment(JSON.stringify(p, null, 2));
+  // Show non-ASCII matchers unambiguously as JSON escapes, not lookalikes.
+  if (policy) text = text.replace(/[\u0080-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  return /\[redacted/i.test(text) ? null : {text, hash: row.arguments_hash, name: toolExact(p.name), scope: p.scope, policy};
 }

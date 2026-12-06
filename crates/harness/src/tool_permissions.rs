@@ -1,5 +1,6 @@
 //! Per-agent tool policy and durable approval requests.
 
+use crate::auth::Role;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, types::Type, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -204,6 +205,23 @@ pub struct PermissionSet {
     pub rules: Vec<ToolRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<RuleOrder>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StoredPolicy {
+    generation: Option<String>,
+    policy: PermissionSet,
+}
+
+impl StoredPolicy {
+    pub(crate) fn preview(&self) -> Value {
+        serde_json::json!({"saved":self.generation.is_some(), "policy":self.policy})
+    }
+
+    pub(crate) fn revision(&self, definition_generation: &str) -> String {
+        let snapshot = serde_json::json!([definition_generation, self.generation, self.policy]);
+        crate::types::revision_of(snapshot.to_string().as_bytes())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -778,7 +796,10 @@ enum RequestMode<'a> {
 enum DecisionSource<'a> {
     Trusted,
     External,
-    SignedInOperator { reviewed_hash: Option<&'a str> },
+    SignedIn {
+        role: Role,
+        reviewed_hash: Option<&'a str>,
+    },
 }
 
 #[derive(Debug)]
@@ -800,7 +821,8 @@ impl PermissionStore {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS tool_permission_sets (
                 agent TEXT PRIMARY KEY NOT NULL,
-                policy_json TEXT NOT NULL
+                policy_json TEXT NOT NULL,
+                generation TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS tool_approval_requests_v2 (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -830,6 +852,13 @@ impl PermissionStore {
             );",
         )
         .map_err(db_error)?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tool_permission_sets') WHERE name = 'generation')",
+            [], |row| row.get::<_, bool>(0),
+        ).map_err(db_error)? {
+            tx.execute("ALTER TABLE tool_permission_sets ADD COLUMN generation TEXT NOT NULL DEFAULT ''", [])
+                .map_err(db_error)?;
+        }
         if !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tool_approval_requests_v2') WHERE name = 'once_only')",
             [], |row| row.get::<_, bool>(0),
@@ -909,6 +938,34 @@ impl PermissionStore {
         read_set(&conn, agent)
     }
 
+    pub(crate) fn stored_policy(&self, agent: &str) -> Result<StoredPolicy, String> {
+        let conn = self.lock()?;
+        read_stored_policy(&conn, agent)
+    }
+
+    pub(crate) fn replace_named_policy(
+        &self,
+        agents: &crate::agents::AgentRegistry,
+        definition: &crate::agents::StoredAgentDefinition,
+        expected: &StoredPolicy,
+        next: &PermissionSet,
+    ) -> Result<(), String> {
+        next.validate()?;
+        let name = &definition.definition.name;
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        if read_stored_policy(&tx, name)? != *expected {
+            return Err("The stored policy changed. Request a new approval.".into());
+        }
+        // Same lock order as with_unsaved_agent: permissions then catalog.
+        agents.with_named_policy_target(definition, || {
+            write_set(&tx, name, next)?;
+            tx.commit().map_err(db_error)
+        })
+    }
+
     /// Creating an identity must not attach existing rules or grants to its
     /// new instructions. Keep permission writers out until creation finishes.
     pub(crate) fn with_unsaved_agent<T>(
@@ -938,16 +995,28 @@ impl PermissionStore {
         create()
     }
 
-    pub(crate) fn needs_signed_in_operator(&self, id: &str) -> Result<bool, String> {
-        self.lock()?
+    pub(crate) fn approval_role(&self, id: &str, approve: bool) -> Result<Option<Role>, String> {
+        let row: Option<(String, Option<String>)> = self
+            .lock()?
             .query_row(
-                "SELECT tool FROM tool_approval_requests_v2 WHERE id = ?1",
+                "SELECT tool, proposal FROM tool_approval_requests_v2 WHERE id = ?1",
                 [id],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map(|tool| tool.as_deref().is_some_and(requires_signed_in_operator))
-            .map_err(db_error)
+            .map_err(db_error)?;
+        Ok(row.and_then(|(tool, preview)| {
+            if approve && requires_approval_preview(&tool) {
+                let preview = preview.and_then(|preview| serde_json::from_str(&preview).ok());
+                // Resolution rejects malformed previews even for Admins.
+                Some(
+                    crate::agent_change_tool::approval_role(&tool, preview.as_ref())
+                        .unwrap_or(Role::Admin),
+                )
+            } else {
+                requires_signed_in_operator(&tool).then_some(Role::Operator)
+            }
+        }))
     }
 
     /// Legacy exact-call workflow for API clients (not a model grant).
@@ -1008,9 +1077,11 @@ impl PermissionStore {
         mode: RequestMode<'_>,
     ) -> Result<ApprovalRequest, String> {
         let (once_only, proposal) = match mode {
-            RequestMode::Preview(proposal)
-                if requires_approval_preview(tool) && !proposal.is_null() =>
-            {
+            RequestMode::Preview(proposal) if requires_approval_preview(tool) => {
+                crate::agent_change_tool::approval_role(tool, Some(proposal))?;
+                if crate::types::revision_of(proposal.to_string().as_bytes()) != arguments_hash {
+                    return Err("The approval hash does not match its exact preview.".into());
+                }
                 (true, Some(proposal))
             }
             RequestMode::Preview(_) => return Err("Invalid approval proposal.".into()),
@@ -1081,14 +1152,14 @@ impl PermissionStore {
         id: &str,
         approve: bool,
         remember: Remember,
-        signed_in_operator: bool,
+        signed_in_role: Option<Role>,
         reviewed_hash: Option<&str>,
     ) -> Result<ApprovalRequest, String> {
-        let source = if signed_in_operator {
-            DecisionSource::SignedInOperator { reviewed_hash }
-        } else {
-            DecisionSource::External
-        };
+        let source =
+            signed_in_role.map_or(DecisionSource::External, |role| DecisionSource::SignedIn {
+                role,
+                reviewed_hash,
+            });
         let state = if approve { "approved" } else { "denied" };
         let mut request = self.resolve(id, state, remember, source)?;
         request.proposal = None;
@@ -1119,20 +1190,47 @@ impl PermissionStore {
             .optional()
             .map_err(db_error)?
             .ok_or_else(|| format!("approval request {id} does not exist or is already final"))?;
+        let preview_role = if state == "approved" && requires_approval_preview(&request.tool) {
+            let proposal = request
+                .proposal
+                .as_ref()
+                .ok_or("The approval does not have a valid exact preview.")?;
+            if crate::types::revision_of(proposal.to_string().as_bytes()) != request.arguments_hash
+            {
+                return Err("The pending approval hash does not match its exact preview.".into());
+            }
+            Some(crate::agent_change_tool::approval_role(
+                &request.tool,
+                Some(proposal),
+            )?)
+        } else {
+            None
+        };
         match source {
+            DecisionSource::Trusted if preview_role == Some(Role::Admin) => {
+                return Err("Sign in as an Admin to approve this agent policy change.".into());
+            }
             DecisionSource::External if requires_signed_in_operator(&request.tool) => {
                 return Err("Sign in as an Operator to decide this agent change.".into());
             }
-            DecisionSource::SignedInOperator { reviewed_hash }
-                if state == "approved" && requires_approval_preview(&request.tool) =>
-            {
-                if request.proposal.as_ref().is_none_or(Value::is_null)
-                    || reviewed_hash != Some(request.arguments_hash.as_str())
+            DecisionSource::SignedIn {
+                role,
+                reviewed_hash,
+            } => {
+                if preview_role.is_some_and(|required| role < required)
+                    || (requires_signed_in_operator(&request.tool) && role < Role::Operator)
+                {
+                    return Err("Your role cannot decide this agent change.".into());
+                }
+                if preview_role.is_some() && reviewed_hash != Some(request.arguments_hash.as_str())
                 {
                     return Err("The reviewed hash must match the pending approval preview.".into());
                 }
             }
             _ => {}
+        }
+        if preview_role.is_some() && remember != Remember::Once {
+            return Err("This agent change requires one-time approval.".into());
         }
         if !request.remember_options.contains(&remember) {
             return Err("this request cannot be remembered at that scope".into());
@@ -1334,31 +1432,42 @@ impl PermissionStore {
 fn write_set(conn: &Connection, agent: &str, set: &PermissionSet) -> Result<(), String> {
     let policy_json = serde_json::to_string(set).map_err(|error| error.to_string())?;
     conn.execute(
-        "INSERT INTO tool_permission_sets (agent, policy_json) VALUES (?1, ?2)
-                 ON CONFLICT(agent) DO UPDATE SET policy_json = excluded.policy_json",
-        params![agent, policy_json],
+        "INSERT INTO tool_permission_sets (agent, policy_json, generation) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(agent) DO UPDATE
+                 SET policy_json = excluded.policy_json, generation = excluded.generation",
+        params![agent, policy_json, Uuid::new_v4().to_string()],
     )
     .map_err(db_error)?;
     Ok(())
 }
 
 fn read_set(conn: &Connection, agent: &str) -> Result<PermissionSet, String> {
-    let policy_json: Option<String> = conn
+    Ok(read_stored_policy(conn, agent)?.policy)
+}
+
+fn read_stored_policy(conn: &Connection, agent: &str) -> Result<StoredPolicy, String> {
+    let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT policy_json FROM tool_permission_sets WHERE agent = ?1",
+            "SELECT policy_json, generation FROM tool_permission_sets WHERE agent = ?1",
             [agent],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(db_error)?;
-    match policy_json {
-        Some(json) => {
-            let set: PermissionSet =
+    match row {
+        Some((json, generation)) => {
+            let policy: PermissionSet =
                 serde_json::from_str(&json).map_err(|error| error.to_string())?;
-            set.validate()?;
-            Ok(set)
+            policy.validate()?;
+            Ok(StoredPolicy {
+                generation: Some(generation),
+                policy,
+            })
         }
-        None => Ok(PermissionSet::new(ToolPermission::Deny)),
+        None => Ok(StoredPolicy {
+            generation: None,
+            policy: PermissionSet::new(ToolPermission::Deny),
+        }),
     }
 }
 

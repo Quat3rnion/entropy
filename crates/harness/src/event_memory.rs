@@ -306,6 +306,11 @@ impl EventLog {
         Ok(self.redactor()?.value(value))
     }
 
+    /// Check an exact operator preview without changing what it would show.
+    pub(crate) fn preview_has_credentials(&self, value: &Value) -> Result<bool, String> {
+        Ok(self.redact(value.clone())? != *value)
+    }
+
     pub(crate) fn record_decision(
         &self,
         source: &str,

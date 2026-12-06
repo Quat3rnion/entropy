@@ -21199,10 +21199,11 @@ export interface components {
             id: string;
             state: string;
         };
+        /** @description Approval of a named agent definition edit or deletion requires a signed-in Operator or higher. Approval of a name-wide agent tool policy replacement requires a signed-in Admin or Owner. Both approvals apply once. */
         Approve: {
             /** @enum {string} */
             remember?: "once" | "session" | "project";
-            /** @description Required when a signed-in Operator or higher approves an agent edit or deletion. Use the arguments_hash of the exact pending proposal. */
+            /** @description Required for agent edits, including agent tool policy replacement, and agent deletions. Use the arguments_hash of the exact pending proposal. */
             reviewed_hash?: string;
         };
         AuthSession: {

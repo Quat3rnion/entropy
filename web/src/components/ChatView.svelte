@@ -536,7 +536,7 @@
       {/if}
       {#snippet actions(reviewedHash)}
         <div class="cluster">
-          <ApprovalChoices resources={p.resources} options={p.options} disabled={decisionDisabled || (change && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash)} />
+          <ApprovalChoices resources={change ? [] : p.resources} options={change ? [] : p.options} disabled={decisionDisabled || (change && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash)} />
           <button type="button" class="btn small danger" data-deny disabled={decisionDisabled} onclick={() => decide(p, 'deny')}>Deny</button>
           {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
         </div>

@@ -20,6 +20,7 @@
   const readOnly = $derived(embedded && !!adminNeed);
   let saved = $state(null), setErr = $state(''), saveError = $state(''), saveNotice = $state(''), def = $state('deny'), rules = $state([]);
   let savedFlag = $state('unknown'), savedErr = $state(''), defSel = $state();
+  let blockedSave = $state(''), reloadingDraft = $state(false);
   let probe = $state(''), sums = $state([]);
   const order = $derived(permissionOrder(rules, saved?.order));
   const draft = $derived({default: def, rules, order});
@@ -29,19 +30,42 @@
   let probeResource = $state({});
   const preview = $derived(probe.trim() ? evaluatePermission(draft, probe.trim(), {...probeResource, project: scope}) : null);
 
-  let request = 0;
-  export async function reload() {
+  let request = 0, basePolicy = '';
+  // Ignore JSON member order, but keep every matcher exactly as the controller sent it and keep rule order.
+  const policyKey = raw => JSON.stringify(raw, (_, v) => v && typeof v === 'object' && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
+  const readPolicy = path => api(path, {cache: 'no-store'});
+  async function readFlag(path) {
+    // A saved deny-all and the controller default have the same rules.
+    const flag = savedState(await api(`${path}/saved`, {cache: 'no-store'}));
+    if (flag === 'unknown') throw new Error('The controller did not report whether a policy was saved.');
+    return flag;
+  }
+  function usePolicy(raw) {
+    const s = permissionSet(raw);
+    basePolicy = policyKey(raw);
+    saved = s; def = s.default; rules = s.rules.map(r => ({...r}));
+  }
+  export async function reload(keepUntilRead = false) {
     const seq = ++request, path = policyPath;
-    saved = null; setErr = ''; saveError = ''; saveNotice = ''; savedFlag = 'unknown'; savedErr = '';
+    reloadingDraft = keepUntilRead === true;
+    if (!reloadingDraft) { saved = null; savedFlag = 'unknown'; blockedSave = ''; }
+    setErr = ''; saveError = ''; saveNotice = ''; savedErr = '';
     if (!agent) return;
     try {
-      const s = permissionSet(await api(path));
+      const s = await readPolicy(path);
       if (seq !== request) return;
-      saved = s; def = s.default; rules = s.rules.map(r => ({...r}));
-    } catch (e) { if (seq === request) setErr = e.message; return; }
-    // The policy alone cannot distinguish a deliberately saved deny-all from the controller default.
-    try { const r = await api(`${path}/saved`); if (seq === request) savedFlag = savedState(r); }
-    catch (e) { if (seq === request) savedErr = e.message; }
+      if (!reloadingDraft) usePolicy(s);
+      const flag = await readFlag(path);
+      if (seq !== request) return;
+      if (reloadingDraft) usePolicy(s);
+      savedFlag = flag; blockedSave = '';
+    } catch (e) {
+      if (seq !== request) return;
+      if (reloadingDraft) blockedSave = `Could not reload the current policy: ${e.message}`;
+      else if (saved) savedErr = e.message;
+      else setErr = e.message;
+    } finally { if (seq === request) reloadingDraft = false; }
   }
   $effect(() => {
     // Editing a definition refreshes its props, not its policy identity.
@@ -52,10 +76,24 @@
   $effect(() => { ondirty?.(dirty); });
 
   async function save() {
-    if (!agent || !saved || adminNeed || ui.busy || problem || !(dirty || firstSave)) return;
-    const path = policyPath, id = agent, seq = request;
+    if (!agent || !saved || adminNeed || ui.busy || reloadingDraft || problem || !(dirty || firstSave)) return;
+    const path = policyPath, id = agent, seq = request, base = basePolicy, flag = savedFlag;
     const message = `Permissions saved for ${id}.`;
-    const ok = await submit(() => put(path, permissionPayload(def, rules, order)), message, id);
+    saveError = ''; saveNotice = ''; blockedSave = '';
+    const ok = await submit(async () => {
+      let current, currentFlag;
+      try { [current, currentFlag] = await Promise.all([readPolicy(path), readFlag(path)]); }
+      catch (e) {
+        if (seq === request) blockedSave = `Could not check the current policy: ${e.message}`;
+        throw e;
+      }
+      if (seq !== request || agent !== id || adminNeed) throw new Error('The policy editor changed. Nothing was saved.');
+      if (base !== policyKey(current) || flag !== currentFlag) {
+        blockedSave = flag === 'unknown' ? 'The saved state was not known when this draft opened.' : 'The current policy changed after this draft opened.';
+        throw new Error(blockedSave);
+      }
+      return put(path, permissionPayload(def, rules, order));
+    }, message, id);
     if (seq !== request) return;
     if (!ok) { saveError = ui.failure; return; }
     await reload();
@@ -100,7 +138,7 @@
     </ol>
     {/if}
   </div>
-  <fieldset class="form policy-fields" disabled={readOnly || ui.busy} aria-label="Policy for {agent}">
+  <fieldset class="form policy-fields" disabled={readOnly || ui.busy || reloadingDraft} aria-label="Policy for {agent}">
     <label class="field narrow"><span>Default when no rule matches</span>
       <select bind:value={def} bind:this={defSel}>{#each PERMISSIONS as p (p)}<option value={p}>{p}</option>{/each}</select></label>
     <h3 class="eyebrow">Rules {rules.length ? `(${rules.length})` : ''}</h3>
@@ -150,10 +188,15 @@
     <div class="cluster"><button type="button" class="btn small" onclick={addRule}>Add rule</button></div>
     {#if problem}<p class="hint bad-t" role="status">{problem}</p>{/if}
     <div class="cluster"><button type="button" class="btn primary" onclick={save} disabled={ui.busy || !!problem || !(dirty || firstSave) || !!adminNeed} data-save>{firstSave ? 'Create policy' : 'Save policy'}</button>{#if !readOnly}<RoleNeed need={adminNeed} what="Save policy" />{/if}
-      <button type="button" class="btn" disabled={!dirty} onclick={reload}>Discard changes</button>
+      {#if !blockedSave}<button type="button" class="btn" disabled={!dirty} onclick={reload}>Discard changes</button>{/if}
       {#if dirty}<span class="faint small">Unsaved changes</span>{/if}</div>
   </fieldset>
-  {#if embedded && saveError}<p class="note bad" role="alert">{saveError}</p>
+  {#if blockedSave}
+    <div class="note warn">
+      <p role="alert">{blockedSave} Nothing was saved. Reloading replaces this draft.</p>
+      <button type="button" class="btn small" disabled={ui.busy || reloadingDraft} onclick={() => reload(true)}>Reload current policy</button>
+    </div>
+  {:else if embedded && saveError}<p class="note bad" role="alert">{saveError}</p>
   {:else if embedded && saveNotice && !dirty}<p class="note ok" role="status">{saveNotice}</p>{/if}
 
   <div class="item-card" data-preview>

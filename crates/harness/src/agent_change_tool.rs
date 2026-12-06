@@ -2,10 +2,12 @@
 //! approval to this exact snapshot and the controller commits conditionally.
 
 use crate::agent_definition_change::{AgentDefinitionPatch, PreparedAgentDefinitionChange};
-use crate::agents::{AgentDefinition, AgentScope};
+use crate::agents::{AgentDefinition, AgentScope, StoredAgentDefinition};
+use crate::auth::Role;
 use crate::effect::effect_key;
 use crate::model_routing::PhaseTarget;
 use crate::run_context::{RunContext, RunKind};
+use crate::tool_permissions::{PermissionSet, StoredPolicy, ToolPermission};
 use crate::tools::{InteractionContext, ToolError, ToolResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -38,11 +40,31 @@ pub(crate) fn schema(tool: &str) -> Value {
         ]});
         fields["planner_model"] = phase.clone();
         fields["editor_model"] = phase;
+        let permission = json!({"type":"string","enum":["allow","ask","deny"]});
+        let mut ordered =
+            json!({"tool":{"type":"string"},"permission":permission,"literal":{"type":"boolean"}});
+        for name in [
+            "project", "path", "command", "host", "server", "name", "skill", "agent",
+        ] {
+            ordered[name] = json!({"type":"string"});
+        }
+        fields["permissions"] = json!({
+            "type":"object","additionalProperties":false,"required":["default","rules"],
+            "properties":{
+                "default":permission,"order":{"type":"string","enum":["legacy","last_match"]},
+                "rules":{"type":"array","items":{"anyOf":[
+                    {"type":"object","additionalProperties":false,"required":["pattern","permission"],
+                     "properties":{"pattern":{"type":"string"},"permission":permission}},
+                    {"type":"object","additionalProperties":false,"required":["tool","permission"],
+                     "properties":ordered}
+                ]}}
+            }
+        });
     }
     json!({
         "name":tool,
         "description":if tool == EDIT {
-            "Propose changes to an existing named agent's prompts or model choices. Omitted fields keep their saved values. Does not change tool access."
+            "Propose changes to an existing named agent's prompts or model choices. Omitted fields keep their saved values. To replace the full Allow/Ask/Deny policy for the agent name across projects, send permissions in a separate call with only name and scope. A signed-in Admin or Owner must approve the exact policy once. This does not change capability allowlists or project policies."
         } else {
             "Propose deletion of an existing named agent. Agents that are in use cannot be deleted."
         },
@@ -79,6 +101,119 @@ struct Edit {
     planner_model: Option<Option<PhaseTarget>>,
     #[serde(default, deserialize_with = "present_phase")]
     editor_model: Option<Option<PhaseTarget>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyEdit {
+    name: String,
+    scope: Scope,
+    #[serde(deserialize_with = "policy_input")]
+    permissions: PermissionSet,
+}
+
+fn policy_input<'de, D: serde::Deserializer<'de>>(input: D) -> Result<PermissionSet, D::Error> {
+    let value = Value::deserialize(input)?;
+    parse_policy(&value).ok_or_else(|| serde::de::Error::custom("invalid agent policy"))
+}
+
+fn parse_policy(value: &Value) -> Option<PermissionSet> {
+    // The shared type accepts null for optional matchers and can ignore
+    // unknown top-level fields. Do not let a proposal drop either silently.
+    if value
+        .as_object()?
+        .iter()
+        .any(|(k, v)| !matches!(k.as_str(), "default" | "order" | "rules") || v.is_null())
+        || value.get("rules")?.as_array()?.iter().any(|rule| {
+            rule.as_object()
+                .is_none_or(|fields| fields.values().any(Value::is_null))
+        })
+    {
+        return None;
+    }
+    let set: PermissionSet = serde_json::from_value(value.clone()).ok()?;
+    set.validate().ok()?;
+    Some(set)
+}
+
+/// Decide the role at the store, not from arguments or a caller's claim
+/// about the proposal. A missing or malformed preview cannot be approved.
+pub(crate) fn approval_role(tool: &str, preview: Option<&Value>) -> Result<Role, String> {
+    let invalid = || "The approval does not have a valid exact preview.".to_string();
+    let preview = preview.and_then(Value::as_object).ok_or_else(invalid)?;
+    let field = |key: &str| preview.get(key).unwrap_or(&Value::Null);
+    let valid_revision = field("before_revision").as_str().is_some_and(|revision| {
+        revision.len() == 64
+            && revision
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    });
+    let valid_scope = match field("scope").as_str() {
+        Some("global") => preview.get("project_id").is_some_and(Value::is_null),
+        Some("project") => field("project_id")
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty()),
+        _ => false,
+    };
+    if field("kind") != tool
+        || !valid_scope
+        || !valid_revision
+        || field("name")
+            .as_str()
+            .is_none_or(|name| name.trim().is_empty())
+    {
+        return Err(invalid());
+    }
+    let before = preview.get("before").ok_or_else(invalid)?;
+    let after = preview.get("after").ok_or_else(invalid)?;
+    if let Some(scope) = preview.get("policy_scope") {
+        let valid = |value: &Value, require_saved: bool| {
+            let saved = value.get("saved").and_then(Value::as_bool);
+            value.as_object().is_some_and(|obj| obj.len() == 2)
+                && (!require_saved || saved == Some(true))
+                && value
+                    .get("policy")
+                    .and_then(parse_policy)
+                    .is_some_and(|policy| match saved {
+                        Some(true) => true,
+                        Some(false) => policy == PermissionSet::new(ToolPermission::Deny),
+                        None => false,
+                    })
+        };
+        if tool == EDIT
+            && scope == "agent_name"
+            && preview.len() == 8
+            && valid(before, false)
+            && valid(after, true)
+        {
+            return Ok(Role::Admin);
+        }
+        return Err(invalid());
+    }
+    let definition = |value: &Value| {
+        value.as_object().is_some_and(|obj| {
+            obj.len() == 5
+                && ["system_prompt", "soul_md", "model"]
+                    .into_iter()
+                    .all(|key| obj.get(key).is_some_and(Value::is_string))
+                && ["planner_model", "editor_model"].into_iter().all(|key| {
+                    obj.get(key).is_some_and(|phase| {
+                        serde_json::from_value::<Option<PhaseTarget>>(phase.clone()).is_ok()
+                    })
+                })
+        })
+    };
+    if preview.len() == 7
+        && definition(before)
+        && match tool {
+            EDIT => definition(after),
+            DELETE => after.is_null(),
+            _ => false,
+        }
+    {
+        return Ok(Role::Operator);
+    }
+    Err(invalid())
 }
 
 fn present_phase<'de, D: serde::Deserializer<'de>>(
@@ -155,8 +290,18 @@ fn check_actor(
 
 #[derive(Debug)]
 pub(crate) struct Proposal {
-    change: PreparedAgentDefinitionChange,
+    change: Change,
     pub preview: Value,
+}
+
+#[derive(Debug)]
+enum Change {
+    Definition(PreparedAgentDefinitionChange),
+    Policy {
+        target: StoredAgentDefinition,
+        before: StoredPolicy,
+        after: PermissionSet,
+    },
 }
 
 pub(crate) fn prepare(
@@ -167,7 +312,20 @@ pub(crate) fn prepare(
     actor: Option<&AgentDefinition>,
 ) -> Result<Proposal, String> {
     let interaction = interaction.ok_or("Agent changes require the live controller.")?;
-    let (target, patch) = match tool {
+    let (target, patch, policy) = match tool {
+        EDIT if args.get("permissions").is_some() => {
+            let edit: PolicyEdit = serde_json::from_value(args.clone()).map_err(|_| {
+                "Invalid agent policy edit. Send only name, scope and a valid permissions object."
+            })?;
+            (
+                Target {
+                    name: edit.name,
+                    scope: edit.scope,
+                },
+                None,
+                Some(edit.permissions),
+            )
+        }
         EDIT => {
             let edit: Edit =
                 serde_json::from_value(args.clone()).map_err(|_| "Invalid agent edit fields.")?;
@@ -184,10 +342,12 @@ pub(crate) fn prepare(
                     scope: edit.scope,
                 },
                 Some(patch),
+                None,
             )
         }
         DELETE => (
             serde_json::from_value(args.clone()).map_err(|_| "Invalid agent deletion target.")?,
+            None,
             None,
         ),
         _ => return Err("Unknown agent change.".into()),
@@ -198,10 +358,6 @@ pub(crate) fn prepare(
     };
     check_actor(run, interaction, actor, &scope)?;
     let c = interaction.controller;
-    let change = match patch {
-        Some(patch) => c.prepare_agent_definition_update(&target.name, &scope, patch)?,
-        None => c.prepare_agent_definition_delete(&target.name, &scope)?,
-    };
     let fields = |def: &AgentDefinition| {
         json!({
             "system_prompt":def.system_prompt, "soul_md":def.soul_md, "model":def.model,
@@ -212,29 +368,56 @@ pub(crate) fn prepare(
         AgentScope::Global => ("global", None),
         AgentScope::Project(id) => ("project", Some(id)),
     };
-    let before_revision = crate::types::revision_of(change.revision().as_bytes());
-    let preview = json!({
-        "kind":tool, "scope":label, "project_id":project_id, "name":target.name,
-        "before_revision":before_revision, "before":fields(change.expected()),
-        "after":change.next().map(fields)
-    });
-    let unredacted = |text: &str| {
-        !text.to_ascii_lowercase().contains("[redacted")
-            && crate::traces::TraceStore::redact(text) == text
+    let (change, preview) = if let Some(after) = policy {
+        let definition = c.stored_agent_for_change(&target.name, &scope)?;
+        c.agents.with_named_policy_target(&definition, || Ok(()))?;
+        let before = c.permissions.stored_policy(&target.name)?;
+        let preview = json!({
+            "kind":tool, "scope":label, "project_id":project_id, "name":target.name,
+            "before_revision":before.revision(&definition.generation), "policy_scope":"agent_name",
+            "before":before.preview(), "after":{"saved":true,"policy":after}
+        });
+        (
+            Change::Policy {
+                target: definition,
+                before,
+                after,
+            },
+            preview,
+        )
+    } else {
+        let change = match patch {
+            Some(patch) => c.prepare_agent_definition_update(&target.name, &scope, patch)?,
+            None => c.prepare_agent_definition_delete(&target.name, &scope)?,
+        };
+        let preview = json!({
+            "kind":tool, "scope":label, "project_id":project_id, "name":target.name,
+            "before_revision":crate::types::revision_of(change.revision().as_bytes()),
+            "before":fields(change.expected()), "after":change.next().map(fields)
+        });
+        (Change::Definition(change), preview)
     };
-    let preview_safe = |value: &Value| {
-        fn all_strings(value: &Value, check: &impl Fn(&str) -> bool) -> bool {
-            match value {
-                Value::String(s) => check(s),
-                Value::Object(obj) => obj.values().all(|v| all_strings(v, check)),
-                Value::Array(rows) => rows.iter().all(|v| all_strings(v, check)),
-                _ => true,
-            }
+    let is_policy = matches!(&change, Change::Policy { .. });
+    fn all_strings(value: &Value, check: &impl Fn(&str) -> bool) -> bool {
+        match value {
+            Value::String(s) => check(s),
+            Value::Object(obj) => obj.values().all(|v| all_strings(v, check)),
+            Value::Array(rows) => rows.iter().all(|v| all_strings(v, check)),
+            _ => true,
         }
-        all_strings(value, &unredacted)
+    }
+    let unsafe_preview = || {
+        "The exact approval preview contains text recognized as a secret. Use the operator's agent settings instead.".to_string()
     };
-    if !preview_safe(&preview) {
-        return Err("The exact approval preview contains text recognized as a secret. Use the operator's agent settings instead.".into());
+    if !all_strings(&preview, &|text| {
+        !text.to_ascii_lowercase().contains("[redacted")
+            && (is_policy || crate::traces::TraceStore::redact(text) == text)
+    }) || (is_policy
+        && c.event_log
+            .preview_has_credentials(&preview)
+            .map_err(|_| "The controller could not check the policy preview for secrets.")?)
+    {
+        return Err(unsafe_preview());
     }
     Ok(Proposal { change, preview })
 }
@@ -252,7 +435,10 @@ pub(crate) fn execute(
             "The exact agent change was not approved.".into(),
         ));
     }
-    let target = proposal.change.expected();
+    let target = match &proposal.change {
+        Change::Definition(change) => change.expected(),
+        Change::Policy { target, .. } => &target.definition,
+    };
     check_actor(run, interaction, actor, &target.scope).map_err(ToolError::EgressDenied)?;
     let c = interaction.controller;
     let key = effect_key(&[
@@ -274,8 +460,17 @@ pub(crate) fn execute(
             "The agent change was not replayed.".into(),
         ));
     }
-    c.execute_agent_definition_change(&proposal.change)
-        .map_err(ToolError::Workspace)?;
+    match &proposal.change {
+        Change::Definition(change) => c.execute_agent_definition_change(change),
+        Change::Policy {
+            target,
+            before,
+            after,
+        } => c
+            .permissions
+            .replace_named_policy(&c.agents, target, before, after),
+    }
+    .map_err(ToolError::Workspace)?;
     c.effects.complete(&key, &target.name).map_err(|err| {
         ToolError::Workspace(format!(
             "The agent changed, but the effect receipt could not be saved: {err}"

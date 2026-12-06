@@ -478,7 +478,7 @@ impl Controller {
                     &id,
                     approve,
                     crate::tool_permissions::Remember::Once,
-                    false,
+                    None,
                     None,
                 )?;
                 return Ok(());

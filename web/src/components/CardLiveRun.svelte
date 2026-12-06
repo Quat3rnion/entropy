@@ -134,7 +134,7 @@
       {:else}
         {#snippet actions(reviewedHash)}
           <div class="cluster">
-            <ApprovalChoices resources={p.resources} options={p.options} disabled={!canApprove || !!approvals[p.requestId] || (change && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash)} />
+            <ApprovalChoices resources={change ? [] : p.resources} options={change ? [] : p.options} disabled={!canApprove || !!approvals[p.requestId] || (change && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash)} />
             <button type="button" class="btn small danger" disabled={!canApprove || !!approvals[p.requestId]} onclick={() => decide(p, 'deny')}>Deny</button>
           </div>
         {/snippet}

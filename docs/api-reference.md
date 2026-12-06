@@ -118,7 +118,7 @@ initialization with an unknown result.
 | GET, PUT | `/api/permissions/:agent` | Name-based policy with `{default, order, rules}`. Writes require Admin or Owner when sign-in is enabled. See [Tool permissions](agents-and-models.md#tool-permissions). |
 | POST | `/api/permissions/:agent/request` | Create an approval request. |
 | GET | `/api/permissions/pending?agent=` | Pending approvals. Signed-in Operators or higher also get exact previews for pending agent edits and deletions. |
-| POST | `/api/permissions/approvals/:id/{approve,deny}` | Decide. Approval accepts `{"remember":"once"}` (default), `session`, or `project`, as listed in `remember_options`. For an agent edit or deletion, sign in as an Operator or higher and send `reviewed_hash` equal to the preview row's `arguments_hash` to approve once. |
+| POST | `/api/permissions/approvals/:id/{approve,deny}` | Decide. Approval accepts `{"remember":"once"}` (default), `session`, or `project`, as listed in `remember_options`. For an exact agent change, approve once and send `reviewed_hash` equal to the pending row's `arguments_hash`. Definition changes require a signed-in Operator or higher. Name-wide tool policy proposals require a signed-in Admin or Owner to approve. |
 | GET | `/api/tools` | Tool names and input schemas. |
 | GET | `/api/tools/catalogue?project=&profile=` | Tool inventory for the selected project and profile. The inventory does not authorize calls. |
 

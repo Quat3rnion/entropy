@@ -5,7 +5,8 @@
 
   let {row, requestId, tool, actions} = $props();
   let attempt = $state(0);
-  const operator = $derived(['operator', 'admin', 'owner'].includes(ui.auth.principal?.role));
+  const role = $derived(ui.auth.principal?.role);
+  const operator = $derived(!!ui.auth.principal?.id && ['operator', 'admin', 'owner'].includes(role));
   // Chat stream arguments are not an exact review. Fetch only after sign-in;
   // do not copy the response into the transcript or browser storage.
   const pending = $derived.by(() => {
@@ -18,14 +19,19 @@
 {#snippet reviewed(review)}
   {#if review}
     <div class="stack tight">
-      <h3>{tool === 'agent_edit' ? 'Edit' : 'Delete'} {review.scope} agent: {review.name}</h3>
+      {#if review.policy}
+        <h3 class="wrap-any">Replace tool policy: {review.name}</h3>
+        <p class="note warn slim">This policy applies to every definition named <b class="wrap-any">{review.name}</b>, across all projects. Only a signed-in Admin or Owner can approve this change, and only once.</p>
+      {:else}
+        <h3 class="wrap-any">{tool === 'agent_edit' ? 'Edit' : 'Delete'} {review.scope} agent: {review.name}</h3>
+      {/if}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (The bounded preview scrolls with the arrow keys.) -->
       <pre role="region" tabindex="0" aria-label="Exact agent change">{review.text}</pre>
     </div>
   {:else}
     <p class="note warn slim">Approval is unavailable. The controller did not provide a complete proposal and review hash.</p>
   {/if}
-  {#key review?.hash}{@render actions(review?.hash)}{/key}
+  {#key review?.hash}{@render actions(review?.policy && !['admin', 'owner'].includes(role) ? undefined : review?.hash)}{/key}
 {/snippet}
 {#if !operator}
   <p class="note warn slim">Sign in as an Operator, Admin, or Owner to review this agent change.</p>

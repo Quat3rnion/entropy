@@ -2048,8 +2048,8 @@ impl Api {
             }
             PostPermissionsApprovalsIdApprove => {
                 let id = &parts[3];
-                let signed_in = match self.authorize_approval_decision(id, token) {
-                    Ok(signed_in) => signed_in,
+                let role = match self.authorize_approval_decision(id, token, true) {
+                    Ok(role) => role,
                     Err(refusal) => return refusal,
                 };
                 #[derive(serde::Deserialize, Default)]
@@ -2070,7 +2070,7 @@ impl Api {
                     id,
                     true,
                     input.remember,
-                    signed_in,
+                    role,
                     input.reviewed_hash.as_deref(),
                 ) {
                     Ok(request) => ok(json!(request)),
@@ -2079,15 +2079,15 @@ impl Api {
             }
             PostPermissionsApprovalsIdDeny => {
                 let id = &parts[3];
-                let signed_in = match self.authorize_approval_decision(id, token) {
-                    Ok(signed_in) => signed_in,
+                let role = match self.authorize_approval_decision(id, token, false) {
+                    Ok(role) => role,
                     Err(refusal) => return refusal,
                 };
                 match self.controller.permissions.resolve_external(
                     id,
                     false,
                     crate::tool_permissions::Remember::Once,
-                    signed_in,
+                    role,
                     None,
                 ) {
                     Ok(request) => ok(json!(request)),
@@ -4149,27 +4149,33 @@ impl Api {
         &self,
         id: &str,
         token: Option<&str>,
-    ) -> Result<bool, (u16, String)> {
+        approve: bool,
+    ) -> Result<Option<crate::auth::Role>, (u16, String)> {
         // Restricted approvals require sign-in even if the panel does not.
-        if !self
+        let Some(required) = self
             .controller
             .permissions
-            .needs_signed_in_operator(id)
+            .approval_role(id, approve)
             .map_err(|err| (500, json!({"error":err}).to_string()))?
-        {
-            return Ok(false);
-        }
+        else {
+            return Ok(None);
+        };
+        let role_name = if required == crate::auth::Role::Admin {
+            "Admin"
+        } else {
+            "Operator"
+        };
         match self.approval_principal_role(token)? {
             None => Err((
                 401,
-                json!({"error":"Sign in as an Operator to decide this agent change."}).to_string(),
+                json!({"error":format!("Sign in as {role_name} or higher to decide this agent change.")}).to_string(),
             )),
-            Some(role) if role < crate::auth::Role::Operator => Err((
+            Some(role) if role < required => Err((
                 403,
-                json!({"error":"The Operator role is required to decide this agent change."})
+                json!({"error":format!("The {role_name} role or higher is required to decide this agent change.")})
                     .to_string(),
             )),
-            Some(_) => Ok(true),
+            Some(role) => Ok(Some(role)),
         }
     }
 
@@ -6132,6 +6138,19 @@ pub fn method_from(name: &str) -> Method {
 mod approval_preview_tests {
     use super::*;
 
+    fn preview(tool: &str) -> Value {
+        let mut definition = json!({
+            "system_prompt":"Old prompt","soul_md":"","model":"","planner_model":null,"editor_model":null
+        });
+        let before = definition.clone();
+        definition["system_prompt"] = json!("New prompt");
+        json!({
+            "kind":tool,"scope":"project","project_id":"p","name":"reviewer",
+            "before_revision":"a".repeat(64),"before":before,
+            "after":if tool == "agent_edit" { definition } else { Value::Null }
+        })
+    }
+
     fn api() -> Api {
         let state = Controller::scratch("approval-preview-api");
         let mut api = Api::new(Arc::new(Controller::open_fixture(&state, 1).unwrap()));
@@ -6181,8 +6200,8 @@ mod approval_preview_tests {
             card: None,
             caller: "chat",
         };
-        let proposal = json!({"scope":"project","name":"reviewer","system_prompt":"New prompt"});
-        let hash = "fixture-hash";
+        let proposal = preview("agent_edit");
+        let hash = &crate::types::revision_of(proposal.to_string().as_bytes());
         let edit = permissions
             .request_with_proposal("chat", "agent_edit", hash, &scope, &[], &proposal)
             .unwrap();
@@ -6199,7 +6218,7 @@ mod approval_preview_tests {
         let rows: Value = serde_json::from_str(&response.1).unwrap();
         assert_eq!(rows[0]["id"], edit.id);
         assert_eq!(rows[0]["proposal"], proposal);
-        assert_eq!(rows[0]["arguments_hash"], hash);
+        assert_eq!(rows[0]["arguments_hash"], hash.as_str());
         assert_eq!(rows[0]["remember_options"], json!(["once"]));
 
         let approve = format!("/api/permissions/approvals/{}/approve", edit.id);
@@ -6224,7 +6243,7 @@ mod approval_preview_tests {
         // A bridge action with a known ID must not bypass signed-in review.
         for approve in [true, false] {
             assert!(permissions
-                .resolve_external(&edit.id, approve, Remember::Once, false, Some(hash))
+                .resolve_external(&edit.id, approve, Remember::Once, None, Some(hash))
                 .is_err());
         }
         let response = api.handle_with_auth("POST", &approve, &valid, Some(&operator));
@@ -6239,16 +6258,10 @@ mod approval_preview_tests {
             400
         );
 
-        let deletion = json!({"scope":"project","name":"reviewer"});
+        let deletion = preview("agent_delete");
+        let delete_hash = &crate::types::revision_of(deletion.to_string().as_bytes());
         let delete = permissions
-            .request_with_proposal(
-                "chat",
-                "agent_delete",
-                "delete-hash",
-                &scope,
-                &[],
-                &deletion,
-            )
+            .request_with_proposal("chat", "agent_delete", delete_hash, &scope, &[], &deletion)
             .unwrap();
         let deny = format!("/api/permissions/approvals/{}/deny", delete.id);
         assert_eq!(api.handle("POST", &deny, "").0, 401);
@@ -6277,27 +6290,23 @@ mod approval_preview_tests {
             card: None,
             caller: "chat",
         };
-        let proposal = json!({"scope":"project","name":"reviewer"});
+        let edit = preview("agent_edit");
+        let edit_hash = &crate::types::revision_of(edit.to_string().as_bytes());
         let pending = store
-            .request_with_proposal("chat", "agent_edit", "edit-hash", &scope, &[], &proposal)
+            .request_with_proposal("chat", "agent_edit", edit_hash, &scope, &[], &edit)
             .unwrap();
+        let deletion = preview("agent_delete");
+        let delete_hash = &crate::types::revision_of(deletion.to_string().as_bytes());
         let approved = store
-            .request_with_proposal(
-                "chat",
-                "agent_delete",
-                "delete-hash",
-                &scope,
-                &[],
-                &proposal,
-            )
+            .request_with_proposal("chat", "agent_delete", delete_hash, &scope, &[], &deletion)
             .unwrap();
         store
             .resolve_external(
                 &approved.id,
                 true,
                 Remember::Once,
-                true,
-                Some("delete-hash"),
+                Some(crate::auth::Role::Operator),
+                Some(delete_hash),
             )
             .unwrap();
         let legacy = store.request("chat", "read", "legacy-hash").unwrap();

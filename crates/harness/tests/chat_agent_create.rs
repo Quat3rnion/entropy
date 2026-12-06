@@ -8,6 +8,8 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tiny_http::{Header, Response, Server};
 
+const FIXTURE_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn model(replies: impl IntoIterator<Item = Value>) -> (String, mpsc::Receiver<Value>) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let url = format!("http://{}", server.server_addr());
@@ -16,7 +18,7 @@ fn model(replies: impl IntoIterator<Item = Value>) -> (String, mpsc::Receiver<Va
     std::thread::spawn(move || {
         for reply in replies {
             let mut request = server
-                .recv_timeout(Duration::from_secs(20))
+                .recv_timeout(FIXTURE_TIMEOUT)
                 .unwrap()
                 .expect("model request");
             sender
@@ -70,6 +72,13 @@ fn calls(invocations: Vec<Value>) -> Value {
 
 fn answer() -> Value {
     json!({"choices":[{"message":{"content":"Done"}}]})
+}
+
+fn policy_edit_call(args: &Value) -> Value {
+    calls(vec![json!({
+        "id":"edit", "type":"function",
+        "function":{"name":"agent_edit","arguments":args.to_string()}
+    })])
 }
 
 #[test]
@@ -190,6 +199,239 @@ fn native_chat_can_edit_and_delete_only_after_signed_in_exact_approval() {
         .resolve("reviewer", &project)
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn agent_name_policy_needs_exact_admin_approval_and_rejects_stale_writes() {
+    use harness::agents::{AgentDefinition, AgentScope};
+    use harness::auth::Role;
+
+    let replacement = json!({
+        "default":"deny","order":"last_match",
+        "rules":[{"tool":"read","path":"policy-test-marker/**","permission":"ask"}]
+    });
+    let mut newer = replacement.clone();
+    newer["rules"][0]["permission"] = json!("allow");
+    let call = |policy: &Value| {
+        policy_edit_call(&json!({"scope":"project","name":"reviewer","permissions":policy}))
+    };
+    let (url, requests) = model([
+        call(&replacement),
+        answer(),
+        call(&newer),
+        answer(),
+        call(&newer),
+        answer(),
+    ]);
+    let (controller, project, session) = fixture(&url);
+    let original = AgentDefinition {
+        name: "reviewer".into(),
+        scope: AgentScope::Project(project.clone()),
+        system_prompt: "Unchanged prompt".into(),
+        soul_md: "Unchanged voice".into(),
+        model: String::new(),
+        planner_model: None,
+        editor_model: None,
+        tool_allow: vec!["read".into()],
+    };
+    controller.create_named_agent(&original).unwrap();
+    let sign_in = |name, role| {
+        controller
+            .auth
+            .set_password(name, role, "fixture-password")
+            .unwrap();
+        controller
+            .auth
+            .authenticate(name, "fixture-password")
+            .unwrap()
+            .unwrap()
+            .token
+    };
+    let operator = sign_in("operator", Role::Operator);
+    let admin = sign_in("admin", Role::Admin);
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    let policy_path = "/api/permissions/reviewer";
+    let manual = json!({"default":"ask","order":"last_match","rules":[]});
+    let default = json!({"default":"deny","order":"last_match","rules":[]});
+    for (case, before, after, saved) in [
+        ("write", &default, &replacement, &replacement),
+        ("manual edit", &replacement, &newer, &manual),
+        ("recreated definition", &manual, &newer, &manual),
+    ] {
+        let mut seen = false;
+        let response = controller.chat_streaming(
+            &project, Some(&session), "Propose new tool access", None, None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval { request_id, arguments, remember_options, .. } = event {
+                    assert_eq!(arguments, json!({"name":"reviewer","scope":"project"}));
+                    assert_eq!(remember_options, [Remember::Once]);
+                    let path = format!("/api/permissions/approvals/{request_id}/approve");
+                    let pending = api.handle_with_auth("GET", "/api/permissions/pending", "", Some(&admin));
+                    assert_eq!(pending.0, 200);
+                    let rows: Vec<Value> = serde_json::from_str(&pending.1).unwrap();
+                    let row = rows.iter().find(|r| r["id"] == request_id).unwrap();
+                    assert_eq!(row["proposal"], json!({
+                        "kind":"agent_edit","scope":"project","project_id":project,"name":"reviewer",
+                        "before_revision":row["proposal"]["before_revision"],"policy_scope":"agent_name",
+                        "before":{"saved":case!="write","policy":before},
+                        "after":{"saved":true,"policy":after}
+                    }));
+                    assert_eq!(row["proposal"]["before_revision"].as_str().unwrap().len(), 64);
+                    assert_eq!(controller.permissions.saved("reviewer").unwrap(), case != "write");
+                    assert_eq!(&json!(controller.permissions.get("reviewer").unwrap()), before);
+                    let reviewed = json!({"reviewed_hash":row["arguments_hash"]});
+                    let post = |token, body: &Value| api.handle_with_auth("POST", &path, &body.to_string(), token);
+                    assert_eq!(post(None, &reviewed).0, 401);
+                    assert_eq!(post(Some(&operator), &reviewed).0, 403);
+                    assert!(controller.permissions.approve(&request_id).is_err());
+                    for invalid in [
+                        json!({}),
+                        json!({"reviewed_hash":"wrong"}),
+                        json!({"reviewed_hash":row["arguments_hash"],"remember":"session"}),
+                        json!({"reviewed_hash":row["arguments_hash"],"remember":"project"}),
+                    ] {
+                        assert_eq!(post(Some(&admin), &invalid).0, 400);
+                    }
+                    match case {
+                        "manual edit" => {
+                            let manual_edit = api.handle_with_auth("PUT", policy_path, &manual.to_string(), Some(&admin));
+                            assert_eq!(manual_edit.0, 200, "{manual_edit:?}");
+                        }
+                        "recreated definition" => {
+                            let deleted = api.handle_with_auth("DELETE", &format!("/api/agents/reviewer?scope={project}"), "", Some(&admin));
+                            assert_eq!(deleted.0, 200, "{deleted:?}");
+                            let restored = api.handle_with_auth("POST", &format!("/api/projects/{project}/agents"), &json!(original).to_string(), Some(&admin));
+                            assert_eq!(restored.0, 201, "{restored:?}");
+                        }
+                        _ => {}
+                    }
+                    let approved = post(Some(&admin), &reviewed);
+                    assert_eq!(approved.0, 200, "{approved:?}");
+                    assert!(!approved.1.contains("policy-test-marker"));
+                    assert_eq!(post(Some(&admin), &reviewed).0, 400);
+                    seen = true;
+                }
+            }
+        ).unwrap();
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert!(seen, "the agent should request exact approval");
+        requests.recv().unwrap();
+        let followup = requests.recv().unwrap();
+        assert!(!followup.to_string().contains("policy-test-marker"));
+        if case != "write" {
+            assert!(tool_results(&followup)[0].contains("Request a new approval."));
+        }
+        let readback = api.handle_with_auth("GET", policy_path, "", Some(&admin));
+        assert_eq!(readback.0, 200);
+        assert_eq!(&serde_json::from_str::<Value>(&readback.1).unwrap(), saved);
+        assert_eq!(
+            controller.agents.resolve("reviewer", &project).unwrap(),
+            Some(original.clone())
+        );
+    }
+    assert!(controller
+        .sessions
+        .transcript(&session)
+        .unwrap()
+        .iter()
+        .all(|entry| !entry.text.contains("policy-test-marker")));
+}
+
+#[test]
+fn invalid_or_sensitive_agent_policy_edits_never_ask_for_approval() {
+    use harness::agents::{AgentDefinition, AgentScope};
+    use harness::messaging::gateway::{save_credential, Platform};
+
+    let args = |policy| json!({"name":"reviewer","scope":"project","permissions":policy});
+    let valid = json!({"default":"deny","rules":[]});
+    let mut combined = args(valid.clone());
+    combined["editor_model"] = Value::Null;
+    let mut unknown = args(valid);
+    unknown["tool_allow"] = json!(["read"]);
+    let probes = [
+        combined,
+        unknown,
+        args(Value::Null),
+        args(json!({"default":"deny","rules":[],"unexpected":true})),
+        args(json!({"default":"deny","rules":[],"order":null})),
+        args(json!({"default":"deny","rules":[{"tool":"read","permission":"allow","path":null}]})),
+        args(
+            json!({"default":"deny","rules":[{"tool":"read","permission":"allow","unexpected":true}]}),
+        ),
+        args(
+            json!({"default":"deny","order":"legacy","rules":[{"tool":"read","permission":"allow"}]}),
+        ),
+    ];
+    let marker = "glpat-FakeOnlyForPolicyTest";
+    let stored = "nonpatterned-fixture-password";
+    let api_key = "fixture-provider-value";
+    let sensitive = args(json!({"default":"deny","rules":[
+        {"tool":"bash","command":marker,"permission":"deny","literal":true}
+    ]}));
+    let known = args(json!({"default":"deny","rules":[
+        {"tool":"bash","command":stored,"permission":"deny","literal":true}
+    ]}));
+    let provider_value = args(json!({"default":"deny","rules":[
+        {"tool":"bash","command":api_key,"permission":"deny","literal":true}
+    ]}));
+    let truncated = calls(vec![json!({
+        "id":"edit", "type":"function",
+        "function":{"name":"agent_edit","arguments":format!("{{\"permissions\":\"{marker}")}
+    })]);
+    let (url, requests) = model(
+        probes
+            .iter()
+            .chain([&sensitive, &known, &provider_value])
+            .flat_map(|probe| [policy_edit_call(probe), answer()])
+            .chain([truncated, answer()]),
+    );
+    let (controller, project, session) = fixture(&url);
+    save_credential(&controller.dir, Platform::Email, "smtp_password", stored).unwrap();
+    let mut provider = controller.providers.list().unwrap().pop().unwrap();
+    provider.auth = AuthSource::Inline {
+        secret: controller.secrets.encrypt(api_key).unwrap(),
+    };
+    controller.providers.upsert(&provider).unwrap();
+    controller
+        .create_named_agent(&AgentDefinition {
+            name: "reviewer".into(),
+            scope: AgentScope::Project(project.clone()),
+            system_prompt: "Original prompt.".into(),
+            soul_md: String::new(),
+            model: String::new(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: vec![],
+        })
+        .unwrap();
+    for expected in std::iter::repeat_n("Invalid agent policy edit", probes.len()).chain([
+        "recognized as a secret",
+        "recognized as a secret",
+        "recognized as a secret",
+        "Invalid agent edit fields.",
+    ]) {
+        let reply = controller
+            .chat_streaming(
+                &project,
+                Some(&session),
+                "Propose new tool access",
+                None,
+                None,
+                &mut |event| {
+                    assert!(!matches!(event, ChatEvent::AwaitingApproval { .. }));
+                },
+            )
+            .unwrap();
+        assert!(reply.error.is_none(), "{:?}", reply.error);
+        requests.recv().unwrap();
+        let followup = requests.recv().unwrap();
+        assert!(tool_results(&followup)[0].contains(expected));
+        assert!(!followup.to_string().contains(marker));
+        assert!(!followup.to_string().contains(stored));
+        assert!(!followup.to_string().contains(api_key));
+        assert!(!controller.permissions.saved("reviewer").unwrap());
+    }
 }
 
 #[test]

@@ -11,6 +11,17 @@ function row(id, kind, project) {
   return {id, agent: 'orchestrator', tool: kind, state: 'pending', created_at: '2026-12-05T00:00:00Z', arguments_hash: hash,
     proposal: {kind, scope: 'project', project_id: project, name: 'reviewer', before_revision: 'a'.repeat(64), before, after: kind === 'agent_edit' ? after : null}};
 }
+function policyRow(project) {
+  const edit = row('policy', 'agent_edit', project);
+  edit.remember_options = ['once'];
+  edit.proposal = {...edit.proposal, policy_scope: 'agent_name',
+    before: {saved: false, policy: {default: 'deny', rules: []}},
+    after: {saved: true, policy: {default: 'ask', order: 'last_match', rules: [
+      {tool: 'bash', command: ' git \u202e\\u202e  ', literal: true, permission: 'deny'},
+      {pattern: 'read*', permission: 'allow'}
+    ]}}};
+  return edit;
+}
 async function pending(t, rows) {
   const calls = [], fake = controller(t.page, 'agent-change');
   await fake.route(['GET /api/permissions/pending'], r => json(r, rows));
@@ -22,6 +33,32 @@ async function pending(t, rows) {
 }
 const bothScreens = {viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true};
 module.exports = suite('agent-change', [
+  ...[false, true].map(canApprove => ({...bothScreens, name: `Control Center: ${canApprove ? 'Admin or Owner approves' : 'Operator reads'} an exact name-wide tool policy`, fn: async t => {
+    const role = canApprove ? (t.vpName === 'desktop' ? 'admin' : 'owner') : 'operator';
+    await H.agentAuth(t, role, false);
+    const edit = policyRow(t.data.projectId);
+    const calls = await pending(t, [edit]);
+    await H.cc(t, 'Tool permissions');
+    const card = t.page.locator('[data-approval="policy"]');
+    await card.scrollIntoViewIfNeeded(); await t.shot(`policy-${role}-${t.vpName}.png`);
+    assert.deepEqual(await card.locator('pre').allTextContents(), [JSON.stringify(edit.proposal, null, 2).replace('\u202e', '\\u202e')]);
+    assert.match(await card.innerText(), /every definition named reviewer, across all projects/i);
+    assert.match(await card.innerText(), /signed-in Admin or Owner/);
+    assert.equal(await card.getByRole('combobox').count(), 0);
+    await H.noOverflow(t);
+    const approve = card.getByRole('button', {name: 'Approve', exact: true});
+    assert.equal(await approve.isEnabled(), canApprove);
+    if (canApprove) {
+      await approve.press('Enter'); assert.deepEqual(calls, []);
+      await card.getByRole('button', {name: 'Confirm approve'}).press('Enter');
+      await t.page.locator('.note.ok', {hasText: 'Approved agent_edit'}).waitFor();
+      assert.deepEqual(calls, [['policy', {remember: 'once', reviewed_hash: hash}]]);
+    } else {
+      await card.getByRole('button', {name: /^Deny/}).press('Enter');
+      await t.page.locator('.note.ok', {hasText: 'Denied agent_edit'}).waitFor();
+      assert.deepEqual(calls, [['policy', {}]]);
+    }
+  }})),
   {...bothScreens, name: 'Control Center: review the literal agent edit and confirm its hash', fn: async t => {
     await H.agentAuth(t, 'operator', false);
     const edit = row('edit', 'agent_edit', t.data.projectId), del = row('del', 'agent_delete', t.data.projectId);
@@ -50,12 +87,19 @@ module.exports = suite('agent-change', [
     await H.agentAuth(t, 'operator', false); H.fakeChat(t);
     const del = row('delete', 'agent_delete', t.data.projectId);
     del.proposal = {...del.proposal, scope: 'global', project_id: null};
-    const calls = await pending(t, [del, {...del, id: 'mismatch', tool: 'agent_edit'}]);
-    const stream = ['mismatch', 'not-on-list', 'delete'].map(id =>
-      `event: approval\ndata: ${JSON.stringify({id, name: 'agent_delete', request_id: id, arguments: {...del.proposal, name: 'untrusted stream target'}, arguments_hash: '0'.repeat(64)})}\n\n`
+    const calls = await pending(t, [del, policyRow(t.data.projectId), {...del, id: 'mismatch', tool: 'agent_edit'}]);
+    const stream = ['mismatch', 'not-on-list', 'policy', 'delete'].map(id =>
+      `event: approval\ndata: ${JSON.stringify({id, name: id === 'policy' ? 'agent_edit' : 'agent_delete', request_id: id,
+        arguments: {...del.proposal, name: 'untrusted stream target'}, arguments_hash: '0'.repeat(64),
+        ...(id === 'policy' ? {remember_options: ['once', 'project'], resources: [{path: 'untrusted stream resource'}]} : {})})}\n\n`
     ).join('') + 'event: done\ndata: {"text":"Waiting for a decision.","tool_calls":[],"actions":[],"commands":[],"skills":[]}\n\n';
     await controller(t.page, 'agent-change').route(['POST /api/chat/stream'], r => r.fulfill({status: 200, contentType: 'text/event-stream', body: stream}));
     await H.chatOpen(t); await H.send(t, 'Review a proposed deletion.');
+    const policy = t.page.locator('[data-chat-approval="policy"]');
+    await policy.getByRole('heading', {name: 'Replace tool policy: reviewer'}).waitFor();
+    assert.doesNotMatch(await policy.innerText(), /untrusted stream/);
+    assert.equal(await policy.getByRole('combobox').count(), 0);
+    assert.ok(await policy.getByRole('button', {name: 'Approve'}).isDisabled());
     const card = t.page.locator('[data-chat-approval="delete"]');
     await card.getByLabel('Exact agent change').waitFor();
     await card.scrollIntoViewIfNeeded(); await t.shot(`chat-agent-delete-${t.vpName}.png`);

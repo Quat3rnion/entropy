@@ -11,8 +11,8 @@ async function openAgents(t, role, isNew = false) {
     model: '', tool_allow: ['read'], scope: {project},
   };
   let agent = isNew ? null : definition;
-  let policy = {default: 'deny', order: 'last_match', rules: [{tool: 'read', permission: 'ask', path: 'docs/**'}]};
   const calls = [], policyReads = [];
+  const fixture = {calls, policyReads, saved: true, policy: {default: 'deny', order: 'last_match', rules: [{tool: 'read', permission: 'ask', path: 'docs/**'}]}};
   await fake.json('GET /api/auth/state', {
     principal: {id: 'policy-fixture', name: 'Policy fixture', role},
     required: false, env_forced: false, has_users: true, route_hints: hints,
@@ -26,22 +26,81 @@ async function openAgents(t, role, isNew = false) {
     agent = r.request().postDataJSON();
     return json(r, agent, method === 'POST' ? 201 : 200);
   });
-  await fake.route('GET /api/permissions/{agent}/saved', r => json(r, {agent: r.params.agent, saved: true}));
+  await fake.route('GET /api/permissions/{agent}/saved', r => fixture.saved === null
+    ? json(r, {error: 'Saved state unavailable'}, 400) : json(r, {agent: r.params.agent, saved: fixture.saved}));
   await fake.route(['GET /api/permissions/{agent}', 'PUT /api/permissions/{agent}'], r => {
     if (r.request().method() === 'GET') {
       policyReads.push(r.params.agent);
     } else {
       calls.push('PUT policy');
-      policy = r.request().postDataJSON();
+      fixture.policy = r.request().postDataJSON();
+      fixture.saved = true;
     }
-    return json(r, policy);
+    return json(r, fixture.policy);
   });
   await t.open({view: 'settings'});
   await t.page.locator('.cc-nav').getByRole('button', {name: 'Agents', exact: true}).click();
-  return {calls, policyReads, get policy() { return policy; }};
+  return fixture;
 }
 
 module.exports = suite('agent-policy', [
+  {name: 'agent editor: a newer policy is not overwritten by an open draft', needs: ['project'], noWaitRows: true, viewports: ['desktop', 'mobile'], fn: async t => {
+    const fixture = await openAgents(t, 'admin');
+    await t.page.getByRole('button', {name: 'Edit project agent checker'}).click();
+    const dialog = t.page.getByRole('dialog', {name: 'Edit project agent checker'});
+    const decision = dialog.locator('[data-rule] select');
+    await decision.selectOption('allow');
+    fixture.policy = {...fixture.policy, rules: [{tool: 'read', permission: 'deny', path: 'private/**'}]};
+    const save = dialog.getByRole('button', {name: 'Save policy'});
+    await save.focus();
+    await t.shot(`agent-policy-before-save-${t.vpName}.png`);
+    await save.press('Enter');
+    const reload = dialog.getByRole('button', {name: 'Reload current policy'});
+    await reload.or(dialog.getByText('Permissions saved for checker.', {exact: true})).waitFor();
+    assert.deepEqual(fixture.calls, [], 'A draft based on an older policy must not be written');
+    assert.equal(await decision.inputValue(), 'allow');
+    await reload.focus();
+    await t.shot(`agent-policy-conflict-${t.vpName}.png`);
+    await reload.press('Enter');
+    await t.page.waitForFunction(() => document.querySelector('[data-rule] select')?.value === 'deny');
+    assert.equal(await dialog.getByLabel('Path', {exact: true}).inputValue(), 'private/**');
+    assert.ok(await save.isDisabled());
+    // Rust accepts this exact skill matcher. Comparing normalized form fields loses it.
+    await decision.selectOption('allow');
+    fixture.policy.rules[0].skill = '\uFEFF';
+    await save.click();
+    await reload.or(dialog.getByText('Permissions saved for checker.', {exact: true})).waitFor();
+    assert.deepEqual(fixture.calls, []);
+  }},
+  {name: 'agent editor: create checks that the identical deny-all is still unsaved', needs: ['project'], noWaitRows: true, fn: async t => {
+    const fixture = await openAgents(t, 'admin');
+    fixture.policy = {default: 'deny', rules: []};
+    fixture.saved = false;
+    await t.page.getByRole('button', {name: 'Edit project agent checker'}).click();
+    const dialog = t.page.getByRole('dialog');
+    await dialog.locator('[data-saved-state=unsaved]').waitFor();
+    fixture.saved = true;
+    await dialog.getByRole('button', {name: 'Create policy', exact: true}).click();
+    await dialog.getByRole('button', {name: 'Reload current policy'}).click();
+    await dialog.locator('[data-saved-state=saved]').waitFor();
+    assert.ok(await dialog.getByRole('button', {name: 'Save policy'}).isDisabled());
+    assert.deepEqual(fixture.calls, []);
+  }},
+  {name: 'agent editor: a failed policy check or reload leaves the draft in place', needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
+    const fixture = await openAgents(t, 'admin');
+    await t.page.getByRole('button', {name: 'Edit project agent checker'}).click();
+    const dialog = t.page.getByRole('dialog');
+    await dialog.locator('[data-saved-state=saved]').waitFor();
+    const decision = dialog.locator('[data-rule] select');
+    await decision.selectOption('allow');
+    fixture.saved = null;
+    await dialog.getByRole('button', {name: 'Save policy'}).click();
+    const reload = dialog.getByRole('button', {name: 'Reload current policy'});
+    await reload.click();
+    await dialog.getByRole('alert').filter({hasText: 'Could not reload'}).waitFor();
+    assert.equal(await decision.inputValue(), 'allow');
+    assert.deepEqual(fixture.calls, []);
+  }},
   {name: 'agent editor: a definition save keeps an unsaved policy draft', needs: ['project'], noWaitRows: true, viewports: ['desktop', 'mobile'], fn: async t => {
     const fixture = await openAgents(t, 'admin');
     const edit = t.page.getByRole('button', {name: 'Edit project agent checker'});
@@ -56,6 +115,7 @@ module.exports = suite('agent-policy', [
     await dialog.getByRole('button', {name: 'Save policy'}).waitFor();
     assert.equal(await decision.inputValue(), 'allow');
     assert.deepEqual(fixture.calls, ['PATCH definition']);
+    fixture.policy = {rules: fixture.policy.rules, order: 'last_match', default: 'deny'};
     await dialog.getByRole('button', {name: 'Save policy'}).click({timeout: 3500})
       .catch(async error => { throw new Error(`${error.message}\n${await dialog.innerText()}`); });
     await dialog.getByText('Permissions saved for checker.', {exact: true}).waitFor();

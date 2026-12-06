@@ -164,6 +164,7 @@
         "type": "object"
       },
       "Approve": {
+        "description": "Approval of a named agent definition edit or deletion requires a signed-in Operator or higher. Approval of a name-wide agent tool policy replacement requires a signed-in Admin or Owner. Both approvals apply once.",
         "properties": {
           "remember": {
             "enum": [
@@ -174,7 +175,7 @@
             "type": "string"
           },
           "reviewed_hash": {
-            "description": "Required when a signed-in Operator or higher approves an agent edit or deletion. Use the arguments_hash of the exact pending proposal.",
+            "description": "Required for agent edits, including agent tool policy replacement, and agent deletions. Use the arguments_hash of the exact pending proposal.",
             "pattern": "^[0-9a-f]{64}$",
             "type": "string"
           }

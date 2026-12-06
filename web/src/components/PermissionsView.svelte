@@ -66,7 +66,7 @@
               </dl>
               {#snippet actions(reviewedHash)}
                 <div class="cluster">
-                  <ApprovalChoices resources={r.resources} options={r.remember_options} disabled={ui.busy || (isAgentChange(r.tool) && !reviewedHash)} confirm onapprove={remember => decide(r, 'approve', remember, reviewedHash)} />
+                  <ApprovalChoices resources={isAgentChange(r.tool) ? [] : r.resources} options={isAgentChange(r.tool) ? [] : r.remember_options} disabled={ui.busy || (isAgentChange(r.tool) && !reviewedHash)} confirm onapprove={remember => decide(r, 'approve', remember, reviewedHash)} />
                   <button class="btn small danger" disabled={ui.busy} onclick={() => decide(r, 'deny')} aria-label="Deny {r.tool} for {r.agent}">Deny</button></div>
               {/snippet}
               {#if isAgentChange(r.tool)}<AgentChangeReview row={r} requestId={r.id} tool={r.tool} {actions} />

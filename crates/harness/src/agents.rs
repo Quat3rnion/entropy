@@ -356,6 +356,56 @@ impl AgentRegistry {
         .transpose()
     }
 
+    /// Fence the exact named definition until the policy transaction commits.
+    /// Do not acquire the bindings lock here: creation takes the permission
+    /// store first, and binding checks may read permissions.
+    pub(crate) fn with_named_policy_target<T>(
+        &self,
+        expected: &StoredAgentDefinition,
+        apply: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let name = &expected.definition.name;
+        // Built-in identities also use the name-keyed policy store.
+        if matches!(name.as_str(), ORCHESTRATOR_NAME | "worker") {
+            return Err("This name is reserved for a built-in agent.".into());
+        }
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let (current, unambiguous): (bool, bool) = tx
+            .query_row(
+                "SELECT
+                    EXISTS(SELECT 1 FROM scoped_agent_definitions
+                        WHERE project_id=?1 AND name=?2 AND definition=?3
+                          AND inherited=?4 AND generation=?5),
+                    (SELECT COUNT(*) FROM scoped_agent_definitions WHERE name=?2) = 1
+                    AND NOT EXISTS (SELECT 1 FROM agent_definitions
+                        WHERE slot=?6 AND json_extract(definition, '$.name')=?2)",
+                params![
+                    scope_key(&expected.definition.scope)?,
+                    name,
+                    expected.encoded,
+                    expected.inherited,
+                    expected.generation,
+                    ORCHESTRATOR_SLOT,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(storage_error)?;
+        if !current {
+            return Err("The stored agent changed or was removed. Request a new approval.".into());
+        }
+        if !unambiguous {
+            return Err(
+                "More than one agent uses this policy name. Use agent settings instead.".into(),
+            );
+        }
+        // The SQLite reservation lasts through apply(), including the
+        // permission commit, even if another controller has its own registry.
+        apply()
+    }
+
     /// Check the approved row in the same SQLite statement that writes it.
     pub(crate) fn change_named(
         &self,

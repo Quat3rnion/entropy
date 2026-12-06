@@ -122,22 +122,47 @@ An explicit denial or a stricter inherited policy still applies.
 Plan mode limits board writes to proposals. See
 [Agent board tools](kanban-workflow.md#agent-board-tools).
 
-To let a project agent propose an edit to a specific agent, add an ordered
-rule with `"tool":"agent_edit"`, `"project"` set to the current project ID,
-`"agent"` set to the target name, and `"permission":"allow"`. Use a separate
-rule for `agent_delete`. The grant allows a proposal, not the change. The
-operator must still approve the exact change once. Inherited restrictions
-still apply. `provider_models_list` is a read-only tool and can be permitted
-in plan mode.
+To let a project agent propose an agent change within its project, add an
+ordered rule. Set `"tool":"agent_edit"`, `"project"` to the current project
+ID, `"agent"` to the target name, and `"permission":"allow"`. Use a separate
+rule for `agent_delete`. The grant allows a proposal, not the change.
+Inherited restrictions still apply.
+
+An ordinary `agent_edit` changes the definition. To propose a policy change,
+use `agent_edit` with a `permissions` property and no definition fields. Send
+the complete policy. The property uses the same `{default, rules, order?}`
+shape as `PUT /api/permissions/:agent`. This replaces the policy for the agent
+name; it does not merge rules. The policy is not project-specific. It also
+applies to any definition with the same name in another project or global
+scope.
+
+The pending preview identifies `policy_scope: "agent_name"`. It shows the
+exact `before_revision`, `before: {saved, policy}`, and `after: {saved, policy}`
+values.
+
+Policy proposals cannot change built-in names or names shared by legacy
+definitions. Use **Control Center > Agents** settings to change those policies.
+
+An approved policy proposal changes only the policy. It does not change the
+agent definition. If the definition or policy changed after the preview, the
+proposal is stale. The controller writes no policy and leaves the definition
+unchanged. The agent must request a new approval.
+
+`provider_models_list` is a read-only tool and can be permitted in plan mode.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/permissions/:agent` | Read the policy. |
-| PUT | `/api/permissions/:agent` | Write `{default, order, rules}`. Old payloads still work. |
+| GET | `/api/permissions/:agent` | Read the name-keyed policy. |
+| PUT | `/api/permissions/:agent` | Write `{default, order, rules}`. Requires Admin or Owner when sign-in is enabled. Old payloads still work. |
 | POST | `/api/permissions/:agent/request` | Create `{tool, arguments_hash}`. |
-| GET | `/api/permissions/pending?agent=` | Pending approvals. |
-| POST | `/api/permissions/approvals/:id/approve` | Approve with `{"remember":"once"}`, `"session"` or `"project"`. An empty body means `once`. For `agent_edit` and `agent_delete`, a signed-in Operator or higher must send `reviewed_hash` from the exact pending proposal and can approve only once. |
+| GET | `/api/permissions/pending?agent=` | Pending approvals. Signed-in Operators and higher can read exact proposal previews. |
+| POST | `/api/permissions/approvals/:id/approve` | Decide. `remember` accepts `once`, `session` or `project`; an empty body means `once`. Exact proposals need `reviewed_hash` equal to the pending row's `arguments_hash`. |
 | POST | `/api/permissions/approvals/:id/deny` | Deny. |
+
+For an ordinary `agent_edit` definition proposal or `agent_delete` proposal,
+a signed-in Operator or higher can approve the exact preview once. A policy
+proposal needs one signed-in Admin or Owner approval. Operators can read or
+decline policy proposals.
 
 `agent_message` binds the sender and project to the caller. It cannot read or
 advance a different worker's inbox. A question can name another worker in the

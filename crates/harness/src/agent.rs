@@ -1796,7 +1796,12 @@ impl AgentLoop {
                             }
                             let mut working_calls = calls.clone();
                             for call in &mut working_calls {
-                                if crate::working_context::is_tool(&call.name) {
+                                if crate::working_context::is_tool(&call.name)
+                                    || (call.name == crate::agent_change_tool::EDIT
+                                        && (!call.arguments.is_object()
+                                            || call.arguments.get("_raw").is_some()
+                                            || call.arguments.get("permissions").is_some()))
+                                {
                                     call.arguments =
                                         display_tool_arguments(&call.name, &call.arguments);
                                 }

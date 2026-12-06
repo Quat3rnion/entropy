@@ -39,7 +39,7 @@ impl PreparedAgentDefinitionChange {
 }
 
 impl Controller {
-    fn stored_agent_for_change(
+    pub(crate) fn stored_agent_for_change(
         &self,
         name: &str,
         scope: &AgentScope,

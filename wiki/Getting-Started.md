@@ -27,6 +27,12 @@ You can also ask the orchestrator in a recorded General chat. Check the
 proposed definition and approve it before Entropy saves it. Creating an agent
 does not start it.
 
+An agent with the edit tool can propose a replacement tool policy. A signed-in
+Admin or Owner must review the exact rules before and after the change and
+approve the request once. This approval does not change the agent definition.
+If the definition or policy changes before Entropy saves the rules, request a
+new approval.
+
 ## Return to a chat
 
 When you return to Chat or reload the panel, it opens the last recorded chat you viewed in that project. This includes completed chats. Opening the transcript does not restart the run.
