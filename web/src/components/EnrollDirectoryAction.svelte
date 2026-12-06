@@ -5,7 +5,8 @@
   import RoleNeed from './RoleNeed.svelte';
 
   // The parent keys this component by the directory and destination.
-  let {directory, label, ready, requiredRole, onenroll} = $props();
+  // `replaces` is the directory the destination project has now. When it is set, the step always asks for confirmation.
+  let {directory, label, ready, requiredRole, onenroll, replaces = ''} = $props();
   let checking = $state(false), preview = $state(null), error = $state('');
   let createGuidance = $state(true);
   let reviewButton = $state(), cancelButton = $state(), active = true;
@@ -23,7 +24,7 @@
       if (e.status !== 404) { error = e.message; return; }
     } finally { checking = false; }
     if (!active || !ready || requiredRole || ui.busy) return;
-    if (kind !== 'plain' && !['missing', 'existing'].includes(agents_md)) { await onenroll({}); return; }
+    if (!replaces && kind !== 'plain' && !['missing', 'existing'].includes(agents_md)) { await onenroll({}); return; }
     preview = {kind, agents_md}; await tick(); cancelButton?.focus();
   }
   async function cancel() {
@@ -40,9 +41,12 @@
 </script>
 
 {#if preview}
-  <div class="note info preview" role="group" aria-label={preview.kind === 'plain' ? 'Confirm Git initialization' : 'Confirm checkout enrollment'}>
-    <strong>{preview.kind === 'plain' ? 'Initialize Git in this folder?' : 'Enroll this checkout?'}</strong>
+  <div class="note info preview" role="group" aria-label={preview.kind === 'plain' ? 'Confirm Git initialization' : replaces ? 'Confirm directory replacement' : 'Confirm checkout enrollment'}>
+    <strong>{preview.kind === 'plain' ? 'Initialize Git in this folder?' : replaces ? 'Replace the enrolled directory?' : 'Enroll this checkout?'}</strong>
     <p><code>{directory}</code></p>
+    {#if replaces}
+      <p data-enroll-replaces>This project already uses <code>{replaces}</code>. After enrollment, the project, its agents and the Git and Files views use the new directory. Entropy does not delete or change the files in the old directory. If the project has a clone source, the controller clears it.</p>
+    {/if}
     {#if preview.kind === 'plain'}
       <p>The controller will add Git metadata (<code>.git</code>) and use the default branch from its Git configuration. Existing files stay in place. Nothing is staged, committed, or pushed. No remote is added.</p>
     {/if}
@@ -51,12 +55,12 @@
       <p>This file gives agents starter instructions at the root of this folder. Enrollment never replaces an existing file.</p>
     {:else if preview.agents_md === 'existing'}
       <p>This folder already contains <code>AGENTS.md</code>. Enrollment will leave it unchanged.</p>
-    {:else}
+    {:else if preview.kind}
       <p>The controller did not offer to create <code>AGENTS.md</code> in this folder.</p>
     {/if}
     <div class="actions">
       <button type="button" class="btn small" bind:this={cancelButton} onclick={cancel}>Cancel</button>
-      <button type="button" class="btn small primary" disabled={!ready || !!requiredRole || ui.busy} onclick={confirm}>{preview.kind === 'plain' ? 'Initialize Git and enroll' : label}</button>
+      <button type="button" class="btn small primary" disabled={!ready || !!requiredRole || ui.busy} onclick={confirm} data-enroll-confirm>{preview.kind === 'plain' ? 'Initialize Git and enroll' : replaces ? 'Replace and enroll' : label}</button>
     </div>
   </div>
 {:else}

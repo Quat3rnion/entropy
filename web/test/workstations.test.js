@@ -86,3 +86,11 @@ test('footerChips', () => {
   assert.equal(c.at(-1).tone, 'bad'); assert.match(c[2].title, /2 environment changes/);
   assert.deepEqual(footerChips({terminal: 't', cwd: null, env: -1, venv: null, exit: null}).map(x => x.text), ['t', 'env -1']);
 });
+
+test('OP-15 reset parts: without the overlay only Home can be reset, and Home is the default', async () => {
+  const {resetPartsFor, defaultPart} = await import('../src/lib/workstations.js');
+  assert.deepEqual(resetPartsFor({overlay_available: true}).map(p => [p.value, p.disabled]), [['overlay', false], ['home', false], ['all', false]]);
+  assert.deepEqual(resetPartsFor({overlay_available: null}).map(p => p.disabled), [false, false, false]);
+  assert.deepEqual(resetPartsFor({overlay_available: false}).map(p => [p.value, p.disabled]), [['overlay', true], ['home', false], ['all', true]]);
+  assert.equal(defaultPart({overlay_available: false}), 'home'); assert.equal(defaultPart({overlay_available: true}), 'overlay'); assert.equal(defaultPart({overlay_available: null}), 'overlay');
+});

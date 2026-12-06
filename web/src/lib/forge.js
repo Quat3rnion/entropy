@@ -1,6 +1,7 @@
 // GitLab forge helpers (M7.17). Pure functions: no fetch, no DOM. The controller owns every GitLab call; this page only reads its answers.
 // Query values go out RAW: the controller does not percent-decode query strings, so only values made of safe characters are sent.
 import {envNameProblem} from './management.js';
+import {REDACTION_RULES} from './format.js';
 
 const connectedNames = new Map([['forgejo', 'Forgejo'], ['gitea', 'Gitea'], ['codeberg', 'Codeberg']]);
 export const connectedName = id => connectedNames.get(id) ?? '';
@@ -102,3 +103,14 @@ export const syncText = v => (!v.known ? 'The controller answered the sync with 
 
 // A remote web URL is shown as text. The page opens it only through a plain link with rel=noopener noreferrer, never fetches it.
 export const safeUrl = u => (/^https?:\/\/[^\s"'<>]+$/.test(String(u ?? '')) ? String(u) : '');
+
+// The reason the controller gave for a refusal: the `error` field of its body, redacted and short. The request path is never shown.
+const REASON_ASSIGNMENT = /\b((?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|authorization|credential|cookie)\w*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)/gi;
+export function controllerReason(e, max = 300) {
+  // The general rules also mask "token: <word>", which would turn "no token: set GITLAB_TOKEN" into nonsense. Here a key only masks
+  // what follows "=", and the token shapes and Bearer values are always masked.
+  let s = String(e?.detail?.error ?? '');
+  for (const r of REDACTION_RULES) s = r.id === 'assignment' ? s.replace(REASON_ASSIGNMENT, '$1[redacted]') : s.replace(r.pattern, r.replace);
+  s = s.trim();
+  return s.length > max ? s.slice(0, max) + '…' : s;
+}

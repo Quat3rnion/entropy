@@ -78,13 +78,14 @@ module.exports = suite('forge', [
   {name: 'gitlab: Forge is a main view after Git; older controllers show GitLab setup', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeForge(t); await fake(t.page).json('GET /api/projects/{project}/forge/source', {error: 'not found'}, 404);
     await gl(t); const tabs = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())); assert.equal(tabs[tabs.indexOf('Git') + 1], 'Forge'); assert.match(t.page.url(), /view=gitlab|project=/);
-    const panel = t.page.locator('[data-forge-connection]'); assert.match(await panel.innerText(), /glab auth login[\s\S]*Test connection/);
+    const panel = t.page.locator('[data-forge-connection]'); assert.match(await panel.innerText(), /GITLAB_TOKEN[\s\S]*glab auth login[\s\S]*Test connection/);
     assert.match(await panel.innerText(), /signed-in Admin or Owner/); assert.equal(await panel.locator('input').count(), 0);
     assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'not tested'); assert.match(await t.page.locator('[data-lists-wait]').innerText(), /Test connection/); assert.ok(await t.page.locator('[data-choose-project]').isVisible());
     await t.shot(`gl-empty-${t.vpName}.png`); await noOverflow(t);
   }},
-  {name: 'gitlab: Test connection reports failure without reflecting its body, then shows the verified account', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeForge(t, {token: 'sensitive fixture detail'}); await gl(t); await t.page.locator('[data-test-connection]').click(); const e = t.page.locator('[data-whoami-error]'); await e.waitFor(); assert.match(await e.innerText(), /Test failed\./); assert.ok(!(await e.innerText()).includes(st.token)); assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'test failed'); assert.ok(st.gets.some(g => g === `/forge/whoami?project=${P(t)}`), st.gets.join());
+  {name: 'gitlab: Test connection shows the controller reason (redacted, without the request path), then shows the verified account', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeForge(t, {token: 'GitLab refused the token glpat-abcdefghijklmnop'}); await gl(t); await t.page.locator('[data-test-connection]').click(); const e = t.page.locator('[data-whoami-error]'); await e.waitFor(); assert.match(await e.innerText(), /Test failed\./);
+    assert.equal(await e.locator('[data-whoami-reason]').innerText(), 'GitLab refused the token [redacted]'); assert.ok(!(await e.innerText()).includes('glpat-')); assert.ok(!(await e.innerText()).includes('/forge/whoami')); assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'test failed'); assert.ok(st.gets.some(g => g === `/forge/whoami?project=${P(t)}`), st.gets.join());
     await t.shot(`gl-whoami-error-${t.vpName}.png`); st.token = OK_TOKEN; await t.page.locator('[data-test-connection]').click(); await t.page.locator('[data-whoami-ok]').waitFor(); assert.equal(await t.page.locator('[data-account]').innerText(), 'ana'); assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'connected as ana');
   }},
 
@@ -116,6 +117,12 @@ module.exports = suite('forge', [
     await box.getByRole('button', {name: 'Confirm removal'}).click(); await box.getByText('No token stored.', {exact: true}).waitFor();
     assert.equal(removes, 1); assert.equal(st.gets.filter(g => g.startsWith('/forge/whoami')).length, 1); assert.equal(leaks, 0);
     assert.ok(!await t.page.evaluate(v => [location.href, document.body.innerText, JSON.stringify(localStorage), JSON.stringify(sessionStorage)].some(s => s.includes(v)), sample));
+  }},
+  {name: 'gitlab credential: with sign-in off the token section says token management needs sign-in and opens Access (CD-6)', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
+    fakeForge(t, {token: OK_TOKEN}); await fake(t.page).json('GET /api/auth/state', {required: false, has_users: false, env_forced: false, principal: null, route_hints: null});
+    await gl(t); const box = t.page.getByRole('region', {name: 'Personal access token'}); const note = box.locator('[data-forge-auth-off]'); await note.waitFor();
+    assert.match(await note.innerText(), /Sign-in is off[\s\S]*not available/); assert.equal(await box.locator('input').count(), 0); await t.shot(`gl-auth-off-${t.vpName}.png`); await noOverflow(t);
+    await box.locator('[data-open-access]').click(); await t.page.waitForTimeout(300); assert.match(t.page.url(), /settings|cc=auth/); assert.ok(await t.page.getByRole('heading', {name: /Access|Sign-in/}).first().isVisible());
   }},
   {name: 'gitlab credential: a signed-in Operator can test host sign-in but cannot read or change the project token', needs: ['project'], noWaitRows: true, fn: async t => {
     fakeForge(t, {token: OK_TOKEN}); await panelAuth(t, 'operator'); let reads = 0;
@@ -246,7 +253,7 @@ module.exports = suite('forge', [
   }},
   {name: 'card inspector: without a saved GitLab project the section says so and points to the GitLab page; no forge list is requested', viewports: ['desktop'], needs: ['project', 'cards'], allowResourceErrors: true, fn: async t => {
     const st = fakeForge(t); await t.open(); await t.openDrawer(C(t).title); await t.page.locator('#insp-links').click(); await t.page.locator('[data-card-no-gitlab]').waitFor(); assert.match(await t.page.locator('[data-no-card-links]').innerText(), /No forge items are linked to this card/); // forge-neutral since GitHub links (70d025f)
-    assert.ok(!st.gets.some(g => /\/forge\/(issues|merge_requests)/.test(g))); await t.page.locator('[data-card-no-gitlab]').getByRole('button', {name: 'GitLab page'}).click(); await t.page.waitForTimeout(300); assert.ok(await t.page.locator('[data-gitlab]').isVisible());
+    assert.ok(!st.gets.some(g => /\/forge\/(issues|merge_requests)/.test(g))); await t.page.locator('[data-card-no-gitlab]').getByRole('button', {name: 'Forge page'}).click(); await t.page.waitForTimeout(300); assert.ok(await t.page.locator('[data-gitlab]').isVisible());
   }},
   {name: 'board: a card with GitLab links shows a badge per link (issue #iid, merge request !iid) in kanban and list, from one project-wide link request, not one per card', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, boardMode: 'kanban', fn: async t => {
     const card = C(t); const st = fakeForge(t, {links: [{id: 'flnk-a', card_id: card.id, project_id: P(t), kind: 'issue', gitlab_project: '42', iid: 7, web_url: '', title: 'Issue 7', state: 'opened', created_at: at, updated_at: at}, {id: 'flnk-b', card_id: card.id, project_id: P(t), kind: 'merge_request', gitlab_project: '42', iid: 3, web_url: '', title: 'MR 3', state: 'merged', created_at: at, updated_at: at}]});

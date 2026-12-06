@@ -4,11 +4,13 @@
   import {ui} from '../lib/store.svelte.js';
   import {api} from '../lib/api.js';
   import {relTime, clock} from '../lib/format.js';
-  import {gitQuery, shaSafe, commitView, refTone, refLabel, pathSafe} from '../lib/git.js';
+  import {gitQuery, shaSafe, commitView, patchPaths, refTone, refLabel, pathSafe} from '../lib/git.js';
   let {project, commit, onclose, onhistory} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   let data = $state(null), err = $state(''), forSha = '';
   const v = $derived(data ? commitView(data) : null);
+  const inPatch = $derived(v ? patchPaths(v.patch) : new Set());
+  const merge = $derived((commit?.parents?.length ?? 0) > 1);
   async function load(sha) {
     data = null; err = '';
     if (!shaSafe(sha)) { err = 'This commit id cannot be sent safely.'; return; }
@@ -31,7 +33,7 @@
     {#if err}<p class="note bad" role="alert" data-commit-error>The commit could not be read: {err}</p>
     {:else if !v}<p class="hint">Reading the commit...</p>
     {:else}
-      <h3>Changed files <span class="count" data-file-count>{v.files.length}</span> <span class="faint xs"><span class="git-ins">+{v.ins}</span> <span class="git-del">-{v.del}</span></span></h3>
+      <h3>Changed files <span class="count" data-file-count>{v.files.length}</span> <span class="faint xs" data-commit-lines>{#if v.ins === null}lines not counted{:else}<span class="git-ins">+{v.ins}</span> <span class="git-del">-{v.del}</span>{/if}</span></h3>
       {#if v.capped}<p class="hint xs">The controller lists at most 200 files per commit.</p>{/if}
       {#if !v.files.length}<p class="hint">No file changed (an empty or merge commit).</p>
       {:else}
@@ -39,13 +41,23 @@
           <thead><tr><th>File</th><th class="num">Added</th><th class="num">Removed</th><th><span class="sr">Actions</span></th></tr></thead>
           <tbody>{#each v.files as f (f.path)}
             <tr data-file={f.path}><td data-label="File" class="wrap"><code class="wrap-any">{f.path}</code>{#if f.binary} <span class="badge plain">binary</span>{/if}</td>
-              <td data-label="Added" class="num git-ins">{f.binary ? '-' : '+' + f.ins}</td><td data-label="Removed" class="num git-del">{f.binary ? '-' : '-' + f.del}</td>
-              <td data-label="Actions"><span class="cluster"><button class="btn small" onclick={() => jump(f.path)}>Diff</button>
+              <td data-label="Added" class="num git-ins">{f.binary ? '-' : f.ins === null ? 'not counted' : '+' + f.ins}</td><td data-label="Removed" class="num git-del">{f.binary ? '-' : f.del === null ? 'not counted' : '-' + f.del}</td>
+              <td data-label="Actions"><span class="cluster">{#if inPatch.has(f.path)}<button class="btn small" onclick={() => jump(f.path)} aria-label="Diff of {f.path}" data-file-diff>Diff</button>{:else}<span class="faint xs" data-no-patch>no patch lines</span>{/if}
                 {#if pathSafe(f.path)}<button class="btn small" onclick={() => onhistory(f.path)} data-file-history>History</button>{:else}<span class="faint xs" title="The path has characters the controller cannot receive unchanged">no history</span>{/if}</span></td></tr>
           {/each}</tbody></table></div>
       {/if}
       <h3>Patch</h3>
-      <GitDiff patch={v.patch} truncated={v.truncated} onhistory={p => (pathSafe(p) ? onhistory(p) : null)} />
+      <GitDiff patch={v.patch} truncated={v.truncated} {merge} files={v.files.length} onhistory={p => (pathSafe(p) ? onhistory(p) : null)} />
     {/if}
   </div>
 </section>
+
+<style>
+  /* On a phone, one file is one compact block: the path on its own line, then the counts and the actions on one line. */
+  @media (max-width: 640px) {
+    table.data.git-files tr { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-3); }
+    table.data.git-files td { display: block; width: auto; padding: 0; }
+    table.data.git-files td:first-child { flex: 1 0 100%; }
+    table.data.git-files td[data-label]::before { content: none; }
+  }
+</style>

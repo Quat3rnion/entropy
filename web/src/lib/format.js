@@ -1,5 +1,7 @@
 // Pure helpers. Nothing here touches the network or the DOM.
 
+import {fmtUSD} from './stats.js';
+
 export const STATUSES = ['triage', 'todo', 'draft', 'ready', 'running', 'plan_ready', 'paused', 'blocked', 'review', 'done', 'canceled', 'archived'];
 export const statusLabel = status => status === 'plan_ready' ? 'Plan ready' : status;
 
@@ -181,7 +183,7 @@ export function usageTiles(u) {
     {key: 'output', label: 'Output tokens', value: n(u.output_tokens), unit: '', tone: 'info'},
     {key: 'input', label: 'Input tokens', value: n(u.input_tokens), unit: '', tone: 'info'},
     {key: 'cache', label: 'Cache read / write', value: `${n(u.cache_read_tokens)} / ${n(u.cache_write_tokens)}`, unit: '', tone: 'info'},
-    {key: 'cost', label: 'Cost', value: typeof u.cost === 'number' ? u.cost.toFixed(4) : 'not reported', unit: '', tone: 'info'},
+    {key: 'cost', label: 'Cost', value: typeof u.cost === 'number' ? fmtUSD(u.cost) : 'not reported', unit: '', tone: 'info'},
     {key: 'latency', label: 'Latency (sum)', value: typeof u.latency_ms === 'number' ? u.latency_ms.toLocaleString('en-US') : 'unknown', unit: typeof u.latency_ms === 'number' ? 'ms' : '', tone: 'info'}
   ];
 }

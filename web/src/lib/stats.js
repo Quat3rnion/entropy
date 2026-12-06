@@ -205,6 +205,14 @@ export function niceCeil(v) {
   const p = 10 ** Math.floor(Math.log10(v)), m = v / p;
   return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
 }
+/** Axis ticks from 0 to just above max in even 1, 2 or 5 steps (3 to 5 ticks), so no two labels read the same. No ticks for an empty range. */
+export function niceTicks(max) {
+  if (!(max > 0) || !Number.isFinite(max)) return [];
+  const raw = max / 4, p = 10 ** Math.floor(Math.log10(raw)), m = raw / p;
+  const step = (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
+  const n = Math.max(1, Math.ceil(max / step - 1e-9));
+  return Array.from({length: n + 1}, (_, i) => Number((i * step).toPrecision(12)));
+}
 
 // ---- heatmap ----
 const addDays = (s, n) => { const d = new Date(s + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };

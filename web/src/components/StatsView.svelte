@@ -25,7 +25,7 @@
   let providers = $state(null), providersError = $state('');
   let usageMode = $state('tokens'), modelMetric = $state('cost'), heatMetric = $state('requests');
   let prefill = $state(null);
-  const sorts = $state({model: {key: 'costTotal', dir: 'desc'}, project: {key: 'requests', dir: 'desc'}, provider: {key: 'requests', dir: 'desc'}, capability: {key: 'cost', dir: 'desc'}, kind: {key: 'requests', dir: 'desc'}, agent: {key: 'requests', dir: 'desc'}, tools: {key: 'calls', dir: 'desc'}});
+  const sorts = $state({model: {key: 'costTotal', dir: 'desc'}, project: {key: 'requests', dir: 'desc'}, provider: {key: 'requests', dir: 'desc'}, capability: {key: 'cost', dir: 'desc'}, phase: {key: 'requests', dir: 'desc'}, kind: {key: 'requests', dir: 'desc'}, agent: {key: 'requests', dir: 'desc'}, tools: {key: 'calls', dir: 'desc'}});
   const seen = new Map(); let seenRev = $state(0);
 
   const cProblem = $derived(customProblem(cFrom, cTo));
@@ -85,13 +85,14 @@
   const usageChart = $derived(usageMode === 'tokens'
     ? {series: [['input', 'Input'], ['output', 'Output'], ['cache_read', 'Cache read'], ['cache_write', 'Cache write']].map(([k, n], i) => ({key: k, name: n, color: `var(--chart-${i + 1})`, values: series.map(s => s[k] ?? null)})),
       fmt: fmtTokens, marks: [], notes: series.map(s => (s.requests ? `${plural(s.requests, 'request')}${s.errors ? `, ${plural(s.errors, 'error')}` : ''}${s.reasoning ? `, ${fmtTokens(s.reasoning)} reasoning` : ''}` : ''))}
-    : {series: [{key: 'cost', name: 'Known cost', color: 'var(--chart-1)', values: series.map(s => s.cost ?? null)}], fmt: fmtUSD,
+    : {series: [{key: 'cost', name: 'Known cost', color: 'var(--chart-1)', values: series.map(s => s.cost ?? null), estimates: series.map(s => s.api_equivalent_cost)}], fmt: fmtUSD,
       marks: series.map(s => (s.cost === null && s.requests ? 'unknown' : s.unpriced ? 'partial' : null)),
       notes: series.map(s => (s.cost === null && s.requests ? `cost unknown: ${plural(s.unpriced || s.requests, 'unpriced request')}` : s.unpriced ? `known subtotal; ${plural(s.unpriced, 'unpriced request')} not included` : ''))});
   const byModelPivot = $derived(pivotByModel(data?.series_by_model, modelMetric));
+  const modelEstimates = $derived(modelMetric === 'cost' ? pivotByModel(data?.series_by_model, 'api_equivalent_cost').rows : []);
   const modelChart = $derived({
     labels: byModelPivot.rows.map(r => bucketLabel(r.t, bucket, {tz})), ticks: byModelPivot.rows.map(r => bucketLabel(r.t, bucket, {tz, short: true})),
-    series: byModelPivot.models.map((m, i) => ({key: m, name: m, color: m === 'other' ? 'var(--muted)' : `var(--chart-${(i % 6) + 1})`, values: byModelPivot.rows.map(r => r[m] ?? null)}))
+    series: byModelPivot.models.map((m, i) => ({key: m, name: m, color: m === 'other' ? 'var(--muted)' : `var(--chart-${(i % 6) + 1})`, values: byModelPivot.rows.map(r => r[m] ?? null), estimates: modelEstimates.map(r => r[m])}))
   });
   // The calendar shows the range's UTC days, at most the last 365 (the controller sends 365 dates for range=all).
   const heatRange = $derived.by(() => {
@@ -105,7 +106,7 @@
   const emptyRange = $derived(!!T && !T.requests);
   const rows = $derived({
     model: (data?.by_model ?? []).map(m => ({...m, tokens: rowTokens(m), costTotal: m.cost?.total ?? null})),
-    project: data?.by_project ?? [], provider: data?.by_provider ?? [], kind: data?.by_kind ?? [], agent: data?.by_agent ?? [],
+    project: data?.by_project ?? [], provider: data?.by_provider ?? [], kind: data?.by_kind ?? [], agent: data?.by_agent ?? [], phase: data?.by_phase ?? [],
     tools: (data?.tools ?? []).map(t => ({...t, rate: ratio(t.errors, t.calls)})),
     capability: (data?.by_capability ?? []).map(r => ({...r, label: CAPABILITIES.find(c => c.key === r.capability)?.label ?? r.capability})),
   });
@@ -117,9 +118,10 @@
     capability: [{key: 'label', label: 'Provider · capability', wrap: true}, C('requests', 'Calls'), C('errors', 'Errors'), C('unpriced_requests', 'Unpriced'), C('cost', 'Known cost')],
     kind: [{key: 'kind', label: 'Kind'}, C('requests', 'Requests'), C('tokens', 'Tokens'), C('cost', 'Cost')],
     agent: [{key: 'agent', label: 'Agent', wrap: true}, C('requests', 'Requests'), C('tokens', 'Tokens'), C('cost', 'Cost')],
+    phase: [{key: 'phase', label: 'Phase'}, C('requests', 'Requests'), C('tokens', 'Tokens'), C('cost', 'Cost')],
     tools: [{key: 'tool', label: 'Tool', wrap: true}, C('calls', 'Calls'), C('errors', 'Errors'), C('rate', 'Error rate')]
   };
-  const TABLES = [['project', 'By project', 'Requests, tokens and cost per project. Choose a project to filter the page to it.'], ['provider', 'By provider', ''], ['kind', 'By kind', 'Chat turns, card runs and scheduled runs.'], ['agent', 'By agent', ''], ['tools', 'Tools', 'Tool calls and the calls that ended in an error.']];
+  const TABLES = [['project', 'By project', 'Requests, tokens and cost per project. Choose a project to filter the page to it.'], ['provider', 'By provider', ''], ['kind', 'By kind', 'Chat turns, card runs and scheduled runs.'], ['agent', 'By agent', ''], ['phase', 'By phase', 'Requests made in the planner or the editor phase. A request without a phase is not counted here.'], ['tools', 'Tools', 'Tool calls and the calls that ended in an error.']];
   const KIND_LABEL = {all: 'All', chat: 'Chat', card: 'Card', schedule: 'Schedule'};
   const scopeText = $derived(filters.project === 'all' ? 'all projects' : projectName(filters.project));
   const rangeText = $derived(filters.range === 'custom' ? `${filters.from} to ${filters.to} (UTC days)` : filters.range === 'all' ? 'all time' : `the last ${filters.range}`);
@@ -199,12 +201,13 @@
     </section>
 
     <section class="panel" aria-labelledby="st-use-h" data-stats-usage>
-      <header><span class="cluster"><h2 id="st-use-h">Usage over time</h2><InfoNote topic="the usage chart">One bar per {bucket} ({zoneOf(bucket, tz)}). Tokens stack input, output, cache reads and cache writes. Cost shows the known cost per bucket: a triangle marks a bucket with unpriced requests (the bar is a subtotal), and a dashed box a bucket whose cost is unknown. The controller sends one cost per bucket; the split by cost class is in the Cost tile.</InfoNote></span>
+      <header><span class="cluster"><h2 id="st-use-h">Usage over time</h2><InfoNote topic="the usage chart">One bar per {bucket} ({zoneOf(bucket, tz)}). Tokens stack input, output, cache reads and cache writes. A triangle marks a known cost subtotal with unpriced requests. A dashed box marks unknown cost. Subscription API-equivalent estimates appear in the tooltip and data table. They are not part of the bars.</InfoNote></span>
         <div class="seg" role="group" aria-label="Measure" data-usage-mode>
           <button type="button" aria-pressed={usageMode === 'tokens'} onclick={() => (usageMode = 'tokens')}>Tokens</button>
           <button type="button" aria-pressed={usageMode === 'cost'} onclick={() => (usageMode = 'cost')}>Cost</button></div></header>
       <div class="body">
         {#if !series.length}<p class="hint">No buckets in this range.</p>
+        {:else if emptyRange}<p class="hint" data-usage-empty>No requests in this range.</p>
         {:else}<StatsChart id="usage" title="{usageMode === 'tokens' ? 'Tokens' : 'Cost'} per {bucket}, {scopeText}" desc="Stacked bars of {usageMode === 'tokens' ? 'input, output, cache read and cache write tokens' : 'known cost in USD'} per {bucket}, {series.length} buckets, times in {zoneOf(bucket, tz)}."
           {labels} {ticks} series={usageChart.series} fmt={usageChart.fmt} marks={usageChart.marks} notes={usageChart.notes} tableLabel="Bucket ({zoneOf(bucket, tz)})"
           markLegend={{partial: 'some requests unpriced (subtotal)', unknown: 'cost unknown'}} />{/if}
@@ -274,9 +277,9 @@
         <section class="panel" aria-labelledby="st-t-{key}" data-stats-group={key}>
           <header><span class="cluster"><h2 id="st-t-{key}">{title} <span class="count">{rows[key].length}</span></h2>{#if note}<InfoNote topic="the {title.toLowerCase()} table">{note}</InfoNote>{/if}</span></header>
           <div class="body flush">
-            {#if !rows[key].length}<p class="hint st-empty">{key === 'tools' ? 'No tool calls in this range.' : 'No requests in this range.'}</p>
+            {#if !rows[key].length}<p class="hint st-empty">{key === 'tools' ? 'No tool calls in this range.' : key === 'phase' ? 'No request in this range has a planner or editor phase.' : 'No requests in this range.'}</p>
             {:else}
-              <StatsTable id={key} columns={COLS[key]} rows={rows[key]} bind:sort={sorts[key]} caption={title} rowKey={(r, i) => r.project_id ?? r.provider_id ?? r.kind ?? r.agent ?? r.tool ?? i}>
+              <StatsTable id={key} columns={COLS[key]} rows={rows[key]} bind:sort={sorts[key]} caption={title} rowKey={(r, i) => r.project_id ?? r.provider_id ?? r.kind ?? r.agent ?? r.phase ?? r.tool ?? i}>
                 {#snippet cell(r, c)}
                   {#if key === 'project' && c.key === 'name'}
                     {#if r.project_id}<button class="cell-title link" onclick={() => filterProject(r.project_id)} aria-pressed={filters.project === r.project_id} data-project-filter={r.project_id}>{r.name || projectName(r.project_id)}</button>
@@ -299,3 +302,8 @@
 
   <PricesPanel {providers} {providersError} byModel={[...rows.model, ...rows.capability.map(r => ({...r, model_id: marker(r.capability)}))]} {prefill} onchanged={load} />
 </div>
+
+<style>
+  /* A hint under one filter must not push the other filters down. */
+  .st-fgrid { align-items: start; }
+</style>

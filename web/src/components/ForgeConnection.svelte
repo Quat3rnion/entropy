@@ -1,11 +1,12 @@
 <script>
   import ForgeCredential from './ForgeCredential.svelte';
+  import ForgeAuthOff from './ForgeAuthOff.svelte';
   import {untrack, onDestroy} from 'svelte';
   import Combo from './Combo.svelte';
   import {ui, need} from '../lib/store.svelte.js';
   import {api, put, enc} from '../lib/api.js';
   import {relTime, clock, redactText} from '../lib/format.js';
-  import {settingsView, connectionState, blankForm, settingsProblem, settingsPayload, sameSettings, projectOption, branchOption, projectSearch, forgeQuery, page} from '../lib/forge.js';
+  import {settingsView, connectionState, blankForm, settingsProblem, settingsPayload, sameSettings, projectOption, branchOption, projectSearch, forgeQuery, page, controllerReason} from '../lib/forge.js';
   let {project, settings = null, error = '', onsaved} = $props();
   const uid = $props.id();
   let who = $state(null), testing = $state(false), f = $state(blankForm(null)), formFor = $state(''), saveErr = $state(''), saved = $state(null), editing = $state(false);
@@ -18,6 +19,7 @@
   const canList = $derived(!!settings && who?.ok);
   const credential = $derived(`/projects/${enc(project)}/forge/gitlab/credential`);
   const principal = $derived(ui.auth.principal);
+  const authOff = $derived(ui.auth.status === 'ready' && !ui.auth.required);
   const admin = $derived(!!principal?.id && ['admin', 'owner'].includes(principal.role));
   const credentialNeed = $derived(need('GET', credential, {signedIn: true}) || need('PUT', credential, {signedIn: true}) || need('POST', `${credential}/remove`, {signedIn: true}));
   let changing = $state(false), saving = $state(false), generation = 0, live = true;
@@ -40,7 +42,10 @@
       const r = await api('/forge/whoami' + forgeQuery({project}), {cache: 'no-store', redirect: 'error'});
       if (!r?.username) throw new Error();
       if (live && g === generation) who = {ok: true, username: redactText(r.username), name: redactText(r.name ?? '')};
-    } catch { if (live && g === generation) who = {error: 'Check the controller host sign-in or the project token, then try again.'}; }
+    } catch (e) {
+      const reason = controllerReason(e);
+      if (live && g === generation) who = {error: 'Check the controller host sign-in or the project token, then try again.', reason};
+    }
     finally { if (live && g === generation) testing = false; }
   }
   async function loadProjects(word, append = false) {
@@ -78,14 +83,17 @@
       {#if !missing}<div class="cluster" style="margin-top:var(--s-2)"><button class="btn small" onclick={() => onsaved?.()} data-settings-retry>Retry</button></div>{/if}</div>
     {:else if !settings}<p class="hint">Reading the GitLab settings...</p>
     {:else}
-      {#if who?.error}<p class="note bad" role="alert" data-whoami-error><b>Test failed.</b> {who.error}</p>
+      {#if who?.error}<div class="note bad" role="alert" data-whoami-error><b>Test failed.</b> {who.error}
+        {#if who.reason}<p class="reason">The controller said: <span data-whoami-reason>{who.reason}</span></p>{/if}</div>
       {:else if who?.ok}<p class="note ok" role="status" data-whoami-ok><b>Connected as <span data-account>{who.username}</span></b>{who.name ? ` (${who.name})` : ''}.</p>{/if}
       <section class="stack tight" aria-labelledby="{uid}-glab">
         <h3 id="{uid}-glab">Controller host sign-in</h3>
-        <p class="hint">On the controller host, run <code>glab auth login</code> as the account that runs the controller. Choose the GitLab host for this project, then select <b>Test connection</b> here. A saved project token takes priority over this sign-in.</p>
+        <p class="hint">The controller uses the first of these that it finds: a saved project token, a token in the controller's environment (<code>{v.tokenVar || 'GITLAB_TOKEN'}</code>), then the <code>glab</code> sign-in of the account that runs the controller. To use host sign-in, run <code>glab auth login</code> as that account on the controller host and choose the GitLab host for this project. Then select <b>Test connection</b> here.</p>
       </section>
       {#if admin && !credentialNeed}
         <ForgeCredential {project} onchange={() => { changing = true; invalidate(); f = blankForm(settings); }} onsettled={() => changing = false} />
+      {:else if authOff}
+        <section class="stack tight" aria-labelledby="{uid}-pat"><h3 id="{uid}-pat">Personal access token</h3><ForgeAuthOff /></section>
       {:else}
         <section class="stack tight" aria-labelledby="{uid}-pat"><h3 id="{uid}-pat">Personal access token</h3>
           <p class="hint">{admin ? 'This controller does not offer project token management for this account. Use host sign-in or update the controller.' : 'Only a signed-in Admin or Owner can add, replace or remove a token for this Entropy project.'}</p></section>
@@ -126,3 +134,7 @@
     {/if}
   </div>
 </section>
+
+<style>
+  .reason { margin: var(--s-1) 0 0; overflow-wrap: anywhere; }
+</style>

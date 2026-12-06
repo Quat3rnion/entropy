@@ -146,3 +146,8 @@
 </div>
 
 {#if mapProject}<ProjectRepoMap project={mapProject.id} label={label(mapProject)} now={ui.now} onclose={() => (mapProject = null)} />{/if}
+
+<style>
+  /* The counts list sits one stack step below the status chips. */
+  .pj-chips + .pj-facts { margin-top: var(--s-2); }
+</style>

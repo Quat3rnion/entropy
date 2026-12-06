@@ -351,7 +351,8 @@ impl Counts {
         json!({"t": t, "requests": self.requests, "errors": self.errors,
                "input": self.input, "output": self.output, "reasoning": self.reasoning,
                "cache_read": self.cache_read, "cache_write": self.cache_write,
-               "cost": self.total(), "unpriced": self.requests - self.priced})
+               "cost": self.total(), "unpriced": self.requests - self.priced,
+               "api_equivalent_cost": self.api_equivalent_cost})
     }
 }
 
@@ -537,7 +538,7 @@ fn aggregate(
                 .or_default()
                 .add(row, input_tokens, &cost, savings);
         } else {
-            priced_rows.push((model, t, row, input_tokens, cost));
+            priced_rows.push((model, t, row, input_tokens, cost, api_equivalent));
             let model_counts = models.entry(model).or_default();
             if model_counts.label.is_empty() {
                 model_counts.label = match provider_id {
@@ -551,9 +552,7 @@ fn aggregate(
             model_counts.counts.add(row, input_tokens, &cost, savings);
             model_counts.counts.add_comparison(api_equivalent);
         }
-        total.add_comparison(api_equivalent);
         let provider_group = provider_counts.entry(provider_id).or_default();
-        provider_group.add_comparison(api_equivalent);
         let p = project_counts.entry(d.project_id.as_deref()).or_default();
         if !u.session_id.is_empty() {
             sessions.insert(u.session_id.as_str());
@@ -573,6 +572,7 @@ fn aggregate(
             agents.entry(u.agent.as_str()).or_default(),
         ] {
             group.add(row, input_tokens, &cost, savings);
+            group.add_comparison(api_equivalent);
         }
         if let Some(phase) = d.phase {
             phases
@@ -602,19 +602,19 @@ fn aggregate(
     ranked.sort_by_key(|(_, group)| std::cmp::Reverse(group.counts.tokens()));
     let top: BTreeSet<_> = ranked.iter().take(6).map(|(&key, _)| key).collect();
     let mut points = BTreeMap::<(Option<_>, _), Counts>::new();
-    for (key, t, row, input_tokens, cost) in priced_rows {
+    for (key, t, row, input_tokens, cost, api_equivalent) in priced_rows {
         let key = top.get(&key).copied();
-        points
-            .entry((key, t))
-            .or_default()
-            .add(row, input_tokens, &cost, None);
+        let counts = points.entry((key, t)).or_default();
+        counts.add(row, input_tokens, &cost, None);
+        counts.add_comparison(api_equivalent);
     }
     let model_series = |key, label| {
         let points: Vec<_> = times
             .iter()
             .map(|(t, iso)| {
                 let counts = points.get(&(key, *t)).unwrap_or(&zero);
-                json!({"t": iso, "cost": counts.total(), "tokens": counts.tokens()})
+                json!({"t": iso, "cost": counts.total(), "tokens": counts.tokens(),
+                       "api_equivalent_cost": counts.api_equivalent_cost})
             })
             .collect();
         json!({"model": label, "points": points})
@@ -661,13 +661,14 @@ fn aggregate(
     let by_project: Vec<_> = project_counts.iter().map(|(&id, p)| json!({
         "project_id": id, "name": id.map(|id| project_names.get(id).copied().unwrap_or(id)).unwrap_or("Unassigned"),
         "requests": p.counts.requests, "tokens": p.counts.tokens(), "cost": p.counts.total(),
-        "cards": p.cards.len(), "sessions": p.sessions.len()
+        "cards": p.cards.len(), "sessions": p.sessions.len(), "api_equivalent_cost": p.counts.api_equivalent_cost
     })).collect();
     let by_kind: Vec<_> = kinds
         .iter()
         .map(|(&kind, g)| {
             json!({
-                "kind": kind, "requests": g.requests, "tokens": g.tokens(), "cost": g.total()
+                "kind": kind, "requests": g.requests, "tokens": g.tokens(), "cost": g.total(),
+                "api_equivalent_cost": g.api_equivalent_cost
             })
         })
         .collect();
@@ -675,7 +676,8 @@ fn aggregate(
         .iter()
         .map(|(&agent, g)| {
             json!({
-                "agent": agent, "requests": g.requests, "tokens": g.tokens(), "cost": g.total()
+                "agent": agent, "requests": g.requests, "tokens": g.tokens(), "cost": g.total(),
+                "api_equivalent_cost": g.api_equivalent_cost
             })
         })
         .collect();
@@ -705,7 +707,8 @@ fn aggregate(
         .take_while(|d| *d <= end)
         .map(|date| {
             let g = heat.get(&date).unwrap_or(&zero);
-            json!({"date": date, "requests": g.requests, "tokens": g.tokens(), "cost": g.total()})
+            json!({"date": date, "requests": g.requests, "tokens": g.tokens(), "cost": g.total(),
+                   "api_equivalent_cost": g.api_equivalent_cost})
         })
         .collect();
     let status = controller.pricing.status();

@@ -113,6 +113,34 @@ module.exports = suite('m770', [
     assert.equal(await b.locator('[data-row-error]').count(), 0, 'a new action clears the old error');
     await noOverflow(t); await t.shot(`m770-actions-${t.vpName}.png`);
   }},
+  {name: 'm770 fallback and prune (OP-15, OP-16, OP-6): without the overlay only Home resets; Prune caches confirms and posts; the copy does not promise a restore', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
+    const P = t.data.projectId, posts = [];
+    await mockList(t, WS(P));
+    await fake(t.page).route(['POST /api/workstations/{project}/{agent}/prune', 'POST /api/workstations/{project}/{agent}/snapshot'], r => {
+      const u = new URL(r.request().url()); posts.push(u.pathname);
+      return u.pathname.endsWith('/snapshot') ? json(r, {id: 'ws-m770-snap'}) : json(r, {});
+    }, {url: /\/api\/workstations\/[^/?]+\/[^/?]+\/(prune|snapshot)$/});
+    await openView(t);
+    const tc = card(t, 'tester'), sel = tc.getByLabel('Part to reset');
+    assert.equal(await sel.inputValue(), 'home', 'the fallback workstation defaults to Home');
+    assert.deepEqual(await sel.locator('option').evaluateAll(es => es.map(e => [e.value, e.disabled])), [['overlay', true], ['home', false], ['all', true]]);
+    await tc.getByRole('button', {name: 'Reset home'}).waitFor();
+    assert.equal(await card(t, 'builder').getByLabel('Part to reset').inputValue(), 'overlay');
+    assert.match(await tc.locator('[data-quota-warning]').innerText(), /Prune caches/);
+    // The copy says what a snapshot is and that the page cannot restore one.
+    const lost = await tc.locator('[data-ws-lost]').innerText();
+    assert.doesNotMatch(lost, /take a snapshot first/); assert.match(lost, /cannot list or restore snapshots/);
+    // Prune: two steps.
+    await tc.getByRole('button', {name: 'Prune caches'}).click();
+    assert.equal(posts.length, 0, 'the first press must only arm the prune');
+    await tc.getByRole('button', {name: 'Confirm prune caches'}).click();
+    await tc.locator('[data-ws-done]').waitFor();
+    assert.deepEqual(posts, [`/api/workstations/${P}/tester/prune`]);
+    assert.match(await tc.locator('[data-ws-done]').innerText(), /Caches of tester removed/);
+    await tc.getByRole('button', {name: 'Take snapshot'}).click(); await tc.locator('[data-ws-snapshot]').waitFor();
+    assert.match(await tc.locator('[data-ws-snapshot]').innerText(), /ws-m770-snap[\s\S]*workstation-snapshots\/ws-m770-snap\.tar/);
+    await noOverflow(t); await t.shot(`m770-prune-${t.vpName}.png`);
+  }},
   {name: 'm770 viewer: reset and snapshot are disabled with the role reason, the list still reads', needs: ['project'], noWaitRows: true, fn: async t => {
     await fake(t.page).route(['GET /api/auth/state'], r => json(r, VIEWER));
     await mockList(t, WS(t.data.projectId));
@@ -122,7 +150,8 @@ module.exports = suite('m770', [
     assert.ok(await b.getByRole('button', {name: 'Reset overlay'}).isDisabled());
     assert.ok(await b.getByRole('button', {name: 'Take snapshot'}).isDisabled());
     assert.ok(await b.getByLabel('Part to reset').isDisabled());
-    assert.deepEqual(await b.locator('[data-role-need]').evaluateAll(es => es.map(e => e.dataset.roleNeed)), ['admin', 'admin']);
+    assert.deepEqual(await b.locator('[data-role-need]').evaluateAll(es => es.map(e => e.dataset.roleNeed)), ['admin', 'admin', 'admin']);
+    assert.ok(await b.getByRole('button', {name: 'Prune caches'}).isDisabled());
     await b.getByRole('button', {name: 'About why reset is disabled'}).waitFor();
     assert.match(await b.locator('[data-role-need]').first().textContent(), /Needs the admin role/);
     assert.equal(await t.page.locator('[data-workstation]').count(), 3);

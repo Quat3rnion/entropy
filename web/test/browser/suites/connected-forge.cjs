@@ -121,7 +121,7 @@ module.exports = suite('connected-forge', [
       await fake.route(credOps, r => { calls++; return json(r, {error: 'forbidden'}, 403); });
       await t.open({view: 'gitlab'});
       const panel = t.page.getByRole('region', {name: names.forgejo});
-      await panel.getByText(mode === 'no hints' ? /does not grant token management/ : /Only a signed-in administrator/).waitFor();
+      await panel.getByText(mode === 'no hints' ? /does not grant token management/ : mode === 'anonymous' ? /Sign-in is off on this controller/ : /Only a signed-in administrator/).waitFor();
       assert.equal(await panel.getByRole('button', {name: 'Add token'}).count(), 0);
       assert.equal(await panel.locator('input[type=password]').count(), 0);
       assert.equal(calls, 0);

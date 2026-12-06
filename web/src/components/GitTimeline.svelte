@@ -10,7 +10,7 @@
   import {ui} from '../lib/store.svelte.js';
   import {api} from '../lib/api.js';
   import {relTime, clock} from '../lib/format.js';
-  import {gitQuery, rawSafe, pathSafe, layoutGraph, cursorExact, mergeCommits, refTone, refLabel, refKind, branchOptions, groupBranches, LIMITS, MAX_LIMIT, FIRST_PARENT_NOTE} from '../lib/git.js';
+  import {gitQuery, rawSafe, pathSafe, layoutGraph, cursorExact, mergeCommits, refTone, refLabel, refKind, branchOptions, groupBranches, commitStat, LIMITS, MAX_LIMIT, FIRST_PARENT_NOTE} from '../lib/git.js';
   let {project} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   let firstParent = $state(true), branch = $state(''), limit = $state(40), commits = $state(null), graph = $state([]), hasMore = $state(false), head = $state(''), err = $state(''), loading = $state(false);
@@ -38,20 +38,21 @@
   $effect(() => { void [firstParent, branch, limit]; sel = null; untrack(() => load()); });
   $effect(() => { untrack(loadBranches); });
   async function openHistory(path) {
-    if (!pathSafe(path)) return; history = path; hist = null; histErr = ''; const my = ++htoken;
+    if (!pathSafe(path)) return; history = path; hist = null; sel = null; histErr = ''; const my = ++htoken;
     try { const r = await api('/git/file_history' + gitQuery({project, path, limit: 50}), {timeout: 20000}); if (my === htoken) hist = Array.isArray(r) ? r : []; } catch (e) { if (my === htoken) histErr = e.message; }
   }
   const closeHistory = () => { history = ''; hist = null; };
   const capReached = $derived(!exact && commits && commits.length >= MAX_LIMIT && hasMore);
 </script>
 
-{#snippet row(c, g)}
+{#snippet row(c, g, inHistory = false)}
+  {@const st = commitStat(c, {history: inHistory})}
   <li class="git-row" class:sel={sel?.sha === c.sha} data-commit={c.short_sha}>
     {#if g}<GitGraphCell row={g} lanes={lay.lanes} clipped={lay.clipped} />{/if}
     <button class="git-open" aria-pressed={sel?.sha === c.sha} onclick={() => (sel = sel?.sha === c.sha ? null : c)}>
       <span class="git-line"><code class="git-sha">{c.short_sha}</code><span class="fr-title">{c.subject}</span></span>
       <span class="fr-meta"><span>{c.author}</span><time datetime={c.at} title={clock(c.at)}>{relTime(c.at, ui.now)}</time>
-        {#if c.files_changed}<span data-stat>{c.files_changed} {c.files_changed === 1 ? 'file' : 'files'} <span class="git-ins">+{c.insertions}</span> <span class="git-del">-{c.deletions}</span></span>{/if}
+        {#if c.files_changed}<span data-stat data-lines={st.known ? 'counted' : 'unknown'}>{c.files_changed} {c.files_changed === 1 ? 'file' : 'files'} {#if st.known}<span class="git-ins">+{st.ins}</span> <span class="git-del">-{st.del}</span>{:else}<span class="faint">lines not counted</span>{/if}</span>{/if}
         {#each c.refs ?? [] as r (r.kind + r.name)}<span class="badge wrap" data-tone={refTone(refKind(r, localNames))} data-ref={refKind(r, localNames)}><span class="shape" aria-hidden="true"></span>{refLabel(r)}</span>{/each}</span>
     </button>
   </li>
@@ -72,11 +73,11 @@
       {#if history}
         <header><h2 id="gt-h-{uid}">History of <code class="wrap-any" data-history-path>{history}</code></h2><button class="btn small" onclick={closeHistory} data-history-back>Back to the timeline</button></header>
         <div class="body">
-          <p class="hint xs">Newest first.<InfoNote topic="file history">Commits that changed this file, newest first, following renames. The controller does not count lines per file here.</InfoNote></p>
+          <p class="hint xs">Newest first.<InfoNote topic="file history">Commits that changed this file, newest first, following renames. When the controller does not count the lines of a commit, the row says so.</InfoNote></p>
           {#if histErr}<p class="note bad" role="alert" data-history-error>The file history could not be read: {histErr}</p>
           {:else if !hist}<p class="hint">Reading the file history...</p>
           {:else if !hist.length}<p class="hint" data-history-empty>No commit changed this path.</p>
-          {:else}<ul class="git-list" aria-label="Commits that changed {history}" data-history>{#each hist as c (c.sha)}{@render row(c, null)}{/each}</ul>{/if}
+          {:else}<ul class="git-list" aria-label="Commits that changed {history}" data-history>{#each hist as c (c.sha)}{@render row(c, null, true)}{/each}</ul>{/if}
         </div>
       {:else}
         <header><h2 id="gt-h-{uid}">Commits {#if commits}<span class="count" data-commit-count>{commits.length}</span>{/if}</h2><span class="faint xs">{branch || head || 'current branch'}{firstParent ? ', first parent' : ', all branches'}</span></header>

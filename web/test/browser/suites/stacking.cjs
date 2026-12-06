@@ -131,7 +131,7 @@ module.exports = suite('stacking', [
     await fake(t.page).route(['GET /api/usage'], r => json(r, {records: 3, input_tokens: 1000, output_tokens: 200, cache_read_tokens: 3000, cache_write_tokens: 0, cost: null, api_equivalent_cost: null, latency_ms: 10}));
     for (const u of ['transcript', 'injections']) await fake(t.page).route(['GET /api/sessions/{session}/injections', 'GET /api/sessions/{session}/transcript'], r => json(r, []), {url: `**/api/sessions/ses-mock-1/${u}`});
     await t.open({view: 'sessions'});
-    await t.combo('Session').click(); await t.page.locator('ul[role=listbox] > li').first().click(); await t.page.locator('.ring').first().waitFor(); await t.page.waitForFunction(() => document.querySelector('.ring b')?.textContent !== 'n/a', null, {timeout: 8000});
+    await t.page.locator('[data-session-row="ses-mock-1"] .rowbtn').click(); await t.page.locator('.ring').first().waitFor(); await t.page.waitForFunction(() => document.querySelector('.ring b')?.textContent !== 'n/a', null, {timeout: 8000});
     const r = await t.page.evaluate(() => { const ring = document.querySelector('.ring'), b = ring.querySelector('b'), rr = ring.getBoundingClientRect(), br = b.getBoundingClientRect();
       const top = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2); return {inside: br.left >= rr.left && br.right <= rr.right, hit: top === b || ring.contains(top), text: b.textContent}; });
     assert.ok(r.inside && r.hit, JSON.stringify(r)); assert.equal(r.text, '75%');

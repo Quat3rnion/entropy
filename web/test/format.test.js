@@ -103,5 +103,5 @@ test('output speed: the controller value wins; null is unknown; a missing field 
 test('usage tiles lead with speed and keep unknown values unknown', () => {
   const tiles = usageTiles({input_tokens: 1, output_tokens: 2, cache_read_tokens: 3, cache_write_tokens: 4, cost: null, latency_ms: 5, records: 1, output_tokens_per_second: null});
   assert.deepEqual(tiles.map(x => x.key), ['speed', 'output', 'input', 'cache', 'cost', 'latency']); assert.deepEqual([tiles[0].value, tiles[0].unit, tiles[0].tone], ['unknown', '', 'unknown']); assert.equal(tiles[4].value, 'not reported'); assert.equal(tiles[3].value, '3 / 4');
-  const k = usageTiles({input_tokens: 1, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, cost: 0.5, latency_ms: 2000, records: 1, output_tokens_per_second: 1}); assert.deepEqual([k[0].value, k[0].unit, k[4].value], ['1.0', 'tok/s', '0.5000']); assert.deepEqual(usageTiles(null), []);
+  const k = usageTiles({input_tokens: 1, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, cost: 0.5, latency_ms: 2000, records: 1, output_tokens_per_second: 1}); assert.deepEqual([k[0].value, k[0].unit, k[4].value], ['1.0', 'tok/s', '$0.50']); assert.deepEqual(usageTiles(null), []);
 });

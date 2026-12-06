@@ -31,15 +31,15 @@ function fixture(pid, pname) {
     const requests = empty ? 0 : 5 + (i * 3) % 11, errors = !empty && i % 9 === 0 ? 1 : 0;
     const allUnpriced = i === unpricedDay, unpriced = empty ? 0 : allUnpriced ? requests : i % 4 === 0 ? 2 : 0;
     const cost = empty ? 0 : allUnpriced ? null : +(requests * 0.031).toFixed(4);
-    const p = {t: iso(t), requests, errors, input: requests * 1200, output: requests * 400, reasoning: requests * 50, cache_read: requests * 3000, cache_write: requests * 200, cost, unpriced};
+    const p = {t: iso(t), requests, errors, input: requests * 1200, output: requests * 400, reasoning: requests * 50, cache_read: requests * 3000, cache_write: requests * 200, cost, unpriced, api_equivalent_cost: null};
     series.push(p);
     for (const k of Object.keys(tot)) if (k !== 'unpriced' && k !== 'cost') tot[k] += p[k];
     tot.unpriced += unpriced; tot.cost += cost ?? 0;
-    if (requests) heatmap.push({date: ymd(t), requests, tokens: p.input + p.output + p.cache_read + p.cache_write, cost});
+    if (requests) heatmap.push({date: ymd(t), requests, tokens: p.input + p.output + p.cache_read + p.cache_write, cost, api_equivalent_cost: null});
     const tk = p.input + p.output + p.cache_read + p.cache_write;
-    byModel.s.push({t: p.t, cost: cost === null ? null : +(cost * 0.7).toFixed(4), tokens: Math.round(tk * 0.6)});
-    byModel.q.push({t: p.t, cost: cost === null ? null : +(cost * 0.3).toFixed(4), tokens: Math.round(tk * 0.3)});
-    byModel.h.push({t: p.t, cost: null, tokens: Math.round(tk * 0.1)});
+    byModel.s.push({t: p.t, cost: cost === null ? null : +(cost * 0.7).toFixed(4), tokens: Math.round(tk * 0.6), api_equivalent_cost: null});
+    byModel.q.push({t: p.t, cost: cost === null ? null : +(cost * 0.3).toFixed(4), tokens: Math.round(tk * 0.3), api_equivalent_cost: null});
+    byModel.h.push({t: p.t, cost: null, tokens: Math.round(tk * 0.1), api_equivalent_cost: null});
   }
   const total = +tot.cost.toFixed(4);
   return {
@@ -59,9 +59,9 @@ function fixture(pid, pname) {
         cost: {input: null, output: null, cache_read: null, cache_write: null, reasoning: null, total: null}, priced: false, price_source: 'unknown', avg_latency_ms: null, avg_ttft_ms: null, output_tps: null}
     ].map(row => ({...row, api_equivalent_cost: null})),
     by_provider: [{provider_id: 'anthropic', name: 'Anthropic', requests: 140, tokens: 600000, cost: +(total * 0.7).toFixed(4), priced_share: 1}, {provider_id: 'openrouter', name: 'OpenRouter', requests: 70, tokens: 300000, cost: +(total * 0.3).toFixed(4), priced_share: 1}, {provider_id: 'halogen', name: 'Halogen', requests: tot.unpriced, tokens: 90000, cost: null, priced_share: 0}].map(row => ({...row, api_equivalent_cost: null})),
-    by_project: [{project_id: pid, name: pname, requests: 150, tokens: 700000, cost: +(total * 0.8).toFixed(4), cards: 6, sessions: 9}, {project_id: INFRA.id, name: INFRA.name, requests: 60, tokens: 220000, cost: +(total * 0.2).toFixed(4), cards: 3, sessions: 4}, {project_id: null, name: null, requests: 24, tokens: 70000, cost: null, cards: 0, sessions: 1}],
-    by_kind: [{kind: 'chat', requests: 120, tokens: 500000, cost: +(total * 0.5).toFixed(4)}, {kind: 'card', requests: 100, tokens: 450000, cost: +(total * 0.45).toFixed(4)}, {kind: 'schedule', requests: 14, tokens: 40000, cost: null}],
-    by_agent: [{agent: 'orchestrator', requests: 120, tokens: 500000, cost: +(total * 0.5).toFixed(4)}, {agent: 'reviewer', requests: 114, tokens: 490000, cost: +(total * 0.5).toFixed(4)}],
+    by_project: [{project_id: pid, name: pname, requests: 150, tokens: 700000, cost: +(total * 0.8).toFixed(4), cards: 6, sessions: 9}, {project_id: INFRA.id, name: INFRA.name, requests: 60, tokens: 220000, cost: +(total * 0.2).toFixed(4), cards: 3, sessions: 4}, {project_id: null, name: null, requests: 24, tokens: 70000, cost: null, cards: 0, sessions: 1}].map(row => ({...row, api_equivalent_cost: null})),
+    by_kind: [{kind: 'chat', requests: 120, tokens: 500000, cost: +(total * 0.5).toFixed(4)}, {kind: 'card', requests: 100, tokens: 450000, cost: +(total * 0.45).toFixed(4)}, {kind: 'schedule', requests: 14, tokens: 40000, cost: null}].map(row => ({...row, api_equivalent_cost: null})),
+    by_agent: [{agent: 'orchestrator', requests: 120, tokens: 500000, cost: +(total * 0.5).toFixed(4)}, {agent: 'reviewer', requests: 114, tokens: 490000, cost: +(total * 0.5).toFixed(4)}].map(row => ({...row, api_equivalent_cost: null})),
     tools: [{tool: 'read', calls: 220, errors: 1}, {tool: 'shell', calls: 140, errors: 6}, {tool: 'edit', calls: 52, errors: 0}],
     heatmap, pricing: {source: 'models.dev', fetched_at: iso(Date.now() - 3600e3), last_error: null, models_known: 2143}
   };
@@ -102,18 +102,23 @@ const tile = (t, k) => t.page.locator(`[data-tile=${k}]`);
 
 module.exports = suite('m733', [
   {name: 'm733 subscription usage shows an API-equivalent estimate separately from cost', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = mock(t), {totals, by_model, by_provider} = st.fx;
+    const st = mock(t), {totals, by_model, by_provider, by_project, by_kind, by_agent, series, series_by_model, heatmap} = st.fx;
     totals.api_equivalent_cost = 4.5;
     Object.assign(by_model[2], {provider_id: 'codex', provider_name: 'Codex', model_id: 'gpt-5.4', label: 'GPT-5.4', api_equivalent_cost: 4.5});
     Object.assign(by_provider[2], {provider_id: 'codex', name: 'Codex', api_equivalent_cost: 4.5});
     by_model.push({...by_model[2], model_id: 'free-override', label: 'Free override', api_equivalent_cost: 0});
+    for (const row of [by_project[0], by_kind[0], by_agent[0]]) Object.assign(row, {api_equivalent_cost: 4.5, cost: null});
+    const i = series.findIndex(row => row.requests && row.cost === null), date = ymd(Date.parse(series[i].t));
+    series[i].api_equivalent_cost = 4.5;
+    series_by_model[2].points[i].api_equivalent_cost = 4.5;
+    heatmap.find(row => row.date === date).api_equivalent_cost = 4.5;
     await open(t); await ready(t);
     const cost = tile(t, 'cost');
     const estimate = /API-equivalent estimate[\s:]*\$4\.50\s*\(not charged\)/i;
     assert.match(await cost.innerText(), estimate);
     assert.equal(await cost.locator('[data-value]').innerText(), `$${totals.cost.total.toFixed(2)}`);
     assert.match(await cost.locator('[data-unpriced]').innerText(), /unpriced requests not included/);
-    for (const [table, id] of [['model', 'codex/gpt-5.4'], ['provider', 'codex']]) {
+    for (const [table, id] of [['model', 'codex/gpt-5.4'], ['provider', 'codex'], ['project', t.data.projectId], ['kind', 'chat'], ['agent', 'orchestrator']]) {
       const cell = t.page.locator(`[data-stats-table="${table}"] [data-row="${id}"] td[data-label="Cost"]`);
       const text = await cell.innerText();
       assert.match(text, /unknown/); assert.match(text, estimate);
@@ -122,6 +127,24 @@ module.exports = suite('m733', [
     assert.match(await models.locator('[data-row="codex/free-override"]').innerText(), /API-equivalent estimate[\s:]*\$0\.00/i);
     assert.doesNotMatch(await models.locator('[data-row="anthropic/claude-sonnet-4-5"]').innerText(), /API-equivalent/i);
     assert.doesNotMatch(await t.page.locator('[data-stats-table="provider"] [data-row="anthropic"]').innerText(), /API-equivalent/i);
+    await t.page.locator('[data-usage-mode]').getByRole('button', {name: 'Cost'}).click();
+    for (const id of ['usage', 'bymodel']) {
+      const chart = t.page.locator(`[data-stats-chart="${id}"]`), plot = chart.locator('[data-chart-plot]');
+      await plot.press('Home');
+      for (let n = 0; n < i; n++) await plot.press('ArrowRight');
+      assert.match(await chart.locator('[data-chart-tip]').innerText(), estimate);
+      await chart.locator('[data-chart-table] summary').click();
+      const cell = chart.locator('[data-chart-table] tbody tr').nth(i).locator(id === 'usage' ? '[data-label="Known cost"]' : '[data-label="other"]');
+      const text = await cell.innerText();
+      assert.match(text, /unknown/); assert.match(text, estimate);
+    }
+    const hm = t.page.locator('[data-heatmap]');
+    const day = hm.locator(`[data-date="${date}"]`);
+    await day.focus();
+    assert.match(await day.getAttribute('aria-label'), estimate);
+    assert.match(await hm.locator('[data-heatmap-tip]').innerText(), estimate);
+    await hm.locator('[data-chart-table] summary').click();
+    assert.match(await hm.locator('[data-chart-table] tbody').innerText(), estimate);
     await cost.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`estimate-stats-${t.vpName}.png`);
   }},
   {name: 'm733 provider capability spend appears separately from models', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
@@ -311,6 +334,35 @@ module.exports = suite('m733', [
     mode = 200; await e.getByRole('button', {name: 'Retry'}).click(); await t.page.locator('[data-stats-empty]').waitFor();
     assert.match(await t.page.locator('[data-stats-models]').innerText(), /No model was used/);
     await t.shot('m733-states-desktop.png');
+  }},
+  {name: 'm733 ops fixes: even y-axis steps (OP-8), a By phase table (OP-23), a sideways-scroll cue (OP-9) and calendar cells that fill the panel (OP-11)', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = mock(t); st.fx.by_phase = [{phase: 'planner', requests: 40, tokens: 90000, cost: 0.42}, {phase: 'editor', requests: 60, tokens: 150000, cost: null}];
+    await open(t); await ready(t);
+    for (const mode of ['Tokens', 'Cost']) {
+      await t.page.locator('[data-usage-mode]').getByRole('button', {name: mode}).click();
+      const ax = await t.page.locator('[data-stats-chart=usage] svg text.oui-axis[text-anchor=end]').allTextContents();
+      assert.equal(new Set(ax).size, ax.length, `${mode} axis repeats a label: ${ax.join(', ')}`); assert.ok(ax.length >= 3, ax.join(', '));
+    }
+    const ph = t.page.locator('[data-stats-group=phase]'); await ph.waitFor();
+    const phText = await ph.innerText(); assert.match(phText, /By phase/); assert.match(phText, /planner/); assert.match(phText, /editor/);
+    const cell = Number(await t.page.locator('.hm-grid').getAttribute('data-cell'));
+    if (t.vp.width >= 1024) assert.ok(cell > 12, `the calendar keeps 12px cells in a wide panel: ${cell}`);
+    const hm = await t.page.locator('.hm-scroll').evaluate(e => ({sw: e.scrollWidth, cw: e.clientWidth})); if (t.vp.width >= 1024) assert.ok(hm.sw <= hm.cw + 1, 'the calendar scrolls in a wide panel');
+    const bm = t.page.locator('[data-stats-models]');
+    const wide = await bm.locator('.table-wrap').evaluate(e => e.scrollWidth > e.clientWidth + 2);
+    assert.equal(await bm.locator('[data-scroll-cue]').count(), wide ? 1 : 0, 'the scroll cue does not follow the table width');
+    if (wide) { await bm.locator('.table-wrap').evaluate(e => { e.scrollLeft = e.scrollWidth; e.dispatchEvent(new Event('scroll')); }); await t.page.waitForFunction(() => !document.querySelector('[data-stats-models] [data-scroll-cue]')); }
+    await noOverflow(t); await t.page.locator('[data-stats-heatmap]').scrollIntoViewIfNeeded(); await t.shot(`m733-opsfix-${t.vpName}.png`);
+  }},
+  {name: 'm733 empty range: no chart axis, one line (OP-8); filters stay aligned when a filter shows a hint (OP-10)', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const fx = fixture('x', 'x');
+    fake(t.page).route(['GET /api/stats'], r => json(r, {...fx, series: fx.series.map(s => ({...s, requests: 0, errors: 0, input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0, cost: 0, unpriced: 0})), series_by_model: [], totals: {...fx.totals, requests: 0, unpriced_requests: 0}, by_model: [], by_project: [], by_provider: [], by_kind: [], by_agent: [], tools: [], heatmap: []}));
+    fake(t.page).route(['GET /api/pricing'], r => json(r, {error: 'not found'}, 404)); fake(t.page).route(['GET /api/providers'], r => json(r, []));
+    await open(t); await ready(t);
+    const u = t.page.locator('[data-stats-usage]'); await u.locator('[data-usage-empty]').waitFor();
+    assert.equal(await u.locator('[data-stats-chart]').count(), 0);
+    const tops = await t.page.locator('.st-fgrid').evaluate(g => [...g.querySelectorAll('input[role=combobox]')].map(i => Math.round(i.getBoundingClientRect().top)));
+    assert.equal(tops.length, 3); assert.ok(Math.max(...tops) - Math.min(...tops) <= 1, `filter inputs are not aligned: ${tops}`);
   }},
   {name: 'm733 live read-only: the Stats view shows the controller answer for /api/stats honestly (data, or the 404 state)', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const res = await fetch(t.BASE + 'api/stats?range=all&project=all'); await open(t);

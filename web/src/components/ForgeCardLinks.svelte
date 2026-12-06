@@ -102,7 +102,7 @@
   <RoleNeed need={restricted} what="Change forge links" />
   {#if setErr}<p class="note bad" role="alert" data-card-settings-error>The forge settings could not be read: {setErr}</p>
   {:else if !settings && !github}<p class="hint">Reading the forge settings...</p>
-  {:else if !repo}<p class="hint" data-card-no-gitlab>No GitLab project is saved for this project. Set it up on the <button class="link" onclick={() => (ui.view = 'gitlab')}>GitLab page</button>.</p>
+  {:else if !repo}<p class="hint" data-card-no-gitlab>No GitLab project is saved for this project. Set it up on the <button class="link" onclick={() => (ui.view = 'gitlab')}>Forge page</button>.</p>
   {:else}
     <div class="field"><span id="fck-{uid}">Kind</span><div class="seg" role="group" aria-labelledby="fck-{uid}">{#each KINDS as k (k.value)}<button type="button" aria-pressed={kind === k.value} onclick={() => (kind = k.value)}>{github && k.value === 'merge_request' ? 'Pull request' : k.label}</button>{/each}</div></div>
     <Combo label="{github ? '' : 'Open '}{kind === 'merge_request' ? (github ? 'pull request' : 'merge request') : 'issue'}" bind:value={pick} {options} loading={items === null && !itemsErr} error={itemsErr}

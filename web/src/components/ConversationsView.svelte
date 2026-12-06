@@ -41,9 +41,10 @@
   const canCompose = $derived(!sendNeed && !reviewerSession);
   const scopeQ = $derived({project: proj, ...(card ? {card} : {}), ...(session ? {session} : {})});
 
-  async function load() {
+  // quiet: a background poll. It keeps the Refresh button and aria-busy still, and keeps the last good list when the read fails.
+  async function load({quiet = false} = {}) {
     const p = proj; if (!p) return;
-    const t = ++token; loading = true;
+    const t = ++token; if (!quiet) loading = true;
     try {
       let list;
       try { list = mapThreads(await api(threadsPath(scopeQ))); grouped = false; flat = null; }
@@ -55,20 +56,32 @@
       if (t !== token) return;
       threads = list; tErr = ''; tAbsent = false;
     } catch (e) {
-      if (t !== token) return;
+      if (t !== token || quiet) return;
       if (e.status === 404) { tAbsent = true; tErr = ''; threads = null; } else { tErr = e.message; }
     } finally { if (t === token) loading = false; }
   }
-  async function loadThread(id = root) {
+  async function loadThread(id = root, {quiet = false} = {}) {
     if (id === null || !proj) return;
     const t = ++mToken; mErr = '';
     try {
       const rows = grouped && flat ? flat.filter(m => rootOf(m.id, new Map(flat.map(x => [x.id, x]))) === id) : mapMessages(await api(messagesPath({...scopeQ, thread: id})));
       if (t !== mToken) return;
       msgs = rows;
-      if (focusId !== null) { await tick(); const el = document.querySelector(`[data-conversations="${pfx}"] [data-msg-id="${focusId}"]`); if (el) { el.scrollIntoView({block: 'center'}); el.focus({preventScroll: true}); } }
-    } catch (e) { if (t === mToken) { mErr = e.message; msgs = msgs ?? null; } }
+      if (focusId !== null && !quiet) { await tick(); const el = document.querySelector(`[data-conversations="${pfx}"] [data-msg-id="${focusId}"]`); if (el) { el.scrollIntoView({block: 'center'}); el.focus({preventScroll: true}); } }
+    } catch (e) { if (t === mToken && !quiet) { mErr = e.message; msgs = msgs ?? null; } }
   }
+  // New messages and unread counts arrive without a press on Refresh: read the threads (and the open thread) every 3 seconds, like the
+  // session transcript. A hidden tab, a missing endpoint or a send in progress skips the read.
+  const POLL_MS = 3000;
+  $effect(() => {
+    if (!proj) return;
+    const id = setInterval(() => {
+      if (document.hidden || tAbsent || ui.busy || loading) return;
+      load({quiet: true});
+      if (root !== null && msgs !== null && mode !== 'new') loadThread(root, {quiet: true});
+    }, POLL_MS);
+    return () => clearInterval(id);
+  });
   function pick(t) { root = t.rootId; msgs = null; focusId = null; mode = ''; replyTo = null; sendErr = ''; sentNote = ''; loadThread(t.rootId); }
 
   // Agents of this project, for the recipient and participant selects.
@@ -155,7 +168,7 @@
         {#if tAbsent}<p class="note warn" role="status" style="margin:var(--s-3)" data-cv-absent>This controller has no messages endpoint (HTTP 404). Update the controller to read conversations here.</p>
         {:else if tErr}<div class="note bad" role="alert" style="margin:var(--s-3)" data-cv-error><p>Could not read the threads: {tErr}</p><button type="button" class="btn small" onclick={load}>Retry</button></div>
         {:else if threads === null}<p class="hint" role="status" style="padding:var(--s-4)">Loading threads…</p>
-        {:else if !threads.length}<div class="empty left" style="padding:var(--s-4)" data-cv-empty><h3>No conversations</h3><p>No agent has sent a message in this {scope} yet.{#if canCompose} Press New message to write to an agent.{/if}</p></div>
+        {:else if !threads.length}<div class="empty left" style="padding:var(--s-4)" data-cv-empty><h3>No conversations</h3><p>No agent has sent a message in this {scope} yet.{#if canCompose}{' '}Press New message to write to an agent.{/if}</p></div>
         {:else if !shown.length}<div class="empty left" style="padding:var(--s-4)" data-cv-nomatch><h3>No thread matches</h3><p>Clear the channel or participant, or turn off Unread only.</p></div>
         {:else}
           {#if grouped}<p class="hint xs" style="padding:var(--s-2) var(--s-3) 0" data-cv-grouped>This controller has no thread endpoint; threads are grouped here from the message list.</p>{/if}
@@ -166,7 +179,7 @@
                   <span class="grow cv-t-main">
                     <span class="title cv-subj" data-thread-subject>{t.subject ? redactText(t.subject) : `Thread #${t.rootId}`}</span>
                     <span class="badges cv-parts">{#if t.channel}<span class="badge plain wrap" data-thread-channel>#{t.channel}</span>{/if}{#each t.participants as p (p)}<span class="badge plain wrap" data-participant>{p}</span>{/each}</span>
-                    <span class="faint xs cv-meta">{t.count === null ? 'count unknown' : `${t.count} ${t.count === 1 ? 'message' : 'messages'}`}{#if t.lastAt} · <time datetime={t.lastAt} title={clock(t.lastAt)}>{relTime(t.lastAt, ui.now)}</time>{/if}</span>
+                    <span class="faint xs cv-meta">{t.count === null ? 'count unknown' : `${t.count} ${t.count === 1 ? 'message' : 'messages'}`}{#if t.lastAt}{' '}· <time datetime={t.lastAt} title={clock(t.lastAt)}>{relTime(t.lastAt, ui.now)}</time>{/if}</span>
                   </span>
                   {#if t.unread}<span class="badge" data-tone="accent" data-unread={t.unread}><span class="shape" aria-hidden="true"></span>{t.unread} unread</span>{/if}
                 </button>
@@ -212,3 +225,9 @@
   </div>
   {/if}
 </div>
+
+<style>
+  /* The channel select can show a hint under it; keep the filters aligned at their labels. */
+  .cv-filters { align-items: start; }
+  .cv-filters .cv-unread { align-self: center; }
+</style>

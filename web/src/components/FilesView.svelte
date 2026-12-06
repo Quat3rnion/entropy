@@ -56,6 +56,7 @@
     else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(cur.entry); }
   }
   const lines = text => String(text ?? '').split('\n');
+  const SPECIAL = 'This name has a space or a special character. A controller that does not decode the path cannot open it. Update the controller, or open the file on the controller host.';
 </script>
 
 {#if !ui.project}
@@ -92,7 +93,6 @@
                   <span class="truncate grow" title={e.path}>{e.name}</span>
                   {#if e.kind === 'symlink'}<span class="badge plain xs">link</span>{/if}
                   {#if e.kind !== 'directory'}<span class="faint xs nowrap">{humanSize(e.size)}</span>{/if}
-                  {#if unsafePath(e.path)}<span class="badge warn xs" title="The controller does not decode spaces or special characters in paths, so this entry may not open">special name</span>{/if}
                 </div></li>
               {:else}
                 <li role="none" class="t-ph" style="padding-left: calc(var(--s-2) + {r.depth} * 16px + 22px)"><span class={r.placeholder === 'error' ? 'bad-t' : 'faint'}>{r.placeholder === 'loading' ? 'Loading...' : r.placeholder === 'error' ? `Could not list: ${r.message}` : 'Empty directory'}</span></li>
@@ -110,12 +110,13 @@
         {:else if selEntry?.kind === 'directory'}
           {@const d = dirs[selected]}
           <p class="muted">{d?.loading ? 'Loading...' : d?.error ? '' : `${(d?.entries ?? []).length} ${(d?.entries ?? []).length === 1 ? 'entry' : 'entries'}`}</p>
-          {#if d?.error}<p class="note bad" role="alert">Could not list {selected}: {d.error}</p>{/if}
+          {#if d?.error}<p class="note bad" role="alert">Could not list {selected}: {d.error}</p>
+            {#if unsafePath(selected)}<p class="hint" data-special-name>{SPECIAL}</p>{/if}{/if}
           <ul class="plain">{#each d?.entries ?? [] as e (e.path)}<li class="ev"><button class="link" onclick={() => choose(e)}>{e.name}{e.kind === 'directory' ? '/' : ''}</button><span class="faint xs">{e.kind === 'directory' ? '' : humanSize(e.size)}</span>{#if e.modified}<span class="faint xs">{relTime(e.modified, ui.now)}</span>{/if}</li>{/each}</ul>
         {:else if !preview || preview.loading}<p class="hint">Loading preview...</p>
         {:else if preview.error}
           <p class="note bad" role="alert">Could not read {preview.path}: {preview.error}</p>
-          {#if unsafePath(preview.path)}<p class="hint">This name has a space or special character. The controller reads the query string without decoding it, so such names cannot be opened through the API.</p>{/if}
+          {#if unsafePath(preview.path)}<p class="hint" data-special-name>{SPECIAL}</p>{/if}
           {#if selEntry?.kind === 'symlink'}<p class="hint">This entry is a symbolic link. The controller only reads regular files inside the project directory.</p>{/if}
         {:else}
           {@const text = redactText(preview.data.text)}

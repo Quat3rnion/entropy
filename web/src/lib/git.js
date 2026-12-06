@@ -95,11 +95,26 @@ export const cursorExact = ({firstParent, branch}) => !!firstParent && !branch;
 export function mergeCommits(old, next) { const seen = new Set((old ?? []).map(c => c.sha)); return [...(old ?? []), ...(next ?? []).filter(c => !seen.has(c.sha))]; }
 
 // ---- commit detail ----
+// The controller sends null when it did not count lines. Null (or a missing field) is unknown and is never shown as 0.
+const lineCount = v => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+// A file history row from an older controller carries 0/0 placeholders, so in history a 0/0 pair is not a count either.
+export function commitStat(c, {history = false} = {}) {
+  const ins = lineCount(c?.insertions), del = lineCount(c?.deletions);
+  if (ins === null || del === null || (history && ins === 0 && del === 0)) return {known: false, ins: null, del: null};
+  return {known: true, ins, del};
+}
 export function commitView(r) {
   const s = r?.summary ?? {};
-  const files = (Array.isArray(s.files) ? s.files : []).map(f => ({path: String(f.path ?? ''), ins: Number(f.insertions) || 0, del: Number(f.deletions) || 0, binary: !!f.binary}));
-  return {sha: String(s.sha ?? ''), files, truncated: !!s.truncated, patch: typeof r?.patch === 'string' ? r.patch : '', ins: files.reduce((a, f) => a + f.ins, 0), del: files.reduce((a, f) => a + f.del, 0), capped: files.length >= 200};
+  const files = (Array.isArray(s.files) ? s.files : []).map(f => ({path: String(f.path ?? ''), ins: lineCount(f.insertions), del: lineCount(f.deletions), binary: !!f.binary}));
+  const counted = files.filter(f => !f.binary), unknown = counted.some(f => f.ins === null || f.del === null);
+  return {sha: String(s.sha ?? ''), files, truncated: !!s.truncated, patch: typeof r?.patch === 'string' ? r.patch : '',
+    ins: unknown ? null : counted.reduce((a, f) => a + f.ins, 0), del: unknown ? null : counted.reduce((a, f) => a + f.del, 0), capped: files.length >= 200};
 }
+// Files that have lines in the patch. A file row without lines has no Diff target.
+export const patchPaths = patch => new Set(splitPatch(patch).map(f => f.path).filter(Boolean));
+// A file diff longer than this is folded behind a "Show" button, so one big file does not make the page very long.
+export const DIFF_FOLD = 400;
+export const foldDiff = n => n > DIFF_FOLD;
 // Unified diff lines, split per file. Every line is text; the kind only picks a colour.
 export function diffKind(line) {
   if (line.startsWith('diff --git ') || line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ') || /^(new|deleted) file mode|^(old|new) mode|^similarity index|^rename (from|to)|^Binary files /.test(line)) return 'meta';

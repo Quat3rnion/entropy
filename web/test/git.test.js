@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {gitQuery, rawSafe, shaSafe, pathSafe, isNoDirectory, enrolledDirectory, branchNameProblem, statusView, refLabel, refKind, layoutGraph, cursorExact, mergeCommits, commitView, diffKind, splitPatch, groupBranches, cardOfBranch, branchOptions, stashRef, withPositions, indexMismatch, overridePayload, dirtyRefusal} from '../src/lib/git.js';
+import {gitQuery, rawSafe, shaSafe, pathSafe, isNoDirectory, enrolledDirectory, branchNameProblem, statusView, refLabel, refKind, layoutGraph, cursorExact, mergeCommits, commitView, diffKind, splitPatch, groupBranches, cardOfBranch, branchOptions, stashRef, withPositions, indexMismatch, overridePayload, dirtyRefusal, commitStat, patchPaths, DIFF_FOLD, foldDiff} from '../src/lib/git.js';
 
 test('queries go out raw and skip empty values; unsafe values are detected', () => {
   assert.equal(gitQuery({project: 'p', limit: 40, since: '', first_parent: 1, branch: 'feature/x'}), '?project=p&limit=40&first_parent=1&branch=feature/x');
@@ -47,4 +47,27 @@ test('stash refs, override payload and the dirty refusal', () => {
   assert.deepEqual(overridePayload({model: 'm', skills: ['s'], tool_allow: ['read'], revision: 3}, {worktree: true, base: 'dev'}), {model: 'm', provider: null, skills: ['s'], tool_allow: ['read'], credential_scope: null, worktree: true, base_branch: 'dev', revision: 3});
   assert.deepEqual(overridePayload(null, {worktree: false, base: ''}).base_branch, null);
   assert.equal(dirtyRefusal('the worktree has 2 uncommitted file(s); commit or stash them, or pass force'), 2);
+});
+
+// CD-2: the controller sends null when it does not count lines. Null is unknown, never +0 -0.
+test('line counts: null is unknown; numbers are shown; a history row with 0/0 from an older controller is unknown', () => {
+  assert.deepEqual(commitStat({insertions: 3, deletions: 1}), {known: true, ins: 3, del: 1});
+  assert.deepEqual(commitStat({insertions: 0, deletions: 0}), {known: true, ins: 0, del: 0});
+  assert.equal(commitStat({insertions: null, deletions: null}).known, false);
+  assert.equal(commitStat({insertions: 2, deletions: null}).known, false);
+  assert.equal(commitStat({}).known, false);
+  assert.equal(commitStat({insertions: 0, deletions: 0}, {history: true}).known, false);
+  assert.equal(commitStat({insertions: 4, deletions: 0}, {history: true}).known, true);
+});
+test('commit view: a file with null counts is unknown, and the totals are unknown too', () => {
+  const v = commitView({summary: {sha: 'm', files: [{path: 'a.rs', insertions: null, deletions: null, binary: false}, {path: 'b.rs', insertions: 2, deletions: 0, binary: false}]}, patch: ''});
+  assert.equal(v.files[0].ins, null); assert.equal(v.files[0].del, null); assert.equal(v.files[1].ins, 2); assert.equal(v.ins, null); assert.equal(v.del, null);
+  const w = commitView({summary: {sha: 'n', files: [{path: 'b.rs', insertions: 2, deletions: 1, binary: false}, {path: 'i.png', insertions: null, deletions: null, binary: true}]}, patch: ''});
+  assert.equal(w.ins, 2); assert.equal(w.del, 1, 'a binary file has no line count and does not make the totals unknown');
+});
+test('patch paths: the set of files that have patch lines, so a row without lines has no Diff target', () => {
+  assert.deepEqual([...patchPaths('diff --git a/x.rs b/x.rs\n@@ -1 +1 @@\n-a\n+b\n')], ['x.rs']); assert.equal(patchPaths('').size, 0);
+});
+test('fold: a diff longer than the limit is folded', () => {
+  assert.equal(DIFF_FOLD, 400); assert.ok(foldDiff(401)); assert.ok(!foldDiff(400));
 });

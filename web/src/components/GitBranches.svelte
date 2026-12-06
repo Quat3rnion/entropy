@@ -4,10 +4,10 @@
   import {untrack} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Dialog from './Dialog.svelte';
-  import {ui, submit, cardChoices, selectCard} from '../lib/store.svelte.js';
+  import {ui, submit, cardChoices, selectCard, projectRows} from '../lib/store.svelte.js';
   import {api, post} from '../lib/api.js';
   import {relTime, clock, shortId} from '../lib/format.js';
-  import {gitQuery, groupBranches, branchNameProblem, cardOfBranch, DEFAULT_BRANCHES, UNAVAILABLE_NOTE} from '../lib/git.js';
+  import {gitQuery, enrolledDirectory, groupBranches, branchNameProblem, cardOfBranch, DEFAULT_BRANCHES, UNAVAILABLE_NOTE} from '../lib/git.js';
   let {project, status, onchanged} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   let list = $state(null), err = $state(''), name = $state(''), touched = $state(false), formErr = $state(''), rowErr = $state({}), done = $state(''), confirm = $state(null), confirmErr = $state('');
@@ -15,6 +15,10 @@
   const problem = $derived(branchNameProblem(name));
   const exists = $derived((list ?? []).some(b => b.name === name.trim()));
   const card = id => cardChoices().find(c => c.id === id);
+  // The main checkout is the enrolled directory itself. Only a linked worktree in another directory is called a worktree.
+  const mainDir = $derived(enrolledDirectory(projectRows().rows, project) || '');
+  const samePath = (a, b) => !!a && !!b && String(a).replace(/\/+$/, '') === String(b).replace(/\/+$/, '');
+  const linked = b => !!b.worktree && !samePath(b.worktree, mainDir);
   async function load() { try { list = await api('/git/branches' + gitQuery({project})); err = ''; } catch (e) { err = e.message; list = []; } }
   $effect(() => { untrack(load); });
   async function act(action, branch, msg) {
@@ -46,7 +50,7 @@
     <p class="git-last"><span class="fr-title">{b.last_commit_subject || 'no subject'}</span> <span class="faint xs">by {b.last_commit_author || 'unknown'}, <time datetime={b.last_commit_at} title={clock(b.last_commit_at)}>{relTime(b.last_commit_at, ui.now)}</time></span></p>
     <dl class="kv small-kv">
       {#if !remote}<dt>Upstream</dt><dd>{#if b.upstream}<code>{b.upstream}</code> <span class="badge" data-tone={b.ahead || b.behind ? 'info' : 'ok'} data-ab><span class="shape" aria-hidden="true"></span>{b.ahead || b.behind ? `${b.ahead} ahead, ${b.behind} behind` : 'up to date'}</span>{:else}<span class="muted">none</span>{/if}</dd>{/if}
-      {#if b.worktree}<dt>Worktree</dt><dd><code class="wrap-any" data-worktree-path>{b.worktree}</code></dd>{/if}
+      {#if linked(b)}<dt>Worktree</dt><dd><code class="wrap-any" data-worktree-path>{b.worktree}</code></dd>{:else if b.worktree}<dt>Checkout</dt><dd data-main-checkout>Main checkout of this project</dd>{/if}
       {#if cid}<dt>Card</dt><dd>{#if c}<button class="link" onclick={() => openCard(cid)}>{c.title}</button>{:else}<code>{shortId(cid)}</code> <span class="faint xs">not in the loaded card list</span>{/if}</dd>{/if}
     </dl>
     {#if !remote && !b.current}
@@ -101,6 +105,6 @@
     {#if status?.dirty}<p class="note warn" role="status" data-dirty-warn><b>{status.dirty} uncommitted {status.dirty === 1 ? 'file' : 'files'}.</b> They come along to {confirm.name}. If they conflict with it, git refuses the switch and nothing changes. Stash them first to keep them apart.</p>
     {:else}<p class="hint">There are no uncommitted changes.</p>{/if}
     {#if confirmErr}<p class="note bad" role="alert" data-checkout-error><b>Git refused.</b> {confirmErr}</p>{/if}
-    {#snippet foot()}<button class="btn primary" disabled={ui.busy} onclick={checkout} data-checkout-confirm data-autofocus>Switch to {confirm.name}</button><button class="btn" onclick={() => (confirm = null)}>Cancel</button>{/snippet}
+    {#snippet foot()}<button class="btn primary" disabled={ui.busy} onclick={checkout} data-checkout-confirm>Switch to {confirm.name}</button><button class="btn" onclick={() => (confirm = null)} data-autofocus>Cancel</button>{/snippet}
   </Dialog>
 {/if}

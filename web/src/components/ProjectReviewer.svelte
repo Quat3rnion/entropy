@@ -63,6 +63,7 @@
         <Combo label="Reviewer profile" bind:value={selection} {options} disabled={locked} placeholder="Search reviewer profiles"
           empty="No active specialist profile has a named agent available for review."
           onchange={() => { message = error = ''; }} />
+        {#if !options.length}<p class="hint" data-reviewer-empty>An eligible profile is active, has a specialist agent, and is not the orchestrator. <button type="button" class="link" onclick={() => { ui.view = 'settings'; ui.cc = 'profiles'; }} data-open-profiles>Open Profiles</button> to add or change one.</p>{/if}
         <div class="cluster">
           <button class="btn" disabled={locked || !options.some(o => o.value === selection)} onclick={() => write(selection)}>{saved && selection === current ? 'Confirm reviewer' : 'Save reviewer'}</button>
           <button class="btn" disabled={locked || current === null} onclick={() => write(null)}>Clear reviewer</button>

@@ -70,8 +70,8 @@ pub struct CommitRow {
     pub at: DateTime<Utc>,
     pub refs: Vec<CommitRef>,
     pub files_changed: u64,
-    pub insertions: u64,
-    pub deletions: u64,
+    pub insertions: Option<u64>,
+    pub deletions: Option<u64>,
 }
 
 /// One lane assignment for the graph: a commit's parent links in order, so
@@ -192,9 +192,11 @@ pub fn timeline(
         "--date=iso-strict",
         "--decorate=short",
     ];
-    if !first_parent {
-        args.push("--all");
-    }
+    args.push(if first_parent {
+        "--first-parent"
+    } else {
+        "--all"
+    });
     if let Some(branch) = branch.filter(|value| !value.trim().is_empty()) {
         args.push(branch);
     }
@@ -264,8 +266,8 @@ pub fn timeline(
             at: fields[5].parse().unwrap_or_else(|_| Utc::now()),
             refs,
             files_changed,
-            insertions,
-            deletions,
+            insertions: Some(insertions),
+            deletions: Some(deletions),
         });
         graph.push(GraphRow {
             sha: sha.clone(),
@@ -410,13 +412,22 @@ pub fn stashes(directory: &Path) -> Result<Vec<StashRow>, GitViewError> {
     Ok(out)
 }
 
-/// Diff for one commit: per-file stats and bounded patches. Merge commits
-/// show the combined diff against the first parent.
+/// Per-file stats and a bounded patch for one commit, both against the first
+/// parent for merges.
 pub fn commit_diff(directory: &Path, sha: &str) -> Result<(Value, String), GitViewError> {
     if !sha.chars().all(|c| c.is_ascii_alphanumeric()) || sha.len() < 4 || sha.len() > 64 {
         return Err(GitViewError::Invalid("sha must be a git object id".into()));
     }
-    let raw = run(directory, &["show", "--format=", "--numstat", sha])?;
+    let raw = run(
+        directory,
+        &[
+            "show",
+            "--diff-merges=first-parent",
+            "--format=",
+            "--numstat",
+            sha,
+        ],
+    )?;
     let mut files: Vec<Value> = Vec::new();
     for line in raw.lines() {
         let mut parts = line.split('\t');
@@ -431,7 +442,16 @@ pub fn commit_diff(directory: &Path, sha: &str) -> Result<(Value, String), GitVi
             }));
         }
     }
-    let full = run(directory, &["show", "--format=", "--patch", sha])?;
+    let full = run(
+        directory,
+        &[
+            "show",
+            "--diff-merges=first-parent",
+            "--format=",
+            "--patch",
+            sha,
+        ],
+    )?;
     let truncated = full.len() > MAX_DIFF_BYTES;
     let patch: String = if truncated {
         full.chars().take(MAX_DIFF_BYTES).collect()
@@ -488,8 +508,8 @@ pub fn file_history(
             at: fields[5].parse().unwrap_or_else(|_| Utc::now()),
             refs: parse_refs(&fields[6]),
             files_changed: 1,
-            insertions: 0,
-            deletions: 0,
+            insertions: None,
+            deletions: None,
         });
     }
     Ok(out)

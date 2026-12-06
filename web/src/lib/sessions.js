@@ -89,3 +89,13 @@ export function projectFilterOptions(projects, sessions, nameOf = () => '') {
   return [...seen.entries()].map(([id, name]) => ({value: id, label: name || id, sub: `${id} · ${n(id)} ${n(id) === 1 ? 'session' : 'sessions'}`, keywords: id}))
     .sort((a, b) => a.label.localeCompare(b.label));
 }
+
+// The result of POST /api/runs/reclaim. `reclaimed` lists the cards put back to ready; `blocked` (newer controllers) lists the cards that reached
+// the failure limit and were blocked instead; `failed_runs` counts the stale runs marked failed. An older controller sends no blocked list, so nothing is said about it.
+export function reclaimText(r) {
+  if (!r || typeof r !== 'object') return '';
+  const n = Array.isArray(r.reclaimed) ? r.reclaimed.length : 0, b = Array.isArray(r.blocked) ? r.blocked.length : 0;
+  const cards = k => `${k} ${k === 1 ? 'card' : 'cards'}`;
+  const f = Number.isInteger(r.failed_runs) && r.failed_runs >= 0 ? `Marked ${r.failed_runs} stale ${r.failed_runs === 1 ? 'run' : 'runs'} as failed. ` : '';
+  return `${f}Reclaimed ${cards(n)}.${b ? ` Blocked ${cards(b)} at the failure limit.` : ''}`;
+}

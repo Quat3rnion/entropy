@@ -311,6 +311,36 @@
       "free": {"type": "boolean", "default": false}
     }
   },
+  "ReclaimResult": {
+    "type": "object",
+    "required": ["reclaimed", "blocked", "failed_runs"],
+    "properties": {
+      "reclaimed": {"type": "array", "items": {"type": "string"}, "description": "Card IDs whose expired runs can be retried."},
+      "blocked": {"type": "array", "items": {"type": "string"}, "description": "Card IDs that were blocked at the failure limit."},
+      "failed_runs": {"type": "integer", "minimum": 0, "description": "Number of expired runs marked stale."}
+    }
+  },
+  "GitFileHistoryRow": {
+    "type": "object",
+    "required": ["sha", "short_sha", "parents", "subject", "author", "email", "at", "refs", "files_changed", "insertions", "deletions"],
+    "properties": {
+      "sha": {"type": "string"},
+      "short_sha": {"type": "string"},
+      "parents": {"type": "array", "items": {"type": "string"}},
+      "subject": {"type": "string"},
+      "author": {"type": "string"},
+      "email": {"type": "string"},
+      "at": {"type": "string", "format": "date-time"},
+      "refs": {"type": "array", "items": {
+        "type": "object",
+        "required": ["kind", "name"],
+        "properties": {"kind": {"type": "string"}, "name": {"type": "string"}}
+      }},
+      "files_changed": {"type": "integer", "minimum": 0},
+      "insertions": {"type": "null", "description": "File history does not count added lines."},
+      "deletions": {"type": "null", "description": "File history does not count removed lines."}
+    }
+  },
   "ApiEquivalentCost": {
     "type": ["number", "null"],
     "minimum": 0,
@@ -331,6 +361,12 @@
       "cost": {"type": ["number", "null"]},
       "api_equivalent_cost": {"$ref": "#/components/schemas/ApiEquivalentCost"}
     }
+  },
+  "StatsEstimateRow": {
+    "type": "object",
+    "required": ["api_equivalent_cost"],
+    "properties": {"api_equivalent_cost": {"$ref": "#/components/schemas/ApiEquivalentCost"}},
+    "additionalProperties": true
   },
   "StatsReport": {
     "type": "object",
@@ -360,6 +396,19 @@
           "provider_id": {"type": ["string", "null"]}
         },
         "additionalProperties": true
+      }},
+      "by_project": {"type": "array", "items": {"$ref": "#/components/schemas/StatsEstimateRow"}},
+      "by_kind": {"type": "array", "items": {"$ref": "#/components/schemas/StatsEstimateRow"}},
+      "by_agent": {"type": "array", "items": {"$ref": "#/components/schemas/StatsEstimateRow"}},
+      "series": {"type": "array", "items": {"$ref": "#/components/schemas/StatsEstimateRow"}},
+      "heatmap": {"type": "array", "items": {"$ref": "#/components/schemas/StatsEstimateRow"}},
+      "series_by_model": {"type": "array", "items": {
+        "type": "object",
+        "required": ["model", "points"],
+        "properties": {
+          "model": {"type": "string"},
+          "points": {"type": "array", "items": {"$ref": "#/components/schemas/StatsEstimateRow"}}
+        }
       }}
     },
     "additionalProperties": true

@@ -47,7 +47,7 @@ use crate::types::{scratch_root, Revision};
 use crate::usage::{UsageKind, UsageLedger};
 use crate::workspace::Workspace;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -83,6 +83,13 @@ pub(crate) struct ChatSelection<'a> {
     pub provider_id: Option<&'a str>,
     pub model: Option<&'a str>,
     pub route_key: Option<&'a str>,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct ReclaimResult {
+    pub reclaimed: BTreeSet<String>,
+    pub blocked: BTreeSet<String>,
+    pub failed_runs: usize,
 }
 
 pub struct Controller {
@@ -3647,30 +3654,34 @@ impl Controller {
         Ok(())
     }
 
-    /// Reclaim stale runs. Runs past the failure limit park their cards;
-    /// others are marked stale so the dispatcher can retry them.
+    /// Mark expired runs stale. At the failure limit, block their cards instead
+    /// of allowing a retry.
     pub fn reclaim_stale(
         &self,
         timeout: chrono::Duration,
         failure_limit: u32,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<ReclaimResult, String> {
         let stale = self
             .lifecycle
             .stale_runs(timeout)
             .map_err(|e| e.to_string())?;
-        let mut reclaimed = Vec::new();
+        let mut result = ReclaimResult::default();
         for run in stale {
             let failed = self
                 .lifecycle
                 .fail(&run.id, "heartbeat expired")
                 .map_err(|e| e.to_string())?;
+            result.failed_runs += 1;
             if failed.failures >= failure_limit {
-                let _ = self.board.block(&run.card_id);
+                if self.board.block(&run.card_id).is_ok() {
+                    result.blocked.insert(run.card_id);
+                }
             } else {
-                reclaimed.push(run.card_id);
+                result.reclaimed.insert(run.card_id);
             }
         }
-        Ok(reclaimed)
+        result.reclaimed.retain(|id| !result.blocked.contains(id));
+        Ok(result)
     }
 
     pub fn run_state(&self, run_id: &str) -> Result<Option<RunState>, String> {

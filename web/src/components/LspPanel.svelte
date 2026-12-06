@@ -59,7 +59,7 @@
                     {:else if inaccessible}<span class="cell-sub">{r.lookupIssue === 'permission_denied' ? 'Permission denied during lookup. Check that the controller account can access the command and its parent directories.' : 'The command is not executable. Check its path and execute permissions on the controller host.'}</span>
                     {:else if r.state === 'missing'}<span class="cell-sub">Command not found or not accessible to the controller account.</span>{#if r.hint}<span class="cell-sub">If not installed:</span><code class="wrap-any lsp-install" data-lsp-hint tabindex="0" title="Select to copy; run it on the controller host">{r.hint}</code>{/if}
                     {:else}<span class="cell-sub" data-lsp-disabled-note>Turned off here: agents get no LSP diagnostics for {r.language}.</span>{/if}
-                    {#if r.prerequisite}<p class="note warn slim" role="note" data-lsp-prereq><b>Needs</b> {r.prerequisite}.</p>{/if}
+                    {#if r.prerequisite}{#if r.state === 'installed'}<p class="hint xs prereq" data-lsp-prereq>Also needs {r.prerequisite}.</p>{:else}<p class="note warn slim" role="note" data-lsp-prereq><b>Needs</b> {r.prerequisite}.</p>{/if}{/if}
                   </td>
                   <td data-label="Actions" class="wrap">
                     <div class="lsp-acts">
@@ -82,3 +82,7 @@
     </div>
   </section>
 </div>
+
+<style>
+  .prereq { margin: var(--s-1) 0 0; }
+</style>

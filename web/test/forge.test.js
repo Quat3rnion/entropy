@@ -63,3 +63,17 @@ test('sync rows: comment posted and suggestions are counted; unreadable answers 
   assert.equal(v.rows[0].key, syncKey({card_id: 'c1', kind: 'issue', gitlab_project: undefined, iid: 7})); assert.equal(v.posted, 1); assert.equal(v.suggested, 1); assert.match(syncText(v), /Synced 2 links: 1 completion comment posted, 1 suggestion/); assert.equal(syncView({}).known, false); assert.match(syncText(syncView([])), /no links/);
 });
 test('only http(s) URLs become links', () => { assert.equal(safeUrl('https://git.example/a/-/issues/1'), 'https://git.example/a/-/issues/1'); assert.equal(safeUrl('javascript:alert(1)'), ''); });
+
+// CD-5: a failed test shows the controller's own reason, redacted and short, never the request path.
+test('controller reason: the error field of the body, redacted and capped; nothing for a missing body', async () => {
+  const {controllerReason} = await import('../src/lib/forge.js');
+  assert.equal(controllerReason({detail: {error: 'no token: set GITLAB_TOKEN on the controller host'}, message: '/forge/whoami?project=p: no token (400)'}), 'no token: set GITLAB_TOKEN on the controller host');
+  assert.equal(controllerReason({detail: {error: 'bad token glpat-abcdefghijklmnop'}}), 'bad token [redacted]');
+  assert.equal(controllerReason({message: '/forge/whoami?project=p: x (400)'}), '');
+  assert.equal(controllerReason(null), '');
+  assert.equal(controllerReason({detail: {error: 'x'.repeat(500)}}).length, 301);
+});
+test('controller reason: a key=value secret is masked', async () => {
+  const {controllerReason} = await import('../src/lib/forge.js');
+  assert.equal(controllerReason({detail: {error: 'refused: token=abc123secret'}}), 'refused: token=[redacted]');
+});

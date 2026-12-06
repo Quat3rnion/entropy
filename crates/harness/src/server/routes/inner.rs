@@ -553,7 +553,7 @@ operations! {
         ("GET", "/api/git/commit", Viewer),
     }
     GetGitFileHistory {
-        ("GET", "/api/git/file_history", Viewer),
+        ("GET", "/api/git/file_history", Viewer, NoBody, "200", "GitFileHistoryRow[]"; query ["project", "path", "limit"]),
     }
     GetGitBranches {
         ("GET", "/api/git/branches", Viewer),
@@ -963,7 +963,7 @@ operations! {
         ("POST", "/api/runs/{run_id}/terminal", Operator),
     }
     PostRunsReclaim {
-        ("POST", "/api/runs/reclaim", Operator),
+        ("POST", "/api/runs/reclaim", Operator, Json("*"), "200", "ReclaimResult"),
     }
 
     // effects

@@ -96,6 +96,44 @@ module.exports = suite('git', [
     await t.page.locator('[data-commit="bbb2222"] .git-open').click(); await t.page.locator('[data-commit-error]').waitFor(); assert.match(await t.page.locator('[data-commit-error]').innerText(), /bad object \(400\)/);
   }},
 
+  {name: 'git: null line counts show as not counted (never +0 -0); a merge commit with no patch lines has no Diff target and says so; history clears the open commit (CD-2, CD-3, CD-13)', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
+    const merge = ROW('fee1111', ['aaa2222', 'dd33333'], {insertions: null, deletions: null, files_changed: 1}), base = ROW('aaa2222', [], {insertions: 3, deletions: 0});
+    const tl = {commits: [merge, base], graph: [merge, base].map(c => ({sha: c.sha, parents: c.parents, refs: []})), has_more: false, branch: 'main'};
+    await fake(t.page).route(['GET /api/git/overview'], r => json(r, {status: {branch: 'main', upstream: null, ahead: 0, behind: 0, dirty_files: 0, head: 'fee1111'}, timeline: tl, branches: [], stashes: []}));
+    await fake(t.page).route(['GET /api/git/timeline'], r => json(r, tl)); await fake(t.page).route(['GET /api/git/branches'], r => json(r, []));
+    await fake(t.page).route(['GET /api/git/commit'], r => json(r, {summary: {sha: merge.sha, files: [{path: 'src/feature.rs', insertions: null, deletions: null, binary: false}], truncated: false}, patch: ''}));
+    await fake(t.page).route(['GET /api/git/file_history'], r => json(r, [{...merge}, {...base, insertions: null, deletions: null}]));
+    await git(t); const mrow = t.page.locator('[data-commit="fee1111"]'); await mrow.waitFor();
+    assert.match(await mrow.locator('[data-stat]').innerText(), /lines not counted/); assert.doesNotMatch(await mrow.innerText(), /\+0|-0/); assert.match(await t.page.locator('[data-commit="aaa2222"] [data-stat]').innerText(), /\+3[\s\S]*-0/);
+    await mrow.locator('.git-open').click(); const d = t.page.locator('[data-git-commit]'); await d.locator('[data-file]').first().waitFor();
+    assert.match(await d.locator('[data-commit-lines]').innerText(), /lines not counted/); assert.match(await d.locator('[data-file="src/feature.rs"]').innerText(), /not counted/);
+    assert.equal(await d.locator('[data-file-diff]').count(), 0, 'a Diff button with no target'); assert.equal(await d.locator('[data-no-patch]').count(), 1);
+    assert.match(await d.locator('[data-diff-empty]').innerText(), /no patch lines for this merge against its first parent/); await t.shot(`git-merge-nullcounts-${t.vpName}.png`); await noOverflow(t);
+    await d.locator('[data-file-history]').click(); await t.page.locator('[data-history] > li').first().waitFor(); assert.equal(await t.page.locator('[data-git-commit]').count(), 0, 'the commit detail stayed open beside the history');
+    assert.deepEqual(await t.page.locator('[data-history] [data-stat]').evaluateAll(es => es.map(e => e.dataset.lines)), ['unknown', 'unknown']); await t.shot(`git-history-nullcounts-${t.vpName}.png`);
+  }},
+  {name: 'git commit: a file diff longer than 400 lines is folded behind a Show button (CD-10)', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
+    const c = ROW('bbb1111', [], {insertions: 500, deletions: 0}); const tl = {commits: [c], graph: [{sha: c.sha, parents: [], refs: []}], has_more: false, branch: 'main'};
+    const big = 'diff --git a/big.log b/big.log\n--- /dev/null\n+++ b/big.log\n@@ -0,0 +1,500 @@\n' + Array.from({length: 500}, (_, i) => '+' + 'x'.repeat(i % 7 ? 20 : 300)).join('\n') + '\n';
+    await fake(t.page).route(['GET /api/git/overview'], r => json(r, {status: {branch: 'main', upstream: null, ahead: 0, behind: 0, dirty_files: 0, head: 'bbb1111'}, timeline: tl, branches: [], stashes: []}));
+    await fake(t.page).route(['GET /api/git/timeline'], r => json(r, tl)); await fake(t.page).route(['GET /api/git/branches'], r => json(r, []));
+    await fake(t.page).route(['GET /api/git/commit'], r => json(r, {summary: {sha: c.sha, files: [{path: 'big.log', insertions: 500, deletions: 0, binary: false}], truncated: false}, patch: big}));
+    await git(t); await t.page.locator('[data-commit="bbb1111"] .git-open').click(); const d = t.page.locator('[data-git-commit]'); await d.locator('[data-diff-folded]').waitFor(); assert.equal(await d.locator('.udiff').count(), 0);
+    await d.locator('[data-diff-show]').click(); await d.locator('.udiff').waitFor(); assert.equal(await d.locator('.udiff .dl').count(), 504);
+    if (t.vp.width < 640) { const o = await d.locator('.udiff').evaluate(e => e.scrollWidth - e.clientWidth); assert.ok(o <= 1, 'long lines scroll sideways on a phone: ' + o); }
+    await t.shot(`git-bigdiff-${t.vpName}.png`); await noOverflow(t);
+  }},
+  {name: 'git branches: the main checkout is not called a worktree, and the switch dialog focuses Cancel (CD-14, CD-15)', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
+    const dir = t.data.projects.find(p => p.id === P(t))?.directory || '/srv/mock-checkout';
+    const list = [{name: 'main', current: true, head: 'a', upstream: null, ahead: 0, behind: 0, last_commit_subject: 's', last_commit_at: at, last_commit_author: 'a', worktree: dir + '/'}, {name: 'feature/x', current: false, head: 'b', upstream: null, ahead: 0, behind: 0, last_commit_subject: 's', last_commit_at: at, last_commit_author: 'a', worktree: null}];
+    await fake(t.page).route(['GET /api/git/overview'], r => json(r, {status: {branch: 'main', upstream: null, ahead: 0, behind: 0, dirty_files: 0, head: 'a'}, timeline: {commits: [], graph: [], has_more: false, branch: 'main'}, branches: list, stashes: []}));
+    await fake(t.page).route(['GET /api/git/timeline'], r => json(r, {commits: [], graph: [], has_more: false, branch: 'main'})); await fake(t.page).route(['GET /api/git/branches'], r => json(r, list));
+    await git(t); await tab(t, 'branches').click(); const b = t.page.locator('[data-git-branches]'); const m = b.locator('[data-branch="main"]'); await m.waitFor();
+    assert.equal(await m.locator('[data-worktree-path]').count(), 0); assert.match(await m.locator('[data-main-checkout]').innerText(), /Main checkout/);
+    await b.locator('[data-branch="feature/x"] [data-checkout]').click(); const dlg = t.page.getByRole('dialog'); await dlg.waitFor(); await t.page.waitForTimeout(150);
+    assert.equal(await t.page.evaluate(() => document.activeElement?.textContent.trim()), 'Cancel'); await t.page.keyboard.press('Enter'); await t.page.waitForTimeout(150); assert.equal(await dlg.count(), 0, 'Enter on the first focus did not cancel');
+  }},
+
   // ================= branches =================
   {name: 'git branches: local and remote-tracking groups, current marker, upstream with ahead/behind, last commit and worktree path; the unavailable operations are named', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
     const card = C(t);

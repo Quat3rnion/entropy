@@ -1,14 +1,15 @@
 <script>
   // A unified diff, one figure per file. Every line is text in a <pre>; the line kind (add, del, hunk, meta, ctx) only picks a colour.
-  import {splitPatch} from '../lib/git.js';
+  import {splitPatch, foldDiff} from '../lib/git.js';
   import {reviewFiles, reviewLocation} from '../lib/review.js';
-  let {patch = '', truncated = false, onhistory, reviewThread, onanchor, threadsFor} = $props();
+  let {patch = '', truncated = false, onhistory, reviewThread, onanchor, threadsFor, merge = false, files: listed = 0} = $props();
+  let shown = $state({});
   const files = $derived(reviewThread ? reviewFiles(patch) : splitPatch(patch));
   const id = p => 'gd-' + String(p).replace(/[^A-Za-z0-9_-]/g, '_');
 </script>
 
 {#if truncated}<p class="note warn" role="status" data-diff-truncated>The patch is longer than 256 KB, so the controller cut it. What follows is not the whole change.</p>{/if}
-{#if !files.length}<p class="hint" data-diff-empty>No textual changes. A merge without conflicts, a mode change or a binary file shows no patch lines.</p>
+{#if !files.length}<p class="hint" data-diff-empty>{merge && listed ? 'The controller sent no patch lines for this merge against its first parent. The file list above comes from the commit summary.' : merge ? 'No textual changes against the first parent.' : 'No textual changes. A mode change or a binary file shows no patch lines.'}</p>
 {:else}
   {#each files as f, i (i)}
     <figure class="diff" id={id(f.path)} data-diff-file={f.path}>
@@ -24,6 +25,8 @@
             {#if l.anchor}{@render reviewThread(l.anchor, threadsFor?.(l.anchor) ?? [])}{/if}
           {/each}
         </div>
+      {:else if foldDiff(f.lines.length) && !shown[i]}
+        <p class="hint xs fold" data-diff-folded>This file has {f.lines.length} patch lines. <button type="button" class="btn small" onclick={() => (shown[i] = true)} aria-label="Show {f.lines.length} patch lines of {f.path || 'the patch'}" data-diff-show>Show {f.lines.length} lines</button></p>
       {:else}
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre class="udiff" tabindex="0" aria-label="Changes to {f.path || 'the commit'}">{#each f.lines as l, n (n)}<span class="dl" data-k={l.k}>{l.t}
@@ -43,4 +46,7 @@
   .review-line[data-k="meta"] {color: var(--muted);}
   .line-number {text-align: center; font-size: var(--fs-xs); min-height: var(--ctl-sm);}
   span.line-number {color: var(--muted);}
+  .fold {display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); margin: var(--s-2) 0;}
+  /* On a phone a long line wraps, so the reader does not scroll sideways inside a narrow box. */
+  @media (max-width: 640px) { pre.udiff {white-space: pre-wrap; overflow-wrap: anywhere;} pre.udiff .dl {min-width: 0;} }
 </style>

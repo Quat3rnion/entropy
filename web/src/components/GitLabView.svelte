@@ -24,7 +24,7 @@
   <NoProject text="GitLab settings, issues and merge requests belong to one project." />
 {:else}
 <div class="stack" data-gitlab>
-  <div class="view-head"><h2 style="font-size:var(--fs-lg)">GitLab</h2><InfoNote topic="the GitLab view" data-view-note>Issues, merge requests and card links for {projectLabel(ui.project)}. Only the controller contacts GitLab.</InfoNote></div>
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Forge</h2><span class="badge plain" data-forge-kind>GitLab</span><InfoNote topic="the Forge view" data-view-note>Issues, merge requests and card links for {projectLabel(ui.project)}. Only the controller contacts GitLab.</InfoNote></div>
   {#key JSON.stringify([ui.project, ui.auth.required, ui.auth.principal?.id, ui.auth.principal?.role])}
     <ForgeConnection project={ui.project} {settings} error={err} onsaved={load} />
   {/key}

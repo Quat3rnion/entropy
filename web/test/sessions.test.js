@@ -39,3 +39,14 @@ test('m724 withStatus replaces one row and keeps null lists', () => {
   assert.equal(list[0].status, 'unknown');
   assert.equal(withStatus(null, 'a', 'failed'), null);
 });
+
+test('OP-5 reclaim text names reclaimed and blocked cards; an older controller sends no blocked list', async () => {
+  const {reclaimText} = await import('../src/lib/sessions.js');
+  assert.equal(reclaimText({reclaimed: []}), 'Reclaimed 0 cards.');
+  assert.equal(reclaimText({reclaimed: ['a']}), 'Reclaimed 1 card.');
+  assert.equal(reclaimText({reclaimed: ['a'], blocked: ['b', 'c']}), 'Reclaimed 1 card. Blocked 2 cards at the failure limit.');
+  assert.equal(reclaimText({reclaimed: [], blocked: ['b']}), 'Reclaimed 0 cards. Blocked 1 card at the failure limit.');
+  assert.equal(reclaimText({failed_runs: 2, reclaimed: ['a'], blocked: ['b']}), 'Marked 2 stale runs as failed. Reclaimed 1 card. Blocked 1 card at the failure limit.');
+  assert.equal(reclaimText({failed_runs: 1, reclaimed: []}), 'Marked 1 stale run as failed. Reclaimed 0 cards.');
+  assert.equal(reclaimText(null), '');
+});

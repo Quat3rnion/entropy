@@ -112,3 +112,37 @@ fn filesystem_endpoints_expose_the_explorer() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn filesystem_endpoints_decode_encoded_paths() {
+    let (root, _, _) = fixture();
+    std::fs::create_dir(root.join("my dir")).unwrap();
+    let file = "my file + 100%.txt";
+    std::fs::write(root.join("my dir").join(file), "special name").unwrap();
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m16-encoded-paths"), 1).unwrap());
+    let project = controller.board.create_project("files").unwrap().id;
+    controller
+        .board
+        .set_project_location(&project, root.to_str().unwrap(), None, None)
+        .unwrap();
+    let api = Api::new(controller);
+
+    let (status, listing) = api.handle(
+        "GET",
+        &format!("/api/fs/project?project={project}&path=my%20dir"),
+        "",
+    );
+    let (read_status, preview) = api.handle(
+        "GET",
+        &format!("/api/fs/read?project={project}&path=my%20dir/my%20file%20%2B%20100%25.txt"),
+        "",
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!((status, read_status), (200, 200), "{listing}\n{preview}");
+    let entries: Value = serde_json::from_str(&listing).unwrap();
+    assert_eq!(entries[0]["name"], file);
+    let read: Value = serde_json::from_str(&preview).unwrap();
+    assert_eq!(read["path"], format!("my dir/{file}"));
+    assert_eq!(read["text"], "special name");
+}

@@ -3,7 +3,7 @@
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {ui, need, submit, togglePin, toggleArchive, refreshAgents, cards, projectLabel, openProject} from '../lib/store.svelte.js';
+  import {ui, need, submit, togglePin, toggleArchive, refreshAgents, refreshStalled, cards, projectLabel, openProject} from '../lib/store.svelte.js';
   import UsageRing from './UsageRing.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import {meterSpendingPath} from '../lib/spending.js';
@@ -35,8 +35,9 @@
   import {callImages, foldAttachments} from '../lib/images.js';
   import {runs as zenRuns, callStats} from '../lib/zen.js';
   import {api, post, enc} from '../lib/api.js';
-  import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, sessionOptions, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
-  import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession} from '../lib/sessions.js';
+  import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
+  import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText} from '../lib/sessions.js';
+  import StalledMark from './StalledMark.svelte';
 
   let top = $state('sessions'), scope = $state(ui.project ? 'project' : 'all');
   let list = $state(null), listErr = $state('');
@@ -67,7 +68,6 @@
   const flat = $derived(grouped ? [] : nestSessions(filtered));
   const projChoices = $derived(projectFilterOptions(ui.projects, list, nameOf));
   const toggleGroup = p => (collapsed = {...collapsed, [p]: !collapsed[p]});
-  const sessChoices = $derived(sessionOptions(list));
   const recipChoices = $derived(recipientOptions({agents: ui.agents ?? [], global: ui.agentsGlobal, runs: runs ?? ui.runs ?? [], sessions: list ?? []}));
   const runChoices = $derived(runOptions(shownRuns, ui.board?.cards ?? []));
   const searchable = $derived(scope === 'project' && !!ui.project);
@@ -77,7 +77,6 @@
     try { const r = await api(path); if (tok === searchTok) found = r; } catch (e) { if (tok === searchTok) foundErr = e.message; }
   }
   $effect(() => { const path = searchPath; searchTok++; found = null; foundErr = ''; if (!path) return; const t = setTimeout(() => runSearch(path), 250); return () => clearTimeout(t); });
-  async function searchIds(text) { const path = searchable ? sessionSearchPath(ui.project, text) : null; return path ? (await api(path)).map(x => x.id) : []; }
   const clearSearch = () => { q = ''; document.getElementById('sess-q')?.focus(); };
   const queued = $derived(splitInjections(inj));
   const archivedCount = $derived((list ?? []).filter(s => ui.archived.includes(s.id)).length);
@@ -113,6 +112,8 @@
     catch (e) { if (id === ui.session) injErr = e.message; }
   }
   async function loadRuns() {
+    // The stalled list marks the runs that stopped sending heartbeats; it is read again with the runs.
+    if (ui.project) refreshStalled();
     try { runs = await api('/runs'); runsErr = ''; } catch (e) { runsErr = e.message; }
   }
   async function loadTraces() { try { traces = await api('/traces'); traceErr = ''; } catch (e) { traceErr = e.message; } }
@@ -142,8 +143,10 @@
   const heartbeat = () => submit(async () => { await post(`/runs/${enc(run.id)}/heartbeat`, {note: hbNote}); await loadRuns(); }, 'Heartbeat recorded.');
   const terminal = kind => submit(async () => { await post(`/runs/${enc(run.id)}/terminal`, {kind}); await loadRuns(); }, `Run marked ${kind}.`);
   const reclaim = () => submit(async () => { reclaimed = await post('/runs/reclaim', {timeout_secs: Number(reclaimSecs), failure_limit: Number(reclaimLimit)}); await Promise.all([loadRuns(), loadList()]); }, 'Reclaim finished.');
+  // The same sender name the Conversations view uses: the signed-in principal, or operator without auth.
+  const sender = $derived(ui.auth?.principal?.name || 'operator');
   const broadcast = () => submit(async () => {
-    receipts = await post('/messages/broadcast', {sender: 'operator', channel: 'broadcast', project: ui.project, body: b.body, recipients: [...b.recipients]});
+    receipts = await post('/messages/broadcast', {sender, channel: 'broadcast', project: ui.project, body: b.body, recipients: [...b.recipients]});
     b.body = ''; b.recipients = [];
   }, 'Broadcast sent.');
   // JSON output is pretty-printed for reading only in the Rendered view, and only when no number would change: JSON.stringify(JSON.parse(x))
@@ -184,7 +187,7 @@
   <li class="rowitem" class:on={ui.session === r.s.id} class:sub-child={r.depth > 0} style={r.depth > 0 ? `--depth:${r.depth}` : undefined} data-session-row={r.s.id} data-depth={r.depth}>
     <button class="rowbtn" aria-pressed={ui.session === r.s.id} onclick={() => (ui.session = r.s.id)}>
       <span class="grow"><span class="title truncate block">{#if r.pinned}<span class="pinmark" title="Pinned in this browser">Pinned</span>{' '}{/if}{#if r.subagent}<span class="badge plain" data-subagent-badge>subagent</span>{' '}{/if}{r.s.goal || '(no goal)'}</span>
-        <span class="sub truncate">{r.s.agent} | project {shortId(r.s.project)} | {relTime(r.s.updated_at, ui.now)}{#if r.children} | {r.children} {r.children === 1 ? 'subagent' : 'subagents'}{/if}</span>
+        <span class="sub truncate">{r.s.agent} | {r.s.project ? nameOf(r.s.project) : 'no project'} | {relTime(r.s.updated_at, ui.now)}{#if r.children} | {r.children} {r.children === 1 ? 'subagent' : 'subagents'}{/if}</span>
         {#if canReconcile(r.s)}<span class="sub warn-t" data-unknown-sub>Outcome unknown: open it to reconcile.</span>{/if}</span>
       <span class="badge" data-session={r.s.status} title={canReconcile(r.s) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{r.s.status}</span>
     </button>
@@ -222,14 +225,9 @@
   <div id="st-panel" role="tabpanel" aria-labelledby="st-{top}" tabindex="-1" class="stack">
 
   {#if top === 'sessions'}
-    <div class="panel"><div class="toolbar">
-      <div class="sess-pick"><Combo label="Session" bind:value={ui.session} options={sessChoices} loading={list === null && !listErr} error={listErr} onquery={searchIds}
-        empty={scope === 'project' ? 'This project has no sessions recorded.' : 'The controller has no sessions recorded.'} placeholder="Search sessions by goal, agent, status or transcript"
-        hint={searchable ? 'Typing also asks the controller to search goals and transcripts in this project.' : 'Search matches goal, agent and status. Choose scope "This project" to search transcripts too.'} /></div>
-    </div></div>
     <div class="grid-2 wide-r">
       <section class="panel" aria-labelledby="sl-h">
-        <header><span class="cluster"><h2 id="sl-h">Sessions {#if list}<span class="count">{rows.length}</span>{/if}</h2><InfoNote topic="sessions" data-sessions-note>A session records an agent, its goal, its transcript and its status. <b>unknown</b> means the controller could not confirm how the session ended; it is not a success. Open the session and reconcile it to record the outcome. This page reads the list again every 3 seconds.</InfoNote></span>
+        <header><span class="cluster"><h2 id="sl-h">Sessions {#if list}<span class="count" data-sessions-count>{filtered.length}</span>{/if}</h2><InfoNote topic="sessions" data-sessions-note>A session records an agent, its goal, its transcript and its status. <b>unknown</b> means the controller could not confirm how the session ended; it is not a success. Open the session and reconcile it to record the outcome. This page reads the list again every 3 seconds.</InfoNote></span>
           <div class="cluster">
             <label class="sel"><span class="sr">Scope</span><select bind:value={scope}><option value="all">All projects</option><option value="project" disabled={!ui.project}>This project</option></select></label>
             <button class="btn small" aria-expanded={showNew} onclick={() => (showNew = !showNew)}>New session</button></div></header>
@@ -238,7 +236,7 @@
             <Combo label="Agent" bind:value={agent} options={agentOptions(ui.agents, ui.agentsGlobal)} loading={ui.agents === null && !ui.agentsError} error={ui.agentsError}
               empty="No agent is defined. Define one in Control Center > Agents first." placeholder="Search defined agents" />
             <label class="field"><span>Goal</span><input required bind:value={goal}></label>
-            <p class="hint">Project: {ui.project ? shortId(ui.project) : 'none (a project is recommended)'}. This records a session; it does not start a worker by itself.</p>
+            <p class="hint">Project: {ui.project ? nameOf(ui.project) : 'none (a project is recommended)'}. This records a session; it does not start a worker by itself.</p>
             <div><button class="btn primary" disabled={ui.busy || !goal.trim() || !agent}>Create session</button></div>
           </form>
         {/if}
@@ -319,7 +317,7 @@
                 <button type="button" class="btn small" data-open-parent onclick={() => (ui.session = parentOf)}>Open the parent session</button>
                 <button type="button" class="btn small" data-open-parent-chat onclick={() => { ui.chatOpenSession = parentOf; if (sel.project !== ui.project) openProject(sel.project); ui.view = 'chat'; }}>Open the parent chat</button></div>{/if}
               {#if canReconcile(sel)}<p class="note warn" role="status" data-unknown-note><b>Outcome unknown.</b> {UNKNOWN_HINT} Choose the outcome you confirmed from the logs, the worktree or the card; the controller does not guess it.</p>{/if}
-              <p class="small muted">{#if usage && usage.records}Ring: cache read share {pct(stats.cacheShare)}. Input {num(usage.input_tokens)} | output {num(usage.output_tokens)} tokens. The API reports no context window size, so this is not a "context used" gauge.{:else if usage}No usage recorded for this session, so the ring shows n/a.{:else if usageErr}Usage unavailable: {usageErr}{:else}Loading usage...{/if}</p>
+              <p class="small muted">{#if usage && usage.records}Ring: cache read share {pct(stats.cacheShare)}. Input {num(usage.input_tokens)} | output {num(usage.output_tokens)} tokens. The API reports no context window size, so this is not a "context used" gauge.{:else if usage}The ring shows n/a until usage is recorded.{:else if usageErr}Usage unavailable: {usageErr}{:else}Loading usage...{/if}</p>
               {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
               {:else}<div class="cluster">
                 <ConfirmButton label="Stop session" confirmLabel="Confirm stop" disabled={!live(sel) || !!stopNeed} onconfirm={stop} />
@@ -422,13 +420,13 @@
             <div class="body">
               {#if usageErr}<p class="note bad" role="alert">{usageErr}</p>{/if}
               {#if usage}
-                <UsageTiles summary={usage} label="Usage of this session" />
+                {#if usage.records}<UsageTiles summary={usage} label="Usage of this session" />
+                {:else}<p class="hint" data-usage-empty>No usage has been recorded for this session. The controller reports no tokens, cost or timing for it.</p>{/if}
                 <dl class="kv">
                   <dt>Context</dt><dd data-session-context>{#if sctxErr}<span class="bad-t" role="alert">Could not be read: {sctxErr}</span>{:else if sctx === undefined}<span class="faint">loading...</span>{:else}<span class="cluster"><ContextMeter snap={sctx} empty="text" name="Session context" spendingPath={meterSpendingPath(sel?.project, sel?.id)} /></span>{/if}</dd>
-                  <dt>Records</dt><dd>{num(usage.records)}</dd>
-                  <dt>Cache read share</dt><dd>{pct(stats.cacheShare)} <span class="faint">cache read / (input + cache read + cache write)</span></dd>
+                  {#if usage.records}<dt>Records</dt><dd>{num(usage.records)}</dd>
+                  <dt>Cache read share</dt><dd>{pct(stats.cacheShare)} <span class="faint">cache read / (input + cache read + cache write)</span></dd>{/if}
                 </dl>
-                {#if !usage.records}<p class="hint">No usage has been recorded for this session. Zero here means nothing recorded, not zero use.</p>{/if}
               {:else if !usageErr}<p class="hint">Loading usage...</p>{/if}
               <h4>Persisted trace</h4>
               {#if traceErr}<p class="note bad" role="alert">{traceErr}</p>
@@ -480,7 +478,7 @@
               <li><button class="rowbtn" aria-pressed={runSel === r.id} onclick={() => (runSel = r.id)}>
                 <span class="grow"><span class="title truncate block">{cardTitle(r.card_id)}</span>
                   <span class="sub">worker {r.worker} | attempt {shortId(r.attempt_id)} | heartbeat {relTime(r.last_heartbeat, ui.now)} | failures {r.failures}</span></span>
-                <code class="state {r.state}">{r.terminal ? `${r.state}, ${r.terminal}` : r.state}</code>
+                <span class="run-state"><StalledMark id={r.card_id} plain /><code class="state {r.state}">{r.terminal ? `${r.state}, ${r.terminal}` : r.state}</code></span>
               </button></li>
             {/each}
           </ul>
@@ -495,7 +493,7 @@
         {#if run}
           <dl class="kv">
             <dt>Run ID</dt><dd><code>{run.id}</code> <span class="faint">read-only</span></dd>
-            <dt>State</dt><dd><code class="state {run.state}">{run.state}</code></dd>
+            <dt>State</dt><dd><span class="cluster"><code class="state {run.state}">{run.state}</code><StalledMark id={run.card_id} /></span></dd>
             <dt>Worker</dt><dd>{run.worker}</dd><dt>Card</dt><dd>{cardTitle(run.card_id)} <code>{shortId(run.card_id)}</code></dd><dt>Attempt</dt><dd><code>{shortId(run.attempt_id)}</code></dd>
             <dt>Last heartbeat</dt><dd><time datetime={run.last_heartbeat} title={clock(run.last_heartbeat)}>{relTime(run.last_heartbeat, ui.now)}</time></dd>
             <dt>Terminal</dt><dd>{run.terminal ?? 'not terminal'}</dd><dt>Failures</dt><dd>{run.failures}</dd>
@@ -514,7 +512,7 @@
           <label class="field"><span>Stale after (seconds)</span><input type="number" min="1" bind:value={reclaimSecs}></label>
           <label class="field"><span>Failure limit</span><input type="number" min="1" bind:value={reclaimLimit}></label>
           <ConfirmButton label="Reclaim" confirmLabel="Confirm reclaim" disabled={ui.busy} onconfirm={reclaim} /></form>
-        {#if reclaimed}<p class="note ok">Reclaimed {reclaimed.reclaimed?.length ?? 0} {(reclaimed.reclaimed?.length ?? 0) === 1 ? 'card' : 'cards'}.</p>{/if}
+        {#if reclaimed}<p class="note {reclaimed.blocked?.length ? 'warn' : 'ok'}" role="status" data-reclaimed>{reclaimText(reclaimed)}</p>{/if}
       </div>
     </section>
 
@@ -523,12 +521,12 @@
       <header><h2 id="bc-h">Broadcast</h2></header>
       <form class="body form narrow" onsubmit={e => { e.preventDefault(); broadcast(); }}>
         <p class="muted">At least one recipient is required.<InfoNote topic="broadcast">Send an attributed message through the controller's messaging layer. At least one recipient is required.</InfoNote></p>
-        <dl class="kv"><dt>Sender</dt><dd>operator <span class="faint">this page</span></dd><dt>Channel</dt><dd>broadcast <span class="faint">the controller's default; it has no channel list</span></dd></dl>
+        <dl class="kv"><dt>Sender</dt><dd data-broadcast-sender>{sender} <span class="faint">{ui.auth?.principal?.name ? 'your sign-in' : 'this page'}</span></dd><dt>Channel</dt><dd>broadcast <span class="faint">the controller's default; it has no channel list</span></dd></dl>
         <Combo multiple label="Recipients" bind:values={b.recipients} options={recipChoices} loading={ui.agents === null && !ui.agentsError && runs === null}
           error={ui.agentsError && !recipChoices.length ? ui.agentsError : ''} empty="No agent is defined and no run or session names a worker yet. Define an agent in Control Center, then return." placeholder="Search known agents and workers"
           hint={recipChoices.length ? 'Known names: defined agents, workers of known runs and agents of known sessions. The controller has no list of addresses seen in messaging.' : ''} />
         <label class="field"><span>Message</span><textarea rows="4" required bind:value={b.body}></textarea></label>
-        <p class="hint" class:bad-t={!ui.project}>{ui.project ? `Project scope: ${shortId(ui.project)}.` : 'Open a project first: a broadcast is scoped to a project.'}</p>
+        <p class="hint" class:bad-t={!ui.project}>{ui.project ? `Project scope: ${nameOf(ui.project)}.` : 'Open a project first: a broadcast is scoped to a project.'}</p>
         <div><button class="btn primary" disabled={ui.busy || !b.body.trim() || !b.recipients.length || !ui.project}>Send broadcast</button></div>
       </form>
     </section>
@@ -544,3 +542,15 @@
   {/if}
   </div>
 </div>
+
+<style>
+  .run-state { display: inline-flex; align-items: center; gap: var(--s-2); flex: none; }
+  /* Pin and Archive are equal actions: the same tone until a session is pinned. */
+  .acts .pin:not([aria-pressed='true']) { color: var(--text); }
+  /* On a narrow screen the row actions go to their own line, so the goal and the meta line keep the full width. */
+  @media (max-width: 560px) {
+    .rowitem { flex-wrap: wrap; }
+    .rowitem > .rowbtn { flex-basis: 100%; }
+    .rowitem > .acts { flex-basis: 100%; justify-content: flex-end; padding: 0 var(--s-3) var(--s-2); }
+  }
+</style>

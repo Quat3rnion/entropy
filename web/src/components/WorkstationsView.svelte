@@ -1,6 +1,7 @@
 <script>
   // Workstations (M770): the persistent computer each agent sees in the open project, with its home, its root filesystem layer (the overlay)
-  // and its terminals. Reads GET /api/workstations?project=<id>; reset and snapshot are admin writes. Sizes the controller did not send stay
+  // and its terminals. Reads GET /api/workstations?project=<id>; reset, snapshot and prune are admin writes. The controller has no route to
+  // list or restore snapshots, so a snapshot ID is shown when it is taken and the page says that a restore needs host access. Sizes the controller did not send stay
   // "unknown", never 0. See GLOSSARY.md for Workstation, Home, Terminal and Terminal state.
   import {untrack} from 'svelte';
   import InfoNote from './InfoNote.svelte';
@@ -10,7 +11,7 @@
   import {api, post} from '../lib/api.js';
   import {ui, submit, need} from '../lib/store.svelte.js';
   import {shortId, redactText} from '../lib/format.js';
-  import {mapWorkstations, workstationsPath, workstationPath, fmtBytes, pctText, RESET_PARTS, resetPart, exitText, exitTone} from '../lib/workstations.js';
+  import {mapWorkstations, workstationsPath, workstationPath, fmtBytes, pctText, resetPartsFor, defaultPart, resetPart, exitText, exitTone} from '../lib/workstations.js';
 
   let list = $state(null), err = $state(''), absent = $state(false), loading = $state(false), token = 0;
   let parts = $state({}), rowErr = $state({}), snaps = $state({}), done = $state({});
@@ -30,7 +31,7 @@
   $effect(() => { ui.project; untrack(() => { list = null; err = ''; absent = false; rowErr = {}; snaps = {}; done = {}; load(); }); });
 
   const key = w => `${w.project}\u0000${w.agent}`;
-  const partOf = w => parts[key(w)] ?? 'overlay';
+  const partOf = w => { const p = parts[key(w)] ?? defaultPart(w); return resetPartsFor(w).find(x => x.value === p && !x.disabled) ? p : defaultPart(w); };
 
   function reset(w) {
     const k = key(w), part = partOf(w), label = resetPart(part).label;
@@ -51,6 +52,16 @@
       snaps[k] = typeof r?.id === 'string' && r.id ? r.id : '';
       done[k] = snaps[k] ? '' : 'The controller took a snapshot but returned no ID.';
     }, `Snapshot of the workstation of ${w.agent} taken.`, w.agent);
+  }
+  // Prune removes the Cargo, npm and pip caches from the home (POST .../prune). The controller answers with the new summary.
+  function prune(w) {
+    const k = key(w); rowErr[k] = ''; done[k] = '';
+    return submit(async () => {
+      try { await post(workstationPath(w.project || ui.project, w.agent, 'prune'), {}); }
+      catch (e) { rowErr[k] = `Prune failed: ${e.message}`; throw e; }
+      done[k] = `Caches of ${w.agent} removed.`;
+      await load();
+    }, `Caches of the workstation of ${w.agent} removed.`, w.agent);
   }
   function openSession(id) { ui.session = id; ui.view = 'sessions'; }
 
@@ -76,6 +87,7 @@
               {@const part = resetPart(partOf(w))}
               {@const resetNeed = need('POST', workstationPath(w.project || ui.project, w.agent, 'reset'))}
               {@const snapNeed = need('POST', workstationPath(w.project || ui.project, w.agent, 'snapshot'))}
+              {@const pruneNeed = need('POST', workstationPath(w.project || ui.project, w.agent, 'prune'))}
               <li class="item-card ws-card" data-workstation={w.agent} aria-labelledby="ws-a-{wi}">
                 <div class="between">
                   <h3 class="ws-agent wrap-any" id="ws-a-{wi}">{w.agent}</h3>
@@ -91,7 +103,7 @@
                   {#if w.q.state === 'known'}
                     <div class="bar ws-bar" data-tone={w.q.tone} role="meter" aria-label="Disk use of {w.agent}" aria-valuemin="0" aria-valuemax={w.q.quota} aria-valuenow={Math.min(w.q.used, w.q.quota)}
                       aria-valuetext="{fmtBytes(w.q.used)} of {fmtBytes(w.q.quota)}, {pctText(w.q.pct)}"><i style="width:{Math.min(100, w.q.pct)}%"></i></div>
-                    {#if w.q.tone !== 'ok'}<p class="hint xs {w.q.tone === 'bad' ? 'bad-t' : 'warn-t'}" data-quota-warning>{w.q.tone === 'bad' ? 'The workstation is almost full: commands that write files may fail.' : 'The workstation uses 80% or more of its quota.'}</p>{/if}
+                    {#if w.q.tone !== 'ok'}<p class="hint xs {w.q.tone === 'bad' ? 'bad-t' : 'warn-t'}" data-quota-warning>{w.q.tone === 'bad' ? 'The workstation is almost full: commands that write files may fail.' : 'The workstation uses 80% or more of its quota.'} Prune caches below removes the Cargo, npm and pip caches from the home.</p>{/if}
                   {/if}
                   <dl class="kv small-kv"><dt>Home</dt><dd class="num" data-ws-home>{fmtBytes(w.home)}</dd><dt>Overlay</dt><dd class="num" data-ws-overlay>{fmtBytes(w.overlay)}</dd></dl>
                 </div>
@@ -128,18 +140,21 @@
                 <div class="ws-acts">
                   <label class="field ws-part"><span>Part to reset</span>
                     <select value={part.value} disabled={!!resetNeed || ui.busy} onchange={e => (parts[k] = e.currentTarget.value)} aria-describedby="ws-lost-{wi}">
-                      {#each RESET_PARTS as p (p.value)}<option value={p.value}>{p.label}</option>{/each}
+                      {#each resetPartsFor(w) as p (p.value)}<option value={p.value} disabled={p.disabled}>{p.label}{p.disabled ? ' (no overlay)' : ''}</option>{/each}
                     </select></label>
                   <span class="cluster ws-btns">
                     <ConfirmButton label="Reset {part.label.toLowerCase()}" confirmLabel="Confirm reset {part.label.toLowerCase()}" disabled={!!resetNeed || ui.busy} onconfirm={() => reset(w)} />
                     <RoleNeed need={resetNeed} what="reset" />
                     <button type="button" class="btn" disabled={!!snapNeed || ui.busy} onclick={() => snapshot(w)}>Take snapshot</button>
                     <RoleNeed need={snapNeed} what="snapshot" />
+                    <ConfirmButton label="Prune caches" confirmLabel="Confirm prune caches" disabled={!!pruneNeed || ui.busy} onconfirm={() => prune(w)} />
+                    <RoleNeed need={pruneNeed} what="prune" />
                   </span>
-                  <p class="hint xs ws-lost" id="ws-lost-{wi}" data-ws-lost>{part.lost} This cannot be undone; take a snapshot first to keep a copy.</p>
+                  <p class="hint xs ws-lost" id="ws-lost-{wi}" data-ws-lost>{part.lost} This cannot be undone. A snapshot keeps a copy on the controller host; this page cannot list or restore snapshots, and a restore needs host access.</p>
+                  <p class="hint xs" data-ws-prune-hint>Prune caches removes the Cargo, npm and pip caches from the home. Tools download them again when they need them.</p>
                 </div>
                 {#if rowErr[k]}<p class="note bad slim" role="alert" data-row-error>{rowErr[k]}</p>{/if}
-                {#if snaps[k]}<p class="note ok slim" role="status" data-ws-snapshot>Snapshot taken: <code class="wrap-any">{snaps[k]}</code></p>{/if}
+                {#if snaps[k]}<p class="note ok slim" role="status" data-ws-snapshot>Snapshot taken: <code class="wrap-any">{snaps[k]}</code>. Write down this ID: the controller keeps the snapshot as <code>workstation-snapshots/{snaps[k]}.tar</code> in its state folder, and this page shows the ID only until you leave it.</p>{/if}
                 {#if done[k]}<p class="note ok slim" role="status" data-ws-done>{done[k]}</p>{/if}
               </li>
             {/each}

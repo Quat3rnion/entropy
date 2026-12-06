@@ -126,3 +126,13 @@ test('price override form: validation and the PUT body', () => {
   assert.equal(overrideProblem({...image, per_call: '0.25'}), '');
   assert.deepEqual(overrideBody({...image, per_call: '0.25'}), {provider_id:'or', model_id:'capability:image_generate', input:0, output:0, per_call:0.25});
 });
+
+test('OP-8 niceTicks: even 1-2-5 steps from zero; an empty range has no axis', async () => {
+  const {niceTicks} = await import('../src/lib/stats.js');
+  assert.deepEqual(niceTicks(0), []); assert.deepEqual(niceTicks(null), []);
+  assert.deepEqual(niceTicks(0.5), [0, 0.2, 0.4, 0.6]);
+  assert.deepEqual(niceTicks(1234), [0, 500, 1000, 1500]);
+  assert.deepEqual(niceTicks(1), [0, 0.5, 1]);
+  assert.deepEqual(niceTicks(0.38), [0, 0.1, 0.2, 0.3, 0.4]);
+  for (const v of [0.0042, 3, 77, 9999]) { const t = niceTicks(v); assert.ok(t.at(-1) >= v, `${v}`); assert.ok(t.length >= 3 && t.length <= 6, `${v}: ${t}`); assert.equal(new Set(t.map(x => fmtUSD(x))).size, t.length, `${v} repeats a label`); }
+});

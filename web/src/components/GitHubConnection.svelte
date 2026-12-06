@@ -1,6 +1,8 @@
 <script>
   import {onDestroy} from 'svelte';
   import ForgeCredential from './ForgeCredential.svelte';
+  import ForgeAuthOff from './ForgeAuthOff.svelte';
+  import {controllerReason} from '../lib/forge.js';
   import {ui, need} from '../lib/store.svelte.js';
   import {enc, noteStatus} from '../lib/api.js';
   import {redactText} from '../lib/format.js';
@@ -14,8 +16,9 @@
   const admin = $derived(principal?.id && ['owner', 'admin'].includes(principal.role));
   const credentialNeed = $derived(need('GET', credential, {signedIn: true}) || need('PUT', credential, {signedIn: true}) || need('POST', `${credential}/remove`, {signedIn: true}));
   const testNeed = $derived(need('GET', whoami));
-  let account = $state(''), error = $state(''), testing = $state(false), changing = $state(false), generation = 0;
-  function reset() { generation++; account = ''; error = ''; testing = false; }
+  const authOff = $derived(ui.auth.status === 'ready' && !ui.auth.required);
+  let account = $state(''), error = $state(''), reason = $state(''), testing = $state(false), changing = $state(false), generation = 0;
+  function reset() { generation++; account = ''; error = ''; reason = ''; testing = false; }
   onDestroy(() => { generation++; });
   async function test() {
     if (testing || changing || testNeed) return;
@@ -28,6 +31,8 @@
       if (!res.ok) {
         noteStatus(whoami, res.status);
         if (res.status === 404) { error = 'The connection test is unavailable on this controller.'; return; }
+        const detail = await res.json().catch(() => ({}));
+        if (current()) reason = controllerReason({detail});
         throw new Error();
       }
       const data = await res.json();
@@ -44,13 +49,15 @@
   </header>
   <div class="body">
     <p>Repository: <strong>{repository}</strong></p>
-    {#if error}<p class="note warn" role="alert">{error}</p>
+    {#if error}<div class="note warn" role="alert">{error}{#if reason}<p class="reason">The controller said: <span data-whoami-reason>{reason}</span></p>{/if}</div>
     {:else}<p class={account ? 'note ok' : 'hint'} role="status">{testNeed ? 'The controller did not grant access to test this connection.' : testing ? 'Testing the connection...' : account ? `Connected as ${account}.` : 'Not tested.'}</p>{/if}
     <section class="stack tight" aria-labelledby="{uid}-host"><h3 id="{uid}-host">Controller host sign-in</h3>
       <p class="hint">Run <code>gh auth login --hostname github.com</code> on the controller host as the account that runs the controller. A saved project token takes priority over this sign-in. Select <b>Test connection</b> to check the account.</p>
     </section>
     {#if admin && !credentialNeed}
       <ForgeCredential {project} github onchange={() => { changing = true; reset(); }} onsettled={() => changing = false} />
+    {:else if authOff}
+      <section class="stack tight" aria-labelledby="{uid}-pat"><h3 id="{uid}-pat">Personal access token</h3><ForgeAuthOff /></section>
     {:else}
       <section class="stack tight" aria-labelledby="{uid}-pat"><h3 id="{uid}-pat">Personal access token</h3>
         <p class="hint">{admin ? 'This controller does not offer project token management for this account. Use host sign-in or update the controller.' : 'Only a signed-in Admin or Owner can add, replace or remove a token for this Entropy project.'}</p>
@@ -61,5 +68,6 @@
 </section>
 
 <style>
-  strong, [role=status] { overflow-wrap: anywhere; }
+  strong, [role=status], .reason { overflow-wrap: anywhere; }
+  .reason { margin: var(--s-1) 0 0; }
 </style>

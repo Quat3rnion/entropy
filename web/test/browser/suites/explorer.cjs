@@ -78,9 +78,14 @@ module.exports = suite('explorer', [
     await crumbs.getByRole('button', {name: 'lib'}).click(); assert.equal(await t.page.evaluate(() => document.activeElement.dataset.path), 'src/lib'); assert.match(await t.page.locator('#pv-h').innerText(), /Directory/);
     await t.page.getByRole('button', {name: 'util.rs'}).first().click(); await t.page.getByLabel('Contents of src/lib/util.rs').waitFor();
   }},
-  {name: 'Files view: names with spaces show a warning and the controller error, not a blank preview', needs: ['fs', 'directory'], allowResourceErrors: true, fn: async t => {
-    const e = need(await projectRoot(t), 'my file.txt'); await openFiles(t); assert.equal(await item(t, e.path).locator('.badge', {hasText: 'special name'}).count(), 1);
-    await item(t, e.path).click(); const alert = t.page.locator('main .note.bad[role=alert]'); await alert.waitFor(); const txt = await alert.innerText(); assert.match(txt, /Could not read my file\.txt: .*400/); assert.match(await t.page.locator('main').innerText(), /without decoding it/);
+  {name: 'Files view: a name with a space opens when the controller decodes the path; otherwise the controller error and the special-name hint show, not a blank preview', needs: ['fs', 'directory'], allowResourceErrors: true, fn: async t => {
+    const e = need(await projectRoot(t), 'my file.txt'); await openFiles(t); assert.equal(await item(t, e.path).locator('.badge', {hasText: 'special name'}).count(), 0, 'no badge before an error');
+    await item(t, e.path).click(); await t.page.locator('main [aria-label="Contents of my file.txt"], main .note.bad[role=alert]').first().waitFor();
+    const alert = t.page.locator('main .note.bad[role=alert]');
+    if (await alert.count()) { assert.match(await alert.innerText(), /Could not read my file\.txt: .*400/); assert.equal(await t.page.locator('main [data-special-name]').count(), 1); }
+    else assert.match(await t.page.getByLabel('Contents of my file.txt').innerText(), /name with a space/);
+    await item(t, need(await projectRoot(t), 'my dir').path).click(); await t.page.waitForTimeout(400);
+    if (await t.page.locator('main .note.bad[role=alert]', {hasText: 'Could not list my dir'}).count()) assert.equal(await t.page.locator('main [data-special-name]').count(), 1, 'the directory error has the special-name hint (CD-12)');
   }},
   {name: 'Files view: the loading state shows while the listing is pending (delayed response)', needs: ['directory'], allowResourceErrors: true, fn: async t => {
     let release, armed = false; const gate = new Promise(r => { release = r; }); await fake(t.page).route(['GET /api/fs/project'], async r => { if (armed) await gate; return r.continue(); }, {url: /\/api\/fs\/project\?/});

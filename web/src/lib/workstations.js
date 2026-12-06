@@ -76,6 +76,9 @@ export const RESET_PARTS = [
   {value: 'all', label: 'Everything', lost: 'Removes the overlay and the home. The agent starts from a clean workstation.'}
 ];
 export const resetPart = v => RESET_PARTS.find(p => p.value === v) ?? RESET_PARTS[0];
+/** The reset parts for one workstation. Without the overlay (sandbox fallback) only Home has something to remove. */
+export const resetPartsFor = w => RESET_PARTS.map(p => ({...p, disabled: w?.overlay_available === false && p.value !== 'home'}));
+export const defaultPart = w => (w?.overlay_available === false ? 'home' : 'overlay');
 
 /** Text of an exit status: "exit 0", or "" when the controller did not report one. */
 export const exitText = e => (typeof e === 'number' ? `exit ${e}` : '');

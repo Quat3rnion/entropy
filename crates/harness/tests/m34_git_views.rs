@@ -71,6 +71,95 @@ fn project_with_repo(controller: &Controller, repo: &DisposableRepo) -> String {
     project.id
 }
 
+fn repo_with_merge(label: &str) -> DisposableRepo {
+    let repo = DisposableRepo::new(label);
+    let base = default_branch(&repo.root);
+    git(&repo.root, &["checkout", "-qb", "topic"]);
+    std::fs::write(repo.root.join("feature.txt"), "feature line\n").unwrap();
+    git(&repo.root, &["add", "feature.txt"]);
+    git(&repo.root, &["commit", "-qm", "topic change"]);
+    git(&repo.root, &["checkout", "-q", &base]);
+    git(
+        &repo.root,
+        &["merge", "-q", "--no-ff", "-m", "merge", "topic"],
+    );
+    repo
+}
+
+#[test]
+fn first_parent_timeline_excludes_merged_branch_commits() {
+    let repo = repo_with_merge("m34-first-parent");
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m34-first-parent"), 1).unwrap());
+    let project = project_with_repo(&controller, &repo);
+    let api = Api::new(controller);
+
+    for (first_parent, expected) in [
+        (1, vec!["merge", "baseline"]),
+        (0, vec!["merge", "topic change", "baseline"]),
+    ] {
+        let (status, body) = api.handle(
+            "GET",
+            &format!("/api/git/timeline?project={project}&first_parent={first_parent}"),
+            "",
+        );
+        assert_eq!(status, 200, "{body}");
+        let page = parsed(&body);
+        let subjects: Vec<_> = page["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["subject"].as_str().unwrap())
+            .collect();
+        assert_eq!(subjects, expected);
+    }
+}
+
+#[test]
+fn file_history_reports_uncounted_lines_as_null() {
+    let repo = repo_with_history("m34-file-counts", 1);
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m34-file-counts"), 1).unwrap());
+    let project = project_with_repo(&controller, &repo);
+    let api = Api::new(controller);
+    let (status, body) = api.handle(
+        "GET",
+        &format!("/api/git/file_history?project={project}&path=app.rs"),
+        "",
+    );
+    assert_eq!(status, 200, "{body}");
+    let history = parsed(&body);
+    let row = &history[0];
+    assert_eq!(row["subject"], "change 0");
+    assert_eq!(row.get("insertions"), Some(&Value::Null), "{body}");
+    assert_eq!(row.get("deletions"), Some(&Value::Null), "{body}");
+}
+
+#[test]
+fn merge_commit_patch_and_file_table_compare_to_the_first_parent() {
+    let repo = repo_with_merge("m34-merge-diff");
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m34-merge-diff"), 1).unwrap());
+    let project = project_with_repo(&controller, &repo);
+    let api = Api::new(controller);
+    let (status, body) = api.handle(
+        "GET",
+        &format!("/api/git/commit?project={project}&sha={}", repo.head()),
+        "",
+    );
+    assert_eq!(status, 200, "{body}");
+    let detail = parsed(&body);
+    let expected = repo.git(&["diff", "HEAD^1", "HEAD", "--"]);
+    assert!(expected.status.success());
+    let expected = String::from_utf8(expected.stdout).unwrap();
+    assert!(expected.contains("+feature line"));
+    assert_eq!(detail["patch"].as_str(), Some(expected.as_str()));
+    assert_eq!(
+        detail["summary"]["files"],
+        json!([{"path": "feature.txt", "insertions": 1, "deletions": 0, "binary": false}])
+    );
+}
+
 #[test]
 fn timeline_branches_stashes_and_file_history_read_real_state() {
     let repo = repo_with_history("m34-timeline", 3);

@@ -6526,7 +6526,11 @@ export interface paths {
         /** GET git/file_history */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    project?: string;
+                    path?: string;
+                    limit?: string;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -6534,12 +6538,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["GitFileHistoryRow"][];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -18899,12 +18903,12 @@ export interface paths {
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["ReclaimResult"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -21509,6 +21513,25 @@ export interface components {
             connected: components["schemas"]["ConnectedForgeSource"] | null;
             github: string | null;
         };
+        GitFileHistoryRow: {
+            /** Format: date-time */
+            at: string;
+            author: string;
+            /** @description File history does not count removed lines. */
+            deletions: null;
+            email: string;
+            files_changed: number;
+            /** @description File history does not count added lines. */
+            insertions: null;
+            parents: string[];
+            refs: {
+                kind: string;
+                name: string;
+            }[];
+            sha: string;
+            short_sha: string;
+            subject: string;
+        };
         GitHubCredentialRemove: {
             /** @constant */
             origin: "https://github.com";
@@ -21931,6 +21954,14 @@ export interface components {
             /** @enum {string} */
             vendor_revocation: "revoked" | "not_supported" | "not_signed_in" | "failed";
         };
+        ReclaimResult: {
+            /** @description Card IDs that were blocked at the failure limit. */
+            blocked: string[];
+            /** @description Number of expired runs marked stale. */
+            failed_runs: number;
+            /** @description Card IDs whose expired runs can be retried. */
+            reclaimed: string[];
+        };
         RouteHint: {
             allowed: boolean;
             method: string;
@@ -21963,7 +21994,14 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        StatsEstimateRow: {
+            api_equivalent_cost: components["schemas"]["ApiEquivalentCost"];
+        } & {
+            [key: string]: unknown;
+        };
         StatsReport: {
+            by_agent?: components["schemas"]["StatsEstimateRow"][];
+            by_kind?: components["schemas"]["StatsEstimateRow"][];
             by_model: ({
                 api_equivalent_cost: components["schemas"]["ApiEquivalentCost"];
                 model_id: string;
@@ -21971,12 +22009,19 @@ export interface components {
             } & {
                 [key: string]: unknown;
             })[];
+            by_project?: components["schemas"]["StatsEstimateRow"][];
             by_provider: ({
                 api_equivalent_cost: components["schemas"]["ApiEquivalentCost"];
                 provider_id: string | null;
             } & {
                 [key: string]: unknown;
             })[];
+            heatmap?: components["schemas"]["StatsEstimateRow"][];
+            series?: components["schemas"]["StatsEstimateRow"][];
+            series_by_model?: {
+                model: string;
+                points: components["schemas"]["StatsEstimateRow"][];
+            }[];
             totals: {
                 api_equivalent_cost: components["schemas"]["ApiEquivalentCost"];
             } & {

@@ -308,6 +308,45 @@ fn assert_historical_codex_comparison(state: State) {
         .find(|row| row["provider_id"] == "subscription")
         .unwrap();
     assert_cost(&provider_stats["api_equivalent_cost"], all);
+    for (key, id, value) in [
+        ("by_project", "project_id", project.as_str()),
+        ("by_agent", "agent", "worker"),
+    ] {
+        let rows = stats[key].as_array().unwrap();
+        let row = rows.iter().find(|r| r[id] == value).unwrap();
+        assert_cost(&row["api_equivalent_cost"], expected);
+        assert!(row["cost"].is_null());
+    }
+    let no_estimate = stats["by_agent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["agent"] == "other")
+        .unwrap();
+    assert_eq!(no_estimate.get("api_equivalent_cost"), Some(&Value::Null));
+    for key in ["by_kind", "series", "heatmap"] {
+        let row = stats[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["requests"].as_u64().unwrap() > 0)
+            .unwrap();
+        assert_cost(&row["api_equivalent_cost"], all);
+    }
+    let model_series = stats["series_by_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["model"] == format!("subscription:{model}"))
+        .unwrap();
+    let point = model_series["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["t"] == "2026-01-01T00:00:00Z")
+        .unwrap();
+    assert_cost(&point["api_equivalent_cost"], expected + 0.5285);
+    assert_eq!(point["cost"], 0.25);
 
     for (path, amount) in [
         ("/api/usage", all),

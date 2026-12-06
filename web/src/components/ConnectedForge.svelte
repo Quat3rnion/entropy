@@ -9,6 +9,7 @@
   import Combo from './Combo.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import ForgeCredential from './ForgeCredential.svelte';
+  import ForgeAuthOff from './ForgeAuthOff.svelte';
   import {api, enc, post} from '../lib/api.js';
   import {connectedName, safeUrl, sameRepository} from '../lib/forge.js';
   import {cardOptions, redactText} from '../lib/format.js';
@@ -131,6 +132,8 @@
       {#key JSON.stringify([principal.id, project, source.repository_key])}
         <ForgeCredential {project} {source} onchange={() => unchecked = true} />
       {/key}
+    {:else if !stale && ui.auth?.status === 'ready' && !ui.auth?.required}
+      <ForgeAuthOff what="the instance token" />
     {:else if !stale}
       <p class="hint">{admin ? 'This controller does not grant token management for this project.' : 'Only a signed-in administrator can manage the instance token.'}</p>
     {/if}

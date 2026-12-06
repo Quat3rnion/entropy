@@ -1321,6 +1321,79 @@
         ],
         "type": "object"
       },
+      "GitFileHistoryRow": {
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "deletions": {
+            "description": "File history does not count removed lines.",
+            "type": "null"
+          },
+          "email": {
+            "type": "string"
+          },
+          "files_changed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "insertions": {
+            "description": "File history does not count added lines.",
+            "type": "null"
+          },
+          "parents": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "refs": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "sha": {
+            "type": "string"
+          },
+          "short_sha": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha",
+          "short_sha",
+          "parents",
+          "subject",
+          "author",
+          "email",
+          "at",
+          "refs",
+          "files_changed",
+          "insertions",
+          "deletions"
+        ],
+        "type": "object"
+      },
       "GitHubCredentialRemove": {
         "additionalProperties": false,
         "properties": {
@@ -2729,6 +2802,35 @@
         ],
         "type": "object"
       },
+      "ReclaimResult": {
+        "properties": {
+          "blocked": {
+            "description": "Card IDs that were blocked at the failure limit.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "failed_runs": {
+            "description": "Number of expired runs marked stale.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reclaimed": {
+            "description": "Card IDs whose expired runs can be retried.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "reclaimed",
+          "blocked",
+          "failed_runs"
+        ],
+        "type": "object"
+      },
       "RouteHint": {
         "properties": {
           "allowed": {
@@ -2847,9 +2949,33 @@
         ],
         "type": "object"
       },
+      "StatsEstimateRow": {
+        "additionalProperties": true,
+        "properties": {
+          "api_equivalent_cost": {
+            "$ref": "#/components/schemas/ApiEquivalentCost"
+          }
+        },
+        "required": [
+          "api_equivalent_cost"
+        ],
+        "type": "object"
+      },
       "StatsReport": {
         "additionalProperties": true,
         "properties": {
+          "by_agent": {
+            "items": {
+              "$ref": "#/components/schemas/StatsEstimateRow"
+            },
+            "type": "array"
+          },
+          "by_kind": {
+            "items": {
+              "$ref": "#/components/schemas/StatsEstimateRow"
+            },
+            "type": "array"
+          },
           "by_model": {
             "items": {
               "additionalProperties": true,
@@ -2876,6 +3002,12 @@
             },
             "type": "array"
           },
+          "by_project": {
+            "items": {
+              "$ref": "#/components/schemas/StatsEstimateRow"
+            },
+            "type": "array"
+          },
           "by_provider": {
             "items": {
               "additionalProperties": true,
@@ -2893,6 +3025,39 @@
               "required": [
                 "api_equivalent_cost",
                 "provider_id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "heatmap": {
+            "items": {
+              "$ref": "#/components/schemas/StatsEstimateRow"
+            },
+            "type": "array"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/StatsEstimateRow"
+            },
+            "type": "array"
+          },
+          "series_by_model": {
+            "items": {
+              "properties": {
+                "model": {
+                  "type": "string"
+                },
+                "points": {
+                  "items": {
+                    "$ref": "#/components/schemas/StatsEstimateRow"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "model",
+                "points"
               ],
               "type": "object"
             },
@@ -8737,12 +8902,39 @@
     },
     "/api/git/file_history": {
       "get": {
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/GitFileHistoryRow"
+                  },
+                  "type": "array"
+                }
               }
             },
             "description": "Successful controller response."
@@ -20102,10 +20294,12 @@
           "required": false
         },
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ReclaimResult"
+                }
               }
             },
             "description": "Successful controller response."

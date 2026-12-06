@@ -2578,7 +2578,7 @@ impl Api {
             }
             GetFsRoots => ok(json!(self.controller.explorer.roots())),
             GetFsBrowse => {
-                let path = query_param(path, "path").unwrap_or_default();
+                let path = query_param_text(path, "path").unwrap_or_default();
                 match self.controller.explorer.browse(&path) {
                     Ok(entries) => ok(json!(entries)),
                     Err(err) => bad(&err.to_string()),
@@ -2593,7 +2593,7 @@ impl Api {
             }
             GetFsProject => {
                 let project_id = query_param(path, "project").unwrap_or_default();
-                let rel = query_param(path, "path").unwrap_or_default();
+                let rel = query_param_text(path, "path").unwrap_or_default();
                 if self.controller.on_phone()
                     && !rel.is_empty()
                     && !crate::policy::canonical_path(&rel)
@@ -2619,7 +2619,7 @@ impl Api {
             }
             GetFsRead => {
                 let project_id = query_param(path, "project").unwrap_or_default();
-                let rel = query_param(path, "path").unwrap_or_default();
+                let rel = query_param_text(path, "path").unwrap_or_default();
                 if self.controller.on_phone() && !crate::policy::canonical_path(&rel) {
                     return bad("Expected a path in the phone workspace.");
                 }
@@ -3521,7 +3521,7 @@ impl Api {
                     .controller
                     .reclaim_stale(chrono::Duration::seconds(seconds), limit)
                 {
-                    Ok(cards) => ok(json!({"reclaimed": cards})),
+                    Ok(result) => ok(json!(result)),
                     Err(err) => bad(&err),
                 }
             }

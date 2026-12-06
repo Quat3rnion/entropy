@@ -5,7 +5,7 @@
 use harness::board::CardStatus;
 use harness::controller::Controller;
 use harness::server::Api;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn parsed(body: &str) -> Value {
@@ -82,6 +82,50 @@ fn stalled_and_release_routes() {
     // Releasing a card that is not running is refused.
     let (status, body) = api.handle("POST", &format!("/api/cards/{card}/release"), "");
     assert_eq!(status, 400, "{body}");
+}
+
+#[test]
+fn reclaim_reports_both_retryable_and_blocked_cards() {
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m50-reclaim"), 2).unwrap());
+    let (_, blocked) = running_card(&controller);
+    let (_, reclaimed) = running_card(&controller);
+    let first = controller
+        .lifecycle
+        .run_for_card(&blocked)
+        .unwrap()
+        .unwrap();
+    let second = controller
+        .lifecycle
+        .run_for_card(&reclaimed)
+        .unwrap()
+        .unwrap();
+    controller
+        .lifecycle
+        .fail(&first.id, "earlier failure")
+        .unwrap();
+    controller.heartbeat(&first.id, "resumed").unwrap();
+
+    let api = Api::new(controller);
+    let (status, body) = api.handle(
+        "POST",
+        "/api/runs/reclaim",
+        r#"{"timeout_secs":0,"failure_limit":2}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        parsed(&body),
+        json!({"reclaimed":[reclaimed],"blocked":[blocked],"failed_runs":2})
+    );
+    assert_eq!(
+        api.controller.board.card(&blocked).unwrap().status,
+        CardStatus::Blocked
+    );
+    for run_id in [first.id, second.id] {
+        let (status, body) = api.handle("GET", &format!("/api/runs/{run_id}"), "");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(parsed(&body)["state"], "stale");
+    }
 }
 
 #[allow(dead_code)]

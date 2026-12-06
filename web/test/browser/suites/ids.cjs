@@ -39,10 +39,14 @@ module.exports = suite('ids', [
     await t.open(); const c = t.combo('Open a card'); await c.click(); await c.fill('card-not-a-real-card-id'); await t.page.keyboard.press('Enter');
     assert.equal(await t.page.getByRole('complementary', {name: 'Card inspector'}).count(), 0, 'inspector opened for an unloaded id');
   }},
-  {name: 'session select: lists the sessions of the project or is disabled with a reason', fn: async t => {
-    await t.open({view: 'sessions'}); const c = t.combo('Session');
-    if (t.data.sessions.length) { assert.ok(!(await c.isDisabled())); await c.click(); assert.equal(await t.page.locator('ul[role=listbox] > li[role=option]').count(), t.data.sessions.length); }
-    else { assert.ok(await c.isDisabled()); assert.match(await t.page.locator('.sess-pick .hint').innerText(), /no sessions recorded/i); }
+  {name: 'sessions are chosen from the loaded list, with one search box and no ID entry (OP-7)', fn: async t => {
+    await t.open({view: 'sessions'});
+    assert.equal(await t.page.getByRole('combobox', {name: 'Session', exact: true}).count(), 0, 'a second session search came back');
+    assert.equal(await t.page.locator('input[type=search]#sess-q').count(), 1);
+    if (t.data.sessions.length) {
+      const row = t.page.locator('[data-session-row] .rowbtn').first(); await row.waitFor(); await row.click();
+      await t.page.locator('#sd-h').waitFor(); assert.equal(await row.getAttribute('aria-pressed'), 'true');
+    } else { await t.page.getByRole('heading', {name: 'No sessions'}).waitFor(); }
   }},
   {name: 'run select: lists runs or is disabled with a reason; the run id is shown read-only', fn: async t => {
     await t.open({view: 'sessions'}); await t.page.locator('#st-runs').click(); await t.page.waitForTimeout(500); const c = t.combo('Run');

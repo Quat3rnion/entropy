@@ -84,6 +84,7 @@ module.exports = suite('lsp', [
     assert.equal(await py.locator('[data-lsp-hint]').innerText(), 'npm install -g pyright'); assert.equal(await py.locator('[data-lsp-hint]').evaluate(e => e.tagName), 'CODE'); assert.equal(await py.locator('.note.bad').count(), 0);
     const prereq = row(t, 'shell').locator('[data-lsp-prereq]'); assert.match(await prereq.innerText(), /Needs ShellCheck on PATH/); assert.ok(await prereq.evaluate(e => e.classList.contains('warn') && !e.classList.contains('bad')), 'the prerequisite is not warning-toned');
     assert.equal(await row(t, 'lua').locator('[data-lsp-prereq]').count(), 0); assert.match(await row(t, 'cpp').locator('[data-lsp-prereq]').innerText(), /compile_commands\.json/);
+    assert.ok(await row(t, 'cpp').locator('[data-lsp-prereq]').evaluate(e => !e.classList.contains('warn') && !e.classList.contains('note')), 'an installed server shows its prerequisite as neutral text (CD-18)');
     assert.match(await t.page.locator('[data-lsp-what]').innerText(), /diagnostics[\s\S]*honest status[\s\S]*unavailable for that language[\s\S]*cargo check/); assert.match(await t.page.locator('[data-lsp-host]').innerText(), /controller account[\s\S]*PATH[\s\S]*does not install or start/);
     assert.equal(await t.page.locator('table.lsp-table td:not([data-label])').count(), 0, 'a cell has no data-label'); await t.shot(`lsp-panel-${t.vpName}.png`); await noOverflow(t);
   }},

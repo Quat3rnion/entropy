@@ -186,6 +186,23 @@ module.exports = suite('enrollment', [
       await t.page.locator('.note.ok', {hasText: directory}).waitFor();
       assert.deepEqual(calls, ['create', project.id, project.id]);
     }},
+  {name: 'Projects: enrolling into a project that has a directory always asks to confirm the replacement and names the old directory (CD-7)',
+    viewports: ['desktop', 'mobile'], needs: ['project', 'fs'], fn: async t => {
+      const fake = controller(t.page, 'enrollment'), id = t.data.projectId, old = '/srv/old-checkout', posts = [];
+      await fake.route('GET /api/projects', r => json(r, t.data.projects.map(p => p.id === id ? {...p, directory: old} : p)));
+      await fake.route('GET /api/fs/enrollment', r => json(r, {kind: 'checkout'}));
+      await fake.route('POST /api/projects/{project}/location', r => { posts.push(r.params.project); return json(r, {...t.data.projects.find(p => p.id === id), directory: '/x'}); });
+      const {form} = await openFolder(t, 'Projects');
+      await form.getByRole('button', {name: 'Existing project'}).click();
+      await t.combo('Project to enroll into').click(); await t.page.getByRole('option').filter({hasText: old}).first().click();
+      await form.locator('[data-enroll-replace-hint]').waitFor();
+      await form.getByRole('button', {name: 'Enroll checkout'}).click();
+      const group = form.getByRole('group', {name: 'Confirm directory replacement'}); await group.waitFor();
+      assert.match(await group.locator('[data-enroll-replaces]').innerText(), /already uses \/srv\/old-checkout[\s\S]*does not delete/);
+      assert.deepEqual(posts, [], 'a POST went out before the confirmation');
+      await t.shot(`enroll-replace-${t.vpName}.png`);
+      await group.getByRole('button', {name: 'Cancel'}).click(); assert.equal(await group.count(), 0); assert.deepEqual(posts, []);
+    }},
   {name: 'Projects: changing the destination discards both a pending folder check and an open confirmation',
     needs: ['project', 'fs'], fn: async t => {
       const fake = controller(t.page, 'enrollment');

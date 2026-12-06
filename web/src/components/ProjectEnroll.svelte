@@ -14,6 +14,8 @@
     [['create', 'Create', 'Create empty project'], ['enroll', 'Enroll', 'Enroll existing checkout'], ['clone', 'Clone', 'Clone from SSH remote']]);
   const rows = $derived(projectRows().rows);
   let enrollment = $state();
+  // The directory that enrollment into an existing project replaces. The confirmation step names it.
+  const replaces = $derived(mode === 'enroll' && which === 'existing' && target ? (rows.find(r => r.id === target)?.directory ?? '') : '');
   const enrollmentNeed = $derived(need('POST', '/projects/id/location') || (which === 'new' && need('POST', '/projects')) || '');
   const urlBad = $derived(phone ? httpsProblem(url) : sshUrlProblem(url));
   const needsName = $derived(mode === 'create' || mode === 'clone' || (mode === 'enroll' && which === 'new'));
@@ -71,6 +73,7 @@
       {#if which === 'existing'}
         <Combo label="Project to enroll into" bind:value={target} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError}
           error={ui.projectsError && !rows.length ? ui.projectsError : ''} empty="The controller has no projects. Use New project, or create one first." placeholder="Search projects" />
+        {#if replaces}<p class="hint" data-enroll-replace-hint>This project already has a directory. Enrollment replaces it, and you confirm before it changes.</p>{/if}
       {/if}
     {/if}
     {#if needsName}
@@ -99,7 +102,7 @@
     {/if}
     {#if mode === 'enroll'}
       {#key JSON.stringify([dir, which, target, name, ui.project])}
-        <EnrollDirectoryAction bind:this={enrollment} directory={dir} label={which === 'new' ? 'Create and enroll' : 'Enroll checkout'} {ready} requiredRole={enrollmentNeed} onenroll={enroll} />
+        <EnrollDirectoryAction bind:this={enrollment} directory={dir} label={which === 'new' ? 'Create and enroll' : 'Enroll checkout'} {ready} requiredRole={enrollmentNeed} onenroll={enroll} replaces={replaces} />
       {/key}
     {:else}
       <button class="btn small primary" disabled={!ready}>{ui.busy ? 'Working...' : mode === 'create' ? 'Create project' : 'Clone and create'}</button>
