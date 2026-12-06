@@ -56,12 +56,12 @@
   async function link() {
     if (!chosen) return; msg = null; const it = chosen;
     const desc = `${github && kind === 'merge_request' ? 'pull request' : kindLabel(kind)} ${itemRef(kind, it.iid, github)}`;
-    const ok = await submit(async () => { const r = await post(`/cards/${enc(card.id)}/forge/link`, github ? {forge: 'github', kind, iid: it.iid} : linkPayload(kind, gitlab, it.iid)); pick = ''; await refreshForgeLinks(); return r; }, `Linked ${desc}.`, card.title);
+    const ok = await submit(async () => { const r = await post(`/cards/${enc(card.id)}/forge/link`, github ? {forge: 'github', kind, iid: it.iid} : linkPayload(kind, gitlab, it.iid, it.web_url)); pick = ''; await refreshForgeLinks(); return r; }, `Linked ${desc}.`, card.title);
     msg = ok ? {ok: `Linked ${desc} to this card.`} : {error: ui.failure};
   }
   async function importIt() {
     if (!chosen) return; msg = null; const it = chosen;
-    const ok = await submit(async () => { const r = await post(`/cards/${enc(card.id)}/forge/import`, importPayload(ui.project, kind, gitlab, it.iid)); msg = {created: r.card}; pick = ''; await Promise.all([refreshBoard(), refreshForgeLinks()]); return r; },
+    const ok = await submit(async () => { const r = await post(`/cards/${enc(card.id)}/forge/import`, importPayload(ui.project, kind, gitlab, it.iid, it.web_url)); msg = {created: r.card}; pick = ''; await Promise.all([refreshBoard(), refreshForgeLinks()]); return r; },
       r => `Created card "${r.card?.title ?? ''}" from ${kindLabel(kind)} ${ref(kind, it.iid)}.`, ref(kind, it.iid));
     if (!ok) msg = {error: ui.failure};
   }

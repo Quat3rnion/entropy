@@ -92,13 +92,22 @@ impl ForgeCredentials {
         instance: &Instance,
         token: &str,
     ) -> Result<(), CredentialError> {
+        let (provider, instance) = credential_key(kind, instance);
+        self.put_bound(provider, instance, token)
+    }
+
+    pub(crate) fn put_bound(
+        &self,
+        provider: &str,
+        binding: &str,
+        token: &str,
+    ) -> Result<(), CredentialError> {
         if !valid_token(token) {
             return Err(CredentialError::InvalidToken);
         }
-        let (provider, instance) = credential_key(kind, instance);
         // Protect the key along with the token. A copied ciphertext must not
         // resolve for a different provider or base, even with the same state key.
-        let payload = serde_json::to_string(&(provider, instance, token))
+        let payload = serde_json::to_string(&(provider, binding, token))
             .map_err(|_| CredentialError::Encryption)?;
         let encrypted = self
             .secrets
@@ -110,7 +119,7 @@ impl ForgeCredentials {
             .execute(
                 "INSERT INTO credentials (provider, instance, encrypted) VALUES (?1, ?2, ?3)
                  ON CONFLICT(provider, instance) DO UPDATE SET encrypted = excluded.encrypted",
-                params![provider, instance, encrypted],
+                params![provider, binding, encrypted],
             )
             .map_err(|_| CredentialError::Storage)?;
         Ok(())
@@ -122,10 +131,14 @@ impl ForgeCredentials {
         instance: &Instance,
     ) -> Result<(), CredentialError> {
         let (provider, instance) = credential_key(kind, instance);
+        self.clear_bound(provider, instance)
+    }
+
+    pub(crate) fn clear_bound(&self, provider: &str, binding: &str) -> Result<(), CredentialError> {
         self.lock()?
             .execute(
                 "DELETE FROM credentials WHERE provider = ?1 AND instance = ?2",
-                params![provider, instance],
+                params![provider, binding],
             )
             .map_err(|_| CredentialError::Storage)?;
         Ok(())
@@ -138,10 +151,18 @@ impl ForgeCredentials {
         instance: &Instance,
     ) -> Result<bool, CredentialError> {
         let (provider, instance) = credential_key(kind, instance);
+        self.present_bound(provider, instance)
+    }
+
+    pub(crate) fn present_bound(
+        &self,
+        provider: &str,
+        binding: &str,
+    ) -> Result<bool, CredentialError> {
         self.lock()?
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM credentials WHERE provider = ?1 AND instance = ?2)",
-                params![provider, instance],
+                params![provider, binding],
                 |row| row.get(0),
             )
             .map_err(|_| CredentialError::Storage)
@@ -154,11 +175,19 @@ impl ForgeCredentials {
         instance: &Instance,
     ) -> Result<Option<String>, CredentialError> {
         let (provider, instance) = credential_key(kind, instance);
+        self.resolve_bound(provider, instance)
+    }
+
+    pub(crate) fn resolve_bound(
+        &self,
+        provider: &str,
+        binding: &str,
+    ) -> Result<Option<String>, CredentialError> {
         let encrypted: Option<String> = self
             .lock()?
             .query_row(
                 "SELECT encrypted FROM credentials WHERE provider = ?1 AND instance = ?2",
-                params![provider, instance],
+                params![provider, binding],
                 |row| row.get(0),
             )
             .optional()
@@ -174,7 +203,7 @@ impl ForgeCredentials {
             .map_err(|_| CredentialError::Decryption)?;
         let (saved_provider, saved_instance, token): (String, String, String) =
             serde_json::from_str(&payload).map_err(|_| CredentialError::Decryption)?;
-        if saved_provider != provider || saved_instance != instance || !valid_token(&token) {
+        if saved_provider != provider || saved_instance != binding || !valid_token(&token) {
             return Err(CredentialError::Decryption);
         }
         Ok(Some(token))

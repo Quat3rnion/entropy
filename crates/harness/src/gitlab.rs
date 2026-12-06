@@ -1,12 +1,14 @@
-//! GitLab REST integration: issues, merge requests, branches and comments.
+//! GitLab integration: issues, merge requests, branches and comments.
 //!
-//! The base URL defaults to git.lumina.software, so a self-hosted instance
-//! works without configuration. A token comes from the controller environment
-//! by declared variable name and is never stored, logged or returned. Every
-//! request is bounded, and Git operations run with argument vectors, never a
-//! shell.
+//! Reads can use a stored PAT, a host's glab sign-in, or a legacy environment
+//! token. Remote credentials must not appear in command arguments or errors
+//! on the explicit credential paths.
 
+use crate::forge::ForgeError;
 use chrono::{DateTime, Utc};
+use reqwest::blocking::Response;
+use reqwest::header::HeaderValue;
+use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -112,12 +114,152 @@ impl std::fmt::Display for ForgeApiError {
 }
 impl std::error::Error for ForgeApiError {}
 
-fn client() -> Result<reqwest::blocking::Client, ForgeApiError> {
-    reqwest::blocking::Client::builder()
+fn client(no_redirect: bool, scoped: bool) -> Result<reqwest::blocking::Client, ForgeApiError> {
+    let mut builder = reqwest::blocking::Client::builder()
         .timeout(TIMEOUT)
-        .user_agent("entropy-harness")
+        .user_agent("entropy-harness");
+    if no_redirect {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    builder
         .build()
-        .map_err(|e| ForgeApiError::Network(e.to_string()))
+        .map_err(|error| network_error(scoped, error))
+}
+
+fn network_error(scoped: bool, error: impl std::fmt::Display) -> ForgeApiError {
+    ForgeApiError::Network(if scoped {
+        "connection failed".into()
+    } else {
+        error.to_string()
+    })
+}
+
+fn decode_error(scoped: bool, error: impl std::fmt::Display) -> ForgeApiError {
+    ForgeApiError::Decode(if scoped {
+        "invalid response".into()
+    } else {
+        error.to_string()
+    })
+}
+
+fn response_error(status: u16) -> ForgeApiError {
+    match status {
+        401 => ForgeApiError::Unauthorized,
+        404 => ForgeApiError::NotFound("GitLab resource".into()),
+        _ => ForgeApiError::Http(
+            status,
+            match status {
+                300..=399 => "redirect refused",
+                403 => "forbidden",
+                429 => "rate limited",
+                _ => "request failed",
+            }
+            .into(),
+        ),
+    }
+}
+
+fn forge_error(error: ForgeApiError) -> ForgeError {
+    match error {
+        ForgeApiError::Http(429, _) => ForgeError::RateLimited(Duration::from_secs(60)),
+        _ => ForgeError::Read(error.to_string()),
+    }
+}
+
+enum WireResponse {
+    Rest(Response),
+    Glab {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        body: String,
+    },
+}
+
+impl WireResponse {
+    fn from_glab(output: String) -> Result<Self, ForgeApiError> {
+        let status = crate::forge_cli::glab_http_status(&output)
+            .filter(|code| (100..=599).contains(code))
+            .ok_or_else(|| decode_error(true, ""))?;
+        let (head, body) = ["\r\n\r\n", "\n\n", "\n\r\n"]
+            .into_iter()
+            .filter_map(|separator| output.split_once(separator))
+            .min_by_key(|(head, _)| head.len())
+            .ok_or_else(|| decode_error(true, ""))?;
+        let headers = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
+            .collect();
+        Ok(Self::Glab {
+            status,
+            headers,
+            body: body.to_string(),
+        })
+    }
+
+    fn status(&self) -> u16 {
+        match self {
+            Self::Rest(response) => response.status().as_u16(),
+            Self::Glab { status, .. } => *status,
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        match self {
+            Self::Rest(response) => response.headers().get(name)?.to_str().ok(),
+            Self::Glab { headers, .. } => headers.get(name).map(String::as_str),
+        }
+    }
+
+    fn value(self, scoped: bool) -> Result<Value, ForgeApiError> {
+        let value: Value = match self {
+            Self::Rest(response) => response.json().map_err(|error| decode_error(scoped, error)),
+            Self::Glab { body, .. } => {
+                serde_json::from_str(&body).map_err(|error| decode_error(scoped, error))
+            }
+        }?;
+        if scoped && value.is_object() {
+            // Some glab versions return a successful exit for a GitLab error
+            // envelope. Never parse one as an empty/missing GitLab record.
+            if let Some(message) = value.get("message").and_then(Value::as_str) {
+                let code = message
+                    .split_ascii_whitespace()
+                    .next()
+                    .and_then(|text| text.parse::<u16>().ok())
+                    .filter(|code| (400..=599).contains(code));
+                return Err(code.map_or_else(|| decode_error(true, ""), response_error));
+            }
+            if value.get("message").is_some() || value.get("error").is_some() {
+                return Err(decode_error(true, ""));
+            }
+        }
+        Ok(value)
+    }
+
+    /// `Some(None)` is an explicit final page; `None` means no metadata.
+    fn next_page(&self, page: u64) -> Option<Option<u64>> {
+        if let Some(next) = self.header("x-next-page") {
+            return Some(next.trim().parse::<u64>().ok().filter(|next| *next > page));
+        }
+        let link = self.header("link")?;
+        let next = link.split(',').find_map(|link| {
+            let (url, attributes) = link.trim().strip_prefix('<')?.split_once('>')?;
+            if !attributes
+                .split(';')
+                .any(|part| part.trim() == "rel=\"next\"")
+            {
+                return None;
+            }
+            // Use only the page number. Never send credentials to a URL
+            // from a pagination or redirect header.
+            url.split_once('?')?
+                .1
+                .split('&')
+                .find_map(|part| part.strip_prefix("page=")?.parse::<u64>().ok())
+        });
+        Some(next.filter(|next| *next > page))
+    }
 }
 
 fn string_at(value: &Value, pointer: &str) -> String {
@@ -206,11 +348,68 @@ fn parse_branch(item: &Value) -> GitLabBranch {
     }
 }
 
+enum Transport {
+    Rest {
+        api: String,
+        token: HeaderValue,
+        scoped: bool,
+    },
+    Glab {
+        host: String,
+    },
+}
+
+fn safe_endpoint(endpoint: &str) -> bool {
+    if endpoint.starts_with(['/', '-']) || endpoint.is_empty() {
+        return false;
+    }
+    let bytes = endpoint.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'%' {
+            if !bytes
+                .get(index + 1..index + 3)
+                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+            {
+                return false;
+            }
+        } else if !byte.is_ascii_alphanumeric() && !b"-._~/=?&".contains(byte) {
+            return false;
+        }
+    }
+    let path = endpoint.split('?').next().unwrap_or_default();
+    percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .is_ok_and(|decoded| {
+            !decoded.split('/').any(|segment| {
+                matches!(segment, "" | "." | "..")
+                    || segment.contains(['\\', '%', '?', '#'])
+                    || segment.chars().any(char::is_control)
+            })
+        })
+}
+
+fn redact_pat(value: &mut Value, token: &str) {
+    match value {
+        Value::String(text) => *text = text.replace(token, "[redacted]"),
+        Value::Array(rows) => rows.iter_mut().for_each(|row| redact_pat(row, token)),
+        Value::Object(fields) => {
+            *fields = std::mem::take(fields)
+                .into_iter()
+                .map(|(key, mut value)| {
+                    redact_pat(&mut value, token);
+                    (key.replace(token, "[redacted]"), value)
+                })
+                .collect();
+        }
+        _ => {}
+    }
+}
+
 /// One project's GitLab world. `project_id` is the GitLab numeric id or
 /// URL-encoded path; the caller supplies it from a loaded list.
 pub struct GitLab {
-    endpoints: GitLabEndpoints,
-    token: String,
+    transport: Transport,
+    legacy_link_origin: Option<String>,
 }
 
 impl GitLab {
@@ -245,87 +444,272 @@ impl GitLab {
         Self::from_env_with(&token, endpoints)
     }
 
-    /// Build a client from an explicit token. Only for tests and callers that
-    /// already hold a secret; the controller path is `from_env`.
+    /// Build a legacy client for tests that inject a fixture token.
     pub fn from_env_with(token: &str, endpoints: GitLabEndpoints) -> Result<Self, ForgeApiError> {
-        let token = token.trim().to_string();
-        if token.is_empty() {
+        if token.trim().is_empty() {
             return Err(ForgeApiError::NoToken("empty token".to_string()));
         }
-        Ok(Self { endpoints, token })
+        Self::rest(token, endpoints.api, false)
     }
 
-    fn get(&self, path: &str, query: &str) -> Result<Value, ForgeApiError> {
-        let url = format!(
-            "{}/{}{}{}",
-            self.endpoints.api.trim_end_matches('/'),
-            path.trim_start_matches('/'),
-            if query.is_empty() { "" } else { "?" },
-            query
-        );
-        let response = client()?
-            .get(&url)
-            .header("PRIVATE-TOKEN", &self.token)
-            .send()
-            .map_err(|e| ForgeApiError::Network(e.to_string()))?;
-        let status = response.status().as_u16();
-        let body = response
-            .text()
-            .map_err(|e| ForgeApiError::Decode(e.to_string()))?;
-        match status {
-            200..=299 => {
-                serde_json::from_str(&body).map_err(|e| ForgeApiError::Decode(e.to_string()))
+    /// Use a stored PAT only at the controller-selected API origin.
+    pub fn from_stored_pat(token: &str, endpoints: GitLabEndpoints) -> Result<Self, ForgeApiError> {
+        let parse = |raw: &str| {
+            Url::parse(raw).ok().filter(|url| {
+                let loopback = url.host_str().is_some_and(|host| {
+                    host == "localhost"
+                        || host
+                            .trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|addr| addr.is_loopback())
+                });
+                (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+        };
+        let origin_error = || ForgeApiError::Network("invalid GitLab API origin".into());
+        let api = parse(&endpoints.api).ok_or_else(origin_error)?;
+        let web = parse(&endpoints.web).ok_or_else(origin_error)?;
+        if api.origin() != web.origin() {
+            return Err(origin_error());
+        }
+        Self::rest(token, api.to_string(), true)
+    }
+
+    /// Use the host's glab sign-in, without accepting ambient tokens.
+    pub fn from_glab(host: &str) -> Result<Self, ForgeApiError> {
+        if host.contains(':') {
+            return Err(ForgeApiError::Network(
+                "use a stored GitLab PAT for an origin with a custom port".into(),
+            ));
+        }
+        if host.len() > 253
+            || !host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+        {
+            return Err(ForgeApiError::Network("invalid glab hostname".into()));
+        }
+        Ok(Self {
+            transport: Transport::Glab {
+                host: host.to_ascii_lowercase(),
+            },
+            legacy_link_origin: None,
+        })
+    }
+
+    pub(crate) fn can_comment(&self) -> bool {
+        matches!(self.transport, Transport::Rest { .. })
+    }
+
+    pub(crate) fn bind_link_origin(mut self, origin: String) -> Self {
+        self.legacy_link_origin = Some(origin);
+        self
+    }
+
+    pub(crate) fn permits_link_url(&self, link: &str) -> bool {
+        if !self.scoped() && self.legacy_link_origin.is_none() {
+            return true;
+        }
+        let Ok(url) = Url::parse(link) else {
+            return false;
+        };
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        match &self.transport {
+            Transport::Rest { api, .. } => {
+                Url::parse(self.legacy_link_origin.as_deref().unwrap_or(api))
+                    .is_ok_and(|api| url.origin() == api.origin())
             }
-            401 => Err(ForgeApiError::Unauthorized),
-            403 => Err(ForgeApiError::Http(403, "forbidden".to_string())),
-            404 => Err(ForgeApiError::NotFound(path.to_string())),
-            429 => Err(ForgeApiError::Http(429, "rate limited".to_string())),
+            Transport::Glab { host } => url.host_str() == Some(host) && url.port().is_none(),
+        }
+    }
+
+    fn rest(token: &str, api: String, scoped: bool) -> Result<Self, ForgeApiError> {
+        let invalid = || ForgeApiError::Network("invalid GitLab token".into());
+        let mut token = HeaderValue::from_str(token.trim()).map_err(|_| invalid())?;
+        if token.is_empty() || token.to_str().is_err() {
+            return Err(invalid());
+        }
+        token.set_sensitive(true);
+        Ok(Self {
+            transport: Transport::Rest { api, token, scoped },
+            legacy_link_origin: None,
+        })
+    }
+
+    fn scoped(&self) -> bool {
+        !matches!(self.transport, Transport::Rest { scoped: false, .. })
+    }
+
+    fn pat(&self) -> Option<&str> {
+        match &self.transport {
+            Transport::Rest {
+                token,
+                scoped: true,
+                ..
+            } => token.to_str().ok(),
+            _ => None,
+        }
+    }
+
+    fn project_path(&self, project_id: &str) -> Result<String, ForgeApiError> {
+        if self.scoped()
+            && (project_id.contains(['/', '?', '&', '=']) || !safe_endpoint(project_id))
+        {
+            return Err(ForgeApiError::Network("invalid GitLab project ID".into()));
+        }
+        Ok(format!("projects/{project_id}"))
+    }
+
+    fn wire(
+        &self,
+        method: Method,
+        path: &str,
+        json_body: Option<Value>,
+        no_redirect: bool,
+    ) -> Result<WireResponse, ForgeApiError> {
+        let path = if self.scoped() {
+            if !safe_endpoint(path) {
+                return Err(ForgeApiError::Network("invalid GitLab API path".into()));
+            }
+            path
+        } else {
+            path.trim_start_matches('/')
+        };
+        let read = method == Method::GET;
+        match &self.transport {
+            Transport::Rest { api, token, scoped } if !scoped || read || method == Method::POST => {
+                let request = client(no_redirect || *scoped, *scoped)?
+                    .request(method, format!("{}/{path}", api.trim_end_matches('/')))
+                    .header("PRIVATE-TOKEN", token.clone());
+                let request = if let Some(body) = json_body {
+                    request.json(&body)
+                } else {
+                    request
+                };
+                request
+                    .send()
+                    .map(WireResponse::Rest)
+                    .map_err(|error| network_error(*scoped, error))
+            }
+            Transport::Glab { host } if read => {
+                let output = crate::forge_cli::glab_read(host, path, path.ends_with("/trace"))
+                    .map_err(|error| {
+                        use crate::forge_cli::CliForgeError;
+                        match error {
+                            CliForgeError::Missing(_) | CliForgeError::KeyringBlocked => {
+                                ForgeApiError::Network(error.to_string())
+                            }
+                            _ => ForgeApiError::Network(
+                                "glab API call failed; check host sign-in".into(),
+                            ),
+                        }
+                    })?;
+                WireResponse::from_glab(output)
+            }
             _ => Err(ForgeApiError::Http(
-                status,
-                crate::traces::TraceStore::redact(&body)
-                    .chars()
-                    .take(300)
-                    .collect(),
+                403,
+                "operation unavailable for this GitLab credential".into(),
             )),
         }
     }
 
-    // Forge reads bind the token to the enrolled host and never redirect it.
-    pub(crate) fn forge_read(
+    fn checked_value(
         &self,
+        response: WireResponse,
         path: &str,
-    ) -> Result<reqwest::blocking::Response, crate::forge::ForgeError> {
-        use crate::forge::ForgeError;
-        let client = reqwest::blocking::Client::builder()
-            .timeout(TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("entropy-harness")
-            .build()
-            .map_err(|error| ForgeError::Read(error.to_string()))?;
-        let response = client
-            .get(format!(
-                "{}/{path}",
-                self.endpoints.api.trim_end_matches('/')
-            ))
-            .header("PRIVATE-TOKEN", &self.token)
-            .send()
-            .map_err(|error| ForgeError::Read(error.to_string()))?;
-        if response.status().as_u16() == 429 {
+        read: bool,
+    ) -> Result<WireResponse, ForgeApiError> {
+        let status = response.status();
+        match status {
+            200..=299 => Ok(response),
+            _ if self.scoped() => Err(response_error(status)),
+            401 => Err(ForgeApiError::Unauthorized),
+            403 | 429 if read => Err(response_error(status)),
+            404 => Err(ForgeApiError::NotFound(path.to_string())),
+            _ => {
+                let WireResponse::Rest(response) = response else {
+                    unreachable!()
+                };
+                let body = response
+                    .text()
+                    .map_err(|error| decode_error(false, error))?;
+                Err(ForgeApiError::Http(
+                    status,
+                    crate::traces::TraceStore::redact(&body)
+                        .chars()
+                        .take(300)
+                        .collect(),
+                ))
+            }
+        }
+    }
+
+    fn value(&self, response: WireResponse) -> Result<Value, ForgeApiError> {
+        let mut value = response.value(self.scoped())?;
+        if let Some(token) = self.pat() {
+            redact_pat(&mut value, token);
+        }
+        Ok(value)
+    }
+
+    fn get(&self, path: &str) -> Result<Value, ForgeApiError> {
+        let response = self.wire(Method::GET, path, None, false)?;
+        let value = self.value(self.checked_value(response, path, true)?)?;
+        if self.scoped() && !value.is_object() {
+            return Err(decode_error(true, ""));
+        }
+        Ok(value)
+    }
+
+    fn forge_read(&self, path: &str) -> Result<WireResponse, ForgeError> {
+        let response = self
+            .wire(Method::GET, path, None, true)
+            .map_err(forge_error)?;
+        if response.status() == 429 {
             return Err(ForgeError::RateLimited(
                 response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|value| value.to_str().ok())
+                    .header("retry-after")
                     .and_then(crate::forge_cli::retry_delay)
-                    .unwrap_or(std::time::Duration::from_secs(60)),
+                    .unwrap_or(Duration::from_secs(60)),
             ));
         }
-        if response.status().is_redirection() {
+        if (300..=399).contains(&response.status()) {
             return Err(ForgeError::Read("Forge request redirected".into()));
         }
-        response
-            .error_for_status()
-            .map_err(|error| ForgeError::Read(error.to_string()))
+        if (200..=299).contains(&response.status()) {
+            return Ok(response);
+        }
+        Err(forge_error(response_error(response.status())))
+    }
+
+    pub(crate) fn forge_json(&self, path: &str) -> Result<Value, ForgeError> {
+        self.value(self.forge_read(path)?).map_err(forge_error)
+    }
+
+    pub(crate) fn forge_page(
+        &self,
+        path: &str,
+        page: u64,
+        per_page: usize,
+    ) -> Result<(Vec<Value>, Option<u64>), ForgeError> {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let response =
+            self.forge_read(&format!("{path}{separator}per_page={per_page}&page={page}"))?;
+        self.page(response, page, per_page, true)
+            .map_err(forge_error)
     }
 
     pub fn status(
@@ -333,30 +717,16 @@ impl GitLab {
         project: &str,
         pr: u64,
     ) -> Result<crate::forge::ChangeStatus, crate::forge::ForgeError> {
-        use crate::forge::ForgeError;
         let path = format!("projects/{}", url_encode(project));
-        let mr: Value = self
-            .forge_read(&format!("{path}/merge_requests/{pr}"))?
-            .json()
-            .map_err(|error| ForgeError::Read(error.to_string()))?;
+        let mr = self.forge_json(&format!("{path}/merge_requests/{pr}"))?;
         let mut jobs = Vec::new();
         if let Some(id) = mr["head_pipeline"]["id"].as_u64() {
-            let mut page = Some(1u32);
+            let mut page = Some(1);
             while let Some(index) = page {
-                let response = self.forge_read(&format!(
-                    "{path}/pipelines/{id}/jobs?per_page=100&page={index}"
-                ))?;
-                page = response
-                    .headers()
-                    .get("x-next-page")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse::<u32>().ok())
-                    .filter(|next| *next > index);
-                jobs.extend(
-                    response
-                        .json::<Vec<Value>>()
-                        .map_err(|error| ForgeError::Read(error.to_string()))?,
-                );
+                let (rows, next) =
+                    self.forge_page(&format!("{path}/pipelines/{id}/jobs"), index, 100)?;
+                page = next;
+                jobs.extend(rows);
             }
         }
         crate::forge_cli::gitlab_status(&mr, &Value::Array(jobs))
@@ -372,9 +742,23 @@ impl GitLab {
         };
         let response =
             self.forge_read(&format!("projects/{}/jobs/{id}/trace", url_encode(project)))?;
-        crate::forge_cli::read_tail(response, 4096)
-            .map(Some)
-            .map_err(crate::forge_cli::read_error)
+        let log = match response {
+            WireResponse::Glab { body, .. } => crate::forge_cli::read_tail(body.as_bytes(), 4096),
+            WireResponse::Rest(response) => {
+                // Keep enough extra bytes to redact a token that spans the
+                // beginning of the returned log tail.
+                let limit = 4096 + self.pat().map_or(0, str::len);
+                crate::forge_cli::read_tail(response, limit)
+            }
+        }
+        .map_err(|_| ForgeError::Read("GitLab job trace could not be read".into()))?;
+        let Some(token) = self.pat() else {
+            return Ok(Some(log));
+        };
+        let log = log.replace(token, "[redacted]");
+        let log = crate::forge_cli::read_tail(log.as_bytes(), 4096)
+            .map_err(crate::forge_cli::read_error)?;
+        Ok(Some(log))
     }
 
     fn request(
@@ -383,35 +767,8 @@ impl GitLab {
         path: &str,
         json_body: Value,
     ) -> Result<Value, ForgeApiError> {
-        let url = format!(
-            "{}/{}",
-            self.endpoints.api.trim_end_matches('/'),
-            path.trim_start_matches('/')
-        );
-        let response = client()?
-            .request(method, &url)
-            .header("PRIVATE-TOKEN", &self.token)
-            .json(&json_body)
-            .send()
-            .map_err(|e| ForgeApiError::Network(e.to_string()))?;
-        let status = response.status().as_u16();
-        let body = response
-            .text()
-            .map_err(|e| ForgeApiError::Decode(e.to_string()))?;
-        match status {
-            200..=299 => {
-                serde_json::from_str(&body).map_err(|e| ForgeApiError::Decode(e.to_string()))
-            }
-            401 => Err(ForgeApiError::Unauthorized),
-            404 => Err(ForgeApiError::NotFound(path.to_string())),
-            _ => Err(ForgeApiError::Http(
-                status,
-                crate::traces::TraceStore::redact(&body)
-                    .chars()
-                    .take(300)
-                    .collect(),
-            )),
-        }
+        let response = self.wire(method, path, Some(json_body), false)?;
+        self.value(self.checked_value(response, path, false)?)
     }
 
     fn list_page(
@@ -421,18 +778,40 @@ impl GitLab {
         page: u64,
     ) -> Result<(Vec<Value>, Option<u64>), ForgeApiError> {
         let separator = if query.is_empty() { "" } else { "&" };
-        let value = self.get(
-            path,
-            &format!("{query}{separator}per_page={MAX_PER_PAGE}&page={page}"),
-        )?;
-        let items = value.as_array().cloned().unwrap_or_default();
-        let next = items.len() == MAX_PER_PAGE;
-        Ok((items, if next { Some(page + 1) } else { None }))
+        let endpoint = format!("{path}?{query}{separator}per_page={MAX_PER_PAGE}&page={page}");
+        let response = self.wire(Method::GET, &endpoint, None, false)?;
+        self.page(
+            self.checked_value(response, path, true)?,
+            page,
+            MAX_PER_PAGE,
+            self.scoped(),
+        )
+    }
+
+    fn page(
+        &self,
+        response: WireResponse,
+        page: u64,
+        per_page: usize,
+        require_list: bool,
+    ) -> Result<(Vec<Value>, Option<u64>), ForgeApiError> {
+        let next = response.next_page(page);
+        let items = match self.value(response)? {
+            Value::Array(items) => items,
+            _ if !require_list => Vec::new(),
+            _ => return Err(decode_error(self.scoped(), "expected a list")),
+        };
+        let next = next.unwrap_or_else(|| {
+            (items.len() == per_page)
+                .then(|| page.checked_add(1))
+                .flatten()
+        });
+        Ok((items, next))
     }
 
     /// Who the token belongs to. The natural first call to check a token.
     pub fn whoami(&self) -> Result<GitLabIdentity, ForgeApiError> {
-        let value = self.get("user", "")?;
+        let value = self.get("user")?;
         Ok(GitLabIdentity {
             username: string_at(&value, "/username"),
             name: string_at(&value, "/name"),
@@ -460,16 +839,13 @@ impl GitLab {
         labels: Option<&str>,
         page: u64,
     ) -> Result<(Vec<GitLabIssue>, Option<u64>), ForgeApiError> {
+        let project = self.project_path(project_id)?;
         let mut query = format!("state={}", state_encode(state));
         if let Some(labels) = labels.filter(|value| !value.trim().is_empty()) {
             query.push_str(&format!("&labels={}", url_encode(labels)));
         }
         query.push_str("&order_by=updated_at");
-        let (items, next) = self.list_page(
-            &format!("projects/{project_id}/issues"),
-            &query,
-            page.max(1),
-        )?;
+        let (items, next) = self.list_page(&format!("{project}/issues"), &query, page.max(1))?;
         Ok((items.iter().map(parse_issue).collect(), next))
     }
 
@@ -481,12 +857,10 @@ impl GitLab {
         state: &str,
         page: u64,
     ) -> Result<(Vec<GitLabMergeRequest>, Option<u64>), ForgeApiError> {
+        let project = self.project_path(project_id)?;
         let query = format!("state={}&order_by=updated_at", state_encode(state));
-        let (items, next) = self.list_page(
-            &format!("projects/{project_id}/merge_requests"),
-            &query,
-            page.max(1),
-        )?;
+        let (items, next) =
+            self.list_page(&format!("{project}/merge_requests"), &query, page.max(1))?;
         Ok((items.iter().map(parse_merge_request).collect(), next))
     }
 
@@ -495,16 +869,15 @@ impl GitLab {
         project_id: &str,
         iid: u64,
     ) -> Result<GitLabMergeRequest, ForgeApiError> {
-        Ok(parse_merge_request(&self.get(
-            &format!("projects/{project_id}/merge_requests/{iid}"),
-            "",
-        )?))
+        let project = self.project_path(project_id)?;
+        Ok(parse_merge_request(
+            &self.get(&format!("{project}/merge_requests/{iid}"))?,
+        ))
     }
 
     pub fn issue(&self, project_id: &str, iid: u64) -> Result<GitLabIssue, ForgeApiError> {
-        Ok(parse_issue(
-            &self.get(&format!("projects/{project_id}/issues/{iid}"), "")?,
-        ))
+        let project = self.project_path(project_id)?;
+        Ok(parse_issue(&self.get(&format!("{project}/issues/{iid}"))?))
     }
 
     /// Discussion notes on an issue or merge request, oldest first.
@@ -515,7 +888,8 @@ impl GitLab {
         iid: u64,
         page: u64,
     ) -> Result<(Vec<GitLabComment>, Option<u64>), ForgeApiError> {
-        let path = format!("projects/{project_id}/{}/{}/notes", kind.path(), iid);
+        let project = self.project_path(project_id)?;
+        let path = format!("{project}/{}/{iid}/notes", kind.path());
         let (items, next) = self.list_page(&path, "", page.max(1))?;
         let comments = items
             .iter()
@@ -535,11 +909,9 @@ impl GitLab {
         project_id: &str,
         page: u64,
     ) -> Result<(Vec<GitLabBranch>, Option<u64>), ForgeApiError> {
-        let (items, next) = self.list_page(
-            &format!("projects/{project_id}/repository/branches"),
-            "",
-            page.max(1),
-        )?;
+        let project = self.project_path(project_id)?;
+        let (items, next) =
+            self.list_page(&format!("{project}/repository/branches"), "", page.max(1))?;
         Ok((items.iter().map(parse_branch).collect(), next))
     }
 
@@ -555,9 +927,10 @@ impl GitLab {
         if body.trim().is_empty() {
             return Err(ForgeApiError::Http(400, "comment body is empty".to_string()).into());
         }
+        let project = self.project_path(project_id)?;
         let value = self.request(
             reqwest::Method::POST,
-            &format!("projects/{project_id}/{}/{}/notes", kind.path(), iid),
+            &format!("{project}/{}/{iid}/notes", kind.path()),
             json!({"body": body.chars().take(10_000).collect::<String>()}),
         )?;
         Ok(GitLabComment {
@@ -591,9 +964,10 @@ impl GitLab {
         if body.as_object().is_some_and(|map| map.is_empty()) {
             return Err(ForgeApiError::Http(400, "nothing to update".to_string()).into());
         }
+        let project = self.project_path(project_id)?;
         Ok(parse_issue(&self.request(
             reqwest::Method::PUT,
-            &format!("projects/{project_id}/issues/{iid}"),
+            &format!("{project}/issues/{iid}"),
             body,
         )?))
     }
@@ -601,9 +975,10 @@ impl GitLab {
     /// Accept a merge request. `merge_when_pipeline_succeeds` is not set, so a
     /// failing pipeline refuses the merge server-side.
     pub fn merge(&self, project_id: &str, iid: u64) -> Result<GitLabMergeRequest, ForgeApiError> {
+        let project = self.project_path(project_id)?;
         Ok(parse_merge_request(&self.request(
             reqwest::Method::PUT,
-            &format!("projects/{project_id}/merge_requests/{iid}/merge"),
+            &format!("{project}/merge_requests/{iid}/merge"),
             json!({"should_remove_source_branch": false}),
         )?))
     }

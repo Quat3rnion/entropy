@@ -356,16 +356,6 @@ impl ForgeStore {
         Ok(())
     }
 
-    pub fn client(&self, project_id: &str) -> Result<crate::gitlab::GitLab, String> {
-        let settings = self.settings(project_id)?;
-        let var = settings
-            .token_var
-            .clone()
-            .unwrap_or_else(|| "GITLAB_TOKEN".to_string());
-        crate::gitlab::GitLab::from_env(&var, crate::gitlab::GitLab::endpoints_from_env())
-            .map_err(|e| e.to_string())
-    }
-
     /// Which transport this controller uses for forge operations: the glab
     /// CLI when installed and responsive (its keyring probe hangs on a
     /// locked keyring, which the probe catches), else the REST client.

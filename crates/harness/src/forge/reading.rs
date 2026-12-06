@@ -6,7 +6,7 @@ use super::{
 };
 use super::{FailedCheck, ForgeOutcome, WaitFor};
 use crate::controller::Controller;
-use crate::forge_cli::{GhCli, GlabCli};
+use crate::forge_cli::GhCli;
 use std::sync::Arc;
 
 pub(crate) enum Reader {
@@ -30,37 +30,10 @@ impl Reader {
             ForgeKind::GitHub => Ok(Self::Forge(Arc::new(GhCli {
                 host: Some(pull.host.clone()),
             }))),
-            ForgeKind::GitLab => {
-                let settings = controller
-                    .forge
-                    .settings(project)
-                    .map_err(ForgeError::Read)?;
-                let var = settings.token_var.as_deref().unwrap_or("GITLAB_TOKEN");
-                let configured_host = crate::gitlab::host_of(settings.gitlab_project.as_deref());
-                // Don't send a host-wide environment token to an unrelated origin.
-                if pull.host != "gitlab.com"
-                    && (settings.token_var.is_none()
-                        || configured_host.as_deref() != Some(pull.host.as_str()))
-                {
-                    return Ok(Self::Forge(Arc::new(GlabCli {
-                        host: pull.host.clone(),
-                    })));
-                }
-                let origin = format!("https://{}", pull.host);
-                let endpoints = crate::gitlab::GitLabEndpoints {
-                    api: format!("{origin}/api/v4"),
-                    web: origin,
-                };
-                match crate::gitlab::GitLab::from_env(var, endpoints) {
-                    Ok(client) => Ok(Self::Rest(client)),
-                    Err(crate::gitlab::ForgeApiError::NoToken(_)) => {
-                        Ok(Self::Forge(Arc::new(GlabCli {
-                            host: pull.host.clone(),
-                        })))
-                    }
-                    Err(error) => Err(ForgeError::Read(error.to_string())),
-                }
-            }
+            ForgeKind::GitLab => controller
+                .gitlab_client(project, Some(&pull.host))
+                .map(Self::Rest)
+                .map_err(ForgeError::Read),
         }
     }
 

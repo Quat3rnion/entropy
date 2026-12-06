@@ -1,0 +1,267 @@
+//! Resolve GitLab credentials only for a controller-selected project and origin.
+
+use crate::board::Project;
+use crate::controller::Controller;
+use crate::forge_instances::ForgeInstances;
+use crate::git_projects::enrolled_origin;
+use crate::gitlab::{ForgeApiError, GitLab, GitLabEndpoints};
+use serde_json::{json, Value};
+use url::Url;
+
+const PROVIDER: &str = "gitlab";
+const CHANGED: &str = "The GitLab origin changed. Refresh token status and try again.";
+
+pub(crate) enum CredentialOp<'a> {
+    Status,
+    Save { origin: &'a str, token: &'a str },
+    Remove { origin: &'a str },
+}
+
+fn origin_of(url: &Url) -> Result<String, String> {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.host_str().is_none_or(|host| {
+            host == "github.com"
+                || !host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+        })
+    {
+        return Err("GitLab credentials require a valid HTTPS origin.".into());
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn parse_origin(raw: &str) -> Result<String, String> {
+    origin_of(&Url::parse(raw).map_err(|_| "GitLab requires a valid HTTPS origin.")?)
+}
+
+fn enrolled_web_origin(raw: &str) -> Result<String, String> {
+    if raw.starts_with("https://") {
+        return parse_origin(raw);
+    }
+    // An SSH port is not an HTTPS port. SSH enrollment implies the default
+    // HTTPS origin for the same host; use an HTTPS remote to select a web port.
+    let ssh;
+    let raw = if raw.starts_with("ssh://") {
+        raw
+    } else if let Some((host, path)) = raw
+        .strip_prefix("git@")
+        .and_then(|value| value.split_once(':'))
+    {
+        ssh = format!("ssh://git@{host}/{path}");
+        &ssh
+    } else {
+        return Err("GitLab requires an enrolled HTTPS or SSH origin.".into());
+    };
+    let url = Url::parse(raw).map_err(|_| "GitLab requires a valid enrolled SSH origin.")?;
+    let host = url
+        .host_str()
+        .filter(|_| url.password().is_none() && url.query().is_none() && url.fragment().is_none())
+        .ok_or("GitLab requires a valid enrolled SSH origin.")?;
+    parse_origin(&format!("https://{host}"))
+}
+
+struct Binding {
+    origin: String,
+    key: String,
+    enrolled: bool,
+}
+
+impl Binding {
+    fn new(project: &Project, legacy: &GitLabEndpoints) -> Result<Self, String> {
+        let instances = ForgeInstances::from_env().map_err(|err| err.to_string())?;
+        if super::connected::source_view(project, &instances)?.is_some() {
+            return Err("Use the connected forge settings for this project.".into());
+        }
+        let enrolled = enrolled_origin(project).map_err(|err| err.to_string())?;
+        let origin = match enrolled.as_deref() {
+            Some(raw) => enrolled_web_origin(raw)?,
+            None => parse_origin(&legacy.web)?,
+        };
+        Ok(Self {
+            key: format!("{}:{origin}", project.id),
+            origin,
+            enrolled: enrolled.is_some(),
+        })
+    }
+
+    fn host(&self) -> &str {
+        self.origin.trim_start_matches("https://")
+    }
+
+    fn endpoints(&self) -> GitLabEndpoints {
+        GitLabEndpoints {
+            api: format!("{}/api/v4", self.origin),
+            web: self.origin.clone(),
+        }
+    }
+
+    fn matches(&self, endpoints: &GitLabEndpoints) -> bool {
+        [endpoints.api.as_str(), endpoints.web.as_str()]
+            .into_iter()
+            .all(|url| parse_origin(url).is_ok_and(|origin| origin == self.origin))
+    }
+}
+
+impl Controller {
+    pub(crate) fn gitlab_credential(
+        &self,
+        project: &str,
+        op: CredentialOp<'_>,
+    ) -> Result<Value, String> {
+        let _locations = self
+            .board
+            .lock_project_locations()
+            .map_err(|err| err.to_string())?;
+        let project = self.board.project(project).map_err(|err| err.to_string())?;
+        let binding = Binding::new(&project, &GitLab::endpoints_from_env())?;
+        let creds = &self.forge_credentials;
+        let check = |origin: &str| {
+            if origin == binding.origin {
+                Ok(())
+            } else {
+                Err(CHANGED.to_string())
+            }
+        };
+        let stored = match op {
+            CredentialOp::Status => creds.present_bound(PROVIDER, &binding.key),
+            CredentialOp::Save { origin, token } => {
+                check(origin)?;
+                creds.put_bound(PROVIDER, &binding.key, token).map(|_| true)
+            }
+            CredentialOp::Remove { origin } => {
+                check(origin)?;
+                creds.clear_bound(PROVIDER, &binding.key).map(|_| false)
+            }
+        }
+        .map_err(|err| err.to_string())?;
+        Ok(json!({"origin":binding.origin, "stored":stored}))
+    }
+
+    pub(crate) fn gitlab_client(
+        &self,
+        project: &str,
+        expected_host: Option<&str>,
+    ) -> Result<GitLab, String> {
+        let legacy = GitLab::endpoints_from_env();
+        let project = self.board.project(project).map_err(|err| err.to_string())?;
+        let settings = self.forge.settings(&project.id)?;
+        if expected_host.is_none() && local_legacy_binding(&project, &legacy) {
+            return legacy_client(&legacy, settings.token_var.as_deref());
+        }
+        let binding = match Binding::new(&project, &legacy) {
+            Ok(binding) => binding,
+            Err(error) => {
+                // An inherited origin can retain legacy CLI reads but cannot
+                // select a PAT. A saved link alone does not authorize its host.
+                if let Some(host) = expected_host.filter(|host| {
+                    let raw_alias = match enrolled_origin(&project) {
+                        Err(crate::git_projects::EnrolledOriginError::Unavailable) => true,
+                        Ok(Some(raw)) if project.git_url.is_none() => {
+                            raw.split_once(':').is_some_and(|(name, path)| {
+                                super::safe_part(name) && !path.starts_with("//")
+                            })
+                        }
+                        _ => false,
+                    };
+                    raw_alias
+                        && super::Item::origin(&project).is_some_and(|item| {
+                            item.forge == super::ForgeKind::GitLab
+                                && item.host.eq_ignore_ascii_case(host)
+                        })
+                }) {
+                    return GitLab::from_glab(host).map_err(|err| err.to_string());
+                }
+                return Err(error);
+            }
+        };
+        if expected_host.is_some_and(|host| !host.eq_ignore_ascii_case(binding.host())) {
+            return Err("The GitLab item is not on this project's GitLab origin.".into());
+        }
+        let origin_matches = binding.matches(&legacy);
+        let token = self
+            .forge_credentials
+            .resolve_bound(PROVIDER, &binding.key)
+            .map_err(|err| err.to_string())?;
+        if let Some(token) = token {
+            let endpoints = if origin_matches {
+                legacy
+            } else {
+                binding.endpoints()
+            };
+            return GitLab::from_stored_pat(&token, endpoints).map_err(|err| err.to_string());
+        }
+
+        // Legacy endpoint overrides belong to the controller host. Preserve
+        // them for projects without a remote, but do not send a host token to
+        // a different enrolled origin or use a mixed API/web pair there.
+        let legacy_matches = !binding.enrolled || origin_matches;
+        if legacy_matches {
+            let var = settings.token_var.as_deref().unwrap_or("GITLAB_TOKEN");
+            match GitLab::from_env(var, legacy) {
+                Ok(client) => {
+                    return Ok(if binding.enrolled {
+                        client.bind_link_origin(binding.origin)
+                    } else {
+                        client
+                    });
+                }
+                Err(ForgeApiError::NoToken(_)) if settings.token_var.is_none() => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        GitLab::from_glab(binding.host()).map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn gitlab_verify_legacy(
+        &self,
+        project: &str,
+        variable: &str,
+    ) -> Result<crate::gitlab::GitLabIdentity, String> {
+        let project = self.board.project(project).map_err(|err| err.to_string())?;
+        let legacy = GitLab::endpoints_from_env();
+        if !local_legacy_binding(&project, &legacy) {
+            let binding = Binding::new(&project, &legacy)?;
+            if binding.enrolled && !binding.matches(&legacy) {
+                return Err(
+                    "The legacy token endpoints do not match this project's GitLab origin.".into(),
+                );
+            }
+        }
+        legacy_client(&legacy, Some(variable))?
+            .whoami()
+            .map_err(|err| err.to_string())
+    }
+}
+
+fn legacy_client(endpoints: &GitLabEndpoints, variable: Option<&str>) -> Result<GitLab, String> {
+    GitLab::from_env(variable.unwrap_or("GITLAB_TOKEN"), endpoints.clone())
+        .map_err(|err| err.to_string())
+}
+
+// The historical HTTP override is accepted only for a local legacy service
+// with no enrolled remote. It cannot select the origin of a stored PAT.
+fn local_legacy_binding(project: &Project, endpoints: &GitLabEndpoints) -> bool {
+    let loopback = |raw: &str| {
+        Url::parse(raw).ok().is_some_and(|url| {
+            url.scheme() == "http"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url
+                    .host_str()
+                    .and_then(|host| {
+                        host.trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .ok()
+                    })
+                    .is_some_and(|ip| ip.is_loopback())
+        })
+    };
+    matches!(enrolled_origin(project), Ok(None))
+        && loopback(&endpoints.web)
+        && loopback(&endpoints.api)
+}

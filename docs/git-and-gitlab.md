@@ -2,22 +2,29 @@
 
 Entropy links cards to GitLab issues and merge requests, imports them as cards,
 and reports card completion back to the forge. The controller talks to GitLab
-over its REST API v4; git operations on a project checkout run with argument
+through `glab` or the GitLab API v4. Git operations on a project checkout run with argument
 vectors, never a shell.
 
 ## Setup
 
-1. Create a GitLab personal access token with `api` scope. Put it in the
-   controller host environment, for example `GITLAB_TOKEN`.
-2. In the GitLab page, set the token variable name (`GITLAB_TOKEN`), the
-   GitLab project and the default branch, and save. Saving verifies the token
-   immediately with a `whoami` call and caches the account name.
-3. The token value is never stored in the controller state, never returned by
-   an API response and never written to a log.
+1. Sign in as the controller service user on its host with
+   `glab auth login --hostname <host>`. Or sign in to Entropy as an Admin or
+   Owner and save a personal access token (PAT) in **GitLab → Connection**.
+   Use the `api` scope if you need to post completion comments.
+2. Select **Test connection**. Then choose the GitLab project and default
+   branch from the lists and save.
+3. To change a stored PAT, replace or remove it in the same panel. Saving a
+   token does not contact GitLab. The controller encrypts it for this project
+   and GitLab HTTPS origin, and returns only its presence.
 
-Endpoints default to `https://git.lumina.software/api/v4`. Set
-`ENTROPY_GITLAB_API` and `ENTROPY_GITLAB_WEB` to point at another instance,
-such as a test mirror.
+The enrolled origin selects the GitLab host. Without a remote, the default is
+`https://git.lumina.software`, or the host's `ENTROPY_GITLAB_WEB` setting.
+Existing environment token references still work with their configured
+`ENTROPY_GITLAB_API` and `ENTROPY_GITLAB_WEB` endpoints. A stored PAT takes
+precedence, and a token for one origin is not used for another.
+The `glab` option uses the service user's saved host configuration, including
+its API settings. Use a PAT for an enrolled HTTPS origin with a custom port
+or when you need the controller to enforce HTTPS and refuse redirects.
 
 ## What the integration does
 
@@ -29,7 +36,7 @@ such as a test mirror.
 | Comment on an issue or merge request | As the token's identity, plain Markdown. |
 | Update issue labels and state | API client capability; API-only today, no UI buttons. |
 | Accept a merge request | API client capability; API-only today, refuses on a failing pipeline. |
-| Sync links | Refreshes each link's state and posts a completion comment when the card is done and the remote item is still open. When the remote closes first, the row suggests closing the card. |
+| Sync links | Refreshes each link's state. With a PAT or legacy environment token, sync posts a completion comment when the card is done and the remote item is open. With `glab`, sync only reads. |
 | Read local worktree state | Branch, upstream, ahead/behind, dirty file count and HEAD for the project directory. |
 | Recent commits and diffs | From the local checkout for change payloads. |
 
@@ -97,8 +104,10 @@ Nothing from GitLab is executed, and no remote instruction can change trust.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET, PUT | `/api/projects/:id/forge` | Read or save settings; save verifies the token. |
-| GET | `/api/forge/whoami?project=` | Token identity. |
+| GET, PUT | `/api/projects/:id/forge` | Read or save project and branch settings. |
+| GET, PUT | `/api/projects/:id/forge/gitlab/credential` | Read PAT presence or save a replacement. Requires a signed-in Admin or Owner. |
+| POST | `/api/projects/:id/forge/gitlab/credential/remove` | Remove the PAT for the current origin. Requires a signed-in Admin or Owner. |
+| GET | `/api/forge/whoami?project=` | Test the current GitLab connection. |
 | GET | `/api/forge/projects?project=&search=&page=` | Projects the token can see. |
 | GET | `/api/forge/issues?project=&gitlab_project=&state=&labels=&page=` | Issues. |
 | GET | `/api/forge/merge_requests?project=&gitlab_project=&state=&page=` | Merge requests. |
@@ -111,7 +120,6 @@ Nothing from GitLab is executed, and no remote instruction can change trust.
 | DELETE | `/api/forge/links/:id` | Unlink. |
 | POST | `/api/projects/:id/forge/sync` | Refresh states and post completion comments. |
 
-Errors are honest and specific: a missing token returns
-`no token: set GITLAB_TOKEN on the controller host`; a refused token returns
-`the token was refused (401); check its scope`. Rate limiting is surfaced as
-HTTP 429 rather than retried silently.
+If GitLab rejects a stored PAT, check its expiry and scope or replace it. If
+you use `glab`, check that the controller service user is signed in for the
+correct host. Entropy does not retry a refused credential with another identity.

@@ -83,6 +83,11 @@ operations! {
         ("PUT", "/api/projects/{project}/forge/connected/credential", Admin, Json("ForgeCredentialSave"), "200", "ForgeCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
         ("POST", "/api/projects/{project}/forge/connected/credential/remove", Admin, Json("ForgeCredentialRemove"), "200", "ForgeCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
     }
+    ProjectsProjectForgeGitlabCredential {
+        ("GET", "/api/projects/{project}/forge/gitlab/credential", Admin, NoBody, "200", "GitLabCredentialStatus"; signed_in; max_body_bytes [0]),
+        ("PUT", "/api/projects/{project}/forge/gitlab/credential", Admin, Json("GitLabCredentialSave"), "200", "GitLabCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+        ("POST", "/api/projects/{project}/forge/gitlab/credential/remove", Admin, Json("GitLabCredentialRemove"), "200", "GitLabCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+    }
     PutProjectsProjectForgeActivity {
         ("PUT", "/api/projects/{project}/forge/activity", Operator),
     }

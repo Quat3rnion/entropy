@@ -29,7 +29,7 @@
   <header><h2 id="flk-h">Links {#if links}<span class="count" data-link-count>{links.length}</span>{/if}</h2>
     <span class="cluster"><button class="btn small" onclick={refreshForgeLinks}>Refresh</button><button class="btn small primary" disabled={ui.busy || syncing || !links?.length} onclick={runSync} data-sync>{syncing ? 'Syncing...' : 'Sync with GitLab'}</button></span></header>
   <div class="body">
-    <p class="hint">Sync reads every linked item from GitLab again. When a card is <b>done</b> and its item is still open, the controller posts a completion comment on the item. When the item closed first, it suggests that you finish the card; it never changes the card itself.</p>
+    <p class="hint">Sync reads each linked item again. Host sign-in with <code>glab</code> is read-only. With a token, the controller can also post a completion comment when a card is <b>done</b> and its item is still open. If the item closed first, sync suggests that you finish the card. It does not change the card.</p>
     <p class="hint xs" data-api-only>{API_ONLY_NOTE}</p>
     {#if syncErr}<p class="note bad" role="alert" data-sync-error><b>Sync stopped.</b> {syncErr} <span class="block xs">Links refreshed before the error keep their new state.</span></p>{/if}
     {#if sync}<p class="note {sync.suggested ? 'warn' : 'ok'}" role="status" data-sync-result>{syncText(sync)}</p>{/if}

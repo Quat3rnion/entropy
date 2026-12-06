@@ -20,6 +20,19 @@ struct RemoveCredential {
     repository_key: String,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitLabCredentialSave {
+    origin: String,
+    token: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitLabCredentialRemove {
+    origin: String,
+}
+
 enum Provider {
     GitLab,
     GitHub,
@@ -55,6 +68,49 @@ pub(super) fn api_links(links: &[ForgeLink]) -> Value {
 }
 
 impl Api {
+    pub(super) fn gitlab_forge_credential(
+        &self,
+        project: &str,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, String) {
+        use crate::forge::gitlab_access::CredentialOp;
+        let change = || -> Result<Value, String> {
+            if path.contains('?') {
+                return Err("No query parameters are accepted for GitLab credentials.".into());
+            }
+            match method {
+                "GET" if body.is_empty() => self
+                    .controller
+                    .gitlab_credential(project, CredentialOp::Status),
+                "PUT" => {
+                    let input: GitLabCredentialSave = serde_json::from_str(body)
+                        .map_err(|_| "Expected a GitLab origin and a personal access token.")?;
+                    self.controller.gitlab_credential(
+                        project,
+                        CredentialOp::Save {
+                            origin: &input.origin,
+                            token: &input.token,
+                        },
+                    )
+                }
+                "POST" => {
+                    let input: GitLabCredentialRemove =
+                        serde_json::from_str(body).map_err(|_| "Expected a GitLab origin.")?;
+                    self.controller.gitlab_credential(
+                        project,
+                        CredentialOp::Remove {
+                            origin: &input.origin,
+                        },
+                    )
+                }
+                _ => Err("No request body is accepted for GitLab credential status.".into()),
+            }
+        };
+        change().map_or_else(|err| bad(&err), ok)
+    }
+
     pub(super) fn connected_forge_credential(
         &self,
         project: &str,
@@ -164,14 +220,18 @@ impl Api {
             let iid = payload["iid"].as_u64().unwrap_or(0);
             let gitlab_project = payload["gitlab_project"].as_str().unwrap_or("");
             let project = payload["project_id"].as_str().unwrap_or("");
+            let gitlab_origin = fields
+                .get("gitlab_origin")
+                .map(|value| value.as_str().ok_or("Expected a GitLab origin."))
+                .transpose()?;
             match (provider, import) {
                 (Provider::GitLab, false) => self
                     .controller
-                    .forge_link(card, kind, gitlab_project, iid)
+                    .forge_link_selected(card, kind, gitlab_project, iid, gitlab_origin)
                     .map(|link| api_link(&link)),
                 (Provider::GitLab, true) => self
                     .controller
-                    .forge_import(project, kind, gitlab_project, iid)
+                    .forge_import_selected(project, kind, gitlab_project, iid, gitlab_origin)
                     .map(|(card, link)| json!({"card": card, "link": api_link(&link)})),
                 (Provider::GitHub, false) => self
                     .controller

@@ -1675,19 +1675,22 @@ impl Controller {
             .map_err(|err| err.to_string())
     }
 
-    /// Save forge settings for a project. The token variable name is stored;
-    /// the token itself stays in the controller environment.
+    /// Read GitLab settings without resolving or returning a credential.
     pub fn forge_settings(&self, project_id: &str) -> Result<ForgeSettings, String> {
         self.forge.settings(project_id)
     }
 
     pub fn save_forge_settings(&self, settings: &ForgeSettings) -> Result<ForgeSettings, String> {
+        let previous = self.forge.settings(&settings.project_id)?;
         let saved = self.forge.save_settings(settings)?;
-        // A settings save verifies the token immediately so a bad name or
-        // value is reported here, not on the first issue import.
-        if saved.token_var.is_some() {
-            let client = self.forge.client(&saved.project_id)?;
-            let identity = client.whoami().map_err(|err| err.to_string())?;
+        // Only verify an actual reference change. An unrelated save must
+        // not test an old variable after the operator has switched to a PAT.
+        if let Some(variable) = saved
+            .token_var
+            .as_ref()
+            .filter(|value| previous.token_var.as_ref() != Some(*value))
+        {
+            let identity = self.gitlab_verify_legacy(&saved.project_id, variable)?;
             let mut confirmed = saved.clone();
             confirmed.account = Some(identity.username);
             return self.forge.save_settings(&confirmed);
@@ -1703,11 +1706,25 @@ impl Controller {
         gitlab_project: &str,
         iid: u64,
     ) -> Result<ForgeLink, String> {
+        self.forge_link_selected(card_id, kind, gitlab_project, iid, None)
+    }
+
+    pub(crate) fn forge_link_selected(
+        &self,
+        card_id: &str,
+        kind: ForgeLinkKind,
+        gitlab_project: &str,
+        iid: u64,
+        origin: Option<&str>,
+    ) -> Result<ForgeLink, String> {
         if gitlab_project.starts_with(crate::forge_store::CONNECTED_KEY_PREFIX) {
             return Err("This project key is reserved for connected forge links.".into());
         }
         let card = self.board.card(card_id).map_err(|err| err.to_string())?;
-        let client = self.forge.client(&card.project_id)?;
+        let client = self.gitlab_client(&card.project_id, None)?;
+        if origin.is_some_and(|origin| !client.permits_link_url(origin)) {
+            return Err("The GitLab origin changed. Reload the items and choose again.".into());
+        }
         let item = match kind {
             ForgeLinkKind::Issue => {
                 let issue = client
@@ -1764,10 +1781,24 @@ impl Controller {
         gitlab_project: &str,
         iid: u64,
     ) -> Result<(crate::board::Card, ForgeLink), String> {
+        self.forge_import_selected(project_id, kind, gitlab_project, iid, None)
+    }
+
+    pub(crate) fn forge_import_selected(
+        &self,
+        project_id: &str,
+        kind: ForgeLinkKind,
+        gitlab_project: &str,
+        iid: u64,
+        origin: Option<&str>,
+    ) -> Result<(crate::board::Card, ForgeLink), String> {
         if gitlab_project.starts_with(crate::forge_store::CONNECTED_KEY_PREFIX) {
             return Err("This project key is reserved for connected forge links.".into());
         }
-        let client = self.forge.client(project_id)?;
+        let client = self.gitlab_client(project_id, None)?;
+        if origin.is_some_and(|origin| !client.permits_link_url(origin)) {
+            return Err("The GitLab origin changed. Reload the items and choose again.".into());
+        }
         let item = match kind {
             ForgeLinkKind::Issue => {
                 let issue = client
@@ -1842,9 +1873,17 @@ impl Controller {
         if links.is_empty() {
             return Ok(vec![]);
         }
-        let client = self.forge.client(project_id)?;
+        let client = self.gitlab_client(project_id, None)?;
         let mut out = Vec::new();
         for link in links {
+            if !client.permits_link_url(&link.web_url) {
+                let mut row = crate::forge_store::link_view(&link);
+                row["suggest"] = serde_json::json!(
+                    "Link not synced. It does not match the project's current GitLab origin."
+                );
+                out.push(row);
+                continue;
+            }
             let item = match link.kind {
                 ForgeLinkKind::Issue => {
                     let issue = client
@@ -1876,7 +1915,11 @@ impl Controller {
             let card_state = self.board.card(&link.card_id).map(|card| card.status).ok();
             let done = card_state == Some(crate::board::CardStatus::Done);
             let remote_closed = updated.state == "closed" || updated.state == "merged";
-            if done && !remote_closed {
+            if done && !remote_closed && !client.can_comment() {
+                row["suggest"] = serde_json::json!(
+                    "No completion comment posted. This sync uses glab for reads only."
+                );
+            } else if done && !remote_closed {
                 let detail = format!("Entropy completed the work for this item.");
                 client
                     .comment(

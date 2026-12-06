@@ -65,6 +65,33 @@
       "repository_key": {"type": "string", "minLength": 1, "description": "Copy the repository key from the project forge source. Removing the token affects all projects on the same configured instance."}
     }
   },
+  "GitLabCredentialStatus": {
+    "type": "object",
+    "description": "Presence of a stored GitLab personal access token for this project and exact HTTPS origin. This does not test the token.",
+    "required": ["origin", "stored"],
+    "additionalProperties": false,
+    "properties": {
+      "origin": {"type": "string", "format": "uri"},
+      "stored": {"type": "boolean"}
+    }
+  },
+  "GitLabCredentialSave": {
+    "type": "object",
+    "required": ["origin", "token"],
+    "additionalProperties": false,
+    "properties": {
+      "origin": {"type": "string", "format": "uri", "description": "Copy the exact origin from credential status. The request cannot select an origin."},
+      "token": {"type": "string", "format": "password", "writeOnly": true, "minLength": 1, "maxLength": 4096, "description": "Personal access token to encrypt. Saving does not test the token."}
+    }
+  },
+  "GitLabCredentialRemove": {
+    "type": "object",
+    "required": ["origin"],
+    "additionalProperties": false,
+    "properties": {
+      "origin": {"type": "string", "format": "uri", "description": "Copy the exact origin from credential status. Only this project's binding is removed."}
+    }
+  },
   "ConnectedForgeItem": {
     "type": "object",
     "required": ["iid", "title", "state", "web_url", "author", "labels"],
@@ -85,6 +112,7 @@
       "kind": {"type": "string", "enum": ["issue", "merge_request"], "description": "Use merge_request for a pull request."},
       "iid": {"type": "integer", "minimum": 1},
       "gitlab_project": {"type": "string", "description": "Use only for GitLab links. The controller selects the repository for other providers."},
+      "gitlab_origin": {"type": "string", "format": "uri", "description": "Origin of the selected GitLab item. If supplied, the controller checks it and does not use it to select a destination."},
       "repository_key": {"type": "string", "description": "Echo the key from the connected forge item list. It cannot select a network destination."}
     },
     "if": {"required": ["forge"], "properties": {"forge": {"$ref": "#/components/schemas/ConnectedForgeProvider"}}},
@@ -99,6 +127,7 @@
       "kind": {"type": "string", "enum": ["issue", "merge_request"], "description": "Use merge_request for a pull request."},
       "iid": {"type": "integer", "minimum": 1},
       "gitlab_project": {"type": "string", "description": "Use only for GitLab imports. The controller selects the repository for other providers."},
+      "gitlab_origin": {"type": "string", "format": "uri", "description": "Origin of the selected GitLab item. If supplied, the controller checks it and does not use it to select a destination."},
       "repository_key": {"type": "string", "description": "Echo the key from the connected forge item list. It cannot select a network destination."}
     },
     "if": {"required": ["forge"], "properties": {"forge": {"$ref": "#/components/schemas/ConnectedForgeProvider"}}},

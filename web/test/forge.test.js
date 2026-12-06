@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {connectedName, linkProvider, sameRepository} from '../src/lib/forge.js';
+import {connectedName, linkProvider, sameRepository, credentialOrigin} from '../src/lib/forge.js';
 import {ref, rawSafe, forgeQuery, projectSearch, settingsView, connectionState, settingsProblem, settingsPayload, sameSettings, projectOption, branchOption, page, labelsOf, labelFilterOptions, unsafeLabels, stateLabel, stateTone, pipelineTone, mergeLabel, linkIndex, linkKey, linksByCard, linkPayload, importPayload, syncView, syncKey, syncText, safeUrl} from '../src/lib/forge.js';
 
 test('refs use # for issues and ! for merge requests', () => { assert.equal(ref('issue', 12), '#12'); assert.equal(ref('merge_request', 3), '!3'); });
@@ -29,10 +29,13 @@ test('queries go out raw and skip empty values', () => {
 test('project search sends one safe word and narrows the rest here', () => {
   assert.deepEqual(projectSearch('entropy web'), {server: 'entropy', rest: ['web'], dropped: []}); assert.deepEqual(projectSearch('café x').dropped, ['café']); assert.equal(projectSearch('').server, '');
 });
-test('settings: unset, saved and verified states', () => {
-  assert.equal(settingsView(null).saved, false); assert.equal(connectionState({}, null).label, 'not configured');
-  assert.equal(connectionState({token_var: 'GITLAB_TOKEN'}, null).tone, 'warn'); assert.equal(connectionState({token_var: 'T', account: 'ana'}, null).label, 'verified as ana');
-  assert.equal(connectionState({account: 'old', default_branch: 'main'}, null).label, 'not verified'); assert.equal(connectionState({}, {ok: true, username: 'ana', name: 'Ana'}).label, 'connected as ana'); assert.equal(connectionState({account: 'ana'}, {error: 'no token: set GITLAB_TOKEN on the controller host'}).tone, 'bad');
+test('only a fresh connection test verifies the account', () => {
+  assert.equal(settingsView(null).saved, false); assert.equal(connectionState(null).label, 'not tested');
+  assert.equal(connectionState({ok: true, username: 'ana', name: 'Ana'}).label, 'connected as ana'); assert.equal(connectionState({error: 'test failed'}).tone, 'bad');
+});
+test('a project token is bound to an exact HTTPS origin, not a URL or a credential', () => {
+  assert.ok(credentialOrigin('https://gitlab.example:8443'));
+  for (const value of [null, 'gitlab.example', 'http://gitlab.example', 'https://user@gitlab.example', 'https://gitlab.example/', 'https://gitlab.example?q', 'https://gitlab.example#x']) assert.equal(credentialOrigin(value), false);
 });
 test('settings: the token field takes a variable NAME only', () => {
   assert.equal(settingsProblem({tokenVar: 'GITLAB_TOKEN'}), ''); assert.match(settingsProblem({tokenVar: 'glpat-abcdefghij1234567890'}), /secret value/); assert.match(settingsProblem({tokenVar: 'A=B'}), /letters, digits/);

@@ -4,6 +4,7 @@ mod activity;
 pub(crate) mod connected;
 mod disposition;
 pub(crate) mod gitea_api;
+pub(crate) mod gitlab_access;
 #[cfg(test)]
 mod outcome_tests;
 mod outcomes;

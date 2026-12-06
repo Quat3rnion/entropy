@@ -15,7 +15,7 @@ To enroll an existing folder, use a supported Linux controller, including when y
    Entropy does not stage files, create a commit, or add a remote. Check
    that the project points to the selected folder.
 3. Review the project's sandbox, network, and tool permissions. Expected result: the project permits only the work and network access you intend.
-4. To link GitLab, open the GitLab settings for the project. Enter the GitLab project and default branch, and set the name of the host environment variable that holds the token. Expected result: Entropy verifies the token and displays its account name.
+4. To use the controller host sign-in, run `glab auth login --hostname <host>` as the account that runs the controller. Select **Test connection** in the **Connection** panel on the **GitLab** page. A saved project token takes priority over the controller-host GitLab CLI sign-in. A signed-in Admin or Owner can instead add, replace, or remove a masked project-scoped personal access token with `api` scope in that panel. Save the token. Select **Test connection** separately. When the test succeeds, choose the GitLab project and default branch from the lists. Save the settings. Expected result: the panel shows the connected account, and the project uses the selected GitLab project and branch.
 5. To link or import a GitLab item, use the GitLab controls. To link or import a Forgejo, Gitea, or Codeberg item, open **Code > Forge** on a remote controller. Choose an issue or pull request, then link it to a card or create a card. Expected result: the controller saves the link in this project.
 6. Review imported text before you use it as instructions. Expected result: remote text remains ordinary, untrusted project data.
 
@@ -31,7 +31,11 @@ Agents can maintain this guidance during authorized coding work. The file
 does not grant permissions. Keep secrets and notes for individual tasks out
 of it.
 
-For GitLab, use a personal access token with `api` scope. Store its value in the controller host environment under the configured variable name. Entropy does not store that token in project state.
+New GitLab setups do not need a token environment variable. The controller uses a saved project token before its controller-host GitLab CLI sign-in. The panel masks the token, and the controller encrypts it. The controller binds the token to this Entropy project and its enrolled HTTPS origin. If the project has no remote, the configured `ENTROPY_GITLAB_WEB` endpoint supplies the trusted default origin.
+
+Existing GitLab token-variable references still work when the project has no remote or when the configured `ENTROPY_GITLAB_API` and `ENTROPY_GITLAB_WEB` origins match the enrolled origin. For a different enrolled origin, use the saved project token or controller-host GitLab CLI sign-in. The controller uses the personal access token for GitLab connection checks, project discovery, and reading, linking, and importing items.
+
+The token does not provide Git transport or autonomous publication credentials. GitLab publication still uses the GitLab CLI and the configured Git/SSH credentials. Existing publication gates still apply.
 
 ## Connect Forgejo, Gitea, or Codeberg
 

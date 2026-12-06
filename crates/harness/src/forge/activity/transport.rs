@@ -24,33 +24,12 @@ pub(crate) fn feed_reader(
         ForgeKind::GitHub => Arc::new(GhCli {
             host: Some(item.host.clone()),
         }),
-        ForgeKind::GitLab => Arc::new(gitlab(controller, project, item)?),
+        ForgeKind::GitLab => Arc::new(
+            controller
+                .gitlab_client(&project.id, Some(&item.host))
+                .map_err(ForgeError::Read)?,
+        ),
     })
-}
-
-fn gitlab(controller: &Controller, project: &Project, item: &Item) -> Result<GitLab, ForgeError> {
-    let settings = controller
-        .forge
-        .settings(&project.id)
-        .map_err(ForgeError::Read)?;
-    let endpoints = GitLab::endpoints_from_env();
-    let host = |url: &str| {
-        reqwest::Url::parse(url).ok().and_then(|url| {
-            (url.scheme() == "https" && url.username().is_empty() && url.password().is_none())
-                .then(|| url.host_str().map(str::to_owned))
-                .flatten()
-        })
-    };
-    let same_host = |url| host(url).as_deref() == Some(item.host.as_str());
-    let token = settings.token_var.as_deref().unwrap_or("GITLAB_TOKEN");
-    // A linked item and a project setting can name a host, but cannot
-    // redirect an environment credential there. Deployment config owns it.
-    if !same_host(&endpoints.web) || !same_host(&endpoints.api) {
-        return Err(ForgeError::Read(
-            "This GitLab host is not configured on the controller.".into(),
-        ));
-    }
-    GitLab::from_env(token, endpoints).map_err(|err| ForgeError::Read(err.to_string()))
 }
 
 fn text<'a>(value: &'a Value, pointer: &str) -> &'a str {
@@ -574,32 +553,17 @@ fn check_kind(result: &str) -> EventKind {
 }
 
 fn gl_get(client: &GitLab, path: &str) -> Result<Value, ForgeError> {
-    client
-        .forge_read(path)?
-        .json()
-        .map_err(|err| ForgeError::Read(err.to_string()))
+    client.forge_json(path)
 }
 
 fn gl_pages(client: &GitLab, path: &str) -> Result<Vec<Value>, ForgeError> {
-    let sep = if path.contains('?') { '&' } else { '?' };
     let mut all = Vec::new();
     let mut page = 1;
     loop {
-        let response = client.forge_read(&format!("{path}{sep}per_page=100&page={page}"))?;
-        let next = response
-            .headers()
-            .get("x-next-page")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.parse::<u32>().ok());
-        let data = response
-            .json::<Vec<Value>>()
-            .map_err(|err| ForgeError::Read(err.to_string()))?;
-        let full = data.len() == 100;
+        let (data, next) = client.forge_page(path, page, 100)?;
         all.extend(data);
-        // Some GitLab.com responses do not include pagination headers.
         match next.filter(|next| *next > page) {
             Some(next) => page = next,
-            None if full => page += 1,
             None => return Ok(all),
         }
     }

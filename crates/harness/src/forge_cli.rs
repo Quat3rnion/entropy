@@ -19,7 +19,7 @@ use crate::forge::{
 };
 use crate::types::Revision;
 use serde_json::{json, Value};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -97,6 +97,38 @@ fn run_output(
     checks: bool,
     limit: usize,
 ) -> Result<String, CliForgeError> {
+    run_command(cli, args, timeout, checks, limit, None)
+}
+
+#[derive(Clone, Copy)]
+enum GlabOutput {
+    Json,
+    Trace,
+}
+
+pub(crate) fn glab_read(host: &str, endpoint: &str, trace: bool) -> Result<String, CliForgeError> {
+    run_command(
+        "glab",
+        &["api", "--hostname", host, "--include", "--", endpoint],
+        call_timeout(),
+        false,
+        if trace { 4096 } else { 4 * 1024 * 1024 },
+        Some(if trace {
+            GlabOutput::Trace
+        } else {
+            GlabOutput::Json
+        }),
+    )
+}
+
+fn run_command(
+    cli: &'static str,
+    args: &[&str],
+    timeout: Duration,
+    checks: bool,
+    limit: usize,
+    scoped_glab: Option<GlabOutput>,
+) -> Result<String, CliForgeError> {
     let mut command = Command::new(cli);
     #[cfg(unix)]
     {
@@ -105,7 +137,41 @@ fn run_output(
     }
     // glab also accepts environment tokens. For an explicit self-managed
     // host, use only that host's CLI credential (or the scoped REST reader).
-    if cli == "glab"
+    if scoped_glab.is_some() {
+        // Keep the host's glab config and keyring, not the caller's
+        // repository, CI context, credentials, or debug configuration.
+        command.current_dir(std::path::MAIN_SEPARATOR_STR);
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy();
+            if ["GITLAB_", "GIT_", "CI_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+                || matches!(
+                    name.as_ref(),
+                    "CI" | "OAUTH_TOKEN"
+                        | "GLAB_TOKEN"
+                        | "GLAB_API_PROTOCOL"
+                        | "GLAB_DEBUG"
+                        | "GLAB_DEBUG_HTTP"
+                        | "GLAB_ENABLE_CI_AUTOLOGIN"
+                        | "GLAB_IS_OAUTH2"
+                        | "GLAB_REMOTE_ALIAS"
+                        | "GLAB_SKIP_TLS_VERIFY"
+                        | "GLAB_USER"
+                        | "SKIP_TLS_VERIFY"
+                        | "CLICOLOR_FORCE"
+                        | "FORCE_COLOR"
+                )
+            {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env("NO_COLOR", "1")
+            .env("GLAB_NO_PROMPT", "1")
+            .env("GLAB_CHECK_UPDATE", "false")
+            .env("GLAB_SEND_TELEMETRY", "false");
+    } else if cli == "glab"
         && args.windows(2).any(|pair| match pair[0] {
             "--hostname" => pair[1] != "gitlab.com",
             "--repo" => !pair[1].starts_with("https://gitlab.com/"),
@@ -150,7 +216,10 @@ fn run_output(
     let stderr = child.stderr.take().unwrap();
     let deadline = Instant::now() + timeout;
     std::thread::scope(|scope| {
-        let stdout = scope.spawn(move || read_tail(stdout, limit));
+        let stdout = scope.spawn(move || match scoped_glab {
+            Some(kind) => read_glab_response(stdout, limit, kind),
+            None => read_tail(stdout, limit),
+        });
         let stderr = scope.spawn(move || read_tail(stderr, 8192));
         let status = loop {
             match child.try_wait() {
@@ -181,6 +250,15 @@ fn run_output(
         };
         let text = stdout.join().unwrap()?;
         let stderr = stderr.join().unwrap()?;
+        if scoped_glab.is_some() {
+            // `api --include` writes an HTTP response even when it exits
+            // nonzero for an HTTP error. Never expose CLI stderr or stdout
+            // as an error detail on the explicit credential path.
+            if status.success() || glab_http_status(&text).is_some_and(|code| code >= 300) {
+                return Ok(text);
+            }
+            return Err(CliForgeError::Failed("glab API call failed".into()));
+        }
         if let Some(delay) = rate_limit(&text).or_else(|| rate_limit(&stderr)) {
             // Only inspect stdout for HTTP headers or errors, not log output.
             if !status.success() || stderr.to_ascii_lowercase().contains("rate limit") {
@@ -202,6 +280,53 @@ fn run_output(
             truncate(&crate::traces::TraceStore::redact(&stderr))
         )))
     })
+}
+
+pub(crate) fn glab_http_status(text: &str) -> Option<u16> {
+    let mut status_line = text.lines().next()?.split_ascii_whitespace();
+    status_line.next()?.strip_prefix("HTTP/")?;
+    status_line.next()?.parse().ok()
+}
+
+// `--include` puts the status line and headers before the body. Keep that
+// prefix even when the trace exceeds the bounded tail.
+fn read_glab_response(
+    input: impl Read,
+    limit: usize,
+    kind: GlabOutput,
+) -> Result<String, CliForgeError> {
+    const MAX_HEADER: usize = 16 * 1024;
+    let failed = || CliForgeError::UnexpectedOutput("invalid glab API response".into());
+    let mut input = BufReader::new(input);
+    let mut header = Vec::new();
+    while header.len() < MAX_HEADER {
+        let start = header.len();
+        let count = (&mut input)
+            .take((MAX_HEADER - start) as u64)
+            .read_until(b'\n', &mut header)
+            .map_err(|_| failed())?;
+        if count == 0 {
+            return Err(failed());
+        }
+        if matches!(&header[start..], b"\n" | b"\r\n") {
+            let mut response = String::from_utf8(header).map_err(|_| failed())?;
+            if matches!(kind, GlabOutput::Trace) {
+                response.push_str(&read_tail(input, limit)?);
+            } else {
+                let mut body = Vec::new();
+                (&mut input)
+                    .take(limit as u64 + 1)
+                    .read_to_end(&mut body)
+                    .map_err(|_| failed())?;
+                if body.len() > limit {
+                    return Err(failed());
+                }
+                response.push_str(std::str::from_utf8(&body).map_err(|_| failed())?);
+            }
+            return Ok(response);
+        }
+    }
+    Err(failed())
 }
 
 pub(crate) fn read_tail(mut input: impl Read, limit: usize) -> Result<String, CliForgeError> {

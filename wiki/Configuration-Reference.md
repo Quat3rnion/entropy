@@ -33,7 +33,15 @@ The installer uses `PREFIX=/opt/entropy`, `ENTROPY_USER=entropy`, and `ENTROPY_S
 
 The CLI uses `ENTROPY_URL=http://127.0.0.1:8080` by default. `ENTROPY_TOKEN` and `ENTROPY_SESSION_COOKIE` are optional; the token takes precedence. ACP supports `ENTROPY_ACP_PROJECT`, `ENTROPY_ACP_PROFILE`, and `ENTROPY_ACP_PROVIDER`; the profile defaults to `general`.
 
-The host environment variable that supplies a provider or GitLab token is selected in its settings. The installer requires `ENTROPY_SURREAL_URL`, `ENTROPY_SURREAL_NAMESPACE`, and `ENTROPY_SURREAL_DATABASE` only for an external SurrealDB backend.
+For provider credentials, select the host environment variable in the provider settings.
+
+New GitLab setups do not need a token environment variable. Run `glab auth login --hostname <host>` as the account that runs the controller. Select **Test connection** after sign-in. A signed-in Admin or Owner can add, replace, or remove the personal access token stored for this Entropy project. Use the **Connection** panel on the **GitLab** page. Use a token with `api` scope. The panel masks the value. The controller encrypts the token and binds it to the Entropy project and its enrolled HTTPS origin. If the project has no remote, the configured `ENTROPY_GITLAB_WEB` endpoint supplies the trusted default origin.
+
+Select **Test connection** separately after you save or replace the token. Existing GitLab token-variable references still work when the project has no remote or when the configured `ENTROPY_GITLAB_API` and `ENTROPY_GITLAB_WEB` origins match the enrolled origin. For a different enrolled origin, use the saved project token or controller-host GitLab CLI sign-in. The controller uses the token for GitLab connection checks, project discovery, reading, linking, and importing items.
+
+The token does not provide Git transport or autonomous publication credentials. GitLab publication still uses the GitLab CLI and the configured Git/SSH credentials. Existing publication gates still apply.
+
+The installer requires `ENTROPY_SURREAL_URL`, `ENTROPY_SURREAL_NAMESPACE`, and `ENTROPY_SURREAL_DATABASE` only for an external SurrealDB backend.
 
 `TMPDIR` sets the scratch root; if unset, test fixtures and worktrees use `/arboretum/entropy-tests`. The app launchers own `ENTROPY_LOCAL_APP`, `ENTROPY_ANDROID_TOKEN`, `ENTROPY_ANDROID_GIT`, and `ENTROPY_ANDROID_GIT_HOME`. Do not set them manually.
 

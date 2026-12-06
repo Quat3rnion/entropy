@@ -33,13 +33,13 @@
   const setMsg = (iid, m) => { rowMsg[iid] = m; };
   async function importIt(it) {
     setMsg(it.iid, null);
-    const ok = await submit(async () => { const r = await post(`/cards/new/forge/import`, importPayload(project, kind, gitlab, it.iid)); setMsg(it.iid, {ok: true, card: r.card}); await Promise.all([refreshBoard(), refreshForgeLinks()]); return r; },
+    const ok = await submit(async () => { const r = await post(`/cards/new/forge/import`, importPayload(project, kind, gitlab, it.iid, it.web_url)); setMsg(it.iid, {ok: true, card: r.card}); await Promise.all([refreshBoard(), refreshForgeLinks()]); return r; },
       r => `Created card "${r.card?.title ?? ''}" from ${kindLabel(kind)} ${ref(kind, it.iid)} and linked it.`, `${kindLabel(kind)} ${ref(kind, it.iid)}`);
     if (!ok) setMsg(it.iid, {error: ui.failure});
   }
   async function linkIt(it) {
     const card = linkCard; if (!card) return; setMsg(it.iid, null);
-    const ok = await submit(async () => { const r = await post(`/cards/${enc(card)}/forge/link`, linkPayload(kind, gitlab, it.iid)); setMsg(it.iid, {ok: true, linked: card}); linking = null; linkCard = ''; await refreshForgeLinks(); return r; },
+    const ok = await submit(async () => { const r = await post(`/cards/${enc(card)}/forge/link`, linkPayload(kind, gitlab, it.iid, it.web_url)); setMsg(it.iid, {ok: true, linked: card}); linking = null; linkCard = ''; await refreshForgeLinks(); return r; },
       () => `Linked ${kindLabel(kind)} ${ref(kind, it.iid)} to "${title(card)}".`, `${kindLabel(kind)} ${ref(kind, it.iid)}`);
     if (!ok) setMsg(it.iid, {error: ui.failure});
   }

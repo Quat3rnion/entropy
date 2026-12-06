@@ -5,9 +5,12 @@ import {envNameProblem} from './management.js';
 const connectedNames = new Map([['forgejo', 'Forgejo'], ['gitea', 'Gitea'], ['codeberg', 'Codeberg']]);
 export const connectedName = id => connectedNames.get(id) ?? '';
 export const sameRepository = (reply, key) => typeof key === 'string' && key.length > 0 && reply?.repository_key === key;
+// Only present and echo an HTTPS origin, never a URL with a path, query or credentials.
+export function credentialOrigin(value) {
+  try { const u = new URL(value); return u.protocol === 'https:' && u.origin === value; } catch { return false; }
+}
 export const linkProvider = link => connectedName(link.forge) || (link.web_url?.startsWith('https://github.com/') ? 'GitHub' : 'GitLab');
 
-export const DEFAULT_TOKEN_VAR = 'GITLAB_TOKEN';
 export const KINDS = [{value: 'issue', label: 'Issue'}, {value: 'merge_request', label: 'Merge request'}];
 export const ISSUE_STATES = ['opened', 'closed', 'all'];
 export const MR_STATES = ['opened', 'merged', 'closed', 'all'];
@@ -36,15 +39,11 @@ export const settingsView = s => ({
   gitlab: s?.gitlab_project ? String(s.gitlab_project) : '', tokenVar: s?.token_var ? String(s.token_var) : '', account: s?.account ? String(s.account) : '',
   branch: s?.default_branch ? String(s.default_branch) : '', saved: !!(s?.gitlab_project || s?.token_var || s?.default_branch), at: s?.updated_at ?? null
 });
-// connection: the state the header shows. Only the controller can say a token works: an account is cached after a successful save or test.
-export function connectionState(settings, whoami) {
-  const v = settingsView(settings);
-  if (whoami?.error) return {tone: 'bad', label: 'token not working', text: whoami.error};
+// The last saved account may predate a change in credentials; only show a current test result.
+export function connectionState(whoami) {
+  if (whoami?.error) return {tone: 'bad', label: 'test failed', text: whoami.error};
   if (whoami?.ok) return {tone: 'ok', label: `connected as ${whoami.username}`, text: whoami.name ? `${whoami.name} (${whoami.username})` : whoami.username};
-  if (!v.saved) return {tone: 'unknown', label: 'not configured', text: ''};
-  // The controller keeps the last verified account even when the variable name is cleared, so an account counts only beside a saved name.
-  if (v.account && v.tokenVar) return {tone: 'ok', label: `verified as ${v.account}`, text: 'Verified when the settings were saved. Test connection checks it again now.'};
-  return {tone: 'warn', label: 'not verified', text: 'No account is cached for these settings. Test the connection.'};
+  return {tone: 'unknown', label: 'not tested', text: ''};
 }
 export const blankForm = s => { const v = settingsView(s); return {tokenVar: v.tokenVar, gitlab: v.gitlab, branch: v.branch}; };
 export function settingsProblem(f) {
@@ -80,8 +79,15 @@ export const mergeLabel = s => (s === 'can_be_merged' ? 'mergeable' : s === 'can
 export const linkKey = (kind, gitlab, iid) => `${kind}|${gitlab}|${iid}`;
 export function linkIndex(links) { const m = new Map(); for (const l of links ?? []) { const k = linkKey(l.kind, String(l.gitlab_project), l.iid); m.set(k, [...(m.get(k) ?? []), l]); } return m; }
 export function linksByCard(links) { const m = new Map(); for (const l of links ?? []) m.set(l.card_id, [...(m.get(l.card_id) ?? []), l]); return m; }
-export const linkPayload = (kind, gitlab, iid) => ({kind, gitlab_project: String(gitlab), iid: Number(iid)});
-export const importPayload = (project, kind, gitlab, iid) => ({project_id: project, kind, gitlab_project: String(gitlab), iid: Number(iid)});
+export function linkPayload(kind, gitlab, iid, url) {
+  const payload = {kind, gitlab_project: String(gitlab), iid: Number(iid)};
+  try {
+    const item = new URL(url);
+    if (item.protocol === 'https:' && !item.username && !item.password) payload.gitlab_origin = item.origin;
+  } catch { /* Older controllers and fixtures can omit an item URL. */ }
+  return payload;
+}
+export const importPayload = (project, kind, gitlab, iid, url) => ({project_id: project, ...linkPayload(kind, gitlab, iid, url)});
 
 // ---- sync ----
 // Each row is a refreshed link, with comment_posted when a completion comment went to GitLab and suggest when the remote closed before the card was done.

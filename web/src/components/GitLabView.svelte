@@ -15,7 +15,7 @@
   const tabs = $derived([{id: 'issues', label: 'Issues'}, {id: 'merge_requests', label: 'Merge requests'}, {id: 'links', label: 'Links', count: ui.forgeLinks?.length}]);
   async function load() {
     const p = ui.project; if (!p) return;
-    try { const r = await api(`/projects/${enc(p)}/forge`); if (p === ui.project) { settings = r; err = ''; } } catch (e) { if (p === ui.project) { err = e.message; settings = null; } }
+    try { const r = await api(`/projects/${enc(p)}/forge`); if (p === ui.project) { settings = r; err = ''; } } catch (e) { if (p === ui.project) { err = e.status ? `Request failed (${e.status}).` : 'The controller did not respond.'; settings = null; } }
   }
   $effect(() => { const p = ui.project; if (p && p !== forProject) { forProject = p; settings = null; err = ''; load(); refreshForgeLinks(); if (ui.cardList === null) refreshCardList(); } });
 </script>
@@ -24,8 +24,10 @@
   <NoProject text="GitLab settings, issues and merge requests belong to one project." />
 {:else}
 <div class="stack" data-gitlab>
-  <div class="view-head"><h2 style="font-size:var(--fs-lg)">GitLab</h2><InfoNote topic="the GitLab view" data-view-note>Issues, merge requests and card links for {projectLabel(ui.project)}. The controller makes every call, through the GitLab API or the <code>glab</code> CLI on its host. This page never sees the token.</InfoNote></div>
-  <ForgeConnection project={ui.project} {settings} error={err} onsaved={load} />
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">GitLab</h2><InfoNote topic="the GitLab view" data-view-note>Issues, merge requests and card links for {projectLabel(ui.project)}. Only the controller contacts GitLab.</InfoNote></div>
+  {#key JSON.stringify([ui.project, ui.auth.required, ui.auth.principal?.id, ui.auth.principal?.role])}
+    <ForgeConnection project={ui.project} {settings} error={err} onsaved={load} />
+  {/key}
   <div class="toolbar"><Tabs {tabs} bind:value={tab} label="GitLab views" idPrefix="gl" /></div>
   <div id="gl-panel" role="tabpanel" aria-labelledby="gl-{tab}">
     {#if tab === 'links'}<ForgeLinksTab project={ui.project} />
@@ -33,7 +35,7 @@
         <div class="cluster" style="margin-top:var(--s-2)"><button class="btn small" onclick={load} data-gl-retry>Retry</button></div></div>
     {:else if !settings && err}<p class="note warn" role="status" data-gl-lists-error>The lists are not available: this controller has no GitLab endpoint.</p>
     {:else if !settings}<p class="hint">Reading the GitLab settings...</p>
-    {:else if !v.gitlab}<div class="empty left" data-choose-project><h3>Choose the GitLab project first</h3><p>{tab === 'issues' ? 'Issues' : 'Merge requests'} are listed for the GitLab project saved in the settings above. Save a working token variable, then choose the project.</p></div>
+    {:else if !v.gitlab}<div class="empty left" data-choose-project><h3>Choose the GitLab project first</h3><p>Test the connection, then choose and save a GitLab project to see its {tab === 'issues' ? 'issues' : 'merge requests'}.</p></div>
     {:else}{#key `${tab}|${v.gitlab}`}<ForgeItems kind={tab === 'issues' ? 'issue' : 'merge_request'} project={ui.project} gitlab={v.gitlab} />{/key}{/if}
   </div>
 </div>

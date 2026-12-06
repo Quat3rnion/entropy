@@ -64,6 +64,12 @@ function fakeForge(t, {settings = null, token = null, issues = [], mrs = [], lin
   return st;
 }
 const OK_TOKEN = {username: 'ana', name: 'Ana Admin'};
+const cred = '/api/projects/{project}/forge/gitlab/credential';
+const credOps = [`GET ${cred}`, `PUT ${cred}`, `POST ${cred}/remove`];
+async function panelAuth(t, role, required = true) {
+  const hints = require('../../fixtures/controller-route-hints.json').roles[role].hints;
+  await fake(t.page).json('GET /api/auth/state', {required, has_users: true, env_forced: false, principal: {id: role, name: role, role}, route_hints: hints});
+}
 const CONFIGURED = {gitlab_project: '42', token_var: 'GITLAB_TOKEN', account: 'ana', default_branch: 'main'};
 const issues = n => Array.from({length: n}, (_, i) => ISSUE(n - i, {labels: i % 3 === 0 ? ['bug'] : i % 3 === 1 ? ['high', 'needs review'] : [], state: i % 4 === 3 ? 'closed' : 'opened', updated_at: new Date(Date.now() - i * 3600e3).toISOString()}));
 
@@ -72,32 +78,101 @@ module.exports = suite('forge', [
   {name: 'gitlab: Forge is a main view after Git; older controllers show GitLab setup', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeForge(t); await fake(t.page).json('GET /api/projects/{project}/forge/source', {error: 'not found'}, 404);
     await gl(t); const tabs = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())); assert.equal(tabs[tabs.indexOf('Git') + 1], 'Forge'); assert.match(t.page.url(), /view=gitlab|project=/);
-    const e = t.page.locator('[data-forge-empty]'); await e.waitFor(); assert.match(await e.innerText(), /not set up[\s\S]*controller host[\s\S]*GITLAB_TOKEN[\s\S]*restart[\s\S]*variable name[\s\S]*asks GitLab who the token belongs to/);
-    assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'not configured'); assert.match(await t.page.locator('[data-lists-wait]').innerText(), /once a token works/); assert.ok(await t.page.locator('[data-choose-project]').isVisible());
+    const panel = t.page.locator('[data-forge-connection]'); assert.match(await panel.innerText(), /glab auth login[\s\S]*Test connection/);
+    assert.match(await panel.innerText(), /signed-in Admin or Owner/); assert.equal(await panel.locator('input').count(), 0);
+    assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'not tested'); assert.match(await t.page.locator('[data-lists-wait]').innerText(), /Test connection/); assert.ok(await t.page.locator('[data-choose-project]').isVisible());
     await t.shot(`gl-empty-${t.vpName}.png`); await noOverflow(t);
   }},
-  {name: 'gitlab: Test connection shows the honest controller error (no token: set GITLAB_TOKEN on the controller host) and, with a working token, the account', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeForge(t); await gl(t); await t.page.locator('[data-test-connection]').click(); const e = t.page.locator('[data-whoami-error]'); await e.waitFor(); assert.match(await e.innerText(), /Test failed\.[\s\S]*no token: set GITLAB_TOKEN on the controller host \(400\)/); assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'token not working'); assert.ok(st.gets.some(g => g === `/forge/whoami?project=${P(t)}`), st.gets.join());
+  {name: 'gitlab: Test connection reports failure without reflecting its body, then shows the verified account', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeForge(t, {token: 'sensitive fixture detail'}); await gl(t); await t.page.locator('[data-test-connection]').click(); const e = t.page.locator('[data-whoami-error]'); await e.waitFor(); assert.match(await e.innerText(), /Test failed\./); assert.ok(!(await e.innerText()).includes(st.token)); assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'test failed'); assert.ok(st.gets.some(g => g === `/forge/whoami?project=${P(t)}`), st.gets.join());
     await t.shot(`gl-whoami-error-${t.vpName}.png`); st.token = OK_TOKEN; await t.page.locator('[data-test-connection]').click(); await t.page.locator('[data-whoami-ok]').waitFor(); assert.equal(await t.page.locator('[data-account]').innerText(), 'ana'); assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'connected as ana');
   }},
 
   // ================= settings =================
-  {name: 'gitlab settings: the token field takes a variable NAME only; a pasted token is refused before any request', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeForge(t); await gl(t); const f = t.page.getByRole('form', {name: 'GitLab settings'}), inp = f.locator('[data-token-input]'), go = f.locator('[data-save-settings]');
+  {name: 'gitlab credential: add, verify, replace and remove a project token without sending it elsewhere', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
+    const st = fakeForge(t);
+    // A valid session grants access even when the controller does not require everyone to sign in.
+    await panelAuth(t, t.vpName === 'desktop' ? 'admin' : 'owner', t.vpName === 'mobile');
+    const origin = 'https://gitlab.example:9443', sample = 'fixture-' + require('node:crypto').randomUUID();
+    let stored = false, saves = 0, removes = 0, leaks = 0;
+    t.page.on('request', req => { if ((req.url() + (req.postData() ?? '')).includes(sample) && !(req.method() === 'PUT' && req.url().endsWith(`/api/projects/${P(t)}/forge/gitlab/credential`))) leaks++; });
+    await fake(t.page).route(credOps, r => {
+      const req = r.request();
+      if (req.method() === 'PUT') {
+        assert.deepEqual(req.postDataJSON(), {origin, token: sample + saves}); saves++; stored = true; st.token = OK_TOKEN;
+      } else if (req.method() === 'POST') { assert.deepEqual(req.postDataJSON(), {origin}); removes++; stored = false; }
+      return json(r, {origin, stored});
+    });
+    await gl(t); const box = t.page.getByRole('region', {name: 'Personal access token'}), field = box.getByLabel('New access token');
+    await box.getByRole('button', {name: 'Add token'}).click({timeout: 2500}); assert.equal(await field.getAttribute('type'), 'password'); assert.equal(await field.inputValue(), '');
+    assert.equal(await field.getAttribute('autocomplete'), 'off'); await field.fill(sample + saves); await field.press('Tab'); await t.shot(`gl-token-entry-${t.vpName}.png`); await t.page.keyboard.press('Enter');
+    await box.getByText('Token stored.', {exact: true}).waitFor(); assert.equal(saves, 1); assert.equal(await field.count(), 0); assert.ok(!st.gets.some(g => g.startsWith('/forge/')));
+    await t.page.getByRole('button', {name: 'Test connection'}).click(); await t.page.locator('[data-whoami-ok]').waitFor(); await pick(t, 'GitLab project', /grp\/app/); await pick(t, 'Default branch', /^main/);
+    await noOverflow(t); await t.shot(`gl-project-token-${t.vpName}.png`);
+    await box.getByRole('button', {name: 'Replace token'}).click(); assert.equal(await field.inputValue(), ''); await field.fill(sample + saves);
+    await box.getByRole('button', {name: 'Save replacement'}).click(); await box.getByText('Token stored.', {exact: true}).waitFor(); assert.equal(saves, 2);
+    assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'not tested'); assert.equal(await t.combo('GitLab project').count(), 0);
+    await box.getByRole('button', {name: 'Remove token'}).click(); assert.equal(removes, 0);
+    await box.getByRole('button', {name: 'Confirm removal'}).click(); await box.getByText('No token stored.', {exact: true}).waitFor();
+    assert.equal(removes, 1); assert.equal(st.gets.filter(g => g.startsWith('/forge/whoami')).length, 1); assert.equal(leaks, 0);
+    assert.ok(!await t.page.evaluate(v => [location.href, document.body.innerText, JSON.stringify(localStorage), JSON.stringify(sessionStorage)].some(s => s.includes(v)), sample));
+  }},
+  {name: 'gitlab credential: a signed-in Operator can test host sign-in but cannot read or change the project token', needs: ['project'], noWaitRows: true, fn: async t => {
+    fakeForge(t, {token: OK_TOKEN}); await panelAuth(t, 'operator'); let reads = 0;
+    await fake(t.page).route(credOps, r => { reads++; return json(r, {origin: 'https://gitlab.example', stored: false}); });
+    await gl(t); const box = t.page.getByRole('region', {name: 'Personal access token'});
+    await box.getByText(/signed-in Admin or Owner/).waitFor(); assert.equal(await box.locator('button, input').count(), 0);
+    await t.page.getByRole('button', {name: 'Test connection'}).click(); await t.page.locator('[data-whoami-ok]').waitFor(); assert.equal(reads, 0);
+  }},
+  {name: 'gitlab credential: an older endpoint or an unconfirmed save has no editor until the status is refreshed', needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
+    fakeForge(t); await panelAuth(t, 'owner');
+    const origin = 'https://gitlab.example', sample = 'fixture-' + require('node:crypto').randomUUID();
+    let available = false, writes = 0;
+    await fake(t.page).route(credOps, r => {
+      if (r.request().method() === 'GET') return available ? json(r, {origin, stored: false}) : json(r, {error: 'not found'}, 404);
+      writes++; return json(r, {error: sample}, 400);
+    });
+    await gl(t); const box = t.page.getByRole('region', {name: 'Personal access token'});
+    await box.getByText(/unavailable on this controller/).waitFor(); assert.equal(await box.locator('input').count(), 0);
+    available = true; await box.getByRole('button', {name: 'Refresh token status'}).click(); await box.getByRole('button', {name: 'Add token'}).click();
+    await box.getByLabel('New access token').fill(sample); await box.getByRole('button', {name: 'Save token'}).click();
+    await box.getByText(/could not confirm the change/).waitFor(); assert.ok(!(await t.page.locator('body').innerText()).includes(sample));
+    await box.getByRole('button', {name: 'Refresh token status'}).click(); await box.getByRole('button', {name: 'Add token'}).click(); assert.equal(await box.getByLabel('New access token').inputValue(), ''); assert.equal(writes, 1);
+  }},
+  {name: 'gitlab credential: a late save on the old project cannot change the new project or expire its session', needs: ['project', 'multiproject'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeForge(t, {token: OK_TOKEN}); await panelAuth(t, 'admin');
+    const first = P(t), next = t.data.projects.find(p => p.id !== first).id;
+    const gates = Promise.withResolvers();
+    await fake(t.page).route(credOps, async r => {
+      if (r.request().method() === 'GET') return json(r, {origin: `https://${r.params.project}.example`, stored: false});
+      assert.equal(r.params.project, first); await gates.promise; return json(r, {error: 'old session expired'}, 401);
+    });
+    await gl(t); const box = t.page.getByRole('region', {name: 'Personal access token'}), add = box.getByRole('button', {name: 'Add token'});
+    await add.click(); const field = box.getByLabel('New access token'), old = await field.elementHandle();
+    await field.fill('scratch-only-value'); const pending = t.page.waitForRequest(q => q.method() === 'PUT' && q.url().endsWith('/gitlab/credential'));
+    await box.getByRole('button', {name: 'Save token'}).click(); await pending;
+    await t.rail().locator(`[data-project="${next}"]`).click(); await add.waitFor();
+    assert.ok(await old.evaluate(el => !el.isConnected && !el.value)); assert.ok(await box.getByText(`https://${next}.example`, {exact: true}).isVisible());
+    const test = t.page.getByRole('button', {name: 'Test connection'}); assert.ok(await test.isEnabled());
+    const settled = t.page.waitForResponse(r => r.request().method() === 'PUT' && r.url().endsWith('/gitlab/credential'));
+    gates.resolve(); await settled; await test.click(); await t.page.locator('[data-whoami-ok]').waitFor();
+    assert.ok(st.gets.includes(`/forge/whoami?project=${next}`)); assert.ok(await add.isVisible()); assert.equal(await box.getByRole('alert').count(), 0);
+  }},
+  {name: 'gitlab settings: an existing legacy reference accepts only a variable name', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeForge(t, {settings: {token_var: 'OLD_TOKEN'}}); await gl(t); await t.page.getByRole('button', {name:'Edit settings'}).click(); const f = t.page.getByRole('form', {name: 'GitLab settings'}), inp = f.locator('[data-token-input]'), go = f.locator('[data-save-settings]');
     await inp.fill('glpat-abcdefghijklmnop1234'); assert.match(await f.locator('[data-problem]').innerText(), /looks like a secret value/); assert.ok(await go.isDisabled()); await inp.fill('GITLAB TOKEN'); assert.match(await f.locator('[data-problem]').innerText(), /letters, digits and underscores/);
     await inp.fill('GITLAB_TOKEN'); assert.equal(await f.locator('[data-problem]').count(), 0); assert.ok(!(await go.isDisabled())); assert.equal(st.calls.length, 0);
   }},
-  {name: 'gitlab settings: saving verifies the token at once; success caches the account, then the project and default branch come from loaded lists and save with it', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeForge(t, {token: OK_TOKEN}); await gl(t); const f = t.page.getByRole('form', {name: 'GitLab settings'}); await f.locator('[data-token-input]').fill('GITLAB_TOKEN'); await f.locator('[data-save-settings]').click(); await t.page.locator('[data-saved]').waitFor();
-    assert.deepEqual(st.calls.at(-1), {m: 'PUT', path: `/projects/${P(t)}/forge`, body: {gitlab_project: null, token_var: 'GITLAB_TOKEN', default_branch: null}}); assert.match(await t.page.locator('[data-saved]').innerText(), /verified the token as ana/); assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'verified as ana'); assert.equal(await t.page.locator('[data-cached-account]').innerText(), 'ana');
-    await t.page.getByRole('button', {name: 'Edit settings'}).click(); const g = t.page.getByRole('form', {name: 'GitLab settings'}); await pick(t, 'GitLab project', /^grp\/app/); await pick(t, 'Default branch', /^main/); await g.locator('[data-save-settings]').click(); await t.page.locator('[data-saved]').waitFor();
-    assert.deepEqual(st.calls.at(-1).body, {gitlab_project: '42', token_var: 'GITLAB_TOKEN', default_branch: 'main'}); assert.match(await t.page.locator('[data-gitlab-project]').innerText(), /grp\/app/); assert.ok(st.gets.some(g => /\/forge\/branches\?project=.*&gitlab_project=42/.test(g)), st.gets.join());
+  {name: 'gitlab settings: host sign-in needs no token variable; Test connection loads project and branch choices', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeForge(t, {token: OK_TOKEN}); await gl(t); assert.ok(!st.gets.some(g => g.startsWith('/forge/'))); await t.page.getByRole('button', {name: 'Test connection'}).click();
+    const g = t.page.getByRole('form', {name: 'GitLab settings'}); await pick(t, 'GitLab project', /^grp\/app/); await pick(t, 'Default branch', /^main/); await g.locator('[data-save-settings]').click(); await t.page.locator('[data-saved]').waitFor();
+    assert.deepEqual(st.calls.at(-1).body, {gitlab_project: '42', token_var: null, default_branch: 'main'}); assert.match(await t.page.locator('[data-gitlab-project]').innerText(), /grp\/app/); assert.ok(st.gets.some(g => /\/forge\/branches\?project=.*&gitlab_project=42/.test(g)), st.gets.join());
     await t.shot(`gl-settings-saved-${t.vpName}.png`); await noOverflow(t);
   }},
-  {name: 'gitlab settings: a token the controller cannot verify shows its error, says the settings are stored but not verified, and the badge does not claim the older account', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeForge(t, {settings: {token_var: 'OLD_TOKEN', account: 'old-user'}, token: 'the token was refused (401); check its scope'}); await gl(t); assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'verified as old-user');
+  {name: 'gitlab settings: a refused legacy reference does not expose its error body or claim the cached account', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeForge(t, {settings: {token_var: 'OLD_TOKEN', account: 'old-user'}, token: 'the token was refused (401); check its scope'}); await gl(t); assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'not tested');
     await t.page.getByRole('button', {name: 'Edit settings'}).click(); const f = t.page.getByRole('form', {name: 'GitLab settings'}); await f.locator('[data-token-input]').fill('NEW_GITLAB_TOKEN'); await f.locator('[data-save-settings]').click(); await t.page.locator('[data-save-error]').waitFor();
-    assert.match(await t.page.locator('[data-save-error]').innerText(), /token was not verified[\s\S]*refused \(401\); check its scope \(400\)[\s\S]*saved, but not verified/); assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'token not working'); assert.equal(st.settings.token_var, 'NEW_GITLAB_TOKEN'); await t.shot(`gl-settings-refused-${t.vpName}.png`);
+    assert.match(await t.page.locator('[data-save-error]').innerText(), /did not confirm the settings/); assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'not tested'); assert.equal(st.settings.token_var, 'NEW_GITLAB_TOKEN'); await t.shot(`gl-settings-refused-${t.vpName}.png`);
   }},
   {name: 'gitlab settings: HTTP 404 from an older controller is a status note; a failed read is an alert and the lists do not load', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeForge(t, {settingsStatus: 404}); await gl(t); const e = t.page.locator('[data-settings-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'status'); assert.match(await e.innerText(), /no GitLab endpoint \(HTTP 404\)/);
@@ -130,14 +205,14 @@ module.exports = suite('forge', [
   // ================= actions =================
   {name: 'gitlab import: Create card posts {project_id, kind, gitlab_project, iid} copied from the row, the new card quotes the remote description, is linked and shows a forge badge on the board', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeForge(t, {settings: CONFIGURED, token: OK_TOKEN, issues: [ISSUE(7, {labels: ['high'], description: 'Steps to reproduce'})]}); await gl(t); const row = t.page.locator('[data-item="7"]'); await row.waitFor(); assert.match(await t.page.locator('[data-forge-items=issue]').innerText(), /never typed/);
-    await row.locator('[data-import-item]').click(); await row.locator('[data-imported]').waitFor(); const c = st.calls.find(x => x.path.endsWith('/forge/import')); assert.deepEqual(c.body, {project_id: P(t), kind: 'issue', gitlab_project: '42', iid: 7});
+    await row.locator('[data-import-item]').click(); await row.locator('[data-imported]').waitFor(); const c = st.calls.find(x => x.path.endsWith('/forge/import')); assert.deepEqual(c.body, {project_id: P(t), kind: 'issue', gitlab_project: '42', iid: 7, gitlab_origin: 'https://git.example'});
     assert.match(st.importedCard.body, /Imported from GitLab issue !7 by ana[\s\S]*Source: https:\/\/git\.example[\s\S]*---\nSteps to reproduce/); assert.equal(st.importedCard.priority, 3); assert.match(await row.locator('[data-imported]').innerText(), /Created card Issue 7 \(priority 3\)[\s\S]*untrusted source text/);
     await row.locator('[data-linked]').waitFor(); await t.shot(`gl-imported-${t.vpName}.png`);
   }},
   {name: 'gitlab link: Link to card chooses a card from the loaded list and posts {kind, gitlab_project, iid} to that card; the row then says where it is linked; a refusal shows the controller error', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeForge(t, {settings: CONFIGURED, token: OK_TOKEN, mrs: [MR(3, {draft: true, has_conflicts: true, pipeline_status: 'failed'}), MR(4, {state: 'merged', merged: true})]}); await gl(t); await t.page.locator('#gl-merge_requests').click(); const row = t.page.locator('[data-forge-items=merge_request] [data-item="3"]'); await row.waitFor();
     assert.match(await row.innerText(), /!3[\s\S]*draft[\s\S]*conflicts[\s\S]*pipeline failed[\s\S]*feature\/3 → main/); await row.locator('[data-link-toggle]').click(); const card = C(t); await pick(t, 'Card to link !3 to', new RegExp('^' + card.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-    await row.locator('[data-link-confirm]').click(); await row.locator('[data-linked-ok]').waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'POST', path: `/cards/${card.id}/forge/link`, body: {kind: 'merge_request', gitlab_project: '42', iid: 3}}); assert.match(await row.locator('[data-linked]').innerText(), new RegExp('Linked to\\s+' + card.title.slice(0, 20).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    await row.locator('[data-link-confirm]').click(); await row.locator('[data-linked-ok]').waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'POST', path: `/cards/${card.id}/forge/link`, body: {kind: 'merge_request', gitlab_project: '42', iid: 3, gitlab_origin: 'https://git.example'}}); assert.match(await row.locator('[data-linked]').innerText(), new RegExp('Linked to\\s+' + card.title.slice(0, 20).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     await t.page.getByRole('group', {name: 'State'}).getByRole('button', {name: 'merged'}).click(); await t.page.waitForFunction(() => document.querySelectorAll('[data-forge-items=merge_request] [data-item]').length === 1); assert.ok(st.gets.at(-1).includes('state=merged'));
     st.failLink = 'not found: projects/42/merge_requests/4'; const r4 = t.page.locator('[data-item="4"]'); await r4.locator('[data-link-toggle]').click(); await pick(t, 'Card to link !4 to', /./); await r4.locator('[data-link-confirm]').click(); await r4.locator('[data-row-error]').waitFor(); assert.match(await r4.locator('[data-row-error]').innerText(), /not found: projects\/42\/merge_requests\/4 \(400\)/);
     await t.shot(`gl-mrs-${t.vpName}.png`); await noOverflow(t);
@@ -164,7 +239,7 @@ module.exports = suite('forge', [
   {name: 'card inspector: the Links tab lists the card GitLab links with kind, ref and state, unlinks in two steps, and links or imports an open item chosen from the loaded list', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, fn: async t => {
     const card = C(t); const st = fakeForge(t, {settings: CONFIGURED, token: OK_TOKEN, issues: [ISSUE(7), ISSUE(9, {title: 'Ninth issue'})], links: [{id: 'flnk-a', card_id: card.id, project_id: P(t), kind: 'issue', gitlab_project: '42', iid: 7, web_url: 'https://git.example/grp/app/-/issues/7', title: 'Issue 7', state: 'opened', created_at: at, updated_at: at}]});
     await t.open(); await t.openDrawer(card.title); await t.page.locator('#insp-links').click(); const s = t.page.locator('[data-card-forge]'); await s.locator('[data-card-link]').waitFor(); await t.combo('Open issue').waitFor(); assert.equal(await s.locator('[data-card-link-count]').innerText(), '1'); assert.match(await s.locator('[data-card-link]').innerText(), /Issue #7[\s\S]*opened[\s\S]*Issue 7/);
-    assert.match(await s.innerText(), /never typed/); await pick(t, 'Open issue', /^#9 Ninth issue/); await s.locator('[data-card-link-confirm]').click(); await s.locator('[data-card-link="flnk-1"]').waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'POST', path: `/cards/${card.id}/forge/link`, body: {kind: 'issue', gitlab_project: '42', iid: 9}});
+    assert.match(await s.innerText(), /never typed/); await pick(t, 'Open issue', /^#9 Ninth issue/); await s.locator('[data-card-link-confirm]').click(); await s.locator('[data-card-link="flnk-1"]').waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'POST', path: `/cards/${card.id}/forge/link`, body: {kind: 'issue', gitlab_project: '42', iid: 9, gitlab_origin: 'https://git.example'}});
     await t.shot(`gl-inspector-${t.vpName}.png`); await noOverflow(t);
     await s.locator('[data-card-link="flnk-a"]').getByRole('button', {name: 'Unlink'}).click(); await s.locator('[data-card-link="flnk-a"]').getByRole('button', {name: 'Confirm unlink'}).click(); await t.page.waitForFunction(() => !document.querySelector('[data-card-link="flnk-a"]')); assert.deepEqual(st.calls.at(-1), {m: 'DELETE', path: '/forge/links/flnk-a', body: null});
     await s.getByRole('group', {name: 'Kind'}).getByRole('button', {name: 'Merge request'}).click(); await t.page.waitForTimeout(300); assert.ok(st.gets.some(g => g.startsWith('/forge/merge_requests') && g.includes('state=opened')));
@@ -184,17 +259,19 @@ module.exports = suite('forge', [
   {name: 'live read-only: the GitLab page reads the real settings and links; Test connection shows the controller answer as it is', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const s = await call('GET', `/projects/${P(t)}/forge`); if (s.status === 404) throw Object.assign(new Error('the controller has no forge endpoint'), {skip: true}); assert.equal(s.status, 200);
     await gl(t); const who = await call('GET', `/forge/whoami?project=${P(t)}`); await t.page.locator('[data-test-connection]').click(); await t.page.locator('[data-whoami-error], [data-whoami-ok]').first().waitFor({timeout: 30000});
-    if (who.status === 200) assert.equal(await t.page.locator('[data-account]').innerText(), who.body.username); else assert.ok((await t.page.locator('[data-whoami-error]').innerText()).includes(who.body.error), await t.page.locator('[data-whoami-error]').innerText());
+    if (who.status === 200) assert.equal(await t.page.locator('[data-account]').innerText(), who.body.username); else assert.match(await t.page.locator('[data-whoami-error]').innerText(), /Test failed/);
     const links = await call('GET', `/projects/${P(t)}/forge/links`); await t.page.locator('#gl-links').click(); await t.page.locator('[data-link], [data-no-links]').first().waitFor(); assert.equal(await t.page.locator('[data-link]').count(), links.body.length); await t.shot(`gl-live-${t.vpName}.png`); await noOverflow(t);
   }},
   {name: 'WRITE gitlab on the real controller with a local fake GitLab: a missing token variable fails the save with the controller error; a working one is verified; issues list, import makes a linked card quoting the description, link to an existing card, comments, sync posts a completion comment for a done card', writes: true, needs: ['project', 'cards'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const port = Number(process.env.GITLAB_MOCK_PORT || 18094), gl2 = fakeGitLab(); await new Promise((ok, no) => { gl2.server.once('error', no); gl2.server.listen(port, '127.0.0.1', ok); });
     try {
       const before = await call('GET', `/projects/${P(t)}/forge`); if (before.status === 404) throw Object.assign(new Error('the controller has no forge endpoint'), {skip: true});
-      await gl(t); const f = t.page.getByRole('form', {name: 'GitLab settings'}); if (!(await f.count())) await t.page.getByRole('button', {name: 'Edit settings'}).click();
-      await t.page.locator('[data-token-input]').fill('M717_NO_SUCH_TOKEN'); await t.page.locator('[data-save-settings]').click(); await t.page.locator('[data-save-error]').waitFor(); assert.match(await t.page.locator('[data-save-error]').innerText(), /no token: set M717_NO_SUCH_TOKEN on the controller host/);
-      const tv = process.env.SCRATCH_GITLAB_TOKEN_VAR || 'ENTROPY_SCRATCH_GITLAB_TOKEN'; await t.page.locator('[data-token-input]').fill(tv); await t.page.locator('[data-save-settings]').click(); await t.page.locator('[data-saved]').waitFor({timeout: 30000}); assert.match(await t.page.locator('[data-saved]').innerText(), /verified the token as scratch-bot/);
-      await t.page.getByRole('button', {name: 'Edit settings'}).click(); await pick(t, 'GitLab project', /^scratch\/app/); await pick(t, 'Default branch', /^main/); await t.page.locator('[data-save-settings]').click(); await t.page.locator('[data-saved]').waitFor();
+      const tv = process.env.SCRATCH_GITLAB_TOKEN_VAR || 'ENTROPY_SCRATCH_GITLAB_TOKEN';
+      assert.equal((await call('PUT', `/projects/${P(t)}/forge`, {token_var: tv})).status, 200);
+      await gl(t); await t.page.getByRole('button', {name: 'Edit settings'}).click();
+      await t.page.locator('[data-token-input]').fill('M717_NO_SUCH_TOKEN'); await t.page.locator('[data-save-settings]').click(); await t.page.locator('[data-save-error]').waitFor(); assert.match(await t.page.locator('[data-save-error]').innerText(), /did not confirm the settings/);
+      await t.page.locator('[data-token-input]').fill(tv); await t.page.locator('[data-save-settings]').click(); await t.page.locator('[data-saved]').waitFor({timeout: 30000});
+      await t.page.locator('[data-test-connection]').click(); await t.page.locator('[data-whoami-ok]').waitFor(); await t.page.getByRole('button', {name: 'Edit settings'}).click(); await pick(t, 'GitLab project', /^scratch\/app/); await pick(t, 'Default branch', /^main/); await t.page.locator('[data-save-settings]').click(); await t.page.locator('[data-saved]').waitFor();
       const saved = (await call('GET', `/projects/${P(t)}/forge`)).body; assert.equal(saved.gitlab_project, '77'); assert.equal(saved.token_var, tv); assert.equal(saved.account, 'scratch-bot'); assert.equal(saved.default_branch, 'main'); assert.ok(!JSON.stringify(saved).includes('scratch-secret'), 'the token value leaked');
       const row = t.page.locator('[data-forge-items=issue] [data-item="11"]'); await row.waitFor({timeout: 30000}); await row.locator('[data-import-item]').click(); await row.locator('[data-imported]').waitFor({timeout: 30000});
       const links = (await call('GET', `/projects/${P(t)}/forge/links`)).body; const imp = links.find(l => l.iid === 11); assert.ok(imp, JSON.stringify(links)); const card = (await call('GET', `/cards/${imp.card_id}`)).body; assert.match(card.body, /Imported from GitLab issue !11 by gina, state opened\.[\s\S]*---\nCrash on \*\*save\*\*/); assert.equal(card.priority, 1);

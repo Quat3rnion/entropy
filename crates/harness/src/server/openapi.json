@@ -1122,6 +1122,11 @@
             ],
             "type": "string"
           },
+          "gitlab_origin": {
+            "description": "Origin of the selected GitLab item. If supplied, the controller checks it and does not use it to select a destination.",
+            "format": "uri",
+            "type": "string"
+          },
           "gitlab_project": {
             "description": "Use only for GitLab imports. The controller selects the repository for other providers.",
             "type": "string"
@@ -1248,6 +1253,11 @@
             ],
             "type": "string"
           },
+          "gitlab_origin": {
+            "description": "Origin of the selected GitLab item. If supplied, the controller checks it and does not use it to select a destination.",
+            "format": "uri",
+            "type": "string"
+          },
           "gitlab_project": {
             "description": "Use only for GitLab links. The controller selects the repository for other providers.",
             "type": "string"
@@ -1307,6 +1317,61 @@
         "required": [
           "github",
           "connected"
+        ],
+        "type": "object"
+      },
+      "GitLabCredentialRemove": {
+        "additionalProperties": false,
+        "properties": {
+          "origin": {
+            "description": "Copy the exact origin from credential status. Only this project's binding is removed.",
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "origin"
+        ],
+        "type": "object"
+      },
+      "GitLabCredentialSave": {
+        "additionalProperties": false,
+        "properties": {
+          "origin": {
+            "description": "Copy the exact origin from credential status. The request cannot select an origin.",
+            "format": "uri",
+            "type": "string"
+          },
+          "token": {
+            "description": "Personal access token to encrypt. Saving does not test the token.",
+            "format": "password",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "origin",
+          "token"
+        ],
+        "type": "object"
+      },
+      "GitLabCredentialStatus": {
+        "additionalProperties": false,
+        "description": "Presence of a stored GitLab personal access token for this project and exact HTTPS origin. This does not test the token.",
+        "properties": {
+          "origin": {
+            "format": "uri",
+            "type": "string"
+          },
+          "stored": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "origin",
+          "stored"
         ],
         "type": "object"
       },
@@ -14523,6 +14588,264 @@
         "tags": [
           "projects"
         ]
+      }
+    },
+    "/api/projects/{project}/forge/gitlab/credential": {
+      "get": {
+        "description": "Requires sign-in and the admin role.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitLabCredentialStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 0 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "GET projects/{project}/forge/gitlab/credential",
+        "tags": [
+          "projects"
+        ],
+        "x-entropy-role": "admin"
+      },
+      "put": {
+        "description": "Requires sign-in and the admin role.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GitLabCredentialSave"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitLabCredentialStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 16384 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "PUT projects/{project}/forge/gitlab/credential",
+        "tags": [
+          "projects"
+        ],
+        "x-entropy-role": "admin"
+      }
+    },
+    "/api/projects/{project}/forge/gitlab/credential/remove": {
+      "post": {
+        "description": "Requires sign-in and the admin role.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GitLabCredentialRemove"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitLabCredentialStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 16384 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "POST projects/{project}/forge/gitlab/credential/remove",
+        "tags": [
+          "projects"
+        ],
+        "x-entropy-role": "admin"
       }
     },
     "/api/projects/{project}/forge/links": {
