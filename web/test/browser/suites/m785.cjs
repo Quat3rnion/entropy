@@ -71,7 +71,7 @@ module.exports = suite('m785', [
     }},
   {name: 'm785 project budget accepts a fixed size and restores the automatic default', needs: ['project'],
     noWaitRows: true, allowResourceErrors: true, fn: async t => {
-      let settings = {publish_policy: 'patch_only', plan_mode: false, repo_map_budget: null};
+      let settings = {publish_policy: 'patch_only', plan_mode: false, repo_map_budget: null, auto_triage: false, auto_review_profile: null};
       const patches = [];
       let received;
       const reverted = new Promise(resolve => { received = resolve; });

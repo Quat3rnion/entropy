@@ -2344,6 +2344,61 @@
         ],
         "type": "object"
       },
+      "ProjectSettings": {
+        "additionalProperties": true,
+        "properties": {
+          "auto_review_profile": {
+            "description": "The selected specialist profile ID, or null when none is selected. If the profile or its agent changes, an admin must select it again.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "auto_triage": {
+            "description": "Whether this project has opted in to automatic triage. Off for new and existing projects until enabled.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "auto_triage",
+          "auto_review_profile"
+        ],
+        "type": "object"
+      },
+      "ProjectSettingsPatch": {
+        "additionalProperties": true,
+        "properties": {
+          "auto_review_profile": {
+            "description": "Select an active specialist in this project with a named agent, or select the same ID again after the profile or agent changes. Set to null to clear the selection. Omit to keep the saved selection.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "auto_triage": {
+            "description": "Set to true to enable automatic triage or false to disable it. Omit to keep the saved value.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "ProjectSettingsPut": {
+        "additionalProperties": true,
+        "properties": {
+          "auto_review_profile": {
+            "description": "Select an active specialist in this project with a named agent. Omit or set to null to clear the selection.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "auto_triage": {
+            "description": "Set to true to enable automatic triage. Omit or set to false to disable it.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "ProviderAppRegistration": {
         "properties": {
           "client_id": {
@@ -16832,10 +16887,12 @@
           }
         ],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSettings"
+                }
               }
             },
             "description": "Successful controller response."
@@ -16870,16 +16927,20 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/ProjectSettingsPatch"
+              }
             }
           },
-          "required": false
+          "required": true
         },
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSettings"
+                }
               }
             },
             "description": "Successful controller response."
@@ -16914,16 +16975,20 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/ProjectSettingsPut"
+              }
             }
           },
-          "required": false
+          "required": true
         },
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSettings"
+                }
               }
             },
             "description": "Successful controller response."

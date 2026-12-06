@@ -193,10 +193,10 @@ impl SessionStorage for SurrealStorage {
         agent: &str,
         project: &str,
         goal: &str,
-        parent: Option<(&str, &str, &str)>,
-        card: Option<&str>,
         profile: &str,
+        kind: NewSession<'_>,
     ) -> Result<(Session, Option<i64>), SessionError> {
+        let (parent, card) = kind.links();
         self.db.transaction(|tx| {
             if let Some((parent_id, ..)) = parent {
                 let parent: Session = tx.get(SESSION, parent_id).map_err(SessionError::Io)?
@@ -214,7 +214,7 @@ impl SessionStorage for SurrealStorage {
             }
             let now = Utc::now();
             let session = Session {
-                id: format!("ses-{}", Uuid::new_v4()), parent_id: parent.map(|(id, ..)| id.into()),
+                id: kind.new_id(), parent_id: parent.map(|(id, ..)| id.into()),
                 card_id: card.map(str::to_owned), agent: agent.into(), project: project.into(),
                 profile_id: profile.into(), goal: goal.into(), status: SessionStatus::Running,
                 created_at: now, updated_at: now,

@@ -21,6 +21,41 @@ archive a card and create a remediation child linked to it.
 - The child worker receives the parent's most recent completion summary and
   structured metadata.
 
+## Automatic project workflow
+
+The automatic workflow is opt-in for each project. A triage pass can specify
+one card, split larger work into linked Todo cards, or ask the operator for
+clarification. The pass cannot edit the checkout or use worker tools.
+A split keeps its source card as a tracker; the child cards wait only for
+their actual dependencies.
+
+When one split child depends on another child's code change, the
+controller must verify that change in the Git base for the next worker.
+In a patch-only project, a child can reach Done before its patch lands.
+The dependent card waits until the controller can verify the prerequisite
+in its base. The controller does not apply or publish the patch to clear
+the dependency.
+
+An administrator selects a named specialist as the automatic reviewer.
+If the specialist profile or agent definition changes, an administrator
+must confirm it again. The normal worker policies still apply.
+Automatic implementation edits use a card worktree, not the enrolled
+source checkout.
+
+A verified candidate goes to Review. The reviewer uses a new, read-only
+session. It gets the approved review instructions, the exact verified patch
+and its check results, and the card requirements. It does not read the
+worker's transcript, use tools, or publish changes. If the
+reviewer requests changes, the controller can start up to two rework rounds.
+If the evidence is incomplete or unsafe to send, the result is unknown, or
+the limit is reached, the card stays open for the operator. The controller
+does not retry an unknown review.
+
+Reviewer sign-off does not replace a publication policy or a required forge
+check. For a patch-only project, an approved candidate can go directly to
+Done. For a forge-backed project, the existing publication workflow still
+checks the exact candidate and any required approvals or checks before Done.
+
 ## Dependencies
 
 - `link(parent, child)` records the edge, emits `dependency_wait` and demotes a

@@ -11,12 +11,14 @@ use std::sync::{Mutex, OnceLock, Weak};
 use uuid::Uuid;
 
 pub(crate) mod agent_writes;
+pub(crate) mod auto_triage;
 pub(crate) mod best_of;
 mod delegation;
 pub mod plan;
 mod publication;
 mod recipe_runs;
 pub(crate) mod review;
+pub(crate) mod run_binding;
 mod spending;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,7 +450,6 @@ impl Board {
               );",
         )
         .map_err(|e| BoardError::Io(e.to_string()))?;
-        review::initialize(&conn)?;
         agent_writes::initialize(&conn)?;
         best_of::initialize(&conn)?;
         publication::initialize(&conn)?;
@@ -479,6 +480,9 @@ impl Board {
                 .map_err(|e| BoardError::Io(e.to_string()))?;
             }
         }
+        review::initialize(&conn)?;
+        auto_triage::initialize(&conn)?;
+        run_binding::initialize(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             project_locations: Mutex::new(()),
@@ -1115,6 +1119,11 @@ impl Board {
                 to: CardStatus::Todo,
             });
         }
+        if auto_triage::is_tracker(&tx, id)? {
+            return Err(BoardError::PlanConflict(
+                "This card already tracks an automatic triage split.".into(),
+            ));
+        }
         tx.execute(
             "INSERT INTO card_specs (card_id, goal, approach, acceptance) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(card_id) DO UPDATE SET
@@ -1134,6 +1143,17 @@ impl Board {
         kind: &str,
         detail: &str,
     ) -> Result<(), BoardError> {
+        if matches!(card.status, CardStatus::Triage | CardStatus::Done)
+            && !matches!(
+                to,
+                CardStatus::Triage | CardStatus::Done | CardStatus::Archived
+            )
+            && auto_triage::is_tracker(conn, &card.id)?
+        {
+            return Err(BoardError::PlanConflict(
+                "A split tracker cannot move into a worker phase.".into(),
+            ));
+        }
         card.status = to;
         Self::save(conn, card)?;
         Self::event(conn, &card.id, kind, detail)
@@ -1171,6 +1191,7 @@ impl Board {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
+        auto_triage::settle_trackers_in(&tx, project_id)?;
         let ids = {
             let mut stmt = tx
                 .prepare(
@@ -1211,9 +1232,14 @@ impl Board {
     }
 
     pub(crate) fn card_moves(&self, card: &Card) -> Result<CardMoves, BoardError> {
+        let conn = self.lock()?;
         let blocked_todo = card.status == CardStatus::Todo
-            && Self::active_block_source(&*self.lock()?, &card.id)?.is_some();
-        Ok(CardMoves::for_card(card.status, blocked_todo))
+            && Self::active_block_source(&conn, &card.id)?.is_some();
+        let mut moves = CardMoves::for_card(card.status, blocked_todo);
+        if card.status == CardStatus::Triage && auto_triage::is_tracker(&conn, &card.id)? {
+            moves.allowed_actions.retain(|action| *action != "specify");
+        }
+        Ok(moves)
     }
 
     pub(crate) fn set_owner_profile(&self, id: &str, profile: &str) -> Result<Card, BoardError> {
@@ -1844,7 +1870,10 @@ impl Board {
             return false;
         }
         seen.push(from.to_string());
-        let mut stmt = match conn.prepare("SELECT dep_id FROM deps WHERE card_id = ?1") {
+        let mut stmt = match conn.prepare(
+            "SELECT dep_id FROM deps WHERE card_id=?1
+             UNION ALL SELECT card_id FROM auto_triage_children WHERE source_id=?1",
+        ) {
             Ok(stmt) => stmt,
             Err(_) => return false,
         };

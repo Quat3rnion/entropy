@@ -1,5 +1,10 @@
 // Sessions view helpers (M7.24): transcript search, the unknown state and reconciliation.
 
+// Internal reviewer sessions carry their purpose in the controller-issued ID,
+// not in a user-editable goal, agent name or selected profile.
+export const isReviewerSession = id => typeof id === 'string' &&
+  /^ses-review-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id);
+
 // The controller matches the search text raw: it does not percent-decode the query string, so a space or any
 // other character the browser encodes would be searched as its escape ("%20"). Only text made of these
 // characters reaches the controller unchanged.

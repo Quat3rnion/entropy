@@ -40,6 +40,13 @@ pub struct ProjectSettings {
     pub offline: bool,
     pub local_only: bool,
     pub plan_mode: bool,
+    pub auto_triage: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_review_profile: Option<String>,
+    /// Controller-owned fingerprint of the explicitly approved reviewer.
+    #[doc(hidden)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_review_binding: Option<String>,
     /// Token budget for repository map context. None uses the model window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_map_budget: Option<usize>,

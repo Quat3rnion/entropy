@@ -28,6 +28,9 @@ names.push('agent-change');
 names.push('updates');
 names.push('connected-forge');
 names.push('harness-notices');
+names.push('auto-triage');
+names.push('card-auto-triage');
+names.push('card-auto-review');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 const unknown = requested.filter(n => !names.includes(n));
 if (unknown.length) { console.error(`unknown browser suites: ${unknown.join(', ')}`); process.exit(2); }

@@ -25,6 +25,7 @@
   import LineHead from './LineHead.svelte';
   import CheckpointRestore from './CheckpointRestore.svelte';
   import {turnCheckpoints} from '../lib/checkpoints.js';
+  import {isReviewerSession} from '../lib/sessions.js';
   import {chatScope, lastChat, rememberChat, readingPosition, bookmark} from '../lib/chatView.js';
   import {zenParts, workStats, callStats} from '../lib/zen.js';
   import {ui, projectLabel, goTo, submit, cards, need} from '../lib/store.svelte.js';
@@ -69,7 +70,7 @@
   let injectErr = $state(''), queueRevision = $state(0);
   const guidanceSession = $derived(streamKey === key ? streamSid : '');
   let snapshots = $state([]), restore = $state(null), rewindNote = $state(''), rewindError = $state(''), checkpointError = $state('');
-  const canRestore = $derived(!need('POST', '/checkpoints/id/restore'));
+  const canRestore = $derived(!reviewerSession && !need('POST', '/checkpoints/id/restore'));
   const checkpoints = $derived(turnCheckpoints(snapshots));
   // App recreates this view when its project or account changes. Its in-flight reads
   // and the open session therefore belong only to the original scope.
@@ -93,13 +94,14 @@
   let recorded = $state('');
   const bound = $derived(sid ? '' : recorded);
   const eff = $derived(sid || bound);
+  const reviewerSession = $derived(isReviewerSession(eff));
   let profiles = $state(null), profileError = $state(null), profileOpen = $state(false), profilePrompt = $state(null);
   let draftProfile = $state(''), sessionProfiles = $state({}), switchError = $state('');
   const profileChoices = $derived(profileOptions(profiles));
   const profileId = $derived(eff ? (sessionProfiles[eff] ?? sessions?.find(s => s.id === eff)?.profile_id ?? draftProfile) : draftProfile);
   const activeProfile = $derived(profiles?.find(row => row.id === (profileId || 'general')));
   const specialist = $derived(Boolean(activeProfile && activeProfile.id !== 'general'));
-  const profileDisabled = $derived(sending || streaming || ui.busy || !!parentOf || !!cardRun || !!need('POST', '/chat'));
+  const profileDisabled = $derived(reviewerSession || sending || streaming || ui.busy || !!parentOf || !!cardRun || !!need('POST', '/chat'));
   let skillRecords = $state([]);
   const scopedSkills = $derived(skills && skillCatalog(skillRecords.filter(record => record.config?.hub
     ? record.config.hub.grants.includes(profileId || 'general')
@@ -310,6 +312,7 @@
   // M7.32: att = {ids, records} of the files sent with the message (from the composer chips). Their IDs go out as attachment_ids, and the turn
   // keeps the records for the thumbnails under the message.
   async function send(input, att = null) {
+    if (reviewerSession) return false;
     if (!specialist && (input.trim() === '/undo' || input.trim() === '/redo')) return rewind(input.trim().slice(1));
     // The records come from the composer's state; a plain copy, because the turn is stored with structuredClone.
     const ids = Array.isArray(att?.ids) ? [...att.ids] : [], recs = ids.length ? $state.snapshot(att.records ?? []) : [];
@@ -573,7 +576,7 @@
           <button type="button" class="btn small" disabled={starting} onclick={async () => { await startSession(); sessOpen = false; }}>Start recorded session</button>
           <InfoNote topic="recorded sessions">A recorded session keeps the transcript on the controller and allows file uploads. A model run starts one if you have not selected a session.</InfoNote></div>
       </ChatPop>
-      {#if profiles?.length || profileError}
+      {#if !reviewerSession && (profiles?.length || profileError)}
         <ChatPop label="Profile" bind:open={profileOpen} side="down" align="end" btnLabel="Profile: {activeProfile?.name ?? 'unavailable'}. Change" data-profile-pop>
           {#snippet button()}<span class="cpop-k">Profile</span><span class="truncate cpop-v" data-active-profile>{activeProfile?.name ?? 'Unavailable'}{activeProfile?.archived ? ' (archived)' : ''}</span>{/snippet}
           <Combo label="Chat profile" value={profileId || activeProfile?.id || ''} options={profileChoices} disabled={profileDisabled}
@@ -752,8 +755,10 @@
       <button type="button" class="btn small" data-open-parent onclick={() => selectSession(parentOf)}>Open the parent chat</button></div>{/if}
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
     {#if injectErr}<p class="note bad slim" role="alert">{injectErr}</p>{/if}
-    <ChatComposer bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
+    {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
+    {:else}<ChatComposer bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
       onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
+    {/if}
     {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>
       <p>The transcript stays. The next turn uses the selected profile’s memory, skills and secret grants.</p>
       {#snippet foot()}<button class="btn primary" onclick={() => finishSwitch(true)}>Switch profile</button><button class="btn" onclick={() => finishSwitch(false)}>Cancel</button>{/snippet}

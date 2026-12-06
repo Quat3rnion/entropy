@@ -28,6 +28,7 @@
   import CardLiveRun from './CardLiveRun.svelte';
   import CardTranscript from './CardTranscript.svelte';
   import CardDelegation from './CardDelegation.svelte';
+  import CardTriageResult from './CardTriageResult.svelte';
   import CardInteractions from './CardInteractions.svelte';
   import TransferredFiles from './TransferredFiles.svelte';
   import ConversationsView from './ConversationsView.svelte';
@@ -49,6 +50,12 @@
 
   const d = $derived(ui.detail);
   const card = $derived(d?.card);
+  let focusCard = '';
+  function openTriageCard(id) { focusCard = id; selectCard(id, 'overview'); }
+  function focusLinkedTitle(node) {
+    if (card?.id === focusCard) node.focus();
+    focusCard = '';
+  }
   const presence = $derived(runPresence(card, ui.runs, d?.attempts));
   const stall = $derived(card?.status === 'running' ? stallOf(card.id, ui.stalled) : null);
   const all = $derived(cards());
@@ -93,7 +100,7 @@
       </header>
       <div class="body">
       {#if card}
-        <h2 id="insp-title" style="font-size:var(--fs-lg)">{card.title}</h2>
+        <h2 id="insp-title" tabindex="-1" use:focusLinkedTitle style="font-size:var(--fs-lg)">{card.title}</h2>
         <div class="cluster">
           <StatusMark status={card.status} /><StalledMark id={card.id} />
           {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}
@@ -126,6 +133,7 @@
       <section class="panel"><div class="body insp-body" id="insp-panel" role="tabpanel" aria-labelledby="insp-{ui.tab}" tabindex="-1">
         {#if ui.tab === 'overview'}
           <p class="desc">{card.body || 'No description.'}</p>
+          <CardTriageResult {card} events={d.events} onopen={openTriageCard} />
           {#if card.acceptance_checks?.length}
             <h3>Acceptance checks</h3>
             <ul>{#each card.acceptance_checks as check}<li>{check}</li>{/each}</ul>

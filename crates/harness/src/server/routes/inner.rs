@@ -129,9 +129,9 @@ operations! {
         ("POST", "/api/projects/{project}/cards", Operator, Json("NewCard"), "201", "Card"),
     }
     GetProjectsProjectSettings {
-        ("GET", "/api/projects/{project}/settings", Viewer),
-        ("PUT", "/api/projects/{project}/settings", Admin),
-        ("PATCH", "/api/projects/{project}/settings", Admin),
+        ("GET", "/api/projects/{project}/settings", Viewer, NoBody, "200", "ProjectSettings"),
+        ("PUT", "/api/projects/{project}/settings", Admin, Json("ProjectSettingsPut"), "200", "ProjectSettings"),
+        ("PATCH", "/api/projects/{project}/settings", Admin, Json("ProjectSettingsPatch"), "200", "ProjectSettings"),
     }
     GetProjectsIdSpending {
         ("GET", "/api/projects/{id}/spending", Viewer),

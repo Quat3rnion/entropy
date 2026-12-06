@@ -11,6 +11,9 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use uuid::Uuid;
 
+pub(crate) mod automation;
+pub(crate) mod rework;
+
 const BODY_LIMIT: usize = 2048;
 const FEEDBACK_LIMIT: usize = 8192;
 
@@ -27,7 +30,9 @@ pub(super) fn initialize(db: &Connection) -> Result<(), BoardError> {
         CREATE INDEX IF NOT EXISTS review_comments_card ON review_comments(card_id);
         CREATE TABLE IF NOT EXISTS review_manual_queue (card_id TEXT PRIMARY KEY);",
     )
-    .map_err(board_io)
+    .map_err(board_io)?;
+    automation::initialize(db)?;
+    rework::initialize(db)
 }
 
 pub(crate) struct Candidate<'a> {
@@ -217,6 +222,17 @@ fn current_snapshot(db: &Connection, card: &str) -> Result<Option<Snapshot>, Boa
     .transpose()
 }
 
+pub(super) fn verified_current_revision(
+    db: &Connection,
+    card: &str,
+) -> Result<Option<(String, String)>, BoardError> {
+    Ok(current_snapshot(db, card)?
+        .filter(|snapshot| {
+            snapshot.checks["regression"] == "passed" && !snapshot.revision.is_empty()
+        })
+        .map(|snapshot| (snapshot.attempt, snapshot.revision)))
+}
+
 pub(super) fn require_legacy_review(db: &Connection, card: &str) -> Result<(), BoardError> {
     if current_snapshot(db, card)?.is_some() {
         return Err(BoardError::ReviewConflict(
@@ -303,6 +319,7 @@ impl Board {
                 | CardStatus::Review
                 | CardStatus::Done
         ) || best_of::active(&tx, id)?
+            || super::auto_triage::is_tracker(&tx, id)?
             || !publication::prepare_forge_rework(&tx, &card, event)?
         {
             return Ok(false);

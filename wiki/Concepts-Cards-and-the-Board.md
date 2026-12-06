@@ -11,4 +11,29 @@ The controller defines these card statuses: `draft`, `ready`, `running`, `plan_r
 
 A dependency can prevent a card from becoming eligible. A `done` or `archived` parent satisfies a dependency. The board history records changes and comments. A missing required check remains `not_run`; it does not count as passed.
 
+## Automatic triage and review
+
+Automatic triage is off by default. An administrator can configure it for
+one project in **Control Center > Publication policy**.
+
+1. In **Adversarial reviewer**, select an active specialist with a named
+   agent and save it. Use a reviewer different from the implementation
+   agent. Configure a model or route for the reviewer.
+2. In **Automatic triage**, select **Enable automatic triage** and save.
+   The planner can specify one Todo, create linked Todos, or request
+   clarification. It does not edit files.
+3. Open the card's **Overview** to see the triage result and any linked
+   cards. Open **Workflow** to see the review record and follow-up work.
+
+Automatic workers still need an approved reviewer and must follow project
+policy. If the reviewer profile or its agent changes, an administrator must
+confirm the reviewer again. Sign-off does not replace required publication
+checks. If automatic review cannot finish, inspect the card and use the
+manual review controls.
+
+In a patch-only project, a prerequisite can reach Done before its patch
+lands. A dependent child waits until Entropy can verify the prerequisite
+change in the Git base for that child. Entropy does not apply the patch
+for you.
+
 The web panel loads card identifiers from the controller. It does not ask you to type an ID. For the workflow details, see [the kanban guide](https://github.com/Quat3rnion/entropy/blob/main/docs/kanban-workflow.md) and [ADR 0003](https://github.com/Quat3rnion/entropy/blob/main/docs/adr/0003-controller-owns-route-roles-and-card-moves.md).

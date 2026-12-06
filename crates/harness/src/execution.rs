@@ -46,8 +46,28 @@ impl WorktreeGuard {
     }
 
     pub(crate) fn detached_at(main_repo: &Path, root: PathBuf, base: &str) -> Result<Self, String> {
-        let out = checkout_git(main_repo)
-            .map_err(|e| e.to_string())?
+        Self::detached_at_with(main_repo, root, base, false)
+    }
+
+    pub(crate) fn detached_at_local(
+        main_repo: &Path,
+        root: PathBuf,
+        base: &str,
+    ) -> Result<Self, String> {
+        Self::detached_at_with(main_repo, root, base, true)
+    }
+
+    fn detached_at_with(
+        main_repo: &Path,
+        root: PathBuf,
+        base: &str,
+        local: bool,
+    ) -> Result<Self, String> {
+        let mut command = checkout_git(main_repo).map_err(|e| e.to_string())?;
+        if local {
+            local_git_checkout(&mut command);
+        }
+        let out = command
             .args(["worktree", "add", "--detach", "--"])
             .arg(&root)
             .arg(base)
@@ -133,6 +153,31 @@ impl WorktreeGuard {
             registered: true,
         })
     }
+}
+
+/// Read actual local objects, never replacement history or lazy fetch.
+pub(crate) fn local_git_objects(command: &mut Command) {
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "submodule.recurse=false",
+        ]);
+}
+
+pub(crate) fn local_git_checkout(command: &mut Command) {
+    local_git_objects(command);
+    command.args([
+        "-c",
+        "core.sparseCheckout=false",
+        "-c",
+        "index.sparse=false",
+    ]);
 }
 
 impl Drop for WorktreeGuard {

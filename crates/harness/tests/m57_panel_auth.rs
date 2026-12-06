@@ -30,6 +30,115 @@ fn login(api: &Api, name: &str, password: &str) -> String {
 }
 
 #[test]
+fn automatic_triage_requires_project_admin_opt_in_and_persists() {
+    use harness::auth::Role;
+
+    let dir = Controller::scratch("m57-auto-triage");
+    let controller = Controller::open_fixture(&dir, 1).unwrap();
+    let legacy = controller.board.create_project("Legacy").unwrap();
+    let new = controller.board.create_project("New").unwrap();
+    let legacy_settings = format!("/api/projects/{}/settings", legacy.id);
+    let new_settings = format!("/api/projects/{}/settings", new.id);
+    controller
+        .auth
+        .setup_owner("owner", "fixture-pass")
+        .unwrap()
+        .unwrap();
+    for (name, role) in [("operator", Role::Operator), ("admin", Role::Admin)] {
+        controller
+            .auth
+            .set_password(name, role, "fixture-pass")
+            .unwrap();
+    }
+    controller.auth.set_required(true).unwrap();
+    drop(controller);
+
+    // Seed a persisted settings document from before auto_triage existed.
+    let conn = rusqlite::Connection::open(dir.join("board.db")).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE projects SET worker_settings = ?1 WHERE id = ?2",
+            [r#"{"local_only":true}"#, legacy.id.as_str()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
+
+    let open = || Api::new(Arc::new(Controller::open_fixture(&dir, 1).unwrap()));
+    let api = open();
+    let admin = login(&api, "admin", "fixture-pass");
+    let operator = login(&api, "operator", "fixture-pass");
+    let call = |api: &Api, method: &str, path: &str, body: &str, token: &str| {
+        let (status, body) = api.handle_with_auth(method, path, body, Some(token));
+        (status, parsed(&body))
+    };
+    let fail_to_enable = call(
+        &api,
+        "PATCH",
+        &legacy_settings,
+        r#"{"auto_triage":true}"#,
+        &operator,
+    );
+    assert_eq!(fail_to_enable.0, 403, "{}", fail_to_enable.1);
+    for path in [&legacy_settings, &new_settings] {
+        let (status, body) = call(&api, "GET", path, "", &operator);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["auto_triage"], false, "{body}");
+    }
+
+    let (status, enabled) = call(
+        &api,
+        "PATCH",
+        &legacy_settings,
+        r#"{"auto_triage":true}"#,
+        &admin,
+    );
+    assert_eq!(status, 200, "{enabled}");
+    assert_eq!(enabled["auto_triage"], true);
+    assert_eq!(enabled["local_only"], true);
+    let (status, patched) = call(
+        &api,
+        "PATCH",
+        &legacy_settings,
+        r#"{"plan_mode":true}"#,
+        &admin,
+    );
+    assert_eq!(status, 200, "{patched}");
+    assert_eq!(patched["auto_triage"], true);
+    assert_eq!(patched["plan_mode"], true);
+    for invalid in [Value::Null, json!("false"), json!(0), json!([]), json!({})] {
+        let payload = json!({"auto_triage":invalid, "plan_mode":false}).to_string();
+        let (status, body) = call(&api, "PATCH", &legacy_settings, &payload, &admin);
+        assert_eq!(status, 400, "{payload}: {body}");
+    }
+    drop(api);
+    let api = open();
+    assert_eq!(
+        call(&api, "GET", &legacy_settings, "", &operator),
+        (200, patched)
+    );
+    assert_eq!(
+        call(&api, "GET", &new_settings, "", &operator).1["auto_triage"],
+        false
+    );
+    let (status, disabled) = call(
+        &api,
+        "PATCH",
+        &legacy_settings,
+        r#"{"auto_triage":false}"#,
+        &admin,
+    );
+    assert_eq!(status, 200, "{disabled}");
+    assert_eq!(disabled["auto_triage"], false);
+    drop(api);
+    assert_eq!(
+        call(&open(), "GET", &legacy_settings, "", &operator),
+        (200, disabled),
+    );
+}
+
+#[test]
 fn state_reports_off_with_no_users_and_setup_creates_one_owner() {
     let api = api("m57-setup");
     let (status, body) = api.handle_with_auth("GET", "/api/auth/state", "", None);

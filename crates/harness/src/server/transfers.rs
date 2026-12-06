@@ -68,14 +68,15 @@ impl Api {
             }
         }
         if let Some(id) = scope.session {
-            if !self
+            let session = self
                 .controller
                 .sessions
                 .get(id)
                 .map_err(|err| err.to_string())?
-                .is_some_and(|session| session.project == scope.project)
-            {
-                return Err("session is not in this project".into());
+                .filter(|session| session.project == scope.project)
+                .ok_or("session is not in this project")?;
+            if session.is_auto_review() {
+                return Err(crate::sessions::AUTO_REVIEW_READ_ONLY.into());
             }
         }
         Ok(settings.transfers)

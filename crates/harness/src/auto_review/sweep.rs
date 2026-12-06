@@ -1,0 +1,219 @@
+//! Review one verified autonomous attempt per pass.
+
+use super::inference::{PreparedReview, ReviewError};
+use super::protocol::ReviewInput;
+use crate::board::review::automation::{Admission, Preflight, StopReason};
+use crate::board::CardStatus;
+use crate::controller::Controller;
+use crate::sessions::SessionStatus;
+
+const SESSION_GOAL: &str = "Independent candidate review";
+
+impl Controller {
+    pub(crate) fn sweep_auto_work(&self) -> Result<(), String> {
+        if self.on_phone() && !self.phone_runs.accepts() {
+            return Ok(());
+        }
+        let policy = crate::card_run::CardRunPolicy::default();
+        for project in self.board.projects().map_err(display)? {
+            let settings = self.board.project_settings(&project.id).map_err(display)?;
+            if !settings.auto_triage || settings.auto_review_profile.is_none() {
+                continue;
+            }
+            // A pending rejection reserves directly from Review. Do not
+            // let newly planned work take this project's only slot first.
+            for card in self.board.cards(&project.id).map_err(display)? {
+                if card.status != CardStatus::Review {
+                    continue;
+                }
+                let Some(admission) = self
+                    .board
+                    .pending_auto_review_rework(&card.id)
+                    .map_err(display)?
+                else {
+                    continue;
+                };
+                if self.run_autonomous_review_rework(&admission)?.is_some() {
+                    return Ok(());
+                }
+            }
+            if self
+                .auto_sweep_project_report(&project.id, &settings, &policy)?
+                .claimed
+            {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sweep_auto_review(&self) -> Result<(), String> {
+        if self.on_phone() && !self.phone_runs.accepts() {
+            return Ok(());
+        }
+        for project in self.board.projects().map_err(display)? {
+            let settings = self.board.project_settings(&project.id).map_err(display)?;
+            if !settings.auto_triage || settings.auto_review_profile.is_none() {
+                continue;
+            }
+            for card in self.board.cards(&project.id).map_err(display)? {
+                if card.status != CardStatus::Review {
+                    continue;
+                }
+                let Some(admission) = self
+                    .board
+                    .autonomous_review_admission(&card.id)
+                    .map_err(display)?
+                else {
+                    continue;
+                };
+                match self
+                    .board
+                    .preflight_auto_review(&admission)
+                    .map_err(display)?
+                {
+                    Preflight::Ready(input) => {
+                        if self.review_verified_attempt(&admission, &input)? {
+                            return Ok(());
+                        }
+                    }
+                    Preflight::NeedsOperator(reason) => {
+                        self.board
+                            .stop_auto_review(&admission, reason)
+                            .map_err(display)?;
+                    }
+                    Preflight::AlreadyRecorded | Preflight::Ineligible => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn review_verified_attempt(
+        &self,
+        admission: &Admission,
+        input: &ReviewInput,
+    ) -> Result<bool, String> {
+        let bindings = self.with_current_autonomous_review_worker(admission, || {
+            let settings = self
+                .board
+                .project_settings(&admission.project_id)
+                .map_err(display)?;
+            Ok(self
+                .bound_auto_review_identity(&admission.project_id, &settings)
+                .ok())
+        })?;
+        let Some((profile, agent, fingerprint)) = bindings.flatten() else {
+            self.stop_unavailable_review(admission, StopReason::ReviewerUnavailable)?;
+            return Ok(false);
+        };
+        if fingerprint != admission.reviewer.fingerprint {
+            self.stop_unavailable_review(admission, StopReason::ReviewerUnavailable)?;
+            return Ok(false);
+        }
+        let prepared = match PreparedReview::prepare(self, admission, &profile, &agent, input) {
+            Ok(prepared) => prepared,
+            Err(ReviewError::Busy) => return Ok(false),
+            Err(error) => {
+                let reason = match error {
+                    ReviewError::SensitiveEvidence => StopReason::SensitiveEvidence,
+                    _ => StopReason::ReviewerUnavailable,
+                };
+                self.stop_unavailable_review(admission, reason)?;
+                return Ok(false);
+            }
+        };
+
+        // The definition lock may fence admission records, never model I/O.
+        let reservation = self.with_current_autonomous_review_worker(admission, || {
+            let session = self
+                .sessions
+                .create_auto_review(
+                    &admission.reviewer.agent_name,
+                    &admission.project_id,
+                    SESSION_GOAL,
+                    &admission.reviewer.profile_id,
+                )
+                .map_err(display)?;
+            match self.board.claim_auto_review(admission, &session) {
+                Ok(Some(claim)) => Ok(Some((session, claim))),
+                Ok(None) => {
+                    self.sessions
+                        .set_status(&session.id, SessionStatus::Stopped)
+                        .map_err(display)?;
+                    Ok(None)
+                }
+                Err(error) => {
+                    let _ = self.sessions.set_status(&session.id, SessionStatus::Failed);
+                    Err(error.to_string())
+                }
+            }
+        })?;
+        let Some((session, claim)) = reservation.flatten() else {
+            return Ok(false);
+        };
+        let current = self.with_current_autonomous_review_worker(admission, || {
+            self.board
+                .auto_review_claim_is_current(&claim)
+                .map_err(display)
+        });
+        let result = match current {
+            Ok(Some(true)) => prepared
+                .admit(self, &claim, &session)
+                .and_then(|request| request.run()),
+            _ => Err(ReviewError::Stale),
+        };
+        let status = match &result {
+            Ok(_) => SessionStatus::Completed,
+            Err(ReviewError::Uncertain) => SessionStatus::Unknown,
+            Err(ReviewError::Stale) => SessionStatus::Stopped,
+            Err(_) => SessionStatus::Failed,
+        };
+        if let Err(error) = self.sessions.set_status(&session.id, status) {
+            self.board.abandon_auto_review(claim).map_err(display)?;
+            return Err(error.to_string());
+        }
+        let Ok(verdict) = result else {
+            self.board.abandon_auto_review(claim).map_err(display)?;
+            return Ok(true);
+        };
+
+        // No approval can precede the durable terminal session. Revalidate
+        // current definitions and the exact candidate inside Board CAS.
+        let mut pending = Some(claim);
+        let applied = self.with_current_autonomous_review_worker(admission, || {
+            let terminal = self
+                .sessions
+                .get(&session.id)
+                .map_err(display)?
+                .filter(|session| session.status == SessionStatus::Completed)
+                .ok_or("The reviewer session is not completed.")?;
+            let claim = pending.take().expect("the callback is called only once");
+            self.board
+                .apply_auto_review(claim, admission, &terminal, &verdict)
+                .map_err(display)
+        });
+        if let Some(claim) = pending {
+            self.board.abandon_auto_review(claim).map_err(display)?;
+        }
+        applied.map(|_| true)
+    }
+
+    fn stop_unavailable_review(
+        &self,
+        admission: &Admission,
+        reason: StopReason,
+    ) -> Result<(), String> {
+        self.board
+            .stop_auto_review(admission, reason)
+            .map_err(display)?;
+        Ok(())
+    }
+}
+
+fn display(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+#[cfg(test)]
+mod tests;

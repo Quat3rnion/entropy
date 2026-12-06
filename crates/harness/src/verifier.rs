@@ -6,7 +6,8 @@ use crate::fixture::DisposableRepo;
 use crate::sandbox::Sandbox;
 use crate::types::Revision;
 use crate::workspace::Workspace;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,15 +93,54 @@ fn output_tail(text: &str) -> String {
     safe[start..].to_owned()
 }
 
-fn checkout(repo: &DisposableRepo, label: &str, revision: &str) -> Result<PathBuf, String> {
+#[derive(Clone, Copy)]
+pub(crate) enum GitMode {
+    Standard,
+    PinnedLocal,
+}
+
+impl GitMode {
+    fn command(self, dir: &Path) -> Result<Command, String> {
+        let mut command = crate::execution::checkout_git(dir).map_err(|error| error.to_string())?;
+        if matches!(self, Self::PinnedLocal) {
+            crate::execution::local_git_checkout(&mut command);
+        }
+        Ok(command)
+    }
+
+    fn git(self, dir: &Path, args: &[&str]) -> Result<String, String> {
+        let output = self
+            .command(dir)?
+            .args(["-c", "commit.gpgSign=false"])
+            .args(args)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().into())
+        } else {
+            Err(output_tail(&String::from_utf8_lossy(&output.stderr)))
+        }
+    }
+}
+
+fn checkout(
+    repo: &DisposableRepo,
+    label: &str,
+    revision: &str,
+    mode: GitMode,
+) -> Result<PathBuf, String> {
     let path = crate::types::scratch_root().join(format!("{label}-{}", Uuid::new_v4()));
-    let output = repo.git(&[
-        "worktree",
-        "add",
-        "--detach",
-        path.to_str().unwrap(),
-        revision,
-    ]);
+    let output = mode
+        .command(&repo.root)?
+        .args([
+            "worktree",
+            "add",
+            "--detach",
+            path.to_str().unwrap(),
+            revision,
+        ])
+        .output()
+        .map_err(|error| error.to_string())?;
     if output.status.success() {
         Ok(path)
     } else {
@@ -166,6 +206,7 @@ pub(crate) fn verify_with_evidence(
         sandbox,
         capture_patch,
         &base_revision,
+        GitMode::Standard,
     )
 }
 
@@ -175,12 +216,13 @@ pub(crate) fn seal_without_checks(
     card_id: &str,
     deltas: &[Delta],
     base: Option<&str>,
+    mode: GitMode,
 ) -> Result<(Verification, FailedExcerpts, Option<CandidatePatch>), String> {
     let base = match base {
         Some(base) => base.to_string(),
-        None => git(&repo.root, &["rev-parse", "--verify", "HEAD"])?,
+        None => mode.git(&repo.root, &["rev-parse", "--verify", "HEAD"])?,
     };
-    let dir = checkout(repo, "phone-candidate", &base)?;
+    let dir = checkout(repo, "phone-candidate", &base, mode)?;
     let result = (|| -> Result<_, String> {
         for delta in deltas {
             let destination = dir.join(&delta.path);
@@ -189,8 +231,8 @@ pub(crate) fn seal_without_checks(
             }
             std::fs::write(destination, &delta.after).map_err(|err| err.to_string())?;
         }
-        let patch = candidate_patch(&dir, deltas)?;
-        let revision = seal_candidate(&dir, &base, card_id, deltas, false)?;
+        let patch = candidate_patch(&dir, deltas, mode)?;
+        let revision = seal_candidate(&dir, &base, card_id, deltas, false, mode)?;
         Ok((patch, revision))
     })();
     let cleaned = remove_checkout(repo, &dir);
@@ -224,13 +266,14 @@ pub(crate) fn verify_at_revision(
     sandbox: &Sandbox,
     capture_patch: bool,
     base_revision: &str,
+    mode: GitMode,
 ) -> Result<(Verification, FailedExcerpts, Option<CandidatePatch>), String> {
     let base_revision = base_revision.to_string();
-    let base_dir = checkout(repo, "verify-base", &base_revision)?;
+    let base_dir = checkout(repo, "verify-base", &base_revision, mode)?;
     let mut sandbox_notices = Vec::new();
     let (base, base_output) = run(&base_dir, regression_command, sandbox, &mut sandbox_notices);
     remove_checkout(repo, &base_dir)?;
-    let candidate_dir = checkout(repo, "verify-candidate", &base_revision)?;
+    let candidate_dir = checkout(repo, "verify-candidate", &base_revision, mode)?;
 
     let checked = (|| -> Result<_, String> {
         for delta in deltas {
@@ -241,13 +284,20 @@ pub(crate) fn verify_at_revision(
             std::fs::write(&target, &delta.after).map_err(|e| e.to_string())?;
         }
         let patch = capture_patch
-            .then(|| candidate_patch(&candidate_dir, deltas))
+            .then(|| candidate_patch(&candidate_dir, deltas, mode))
             .transpose()?;
         let revision = capture_patch
-            .then(|| seal_candidate(&candidate_dir, &base_revision, card_id, deltas, true))
+            .then(|| seal_candidate(&candidate_dir, &base_revision, card_id, deltas, true, mode))
             .transpose()?;
         let (check, output) = if let Some(sha) = &revision {
-            check_revision(repo, sha, regression_command, sandbox, &mut sandbox_notices)?
+            check_revision(
+                repo,
+                sha,
+                regression_command,
+                sandbox,
+                &mut sandbox_notices,
+                mode,
+            )?
         } else {
             run(
                 &candidate_dir,
@@ -308,17 +358,7 @@ pub(crate) fn verify_at_revision(
 }
 
 pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> Result<String, String> {
-    let output = crate::execution::checkout_git(dir)
-        .map_err(|error| error.to_string())?
-        .args(["-c", "commit.gpgSign=false"])
-        .args(args)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().into())
-    } else {
-        Err(output_tail(&String::from_utf8_lossy(&output.stderr)))
-    }
+    GitMode::Standard.git(dir, args)
 }
 
 fn commit_index(
@@ -326,9 +366,10 @@ fn commit_index(
     base: &str,
     card: &str,
     checks: bool,
+    mode: GitMode,
 ) -> Result<Revision, String> {
-    let tree = git(dir, &["write-tree"])?;
-    let revision = git(
+    let tree = mode.git(dir, &["write-tree"])?;
+    let revision = mode.git(
         dir,
         &[
             "-c",
@@ -347,7 +388,7 @@ fn commit_index(
             },
         ],
     )?;
-    git(
+    mode.git(
         dir,
         &[
             "update-ref",
@@ -364,9 +405,10 @@ fn check_revision(
     command: &str,
     sandbox: &Sandbox,
     notices: &mut Vec<String>,
+    mode: GitMode,
 ) -> Result<(CheckOutcome, String), String> {
     // Verify a fresh checkout of the same commit the publisher will push.
-    let dir = checkout(repo, "verify-sealed", sha)?;
+    let dir = checkout(repo, "verify-sealed", sha, mode)?;
     let checked = run(&dir, command, sandbox, notices);
     remove_checkout(repo, &dir)?;
     Ok(checked)
@@ -378,14 +420,15 @@ fn seal_candidate(
     card: &str,
     deltas: &[Delta],
     checks: bool,
+    mode: GitMode,
 ) -> Result<Revision, String> {
     let paths: std::collections::BTreeSet<_> = deltas.iter().map(|d| d.path.as_str()).collect();
     for batch in paths.into_iter().collect::<Vec<_>>().chunks(100) {
         let mut args = vec!["--literal-pathspecs", "add", "-f", "--"];
         args.extend_from_slice(batch);
-        git(dir, &args)?;
+        mode.git(dir, &args)?;
     }
-    commit_index(dir, base, card, checks)
+    commit_index(dir, base, card, checks, mode)
 }
 
 /// Reapply only the verified candidate's delta onto a newly observed target.
@@ -399,10 +442,11 @@ pub(crate) fn rebuild(
     command: &str,
     sandbox: &Sandbox,
 ) -> Result<(Revision, CheckOutcome), String> {
-    let base_dir = checkout(repo, "publish-base", new_base)?;
+    let mode = GitMode::Standard;
+    let base_dir = checkout(repo, "publish-base", new_base, mode)?;
     let (base_check, _) = run(&base_dir, command, sandbox, &mut Vec::new());
     remove_checkout(repo, &base_dir)?;
-    let dir = checkout(repo, "publish-candidate", new_base)?;
+    let dir = checkout(repo, "publish-candidate", new_base, mode)?;
     let result = (|| {
         // Send the binary patch as bytes. Converting to text could corrupt paths.
         let patch = crate::execution::controller_git()
@@ -435,8 +479,9 @@ pub(crate) fn rebuild(
         applied.map_err(|message| {
             format!("the approved patch does not apply on {new_base}: {message}")
         })?;
-        let revision = commit_index(&dir, new_base, card, true)?;
-        let (check, log) = check_revision(repo, &revision, command, sandbox, &mut Vec::new())?;
+        let revision = commit_index(&dir, new_base, card, true, mode)?;
+        let (check, log) =
+            check_revision(repo, &revision, command, sandbox, &mut Vec::new(), mode)?;
         if check != CheckOutcome::Passed {
             return Err(format!(
                 "verification on {new_base} did not pass ({check:?}): {log}"
@@ -452,12 +497,16 @@ pub(crate) fn rebuild(
 
 /// Read the candidate before the check can generate files or otherwise change
 /// the checkout. Use the verifier's temporary index, never the live project.
-fn candidate_patch(dir: &std::path::Path, deltas: &[Delta]) -> Result<CandidatePatch, String> {
+fn candidate_patch(
+    dir: &std::path::Path,
+    deltas: &[Delta],
+    mode: GitMode,
+) -> Result<CandidatePatch, String> {
     if !deltas.is_empty() {
         let paths: std::collections::BTreeSet<_> = deltas.iter().map(|d| &d.path).collect();
         for batch in paths.into_iter().collect::<Vec<_>>().chunks(100) {
-            let add = crate::execution::checkout_git(dir)
-                .map_err(|err| err.to_string())?
+            let add = mode
+                .command(dir)?
                 .args([
                     "--literal-pathspecs",
                     "add",
@@ -476,8 +525,17 @@ fn candidate_patch(dir: &std::path::Path, deltas: &[Delta]) -> Result<CandidateP
             }
         }
     }
-    let output = crate::execution::checkout_git(dir)
-        .map_err(|err| err.to_string())?
+    patch_against(dir, "HEAD", None, mode)
+}
+
+fn patch_against(
+    dir: &std::path::Path,
+    base: &str,
+    candidate: Option<&str>,
+    mode: GitMode,
+) -> Result<CandidatePatch, String> {
+    let output = mode
+        .command(dir)?
         .args([
             "-c",
             "core.quotePath=true",
@@ -493,9 +551,10 @@ fn candidate_patch(dir: &std::path::Path, deltas: &[Delta]) -> Result<CandidateP
             "--output-indicator-context= ",
             "--unified=3",
             "--inter-hunk-context=0",
-            "HEAD",
-            "--",
+            base,
         ])
+        .args(candidate)
+        .arg("--")
         .output()
         .map_err(|err| err.to_string())?;
     if !output.status.success() {
@@ -517,6 +576,116 @@ fn candidate_patch(dir: &std::path::Path, deltas: &[Delta]) -> Result<CandidateP
         text: text.into(),
         truncated,
     })
+}
+
+/// Seal only the new worker's attributed edits on top of the original
+/// predecessor tree, but publish the full diff against the original base.
+pub(crate) fn verify_rework(
+    repo: &DisposableRepo,
+    card_id: &str,
+    deltas: &[Delta],
+    command: &str,
+    sandbox: &Sandbox,
+    base_revision: &str,
+    predecessor: &str,
+) -> Result<(Verification, FailedExcerpts, Option<CandidatePatch>), String> {
+    use crate::types::revision_of;
+    if deltas.is_empty() {
+        return Err("The rework produced no new attributed edits.".into());
+    }
+    if git(&repo.root, &["rev-parse", "--verify", "HEAD"])? != predecessor
+        || git(&repo.root, &["show", "-s", "--format=%P", predecessor])? != base_revision
+    {
+        return Err("The original rework base no longer matches the verified predecessor.".into());
+    }
+    let mode = GitMode::Standard;
+    let dir = checkout(repo, "verify-rework", predecessor, mode)?;
+    let result = (|| {
+        // A file can have multiple attributed writes that all retain its
+        // original claim revision. Seal only its last recorded content.
+        let latest: std::collections::BTreeMap<_, _> = deltas
+            .iter()
+            .map(|delta| (delta.path.as_str(), delta))
+            .collect();
+        for delta in latest.values() {
+            if std::path::Path::new(&delta.path)
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(name) if name != ".git"))
+            {
+                return Err("An attributed rework path is outside the candidate.".into());
+            }
+            let target = dir.join(&delta.path);
+            let mut checked_path = dir.clone();
+            for component in std::path::Path::new(&delta.path).components() {
+                checked_path.push(component);
+                if std::fs::symlink_metadata(&checked_path)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    return Err("An attributed rework path traverses a symbolic link.".into());
+                }
+            }
+            let before = match std::fs::read(&target) {
+                Ok(before) => before,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => return Err(error.to_string()),
+            };
+            if revision_of(&before) != delta.base_revision {
+                return Err("An attributed rework edit does not match its predecessor.".into());
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            std::fs::write(target, &delta.after).map_err(|error| error.to_string())?;
+        }
+        let candidate = seal_candidate(&dir, base_revision, card_id, deltas, true, mode)?;
+        let tree = |commit| git(&dir, &["show", "-s", "--format=%T", commit]);
+        if tree(&candidate)? == tree(predecessor)? {
+            return Err("The rework did not change the verified predecessor.".into());
+        }
+        let patch = patch_against(&dir, base_revision, Some(&candidate), mode)?;
+        if patch.truncated || patch.text.trim().is_empty() {
+            return Err("The rework does not have a complete, non-empty candidate patch.".into());
+        }
+        let mut sandbox_notices = Vec::new();
+        let (base, base_output) = check_revision(
+            repo,
+            base_revision,
+            command,
+            sandbox,
+            &mut sandbox_notices,
+            mode,
+        )?;
+        let (candidate_check, candidate_output) = check_revision(
+            repo,
+            &candidate,
+            command,
+            sandbox,
+            &mut sandbox_notices,
+            mode,
+        )?;
+        Ok((
+            Verification {
+                card_id: card_id.into(),
+                base_revision: base_revision.into(),
+                candidate_revision: candidate,
+                regression_command: command.into(),
+                base,
+                candidate: candidate_check,
+                shared_tree: CheckOutcome::NotRun,
+                dirty_false_positive: false,
+                sandbox_notices,
+            },
+            FailedExcerpts {
+                base: base_output,
+                candidate: candidate_output,
+            },
+            Some(patch),
+        ))
+    })();
+    let cleanup = remove_checkout(repo, &dir);
+    let result = result?;
+    cleanup?;
+    Ok(result)
 }
 
 fn remove_checkout(repo: &DisposableRepo, dir: &std::path::Path) -> Result<(), String> {

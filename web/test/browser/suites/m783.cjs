@@ -8,7 +8,7 @@ async function mock(t, role = 'operator') {
   const card = {...t.data.cards[0], status: 'plan_ready', title: 'Plan mode fixture'};
   card.plan = {state: 'ready', revision: 1, draft: {steps: ['Change the sum'], files: ['app.rs'], checks: ['Run the unit tests']}};
   const calls = [], path = `/api/cards/${card.id}`;
-  let settings = {publish_policy: 'patch_only', enforced_by: 'controller', plan_mode: false};
+  let settings = {publish_policy: 'patch_only', enforced_by: 'controller', plan_mode: false, auto_triage: false, auto_review_profile: null};
   let execution = {revision: 4, plan_mode: null, auto_run: true};
   await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'reviewer', name: 'Rae', role}}));
   await fake(t.page).route(['GET /api/board'], r => json(r, {cards: [card], decisions: []}), {url: '**/api/board?*'});

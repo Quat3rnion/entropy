@@ -2826,7 +2826,9 @@ impl Api {
                 let project_id = &parts[2];
                 let board = &self.controller.board;
                 let configuration = if method == "GET" {
-                    board.project_configuration(project_id)
+                    board
+                        .project_configuration(project_id)
+                        .map_err(|error| error.to_string())
                 } else {
                     let mut payload =
                         match serde_json::from_str::<serde_json::Map<String, Value>>(body) {
@@ -2854,23 +2856,50 @@ impl Api {
                         },
                         None => None,
                     };
-                    board.update_project_configuration_and_policy(
-                        project_id,
-                        mode,
-                        |instructions, settings, fmt| {
-                            apply_project_settings(
-                                instructions,
-                                settings,
-                                fmt,
-                                payload,
-                                method == "PATCH",
+                    if payload.contains_key("auto_review_binding") {
+                        return bad("auto_review_binding is set by the controller.");
+                    }
+                    let reviewer = match payload.get("auto_review_profile") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(id)) => Some(id.to_owned()),
+                        Some(_) => return bad("auto_review_profile must be a profile ID or null."),
+                    };
+                    let partial = method == "PATCH";
+                    let update_binding = !partial || payload.contains_key("auto_review_profile");
+                    let update = |binding| {
+                        board
+                            .update_project_configuration_and_policy(
+                                project_id,
+                                mode,
+                                |instructions, settings, fmt| {
+                                    apply_project_settings(
+                                        instructions,
+                                        settings,
+                                        fmt,
+                                        payload,
+                                        partial,
+                                    )?;
+                                    if update_binding {
+                                        settings.auto_review_binding = binding;
+                                    }
+                                    Ok(())
+                                },
                             )
-                        },
-                    )
+                            .map_err(|error| error.to_string())
+                    };
+                    if let Some(id) = reviewer {
+                        self.controller.agents.with_definition_bindings(|| {
+                            let (_, _, binding) =
+                                self.controller.auto_review_identity(project_id, &id)?;
+                            update(Some(binding))
+                        })
+                    } else {
+                        update(None)
+                    }
                 };
                 let (instructions, settings, formatters) = match configuration {
                     Ok(configuration) => configuration,
-                    Err(error) => return bad(&error.to_string()),
+                    Err(error) => return bad(&error),
                 };
                 let policy = match board.publication_mode(project_id) {
                     Ok(policy) => policy.key(),
@@ -2885,6 +2914,8 @@ impl Api {
                     "offline": settings.offline,
                     "local_only": settings.local_only,
                     "plan_mode": settings.plan_mode,
+                    "auto_triage": settings.auto_triage,
+                    "auto_review_profile": settings.auto_review_profile,
                     "repo_map_budget": settings.repo_map_budget,
                     "verification_command": settings.verification_command,
                     "sandbox": settings.sandbox,
@@ -5024,6 +5055,27 @@ impl Api {
                 }
             }
             std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+        let triage = Arc::clone(&self.controller);
+        std::thread::spawn(move || loop {
+            if triage.sweep_auto_triage().is_err() {
+                eprintln!("Automatic triage could not process its queue.");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        });
+        let work = Arc::clone(&self.controller);
+        std::thread::spawn(move || loop {
+            if work.sweep_auto_work().is_err() {
+                eprintln!("Automatic project work could not process its queue.");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        });
+        let review = Arc::clone(&self.controller);
+        std::thread::spawn(move || loop {
+            if review.sweep_auto_review().is_err() {
+                eprintln!("Automatic review could not process its queue.");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(15));
         });
         let publisher = Arc::clone(&self.controller);
         if !self.controller.on_phone() {

@@ -36,7 +36,7 @@
   import {runs as zenRuns, callStats} from '../lib/zen.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, sessionOptions, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
-  import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions} from '../lib/sessions.js';
+  import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession} from '../lib/sessions.js';
 
   let top = $state('sessions'), scope = $state(ui.project ? 'project' : 'all');
   let list = $state(null), listErr = $state('');
@@ -49,6 +49,8 @@
   let b = $state({recipients: [], body: ''}), receipts = $state(null);
   const sel = $derived((list ?? []).find(s => s.id === ui.session) ?? (found ?? []).find(s => s.id === ui.session));
   const live = liveSession;
+  const reviewerSession = $derived(isReviewerSession(ui.session));
+  const reconcileOutcomes = $derived(reviewerSession ? RECONCILE_OUTCOMES.filter(o => o !== 'completed') : RECONCILE_OUTCOMES);
   let q = $state(''), filter = $state('all');
   // M7.24: with scope "This project" and raw-safe text, the controller's goal and transcript search replaces the list; otherwise the loaded list is filtered here.
   const searchPath = $derived(scope === 'project' && ui.project ? sessionSearchPath(ui.project, q) : null);
@@ -318,15 +320,16 @@
                 <button type="button" class="btn small" data-open-parent-chat onclick={() => { ui.chatOpenSession = parentOf; if (sel.project !== ui.project) openProject(sel.project); ui.view = 'chat'; }}>Open the parent chat</button></div>{/if}
               {#if canReconcile(sel)}<p class="note warn" role="status" data-unknown-note><b>Outcome unknown.</b> {UNKNOWN_HINT} Choose the outcome you confirmed from the logs, the worktree or the card; the controller does not guess it.</p>{/if}
               <p class="small muted">{#if usage && usage.records}Ring: cache read share {pct(stats.cacheShare)}. Input {num(usage.input_tokens)} | output {num(usage.output_tokens)} tokens. The API reports no context window size, so this is not a "context used" gauge.{:else if usage}No usage recorded for this session, so the ring shows n/a.{:else if usageErr}Usage unavailable: {usageErr}{:else}Loading usage...{/if}</p>
-              <div class="cluster">
+              {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
+              {:else}<div class="cluster">
                 <ConfirmButton label="Stop session" confirmLabel="Confirm stop" disabled={!live(sel) || !!stopNeed} onconfirm={stop} />
                 <RoleNeed need={stopNeed} what="Stop the session" />
                 {#if !live(sel)}<span class="faint small">This session is {sel.status}; it cannot take new messages.</span>{/if}
-              </div>
+              </div>{/if}
               <div class="reconcile" data-reconcile>
                 <span class="muted small" id="rc-l">Reconcile as</span>
                 <div class="cluster" role="group" aria-labelledby="rc-l">
-                  {#each RECONCILE_OUTCOMES as o (o)}<ConfirmButton small label={o} confirmLabel="Confirm {o}" danger={false} disabled={ui.busy || !canReconcile(sel)} onconfirm={() => reconcile(o)} />{/each}
+                  {#each reconcileOutcomes as o (o)}<ConfirmButton small label={o} confirmLabel="Confirm {o}" danger={false} disabled={ui.busy || !canReconcile(sel)} onconfirm={() => reconcile(o)} />{/each}
                 </div>
                 {#if !canReconcile(sel)}<p class="hint xs">Only an unknown session can be reconciled. This session is {sel.status}.</p>{/if}
               </div>
@@ -405,14 +408,14 @@
             </div>
           </section>
 
-          <section class="panel" aria-labelledby="ct-h">
+          {#if !reviewerSession}<section class="panel" aria-labelledby="ct-h">
             <header><h2 id="ct-h">Steer or queue a message</h2></header>
             <div class="body">
               {#if live(sel)}{#key sel.id}<RunGuidance session={sel.id} showStop={false} />{/key}
               {:else}<PendingQueue session={sel.id} /><p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
               <InfoNote topic="steer, queue and stop">Steer interrupts the current turn. Queue starts a new turn after the current turn ends. Stop ends the session.</InfoNote>
             </div>
-          </section>
+          </section>{/if}
 
           <section class="panel" aria-labelledby="us-h">
             <header><h2 id="us-h">Usage and trace</h2></header>

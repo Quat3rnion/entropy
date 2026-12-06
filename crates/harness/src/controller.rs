@@ -529,7 +529,7 @@ impl Controller {
                     return Err("Use a recipe schedule to start a new run.".into());
                 }
                 let outcome = if profile.specialist() {
-                    match crate::card_run::run_card(
+                    match crate::card_run_lifecycle::run_card_background(
                         self,
                         card_id,
                         &crate::card_run::CardRunPolicy {
@@ -1032,11 +1032,15 @@ impl Controller {
         {
             return Err("Restore card runs from the card transcript.".into());
         }
-        self.sessions
+        let session = self
+            .sessions
             .get(session)
             .map_err(|err| err.to_string())?
-            .map(|session| session.project)
-            .ok_or_else(|| "Chat session not found.".into())
+            .ok_or("Chat session not found.")?;
+        if session.is_auto_review() {
+            return Err(crate::sessions::AUTO_REVIEW_READ_ONLY.into());
+        }
+        Ok(session.project)
     }
 
     fn chat_rewind_rows(
@@ -1104,6 +1108,9 @@ impl Controller {
             .get(id)
             .map_err(|err| err.to_string())?
             .ok_or("Session not found.")?;
+        if session.is_auto_review() {
+            return Err(crate::sessions::AUTO_REVIEW_READ_ONLY.into());
+        }
         let card = self
             .sessions
             .card_for_session(id)
@@ -1259,10 +1266,10 @@ impl Controller {
     }
 
     /// At startup, sessions still marked running or waiting that cannot have
-    /// a live run become unknown, for the operator to reconcile: card-run
-    /// and child sessions (their loop lived in the previous process), and
-    /// sessions of a project that no longer exists. Root chat sessions stay
-    /// open across restarts. Returns how many were marked.
+    /// a live run become unknown, for the operator to reconcile: card-run,
+    /// child and automatic review sessions (their loop lived in the previous
+    /// process), and sessions of a project that no longer exists. Root chat
+    /// sessions stay open across restarts. Returns how many were marked.
     pub fn reconcile_orphan_sessions(&self) -> usize {
         let Ok(sessions) = self.sessions.list(None) else {
             return 0;
@@ -1275,7 +1282,8 @@ impl Controller {
             ) {
                 continue;
             }
-            let card_run = self.sessions.is_card_run(&session.id).unwrap_or(false);
+            let review = session.is_auto_review();
+            let card_run = !review && self.sessions.is_card_run(&session.id).unwrap_or(false);
             if card_run && session.status == crate::sessions::SessionStatus::Waiting {
                 let queued = session
                     .card_id
@@ -1310,7 +1318,7 @@ impl Controller {
                 }
             }
             let orphaned = self.board.project(&session.project).is_err();
-            if (card_run || orphaned || session.parent_id.is_some())
+            if (review || card_run || orphaned || session.parent_id.is_some())
                 && self
                     .sessions
                     .set_status(&session.id, crate::sessions::SessionStatus::Unknown)
@@ -1319,7 +1327,9 @@ impl Controller {
                 let _ = self.sessions.append(
                     &session.id,
                     "system",
-                    if session.parent_id.is_some() {
+                    if review {
+                        "Controller restarted during automatic review. The outcome is unknown."
+                    } else if session.parent_id.is_some() {
                         "controller restarted while this subagent was live; outcome unknown"
                     } else if card_run {
                         "controller restarted while this card run was live; outcome unknown"
@@ -2708,6 +2718,9 @@ impl Controller {
                 .ok_or("chat session not found")?;
             if session.project != project_id {
                 return Err("chat session belongs to another project".into());
+            }
+            if session.is_auto_review() {
+                return Err(crate::sessions::AUTO_REVIEW_READ_ONLY.into());
             }
             if session.parent_id.is_some() {
                 return Err("Child sessions are read-only in chat.".into());

@@ -174,6 +174,7 @@ impl Board {
             .map_err(board_io)?;
         if !can_split(parent.status)
             || crate::delegation::is_delegated(&parent)
+            || super::auto_triage::is_tracker(&tx, parent_id)?
             || (parent.status == CardStatus::Running && !from_running_parent)
             || assembling
         {

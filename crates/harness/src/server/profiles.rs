@@ -111,7 +111,7 @@ impl Api {
             }
             PostProjectsProjectProfilesIdArchive => {
                 let id = &rest[0];
-                Ok((200, json!(c.profiles.archive(project, id)?)))
+                Ok((200, json!(c.archive_profile(project, id)?)))
             }
             GetProjectsProjectProfilesIdMemory => {
                 let id = &rest[0];

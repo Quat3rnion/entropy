@@ -47,7 +47,7 @@ pub(crate) struct Fields {
     pub labels: Vec<String>,
 }
 
-fn fields(conn: &Connection, id: &str) -> Result<Fields, BoardError> {
+pub(super) fn fields(conn: &Connection, id: &str) -> Result<Fields, BoardError> {
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT acceptance_checks, labels FROM agent_board_card_fields WHERE card_id=?1",
@@ -65,7 +65,7 @@ fn fields(conn: &Connection, id: &str) -> Result<Fields, BoardError> {
     })
 }
 
-fn save_fields(conn: &Connection, id: &str, fields: &Fields) -> Result<(), BoardError> {
+pub(super) fn save_fields(conn: &Connection, id: &str, fields: &Fields) -> Result<(), BoardError> {
     conn.execute(
         "INSERT INTO agent_board_card_fields VALUES (?1,?2,?3)
          ON CONFLICT(card_id) DO UPDATE SET acceptance_checks=excluded.acceptance_checks, labels=excluded.labels",

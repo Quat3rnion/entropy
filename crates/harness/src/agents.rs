@@ -221,8 +221,12 @@ impl AgentRegistry {
         &self,
         write: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let _bindings = self.bindings.lock().map_err(|err| err.to_string())?;
+        let _bindings = self.lock_bindings()?;
         write()
+    }
+
+    fn lock_bindings(&self) -> Result<std::sync::MutexGuard<'_, AgentBindings>, String> {
+        self.bindings.lock().map_err(|err| err.to_string())
     }
 
     pub(crate) fn if_unpinned<T>(
@@ -248,6 +252,7 @@ impl AgentRegistry {
     pub fn upsert(&self, def: &AgentDefinition) -> Result<(), String> {
         let project_id = scope_key(&def.scope)?;
         let definition = encode(def)?;
+        let _bindings = self.lock_bindings()?;
         self.conn()?
             .execute(
                 "INSERT INTO scoped_agent_definitions (project_id, name, definition)
@@ -392,6 +397,7 @@ impl AgentRegistry {
         planner: Option<crate::model_routing::PhaseTarget>,
         editor: Option<crate::model_routing::PhaseTarget>,
     ) -> Result<Option<AgentDefinition>, String> {
+        let _bindings = self.lock_bindings()?;
         let conn = self.conn()?;
         let project = scope_key(scope)?;
         let saved = conn.query_row(
@@ -412,6 +418,7 @@ impl AgentRegistry {
             return Err("An inheritable agent must have global scope.".into());
         }
         let encoded = encode(definition)?;
+        let _bindings = self.lock_bindings()?;
         let changed = self
             .conn()?
             .execute(
@@ -479,6 +486,7 @@ impl AgentRegistry {
 
     /// Remove a named definition in this scope, if it exists.
     pub fn remove(&self, name: &str, scope: AgentScope) -> Result<(), String> {
+        let _bindings = self.lock_bindings()?;
         self.conn()?
             .execute(
                 "DELETE FROM scoped_agent_definitions WHERE project_id = ?1 AND name = ?2",
@@ -494,6 +502,7 @@ impl AgentRegistry {
             return Err("The default orchestrator must have global scope.".into());
         }
         let definition = encode(def)?;
+        let _bindings = self.lock_bindings()?;
         self.conn()?
             .execute(
                 "INSERT INTO agent_definitions (slot, definition) VALUES (?1, ?2)
@@ -531,6 +540,7 @@ impl AgentRegistry {
 
     /// Remove the saved override so future reads use the built-in identity.
     pub(crate) fn reset_global(&self) -> Result<(), String> {
+        let _bindings = self.lock_bindings()?;
         self.conn()?
             .execute(
                 "DELETE FROM agent_definitions WHERE slot = ?1",

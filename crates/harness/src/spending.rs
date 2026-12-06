@@ -577,6 +577,17 @@ fn configured(
     Ok(false)
 }
 
+/// Read the automatic review spending decision without issuing warnings or
+/// consuming a one-request override. Final admission still uses `begin`.
+pub(crate) fn review_precheck(c: &Controller, project: &str, card: &str) -> Result<bool, String> {
+    if !configured(c, project, Some(card), None)? {
+        return Ok(true);
+    }
+    let snapshot = Snapshot::read(c, project, Utc::now())?;
+    let checks = snapshot.request_checks(c, Some(card), true, None)?;
+    Ok(snapshot.reason(&checks).is_none())
+}
+
 pub(crate) fn assess(
     c: &Controller,
     project: &str,

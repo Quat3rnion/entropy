@@ -24,6 +24,9 @@ mod adapter;
 #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 use adapter::SurrealStorage;
 
+#[cfg(test)]
+mod reviewer_tests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionStatus {
@@ -83,6 +86,38 @@ pub struct Session {
     pub updated_at: DateTime<Utc>,
 }
 
+const AUTO_REVIEW_ID_PREFIX: &str = "ses-review-";
+pub(crate) const AUTO_REVIEW_READ_ONLY: &str = "Automatic review sessions are read-only.";
+
+impl Session {
+    pub(crate) fn is_auto_review(&self) -> bool {
+        is_auto_review_id(&self.id)
+    }
+}
+
+fn is_auto_review_id(id: &str) -> bool {
+    id.starts_with(AUTO_REVIEW_ID_PREFIX)
+}
+
+fn require_operator_session(id: &str) -> Result<(), SessionError> {
+    if is_auto_review_id(id) {
+        return Err(SessionError::Io(AUTO_REVIEW_READ_ONLY.into()));
+    }
+    Ok(())
+}
+
+enum NewSession<'a> {
+    Chat,
+    AutoReview,
+    Card(&'a str),
+    Child {
+        parent: &'a str,
+        card: Option<&'a str>,
+        call_id: &'a str,
+        description: &'a str,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptEntry {
     pub index: i64,
@@ -126,14 +161,15 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
         fn append_chat_user(&self, id: &str, text: &str, ids: &[&str]) -> Result<i64, SessionError>;
         fn deliver_injection(&self, id: &str, kind: Option<InjectionKind>, transcript: bool, close_if_empty: bool) -> Result<Option<Injection>, SessionError>;
         fn finish_subagent(&self, parent: &str, index: i64, text: &str, child: &Session, thinking: &str, instructions: Option<&crate::instructions::Instructions>, failed: bool) -> Result<(), SessionError>;
+        fn operator_evidence(&self, project: &str, profile: &str, id: &str) -> Result<Vec<(i64, String)>, String>;
+        fn resume_stopped(&self, id: &str) -> Result<(), SessionError>;
+        fn link_card(&self, card_id: &str, session_id: &str) -> Result<(), SessionError>;
+        fn inject(&self, session_id: &str, kind: InjectionKind, text: &str) -> Result<Injection, SessionError>;
+        fn update_queue(&self, session_id: &str, id: &str, text: Option<&str>, before: Option<Option<&str>>, cancel: bool) -> Result<(), SessionError>;
     ]
-    pub(crate) fn operator_evidence(&self, project: &str, profile: &str, id: &str) -> Result<Vec<(i64, String)>, String>;
-    fn create_session(&self, agent: &str, project: &str, goal: &str, parent: Option<(&str, &str, &str)>, card: Option<&str>, profile: &str) -> Result<(Session, Option<i64>), SessionError>;
+    fn create_session(&self, agent: &str, project: &str, goal: &str, profile: &str, kind: NewSession<'_>) -> Result<(Session, Option<i64>), SessionError>;
     pub fn get(&self, id: &str) -> Result<Option<Session>, SessionError>;
     pub fn list(&self, project: Option<&str>) -> Result<Vec<Session>, SessionError>;
-    /// A new, explicit operator message can reopen a stopped root chat.
-    /// Neither cancelled tool calls nor child sessions are replayed.
-    pub(crate) fn resume_stopped(&self, id: &str) -> Result<(), SessionError>;
     pub(crate) fn cancellation(&self, id: &str) -> Arc<SessionSignals>;
     pub(crate) fn record_verification(&self, id: &str, payload: &serde_json::Value) -> Result<(), SessionError>;
     pub(crate) fn verification(&self, id: &str) -> Result<Option<serde_json::Value>, SessionError>;
@@ -142,8 +178,6 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     pub(crate) fn rewind(&self, session: &str) -> Result<Option<(String, Option<i64>, String)>, SessionError>;
     pub(crate) fn mark_reverted(&self, session: &str, id: &str, boundary: Option<i64>, plan: &str) -> Result<(), SessionError>;
     pub(crate) fn mark_redone(&self, session: &str, id: &str) -> Result<(), SessionError>;
-    /// Record that `session_id` is a run of `card_id`.
-    pub fn link_card(&self, card_id: &str, session_id: &str) -> Result<(), SessionError>;
     pub(crate) fn card_for_session(&self, session_id: &str) -> Result<Option<String>, SessionError>;
     /// Run sessions of a card, newest first.
     pub fn card_sessions(&self, card_id: &str) -> Result<Vec<String>, SessionError>;
@@ -155,15 +189,9 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     pub(crate) fn recorded_transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError>;
     #[cfg(target_os = "linux")]
     pub(crate) fn recent_shell_commands(&self, id: &str, terminal: &str) -> Result<Vec<String>, SessionError>;
-    /// Queue an injection. The caller receives a stable ID and can check its
-    /// delivery state; a replayed ID never creates a second injection.
-    pub fn inject(&self, session_id: &str, kind: InjectionKind, text: &str) -> Result<Injection, SessionError>;
     /// Insert once across sessions and restarts, without interrupting a turn.
     pub(crate) fn queue_forge_event(&self, card: &str, event: &str, running: bool, text: &str) -> Result<bool, SessionError>;
     pub fn injections(&self, session_id: &str) -> Result<Vec<Injection>, SessionError>;
-    /// Edit, move before another pending entry (or to the end), or cancel.
-    /// All changes are serialized with delivery.
-    pub(crate) fn update_queue(&self, session_id: &str, id: &str, text: Option<&str>, before: Option<Option<&str>>, cancel: bool) -> Result<(), SessionError>;
     /// Search goals and transcript text in one project. Results carry the
     /// session id so the operator can open the exact context.
     pub fn search(&self, project: &str, needle: &str) -> Result<Vec<Session>, SessionError>;
@@ -190,6 +218,7 @@ impl SessionRegistry {
         agent: &str,
         profile: &str,
     ) -> Result<(), SessionError> {
+        require_operator_session(id)?;
         let _order = self.event_guard();
         self.storage.switch_profile(id, agent, profile)
     }
@@ -207,6 +236,7 @@ impl SessionRegistry {
         text: &str,
         ids: &[&str],
     ) -> Result<i64, SessionError> {
+        require_operator_session(id)?;
         let _order = self.event_guard();
         let seq = self.storage.append_chat_user(id, text, ids)?;
         self.record_message(id, "user", text, Some(seq));
@@ -239,6 +269,9 @@ impl SessionRegistry {
         project: Option<&str>,
         injection: Option<&Injection>,
     ) -> Result<(), SessionError> {
+        if injection.is_some() {
+            require_operator_session(id)?;
+        }
         let _order = self.event_guard();
         self.storage.stop_with_injection(id, project, injection)?;
         self.record_terminal(id);
@@ -252,6 +285,7 @@ impl SessionRegistry {
         transcript: bool,
         close_if_empty: bool,
     ) -> Result<Option<Injection>, SessionError> {
+        require_operator_session(id)?;
         let _order = self.event_guard();
         let item = self
             .storage
@@ -292,7 +326,7 @@ impl SessionRegistry {
     }
 
     fn record_message(&self, id: &str, role: &str, text: &str, index: Option<i64>) {
-        if role == crate::harness_notice::ROLE {
+        if is_auto_review_id(id) || role == crate::harness_notice::ROLE {
             return;
         }
         let Some(log) = &self.event_log else { return };
@@ -341,6 +375,11 @@ impl SessionRegistry {
     }
 
     fn record_terminal(&self, id: &str) {
+        // Terminal events can start episode derivation. Keep reviewer status
+        // in the session registry, not in ordinary event memory.
+        if is_auto_review_id(id) {
+            return;
+        }
         let Some(log) = &self.event_log else { return };
         let Ok(Some(session)) = self.get(id) else {
             return;
@@ -375,7 +414,18 @@ impl SessionRegistry {
         goal: &str,
         profile: &str,
     ) -> Result<Session, SessionError> {
-        self.create_session(agent, project, goal, None, None, profile)
+        self.create_session(agent, project, goal, profile, NewSession::Chat)
+            .map(|(session, _)| session)
+    }
+
+    pub(crate) fn create_auto_review(
+        &self,
+        agent: &str,
+        project: &str,
+        goal: &str,
+        profile: &str,
+    ) -> Result<Session, SessionError> {
+        self.create_session(agent, project, goal, profile, NewSession::AutoReview)
             .map(|(session, _)| session)
     }
 
@@ -388,9 +438,8 @@ impl SessionRegistry {
             agent,
             &card.project_id,
             &card.title,
-            None,
-            Some(&card.id),
             &card.owner_profile,
+            NewSession::Card(&card.id),
         )
         .map(|(session, _)| session)
     }
@@ -404,20 +453,51 @@ impl SessionRegistry {
         call_id: &str,
         description: &str,
     ) -> Result<(Session, i64), SessionError> {
+        require_operator_session(&parent.id)?;
         let (session, index) = self.create_session(
             agent,
             &parent.project,
             goal,
-            Some((&parent.id, call_id, description)),
-            card,
             &parent.profile_id,
+            NewSession::Child {
+                parent: &parent.id,
+                card,
+                call_id,
+                description,
+            },
         )?;
         Ok((session, index.expect("child has parent transcript entry")))
     }
 
     /// Stop this session and its active descendants in one transaction.
     pub(crate) fn stop(&self, id: &str, project: Option<&str>) -> Result<(), SessionError> {
+        require_operator_session(id)?;
         self.stop_with_injection(id, project, None)
+    }
+
+    /// A new, explicit operator message can reopen a stopped root chat.
+    /// Neither cancelled tool calls nor child sessions are replayed.
+    pub(crate) fn resume_stopped(&self, id: &str) -> Result<(), SessionError> {
+        require_operator_session(id)?;
+        self.storage.resume_stopped(id)
+    }
+
+    /// Record that `session_id` is a run of `card_id`.
+    pub fn link_card(&self, card_id: &str, session_id: &str) -> Result<(), SessionError> {
+        require_operator_session(session_id)?;
+        self.storage.link_card(card_id, session_id)
+    }
+
+    pub(crate) fn operator_evidence(
+        &self,
+        project: &str,
+        profile: &str,
+        id: &str,
+    ) -> Result<Vec<(i64, String)>, String> {
+        if is_auto_review_id(id) {
+            return Err("Choose an operator session in this profile.".into());
+        }
+        self.storage.operator_evidence(project, profile, id)
     }
 
     /// Start recording the current chat turn when its first durable tool runs.
@@ -488,6 +568,32 @@ impl SessionRegistry {
         self.deliver_injection(session_id, None, false, false)
     }
 
+    /// Queue an injection and return its stable ID for delivery checks.
+    pub fn inject(
+        &self,
+        session_id: &str,
+        kind: InjectionKind,
+        text: &str,
+    ) -> Result<Injection, SessionError> {
+        require_operator_session(session_id)?;
+        self.storage.inject(session_id, kind, text)
+    }
+
+    /// Edit, move before another pending entry (or to the end), or cancel.
+    /// All changes are serialized with delivery.
+    pub(crate) fn update_queue(
+        &self,
+        session_id: &str,
+        id: &str,
+        text: Option<&str>,
+        before: Option<Option<&str>>,
+        cancel: bool,
+    ) -> Result<(), SessionError> {
+        require_operator_session(session_id)?;
+        self.storage
+            .update_queue(session_id, id, text, before, cancel)
+    }
+
     /// An unknown turn is resolved only by an explicit operator decision.
     pub fn reconcile(&self, session_id: &str, status: SessionStatus) -> Result<(), SessionError> {
         if matches!(
@@ -501,6 +607,13 @@ impl SessionRegistry {
         let current = self
             .get(session_id)?
             .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
+        // Completed proves that the reviewer returned a result. An operator
+        // can close interrupted work but cannot supply that proof.
+        if current.is_auto_review() && status == SessionStatus::Completed {
+            return Err(SessionError::Io(
+                "An interrupted review can only be reconciled as failed or stopped.".into(),
+            ));
+        }
         if current.status != SessionStatus::Unknown {
             return Err(SessionError::Io(format!(
                 "session {} is {:?}, not unknown",
@@ -515,6 +628,31 @@ impl SessionRegistry {
             .ok()
             .flatten()
             .is_some_and(|s| s.status == SessionStatus::Stopped)
+    }
+}
+
+impl<'a> NewSession<'a> {
+    // Public session creation always uses the normal namespace. Only the
+    // controller's reviewer creation path selects the reserved namespace.
+    fn new_id(&self) -> String {
+        let prefix = match self {
+            Self::AutoReview => AUTO_REVIEW_ID_PREFIX,
+            _ => "ses-",
+        };
+        format!("{prefix}{}", Uuid::new_v4())
+    }
+
+    fn links(&self) -> (Option<(&'a str, &'a str, &'a str)>, Option<&'a str>) {
+        match *self {
+            Self::Child {
+                parent,
+                card,
+                call_id,
+                description,
+            } => (Some((parent, call_id, description)), card),
+            Self::Card(card) => (None, Some(card)),
+            Self::Chat | Self::AutoReview => (None, None),
+        }
     }
 }
 
@@ -773,10 +911,10 @@ impl SqliteSessionRegistry {
         agent: &str,
         project: &str,
         goal: &str,
-        parent: Option<(&str, &str, &str)>,
-        card: Option<&str>,
         profile: &str,
+        kind: NewSession<'_>,
     ) -> Result<(Session, Option<i64>), SessionError> {
+        let (parent, card) = kind.links();
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -808,7 +946,7 @@ impl SqliteSessionRegistry {
         }
         let now = Utc::now();
         let session = Session {
-            id: format!("ses-{}", Uuid::new_v4()),
+            id: kind.new_id(),
             parent_id: parent.map(|(id, ..)| id.to_string()),
             card_id: card.map(str::to_string),
             agent: agent.to_string(),

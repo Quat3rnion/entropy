@@ -11,6 +11,7 @@
   import MessageRow from './MessageRow.svelte';
   import {api, enc} from '../lib/api.js';
   import {ui, submit, need} from '../lib/store.svelte.js';
+  import {isReviewerSession} from '../lib/sessions.js';
   import {relTime, clock, redactText, agentOptions} from '../lib/format.js';
   import {fmtBytes} from '../lib/workstations.js';
   import {threadsPath, messagesPath, mapThreads, mapMessages, groupThreads, filterThreads, channelOptions, participantOptions, threadTree, rootOf} from '../lib/messages.js';
@@ -36,6 +37,8 @@
   // The list rows carry no direction: a message is sent when the operator (this sign-in) wrote it, else received.
   const tree = $derived(threadTree((msgs ?? []).map(m => ({...m, direction: m.sender === me ? 'sent' : 'received'}))));
   const sendNeed = $derived(need('POST', '/messages'));
+  const reviewerSession = $derived(isReviewerSession(session));
+  const canCompose = $derived(!sendNeed && !reviewerSession);
   const scopeQ = $derived({project: proj, ...(card ? {card} : {}), ...(session ? {session} : {})});
 
   async function load() {
@@ -105,7 +108,7 @@
   function clearFiles() { if (fileInput) fileInput.value = ''; fileList = []; }
   const onFiles = () => { fileList = [...(fileInput?.files ?? [])].map(f => ({name: f.name, size: f.size})); };
   // The controller needs a recipient and a non-blank text; files are optional.
-  const canSubmit = $derived(!!recipient && !!body.trim() && !sendNeed && !ui.busy);
+  const canSubmit = $derived(!!recipient && !!body.trim() && canCompose && !ui.busy);
 
   async function send(e) {
     e.preventDefault();
@@ -141,7 +144,7 @@
     <section class="panel cv-list" aria-labelledby="{pfx}-lh" aria-busy={loading}>
       <header><h2 id="{pfx}-lh">Threads {#if threads}<span class="count" data-thread-count>{shown.length}{shown.length !== threads.length ? ` of ${threads.length}` : ''}</span>{/if}</h2>
         <span class="cluster">
-          <button type="button" class="btn small" data-new-message onclick={startNew} disabled={!!sendNeed}>New message</button><RoleNeed need={sendNeed} what="New message" />
+          {#if !reviewerSession}<button type="button" class="btn small" data-new-message onclick={startNew} disabled={!!sendNeed}>New message</button><RoleNeed need={sendNeed} what="New message" />{/if}
           <button type="button" class="btn small ghost" onclick={load} disabled={loading}>{loading ? 'Loading…' : 'Refresh'}</button></span></header>
       <div class="toolbar cv-filters" data-cv-filters>
         <Combo label="Channel" bind:value={channel} options={chanOpts} clearable loading={threads === null && !tErr && !tAbsent} empty="No thread uses a channel." placeholder="All channels" />
@@ -152,7 +155,7 @@
         {#if tAbsent}<p class="note warn" role="status" style="margin:var(--s-3)" data-cv-absent>This controller has no messages endpoint (HTTP 404). Update the controller to read conversations here.</p>
         {:else if tErr}<div class="note bad" role="alert" style="margin:var(--s-3)" data-cv-error><p>Could not read the threads: {tErr}</p><button type="button" class="btn small" onclick={load}>Retry</button></div>
         {:else if threads === null}<p class="hint" role="status" style="padding:var(--s-4)">Loading threads…</p>
-        {:else if !threads.length}<div class="empty left" style="padding:var(--s-4)" data-cv-empty><h3>No conversations</h3><p>No agent has sent a message in this {scope} yet.{#if !sendNeed} Press New message to write to an agent.{/if}</p></div>
+        {:else if !threads.length}<div class="empty left" style="padding:var(--s-4)" data-cv-empty><h3>No conversations</h3><p>No agent has sent a message in this {scope} yet.{#if canCompose} Press New message to write to an agent.{/if}</p></div>
         {:else if !shown.length}<div class="empty left" style="padding:var(--s-4)" data-cv-nomatch><h3>No thread matches</h3><p>Clear the channel or participant, or turn off Unread only.</p></div>
         {:else}
           {#if grouped}<p class="hint xs" style="padding:var(--s-2) var(--s-3) 0" data-cv-grouped>This controller has no thread endpoint; threads are grouped here from the message list.</p>{/if}
@@ -180,17 +183,17 @@
       <div class="body cv-body">
         {#if sentNote}<p class="note ok slim" role="status" data-sent-note>{sentNote}</p>{/if}
         {#if mode !== 'new'}
-          {#if root === null}<div class="empty left" data-cv-pick><h3>No thread selected</h3><p>Select a thread to read its messages{#if !sendNeed}, or press New message{/if}.</p></div>
+          {#if root === null}<div class="empty left" data-cv-pick><h3>No thread selected</h3><p>Select a thread to read its messages{#if canCompose}, or press New message{/if}.</p></div>
           {:else if mErr}<div class="note bad" role="alert" data-thread-error><p>Could not read the thread: {mErr}</p><button type="button" class="btn small" onclick={() => loadThread()}>Retry</button></div>
           {:else if msgs === null}<p class="hint" role="status">Loading the thread…</p>
           {:else if !msgs.length}<p class="hint">This thread has no messages the controller returned.</p>
           {:else}
             <ol class="plain cv-msgs" aria-label="Messages in this thread" data-thread-messages>
-              {#each tree as n (n.msg.id)}<li style="--depth:{n.depth}" data-depth={n.depth}><MessageRow msg={n.msg} depth={n.depth} selected={focusId === n.msg.id} onreply={sendNeed ? null : startReply} ongoto={gotoMsg} /></li>{/each}
+              {#each tree as n (n.msg.id)}<li style="--depth:{n.depth}" data-depth={n.depth}><MessageRow msg={n.msg} depth={n.depth} selected={focusId === n.msg.id} onreply={canCompose ? startReply : null} ongoto={gotoMsg} /></li>{/each}
             </ol>
           {/if}
         {/if}
-        {#if mode}
+        {#if mode && canCompose}
           <form class="form cv-compose" aria-label={mode === 'reply' ? `Reply to message #${replyTo?.id}` : 'New message'} onsubmit={send} data-composer={mode}>
             {#if mode === 'reply' && replyTo}<p class="hint xs" data-replying>Replying to <b>#{replyTo.id}</b> from {replyTo.sender}{#if replyTo.channel} in #{replyTo.channel}{/if}.</p>{/if}
             <Combo label="To agent" bind:value={recipient} options={agents ?? []} loading={agents === null && !agentErr} error={agentErr} empty="No agents are available in this project." placeholder="Search agents in this project" />
@@ -201,7 +204,7 @@
             <div class="cluster"><button class="btn primary" disabled={!canSubmit} data-compose-send>{ui.busy ? 'Sending…' : mode === 'reply' ? 'Send reply' : 'Send message'}</button><button type="button" class="btn" onclick={cancel}>Cancel</button></div>
             {#if sendErr}<p class="note bad" role="alert" data-row-error>{sendErr}</p>{/if}
           </form>
-        {:else if root !== null && msgs?.length && !sendNeed}
+        {:else if root !== null && msgs?.length && canCompose}
           <div class="cluster"><button type="button" class="btn small" data-reply-last onclick={() => startReply(tree.at(-1).msg)}>Reply</button></div>
         {/if}
       </div>

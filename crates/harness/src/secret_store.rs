@@ -118,6 +118,46 @@ impl SecretStore {
         .collect()
     }
 
+    /// Inspect known project credentials without exposing them to inference.
+    /// Decline instead of checking only a subset when either limit is reached.
+    pub(crate) fn review_redaction_values(&self, project: &str) -> Result<Vec<String>, String> {
+        const MAX_COUNT: i64 = 64;
+        const MAX_TOTAL_BYTES: usize = 256 * 1024;
+        // AES-GCM ciphertext and Base64 expansion plus the small JSON header.
+        const MAX_ROW_BYTES: usize = (MAX_NAMED_SECRET_BYTES + 16).div_ceil(3) * 4 + 512;
+        let db = self.named_connection()?;
+        let mut stmt = db
+            .prepare(
+                "SELECT CASE WHEN length(CAST(encrypted AS BLOB)) <= ?2 THEN encrypted END
+                 FROM secrets WHERE project=?1 LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(rusqlite::params![
+                project,
+                MAX_ROW_BYTES as i64,
+                MAX_COUNT + 1
+            ])
+            .map_err(|e| e.to_string())?;
+        let mut values = Vec::new();
+        let mut bytes = 0;
+        let limit = || "The project credentials exceed the review inspection limit.".to_string();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            if values.len() >= MAX_COUNT as usize {
+                return Err(limit());
+            }
+            let raw: Option<String> = row.get(0).map_err(|e| e.to_string())?;
+            let raw = raw.ok_or_else(limit)?;
+            let value = self.decrypt(&serde_json::from_str(&raw).map_err(|e| e.to_string())?)?;
+            bytes += value.len();
+            if bytes > MAX_TOTAL_BYTES {
+                return Err(limit());
+            }
+            values.push(value);
+        }
+        Ok(values)
+    }
+
     pub(crate) fn resolve_for_profile(
         &self,
         project: &str,

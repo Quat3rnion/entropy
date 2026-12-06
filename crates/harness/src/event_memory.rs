@@ -516,43 +516,64 @@ impl Redactor {
                 }
             }
         }
-        static TOKEN: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
-            regex_lite::Regex::new(
-                r"(?i)\b(?:gh[pousr]_|github_pat_|glpat-|xox[baprs]-|AKIA|eyJ)[a-z0-9._/+~-]{8,}",
-            )
-            .expect("constant token pattern")
-        });
-        static HEADER: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
-            regex_lite::Regex::new(
-                r"(?im)\b(?:proxy-authorization|authorization|cookie|set-cookie|aws_secret_access_key|client_secret|private_key|passwd)\s*[:=]\s*[^\r\n]+",
-            ).expect("constant credential header pattern")
-        });
-        static URL_USERINFO: std::sync::LazyLock<regex_lite::Regex> =
-            std::sync::LazyLock::new(|| {
-                regex_lite::Regex::new(r"(?i)(https?://)[^/\s@]+@")
-                    .expect("constant URL credential pattern")
-            });
-        let safe = URL_USERINFO.replace_all(&safe, "$1[redacted]@");
-        let safe = HEADER.replace_all(&safe, MASK);
-        let safe = TOKEN.replace_all(&safe, MASK);
-        crate::traces::TraceStore::redact(&safe)
+        scrub_credential_patterns(&safe)
     }
 
     fn value(&self, value: Value) -> Value {
         match value {
             Value::String(raw) => Value::String(self.text(&raw)),
             Value::Array(items) => Value::Array(items.into_iter().map(|v| self.value(v)).collect()),
-            Value::Object(fields) => Value::Object(fields.into_iter().map(|(key, val)| {
-                static CREDENTIAL: std::sync::LazyLock<regex_lite::Regex> =
-                    std::sync::LazyLock::new(|| regex_lite::Regex::new(
-                        r"(?i)(?:^|[_-])(?:token|password|passwd|secret|secret_env|api[_-]?key|authorization|cookie|credential|private[_-]?key)s?$"
-                    ).expect("constant credential pattern"));
-                let val = if CREDENTIAL.is_match(&key) { json!(MASK) } else { self.value(val) };
-                (self.text(&key), val)
-            }).collect()),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, val)| {
+                        let val = if credential_field(&key) {
+                            json!(MASK)
+                        } else {
+                            self.value(val)
+                        };
+                        (self.text(&key), val)
+                    })
+                    .collect(),
+            ),
             value => value,
         }
     }
+}
+
+pub(crate) fn credential_field(key: &str) -> bool {
+    static CREDENTIAL: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(
+            r"(?i)(?:^|[_-])(?:token|password|passwd|secret|secret_env|api[_-]?key|authorization|cookie|credential|private[_-]?key)s?$"
+        ).expect("constant credential pattern")
+    });
+    CREDENTIAL.is_match(key)
+}
+
+/// Scrub recognized credential patterns without inspecting an event store.
+pub(crate) fn scrub_credential_patterns(raw: &str) -> String {
+    if raw.contains("-----BEGIN ") && raw.contains("PRIVATE KEY-----") {
+        return MASK.into();
+    }
+    static TOKEN: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(
+            r"(?i)\b(?:gh[pousr]_|github_pat_|glpat-|xox[baprs]-|AKIA|eyJ)[a-z0-9._/+~-]{8,}",
+        )
+        .expect("constant token pattern")
+    });
+    static HEADER: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(
+                r"(?im)\b(?:proxy-authorization|authorization|cookie|set-cookie|aws_secret_access_key|client_secret|private_key|passwd)\s*[:=]\s*[^\r\n]+",
+            ).expect("constant credential header pattern")
+    });
+    static URL_USERINFO: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"(?i)(https?://)[^/\s@]+@")
+            .expect("constant URL credential pattern")
+    });
+    let safe = URL_USERINFO.replace_all(raw, "$1[redacted]@");
+    let safe = HEADER.replace_all(&safe, MASK);
+    let safe = TOKEN.replace_all(&safe, MASK);
+    crate::traces::TraceStore::redact(&safe)
 }
 
 fn error(err: impl std::fmt::Display) -> String {

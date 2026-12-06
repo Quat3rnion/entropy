@@ -15524,12 +15524,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["ProjectSettings"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -15553,19 +15553,19 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ProjectSettingsPut"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["ProjectSettings"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -15593,19 +15593,19 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ProjectSettingsPatch"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["ProjectSettings"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -21138,6 +21138,30 @@ export interface components {
             directory: string;
             /** @description Initialize a plain folder inside the controller browse roots before enrollment. Omit or set to false to enroll an existing checkout. */
             initialize_git?: boolean;
+        };
+        ProjectSettings: {
+            /** @description The selected specialist profile ID, or null when none is selected. If the profile or its agent changes, an admin must select it again. */
+            auto_review_profile: string | null;
+            /** @description Whether this project has opted in to automatic triage. Off for new and existing projects until enabled. */
+            auto_triage: boolean;
+        } & {
+            [key: string]: unknown;
+        };
+        ProjectSettingsPatch: {
+            /** @description Select an active specialist in this project with a named agent, or select the same ID again after the profile or agent changes. Set to null to clear the selection. Omit to keep the saved selection. */
+            auto_review_profile?: string | null;
+            /** @description Set to true to enable automatic triage or false to disable it. Omit to keep the saved value. */
+            auto_triage?: boolean;
+        } & {
+            [key: string]: unknown;
+        };
+        ProjectSettingsPut: {
+            /** @description Select an active specialist in this project with a named agent. Omit or set to null to clear the selection. */
+            auto_review_profile?: string | null;
+            /** @description Set to true to enable automatic triage. Omit or set to false to disable it. */
+            auto_triage?: boolean;
+        } & {
+            [key: string]: unknown;
         };
         ProviderAppRegistration: {
             client_id: string;

@@ -4,6 +4,7 @@
   import {api, enc} from '../lib/api.js';
   import {agentOptions} from '../lib/format.js';
   import {need} from '../lib/store.svelte.js';
+  import {isReviewerSession} from '../lib/sessions.js';
   import {fmtBytes} from '../lib/workstations.js';
 
   let {project, card, session} = $props();
@@ -12,7 +13,7 @@
   let recipient = $state(''), body = $state(''), input = $state();
   let sending = $state(false), sendError = $state(''), sent = $state(false);
   const readPath = $derived('/messages?' + new URLSearchParams({project, ...(card && {card}), ...(session && {session})}));
-  const canSend = $derived(!need('POST', '/messages'));
+  const canSend = $derived(!isReviewerSession(session) && !need('POST', '/messages'));
   const files = $derived(rows?.flatMap(message => message.files.map(file => ({...file, sender: message.sender}))));
   let loadCount = 0;
 

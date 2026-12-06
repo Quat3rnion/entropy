@@ -21,6 +21,8 @@
   import Receipts from './Receipts.svelte';
   import ProjectLocation from './ProjectLocation.svelte';
   import ProjectPlanMode from './ProjectPlanMode.svelte';
+  import ProjectAutoTriage from './ProjectAutoTriage.svelte';
+  import ProjectReviewer from './ProjectReviewer.svelte';
   import EnvironmentsPanel from './EnvironmentsPanel.svelte';
   import RepoMapSettings from './RepoMapSettings.svelte';
   import SpendingForm from './SpendingForm.svelte';
@@ -233,6 +235,10 @@
       </section>
 
       <ProjectPlanMode />
+      {#key ui.project}
+        <ProjectAutoTriage project={ui.project} />
+        <ProjectReviewer project={ui.project} />
+      {/key}
       <RepoMapSettings />
 
     {:else if ui.cc === 'environments'}

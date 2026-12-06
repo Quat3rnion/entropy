@@ -507,25 +507,56 @@ impl ProviderStore {
         let provider = self
             .get(id)?
             .ok_or_else(|| ProviderError::NotFound(id.to_string()))?;
-        match provider.auth {
+        self.resolve_provider_secret(&provider, true)
+    }
+
+    /// Resolve the credential for this exact target, without an OAuth refresh.
+    /// Do not re-resolve a mutable provider ID and pair a different credential
+    /// with the endpoint captured during routing.
+    pub(crate) fn resolve_cached_secret(
+        &self,
+        provider: &ProviderConfig,
+    ) -> Result<Option<String>, ProviderError> {
+        self.resolve_provider_secret(provider, false)
+    }
+
+    /// Return only the configured provider's cached credential set for
+    /// exact-data review inspection. This cannot refresh or sign in.
+    pub(crate) fn resolve_cached_oauth(
+        &self,
+        provider: &ProviderConfig,
+    ) -> Result<Tokens, ProviderError> {
+        self.oauth_credential_with_refresh(provider, false)
+            .map_err(oauth_error)
+    }
+
+    fn resolve_provider_secret(
+        &self,
+        provider: &ProviderConfig,
+        allow_refresh: bool,
+    ) -> Result<Option<String>, ProviderError> {
+        match &provider.auth {
             AuthSource::None => Ok(None),
             AuthSource::Env { var } => Ok(std::env::var(var).ok()),
             AuthSource::File { path } => std::fs::read_to_string(path)
                 .ok()
                 .map(|value| Some(value.trim().to_string()))
-                .ok_or_else(|| ProviderError::Io(format!("cannot read auth file for {id}"))),
+                .ok_or_else(|| {
+                    ProviderError::Io(format!("cannot read auth file for {}", provider.id))
+                }),
             AuthSource::Inline { secret } => {
                 let store = self.secrets.as_ref().ok_or_else(|| {
                     ProviderError::Io("inline credential store is not configured".to_string())
                 })?;
                 store
-                    .decrypt(&secret)
+                    .decrypt(secret)
                     .map(Some)
                     .map_err(|err| ProviderError::Io(err))
             }
-            AuthSource::Antigravity { .. } | AuthSource::OAuth { .. } => {
-                self.oauth_access(&provider).map(Some).map_err(oauth_error)
-            }
+            AuthSource::Antigravity { .. } | AuthSource::OAuth { .. } => self
+                .oauth_credential_with_refresh(provider, allow_refresh)
+                .map(|tokens| Some(tokens.access))
+                .map_err(oauth_error),
         }
     }
 
@@ -547,15 +578,32 @@ impl ProviderStore {
     }
 
     pub(crate) fn oauth_credential(&self, expected: &ProviderConfig) -> Result<Tokens, OAuthError> {
+        self.oauth_credential_with_refresh(expected, true)
+    }
+
+    fn oauth_credential_with_refresh(
+        &self,
+        expected: &ProviderConfig,
+        allow_refresh: bool,
+    ) -> Result<Tokens, OAuthError> {
         let id = &expected.id;
         let lock = self.oauth_lock(id)?;
-        let _locked = lock.lock().map_err(|_| OAuthError::Storage)?;
+        let _locked = if allow_refresh {
+            lock.lock().map_err(|_| OAuthError::Storage)?
+        } else {
+            // A manual sign-in or refresh may hold this lock across HTTP.
+            lock.try_lock().map_err(|_| OAuthError::State)?
+        };
         let config = self
             .get(id)
             .map_err(|_| OAuthError::Storage)?
             .ok_or(OAuthError::Missing)?;
         if config.endpoint != expected.endpoint
             || config.auth.oauth_preset() != expected.auth.oauth_preset()
+            || (!allow_refresh
+                && (!config.enabled
+                    || config.auth != expected.auth
+                    || config.kind != expected.kind))
             || !oauth::endpoint_allowed(self, &config)
         {
             return Err(OAuthError::Input("Provider sign-in changed. Try again."));
@@ -567,6 +615,7 @@ impl ProviderStore {
         let prior = match self.oauth_row(id)? {
             Some((_, true)) => return Err(OAuthError::Expired),
             Some((encrypted, false)) => self.decode_oauth_tokens(&encrypted)?,
+            None if !allow_refresh => return Err(OAuthError::Missing),
             None => match &config.auth {
                 AuthSource::Antigravity { refresh_pair } => {
                     let pair = self.open_oauth_secret(refresh_pair)?;
@@ -581,6 +630,9 @@ impl ProviderStore {
         };
         if !prior.should_refresh() {
             return Ok(prior);
+        }
+        if !allow_refresh {
+            return Err(OAuthError::Expired);
         }
         let spec = Spec::get(preset).ok_or(OAuthError::Protocol)?;
         let refreshed = ClientRegistration::load(self, preset, spec)

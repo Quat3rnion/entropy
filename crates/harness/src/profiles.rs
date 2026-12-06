@@ -4,7 +4,7 @@ use crate::controller::Controller;
 use crate::memory_graph::{MemoryFilter, MemoryGraphStore};
 use crate::model_routing::PhaseTarget;
 use crate::tool_permissions::{PermissionSet, ToolPermission};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
@@ -49,7 +49,7 @@ pub struct Profile {
     pub config: ProfileConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProfileConfig {
     pub name: String,
@@ -93,12 +93,19 @@ pub struct ProfileStore(Mutex<Connection>);
 
 impl ProfileStore {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
-        let db = Connection::open(path).map_err(db_error)?;
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS profiles (
+        let mut db = Connection::open(path).map_err(db_error)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(db_error)?;
+        db.execute_batch("PRAGMA journal_mode=WAL;")
+            .map_err(db_error)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS profiles (
                  id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
                  name TEXT NOT NULL COLLATE NOCASE, config TEXT NOT NULL,
+                 generation TEXT NOT NULL,
                  archived INTEGER NOT NULL DEFAULT 0, UNIQUE(project_id, name)
               );
               CREATE TABLE IF NOT EXISTS general_memory_mode (
@@ -109,6 +116,19 @@ impl ProfileStore {
               );",
         )
         .map_err(db_error)?;
+        let has_generation: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('profiles') WHERE name='generation')",
+            [],
+            |row| row.get(0),
+        ).map_err(db_error)?;
+        if !has_generation {
+            tx.execute_batch(
+                "ALTER TABLE profiles ADD COLUMN generation TEXT NOT NULL DEFAULT '';
+                 UPDATE profiles SET generation=lower(hex(randomblob(16)));",
+            )
+            .map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)?;
         Ok(Self(Mutex::new(db)))
     }
 
@@ -136,6 +156,33 @@ impl ProfileStore {
             "SELECT id, project_id, config, archived FROM profiles WHERE project_id=?1 AND id=?2",
             params![project, id], read,
         ).optional().map_err(db_error)?.ok_or_else(|| "Profile not found in this project.".into())
+    }
+
+    /// Read a specialist and its private generation from the same row version.
+    /// General has no persisted specialist generation.
+    pub(crate) fn specialist_snapshot(
+        &self,
+        project: &str,
+        id: &str,
+    ) -> Result<(Profile, String), String> {
+        if id == GENERAL {
+            return Err("General has no specialist generation.".into());
+        }
+        let snapshot: (Profile, String) = self
+            .db()?
+            .query_row(
+                "SELECT id, project_id, config, archived, generation
+             FROM profiles WHERE project_id=?1 AND id=?2",
+                params![project, id],
+                |row| Ok((read(row)?, row.get(4)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or("Profile not found in this project.")?;
+        if snapshot.1.is_empty() {
+            return Err("The specialist profile generation is missing.".into());
+        }
+        Ok(snapshot)
     }
 
     pub(crate) fn has_saved_agent(&self, name: &str) -> Result<bool, String> {
@@ -172,15 +219,30 @@ impl ProfileStore {
         config: ProfileConfig,
     ) -> Result<Profile, String> {
         let encoded = serde_json::to_string(&config).map_err(db_error)?;
-        let db = self.db()?;
+        let mut db = self.db()?;
         if let Some(id) = id {
-            let count = db.execute(
-                "UPDATE profiles SET name=?1, config=?2 WHERE project_id=?3 AND id=?4 AND NOT archived",
-                params![config.name, encoded, project, id],
-            ).map_err(save_error)?;
-            if count == 0 {
-                return Err("Only an active specialist can be edited.".into());
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_error)?;
+            let previous = tx
+                .query_row(
+                    "SELECT id, project_id, config, archived FROM profiles
+                 WHERE project_id=?1 AND id=?2 AND NOT archived",
+                    params![project, id],
+                    read,
+                )
+                .optional()
+                .map_err(db_error)?
+                .ok_or("Only an active specialist can be edited.")?;
+            // Compare the parsed config, not its JSON representation. Legacy
+            // rows can omit default fields or use a different property order.
+            if previous.config != config {
+                tx.execute(
+                    "UPDATE profiles SET name=?1, config=?2, generation=?3 WHERE project_id=?4 AND id=?5",
+                    params![config.name, encoded, uuid::Uuid::new_v4().simple().to_string(), project, id],
+                ).map_err(save_error)?;
             }
+            tx.commit().map_err(db_error)?;
             Ok(Profile {
                 id: id.into(),
                 project_id: project.into(),
@@ -190,8 +252,14 @@ impl ProfileStore {
         } else {
             let id = format!("prof-{}", uuid::Uuid::new_v4());
             db.execute(
-                "INSERT INTO profiles(id,project_id,name,config) VALUES(?,?,?,?)",
-                params![id, project, config.name, encoded],
+                "INSERT INTO profiles(id,project_id,name,config,generation) VALUES(?,?,?,?,?)",
+                params![
+                    id,
+                    project,
+                    config.name,
+                    encoded,
+                    uuid::Uuid::new_v4().simple().to_string()
+                ],
             )
             .map_err(save_error)?;
             Ok(Profile {
@@ -468,6 +536,9 @@ impl Controller {
             .get(id)
             .map_err(db_error)?
             .ok_or("Chat session not found.")?;
+        if session.is_auto_review() {
+            return Err(crate::sessions::AUTO_REVIEW_READ_ONLY.into());
+        }
         let profile = self.active_profile(&session.project, profile_id)?;
         let agent = self.profile_agent(&profile)?;
         if session.profile_id != profile_id {
@@ -554,6 +625,64 @@ impl Controller {
             return Err("This profile is archived. Select an active profile.".into());
         }
         Ok(profile)
+    }
+
+    pub(crate) fn archive_profile(&self, project: &str, id: &str) -> Result<Profile, String> {
+        self.agents
+            .with_definition_bindings(|| self.profiles.archive(project, id))
+    }
+
+    /// Resolve the exact reviewer without fallback to the orchestrator or a
+    /// synthetic agent. Call under the definition binding lock to fence a write.
+    pub(crate) fn auto_review_identity(
+        &self,
+        project: &str,
+        id: &str,
+    ) -> Result<(Profile, crate::agents::AgentDefinition, String), String> {
+        use sha2::{Digest, Sha256};
+
+        let unavailable = "Select an active specialist with a named agent in this project.";
+        let (profile, profile_generation) = self.profiles.specialist_snapshot(project, id)?;
+        let name = profile.config.agent.as_deref().ok_or(unavailable)?;
+        if profile.archived || name == self.agents.global()?.name {
+            return Err(unavailable.into());
+        }
+        let resolved = self.agents.resolve(name, project)?.ok_or(unavailable)?;
+        let stored = self
+            .agents
+            .exact_named(name, &resolved.scope)?
+            .filter(|stored| stored.definition == resolved)
+            .ok_or(unavailable)?;
+        let mut identity = serde_json::to_value((
+            &profile,
+            &profile_generation,
+            &stored.definition,
+            &stored.generation,
+        ))
+        .map_err(db_error)?;
+        identity.sort_all_objects();
+        let mut hash = Sha256::new();
+        hash.update(b"entropy:auto-review-binding:v2\0");
+        hash.update(serde_json::to_vec(&identity).map_err(db_error)?);
+        let binding = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok((profile, stored.definition, binding))
+    }
+
+    /// Recheck the exact administrator-approved binding. Do not hold the
+    /// definition binding lock across inference; take it again at verdict apply.
+    pub(crate) fn bound_auto_review_identity(
+        &self,
+        project: &str,
+        settings: &crate::sandbox::ProjectSettings,
+    ) -> Result<(Profile, crate::agents::AgentDefinition, String), String> {
+        let stale = "Select the automatic reviewer again to approve its current configuration.";
+        let id = settings.auto_review_profile.as_deref().ok_or(stale)?;
+        let binding = settings.auto_review_binding.as_deref().ok_or(stale)?;
+        let identity = self.auto_review_identity(project, id)?;
+        if binding != identity.2 {
+            return Err(stale.into());
+        }
+        Ok(identity)
     }
 
     pub(crate) fn profile_agent(
@@ -675,5 +804,185 @@ impl Controller {
             .list(project)?
             .into_iter()
             .find(|p| !p.archived && p.config.name.eq_ignore_ascii_case(name)))
+    }
+}
+
+#[cfg(test)]
+mod auto_review_identity_tests {
+    use super::*;
+    use crate::agents::{AgentDefinition, AgentScope};
+    use crate::sandbox::ProjectSettings;
+
+    #[test]
+    fn a_reviewer_requires_the_admin_binding_and_exact_agent_generation() {
+        let dir = Controller::scratch("review-identity");
+        let c = Controller::open_fixture(&dir, 1).unwrap();
+        let project = c.board.create_project("Review").unwrap().id;
+        let agent = AgentDefinition {
+            name: "reviewer".into(),
+            soul_md: String::new(),
+            system_prompt: "Review the candidate.".into(),
+            model: String::new(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: Vec::new(),
+            scope: AgentScope::Project(project.clone()),
+        };
+        c.agents.upsert(&agent).unwrap();
+        let profile = c
+            .save_profile(
+                &project,
+                None,
+                ProfileConfig {
+                    name: "Reviewer".into(),
+                    agent: Some(agent.name.clone()),
+                    ..ProfileConfig::default()
+                },
+            )
+            .unwrap();
+        let mut settings = ProjectSettings {
+            auto_review_profile: Some(profile.id.clone()),
+            ..ProjectSettings::default()
+        };
+        assert!(c.bound_auto_review_identity(&project, &settings).is_err());
+        settings.auto_review_binding =
+            Some(c.auto_review_identity(&project, &profile.id).unwrap().2);
+        assert!(c.bound_auto_review_identity(&project, &settings).is_ok());
+
+        c.agents.remove(&agent.name, agent.scope.clone()).unwrap();
+        c.agents.upsert(&agent).unwrap();
+        assert!(c.bound_auto_review_identity(&project, &settings).is_err());
+        settings.auto_review_binding =
+            Some(c.auto_review_identity(&project, &profile.id).unwrap().2);
+        assert!(c.bound_auto_review_identity(&project, &settings).is_ok());
+
+        c.save_profile(
+            &project,
+            Some(&profile.id),
+            ProfileConfig {
+                description: "Edited after approval.".into(),
+                ..profile.config
+            },
+        )
+        .unwrap();
+        assert!(c.bound_auto_review_identity(&project, &settings).is_err());
+    }
+
+    #[test]
+    fn restored_profile_cannot_reuse_an_earlier_reviewer_approval() {
+        let dir = Controller::scratch("review-profile-generation");
+        let c = Controller::open_fixture(&dir, 1).unwrap();
+        let project = c.board.create_project("Review").unwrap().id;
+        let agent = AgentDefinition {
+            name: "generation-reviewer".into(),
+            soul_md: String::new(),
+            system_prompt: "Review the candidate.".into(),
+            model: String::new(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: Vec::new(),
+            scope: AgentScope::Project(project.clone()),
+        };
+        c.agents.upsert(&agent).unwrap();
+        let config = ProfileConfig {
+            name: "Reviewer".into(),
+            agent: Some(agent.name),
+            ..Default::default()
+        };
+        let profile = c.save_profile(&project, None, config.clone()).unwrap();
+        let other = c
+            .save_profile(
+                &project,
+                None,
+                ProfileConfig {
+                    name: "Unrelated".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let approved = c.auto_review_identity(&project, &profile.id).unwrap().2;
+        let mut settings = ProjectSettings {
+            auto_review_profile: Some(profile.id.clone()),
+            auto_review_binding: Some(approved),
+            ..Default::default()
+        };
+        c.save_profile(&project, Some(&profile.id), config.clone())
+            .unwrap();
+        c.save_profile(
+            &project,
+            Some(&other.id),
+            ProfileConfig {
+                description: "Edit an unrelated specialist.".into(),
+                ..other.config
+            },
+        )
+        .unwrap();
+        assert!(c.bound_auto_review_identity(&project, &settings).is_ok());
+        c.save_profile(
+            &project,
+            Some(&profile.id),
+            ProfileConfig {
+                description: "A different description.".into(),
+                ..config.clone()
+            },
+        )
+        .unwrap();
+        assert!(c.bound_auto_review_identity(&project, &settings).is_err());
+        c.save_profile(&project, Some(&profile.id), config).unwrap();
+        drop(c);
+
+        let c = Controller::open_fixture(&dir, 1).unwrap();
+        assert!(
+            c.bound_auto_review_identity(&project, &settings).is_err(),
+            "restoring the old config must not restore the old reviewer approval"
+        );
+        settings.auto_review_binding =
+            Some(c.auto_review_identity(&project, &profile.id).unwrap().2);
+        assert!(c.bound_auto_review_identity(&project, &settings).is_ok());
+    }
+
+    #[test]
+    fn legacy_specialist_generation_survives_normalized_no_op_and_reopen() {
+        let dir = Controller::scratch("legacy-profile-generation");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE profiles (
+                 id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+                 name TEXT NOT NULL COLLATE NOCASE, config TEXT NOT NULL,
+                 archived INTEGER NOT NULL DEFAULT 0, UNIQUE(project_id, name)
+             );
+             INSERT INTO profiles(id,project_id,name,config)
+             VALUES('prof-a','project','Reviewer','{ \"name\": \"Reviewer\" }'),
+                   ('prof-b','project','Other','{\"name\":\"Other\"}');",
+        )
+        .unwrap();
+        drop(db);
+        let store = ProfileStore::open(&path).unwrap();
+        let (profile, before) = store.specialist_snapshot("project", "prof-a").unwrap();
+        assert!(!before.is_empty());
+        assert!(store.specialist_snapshot("project", GENERAL).is_err());
+        assert!(serde_json::to_value(&profile)
+            .unwrap()
+            .get("generation")
+            .is_none());
+        let name_conflict = ProfileConfig {
+            name: "Other".into(),
+            ..profile.config.clone()
+        };
+        assert!(store
+            .save("project", Some("prof-a"), name_conflict)
+            .is_err());
+        store
+            .save("project", Some("prof-a"), profile.config)
+            .unwrap();
+        drop(store);
+        let store = ProfileStore::open(&path).unwrap();
+        let (profile, after) = store.specialist_snapshot("project", "prof-a").unwrap();
+        assert_eq!(profile.config.name, "Reviewer");
+        assert_eq!(after, before);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

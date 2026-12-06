@@ -29,6 +29,7 @@ use std::io::{self, Cursor, Read};
 use std::sync::{mpsc, Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
+use url::{Host, Url};
 
 /// One model turn: answer text, reasoning, and the tools it asked to call.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -140,6 +141,10 @@ fn request_status_error(
     messages: &[ModelMessage],
 ) -> ChatModelError {
     let status = response.status().as_u16();
+    if io.response_limit.is_some() {
+        // Autonomous inference never reads or propagates an error body.
+        return ChatModelError::Http(format!("HTTP {status}"));
+    }
     let retry_after = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
@@ -189,27 +194,40 @@ struct RequestIo<'a> {
     client: reqwest::Client,
     cancellation: Option<&'a crate::subagents::Cancellation>,
     partial_usage: std::cell::RefCell<Option<UsageSample>>,
+    response_limit: Option<usize>,
+    unexpected_output: std::cell::Cell<bool>,
 }
 
 impl<'a> RequestIo<'a> {
     fn new(
         cancellation: Option<&'a crate::subagents::Cancellation>,
     ) -> Result<Self, ChatModelError> {
+        Self::build(cancellation, Self::provider_client(), None)
+    }
+
+    fn provider_client() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(900))
+            .redirect(reqwest::redirect::Policy::none())
+    }
+
+    fn build(
+        cancellation: Option<&'a crate::subagents::Cancellation>,
+        client: reqwest::ClientBuilder,
+        response_limit: Option<usize>,
+    ) -> Result<Self, ChatModelError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| ChatModelError::Http(err.to_string()))?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(900))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(transport_error)?;
         Ok(Self {
             runtime,
-            client,
+            client: client.build().map_err(transport_error)?,
             cancellation,
             partial_usage: Default::default(),
+            response_limit,
+            unexpected_output: Default::default(),
         })
     }
 
@@ -239,6 +257,29 @@ impl<'a> RequestIo<'a> {
         })
     }
 
+    fn text(&self, mut response: reqwest::Response) -> Result<String, ChatModelError> {
+        let Some(limit) = self.response_limit else {
+            return self.run(|| response.text());
+        };
+        let mut raw = Vec::new();
+        while let Some(chunk) = self.run(|| response.chunk())? {
+            if chunk.len() > limit - raw.len() {
+                return Err(ChatModelError::Decode(
+                    "Provider response is too large.".into(),
+                ));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        String::from_utf8(raw)
+            .map_err(|_| ChatModelError::Decode("Provider response is not UTF-8.".into()))
+    }
+
+    fn reject_output_if(&self, condition: bool) {
+        if condition && self.response_limit.is_some() {
+            self.unexpected_output.set(true);
+        }
+    }
+
     fn sse(
         &self,
         response: reqwest::Response,
@@ -248,6 +289,7 @@ impl<'a> RequestIo<'a> {
             io: &'a RequestIo<'b>,
             response: reqwest::Response,
             pending: Cursor<Vec<u8>>,
+            remaining: usize,
         }
         impl Read for ResponseRead<'_, '_> {
             fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -263,6 +305,10 @@ impl<'a> RequestIo<'a> {
                     else {
                         return Ok(0);
                     };
+                    self.remaining = self
+                        .remaining
+                        .checked_sub(chunk.len())
+                        .ok_or_else(|| io::Error::other("Provider response is too large."))?;
                     self.pending = Cursor::new(chunk.to_vec());
                 }
             }
@@ -272,6 +318,7 @@ impl<'a> RequestIo<'a> {
                 io: self,
                 response,
                 pending: Cursor::default(),
+                remaining: self.response_limit.unwrap_or(usize::MAX),
             }),
             on_data,
         )
@@ -284,6 +331,111 @@ impl<'a> RequestIo<'a> {
         {
             self.partial_usage.replace(Some(sample.clone()));
         }
+    }
+}
+
+/// A single bounded text-only model request with no callbacks or follow-up.
+pub(crate) struct ModelOnlyTurn(RequestIo<'static>);
+
+#[derive(Debug)]
+pub(crate) struct ModelOnlyRequestError;
+
+pub(crate) struct ModelOnlyReply {
+    pub(crate) text: Option<String>,
+    pub(crate) sample: UsageSample,
+    pub(crate) metrics: crate::agent::InferenceMeasurements,
+}
+
+pub(crate) enum ModelOnlyTargetError {
+    HostedDenied,
+    OfflineEndpoint,
+    InvalidEndpoint,
+    InvalidModel,
+}
+
+pub(crate) fn validate_model_only_target(
+    provider: &ProviderConfig,
+    offline: bool,
+    local_only: bool,
+) -> Result<(), ModelOnlyTargetError> {
+    use ModelOnlyTargetError::*;
+    if (offline || local_only) && provider.kind != ProviderKind::Local {
+        return Err(HostedDenied);
+    }
+    let endpoint = provider
+        .endpoint
+        .as_deref()
+        .and_then(|endpoint| Url::parse(endpoint).ok())
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+        .ok_or(InvalidEndpoint)?;
+    let loopback = match endpoint.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if offline && !loopback {
+        return Err(OfflineEndpoint);
+    }
+    if provider.model.trim().is_empty()
+        || provider.model.starts_with("capability:")
+        || provider.model.contains(char::is_control)
+        || (provider.auth.oauth_preset() == Some("codex") && provider.model == "codex-auto-review")
+    {
+        return Err(InvalidModel);
+    }
+    Ok(())
+}
+
+impl ModelOnlyTurn {
+    pub(crate) fn new(no_proxy: bool) -> Result<Self, ModelOnlyRequestError> {
+        let mut client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(45))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+        if no_proxy {
+            client = client.no_proxy();
+        }
+        RequestIo::build(None, client, Some(256 * 1024))
+            .map(Self)
+            .map_err(|_| ModelOnlyRequestError)
+    }
+
+    /// Return usage but no text for a reply containing unrequested tools or
+    /// a non-text stop. Never expose the unrequested calls to the caller.
+    pub(crate) fn run(
+        self,
+        provider: &ProviderConfig,
+        secret: Option<&str>,
+        system: &str,
+        data: String,
+    ) -> Result<ModelOnlyReply, ModelOnlyRequestError> {
+        let messages = [
+            ModelMessage::System(system.into()),
+            ModelMessage::User(data),
+        ];
+        let turn = converse_with(&self.0, provider, secret, &messages, &[], &mut |_| {})
+            .map_err(|_| ModelOnlyRequestError)?;
+        let text_only = !self.0.unexpected_output.get() && turn.tool_calls.is_empty();
+        let mut sample = UsageSample::default();
+        accumulate(&mut sample, &turn.sample, provider.protocol, true);
+        Ok(ModelOnlyReply {
+            text: text_only.then_some(turn.text),
+            sample,
+            metrics: crate::agent::InferenceMeasurements {
+                requests: 1,
+                reasoning_tokens: turn.reasoning_tokens,
+                ttft_ms: turn.ttft_ms,
+                ..Default::default()
+            },
+        })
     }
 }
 
@@ -384,6 +536,8 @@ fn converse_with(
         ChatModelError::Decode(_) => ChatModelError::Decode("Invalid provider response.".into()),
         other => other,
     })?;
+    // A scrubbed answer is not the exact verdict for a model-only request.
+    io.reject_output_if(turn.text.contains(secret));
     let scrub = |text: &mut String| *text = text.replace(secret, "[redacted]");
     scrub(&mut turn.text);
     scrub(&mut turn.thinking);
@@ -455,7 +609,7 @@ fn openai(
     let mut body = json!({
         "model": provider.model,
         "messages": openai_messages(messages),
-        "max_tokens": 4096,
+        "max_tokens": if io.response_limit.is_some() { 2048 } else { 4096 },
         "stream": true,
         "stream_options": {"include_usage": true},
     });
@@ -518,6 +672,7 @@ fn openai(
         let mut complete = false;
         let end = io.sse(response, |event, data| {
             let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                io.reject_output_if(true);
                 return;
             };
             if event == Some("error") || chunk["error"].is_object() {
@@ -525,10 +680,16 @@ fn openai(
                 return;
             }
             let choice = &chunk["choices"][0];
+            io.reject_output_if(
+                choice["finish_reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason != "stop"),
+            );
             complete |= choice["finish_reason"]
                 .as_str()
                 .is_some_and(|reason| !reason.is_empty());
             let delta = &choice["delta"];
+            io.reject_output_if(openai_non_text(delta));
             for key in ["reasoning_content", "reasoning"] {
                 if let Some(text) = delta[key].as_str() {
                     acc.reasoning(text);
@@ -569,10 +730,17 @@ fn openai(
         }
         check_stream(end, complete, first.elapsed.get().is_some())?;
     } else {
-        let raw = io.run(|| response.text())?;
+        let raw = io.text(response)?;
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
-        let message = &parsed["choices"][0]["message"];
+        let choice = &parsed["choices"][0];
+        let message = &choice["message"];
+        io.reject_output_if(
+            openai_non_text(message)
+                || choice["finish_reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason != "stop"),
+        );
         for key in ["reasoning_content", "reasoning"] {
             if let Some(text) = message[key].as_str() {
                 acc.reasoning(text);
@@ -628,6 +796,13 @@ fn openai(
     })
 }
 
+fn openai_non_text(message: &Value) -> bool {
+    !message["function_call"].is_null()
+        || !message["refusal"].is_null()
+        || (!message["tool_calls"].is_null()
+            && !message["tool_calls"].as_array().is_some_and(Vec::is_empty))
+}
+
 fn codex(
     io: &RequestIo<'_>,
     provider: &ProviderConfig,
@@ -669,10 +844,14 @@ fn codex(
     let tools: Vec<Value> = tools.iter().map(|tool| json!({
         "type":"function","name":tool["name"],"description":tool["description"],"parameters":tool["input_schema"],
     })).collect();
-    let body = json!({
+    let mut body = json!({
         "model":provider.model,"instructions":system_text(messages),"input":input,
         "tools":tools,"tool_choice":"auto","parallel_tool_calls":true,"store":false,"stream":true,
     });
+    if io.response_limit.is_some() {
+        body["tool_choice"] = json!("none");
+        body["parallel_tool_calls"] = json!(false);
+    }
     let start = Instant::now();
     let mut request = io.client.post(join_url(endpoint, "responses"));
     if let Some(secret) = secret {
@@ -695,6 +874,7 @@ fn codex(
     let mut failed = false;
     let end = io.sse(response, |_, data| {
         let Ok(event) = serde_json::from_str::<Value>(data) else {
+            io.reject_output_if(true);
             return;
         };
         match event["type"].as_str() {
@@ -704,9 +884,13 @@ fn codex(
             Some("response.reasoning_summary_text.delta") => {
                 acc.reasoning(event["delta"].as_str().unwrap_or_default())
             }
-            Some("response.output_item.done") => {
+            Some("response.output_item.added" | "response.output_item.done") => {
                 let item = &event["item"];
-                if item["type"] == "function_call" {
+                io.reject_output_if(!matches!(
+                    item["type"].as_str(),
+                    Some("message" | "reasoning")
+                ));
+                if event["type"] == "response.output_item.done" && item["type"] == "function_call" {
                     first.mark();
                     calls.push(ToolCall {
                         id: item["call_id"].as_str().unwrap_or_default().into(),
@@ -716,6 +900,12 @@ fn codex(
                 }
             }
             Some("response.completed") => {
+                for item in event["response"]["output"].as_array().into_iter().flatten() {
+                    io.reject_output_if(!matches!(
+                        item["type"].as_str(),
+                        Some("message" | "reasoning")
+                    ));
+                }
                 let usage = &event["response"]["usage"];
                 reported.observe(
                     &usage["input_tokens"],
@@ -729,6 +919,7 @@ fn codex(
                     .unwrap_or(0);
                 complete = true;
             }
+            Some("response.refusal.delta" | "response.refusal.done") => io.reject_output_if(true),
             Some("response.failed" | "response.incomplete" | "error") => failed = true,
             _ => {}
         }
@@ -740,6 +931,7 @@ fn codex(
         ));
     }
     check_stream(end, complete, first.elapsed.get().is_some())?;
+    io.reject_output_if(!complete);
     sample.latency_ms = start.elapsed().as_millis().max(1) as u64;
     let completion = acc.finish(sample);
     Ok(Turn {
@@ -818,7 +1010,7 @@ fn anthropic(
         "model": provider.model,
         "system": system_text(messages),
         "messages": anthropic_messages(messages),
-        "max_tokens": 4096,
+        "max_tokens": if io.response_limit.is_some() { 2048 } else { 4096 },
         "stream": true,
     });
     if !tools.is_empty() {
@@ -851,6 +1043,7 @@ fn anthropic(
         let mut complete = false;
         let end = io.sse(response, |name, data| {
             let Ok(event) = serde_json::from_str::<Value>(data) else {
+                io.reject_output_if(true);
                 return;
             };
             let index = event["index"].as_u64().unwrap_or(0);
@@ -876,6 +1069,7 @@ fn anthropic(
                 }
                 Some("content_block_start") => {
                     let block = &event["content_block"];
+                    io.reject_output_if(anthropic_non_text(block));
                     if block["type"] == "tool_use" {
                         first.mark();
                         calls.insert(
@@ -920,6 +1114,7 @@ fn anthropic(
                     }
                 }
                 Some("message_delta") => {
+                    io.reject_output_if(anthropic_non_stop(&event["delta"]));
                     if let Some(output) = event["usage"]["output_tokens"].as_u64() {
                         sample.output_tokens = output;
                         reported.output = true;
@@ -939,15 +1134,17 @@ fn anthropic(
         }
         check_stream(end, complete, first.elapsed.get().is_some())?;
     } else {
-        let raw = io.run(|| response.text())?;
+        let raw = io.text(response)?;
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
+        io.reject_output_if(anthropic_non_stop(&parsed));
         for (index, block) in parsed["content"]
             .as_array()
             .into_iter()
             .flatten()
             .enumerate()
         {
+            io.reject_output_if(anthropic_non_text(block));
             match block["type"].as_str() {
                 Some("thinking") => acc.reasoning(block["thinking"].as_str().unwrap_or("")),
                 Some("text") => acc.content(block["text"].as_str().unwrap_or("")),
@@ -999,6 +1196,19 @@ fn anthropic(
         ttft_ms: first.elapsed.get(),
         reported,
     })
+}
+
+fn anthropic_non_text(block: &Value) -> bool {
+    !matches!(
+        block["type"].as_str(),
+        Some("text" | "thinking" | "redacted_thinking")
+    )
+}
+
+fn anthropic_non_stop(message: &Value) -> bool {
+    message["stop_reason"]
+        .as_str()
+        .is_some_and(|reason| !matches!(reason, "end_turn" | "stop_sequence"))
 }
 
 // ---------------------------------------------------------------- Gemini --
@@ -1062,7 +1272,7 @@ fn gemini(
     let mut body = json!({
         "contents": contents,
         "systemInstruction": {"parts": [{"text": system_text(messages)}]},
-        "generationConfig": {"maxOutputTokens": 4096},
+        "generationConfig": {"maxOutputTokens": if io.response_limit.is_some() { 2048 } else { 4096 }},
     });
     if !tools.is_empty() {
         body["tools"] = json!([{"functionDeclarations": tools
@@ -1084,10 +1294,15 @@ fn gemini(
     if !response.status().is_success() {
         return Err(request_status_error(io, response, secret, messages));
     }
-    let raw = io.run(|| response.text())?;
+    let raw = io.text(response)?;
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
     let parsed = oauth::gemini_response(provider, &parsed);
+    io.reject_output_if(
+        parsed["candidates"][0]["finishReason"]
+            .as_str()
+            .is_some_and(|reason| reason != "STOP"),
+    );
     let mut acc = Accumulator::new(sink);
     let mut tool_calls = Vec::new();
     for part in parsed["candidates"][0]["content"]["parts"]
@@ -1095,6 +1310,7 @@ fn gemini(
         .into_iter()
         .flatten()
     {
+        io.reject_output_if(!part["text"].is_string() || part.get("functionCall").is_some());
         if let Some(call) = part.get("functionCall") {
             tool_calls.push(ToolCall {
                 id: format!("gemini-call-{}", uuid::Uuid::new_v4()),
@@ -1202,6 +1418,7 @@ pub struct ProviderAdapter {
     initial_route: InferenceRoute,
     active: Mutex<ActiveTarget>,
     fallback: Option<Failover>,
+    fixed_target: Option<FixedTarget>,
     tools: Vec<Value>,
     events: Option<Mutex<mpsc::Sender<ChatEvent>>>,
     observer: Option<Arc<dyn Fn(ChatEvent) + Send + Sync>>,
@@ -1224,6 +1441,11 @@ pub(crate) struct Failover {
     pub providers: Arc<ProviderStore>,
     pub gate: Arc<ConcurrencyGate>,
     pub local_only: bool,
+}
+
+struct FixedTarget {
+    gate: Arc<ConcurrencyGate>,
+    no_proxy: bool,
 }
 
 fn label(provider: &ProviderConfig) -> String {
@@ -1283,6 +1505,7 @@ impl ProviderAdapter {
                 usage,
             }),
             fallback: None,
+            fixed_target: None,
             tools,
             events: events.map(Mutex::new),
             record: Arc::new(Mutex::new(AdapterRecord {
@@ -1311,6 +1534,25 @@ impl ProviderAdapter {
             .collect();
         active.permit = permit.into();
         self.fallback = Some(failover);
+        self.fixed_target = None;
+        self
+    }
+
+    /// Keep the admitted target and credential for this automatic worker phase.
+    /// Reacquire the same provider after a tool yields its slot; do not reload
+    /// credentials, retry transport, or switch to a mutable alternate target.
+    pub(crate) fn with_fixed_target(
+        mut self,
+        permit: OwnedPermit,
+        gate: Arc<ConcurrencyGate>,
+        no_proxy: bool,
+    ) -> Self {
+        let active = self.active.get_mut().expect("new adapter");
+        active.remaining.clear();
+        active.permit = Some(permit);
+        self.fallback = None;
+        self.fixed_target = Some(FixedTarget { gate, no_proxy });
+        self.transport_retries = false;
         self
     }
 
@@ -1472,14 +1714,17 @@ impl ModelAdapter for ProviderAdapter {
             .active
             .lock()
             .map_err(|err| AgentError::Tool(err.to_string()))?;
-        if let Some(failover) = self.fallback.as_ref().filter(|_| active.permit.is_none()) {
+        let gate = self
+            .fixed_target
+            .as_ref()
+            .map(|fixed| &fixed.gate)
+            .or_else(|| self.fallback.as_ref().map(|failover| &failover.gate));
+        if let Some(gate) = gate.filter(|_| active.permit.is_none()) {
             let deadline = Instant::now() + Duration::from_secs(45);
             loop {
                 self.check_cancelled()?;
                 let wait = deadline.saturating_duration_since(Instant::now());
-                match failover
-                    .gate
-                    .acquire_owned(&active.provider.id, wait.min(Duration::from_millis(100)))
+                match gate.acquire_owned(&active.provider.id, wait.min(Duration::from_millis(100)))
                 {
                     Ok(permit) => {
                         active.permit = Some(permit);
@@ -1491,8 +1736,17 @@ impl ModelAdapter for ProviderAdapter {
             }
         }
         let mut retries = 0;
-        let io = RequestIo::new(self.cancellation.as_ref())
-            .map_err(|err| AgentError::Tool(err.to_string()))?;
+        let io = match &self.fixed_target {
+            Some(fixed) => {
+                let mut client = RequestIo::provider_client().retry(reqwest::retry::never());
+                if fixed.no_proxy {
+                    client = client.no_proxy();
+                }
+                RequestIo::build(self.cancellation.as_ref(), client, None)
+            }
+            None => RequestIo::new(self.cancellation.as_ref()),
+        }
+        .map_err(|err| AgentError::Tool(err.to_string()))?;
         let turn = loop {
             self.check_cancelled()?;
             if active.provider.auth.oauth_preset().is_some() {

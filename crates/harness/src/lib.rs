@@ -11,6 +11,8 @@ pub mod agents;
 pub mod assembler;
 pub mod attribution;
 pub mod auth;
+pub(crate) mod auto_review;
+pub(crate) mod auto_triage;
 mod best_of;
 pub mod board;
 mod board_tools;

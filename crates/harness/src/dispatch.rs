@@ -2,18 +2,39 @@
 //! free capacity make a card eligible. Highest priority wins, oldest Ready
 //! card wins a tie, and one attempt is reserved atomically per dispatch.
 
+use crate::board::review::{automation::Admission, rework::Snapshot};
+use crate::board::run_binding::Pending;
 use crate::board::{Attempt, Board, BoardError, Card, CardStatus};
+use crate::card_run_lifecycle::split_base::SplitBase;
 use crate::lifecycle::Lifecycle;
+use crate::sandbox::ProjectSettings;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::sync::Arc;
 use uuid::Uuid;
+
+pub(crate) const AUTONOMOUS_ATTEMPT_EVENT: &str = "attempt.autonomous_dispatched";
+
+enum CardRunOrigin<'a> {
+    Assembly,
+    Manual {
+        unattended: bool,
+    },
+    Autonomous {
+        settings: &'a ProjectSettings,
+        binding: &'a Pending,
+        continuation: Option<(&'a str, &'a str)>,
+        rework: Option<(&'a Admission, &'a Snapshot, &'a crate::sessions::Session)>,
+        split_base: Option<&'a SplitBase>,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitReason {
     NotReady(CardStatus),
     UnfinishedDependencies(Vec<String>),
     AlreadyRunning,
+    AutonomousDispatch,
     CapacityFull { active: usize, capacity: usize },
 }
 
@@ -45,6 +66,14 @@ impl Dispatcher {
     /// Promote eligible Todo cards, then preview decisions. A planned
     /// reservation is not a claim until it is written to the board.
     pub fn plan(&self, project_id: &str) -> Result<Vec<Decision>, BoardError> {
+        self.plan_for(project_id, None)
+    }
+
+    pub(crate) fn plan_for(
+        &self,
+        project_id: &str,
+        manual_target: Option<&str>,
+    ) -> Result<Vec<Decision>, BoardError> {
         self.board.promote_ready(project_id)?;
         let cards = self.board.cards(project_id)?;
         let active = self.board.active_dispatch_slots(project_id)?;
@@ -92,6 +121,17 @@ impl Dispatcher {
                 });
                 continue;
             }
+            if manual_target != Some(card.id.as_str())
+                && self
+                    .board
+                    .awaits_autonomous_dispatch(project_id, &card.id)?
+            {
+                decisions.push(Decision::Waiting {
+                    card_id: card.id.clone(),
+                    reason: WaitReason::AutonomousDispatch,
+                });
+                continue;
+            }
             if self.board.best_of_active(&card.id)?
                 || self
                     .board
@@ -135,7 +175,7 @@ impl Dispatcher {
             } = decision
             {
                 if let Some(attempt) =
-                    self.claim_in(project_id, &card_id, &attempt_id, None, false, None, false)?
+                    self.claim_in(project_id, &card_id, &attempt_id, None, false, None, None)?
                 {
                     attempts.push(attempt);
                 }
@@ -163,7 +203,7 @@ impl Dispatcher {
             Some(lifecycle),
             false,
             None,
-            false,
+            None,
         )
     }
 
@@ -174,6 +214,7 @@ impl Dispatcher {
         attempt_id: &str,
         lifecycle: &Lifecycle,
         model_phase: Option<&str>,
+        unattended: bool,
     ) -> Result<Option<Attempt>, BoardError> {
         self.claim_in(
             project_id,
@@ -182,7 +223,81 @@ impl Dispatcher {
             Some(lifecycle),
             false,
             model_phase,
-            true,
+            Some(CardRunOrigin::Manual { unattended }),
+        )
+    }
+
+    pub(crate) fn claim_assembly(
+        &self,
+        project_id: &str,
+        card_id: &str,
+        attempt_id: &str,
+        lifecycle: &Lifecycle,
+    ) -> Result<Option<Attempt>, BoardError> {
+        self.claim_in(
+            project_id,
+            card_id,
+            attempt_id,
+            Some(lifecycle),
+            false,
+            None,
+            Some(CardRunOrigin::Assembly),
+        )
+    }
+
+    pub(crate) fn claim_autonomous_card_run(
+        &self,
+        project_id: &str,
+        card_id: &str,
+        attempt_id: &str,
+        lifecycle: &Lifecycle,
+        model_phase: Option<&str>,
+        settings: &ProjectSettings,
+        binding: &Pending,
+        continuation: Option<(&str, &str)>,
+        split_base: Option<&SplitBase>,
+    ) -> Result<Option<Attempt>, BoardError> {
+        self.claim_in(
+            project_id,
+            card_id,
+            attempt_id,
+            Some(lifecycle),
+            false,
+            model_phase,
+            Some(CardRunOrigin::Autonomous {
+                settings,
+                binding,
+                continuation,
+                rework: None,
+                split_base,
+            }),
+        )
+    }
+
+    pub(crate) fn claim_review_rework(
+        &self,
+        attempt_id: &str,
+        lifecycle: &Lifecycle,
+        admission: &Admission,
+        snapshot: &Snapshot,
+        reviewer: &crate::sessions::Session,
+        settings: &ProjectSettings,
+        binding: &Pending,
+    ) -> Result<Option<Attempt>, BoardError> {
+        self.claim_in(
+            &admission.project_id,
+            &admission.card_id,
+            attempt_id,
+            Some(lifecycle),
+            false,
+            None,
+            Some(CardRunOrigin::Autonomous {
+                settings,
+                binding,
+                continuation: None,
+                rework: Some((admission, snapshot, reviewer)),
+                split_base: None,
+            }),
         )
     }
 
@@ -200,7 +315,7 @@ impl Dispatcher {
             Some(lifecycle),
             true,
             None,
-            false,
+            None,
         )
     }
 
@@ -212,7 +327,7 @@ impl Dispatcher {
         lifecycle: Option<&Lifecycle>,
         best_of: bool,
         model_phase: Option<&str>,
-        card_run: bool,
+        run: Option<CardRunOrigin<'_>>,
     ) -> Result<Option<Attempt>, BoardError> {
         let db_error = |e: rusqlite::Error| BoardError::Io(format!("claim attempt: {e}"));
         let mut conn = self.board.conn_for_events()?;
@@ -221,6 +336,80 @@ impl Dispatcher {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
+        let rework = match run {
+            Some(CardRunOrigin::Autonomous { rework, .. }) => rework,
+            _ => None,
+        };
+        let assembly = matches!(run, Some(CardRunOrigin::Assembly));
+        if !best_of
+            && matches!(run, None | Some(CardRunOrigin::Manual { unattended: true }))
+            && Board::awaits_autonomous_dispatch_in(&tx, project_id, card_id)?
+        {
+            return Ok(None);
+        }
+        let autonomous = if let Some(CardRunOrigin::Autonomous {
+            settings,
+            binding,
+            continuation,
+            split_base,
+            ..
+        }) = run
+        {
+            if !Board::autonomous_admission_in(&tx, project_id, card_id, settings)?
+                || Board::auto_review_policy_stamp_in(&tx, project_id)? != binding.work_policy_stamp
+                || settings.auto_review_profile.as_deref() != Some(&binding.reviewer.profile_id)
+                || settings.auto_review_binding.as_deref() != Some(&binding.reviewer.fingerprint)
+                || binding.implementer.profile_id == binding.reviewer.profile_id
+                || (binding.implementer.scope == binding.reviewer.scope
+                    && binding.implementer.agent_name == binding.reviewer.agent_name)
+                || model_phase.is_some() != continuation.is_some()
+            {
+                return Ok(None);
+            }
+            if rework.is_none() {
+                let prerequisites = Board::split_prerequisites_in(&tx, card_id)?;
+                if !split_base.map_or(prerequisites.is_empty(), |base| {
+                    base.matches(&prerequisites)
+                }) {
+                    return Ok(None);
+                }
+            }
+            if let Some((previous_attempt, session)) = continuation {
+                let Some(bound) = Board::autonomous_run_binding_in(&tx, previous_attempt)? else {
+                    return Ok(None);
+                };
+                if bound.project_id != project_id
+                    || bound.card_id != card_id
+                    || bound.session_id != session
+                    || bound.pending != *binding
+                    || !tx
+                        .prepare(
+                            "SELECT id FROM attempts WHERE card_id=?2 AND id=?1
+                             AND status='released' AND json_extract(payload,'$.finished_at') IS NOT NULL
+                             AND rowid=(SELECT MAX(rowid) FROM attempts WHERE card_id=?2)",
+                        )
+                        .and_then(|mut stmt| stmt.exists(params![previous_attempt, card_id]))
+                        .map_err(db_error)?
+                {
+                    return Ok(None);
+                }
+            }
+            // The first implementation can finish its plan or resume a parked
+            // phase; a new run after Review needs its own rework admission.
+            let already_reviewed = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE card_id = ?1 AND kind = 'card.review')",
+                    [card_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(db_error)?;
+            if already_reviewed && rework.is_none() {
+                return Ok(None);
+            }
+            true
+        } else {
+            false
+        };
         use crate::board::best_of as batch;
         if batch::active(&tx, card_id)? != best_of
             || (best_of && !batch::claimable(&tx, card_id, attempt_id)?)
@@ -231,10 +420,19 @@ impl Dispatcher {
         if !Board::pending_children_in(&tx, card_id)?.is_empty() {
             return Ok(None);
         }
+        if assembly
+            && !tx
+                .prepare("SELECT 1 FROM delegated_assignments WHERE parent_id = ?1")
+                .and_then(|mut stmt| stmt.exists([card_id]))
+                .map_err(db_error)?
+        {
+            return Ok(None);
+        }
         let payload: Option<String> = tx
             .query_row(
                 "SELECT payload FROM cards WHERE id = ?1 AND project_id = ?2
-                 AND ((?5 IS NULL AND (status = 'ready' OR (?3 AND status = 'running')))
+                 AND ((?6 AND status='review') OR
+                    (NOT ?6 AND ?5 IS NULL AND (status = 'ready' OR (?3 AND status = 'running')))
                    OR (status='blocked' AND EXISTS(
                      SELECT 1 FROM blocks WHERE card_id=?1 AND kind='waiting_on_model' AND reason=?5 AND active)))
                  AND NOT EXISTS (SELECT 1 FROM attempts WHERE id = ?4 OR (card_id = ?1
@@ -244,7 +442,7 @@ impl Dispatcher {
                      WHERE deps.card_id = ?1 AND (parent.id IS NULL OR parent.project_id != ?2
                             OR parent.status NOT IN ('done', 'archived'))
                  )",
-                params![card_id, project_id, best_of, attempt_id, model_phase],
+                params![card_id, project_id, best_of, attempt_id, model_phase, rework.is_some()],
                 |row| row.get(0),
             )
             .optional()
@@ -254,6 +452,22 @@ impl Dispatcher {
         };
         let mut card: Card =
             serde_json::from_str(&payload).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        if let Some(CardRunOrigin::Autonomous { binding, .. }) = run {
+            if card.owner_profile != binding.implementer.profile_id {
+                return Ok(None);
+            }
+            if let Some((admission, snapshot, reviewer)) = rework {
+                if binding.implementer != admission.implementer
+                    || binding.reviewer != admission.reviewer
+                    || binding.work_policy_stamp != admission.work_policy_stamp
+                    || !crate::board::review::rework::consume_in(
+                        &tx, admission, snapshot, reviewer, attempt_id,
+                    )?
+                {
+                    return Ok(None);
+                }
+            }
+        }
         card.status = CardStatus::Running;
         let attempt = Attempt {
             id: attempt_id.to_string(),
@@ -279,8 +493,28 @@ impl Dispatcher {
             params![attempt_id, card_id, attempt_payload],
         )
         .map_err(db_error)?;
-        if card_run {
+        let tracked_run = run.is_some() && !assembly;
+        if tracked_run {
             crate::card_run_lifecycle::start_in(&tx, attempt_id)?;
+        }
+        if let Some(CardRunOrigin::Autonomous {
+            binding,
+            continuation,
+            rework,
+            ..
+        }) = run
+        {
+            Board::store_autonomous_run_binding_in(
+                &tx,
+                attempt_id,
+                project_id,
+                card_id,
+                binding,
+                continuation.map(|(previous, _)| previous),
+            )?;
+            if rework.is_none() {
+                Board::record_split_integration_in(&tx, card_id, true)?;
+            }
         }
         tx.execute(
             "UPDATE cards SET status = 'running', payload = ?1 WHERE id = ?2",
@@ -290,7 +524,10 @@ impl Dispatcher {
         for (kind, detail) in [
             ("attempt.reserved", attempt_id),
             ("card.dispatched", "running"),
-        ] {
+        ]
+        .into_iter()
+        .chain(autonomous.then_some((AUTONOMOUS_ATTEMPT_EVENT, attempt_id)))
+        {
             tx.execute(
                 "INSERT INTO events (at, card_id, kind, detail) VALUES (?1, ?2, ?3, ?4)",
                 params![attempt.reserved_at.to_rfc3339(), card_id, kind, detail],
@@ -302,7 +539,7 @@ impl Dispatcher {
         } else {
             format!("worker-{card_id}")
         };
-        if !card_run {
+        if !tracked_run {
             let run = if let Some(lifecycle) = lifecycle {
                 lifecycle.start(card_id, attempt_id, &worker)
             } else {

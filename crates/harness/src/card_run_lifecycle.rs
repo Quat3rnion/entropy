@@ -4,12 +4,13 @@ mod admission;
 mod dispatch;
 mod execute;
 mod handoff;
+pub(crate) mod split_base;
 mod state;
 
 pub(crate) use admission::{admit_request, permit};
 pub(crate) use execute::{
-    consecutive_failures, resume_phase, run_sibling, CardStream, CardStreams, PhaseHandoff,
-    PhoneRuns, QueuedPhase, SiblingRun,
+    consecutive_failures, resume_phase, run_card_background, run_sibling, CardStream, CardStreams,
+    PhaseHandoff, PhoneRuns, QueuedPhase, SiblingRun,
 };
 pub use execute::{run_card, CardRunOutcome, CardRunPolicy};
 pub(crate) use handoff::handoff_publication;

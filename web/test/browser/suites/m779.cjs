@@ -36,7 +36,7 @@ async function mock(t, {role = 'operator', policy = 'patch_only'} = {}) {
       settingsWrites.push(r.request().postDataJSON());
       state.publish_policy = settingsWrites.at(-1).publish_policy;
     }
-    return json(r, {project_id: card.project_id, publish_policy: state.publish_policy, enforced_by: 'controller'});
+    return json(r, {project_id: card.project_id, publish_policy: state.publish_policy, enforced_by: 'controller', auto_triage: false, auto_review_profile: null});
   }, {url: '**/api/projects/*/settings'});
   await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**${cardPath}`});
   await fake(t.page).route(['POST /api/cards/{card}/review/approve', 'GET /api/cards/{card}/review/comments', 'POST /api/cards/{card}/review/comments', 'PATCH /api/cards/{card}/review/comments/{id}', 'POST /api/cards/{card}/review/request-changes'], r => {
