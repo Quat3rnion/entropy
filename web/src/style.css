@@ -177,7 +177,8 @@ kbd { border: 1px solid var(--line-strong); border-radius: var(--r-sm); padding:
 .seg > button[aria-selected='true'], .seg > button[aria-pressed='true'], .seg > button.on { background: var(--accent-soft); color: var(--text); border-color: var(--accent); }
 .seg > button .count { margin-left: 0; }
 .seg > button:disabled { opacity: 0.45; cursor: not-allowed; }
-.seg.scroll { overflow-x: auto; scrollbar-width: thin; }
+/* WebKitGTK draws overlay scrollbars on top of the content (GitHub issue #3): the bottom padding keeps the bar under the labels. */
+.seg.scroll { overflow-x: auto; scrollbar-width: thin; padding-bottom: 8px; }
 .seg.fill { display: flex; width: 100%; }
 
 /* Form fields */
@@ -1010,7 +1011,7 @@ dialog.dialog::backdrop { background: var(--scrim); }
 .info-btn:hover, .info-btn[aria-expanded='true'] { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
 .info-btn:active { background: var(--accent-soft); }
 .info-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.info-pop { position: fixed; inset: auto; margin: 0; z-index: var(--z-popover); box-sizing: border-box; width: max-content; max-width: min(320px, calc(100vw - 2 * var(--s-2)));
+.info-pop { position: fixed; inset: auto; margin: 0; z-index: var(--z-popover); box-sizing: border-box; height: auto; width: max-content; max-width: min(320px, calc(100vw - 2 * var(--s-2)));
   overflow: auto; overscroll-behavior: contain; padding: var(--s-2) var(--s-3); border: 1px solid var(--line-strong); border-radius: var(--r-md);
   background: var(--surface); color: var(--text-2); font-size: var(--fs-sm); font-weight: 400; line-height: 1.45; text-align: start; text-transform: none; letter-spacing: normal; white-space: normal; overflow-wrap: anywhere; }
 .info-pop[data-open='false'] { display: none; }
@@ -1247,7 +1248,9 @@ code.tc-t { white-space: normal; }
 .user-btn .un { min-width: 0; }
 .user-btn[aria-expanded='true'] { border-color: var(--accent); }
 .role-chip { flex: none; }
-.user-pop { position: fixed; inset: auto; margin: 0; z-index: var(--z-popover); width: max-content; max-width: min(20rem, calc(100vw - 16px)); padding: var(--s-3); border: 1px solid var(--line-strong); border-radius: var(--r-tile); background: var(--surface); color: var(--text); }
+/* height: auto is required. WebKitGTK 2.52 (bundled in the v0.2.1 AppImage) sizes a fixed popover with only top and right set to the full
+   viewport height when the height is the UA default fit-content (GitHub issue #3). */
+.user-pop { position: fixed; inset: auto; margin: 0; z-index: var(--z-popover); height: auto; width: max-content; max-width: min(20rem, calc(100vw - 16px)); padding: var(--s-3); border: 1px solid var(--line-strong); border-radius: var(--r-tile); background: var(--surface); color: var(--text); }
 .user-pop:popover-open { display: grid; gap: var(--gap-in); }
 .user-pop .btn { justify-content: flex-start; }
 .up-who { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); margin: 0; min-width: 0; }
