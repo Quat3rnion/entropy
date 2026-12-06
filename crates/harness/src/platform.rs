@@ -170,6 +170,7 @@ impl PlatformCapabilities {
                     | "goal_update"
                     | "web_fetch"
                     | "web_search"
+                    | "plugin_settings"
                     | "provider_models_list"
                     | "provider_web_search"
                     | "web_lookup"

@@ -70,45 +70,147 @@ pub struct PluginSetting {
 
 impl PluginSetting {
     pub fn validate_value(&self, value: &Value) -> Result<(), String> {
-        match self.kind.as_str() {
-            "text" | "select" => {
-                let text = value.as_str().unwrap_or("");
-                if text.trim().is_empty() {
-                    if self.required {
-                        return Err(format!("'{}' is required", self.label));
-                    }
-                    return Ok(());
-                }
-                if self.kind == "select"
-                    && !self.choices.is_empty()
-                    && !self.choices.iter().any(|choice| choice == text)
-                {
-                    return Err(format!(
-                        "'{}' must be one of: {}",
-                        self.label,
-                        self.choices.join(", ")
-                    ));
-                }
-                Ok(())
-            }
-            "number" => {
-                if value.as_f64().is_none() {
-                    if self.required {
-                        return Err(format!("'{}' must be a number", self.label));
-                    }
-                }
-                Ok(())
-            }
-            "boolean" => {
-                if value.as_bool().is_none() && self.required {
-                    return Err(format!("'{}' must be true or false", self.label));
-                }
-                Ok(())
-            }
-            "secret" => Ok(()),
-            other => Err(format!("setting '{}' has unknown kind '{other}'", self.key)),
+        match self.issue(value) {
+            None => Ok(()),
+            Some(issue) => Err(self.issue_message(issue)),
         }
     }
+
+    fn issue_message(&self, issue: ConfigIssue) -> String {
+        use ConfigIssue::*;
+        let label = &self.label;
+        match issue {
+            Required => format!("'{label}' is required"),
+            WrongType => match self.kind.as_str() {
+                "number" => format!("'{label}' must be a number"),
+                "boolean" => format!("'{label}' must be true or false"),
+                _ => format!("'{label}' must be text"),
+            },
+            InvalidChoice => format!("'{label}' must be one of: {}", self.choices.join(", ")),
+            UnknownKind => format!("setting '{}' has unknown kind", self.key),
+        }
+    }
+
+    fn issue(&self, value: &Value) -> Option<ConfigIssue> {
+        use ConfigIssue::*;
+        let required = || self.required.then_some(Required);
+        match self.kind.as_str() {
+            "text" | "secret" | "select" => match value {
+                Value::Null => required(),
+                Value::String(text) if text.trim().is_empty() => required(),
+                Value::String(text)
+                    if self.kind == "select"
+                        && !self.choices.is_empty()
+                        && !self.choices.contains(text) =>
+                {
+                    Some(InvalidChoice)
+                }
+                Value::String(_) => None,
+                _ => Some(WrongType),
+            },
+            "number" if value.is_number() => None,
+            "boolean" if value.is_boolean() => None,
+            "number" | "boolean" if value.is_null() => required(),
+            "number" | "boolean" => Some(WrongType),
+            _ => Some(UnknownKind),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConfigIssue {
+    Required,
+    WrongType,
+    InvalidChoice,
+    UnknownKind,
+}
+
+impl ConfigIssue {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::WrongType => "wrong_type",
+            Self::InvalidChoice => "invalid_choice",
+            Self::UnknownKind => "unknown_kind",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PluginConfigDiagnostic {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    code: &'static str,
+    #[serde(skip)]
+    message: String,
+}
+
+fn equivalent_config_value(old: &Value, new: &Value) -> bool {
+    match (old, new) {
+        (Value::Number(a), Value::Number(b)) if a != b => {
+            let (integer, float) = match (a.as_i128(), b.as_i128()) {
+                (Some(integer), None) => (integer, b.as_f64()),
+                (None, Some(integer)) => (integer, a.as_f64()),
+                _ => return false,
+            };
+            // Compare the float's exact integer conversion to the stored
+            // integer. A rounded large integer therefore remains different.
+            float.is_some_and(|float| {
+                float.is_finite() && float.fract() == 0.0 && float as i128 == integer
+            })
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(old, new)| equivalent_config_value(old, new))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, old)| {
+                    b.get(key)
+                        .is_some_and(|new| equivalent_config_value(old, new))
+                })
+        }
+        _ => old == new,
+    }
+}
+
+fn config_diagnostics(
+    settings: &[PluginSetting],
+    config: &Value,
+    previous: Option<&Value>,
+) -> Vec<PluginConfigDiagnostic> {
+    if settings.is_empty() {
+        return Vec::new();
+    }
+    let Some(config) = config.as_object() else {
+        return vec![PluginConfigDiagnostic {
+            key: None,
+            code: "invalid_config",
+            message: "config must be an object".into(),
+        }];
+    };
+    let unknown = config
+        .iter()
+        .filter(|(key, value)| {
+            previous.is_none_or(|config| config.get(key.as_str()) != Some(*value))
+                && !settings.iter().any(|field| field.key == **key)
+        })
+        .map(|(key, _)| PluginConfigDiagnostic {
+            key: Some(key.clone()),
+            code: "unknown_setting",
+            message: format!("unknown setting '{key}'; see the plugin manifest for allowed keys"),
+        });
+    let fields = settings.iter().filter_map(|field| {
+        let issue = field.issue(config.get(&field.key).unwrap_or(&Value::Null))?;
+        Some(PluginConfigDiagnostic {
+            key: Some(field.key.clone()),
+            code: issue.code(),
+            message: field.issue_message(issue),
+        })
+    });
+    unknown.chain(fields).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -238,6 +340,7 @@ pub struct HookOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginError {
     Invalid(String),
+    Config(Vec<PluginConfigDiagnostic>),
     NotFound(String),
     Runtime(String),
     Io(String),
@@ -247,6 +350,13 @@ impl fmt::Display for PluginError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(msg) => write!(f, "invalid plugin: {msg}"),
+            Self::Config(diagnostics) => write!(
+                f,
+                "invalid plugin: {}",
+                diagnostics
+                    .first()
+                    .map_or("invalid config", |issue| &issue.message)
+            ),
             Self::NotFound(id) => write!(f, "no plugin {id}"),
             Self::Runtime(msg) => write!(f, "plugin runtime: {msg}"),
             Self::Io(msg) => write!(f, "plugin error: {msg}"),
@@ -498,6 +608,42 @@ impl PluginStore {
             .map(|records| records.into_iter().map(PluginRecord::public).collect())
     }
 
+    /// Report manifest metadata and diagnostics, never settings values or defaults.
+    pub(crate) fn settings_report(
+        &self,
+        project: Option<&str>,
+        id: Option<&str>,
+    ) -> Result<Vec<Value>, PluginError> {
+        let records = match id {
+            Some(id) => self.get_with_source(id, false)?.into_iter().collect(),
+            None => self.list_with_source(false)?,
+        };
+        Ok(records
+            .iter()
+            .filter(|record| record.applies_to(project))
+            .map(|record| {
+                let fields = &record.manifest.settings;
+                let settings: Vec<_> = fields
+                    .iter()
+                    .map(|field| {
+                        json!({
+                            "key": field.key,
+                            "kind": field.kind,
+                            "required": field.required,
+                            "choices": if field.kind == "select" { &field.choices[..] } else { &[] }
+                        })
+                    })
+                    .collect();
+                json!({
+                    "plugin_id": record.manifest.id,
+                    "scope": record.manifest.scope,
+                    "settings": settings,
+                    "diagnostics": config_diagnostics(fields, &record.config, None),
+                })
+            })
+            .collect())
+    }
+
     fn list_with_source(&self, source: bool) -> Result<Vec<PluginRecord>, PluginError> {
         self.list_rows(if source { "source" } else { "''" })
     }
@@ -618,43 +764,57 @@ impl PluginStore {
         Ok(record)
     }
 
-    /// Update configuration validated against the manifest's settings
-    /// schema. A `secret` field that the caller left null keeps its stored
-    /// value, so a UI form never echoes a secret back.
+    /// Update configuration against the manifest's settings schema. Null
+    /// removes a field. The `[configured]` mask preserves a stored secret.
     pub fn set_config(&self, id: &str, config: &Value) -> Result<PluginRecord, PluginError> {
         let _change = self.change()?;
         let mut record = self
             .get(id)?
             .ok_or_else(|| PluginError::NotFound(id.to_string()))?;
-        let mut merged = record.config.clone();
+        let settings = &record.manifest.settings;
+        if !settings.is_empty() && !config.is_object() {
+            return Err(PluginError::Config(config_diagnostics(
+                settings, config, None,
+            )));
+        }
+        let mut merged = if !settings.is_empty() && !record.config.is_object() {
+            json!({})
+        } else {
+            record.config.clone()
+        };
         if let (Some(map), Some(existing)) = (config.as_object(), merged.as_object_mut()) {
             for (key, value) in map {
-                if value == "[configured]"
-                    && record
-                        .manifest
-                        .settings
-                        .iter()
-                        .any(|field| field.key == *key && field.kind == "secret")
-                {
-                    continue;
-                }
                 match value {
                     Value::Null => {
                         existing.remove(key);
                     }
-                    other => {
-                        existing.insert(key.clone(), other.clone());
+                    value => {
+                        let field = settings.iter().find(|field| field.key == *key);
+                        if field.is_some_and(|field| field.kind == "secret")
+                            && value == "[configured]"
+                        {
+                            continue;
+                        }
+                        if !settings.is_empty()
+                            && field.is_none()
+                            && existing
+                                .get(key)
+                                .is_some_and(|old| equivalent_config_value(old, value))
+                        {
+                            continue;
+                        }
+                        existing.insert(key.clone(), value.clone());
                     }
                 }
             }
         } else {
             merged = config.clone();
         }
-        for setting in &record.manifest.settings {
-            let value = merged.get(&setting.key).cloned().unwrap_or(Value::Null);
-            setting
-                .validate_value(&value)
-                .map_err(PluginError::Invalid)?;
+        // Old undeclared keys may stay unchanged or be removed, but not added
+        // or updated. Validate known fields normally.
+        let diagnostics = config_diagnostics(settings, &merged, Some(&record.config));
+        if !diagnostics.is_empty() {
+            return Err(PluginError::Config(diagnostics));
         }
         record.config = merged;
         self.save(&record)?;

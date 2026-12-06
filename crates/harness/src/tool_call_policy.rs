@@ -198,6 +198,7 @@ fn planning_tool(name: &str) -> bool {
                 | "skill_view"
                 | "web_fetch"
                 | "web_search"
+                | "plugin_settings"
                 | "provider_models_list"
                 | "provider_web_search"
                 | "web_lookup"
@@ -1378,7 +1379,14 @@ mod tests {
     #[test]
     fn visible_tools_intersects_the_run_limits() {
         let (ctx, store) = setup();
-        let candidates = vec!["read", "grep", "ast", "web_fetch", "managed_shell"];
+        let candidates = vec![
+            "read",
+            "grep",
+            "ast",
+            "web_fetch",
+            "managed_shell",
+            "plugin_settings",
+        ];
         let schemas = || {
             candidates
                 .iter()
@@ -1394,15 +1402,21 @@ mod tests {
                 true,
                 false,
                 &[][..],
-                vec!["read", "grep", "ast", "web_fetch"],
+                vec!["read", "grep", "ast", "web_fetch", "plugin_settings"],
             ),
-            (host, true, true, &[][..], vec!["read", "grep", "ast"]),
+            (
+                host,
+                true,
+                true,
+                &[][..],
+                vec!["read", "grep", "ast", "plugin_settings"],
+            ),
             (
                 phone,
-                false,
+                true,
                 false,
                 &[][..],
-                vec!["read", "grep", "web_fetch"],
+                vec!["read", "grep", "web_fetch", "plugin_settings"],
             ),
             (phone, true, true, &["read".to_owned()][..], vec!["read"]),
         ];

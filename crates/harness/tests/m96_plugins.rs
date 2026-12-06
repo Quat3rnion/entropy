@@ -308,7 +308,7 @@ fn registered_tools_require_call_policy_in_the_agent_loop() {
         .find_map(|item| {
             item["name"]
                 .as_str()
-                .filter(|name| name.starts_with("plugin_"))
+                .filter(|name| *name == "plugin_8_m96-tool_check")
         })
         .unwrap();
     let ctx = ToolContext {

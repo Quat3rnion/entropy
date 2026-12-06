@@ -19,6 +19,7 @@ fn phone_projects_are_private_and_process_tools_are_absent() {
         "attributed_edit",
         "web_fetch",
         "web_search",
+        "plugin_settings",
         "board_inspect",
         "git_diff",
         "git_status",
@@ -40,6 +41,9 @@ fn phone_projects_are_private_and_process_tools_are_absent() {
     assert_eq!(status, 200);
     let catalogue: Vec<Value> = serde_json::from_str(&catalogue).unwrap();
     assert!(catalogue.iter().any(|row| row["name"] == "attributed_edit"));
+    assert!(catalogue
+        .iter()
+        .any(|row| row["name"] == "plugin_settings" && row["source"]["kind"] == "builtin"));
     assert!(!catalogue.iter().any(|row| row["name"] == "managed_shell"));
 
     let (status, project) = api.handle("POST", "/api/projects", r#"{"name":"Phone workspace"}"#);
@@ -124,6 +128,11 @@ fn phone_run_refuses_shell_and_seals_an_edit_without_tests() {
                         json!({"command":"touch must-not-exist"}),
                     ),
                     call(
+                        "settings",
+                        "plugin_settings",
+                        json!({"plugin_id":"web-search"}),
+                    ),
+                    call(
                         "edit",
                         "attributed_edit",
                         json!({"path":"note.txt","after":"Phone edit\n"}),
@@ -154,6 +163,15 @@ fn phone_run_refuses_shell_and_seals_an_edit_without_tests() {
         .remove(0);
     let transcript = controller.sessions.transcript(&session).unwrap();
     assert!(transcript.iter().any(|line| line.text.contains(REFUSAL)));
+    let settings = transcript
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(&line.text).ok())
+        .find(|entry| entry["name"] == "plugin_settings")
+        .expect("plugin_settings transcript entry");
+    let output = settings["output"].as_str().unwrap();
+    let result: Value = serde_json::from_str(output).unwrap_or_else(|_| panic!("{output}"));
+    assert_eq!(result["plugins"][0]["plugin_id"], "web-search");
+    assert_eq!(result["plugins"][0]["settings"][0]["key"], "provider");
     drop(api);
     drop(controller);
     std::fs::remove_dir_all(dir).unwrap();

@@ -116,8 +116,8 @@ SDK; without it the `entropy.http` function is not present.
 
 ## Settings schema
 
-A manifest declares `settings`: typed fields the web UI renders as a config
-form, so plugin configuration never needs hand-edited files.
+A manifest can declare `settings`: typed fields for the plugin's configuration.
+The controller includes these fields in `manifest.settings` in `GET /api/plugins`.
 
 | Field | Meaning |
 | --- | --- |
@@ -135,11 +135,32 @@ form, so plugin configuration never needs hand-edited files.
  "required": true}
 ```
 
-Saving config through `PUT /api/plugins/:id/config` validates every field
-against this schema. Setting a field to `null` clears it; clearing a required
-field is refused. A `secret` field's value is never returned. The API and UI
-show `[configured]` while a value is stored. Leave that marker in place to
-keep the current value.
+The `plugin_settings` agent tool accepts an optional `plugin_id`. Omit it to
+list installed plugins in scope. The tool returns global and current-project
+plugins only. It returns each field's `key`, `kind`, `choices`, and `required`
+flag, and diagnostics for the stored configuration. It does not return
+configuration values or defaults. The handler cannot save settings, grant
+capabilities, or run plugin code directly. The usual authorized tool-call
+hooks still apply.
+
+Use the Admin-only `PUT /api/plugins/:id/config` to save changes. For a plugin
+that declares settings, the controller checks the resulting configuration
+against the schema. You cannot add or change undeclared keys. Omit an existing
+undeclared key to keep its value, or set it to `null` to remove it. If you
+resubmit an equivalent value, the controller keeps the stored representation.
+For example, `1` can stand for `1.0`. To keep a large integer that your editor
+cannot represent exactly, omit the key. The tool reports undeclared keys even
+if the controller lets you keep them.
+Plugins without settings keep their existing configuration behavior.
+Successful GET and PUT responses include non-secret config values, including
+legacy undeclared values. A field declared as `secret` is masked; leave
+`[configured]` in place to keep its stored value.
+
+On a schema error, the API returns HTTP 400 with `error` and a `diagnostics`
+array. The `plugin_settings` tool uses the same diagnostic format. Each
+diagnostic has a `code`: `unknown_setting`, `required`, `wrong_type`,
+`invalid_choice`, `unknown_kind`, or `invalid_config`. A field diagnostic also
+has a `key`. Diagnostics do not include the rejected values.
 
 ## Install, trust and enable
 

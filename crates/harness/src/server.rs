@@ -1650,6 +1650,10 @@ impl Api {
                 };
                 match self.controller.plugins.set_config(id, &payload["config"]) {
                     Ok(record) => ok(json!(record)),
+                    Err(ref err @ crate::plugin_api::PluginError::Config(ref diagnostics)) => (
+                        400,
+                        json!({"error": err.to_string(), "diagnostics": diagnostics}).to_string(),
+                    ),
                     Err(err) => bad(&err.to_string()),
                 }
             }
