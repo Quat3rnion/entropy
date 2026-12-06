@@ -2,13 +2,13 @@
   // Browse a registry index kept by the controller (GET /api/registry/stats, /search, POST /sync, GET /skills/preview, /mcp/detail, POST /skills/import and /mcp/import).
   // The index is local: Sync asks the controller to fetch more of it, in pages. Everything found here is third-party content. Import only creates an UNTRUSTED proposal in
   // the Installed list; nothing is trusted or enabled. Registry keys come from search results and are never typed. A skill preview is shown as inert text.
-  import {onMount} from 'svelte';
+  import {onMount, tick} from 'svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
   import {ui, submit, projectRows} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {projectOptions, relTime, clock, shortId, redactText} from '../lib/format.js';
-  import {indexStatus, searchPlan, searchQuery, narrow, keyQuery, splitFrontMatter, syncBody, syncOutcome, syncText, mcpEntryView, previewState, MCP_SOURCES, SKILLS_SH_NOTE, SKILL_WHAT, MCP_WHAT} from '../lib/catalog.js';
+  import {indexStatus, searchPlan, searchQuery, narrow, keyQuery, splitFrontMatter, syncBody, syncOutcome, syncText, syncLabel, readCursor, writeCursor, mcpEntryView, previewState, MCP_SOURCES, SKILLS_SH_NOTE, SKILL_WHAT, MCP_WHAT} from '../lib/catalog.js';
 
   let {kind = 'skill', onimported} = $props();
   const mcp = $derived(kind === 'mcp');
@@ -16,6 +16,11 @@
   let source = $state(kind === 'mcp' ? 'mcp-registry' : 'skills.sh'), q = $state(''), stats = $state(null), statsErr = $state(''), entries = $state(null), searchErr = $state(''), offset = $state(0), raw = $state(0), more = $state(false);
   let nexts = $state({}), syncing = $state(false), syncRes = $state(null), sel = $state(''), detail = $state(null), detailErr = $state(''), detailLoading = $state(false), scope = $state('user'), imported = $state(null), importErr = $state('');
   const uid = Math.random().toString(36).slice(2, 7);
+  // The controller does not keep the sync position, so it is kept in this browser per source (UI review AI-7).
+  const storage = typeof localStorage !== 'undefined' ? localStorage : null;
+  for (const id of ['skills.sh', ...MCP_SOURCES.map(x => x.id)]) nexts[id] = readCursor(storage, id);
+  const nextOf = id => nexts[id] ?? null;
+  let detailEl = $state();
   const rows = $derived(projectRows().rows);
   const scopeOpts = $derived([{value: 'user', label: 'User (every project)'}, ...rows.map(p => ({value: p.id, label: `Project ${p.name || shortId(p.id)}`, sub: shortId(p.id)}))]);
   const status = $derived(indexStatus(stats, source, kind));
@@ -41,11 +46,17 @@
 
   async function sync() {
     syncing = true; syncRes = null;
-    const ok = await submit(async () => { const r = syncOutcome(await post('/registry/sync', syncBody(source, {next: nexts[source], files: 1, limit: 50}))); syncRes = r; if (r.known) nexts[source] = r.next ?? null; await loadStats(); await search(); return r; }, r => (r.known ? (r.error ? `Sync stopped: ${r.error}` : `Synced: ${r.stored} stored.`) : 'The controller answered the sync with nothing readable.'), source);
+    const ok = await submit(async () => { const r = syncOutcome(await post('/registry/sync', syncBody(source, {next: nextOf(source), files: 1, limit: 50}))); syncRes = r; if (r.known && !r.error) { nexts[source] = r.next ?? null; writeCursor(storage, source, nexts[source]); } await loadStats(); await search(); return r; }, r => (r.known ? (r.error ? `Sync stopped: ${r.error}` : `Synced: ${r.stored} stored.`) : 'The controller answered the sync with nothing readable.'), source);
     syncing = false; return ok;
   }
+  // When the grid is one column, the entry panel is below the list: bring it into view (UI review AI-8).
+  async function reveal() {
+    await tick(); if (!detailEl || typeof matchMedia === 'undefined' || !matchMedia('(max-width: 900px)').matches) return;
+    detailEl.scrollIntoView({block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
+    detailEl.querySelector('h2')?.focus({preventScroll: true});
+  }
   async function open(e) {
-    sel = e.key; imported = null; importErr = ''; detail = null; detailErr = ''; const my = ++dtoken;
+    sel = e.key; imported = null; importErr = ''; detail = null; detailErr = ''; const my = ++dtoken; reveal();
     if (!mcp) { const k = keyQuery(e.key); if (!k) { detailErr = 'This key cannot be sent safely, so it cannot be previewed.'; return; } detailLoading = true;
       try { const p = await api('/registry/skills/preview' + k); if (my === dtoken) detail = {preview: p}; } catch (x) { if (my === dtoken) detailErr = x.message; } finally { if (my === dtoken) detailLoading = false; } }
     else if (source === 'mcpmarket') { const k = keyQuery(e.key); if (!k) { detailErr = 'This key cannot be sent safely, so its detail cannot be fetched.'; return; } detailLoading = true;
@@ -70,13 +81,14 @@
 
   <section class="panel" aria-labelledby="ix-h-{uid}">
     <header><h2 id="ix-h-{uid}">Index of {mcp ? src.label : 'skills.sh'}</h2>
-      <button class="btn small primary" disabled={syncing || ui.busy} onclick={sync} data-sync>{syncing ? 'Syncing...' : nexts[source] != null && nexts[source] !== '' ? 'Sync the next page' : status.state === 'ready' ? 'Sync more' : 'Sync now'}</button></header>
+      <button class="btn small primary" disabled={syncing || ui.busy} onclick={sync} data-sync>{syncLabel({syncing, next: nextOf(source), state: status.state})}</button></header>
     <div class="body">
       {#if statsErr}<p class="note bad" role="alert" data-stats-error>The index status could not be read: {statsErr}</p>
       {:else if !stats}<p class="hint">Reading the index status...</p>
       {:else if status.state === 'empty'}<div class="empty left" data-index-empty><h3>Not indexed yet</h3><p>The controller has no {mcp ? src.label : 'skills.sh'} entries yet. Press <b>Sync now</b> to fetch the first page. {mcp ? '' : 'The index comes from the public sitemap of skills.sh.'}</p></div>
       {:else}<p data-index-status><b>{status.entries.toLocaleString('en-US')}</b> {status.entries === 1 ? 'entry' : 'entries'} indexed, last synced {#if status.last}<time datetime={status.last} title={clock(status.last)}>{relTime(status.last, ui.now)}</time>{:else}at an unknown time{/if}. <span class="faint">This is the local index, not the live registry.</span></p>{/if}
-      {#if syncRes?.known}<p class="note {syncRes.error ? 'bad' : 'ok'}" role={syncRes.error ? 'alert' : 'status'} data-sync-result>{syncText(syncRes, source)} <span class="faint xs">fetched {syncRes.fetched}, stored {syncRes.stored}{syncRes.next != null && syncRes.next !== '' ? ', next ' + syncRes.next : ''}</span></p>{/if}
+      {#if syncRes?.known}<p class="note {syncRes.error ? 'bad' : 'ok'}" role={syncRes.error ? 'alert' : 'status'} data-sync-result>{syncText(syncRes, source)}</p>{/if}
+      {#if status.state === 'ready' && !syncing && (nextOf(source) == null || nextOf(source) === '') && !syncRes}<p class="hint xs" data-sync-position>This browser has no saved sync position for this source, so the next sync starts at the first page again.</p>{/if}
     </div>
   </section>
 
@@ -103,12 +115,19 @@
       </div>
     </section>
 
-    <section class="panel" aria-labelledby="dt-h-{uid}">
-      <header><h2 id="dt-h-{uid}">{picked ? (picked.name || picked.key) : 'Entry'}</h2>{#if picked}<button class="btn small ghost" onclick={() => { sel = ''; detail = null; }} aria-label="Close the entry">Close</button>{/if}</header>
+    <section class="panel" aria-labelledby="dt-h-{uid}" bind:this={detailEl}>
+      <header><h2 id="dt-h-{uid}" tabindex="-1">{picked ? (picked.name || picked.key) : 'Entry'}</h2>{#if picked}<button class="btn small ghost" onclick={() => { sel = ''; detail = null; }} aria-label="Close the entry">Close</button>{/if}</header>
       <div class="body" data-entry-detail>
         {#if !picked}<p class="hint">Choose a result to read it before you import anything.</p>
         {:else}
           <dl class="kv small-kv"><dt>Source</dt><dd>{picked.source}</dd><dt>Key</dt><dd><code class="wrap-any">{picked.key}</code></dd>{#if picked.url}<dt>Page</dt><dd><code class="wrap-any" data-url>{picked.url}</code> <span class="faint xs">shown as text, not opened by this page</span></dd>{/if}</dl>
+          <div class="item-card import-box" data-import>
+            <p class="hint xs">Import creates a record in your Installed list, <b>untrusted and not enabled</b>. You review and approve it there.</p>
+            <Combo label="Scope of the imported {mcp ? 'server' : 'skill'}" bind:value={scope} options={scopeOpts} empty="No scope." placeholder="User" />
+            <div><button class="btn primary" disabled={ui.busy || (mcp ? !mv?.importable : !pv.ok)} onclick={importIt}>Import as an untrusted proposal</button></div>
+            {#if imported}<p class="note ok" role="status" data-imported>Imported <b>{imported.name}</b> as an untrusted proposal (status {imported.status}). Open it under Installed to read it and decide.</p>{/if}
+            {#if importErr}<p class="note bad" role="alert" data-import-error>{importErr}</p>{/if}
+          </div>
           {#if !mcp}
             {#if detailLoading}<p class="hint">Fetching the SKILL.md...</p>
             {:else if detailErr}<p class="note bad" role="alert" data-preview-error>The preview could not be read: {detailErr}</p>
@@ -116,7 +135,7 @@
               <p class="hint xs" data-preview-note>Untrusted content from a third party, shown as inert text. Nothing in it is run.</p>
               <dl class="kv small-kv"><dt>SHA-256</dt><dd><code class="wrap-any" data-sha>{pv.sha}</code></dd><dt>Install command</dt><dd><code class="wrap-any" data-install-command>{pv.command || 'not given'}</code> <span class="faint xs">for the skills tool, shown only. This page does not run it.</span></dd></dl>
               {#if pv.truncated}<p class="note warn" role="status" data-truncated>The preview was cut by the controller. What you see is not the whole file.</p>{/if}
-              <div data-preview>{#if splitFrontMatter(detail.preview.content).front}<pre class="front" aria-label="Front matter of {picked.name}" data-front>{redactText(splitFrontMatter(detail.preview.content).front)}</pre>{/if}<Markdown text={splitFrontMatter(detail.preview.content).body} label="SKILL.md of {picked.name}" toggle /></div>
+              <div class="preview-box" data-preview>{#if splitFrontMatter(detail.preview.content).front}<pre class="front" aria-label="Front matter of {picked.name}" data-front>{redactText(splitFrontMatter(detail.preview.content).front)}</pre>{/if}<Markdown text={splitFrontMatter(detail.preview.content).body} label="SKILL.md of {picked.name}" toggle /></div>
             {/if}
           {:else}
             {#if detailLoading}<p class="hint">Fetching the detail page of this entry...</p>{:else if detailErr}<p class="note bad" role="alert" data-preview-error>The detail could not be read: {detailErr}</p>{/if}
@@ -128,16 +147,13 @@
               {#if !mv.importable}<p class="hint" data-nothing-to-import>{mv.needsDetail ? 'This listing has no detail yet.' : 'This record lists no remote endpoint and no npm or PyPI package.'} The controller cannot import it: add a server by hand under Installed instead.</p>{/if}
             {/if}
           {/if}
-          <div class="item-card import-box" data-import>
-            <p class="hint xs">Import creates a record in your Installed list, <b>untrusted and not enabled</b>. You review and approve it there.</p>
-            <Combo label="Scope of the imported {mcp ? 'server' : 'skill'}" bind:value={scope} options={scopeOpts} empty="No scope." placeholder="User" />
-            <div><button class="btn primary" disabled={ui.busy || (mcp ? !mv?.importable : !pv.ok)} onclick={importIt}>Import as an untrusted proposal</button></div>
-            
-            {#if imported}<p class="note ok" role="status" data-imported>Imported <b>{imported.name}</b> as an untrusted proposal (status {imported.status}). Open it under Installed to read it and decide.</p>{/if}
-            {#if importErr}<p class="note bad" role="alert" data-import-error>{importErr}</p>{/if}
-          </div>
         {/if}
       </div>
     </section>
   </div>
 </div>
+
+<style>
+  /* A long SKILL.md scrolls inside its own box, so the page stays short on a narrow screen (UI review AI-8). */
+  .preview-box { max-height: min(60vh, 640px); overflow: auto; overscroll-behavior: contain; padding: var(--s-2) var(--s-3); border: 1px solid var(--line-soft); border-radius: var(--r-md); }
+</style>

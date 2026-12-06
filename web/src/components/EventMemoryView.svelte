@@ -7,6 +7,7 @@
   import {eventPath, eventCost, citationOptions} from '../lib/eventMemory.js';
   import {profileOptions, profilesPath} from '../lib/profiles.js';
   import {need, submit, ui} from '../lib/store.svelte.js';
+  import {relTime, clock} from '../lib/format.js';
 
   let {project} = $props();
   let profiles = $state([]), profile = $state(''), board = $state(false);
@@ -129,7 +130,7 @@
               {@const purgePath = `${eventBase}/events/${row.seq}`}
               {@const purgeRole = need('DELETE', purgePath)}
               <li class="item-card">
-                <div class="between"><b>#{row.seq} · {row.kind}</b>{#if row.at}<time datetime={row.at}>{row.at}</time>{/if}</div>
+                <div class="between"><b>#{row.seq} · {row.kind}</b>{#if row.at}<time datetime={row.at} title={clock(row.at)}>{relTime(row.at, ui.now)}</time>{/if}</div>
                 {#if row.snippet}<p class="wrap-any">{row.snippet}</p>{/if}
                 <div class="cluster">
                   {#if row.kind !== 'purged'}<button class="btn small" onclick={() => inspect(eventBase, row.seq)}>Read event</button>{/if}

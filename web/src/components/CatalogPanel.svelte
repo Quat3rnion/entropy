@@ -21,6 +21,9 @@
   let {kind = 'skill', reloadKey = 0, onchanged} = $props();
   const mcp = $derived(kind === 'mcp');
   const adminNeed = $derived(need('POST', mcp ? '/registry/mcp/import' : '/registry/skills/import'));
+  // Row actions check the same route hints as the controller (UI review AI-22). The id segment is a template match, so any id gives the same answer.
+  const enableNeed = $derived(need('POST', '/extensions/id/enable')), connectNeed = $derived(need('POST', '/mcp/id/connect'));
+  const accessNeed = $derived(need('PUT', '/mcp/id/access')), configNeed = $derived(need('PUT', '/extensions/id/config'));
   const noun = $derived(mcp ? 'MCP server' : 'skill'), nouns = $derived(mcp ? 'MCP servers' : 'skills');
   let list = $state(null), err = $state(''), scope = $state('all'), show = $state('all'), q = $state(''), trust = $state({}), conn = $state({}), rowErr = $state({}), showAdd = $state(false);
   let f = $state(mcp ? blankMcp() : blankSkill()), openId = $state('');
@@ -125,9 +128,9 @@
                 </form>
               {:else}
                 <div class="cluster row-acts">
-                  <button class="btn small" disabled={ui.busy} onclick={() => enable(r, r.status !== 'enabled')} aria-label="{r.status === 'enabled' ? 'Disable' : 'Enable'} {r.name}">{r.status === 'enabled' ? 'Disable' : 'Enable'}</button>
-                  {#if mcp}<button class="btn small" disabled={cn?.loading} onclick={() => connect(r)} aria-label="Connect and test {r.name}" data-connect>{cn?.loading ? 'Connecting...' : 'Connect and test'}</button>{/if}
-                  <button class="btn small" aria-expanded={openId === r.id} onclick={() => (openId = openId === r.id ? '' : r.id)}>{openId === r.id ? 'Close configuration' : 'Edit configuration'}</button>
+                  <button class="btn small" disabled={ui.busy || !!enableNeed} onclick={() => enable(r, r.status !== 'enabled')} aria-label="{r.status === 'enabled' ? 'Disable' : 'Enable'} {r.name}">{r.status === 'enabled' ? 'Disable' : 'Enable'}</button><RoleNeed need={enableNeed} what={r.status === 'enabled' ? 'Disable' : 'Enable'} />
+                  {#if mcp}<button class="btn small" disabled={ui.busy || cn?.loading || !!connectNeed} onclick={() => connect(r)} aria-label="Connect and test {r.name}" data-connect>{cn?.loading ? 'Connecting...' : 'Connect and test'}</button><RoleNeed need={connectNeed} what="Connect and test" />{/if}
+                  <button class="btn small" aria-expanded={openId === r.id} disabled={!!configNeed && openId !== r.id} onclick={() => (openId = openId === r.id ? '' : r.id)}>{openId === r.id ? 'Close configuration' : 'Edit configuration'}</button><RoleNeed need={configNeed} what="Edit configuration" />
                   <ConfirmButton small label="Remove" confirmLabel="Confirm remove" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(r)} />
                 </div>
                 {#if !mcp && r.status === 'enabled'}<p class="hint xs">Enabled: chat loads this skill's text when a message names <code>${r.name}</code>, and agents can read it with <code>skill_view</code>.</p>{/if}
@@ -146,13 +149,13 @@
                 {#if mv.tools.length}
                   <div data-tools>
                     <h4>Tools {mv.serverName ? `of ${mv.serverName}` : ''} <span class="count">{mv.tools.length}</span> <span class="faint xs">{callableTools(mv).length} callable by agents</span></h4>
-                    <p class="hint xs">Every tool starts <b>blocked</b>. Mark a tool read-only only when it cannot change anything. The controller cannot tell: you decide. Only read-only tools are callable, through the <code>mcp</code> tool.</p>
+                    <p class="hint xs">Every tool starts <b>blocked</b>. Mark a tool read-only only when it cannot change anything. The controller cannot tell: you decide. Only read-only tools are callable, through the <code>mcp</code> tool.<RoleNeed need={accessNeed} what="changing tool access" /></p>
                     <ul class="plain stack tight" aria-label="Tools of {r.name}">
                       {#each mv.tools as t (t.name)}
                         {@const a = toolAccess(mv, t.name)}
                         <li class="tool-row" data-tool={t.name} data-access={a}>
                           <span class="grow"><code>{t.name}</code>{#if t.description}<span class="faint xs block">{redactText(t.description).slice(0, 240)}</span>{/if}</span>
-                          <div class="seg" role="group" aria-label="Access of {t.name}"><button type="button" aria-pressed={a === 'blocked'} disabled={ui.busy} onclick={() => a !== 'blocked' && setAccess(r, t.name, 'blocked')}>Blocked</button><button type="button" aria-pressed={a === 'read_only'} disabled={ui.busy} onclick={() => a !== 'read_only' && setAccess(r, t.name, 'read_only')}>Read-only</button></div>
+                          <div class="seg" role="group" aria-label="Access of {t.name}"><button type="button" aria-pressed={a === 'blocked'} disabled={ui.busy || !!accessNeed} onclick={() => a !== 'blocked' && setAccess(r, t.name, 'blocked')}>Blocked</button><button type="button" aria-pressed={a === 'read_only'} disabled={ui.busy || !!accessNeed} onclick={() => a !== 'read_only' && setAccess(r, t.name, 'read_only')}>Read-only</button></div>
                           <span class="sr">{accessLabel(a)}</span>
                         </li>
                       {/each}

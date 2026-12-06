@@ -61,7 +61,16 @@
   const zoomBy = d => { userZoom = true; zoom = Math.max(0.4, Math.min(1.6, Math.round((zoom + d) * 20) / 20)); };
   const fitNow = () => { userZoom = false; fit(); };
 
-  function open(id) { if (!id) return; sel = id; panel = 'detail'; editing = null; }
+  let side = $state();
+  // When the grid is one column, the side panel is below the map: bring it into view and move focus to its heading (UI review AI-5).
+  async function reveal() {
+    await tick(); if (!side || !wrap) return;
+    const top = side.getBoundingClientRect().top;
+    if (top <= wrap.getBoundingClientRect().top + 8 || (top >= 0 && top < innerHeight * 0.6)) return;
+    side.scrollIntoView({block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
+    side.querySelector('h2')?.focus({preventScroll: true});
+  }
+  function open(id) { if (!id) return; sel = id; panel = 'detail'; editing = null; reveal(); }
   const close = () => { const was = sel; sel = ''; tick().then(() => { if (was) wrap?.querySelector(`[data-node="${CSS.escape(was)}"]`)?.focus(); }); };
   function startEdit(entry) { editing = entry; panel = 'entry'; }
   function newEntry() { editing = null; panel = 'entry'; }
@@ -84,8 +93,7 @@
 </script>
 
 <div class="stack" data-memory>
-  <UserModel />
-  <EventMemoryView project={ui.project} />
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Memory</h2><InfoNote topic="memory page">Agent memory and its map come first. Operator facts and event-log memory are below the map.</InfoNote></div>
   <section class="panel" aria-labelledby="mem-h">
     <header><h2 id="mem-h">Agent memory</h2>
       <div class="cluster"><button class="btn small" onclick={reload} disabled={loading}>{loading ? 'Loading...' : 'Refresh'}</button>
@@ -109,7 +117,7 @@
       <form class="mem-filters" aria-label="Memory filters" onsubmit={e => e.preventDefault()}>
         <Combo label="Scope" bind:value={f.scope} options={scopeOpts} clearable fallback={f.scope ? `${f.scope} (not in the loaded lists)` : ''} empty="No scope is loaded." placeholder="Any scope" />
         <Combo label="Kind" bind:value={f.kind} options={kindOptions()} clearable empty="No kinds." placeholder="Any kind" />
-        <Combo label="Tag" bind:value={f.tag} options={tags.map(t => ({value: t, label: t}))} clearable empty="No entry in the loaded map has a tag." placeholder="Any tag" />
+        <Combo label="Tag" bind:value={f.tag} options={tags.map(t => ({value: t, label: t}))} clearable empty="" placeholder={tags.length ? 'Any tag' : 'No tags in the loaded map'} />
         <div class="field status-f"><span id="fs-{uid}">Status</span>
           <div class="seg scroll" role="group" aria-labelledby="fs-{uid}">{#each STATUS_FILTERS as [id, label] (id)}<button type="button" aria-pressed={f.status === id} onclick={() => (f.status = id)}>{label}</button>{/each}</div></div>
         <label class="field narrow-field"><span>Load at most</span><input type="number" min="10" max="2000" step="10" bind:value={f.limit}></label>
@@ -158,8 +166,8 @@
       {/if}
     </section>
 
-    <section class="panel mem-side" aria-labelledby="ms-h">
-      <header><h2 id="ms-h">Inspect and manage</h2></header>
+    <section class="panel mem-side" aria-labelledby="ms-h" bind:this={side}>
+      <header><h2 id="ms-h" tabindex="-1">Inspect and manage</h2></header>
       <div class="body">
         <Tabs {tabs} bind:value={panel} label="Memory panels" idPrefix="mp" />
         <div id="mp-panel" role="tabpanel" aria-labelledby="mp-{panel}" class="mem-panel">
@@ -215,4 +223,11 @@
       </div>
     </section>
   </div>
+  <h2 class="eyebrow more-h" id="mem-more">Operator facts and event-log memory</h2>
+  <UserModel />
+  <EventMemoryView project={ui.project} />
 </div>
+
+<style>
+  .more-h { margin: var(--s-4) 0 0; }
+</style>

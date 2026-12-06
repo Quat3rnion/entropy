@@ -112,14 +112,14 @@
       <button class="btn small" disabled={ui.busy} onclick={() => load(ui.project)}>Refresh hosts</button>
       <button class="btn small primary" disabled={ui.busy || !!role || absent} onclick={() => addingHost = !addingHost}>{addingHost ? 'Close form' : 'Add host'}</button>
     </div></header><div class="body stack">
-      <RoleNeed need={role} what="managing hosts and runbooks" />
+      {#if ui.auth.required}<RoleNeed need={role} what="managing hosts and runbooks" />{/if}
       {#if !ui.auth.required && !absent}
-        <p class="note warn">Turn on sign-in before you manage hosts.
+        <p class="note warn" data-signin-needed>Add host is off because sign-in is off. Turn on sign-in before you manage hosts.
           <button class="btn small" onclick={() => goTo('settings:access')}>Open Access</button></p>
       {/if}
       {#if error}<p class="note" class:warn={absent} class:bad={!absent} role={absent ? 'status' : 'alert'}>{absent ? 'This controller does not expose the Hosts API.' : error}</p>
       {:else if hosts === null}<p class="hint" role="status">Loading hosts…</p>
-      {:else if !hosts.length}<p class="hint">No hosts in this project. Add an SSH host to start.</p>
+      {:else if !hosts.length}<p class="hint">No hosts in this project.{ui.auth.required && !role ? ' Add an SSH host to start.' : ''}</p>
       {:else}<Combo label="Host" options={hostChoices} value={hostId} onchange={choose} placeholder="Search hosts" />{/if}
       {#if addingHost}
         <form class="stack" onsubmit={e => { e.preventDefault(); saveHost(); }}>

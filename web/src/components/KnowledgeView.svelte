@@ -1,7 +1,7 @@
 <script>
   import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
-  import {onMount} from 'svelte';
+  import {onMount, tick} from 'svelte';
   import Tabs from './Tabs.svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
@@ -13,7 +13,9 @@
   let found = $state(null), planArtifacts = $state({}), ownerKind = $state('plan'), ownerSel = $state(''), cardArtifacts = $state(null);
   let noteSel = $state(''), selPlan = $state(''), editing = $state(false), draftMd = $state('');
   let rationale = $state('');
-  const reviewer = $derived(ui.reviewer);
+  // With sign-in on, the reviewer is the signed-in user and cannot be typed (UI review AI-15). With sign-in off the controller has no identity, so a name is typed.
+  const signedReviewer = $derived(ui.auth.required ? ui.auth.principal?.name ?? '' : '');
+  const reviewer = $derived(ui.auth.required ? signedReviewer : ui.reviewer);
   let nTitle = $state(''), nBody = $state(''), editNote = $state(null);
   let tText = $state(''), tPlan = $state(''), tDeps = $state([]);
   let pTitle = $state('Untitled plan'), pMd = $state('## Steps\n- [ ] First step\n'), showNewPlan = $state(false);
@@ -62,7 +64,7 @@
   const saveNote = () => run(async () => {
     const base = editNote ?? {id: '', project_id: ui.project, source: 'human', chat_ref: null, revision: '', created_at: now()};
     await post(`/knowledge/notes${editNote ? `?expected=${enc(editNote.revision)}` : ''}`, {...base, title: nTitle.trim(), body: nBody, updated_at: now()});
-    editNote = null; nTitle = nBody = '';
+    editNote = null; noteSel = ''; nTitle = nBody = '';
   }, 'Note saved.');
   const saveTodo = () => run(async () => {
     await post('/knowledge/todos', {id: '', project_id: ui.project, text: tText.trim(), done: false, plan_id: tPlan || null,
@@ -75,7 +77,7 @@
     selPlan = p.id; showNewPlan = false;
   }, 'Plan created.');
   const review = status => run(async () => {
-    ui.reviewer = ui.reviewer.trim();
+    if (!ui.auth.required) ui.reviewer = ui.reviewer.trim();
     const body = {status};
     if (status === 'approved' || status === 'changes_requested') Object.assign(body, {reviewer: reviewer.trim(), rationale: rationale.trim(), revision: plan.revision});
     await post(`/knowledge/plans/${enc(plan.id)}/review`, body);
@@ -83,6 +85,10 @@
   }, `Plan moved to ${PLAN_STATUS[status] ?? status}.`);
   const savePlan = () => run(async () => { await post(`/knowledge/plans/${enc(plan.id)}/edit`, {markdown: draftMd, revision: plan.revision}); editing = false; }, 'Plan saved. Review was cleared.');
   const LOCKED = new Set(['approved', 'in_progress', 'verified']);
+  const lockedWhy = status => `Plans that are ${PLAN_STATUS[status] ?? status} cannot be edited.`;
+  let titleInput = $state();
+  // Edit on a note also selects it in the Edit an existing note field and moves focus to the title (UI review AI-12).
+  async function startNoteEdit(n) { editNote = n; noteSel = n.id; nTitle = n.title; nBody = n.body; await tick(); titleInput?.focus(); }
   async function loadOwnerArtifacts() {
     cardArtifacts = null;
     if (!ownerSel) return;
@@ -91,9 +97,10 @@
   }
 </script>
 
-{#if !ui.project}<NoProject text="Notes, todos, plans and artifacts are scoped to a project." />
+{#if !ui.project}<div class="view-head"><h2 style="font-size:var(--fs-lg)">Knowledge</h2></div><NoProject text="Notes, todos, plans and artifacts are scoped to a project." />
 {:else}
 <div class="stack">
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Knowledge</h2><InfoNote topic="knowledge">Notes, todos, plans and artifacts of this project. Plans go through review before work starts. Work itself is tracked on the board.</InfoNote></div>
   <section class="panel" aria-labelledby="kn-h">
     <header><h2 id="kn-h">Project knowledge</h2>
       {#if found}<span class="faint small">Matches: {found.notes.length} notes, {found.todos.length} todos, {found.plans.length} plans</span>{/if}</header>
@@ -115,7 +122,7 @@
             <article class="item-card">
               <header class="between"><b>{n.title}</b><span class="faint xs">{n.source} | {relTime(n.updated_at)} | rev {shortId(n.revision)}</span></header>
               <div style="margin: var(--s-2) 0"><Markdown text={n.body} toggle label="Note {n.title}" /></div>
-              <button class="btn small" onclick={() => { editNote = n; nTitle = n.title; nBody = n.body; }}>Edit</button>
+              <button class="btn small" onclick={() => startNoteEdit(n)} aria-label="Edit note {n.title}">Edit</button>
             </article>
           {/each}
         </div>
@@ -126,10 +133,10 @@
           <Combo label="Edit an existing note" bind:value={noteSel} options={noteOptions(data.notes)} clearable loading={data.notes === null && !errors.length}
             empty="This project has no notes yet." placeholder="Search notes by title"
             onchange={id => { const n = (data.notes ?? []).find(x => x.id === id); if (n) { editNote = n; nTitle = n.title; nBody = n.body; } else { editNote = null; nTitle = nBody = ''; } }} />
-          <label class="field"><span>Title</span><input required bind:value={nTitle}></label>
+          <label class="field"><span>Title</span><input required bind:value={nTitle} bind:this={titleInput}></label>
           <label class="field"><span>Body</span><textarea rows="5" bind:value={nBody}></textarea></label>
           <div class="cluster"><button class="btn primary" disabled={ui.busy || !nTitle.trim()}>Save note</button>
-            {#if editNote}<button type="button" class="btn" onclick={() => { editNote = null; nTitle = nBody = ''; }}>Cancel edit</button>{/if}</div>
+            {#if editNote}<button type="button" class="btn" onclick={() => { editNote = null; noteSel = ''; nTitle = nBody = ''; }}>Cancel edit</button>{/if}</div>
           {#if editNote}<p class="hint">Saving checks revision <code>{shortId(editNote.revision)}</code>. A conflict means someone else changed the note.</p>{/if}
         </form>
       </section>
@@ -229,7 +236,8 @@
               {:else}
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <Markdown text={plan.markdown} toggle label="Plan markdown" />
-                <button class="btn small" disabled={LOCKED.has(plan.status)} title={LOCKED.has(plan.status) ? 'Approved plans cannot be edited' : ''} onclick={() => { draftMd = plan.markdown; editing = true; }}>Edit markdown</button>
+                <div class="cluster"><button class="btn small" disabled={LOCKED.has(plan.status)} aria-describedby={LOCKED.has(plan.status) ? 'plan-lock' : undefined} onclick={() => { draftMd = plan.markdown; editing = true; }}>Edit markdown</button>
+                  {#if LOCKED.has(plan.status)}<span class="hint xs" id="plan-lock" data-plan-locked>{lockedWhy(plan.status)}</span>{/if}</div>
               {/if}
             </div>
           </section>
@@ -240,9 +248,11 @@
               {#if next.length}
                 {#if next.includes('approved') || next.includes('changes_requested')}
                   <div class="split">
-                    <label class="field"><span>Reviewer</span><input bind:value={ui.reviewer} autocomplete="off"></label>
+                    {#if ui.auth.required}<label class="field"><span>Reviewer (you are signed in)</span><input readonly value={signedReviewer} aria-readonly="true" data-reviewer-signed></label>
+                    {:else}<label class="field"><span>Reviewer name</span><input bind:value={ui.reviewer} autocomplete="name" aria-describedby="rv-who"></label>{/if}
                     <label class="field"><span>Reviewing revision</span><input readonly value={plan.revision} aria-readonly="true"></label>
                   </div>
+                  {#if !ui.auth.required}<p class="hint xs" id="rv-who">Sign-in is off, so the controller records the name you type and does not check it.</p>{/if}
                   <label class="field"><span>Rationale (required to approve or request changes)</span><textarea rows="3" bind:value={rationale}></textarea></label>
                 {/if}
                 <div class="cluster">
@@ -254,7 +264,7 @@
                     {:else if s === 'verified'}<button class="btn primary" disabled={ui.busy} onclick={() => review('verified')}>Mark verified</button>{/if}
                   {/each}
                 </div>
-                {#if next.includes('approved') && needReview}<p class="hint">Enter a reviewer and a rationale to enable approval or change requests.</p>{/if}
+                {#if next.includes('approved') && needReview}<p class="hint">{ui.auth.required ? 'Enter a rationale' : 'Enter a reviewer name and a rationale'} to enable approval or change requests.</p>{/if}
               {:else}<p class="hint">No further review action. This plan is verified.</p>{/if}
               <h4>Approval receipts (recorded by the controller)</h4>
               {#if planArtifacts[plan.id] === undefined}<p class="hint">Loading...</p>

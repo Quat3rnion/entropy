@@ -121,7 +121,12 @@ export function syncOutcome(r) {
   if (!r || typeof r !== 'object') return {known: false};
   return {known: true, fetched: Number(r.fetched) || 0, stored: Number(r.stored) || 0, next: r.next ?? null, error: typeof r.error === 'string' && r.error ? r.error : ''};
 }
-export const syncText = (o, source) => (!o.known ? '' : o.error ? `Sync stopped: ${o.error}` : `Fetched ${o.fetched}, stored ${o.stored}${o.next != null && o.next !== '' ? '. More is available: press Sync again to continue.' : '. The index is complete for this source.'}`);
+export const syncText = (o, source) => (!o.known ? '' : o.error ? `Sync stopped: ${o.error}` : `Fetched ${o.fetched}, stored ${o.stored}${o.next != null && o.next !== '' ? '. More is available: press Sync the next page to continue.' : '. The index is complete for this source.'}`);
+// The controller does not keep the sync position, so this browser keeps it, per source. Without it, a sync starts again at the first page.
+export const cursorKey = source => `entropy.registry.cursor.${source}`;
+export function readCursor(storage, source) { try { const v = storage?.getItem(cursorKey(source)); return v == null || v === '' ? null : v; } catch { return null; } }
+export function writeCursor(storage, source, next) { try { if (next == null || next === '') storage?.removeItem?.(cursorKey(source)); else storage?.setItem(cursorKey(source), String(next)); } catch { /* storage full or blocked: the position stays in memory only */ } }
+export const syncLabel = ({syncing = false, next = null, state = 'empty'} = {}) => (syncing ? 'Syncing...' : next != null && next !== '' ? 'Sync the next page' : state === 'ready' ? 'Sync the first page again' : 'Sync now');
 export function mcpEntryView(e) {
   const d = e?.data && typeof e.data === 'object' ? e.data : {};
   const packages = (Array.isArray(d.packages) ? d.packages : []).map(p => ({registry: String(p.registryType ?? ''), id: String(p.identifier ?? ''), version: String(p.version ?? ''), env: (Array.isArray(p.environmentVariables) ? p.environmentVariables : []).map(v => v.name).filter(Boolean)}));
@@ -184,6 +189,60 @@ export function emitOutcome(r) {
   if (!r || typeof r !== 'object') return {known: false};
   return {known: true, blocked: typeof r.blocked === 'string' && r.blocked ? r.blocked : '', errors: (r.errors ?? []).map(String), logs: (r.logs ?? []).map(String), handled: Number(r.handled) || 0, registrations: Array.isArray(r.registrations) ? r.registrations : []};
 }
+// Enabled plugins whose handlers can block an action or send data out. A test event runs them for real, so the page asks first.
+const RISKY = ['hooks:control', 'http:fetch'];
+export const emitRisk = list => (Array.isArray(list) ? list : []).filter(p => p?.enabled && p?.trusted).map(p => ({id: p.manifest?.id, name: p.manifest?.name ?? p.manifest?.id, caps: grantedCaps(p).filter(c => RISKY.includes(c))})).filter(p => p.caps.length);
+
+// ---------- plugin settings (manifest.settings, docs/plugin-api.md "Settings schema") ----------
+// The controller masks a stored secret as "[configured]". Leaving the field empty keeps it; the key is then not sent.
+export const SECRET_MASK = '[configured]';
+export const settingsFields = p => (Array.isArray(p?.manifest?.settings) ? p.manifest.settings.filter(f => f && typeof f.key === 'string' && f.key) : []);
+export function settingsDraft(fields, config) {
+  const c = config && typeof config === 'object' && !Array.isArray(config) ? config : {}, values = {}, configured = {};
+  for (const f of fields) {
+    const has = Object.hasOwn(c, f.key) && c[f.key] !== null, v = has ? c[f.key] : f.default;
+    if (f.kind === 'secret') { values[f.key] = ''; if (has) configured[f.key] = true; }
+    else if (f.kind === 'boolean') values[f.key] = v === true;
+    else values[f.key] = v == null ? '' : String(v);
+  }
+  return {values, configured};
+}
+export function settingsPayload(fields, values, configured = {}) {
+  const out = {};
+  for (const f of fields) {
+    const v = values?.[f.key];
+    if (f.kind === 'boolean') out[f.key] = v === true;
+    else if (f.kind === 'secret') { const t = String(v ?? '').trim(); if (t) out[f.key] = t; else if (!configured[f.key]) continue; }
+    else if (f.kind === 'number') { const t = String(v ?? '').trim(); out[f.key] = t ? Number(t) : null; }
+    else { const t = String(v ?? '').trim(); out[f.key] = t || null; }
+  }
+  return out;
+}
+const fieldMessage = (f, code) => code === 'required' ? `${f.label} is required. Enter a value.` : code === 'invalid_choice' ? `Choose one of: ${(f.choices ?? []).join(', ')}.` : code === 'wrong_type' ? (f.kind === 'number' ? 'Enter a number.' : f.kind === 'boolean' ? 'Choose on or off.' : 'Enter text.') : code === 'unknown_kind' ? 'The plugin declares an unknown kind for this setting, so the controller cannot accept a value.' : `The controller refused this value (${code}).`;
+export function settingsProblems(fields, values, configured = {}) {
+  const out = {};
+  for (const f of fields) {
+    const v = values?.[f.key], t = String(v ?? '').trim();
+    if (f.kind === 'boolean') continue;
+    if (!t) { if (f.required && !(f.kind === 'secret' && configured[f.key])) out[f.key] = fieldMessage(f, 'required'); continue; }
+    if (f.kind === 'number' && !Number.isFinite(Number(t))) out[f.key] = fieldMessage(f, 'wrong_type');
+    else if (f.kind === 'select' && f.choices?.length && !f.choices.includes(t)) out[f.key] = fieldMessage(f, 'invalid_choice');
+    else if (!['text', 'secret', 'select', 'number'].includes(f.kind)) out[f.key] = fieldMessage(f, 'unknown_kind');
+  }
+  return out;
+}
+// A 400 from PUT /api/plugins/:id/config carries {error, diagnostics: [{key?, code}]}. Diagnostics hold no values.
+export function settingsDiagnostics(fields, err) {
+  const list = Array.isArray(err?.detail?.diagnostics) ? err.detail.diagnostics : [], out = {fields: {}, other: []};
+  for (const d of list) {
+    const f = d?.key ? fields.find(x => x.key === d.key) : null;
+    if (f) out.fields[f.key] = fieldMessage(f, d.code);
+    else if (d?.code === 'unknown_setting') out.other.push(`The stored configuration has the undeclared setting "${d.key}". Remove it with the JSON editor: set it to null.`);
+    else if (d?.code === 'invalid_config') out.other.push('The configuration must be a JSON object.');
+    else out.other.push(`The controller refused the configuration (${d?.code ?? 'unknown'}${d?.key ? `, ${d.key}` : ''}).`);
+  }
+  return out;
+}
 
 // ---------- dreams ----------
 export const dreamBadge = run => (run?.applied ? {label: 'applied', tone: 'ok', help: 'This pass changed memory. Its preimages are kept, so it can be restored.'} : {label: 'preview', tone: 'info', help: 'This pass only proposed changes. Nothing was written, so there is nothing to restore.'});
@@ -204,7 +263,7 @@ export const restoreResult = r => (r && typeof r === 'object' && typeof r.restor
 export const VIEW_TARGETS = {'settings:providers': {view: 'settings', cc: 'providers', label: 'Control Center, Providers'}, 'settings:location': {view: 'settings', cc: 'location', label: 'Control Center, Project location'}, 'settings:agents': {view: 'settings', cc: 'agents', label: 'Control Center, Agents'}, 'settings:environments': {view: 'settings', cc: 'environments', label: 'Control Center, Environments'}, 'settings:profiles': {view: 'settings', cc: 'profiles', label: 'Control Center, Profiles'}, projects: {view: 'projects', label: 'the Projects page'}, skills: {view: 'skills', label: 'Skills'}, mcp: {view: 'mcp', label: 'MCP servers'}, plugins: {view: 'plugins', label: 'Plugins'}};
 export const readinessTarget = view => VIEW_TARGETS[view] ?? null;
 Object.assign(VIEW_TARGETS, {
-  'settings:access': {view: 'settings', cc: 'access', label: 'Control Center, Access'},
+  'settings:access': {view: 'settings', cc: 'auth', label: 'Control Center, Access'},
   hosts: {view: 'hosts', label: 'Hosts'}, recipes: {view: 'recipes', label: 'Recipes'}, board: {view: 'board', label: 'Board'},
 });
 export function readinessView(r) {

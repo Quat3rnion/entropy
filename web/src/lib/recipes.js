@@ -1,3 +1,20 @@
+// A minimal valid recipe for the New library recipe editor. The format is in docs/recipes.md.
+export const RECIPE_DOC_URL = 'https://github.com/Quat3rnion/entropy/blob/main/docs/recipes.md';
+export const RECIPE_TEMPLATE = `name = "review-report"
+version = 1
+description = "Inspect and summarize a report."
+agent = "orchestrator"
+prompt = "Inspect the report named {{report}}. Give a {{detail}} assessment."
+
+[parameters.report]
+type = "string"
+
+[parameters.detail]
+type = "enum"
+choices = ["brief", "full"]
+default = "brief"
+`;
+
 export function initialParameters(schema) {
   return Object.fromEntries(Object.entries(schema ?? {}).flatMap(([key, spec]) =>
     spec.default == null ? [] : [[key, spec.default]]));

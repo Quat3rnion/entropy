@@ -2,7 +2,7 @@
   import {untrack} from 'svelte';
   import {api, enc, post, put, del} from '../lib/api.js';
   import {ui, need, refreshBoard, selectCard, submit, goTo} from '../lib/store.svelte.js';
-  import {initialParameters, parameterInput, parameterOptions} from '../lib/recipes.js';
+  import {initialParameters, parameterInput, parameterOptions, RECIPE_TEMPLATE, RECIPE_DOC_URL} from '../lib/recipes.js';
   import {redactText} from '../lib/format.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -92,7 +92,7 @@
   }
   function edit(mode) {
     editor = mode; editorResult = ''; actionError = '';
-    source = mode === 'new' ? '' : detail.source;
+    source = mode === 'new' ? RECIPE_TEMPLATE : detail.source;
   }
   function save(validate) {
     const base = path;
@@ -136,7 +136,8 @@
       <section class="panel"><header><h2>{editor === 'new' ? 'New library recipe' : 'Edit library recipe'}</h2>
         <button class="btn small" onclick={() => editor = ''}>Close editor</button>
       </header><div class="body form">
-        <label class="field"><span>Recipe TOML</span><textarea rows="12" bind:value={source}></textarea></label>
+        {#if editor === 'new'}<p class="hint" data-recipe-template>The editor starts with an example recipe that has two parameters. Change it, then press Validate. <a href={RECIPE_DOC_URL} target="_blank" rel="noreferrer">Read the recipe format</a>.</p>{/if}
+        <label class="field"><span>Recipe TOML</span><textarea rows="12" bind:value={source} spellcheck="false"></textarea></label>
         {#if editorResult}<p class="note ok" role="status">{editorResult}</p>{/if}
         <div class="cluster">
           <button class="btn" disabled={!source.trim() || ui.busy || !!role} onclick={() => save(true)}>Validate</button>

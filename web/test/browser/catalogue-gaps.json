@@ -1,6 +1,9 @@
 {
   "about": "Fields and media types that the controller sends but crates/harness/src/server/openapi.json does not declare yet. fake-controller.cjs adds them before it validates a fixture. Every entry cites the Rust source that sends it. Remove an entry when the route catalogue declares it: test/fake-controller.test.js fails while an entry names a property that the schema already has.",
   "properties": {
+    "Error": {
+      "diagnostics": {"schema": {"type": "array", "items": {"type": "object", "properties": {"key": {"type": "string"}, "code": {"type": "string"}}, "required": ["code"], "additionalProperties": false}}, "source": "crates/harness/src/server.rs:1655 PutPluginsIdConfig: json!({\"error\": err.to_string(), \"diagnostics\": diagnostics})"}
+    },
     "Card": {
       "publish": {"schema": {"type": "object"}, "source": "crates/harness/src/server.rs:4775 card_with_forge_wait: view[\"publish\"] = row.summary()"},
       "waiting_on_model": {"schema": {"type": "object"}, "source": "crates/harness/src/server.rs:4781 card_with_forge_wait: view[\"waiting_on_model\"]"},
