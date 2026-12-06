@@ -289,11 +289,17 @@ fn check_executable(path: &Path) -> Result<(), LookupIssue> {
             return Err(LookupIssue::NotExecutable);
         }
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     {
         use rustix::fs::{accessat, Access, AtFlags, CWD};
         accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS)
             .map_err(|_| LookupIssue::NotExecutable)?;
+    }
+    #[cfg(target_os = "android")]
+    {
+        // Android's app process uses its app UID and does not support AT_EACCESS.
+        use rustix::fs::{access, Access};
+        access(path, Access::EXEC_OK).map_err(|_| LookupIssue::NotExecutable)?;
     }
     Ok(())
 }
