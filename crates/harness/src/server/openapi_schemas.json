@@ -48,6 +48,34 @@
       "stored": {"type": "boolean", "description": "True if the controller has a token for this instance. This does not verify the token with the forge."}
     }
   },
+  "GitHubForgeAccount": {
+    "type": "object",
+    "required": ["username"],
+    "additionalProperties": false,
+    "properties": {"username": {"type": "string", "minLength": 1, "maxLength": 128}}
+  },
+  "GitHubCredentialStatus": {
+    "type": "object",
+    "description": "Presence of a stored GitHub personal access token for this project and its enrolled GitHub origin. This does not test the token.",
+    "required": ["origin", "stored"],
+    "additionalProperties": false,
+    "properties": {"origin": {"type": "string", "format": "uri", "description": "Resolved HTTPS origin; currently only https://github.com is supported."}, "stored": {"type": "boolean"}}
+  },
+  "GitHubCredentialSave": {
+    "type": "object",
+    "required": ["origin", "token"],
+    "additionalProperties": false,
+    "properties": {
+      "origin": {"type": "string", "const": "https://github.com"},
+      "token": {"type": "string", "format": "password", "writeOnly": true, "minLength": 1, "maxLength": 4096, "description": "Personal access token to encrypt. Saving does not test the token."}
+    }
+  },
+  "GitHubCredentialRemove": {
+    "type": "object",
+    "required": ["origin"],
+    "additionalProperties": false,
+    "properties": {"origin": {"type": "string", "const": "https://github.com"}}
+  },
   "ForgeCredentialSave": {
     "type": "object",
     "required": ["repository_key", "token"],

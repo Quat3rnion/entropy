@@ -1157,9 +1157,13 @@ impl Api {
             ProjectsProjectForgeConnectedCredential => {
                 self.connected_forge_credential(parts[2], method, path, body)
             }
-            ProjectsProjectForgeGitlabCredential => {
-                self.gitlab_forge_credential(parts[2], method, path, body)
-            }
+            ProjectsProjectForgeGitlabCredential => self.project_forge_credential(
+                crate::forge::ForgeKind::GitLab,
+                parts[2],
+                method,
+                path,
+                body,
+            ),
             GetProjectsProjectForgeGithubIssues => {
                 let project_id = &parts[2];
                 let items = &parts[5];
@@ -1176,6 +1180,17 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            GetProjectsProjectForgeGithubWhoami => self
+                .controller
+                .github_account(parts[2])
+                .map_or_else(|err| bad(&err), ok),
+            ProjectsProjectForgeGithubCredential => self.project_forge_credential(
+                crate::forge::ForgeKind::GitHub,
+                parts[2],
+                method,
+                path,
+                body,
+            ),
             PutProjectsProjectForgeActivity => {
                 let project_id = &parts[2];
                 let Ok(settings) = serde_json::from_str(body) else {

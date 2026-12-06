@@ -37,6 +37,19 @@ Existing GitLab token-variable references still work when the project has no rem
 
 The token does not provide Git transport or autonomous publication credentials. GitLab publication still uses the GitLab CLI and the configured Git/SSH credentials. Existing publication gates still apply.
 
+## Connect GitHub
+
+Enroll a project with a `github.com` remote. Open **Code > Forge**. On the
+controller host, run `gh auth login --hostname github.com` as the account that
+runs the controller. Or, as a signed-in Admin or Owner, add a personal access
+token in **GitHub connection**. The controller encrypts the token for this
+project. It uses the stored token before the host sign-in.
+
+Select **Test connection** to check the account. Saving, replacing, or
+removing a token does not contact GitHub. Open a card's **Links** tab to
+browse or link a GitHub issue or pull request. This token does not configure
+Git transport, CI log access, or publication.
+
 ## Connect Forgejo, Gitea, or Codeberg
 
 For a self-hosted Forgejo or Gitea instance, set ENTROPY_FORGE_INSTANCES in the controller host environment. Use a JSON array with one entry per instance.

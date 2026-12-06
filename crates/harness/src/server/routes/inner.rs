@@ -71,6 +71,14 @@ operations! {
         ("GET", "/api/projects/{project}/forge/github/issues", Viewer),
         ("GET", "/api/projects/{project}/forge/github/pulls", Viewer),
     }
+    GetProjectsProjectForgeGithubWhoami {
+        ("GET", "/api/projects/{project}/forge/github/whoami", Viewer, NoBody, "200", "GitHubForgeAccount"),
+    }
+    ProjectsProjectForgeGithubCredential {
+        ("GET", "/api/projects/{project}/forge/github/credential", Admin, NoBody, "200", "GitHubCredentialStatus"; signed_in; max_body_bytes [0]),
+        ("PUT", "/api/projects/{project}/forge/github/credential", Admin, Json("GitHubCredentialSave"), "200", "GitHubCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+        ("POST", "/api/projects/{project}/forge/github/credential/remove", Admin, Json("GitHubCredentialRemove"), "200", "GitHubCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+    }
     GetProjectsProjectForgeConnectedAccount {
         ("GET", "/api/projects/{project}/forge/connected/whoami", Viewer, NoBody, "200", "ConnectedForgeAccount"),
     }

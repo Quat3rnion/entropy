@@ -1,10 +1,10 @@
 use super::{EventKind, FeedForge, Item, Observation, RemoteEvent};
 use crate::board::Project;
 use crate::controller::Controller;
+use crate::forge::github_client::GitHub;
 use crate::forge::{
     Change, Check, CheckState, Forge, ForgeError, ForgeKind, Scope, ScopedToken, Target,
 };
-use crate::forge_cli::GhCli;
 use crate::forge_store::ForgeLinkKind;
 use crate::gitlab::{url_encode, GitLab};
 use chrono::{DateTime, Utc};
@@ -21,9 +21,7 @@ pub(crate) fn feed_reader(
         return Ok(reader.clone());
     }
     Ok(match item.forge {
-        ForgeKind::GitHub => Arc::new(GhCli {
-            host: Some(item.host.clone()),
-        }),
+        ForgeKind::GitHub => Arc::new(controller.github_client(project, item)?),
         ForgeKind::GitLab => Arc::new(
             controller
                 .gitlab_client(&project.id, Some(&item.host))
@@ -103,7 +101,7 @@ fn rows(value: Value) -> Result<Vec<Value>, ForgeError> {
         .ok_or_else(|| ForgeError::Read("Forge list response is not an array".into()))
 }
 
-fn gh_pages(cli: &GhCli, path: &str, field: Option<&str>) -> Result<Vec<Value>, ForgeError> {
+fn gh_pages(cli: &GitHub, path: &str, field: Option<&str>) -> Result<Vec<Value>, ForgeError> {
     let mut all = Vec::new();
     let (base, leading) = path.split_once('?').unwrap_or((path, ""));
     let mut query = if leading.is_empty() {
@@ -154,10 +152,7 @@ fn gh_link_row(item: &Item, value: &Value) -> Option<Value> {
     }))
 }
 
-pub(crate) fn github_item(item: &Item) -> Result<Value, ForgeError> {
-    let cli = GhCli {
-        host: Some(item.host.clone()),
-    };
+pub(crate) fn github_item(cli: &GitHub, item: &Item) -> Result<Value, ForgeError> {
     let record = cli.feed_api(&format!(
         "repos/{}/{}/{}",
         item.repo,
@@ -169,10 +164,7 @@ pub(crate) fn github_item(item: &Item) -> Result<Value, ForgeError> {
         .ok_or(ForgeError::MissingReview)
 }
 
-pub(crate) fn github_items(item: &Item, page: u64) -> Result<Value, ForgeError> {
-    let cli = GhCli {
-        host: Some(item.host.clone()),
-    };
+pub(crate) fn github_items(cli: &GitHub, item: &Item, page: u64) -> Result<Value, ForgeError> {
     let (records, more) = cli.feed_page(&format!(
         "repos/{}/{}?state=all&sort=updated&direction=desc&per_page=50&page={page}",
         item.repo,
@@ -207,7 +199,7 @@ fn gh_state(row: &Value) -> Option<(EventKind, String)> {
     ))
 }
 
-impl FeedForge for GhCli {
+impl FeedForge for GitHub {
     fn poll(&self, item: &Item, since: DateTime<Utc>) -> Result<Observation, ForgeError> {
         let identity = required(&self.feed_api("user")?, "login")?;
         let issue = format!("repos/{}/issues/{}", item.repo, item.number);
@@ -430,7 +422,10 @@ impl FeedForge for GhCli {
             candidate_id: item.number.to_string(),
             files: Default::default(),
         };
-        Forge::failed_log(self, &token, &change, &failed_check(url))
+        match self.as_host_cli() {
+            Some(cli) => Forge::failed_log(cli, &token, &change, &failed_check(url)),
+            None => Ok(None),
+        }
     }
 }
 
@@ -457,7 +452,7 @@ fn gh_item_state(value: &Value) -> Option<&'static str> {
 }
 
 fn github_pushes(
-    cli: &GhCli,
+    cli: &GitHub,
     item: &Item,
     pr: &Value,
     since: DateTime<Utc>,
@@ -466,6 +461,7 @@ fn github_pushes(
     let branch = text(pr, "/head/ref");
     if repo.split('/').count() != 2
         || !repo.split('/').all(crate::forge::safe_part)
+        || (cli.as_host_cli().is_none() && !repo.eq_ignore_ascii_case(&item.repo))
         || branch.is_empty()
     {
         return Ok(vec![]);

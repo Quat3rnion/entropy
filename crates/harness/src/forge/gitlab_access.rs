@@ -1,5 +1,6 @@
 //! Resolve GitLab credentials only for a controller-selected project and origin.
 
+use super::ProjectPatOp as CredentialOp;
 use crate::board::Project;
 use crate::controller::Controller;
 use crate::forge_instances::ForgeInstances;
@@ -10,12 +11,6 @@ use url::Url;
 
 const PROVIDER: &str = "gitlab";
 const CHANGED: &str = "The GitLab origin changed. Refresh token status and try again.";
-
-pub(crate) enum CredentialOp<'a> {
-    Status,
-    Save { origin: &'a str, token: &'a str },
-    Remove { origin: &'a str },
-}
 
 fn origin_of(url: &Url) -> Result<String, String> {
     if url.scheme() != "https"

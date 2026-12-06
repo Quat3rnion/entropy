@@ -4,6 +4,8 @@ mod activity;
 pub(crate) mod connected;
 mod disposition;
 pub(crate) mod gitea_api;
+pub(crate) mod github_access;
+pub(crate) mod github_client;
 pub(crate) mod gitlab_access;
 #[cfg(test)]
 mod outcome_tests;
@@ -32,6 +34,12 @@ use std::sync::{Arc, Mutex};
 pub enum ForgeKind {
     GitHub,
     GitLab,
+}
+
+pub(crate) enum ProjectPatOp<'a> {
+    Status,
+    Save { origin: &'a str, token: &'a str },
+    Remove { origin: &'a str },
 }
 
 /// One project and target branch, not an account-wide scope.

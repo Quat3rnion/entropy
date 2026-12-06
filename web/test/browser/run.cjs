@@ -27,6 +27,7 @@ names.push('chat-restore');
 names.push('agent-change');
 names.push('updates');
 names.push('connected-forge');
+names.push('github-connection');
 names.push('harness-notices');
 names.push('auto-triage');
 names.push('card-auto-triage');

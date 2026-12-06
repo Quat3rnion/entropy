@@ -1,5 +1,6 @@
 use super::{bad, ok, Api};
 use crate::forge::connected::{CredentialOp, Selection};
+use crate::forge::{ForgeKind, ProjectPatOp};
 use crate::forge_instances::{ForgeInstances, InstanceKind};
 use crate::forge_store::{ForgeLink, ForgeLinkKind};
 use serde_json::{json, Value};
@@ -22,14 +23,14 @@ struct RemoveCredential {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GitLabCredentialSave {
+struct ProjectPatSave {
     origin: String,
     token: String,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GitLabCredentialRemove {
+struct ProjectPatRemove {
     origin: String,
 }
 
@@ -68,44 +69,60 @@ pub(super) fn api_links(links: &[ForgeLink]) -> Value {
 }
 
 impl Api {
-    pub(super) fn gitlab_forge_credential(
+    fn apply_project_pat(
         &self,
+        kind: ForgeKind,
+        project: &str,
+        op: ProjectPatOp<'_>,
+    ) -> Result<Value, String> {
+        match kind {
+            ForgeKind::GitLab => self.controller.gitlab_credential(project, op),
+            ForgeKind::GitHub => self.controller.github_credential(project, op),
+        }
+    }
+
+    pub(super) fn project_forge_credential(
+        &self,
+        kind: ForgeKind,
         project: &str,
         method: &str,
         path: &str,
         body: &str,
     ) -> (u16, String) {
-        use crate::forge::gitlab_access::CredentialOp;
         let change = || -> Result<Value, String> {
             if path.contains('?') {
-                return Err("No query parameters are accepted for GitLab credentials.".into());
+                return Err(
+                    "No query parameters are accepted for project forge credentials.".into(),
+                );
             }
             match method {
-                "GET" if body.is_empty() => self
-                    .controller
-                    .gitlab_credential(project, CredentialOp::Status),
+                "GET" if body.is_empty() => {
+                    self.apply_project_pat(kind, project, ProjectPatOp::Status)
+                }
                 "PUT" => {
-                    let input: GitLabCredentialSave = serde_json::from_str(body)
-                        .map_err(|_| "Expected a GitLab origin and a personal access token.")?;
-                    self.controller.gitlab_credential(
+                    let input: ProjectPatSave = serde_json::from_str(body)
+                        .map_err(|_| "Expected a forge origin and a personal access token.")?;
+                    self.apply_project_pat(
+                        kind,
                         project,
-                        CredentialOp::Save {
+                        ProjectPatOp::Save {
                             origin: &input.origin,
                             token: &input.token,
                         },
                     )
                 }
                 "POST" => {
-                    let input: GitLabCredentialRemove =
-                        serde_json::from_str(body).map_err(|_| "Expected a GitLab origin.")?;
-                    self.controller.gitlab_credential(
+                    let input: ProjectPatRemove =
+                        serde_json::from_str(body).map_err(|_| "Expected a forge origin.")?;
+                    self.apply_project_pat(
+                        kind,
                         project,
-                        CredentialOp::Remove {
+                        ProjectPatOp::Remove {
                             origin: &input.origin,
                         },
                     )
                 }
-                _ => Err("No request body is accepted for GitLab credential status.".into()),
+                _ => Err("No request body is accepted for project forge credential status.".into()),
             }
         };
         change().map_or_else(|err| bad(&err), ok)

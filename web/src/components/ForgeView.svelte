@@ -1,6 +1,7 @@
 <script>
   import NoProject from './NoProject.svelte';
   import GitLabView from './GitLabView.svelte';
+  import GitHubConnection from './GitHubConnection.svelte';
   import ConnectedForge from './ConnectedForge.svelte';
   import {ui} from '../lib/store.svelte.js';
   import {forgeSource} from '../lib/forgeSource.js';
@@ -15,6 +16,10 @@
     {#await load}<p class="hint" role="status">Reading the project forge...</p>
     {:then source}
       {#if source?.connected}<ConnectedForge project={ui.project} source={source.connected} />
+      {:else if source?.github}
+        {#key JSON.stringify([source.github, ui.auth.required, ui.auth.principal?.id, ui.auth.principal?.role])}
+          <GitHubConnection project={ui.project} repository={source.github} />
+        {/key}
       {:else}<GitLabView />{/if}
     {:catch e}
       <div class="note bad" role="alert">Could not read the project forge: {e.message}

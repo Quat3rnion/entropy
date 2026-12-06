@@ -122,7 +122,9 @@ impl Controller {
     ) -> Result<serde_json::Value, String> {
         let project = self.board.project(project).map_err(|err| err.to_string())?;
         let item = Item::github(&project, kind, 0)?;
-        github_items(&item, page.max(1)).map_err(|err| err.to_string())
+        self.github_client(&project, &item)
+            .and_then(|client| github_items(&client, &item, page.max(1)))
+            .map_err(|err| err.to_string())
     }
 
     pub(crate) fn link_github_feed_item(
@@ -140,7 +142,10 @@ impl Controller {
             .project(&card.project_id)
             .map_err(|err| err.to_string())?;
         let item = Item::github(&project, kind, number)?;
-        let payload = github_item(&item).map_err(|err| err.to_string())?;
+        let payload = self
+            .github_client(&project, &item)
+            .and_then(|client| github_item(&client, &item))
+            .map_err(|err| err.to_string())?;
         self.forge.link(&crate::forge_store::link_payload(
             &card.id,
             &card.project_id,

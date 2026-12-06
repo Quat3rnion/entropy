@@ -340,6 +340,17 @@ See `docs/git-and-gitlab.md` for setup and the trust model.
 | DELETE | `/api/forge/links/:id` | Unlink. |
 | POST | `/api/projects/:id/forge/sync` | Refresh link states. Post completion comments only when using a token. |
 
+For projects enrolled on `github.com`, GitHub item lists and links use the
+project PAT if present, or the controller host's `gh` sign-in. These routes
+do not configure the publisher or Git transport.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/projects/:id/forge/github/whoami` | Test the selected GitHub connection. |
+| GET | `/api/projects/:id/forge/github/issues`, `/api/projects/:id/forge/github/pulls` | Browse the enrolled repository. |
+| GET, PUT | `/api/projects/:id/forge/github/credential` | Read presence or save a project PAT. Signed-in Admin or Owner only. |
+| POST | `/api/projects/:id/forge/github/credential/remove` | Remove the stored GitHub PAT. Signed-in Admin or Owner only. |
+
 ## Git views and card worktrees
 
 See `docs/git-views.md` for the safety model and shapes.

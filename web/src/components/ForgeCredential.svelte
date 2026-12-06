@@ -6,8 +6,8 @@
   import {ui, need} from '../lib/store.svelte.js';
 
   // The parent keys this component by principal and project (also the repository for a connected forge).
-  let {project, source = null, onchange, onsettled} = $props();
-  const path = $derived(`/projects/${enc(project)}/forge/${source ? 'connected' : 'gitlab'}/credential`);
+  let {project, source = null, github = false, onchange, onsettled} = $props();
+  const path = $derived(`/projects/${enc(project)}/forge/${source ? 'connected' : github ? 'github' : 'gitlab'}/credential`);
   const uid = $props.id();
   let stored = $state(null), busy = $state(false), editing = $state(false), error = $state('');
   let input = $state(), hasInput = $state(false), live = true;
@@ -20,7 +20,7 @@
   }
   onDestroy(() => { live = false; clear(); onsettled?.(); });
   function accept(status, key) {
-    if ((source ? !sameRepository(status, key) : !credentialOrigin(status?.origin) || (key && key !== status.origin)) || typeof status?.stored !== 'boolean') {
+    if ((source ? !sameRepository(status, key) : !credentialOrigin(status?.origin) || (github && status.origin !== 'https://github.com') || (key && key !== status.origin)) || typeof status?.stored !== 'boolean') {
       stored = null; error = 'The controller did not confirm the token status for this project. Refresh the status before making changes.';
       return;
     }
@@ -78,6 +78,7 @@
 <section class="stack tight" aria-labelledby="{uid}-title">
   <h3 id="{uid}-title">{source ? 'Instance token' : 'Personal access token'}</h3>
   {#if source}<p class="hint">The controller encrypts this token. All projects using {connectedName(source.forge)} at <strong>{source.instance}</strong> share it.</p>
+  {:else if github}<p class="hint">The controller stores this token for this Entropy project at <strong>https://github.com</strong>. Saving does not contact GitHub.</p>
   {:else}<p class="hint">Use a GitLab token with the <code>api</code> scope. The controller stores it for this Entropy project{#if origin} at <strong>{origin}</strong>{/if}. Saving does not contact GitLab. Select <b>Test connection</b> to check the account.</p>{/if}
   {#if busy}<p class="hint" role="status">Reading or updating token status...</p>
   {:else if error}<div class="note warn" role="alert">{error} <button type="button" class="btn small" onclick={read}>Refresh token status</button></div>
