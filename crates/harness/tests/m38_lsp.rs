@@ -83,7 +83,7 @@ fn settings_api_lists_servers_with_install_status_and_overrides() {
         .find(|row| row["language"] == "rust")
         .expect("rust is in the registry");
     assert_eq!(rust["command"], "rust-analyzer");
-    // install_hint is present only when the server is missing.
+    // A resolved program does not need an install hint.
     assert_eq!(rust["installed"], true, "{rust}");
     assert!(rust["prerequisite"].as_str().unwrap().contains("toolchain"));
     // This host has rust-analyzer installed; the resolved path must exist.
@@ -98,7 +98,13 @@ fn settings_api_lists_servers_with_install_status_and_overrides() {
         .find(|row| row["language"] == "typescript")
         .unwrap();
     if ts["installed"] == false {
-        assert!(ts["install_hint"].as_str().unwrap().contains("npm"));
+        match ts["lookup_issue"].as_str() {
+            Some("permission_denied" | "not_executable") => {
+                assert!(ts["install_hint"].is_null(), "{ts}");
+            }
+            None => assert!(ts["install_hint"].as_str().unwrap().contains("npm")),
+            Some(issue) => panic!("unknown lookup issue: {issue}"),
+        }
     }
 
     // An override changes the command and disables a language.
@@ -152,6 +158,70 @@ fn settings_api_lists_servers_with_install_status_and_overrides() {
         overrides.iter().all(|row| row["command"] != json!("")),
         "empty commands are cleared, not stored: {overrides:?}"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn settings_api_rechecks_language_server_access_without_running_it() {
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let root = Controller::scratch("m38-lsp-lookup");
+    let controller = Arc::new(Controller::open_fixture(&root, 1).unwrap());
+    let api = Api::new(controller.clone());
+    let modules = root.join("fixture-module");
+    fs::create_dir(&modules).unwrap();
+    let target = modules.join("cli");
+    let link = root.join("typescript-language-server");
+    let marker = root.join("executed");
+    fs::write(
+        &target,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&target, &link).unwrap();
+    let (status, body) = api.handle(
+        "PUT",
+        "/api/lsp/typescript",
+        &json!({"command": link, "enabled": true}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let row = || {
+        let (status, body) = api.handle("GET", "/api/lsp", "");
+        assert_eq!(status, 200, "{body}");
+        parsed(&body)["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["language"] == "typescript")
+            .unwrap()
+            .clone()
+    };
+    let non_executable = row();
+    assert_eq!(non_executable["state"], "missing", "{non_executable}");
+    assert_eq!(non_executable["lookup_issue"], "not_executable");
+    assert_eq!(non_executable["install_hint"], Value::Null);
+    assert!(controller.lsp.resolve_command("typescript").is_err());
+
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&modules, fs::Permissions::from_mode(0o000)).unwrap();
+    let inaccessible = row();
+    let metadata = fs::metadata(&link);
+    fs::set_permissions(&modules, fs::Permissions::from_mode(0o700)).unwrap();
+    // A privileged runner can still traverse mode 000; this case requires
+    // the same unprivileged permissions as the running controller.
+    if metadata.is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) {
+        assert_eq!(inaccessible["state"], "missing", "{inaccessible}");
+        assert_eq!(inaccessible["lookup_issue"], "permission_denied");
+        assert_eq!(inaccessible["install_hint"], Value::Null);
+    }
+
+    let found = row();
+    assert_eq!(found["state"], "installed", "{found}");
+    assert_eq!(found["resolved_path"], json!(link));
+    assert!(found.get("lookup_issue").is_none());
+    assert!(!marker.exists(), "checking must not launch the server");
 }
 
 #[test]

@@ -126,7 +126,7 @@ export const RUNTIME = [
 // The row state comes from two lists: a server row says whether the configured command resolves on the controller host, and an override says
 // whether the operator turned the language off. A disabled language also reads as "not installed" in the server list (the controller cannot
 // resolve a server it will not use), so the override decides first.
-export const LSP_STATES = {installed: {label: 'Installed', tone: 'ok'}, missing: {label: 'Not installed', tone: 'unknown'}, disabled: {label: 'Disabled', tone: 'warn'}};
+export const LSP_STATES = {installed: {label: 'Installed', tone: 'ok'}, missing: {label: 'Unavailable', tone: 'unknown'}, disabled: {label: 'Disabled', tone: 'warn'}};
 export function lspRows(r) {
   const servers = Array.isArray(r?.servers) ? r.servers : [], overrides = Array.isArray(r?.overrides) ? r.overrides : [];
   return servers.filter(s => s && typeof s.language === 'string' && s.language).map(s => {
@@ -134,7 +134,8 @@ export function lspRows(r) {
     const enabled = o ? o.enabled !== false : true;
     const state = !enabled ? 'disabled' : s.installed ? 'installed' : 'missing';
     return {language: s.language, command: String(s.command ?? ''), override: o?.command ? String(o.command) : '', enabled, state, installed: !!s.installed,
-      path: s.installed ? String(s.resolved_path ?? '') : '', hint: s.install_hint ? String(s.install_hint) : '', prerequisite: s.prerequisite ? String(s.prerequisite) : ''};
+      path: s.installed ? String(s.resolved_path ?? '') : '', hint: s.install_hint ? String(s.install_hint) : '', prerequisite: s.prerequisite ? String(s.prerequisite) : '',
+      lookupIssue: state === 'missing' ? s.lookup_issue : undefined};
   });
 }
 export const lspCounts = rows => ({installed: rows.filter(r => r.state === 'installed').length, missing: rows.filter(r => r.state === 'missing').length, disabled: rows.filter(r => r.state === 'disabled').length});

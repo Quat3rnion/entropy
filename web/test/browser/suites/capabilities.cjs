@@ -92,8 +92,8 @@ module.exports = suite('capabilities', [
     assert.equal(await e.getAttribute('role'), 'alert'); assert.ok(await e.evaluate(x => x.classList.contains('bad'))); assert.match(await e.innerText(), /need the GitLab settings[\s\S]*forge store is locked \(500\)/); assert.equal(await t.page.locator('[data-settings-error]').getAttribute('role'), 'alert');
     await t.shot(`cap-gitlab-retry-${t.vpName}.png`); await noOverflow(t); await e.getByRole('button', {name: 'Retry'}).click(); await t.page.waitForTimeout(300); await t.page.locator('[data-settings-retry]').click(); await t.page.locator('[data-forge-empty]').waitFor(); assert.equal(await e.count(), 0);
   }},
-  {name: 'lsp: an empty language list says what to do next (install a server, for example rustup component add rust-analyzer, then Refresh); the 404 note stays separate', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'lsp: an empty language list explains that the controller declares no languages; the 404 note stays separate', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await fake(t.page).route(['GET /api/lsp'], r => json(r, {servers: [], overrides: []})); await cc(t, 'Language servers'); const e = t.page.locator('[data-lsp-empty]'); await e.waitFor();
-    assert.match(await e.innerText(), /No language servers are configured for this controller[\s\S]*rustup component add rust-analyzer[\s\S]*Refresh/); assert.equal(await t.page.locator('[data-lsp-error]').count(), 0); await t.shot(`cap-lsp-empty-${t.vpName}.png`); await noOverflow(t);
+    assert.match(await e.innerText(), /No language servers are configured for this controller[\s\S]*Check installed servers/); assert.equal(await t.page.locator('[data-lsp-error]').count(), 0); await t.shot(`cap-lsp-empty-${t.vpName}.png`); await noOverflow(t);
   }}
 ]);

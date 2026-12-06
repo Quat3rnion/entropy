@@ -255,31 +255,77 @@ impl LspSettings {
             .command
             .clone()
             .unwrap_or_else(|| server.command.clone());
-        let resolved = which(&configured).ok_or_else(|| LspError::Missing(server.clone()))?;
+        let resolved = which(&configured).map_err(|issue| match issue {
+            LookupIssue::Missing => LspError::Missing(server.clone()),
+            LookupIssue::PermissionDenied => LspError::CommandPermissionDenied(configured),
+            LookupIssue::NotExecutable => LspError::CommandNotExecutable(configured),
+        })?;
         Ok((server, resolved))
     }
 }
 
-/// Minimal PATH lookup without spawning a shell.
-fn which(command: &str) -> Option<PathBuf> {
-    if command.contains('/') {
-        let path = PathBuf::from(command);
-        return path.is_file().then_some(path);
+#[derive(Clone, Copy)]
+enum LookupIssue {
+    Missing,
+    PermissionDenied,
+    NotExecutable,
+}
+
+fn check_executable(path: &Path) -> Result<(), LookupIssue> {
+    let metadata = path.metadata().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            LookupIssue::PermissionDenied
+        } else {
+            LookupIssue::Missing
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(LookupIssue::NotExecutable);
     }
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
-        let candidate = dir.join(command);
-        if candidate.is_file() {
-            return Some(candidate);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(LookupIssue::NotExecutable);
         }
     }
-    None
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use rustix::fs::{accessat, Access, AtFlags, CWD};
+        accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS)
+            .map_err(|_| LookupIssue::NotExecutable)?;
+    }
+    Ok(())
+}
+
+/// Look up a runnable file without launching it. An inaccessible entry
+/// must not hide a usable copy later on PATH.
+fn which(command: &str) -> Result<PathBuf, LookupIssue> {
+    let path = PathBuf::from(command);
+    if command.contains('/') || path.is_absolute() {
+        check_executable(&path)?;
+        return Ok(path);
+    }
+    let mut issue = LookupIssue::Missing;
+    let paths = std::env::var_os("PATH").ok_or(issue)?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(command);
+        match check_executable(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(LookupIssue::Missing) => {}
+            Err(problem) if matches!(issue, LookupIssue::Missing) => issue = problem,
+            Err(_) => {}
+        }
+    }
+    Err(issue)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LspError {
     Unavailable(String),
     Missing(LanguageServer),
+    CommandPermissionDenied(String),
+    CommandNotExecutable(String),
     Spawn(String),
     Protocol(String),
     Timeout(String),
@@ -297,6 +343,13 @@ impl std::fmt::Display for LspError {
                 "{} is not installed. Install it on the controller host: {}",
                 server.command, server.install_hint
             ),
+            Self::CommandPermissionDenied(command) => write!(
+                f,
+                "the controller does not have permission to access {command}"
+            ),
+            Self::CommandNotExecutable(command) => {
+                write!(f, "{command} is not executable by the controller")
+            }
             Self::Spawn(msg) => write!(f, "could not start the language server: {msg}"),
             Self::Protocol(msg) => write!(f, "language server protocol error: {msg}"),
             Self::Timeout(what) => write!(f, "{what} did not arrive in time"),
@@ -731,24 +784,21 @@ pub fn installed_status(settings: &LspSettings) -> Vec<Value> {
                 .find(|value| value.language == server.language)
                 .cloned();
             let disabled = over.as_ref().is_some_and(|value| !value.enabled);
-            let (state, resolved, hint) = if disabled {
-                ("disabled".to_string(), String::new(), None)
+            let (state, resolved, hint, lookup_issue) = if disabled {
+                ("disabled", String::new(), None, None)
             } else {
                 match settings.resolve_command(&server.language) {
-                    Ok((_, path)) => ("installed".to_string(), path.display().to_string(), None),
-                    Err(LspError::Missing(_)) => (
-                        "missing".to_string(),
-                        String::new(),
-                        Some(server.install_hint.clone()),
-                    ),
-                    Err(_) => (
-                        "missing".to_string(),
-                        String::new(),
-                        Some(server.install_hint.clone()),
-                    ),
+                    Ok((_, path)) => ("installed", path.display().to_string(), None, None),
+                    Err(LspError::CommandPermissionDenied(_)) => {
+                        ("missing", String::new(), None, Some("permission_denied"))
+                    }
+                    Err(LspError::CommandNotExecutable(_)) => {
+                        ("missing", String::new(), None, Some("not_executable"))
+                    }
+                    Err(_) => ("missing", String::new(), Some(&server.install_hint), None),
                 }
             };
-            json!({
+            let mut status = json!({
                 "language": server.language,
                 "command": server.command,
                 "state": state,
@@ -756,7 +806,11 @@ pub fn installed_status(settings: &LspSettings) -> Vec<Value> {
                 "resolved_path": resolved,
                 "install_hint": hint,
                 "prerequisite": server.prerequisite,
-            })
+            });
+            if let Some(issue) = lookup_issue {
+                status["lookup_issue"] = json!(issue);
+            }
+            status
         })
         .collect()
 }

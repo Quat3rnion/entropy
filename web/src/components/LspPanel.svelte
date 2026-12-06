@@ -9,14 +9,19 @@
   import {api, put, enc} from '../lib/api.js';
   import {lspRows, lspCounts, lspPayload, lspCommandProblem, LSP_STATES} from '../lib/settings.js';
   let data = $state(null), err = $state(''), drafts = $state({}), rowErr = $state({}), saved = $state({});
+  let checking = $state(false);
   const rows = $derived(lspRows(data));
   const counts = $derived(lspCounts(rows));
   const missing = $derived(err && /\(404\)/.test(err));
   async function load() {
-    try { data = await api('/lsp'); err = ''; for (const r of lspRows(data)) drafts[r.language] ??= r.override; } catch (e) { err = e.message; }
+    checking = true; err = '';
+    try { data = await api('/lsp', {cache: 'no-store'}); for (const r of lspRows(data)) drafts[r.language] ??= r.override; }
+    catch (e) { data = null; err = e.message; }
+    finally { checking = false; }
   }
   onMount(load);
   async function save(r, change, msg) {
+    if (checking || ui.busy || adminNeed) return;
     rowErr[r.language] = ''; saved[r.language] = '';
     const ok = await submit(async () => { const x = await put(`/lsp/${enc(r.language)}`, lspPayload(r, change)); await load(); drafts[r.language] = x.command ?? ''; return x; }, msg, r.language);
     if (ok) saved[r.language] = msg; else rowErr[r.language] = ui.failure;
@@ -31,35 +36,37 @@
 
   <section class="panel" aria-labelledby="lsp-h">
     <header><h2 id="lsp-h">Language servers {#if data}<span class="count" data-lsp-count>{rows.length}</span>{/if}</h2>
-      <span class="cluster">{#if data}<span class="faint xs" data-lsp-summary>{counts.installed} installed, {counts.missing} not installed, {counts.disabled} disabled</span>{/if}<button class="btn small" onclick={load}>Refresh</button><RoleNeed need={adminNeed} what="the language server switches" /></span></header>
+      <span class="cluster"><button class="btn small" disabled={checking || ui.busy} onclick={load}>Check installed servers</button><RoleNeed need={adminNeed} what="the language server switches" /></span></header>
     <div class="body">
-      <p class="hint xs">Install servers on the controller host yourself.<InfoNote topic="server lookup" data-lsp-host>The controller looks each server up on its own host (its PATH, or the path you set). It never runs an install command: install a server on the controller host yourself, then press Refresh.</InfoNote></p>
+      <p class="hint" data-lsp-host>The controller account checks its own PATH or the command path you set. It does not install or start servers.</p>
+      <p class="hint xs" role="status" data-lsp-summary>{#if checking}Checking installed servers…{:else if data}Check complete: {counts.installed} installed, {counts.missing} unavailable, {counts.disabled} disabled.{/if}</p>
       {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-lsp-error>{missing ? 'This controller has no language server endpoint (HTTP 404). ' : 'The language servers could not be read. '}{err}</p>
-      {:else if !data}<p class="hint">Reading language servers...</p>
-      {:else if !rows.length}<div class="empty left" data-lsp-empty><h3>No language servers are configured for this controller</h3><p>The controller declares no language. Install a server on the controller host, for example <code>rustup component add rust-analyzer</code>, update the controller if it is older than language server support, then press Refresh.</p></div>
-      {:else}
+      {:else if data && !rows.length}<div class="empty left" data-lsp-empty><h3>No language servers are configured for this controller</h3><p>The controller returned no languages to check. Verify that your controller version supports language servers, then select Check installed servers.</p></div>
+      {:else if data}
         <div class="table-wrap free">
           <table class="data lsp-table">
             <thead><tr><th>Language</th><th>Server</th><th>State</th><th>Details</th><th><span class="sr">Actions</span></th></tr></thead>
             <tbody>
               {#each rows as r (r.language)}
                 {@const st = LSP_STATES[r.state]}{@const problem = lspCommandProblem(drafts[r.language])}
+                {@const inaccessible = r.state === 'missing' && (r.lookupIssue === 'permission_denied' || r.lookupIssue === 'not_executable')}
                 <tr data-lsp-row={r.language} data-state={r.state}>
                   <th scope="row" data-label="Language"><b>{r.language}</b></th>
                   <td data-label="Server" class="wrap"><code class="wrap-any" data-lsp-command>{r.override || r.command}</code>{#if r.override}<span class="cell-sub">override; default {r.command}</span>{/if}</td>
-                  <td data-label="State"><span class="badge" data-tone={st.tone} data-lsp-state><span class="shape" aria-hidden="true"></span>{st.label}</span></td>
+                  <td data-label="State"><span class="badge" data-tone={inaccessible ? 'warn' : st.tone} data-lsp-state><span class="shape" aria-hidden="true"></span>{inaccessible ? 'Not accessible' : st.label}</span></td>
                   <td data-label="Details" class="wrap lsp-detail">
                     {#if r.state === 'installed'}<span class="cell-sub">Resolved to</span><code class="wrap-any" data-lsp-path>{r.path}</code>
-                    {:else if r.state === 'missing'}<span class="cell-sub">Install on the controller host:</span><code class="wrap-any lsp-install" data-lsp-hint tabindex="0" title="Select to copy; run it on the controller host">{r.hint || 'no install command is known'}</code>
+                    {:else if inaccessible}<span class="cell-sub">{r.lookupIssue === 'permission_denied' ? 'Permission denied during lookup. Check that the controller account can access the command and its parent directories.' : 'The command is not executable. Check its path and execute permissions on the controller host.'}</span>
+                    {:else if r.state === 'missing'}<span class="cell-sub">Command not found or not accessible to the controller account.</span>{#if r.hint}<span class="cell-sub">If not installed:</span><code class="wrap-any lsp-install" data-lsp-hint tabindex="0" title="Select to copy; run it on the controller host">{r.hint}</code>{/if}
                     {:else}<span class="cell-sub" data-lsp-disabled-note>Turned off here: agents get no LSP diagnostics for {r.language}.</span>{/if}
                     {#if r.prerequisite}<p class="note warn slim" role="note" data-lsp-prereq><b>Needs</b> {r.prerequisite}.</p>{/if}
                   </td>
                   <td data-label="Actions" class="wrap">
                     <div class="lsp-acts">
-                      <button class="btn small" class:primary={!r.enabled} disabled={ui.busy || !!adminNeed} onclick={() => toggle(r)} aria-pressed={r.enabled} aria-label="{r.enabled ? 'Disable' : 'Enable'} the {r.language} language server" data-lsp-toggle>{r.enabled ? 'Disable' : 'Enable'}</button>
+                      <button class="btn small" class:primary={!r.enabled} disabled={checking || ui.busy || !!adminNeed} onclick={() => toggle(r)} aria-pressed={r.enabled} aria-label="{r.enabled ? 'Disable' : 'Enable'} the {r.language} language server" data-lsp-toggle>{r.enabled ? 'Disable' : 'Enable'}</button>
                       <form class="lsp-cmd" aria-label="Command for {r.language}" onsubmit={e => { e.preventDefault(); if (!problem && changed(r)) saveCommand(r); }}>
                         <label class="field"><span class="sr">Command for {r.language}</span><input bind:value={drafts[r.language]} placeholder={r.command} autocomplete="off" spellcheck="false" data-lsp-input></label>
-                        <button class="btn small" disabled={ui.busy || !!problem || !changed(r)} data-lsp-save>{String(drafts[r.language] ?? '').trim() || !r.override ? 'Save' : 'Clear'}</button>
+                        <button class="btn small" disabled={checking || ui.busy || !!adminNeed || !!problem || !changed(r)} data-lsp-save>{String(drafts[r.language] ?? '').trim() || !r.override ? 'Save' : 'Clear'}</button>
                       </form>
                     </div>
                     {#if problem}<p class="hint xs bad-t" data-problem>{problem}</p>{/if}
