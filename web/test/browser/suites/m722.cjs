@@ -76,7 +76,7 @@ module.exports = suite('m722', [
     await t.page.getByRole('button', {name: 'Save orchestrator'}).click(); await t.page.waitForTimeout(300);
     assert.equal(st.calls.at(-1).m, 'PUT'); assert.equal(st.calls.at(-1).body.model, 'small-2');
     await t.page.getByRole('button', {name: 'Add global agent'}).click(); const ac = t.combo('Agent model'); await ac.waitFor(); assert.equal(await ac.isDisabled(), false);
-    await noOverflow(t); await c.scrollIntoViewIfNeeded(); await t.shot(`m722-agent-model-${t.vpName}.png`);
+    await noOverflow(t); await ac.scrollIntoViewIfNeeded(); await t.shot(`m722-agent-model-${t.vpName}.png`);
   }},
   {name: 'm722 agents: with no providers the model select is disabled and says "no providers configured" with a link to Providers; a failed read is an alert with Retry', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     provs(t, []); H.fakeAgents(t); await H.cc(t, 'Agents');

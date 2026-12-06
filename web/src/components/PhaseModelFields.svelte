@@ -6,7 +6,7 @@
   import {goTo} from '../lib/store.svelte.js';
   import {phaseKey, phaseModelOptions, targetLabel} from '../lib/phaseModels.js';
 
-  let {model = $bindable(null), defaultField = false, planner = $bindable(null), editor = $bindable(null), summary = $bindable(null), summaryField = false, project = null, disabled = false, inherit = false} = $props();
+  let {model = $bindable(null), defaultField = false, planner = $bindable(null), editor = $bindable(null), summary = $bindable(null), summaryField = false, project = null, disabled = false, inherit = false, onproviders = () => goTo('settings:providers')} = $props();
   let providers = $state([]), routes = $state([]), error = $state(''), loading = $state(true);
   const options = $derived(phaseModelOptions(routes, providers, project));
   const target = value => options.find(o => o.value === value)?.target ?? null;
@@ -35,6 +35,6 @@
   </div>
   {#if error}<p class="note bad slim" role="alert">{error} <button type="button" class="btn small" onclick={load}>Retry</button></p>{/if}
   {#if !loading && !options.length}
-    <p class="note warn slim" role="status">No model choices are available. Add or enable a provider. <button type="button" class="btn small" onclick={() => goTo('settings:providers')}>Open Providers</button></p>
+    <p class="note warn slim" role="status">No model choices are available. Add or enable a provider. <button type="button" class="btn small" onclick={onproviders}>Open Providers</button></p>
   {/if}
 </div>

@@ -86,15 +86,20 @@ module.exports = suite('m789', [
     await noOverflow(t);
     await t.shot(`m789-card-models-${t.vpName}.png`);
   }},
-  {name:'m789 operator settings change phase models without changing agent identity', needs:['cards'], fn:async t => {
+  {name:'m789 operator settings change phase models without changing agent identity', viewports:['desktop', 'mobile'], needs:['cards'], fn:async t => {
     const {card, calls} = await mock(t);
     await t.open({view:'settings'});
     await t.page.getByRole('button', {name:'Agents', exact:true}).click();
     await t.page.getByRole('button', {name:'Set phase models for project agent worker'}).click();
+    const dialog = t.page.getByRole('dialog', {name:'Phase models for worker'});
+    assert.ok(await dialog.isVisible(), 'Phase model changes belong in a named modal.');
     await pick(t, 'Planner model', 'arch', /Route architect/);
     await pick(t, 'Editor model', 'editor', /Fixture \/ editor-model/);
+    t.page.once('dialog', d => d.dismiss()); await dialog.getByRole('button', {name:'Cancel'}).click();
+    await t.shot(`agent-phase-models-${t.vpName}.png`);
     await t.page.getByRole('button', {name:'Save phase models'}).click();
     await t.page.getByText('Planner: Route architect · Editor: editor-model', {exact:true}).waitFor();
+    assert.ok(await t.page.getByRole('button', {name:'Set phase models for project agent worker'}).evaluate(el => el === document.activeElement));
     assert.deepEqual(calls, [{name:'worker', scope:{project:card.project_id}, planner_model:planner, editor_model:editor}]);
   }},
   {name:'m789 viewer cannot change card phase selections', needs:['cards'], fn:async t => {

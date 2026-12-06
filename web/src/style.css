@@ -1775,6 +1775,24 @@ button.badge.pj-chip:hover { border-color: var(--line-strong); }
 .best-of-grid > * { min-width: 0; }
 .best-of-grid > .item-card { margin-block-start: 0; }
 
+/* Named agent editors: keep pickers in the dialog top layer, with viewport coordinates. */
+.dialog[data-variant='agent-editor'] {
+  inset: 0;
+  margin: auto;
+  transform: none;
+  width: min(52rem, calc(100% - var(--s-5)));
+  max-height: calc(100dvh - var(--s-5));
+}
+.dialog[data-variant='agent-editor'] .dialog-head { flex: none; }
+.dialog[data-variant='agent-editor'] .dialog-head h2 { min-width: 0; overflow-wrap: anywhere; }
+.dialog[data-variant='agent-editor'] .dialog-body { display: flex; flex-direction: column; padding: 0; min-height: 0; }
+.agent-editor-form { min-height: 0; display: flex; flex-direction: column; }
+.agent-editor-fields { min-width: 0; min-height: 0; margin: 0; padding: var(--pad-panel); border: 0; overflow: auto; overscroll-behavior: contain; }
+.agent-editor-fields > fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.agent-editor-fields .split { align-items: start; }
+.agent-editor-actions { display: grid; gap: var(--gap-in); flex: none; max-height: 35dvh; overflow: auto; padding: var(--s-3) var(--pad-panel); border-top: 1px solid var(--line-soft); }
+.agent-editor-actions .cluster { justify-content: end; }
+
 /* M7.90: environment form and setup log. */
 [data-environments] .item-card, .environment-field { min-width: 0; }
 .environment-field { display: grid; gap: var(--gap-in); }

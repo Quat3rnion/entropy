@@ -2,7 +2,8 @@
   // Agents in Control Center, in three separate places: the orchestrator (a singleton), global agents (inherited by every project) and the agents of one
   // project. A project agent with the name of a global agent overrides it in that project. The controller stores and resolves them; names are scoped.
   import InfoNote from './InfoNote.svelte';
-  import {onMount, tick} from 'svelte';
+  import Dialog from './Dialog.svelte';
+  import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import RulePicker from './RulePicker.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -10,14 +11,15 @@
   import AgentModelField from './AgentModelField.svelte';
   import PhaseModelFields from './PhaseModelFields.svelte';
   import {phaseKey, targetLabel} from '../lib/phaseModels.js';
-  import {ui, submit, need, refreshAgents, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {ui, submit, need, refreshAgents, projectRows, projectLabel, goTo} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/agents'));
   const globalCreatePath = '/agents/definitions/global/create';
-  const projectCreatePath = $derived(`/projects/${enc(pid)}/agents/create`);
+  const projectAgentsPath = id => `/projects/${enc(id)}/agents`;
+  const projectCreatePath = id => `${projectAgentsPath(id)}/create`;
   const createNeed = path => ui.auth?.principal ? need('POST', path, {signedIn: true}) : 'operator';
   const globalCreateNeed = $derived(createNeed(globalCreatePath));
-  const projectCreateNeed = $derived(createNeed(projectCreatePath));
+  const projectCreateNeed = $derived(createNeed(projectCreatePath(pid)));
   const saveOrchNeed = $derived(need('PUT', '/agents/global'));
   const resetOrchNeed = $derived(need('POST', '/agents/global/reset'));
   const phaseNeed = $derived(need('PATCH', '/agents/phase-models'));
@@ -27,8 +29,8 @@
 
   let orch = $state(null), orchErr = $state(''), o = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: []});
   let globals = $state(null), globalErr = $state(''), pid = $state(ui.project), proj = $state(null), projErr = $state('');
-  let ed = $state(null), a = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: []}), createError = $state(''), nameInput;
-  const formNeed = $derived(ed?.name ? adminNeed : ed?.scope === 'project' ? projectCreateNeed : globalCreateNeed);
+  let ed = $state(null), a = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: []}), saveError = $state('');
+  const formNeed = $derived(ed?.name ? adminNeed : ed?.scope === 'project' ? createNeed(projectCreatePath(ed.project)) : globalCreateNeed);
   let phaseProfile = $state(null), planner = $state(null), editor = $state(null), phaseError = $state('');
   const phaseDirty = $derived(phaseKey(planner) !== phaseKey(phaseProfile?.planner_model) || phaseKey(editor) !== phaseKey(phaseProfile?.editor_model));
   let oPending = $state([]), aPending = $state([]);
@@ -39,7 +41,8 @@
   const globalNames = $derived(new Set((globals ?? []).map(g => g.name)));
   const formProblem = $derived(ed ? (ed.name ? promptProblem(a) : agentProblem(a)) : '');
   const nameClash = $derived(ed && !ed.name && globalNames.has(a.name.trim()));
-  const projClash = $derived(ed && !ed.name && (proj ?? []).some(x => typeof x.scope === 'object' && x.name === a.name.trim()));
+  const draftProjectRows = $derived(ed?.project === pid ? proj : ed?.projectRows);
+  const projClash = $derived(ed && !ed.name && (draftProjectRows ?? []).some(x => typeof x.scope === 'object' && x.name === a.name.trim()));
   const model = d => d.model || 'caller decides';
 
   function showOrch(def) {
@@ -50,23 +53,30 @@
     catch (e) { orchErr = e.message; }
   }
   async function loadGlobals() { try { globals = await api('/agents/definitions/global'); globalErr = ''; } catch (e) { globalErr = e.message; } }
-  async function loadProject() {
-    proj = null; projErr = ''; if (!pid) return; const id = pid;
+  async function loadProject(refresh = false) {
+    if (!refresh) proj = null; projErr = ''; if (!pid) return; const id = pid;
     try { const r = await api(`/projects/${enc(id)}/agents`); if (id === pid) proj = r; } catch (e) { if (id === pid) projErr = e.message; }
   }
   // Providers feed the model selects (M7.22). Read once on mount; Retry reads again.
   let providers = $state(null), provErr = $state('');
   async function loadProviders() { provErr = ''; providers = null; try { providers = await api('/providers'); } catch (e) { provErr = e.message; } }
-  const reloadAll = async () => { await Promise.all([loadGlobals(), loadProject()]); refreshAgents(); };
+  const reloadAll = async () => { await Promise.all([loadGlobals(), loadProject(true)]); refreshAgents(); };
   onMount(() => { loadOrch(); loadGlobals(); refreshAgents(); loadProviders(); });
-  $effect(() => { pid; ed = null; phaseProfile = null; loadProject(); });
+  $effect(() => { pid; loadProject(); });
   $effect(() => { if (!pid && ui.project) pid = ui.project; });
 
-  const open = async (scope, d) => {
-    phaseProfile = null; createError = ''; aPending = []; ed = {scope, name: d?.name ?? ''}; a = d ? agentToForm(d) : blank();
-    if (!d) { await tick(); nameInput?.focus(); }
+  const open = (scope, d) => {
+    phaseProfile = null; saveError = ''; aPending = []; a = d ? agentToForm(d) : blank();
+    ed = {scope, project: pid, projectRows: proj, name: d?.name ?? '', initial: JSON.stringify(a)};
   };
   const close = () => { ed = null; a = blank(); };
+  function dismiss() {
+    if (ui.busy) return false;
+    const dirty = ed ? ed.initial !== JSON.stringify(a) || aPending.length > 0 : phaseDirty;
+    if (dirty && !window.confirm('Discard your unsaved changes?')) return false;
+    close(); phaseProfile = null; return true;
+  }
+  const openProviders = () => { if (dismiss()) goTo('settings:providers'); };
 
   const saveOrch = () => submit(async () => { await put('/agents/global', {name: o.name.trim() || 'orchestrator', soul_md: o.soul_md, system_prompt: o.system_prompt, model: o.model.trim(), tool_allow: toolsOf([...o.tools, ...oPending]), scope: 'global'}); await loadOrch(); refreshAgents(); }, 'Orchestrator saved.', 'orchestrator');
   const resetOrch = () => submit(async () => { showOrch(await api('/agents/global/reset', {method: 'POST'})); refreshAgents(); }, 'Orchestrator reset to default.', 'orchestrator');
@@ -77,10 +87,10 @@
     const left = scope === 'global' ? await api('/agents/definitions/global') : (await api(`/projects/${enc(scope)}/agents`)).filter(x => typeof x.scope === 'object');
     if (left.some(x => x.name === name)) throw new Error(`The controller answered but "${name}" is still listed. Names with special characters cannot be addressed.`);
   }
-  const save = async () => { if (formNeed || ui.busy) return; const nm = a.name.trim(), form = ed; createError = ''; const ok = await submit(async () => {
-    const scope = ed.scope, editing = ed.name;
-    if (!editing) { await post(scope === 'project' ? projectCreatePath : globalCreatePath, agentPayload(withPending(a), scope === 'project' ? {project: pid} : 'global')); }
-    else if (scope === 'project') { await post(`/projects/${enc(pid)}/agents`, agentPayload(withPending(a), {project: pid})); }
+  const save = async () => { if (formNeed || ui.busy) return; const nm = a.name.trim(), form = ed; saveError = ''; const ok = await submit(async () => {
+    const {scope, name: editing, project} = form;
+    if (!editing) { await post(scope === 'project' ? projectCreatePath(project) : globalCreatePath, agentPayload(withPending(a), scope === 'project' ? {project} : 'global')); }
+    else if (scope === 'project') { await post(projectAgentsPath(project), agentPayload(withPending(a), {project})); }
     else {
       // The controller refuses to overwrite a registered global agent, so an edit removes it and registers it again. The old definition is put back if that fails.
       const old = (globals ?? []).find(x => x.name === editing);
@@ -88,9 +98,9 @@
       try { await post('/agents/definitions/global', agentPayload(withPending(a), 'global')); }
       catch (e) { if (old) await post('/agents/definitions/global', old).catch(() => {}); throw e; }
     }
-    close(); await reloadAll(); return scope;
+    await reloadAll(); return scope;
   }, s => `${s === 'global' ? 'Global' : 'Project'} agent ${nm} saved.`, nm);
-    if (!ok && ed === form && !form.name) createError = ui.failure;
+    if (ed === form) { if (ok) close(); else saveError = ui.failure; }
   };
   const remove = (d, scope) => submit(async () => { await removeChecked(d.name, scope === 'global' ? 'global' : pid); if (ed?.name === d.name && ed.scope === (scope === 'global' ? 'global' : 'project')) close(); await reloadAll(); },
     scope === 'global' ? `Global agent ${d.name} removed.` : `Project agent ${d.name} removed.`, d.name);
@@ -105,10 +115,9 @@
     const ok = await submit(async () => {
       const {name, scope} = profile;
       await api('/agents/phase-models', {method: 'PATCH', body: JSON.stringify({name, scope, planner_model: planner, editor_model: editor})});
-      if (phaseProfile === profile) phaseProfile = null;
       await reloadAll();
     }, 'Phase models saved.', profile.name);
-    if (!ok && phaseProfile === profile) phaseError = ui.failure;
+    if (phaseProfile === profile) { if (ok) phaseProfile = null; else phaseError = ui.failure; }
   }
 </script>
 
@@ -204,36 +213,48 @@
   </section>
 
   {#if phaseProfile}
-    <section class="panel" aria-labelledby="agent-phase-h">
-      <header><h2 id="agent-phase-h">Phase models for {phaseProfile.name}</h2></header>
-      <form class="body form narrow" aria-label="Agent phase models" onsubmit={e => { e.preventDefault(); savePhase(); }}>
-        <PhaseModelFields bind:planner bind:editor project={phaseProfile.scope?.project} disabled={ui.busy || !!phaseNeed} />
-        {#if phaseError}<p class="note bad" role="alert" data-row-error>{phaseError}</p>{/if}
-        <div class="cluster">
-          <button class="btn primary" disabled={ui.busy || !!phaseNeed || !phaseDirty}>Save phase models</button>
-          <button type="button" class="btn" onclick={() => (phaseProfile = null)}>Cancel</button>
+    <Dialog title="Phase models for {phaseProfile.name}" variant="agent-editor" onclose={dismiss}>
+      <form class="agent-editor-form" aria-label="Agent phase models" onsubmit={e => { e.preventDefault(); savePhase(); }}>
+        <div class="form agent-editor-fields">
+          <p class="hint">{phaseProfile.scope === 'global' ? 'Global agent' : `Project agent in ${projectLabel(phaseProfile.scope.project)}`}</p>
+          <PhaseModelFields bind:planner bind:editor project={phaseProfile.scope?.project} disabled={ui.busy || !!phaseNeed} onproviders={openProviders} />
+        </div>
+        <div class="agent-editor-actions">
+          {#if phaseError}<p class="note bad" role="alert" data-row-error>{phaseError}</p>{/if}
+          <div class="cluster">
+            <button class="btn primary" disabled={ui.busy || !!phaseNeed || !phaseDirty}>Save phase models</button>
+            <button type="button" class="btn" disabled={ui.busy} onclick={dismiss}>Cancel</button>
+          </div>
         </div>
       </form>
-    </section>
+    </Dialog>
   {/if}
   {#if ed}
-    <section class="panel" id="ag-form" aria-labelledby="af-h">
-      <header><h2 id="af-h">{ed.name ? 'Edit' : 'Add'} {ed.scope === 'global' ? 'global' : 'project'} agent{ed.scope === 'project' ? ` in ${projectLabel(pid)}` : ''}</h2></header>
-      <form class="body form narrow" oninput={() => (createError = '')} onsubmit={e => { e.preventDefault(); if (!formProblem && !nameClash && !projClash) save(); }} aria-label="Agent definition">
-        <label class="field"><span>Name (case-sensitive)</span><input bind:this={nameInput} bind:value={a.name} maxlength={ed.name ? undefined : 96} required readonly={!!ed.name} aria-readonly={ed.name ? 'true' : undefined} autocomplete="off" spellcheck="false"></label>
-        
-        {#if nameClash}<p class="hint bad-t">A global agent with this name exists. Choose a different name.</p>
-        {:else if projClash}<p class="hint bad-t">This project already has an agent with this name. Choose a different name.</p>{/if}
-        {#if !ed.name && !nameClash && !projClash}<p class="hint">Choose a new name. It cannot match another agent in any project or the global list.</p>{/if}
-        <AgentModelField label="Agent model" bind:value={a.model} {providers} error={provErr} onretry={loadProviders} />
-        <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={a.soul_md}></textarea></label>
-        <label class="field"><span>System prompt (required)</span><textarea rows="4" bind:value={a.system_prompt} required></textarea></label>
-        <RulePicker project={pid} label="Tool allowlist" multiple bind:values={a.tools} bind:pending={aPending} mode="exact" placeholder="Search tools, or type a name" />
-        {#if ed.scope === 'global' && ed.name}<p class="hint">The controller does not overwrite a registered global agent, so saving removes it and registers it again. The old definition is put back if that fails.</p>{/if}
-        {#if createError}<p class="note bad" role="alert">{createError}</p>{/if}
-        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!formProblem || nameClash || projClash || !!formNeed}>{ed.name ? 'Save changes' : 'Create agent'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>
-        {#if formProblem && (a.name || ed.name)}<p class="hint" class:bad-t={a.name && !ed.name && /Use letters/.test(formProblem)}>Not ready: {formProblem}</p>{/if}
+    <Dialog title="{ed.name ? 'Edit' : 'Add'} {ed.scope} agent{ed.name ? ` ${ed.name}` : ''}" variant="agent-editor" onclose={dismiss}>
+      <form class="agent-editor-form" oninput={() => (saveError = '')} onsubmit={e => { e.preventDefault(); if (!formProblem && !nameClash && !projClash) save(); }} aria-label="Agent definition" aria-busy={ui.busy}>
+        <div class="agent-editor-fields">
+          <fieldset class="form" disabled={ui.busy}>
+            <legend class="sr">Agent definition</legend>
+            <p class="hint">{ed.scope === 'global' ? 'Inherited by every project unless the project overrides it.' : `Defined in ${projectLabel(ed.project)}.`}</p>
+            <div class="split">
+              <div>
+                <label class="field"><span>Name (case-sensitive)</span><input data-autofocus bind:value={a.name} maxlength={ed.name ? undefined : 96} required readonly={!!ed.name} aria-readonly={ed.name ? 'true' : undefined} autocomplete="off" spellcheck="false" aria-describedby={ed.name ? undefined : 'agent-name-hint'}></label>
+                {#if !ed.name}<p class="hint" id="agent-name-hint" class:bad-t={nameClash || projClash}>{nameClash ? 'A global agent with this name exists. Choose a different name.' : projClash ? 'This project already has an agent with this name. Choose a different name.' : 'Choose a new name. It cannot match another agent in any project or the global list.'}</p>{/if}
+              </div>
+              <AgentModelField label="Agent model" bind:value={a.model} {providers} error={provErr} onretry={loadProviders} onproviders={openProviders} />
+            </div>
+            <label class="field"><span>SOUL.md</span><textarea rows="6" bind:value={a.soul_md}></textarea></label>
+            <label class="field"><span>System prompt (required)</span><textarea rows="8" bind:value={a.system_prompt} required></textarea></label>
+            <RulePicker project={ed.project} label="Tool allowlist" multiple bind:values={a.tools} bind:pending={aPending} mode="exact" placeholder="Search tools, or type a name" />
+            {#if ed.scope === 'global' && ed.name}<p class="hint">The controller does not overwrite a registered global agent, so saving removes it and registers it again. The old definition is put back if that fails.</p>{/if}
+          </fieldset>
+        </div>
+        <div class="agent-editor-actions">
+          {#if saveError}<p class="note bad" role="alert">{saveError}</p>{/if}
+          {#if formProblem && (a.name || ed.name)}<p class="hint" class:bad-t={a.name && !ed.name && /Use letters/.test(formProblem)}>Not ready: {formProblem}</p>{/if}
+          <div class="cluster"><button class="btn primary" disabled={ui.busy || !!formProblem || nameClash || projClash || !!formNeed}>{ui.busy ? 'Saving…' : ed.name ? 'Save changes' : 'Create agent'}</button><RoleNeed need={formNeed} what="saving this agent" /><button type="button" class="btn" disabled={ui.busy} onclick={dismiss}>Cancel</button></div>
+        </div>
       </form>
-    </section>
+    </Dialog>
   {/if}
 </div>

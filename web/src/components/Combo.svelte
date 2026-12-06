@@ -8,7 +8,7 @@
   // backdrop-filter, which makes it a stacking context and the containing block of fixed
   // descendants, so a list left inside it was painted under the job strip and mispositioned.
   function portal(node) {
-    (node.closest('dialog[data-variant="best-of"]') ?? document.body).appendChild(node);
+    (node.closest('dialog:is([data-variant="best-of"], [data-variant="agent-editor"])') ?? document.body).appendChild(node);
     return {destroy() { node.remove(); }};
   }
   let {

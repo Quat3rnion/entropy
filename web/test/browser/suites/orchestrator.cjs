@@ -441,6 +441,40 @@ const SUITE = suite('orchestrator', [
     await conv(t).getByText('hello controller', {exact: true}).waitFor();
   }},
   // ================= Agents =================
+  {name: 'agents: definition editor is a scoped modal with keyboard focus and draft protection', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await agentAuth(t, 'admin'); await agentModels(t);
+    await fake(t.page).route(['GET /api/tools/catalogue'], r => json(r, ['read', 'grep'].map(name => ({name, description: name, source: {kind: 'builtin'}, input_schema: {type: 'object'}}))));
+    const st = fakeAgents(t, {globals: [AG('auditor', 'm1', ['read'])]});
+    await cc(t, 'Agents');
+    const edit = t.page.getByRole('button', {name: 'Edit global agent auditor'});
+    await edit.focus(); await edit.press('Enter');
+    await t.page.getByRole('form', {name: 'Agent definition'}).waitFor();
+    await t.shot(`agent-editor-${t.vpName}.png`);
+    const dialog = t.page.getByRole('dialog', {name: 'Edit global agent auditor'});
+    assert.ok(await dialog.isVisible(), 'Edit must open the agent definition in a named modal.');
+    const close = dialog.getByRole('button', {name: 'Close'}), cancel = dialog.getByRole('button', {name: 'Cancel'});
+    await close.focus(); await t.page.keyboard.press('Shift+Tab'); assert.ok(await cancel.evaluate(b => b === document.activeElement));
+    await t.page.keyboard.press('Tab'); assert.ok(await close.evaluate(b => b === document.activeElement));
+    await pick(t, 'Agent model', /^m2\b/);
+    const allowlist = dialog.getByRole('combobox', {name: 'Tool allowlist'});
+    await allowlist.scrollIntoViewIfNeeded();
+    await t.page.waitForTimeout(200); // A pending scroll closes a newly opened list (see openCombo).
+    await allowlist.click(); await allowlist.fill('grep');
+    await dialog.getByRole('option', {name: /^grep\b/}).click();
+    await dialog.getByRole('button', {name: 'Remove grep'}).waitFor();
+    const prompt = dialog.getByLabel(/^System prompt/);
+    await prompt.fill('Review this change.\n'.repeat(24));
+    const bounds = await dialog.boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= t.vp.width && bounds.y >= 0 && bounds.y + bounds.height <= t.vp.height);
+    assert.ok(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth));
+    t.page.once('dialog', d => d.dismiss()); await prompt.press('Escape');
+    assert.equal(await prompt.inputValue(), 'Review this change.\n'.repeat(24));
+    t.page.once('dialog', d => d.accept()); await cancel.click();
+    await dialog.waitFor({state: 'detached'});
+    assert.ok(await edit.evaluate(b => b === document.activeElement)); assert.deepEqual(st.calls, []);
+    await edit.press('Enter'); assert.equal(await prompt.inputValue(), 'You are auditor.');
+    await prompt.press('Escape'); await dialog.waitFor({state: 'detached'});
+  }},
   {name: 'agents: create requires a signed-in Operator even when panel sign-in is optional', needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
     fakeAgents(t);
     for (const role of [null, 'viewer', 'operator']) {
@@ -499,6 +533,34 @@ const SUITE = suite('orchestrator', [
     fakeAgents(t, {globals: [AG('auditor')], projects: {[t.data.projectId]: [AG('mine', '', [], {project: t.data.projectId})], [other]: [AG('theirs', '', [], {project: other})]}}); await cc(t, 'Agents'); const proj = panel(t).locator('section[aria-labelledby=ap-h]'); await proj.locator('[data-agent=mine]').waitFor();
     assert.equal(await proj.locator('input:not([role=combobox])').count(), 0, 'a typed project field exists'); await pick(t, 'Project', /Other project/); await proj.locator('[data-agent=theirs]').waitFor(); assert.equal(await proj.locator('[data-agent=mine]').count(), 0);
   }},
+  ...['create', 'edit'].map(mode => ({name: `agents: project ${mode} keeps its target if the background project changes`, needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
+    const original = t.data.projectId, other = 'prj-other-target';
+    await agentAuth(t, 'admin');
+    await fake(t.page).route(['GET /api/projects'], r => json(r, [...t.data.projects, {id: other, name: 'Other target', created_at: at, directory: null, git_url: null, default_branch: null}]));
+    const st = fakeAgents(t, {projects: {[original]: [AG('mine', '', [], {project: original})]}});
+    await cc(t, 'Agents');
+    await t.page.getByRole('button', {name: mode === 'edit' ? 'Edit project agent mine' : 'Add project agent'}).click();
+    const dialog = t.page.getByRole('dialog');
+    await dialog.getByLabel(/^System prompt/).fill('Only update the original project.');
+    // The modal makes the background inert. Simulate an out-of-band scope change through the real project picker.
+    const project = t.page.locator('section[aria-labelledby=ap-h] input[role=combobox]');
+    await project.dispatchEvent('keydown', {key: 'ArrowDown'});
+    await project.evaluate(input => input.value = 'Other target');
+    await project.dispatchEvent('input');
+    await t.page.locator('[role=listbox] [role=option]').filter({hasText: 'Other target'}).dispatchEvent('click');
+    await t.page.waitForFunction(() => document.querySelector('section[aria-labelledby=ap-h] input[role=combobox]')?.value === 'Other target');
+    const caption = await dialog.innerText();
+    if (mode === 'create') {
+      await dialog.getByLabel(/^Name/).fill('mine');
+      assert.match(await dialog.innerText(), /This project already has an agent with this name/);
+      await dialog.getByLabel(/^Name/).fill('new-agent');
+    }
+    await dialog.getByRole('button', {name: mode === 'edit' ? 'Save changes' : 'Create agent'}).click();
+    await dialog.waitFor({state: 'detached'});
+    assert.equal(st.calls.at(-1).path, `/projects/${original}/agents${mode === 'create' ? '/create' : ''}`);
+    assert.deepEqual(st.calls.at(-1).body.scope, {project: original});
+    assert.ok(!caption.includes('Defined in Other target.'));
+  }})),
   {name: 'agents: add a global agent; a duplicate name is refused before sending; edit removes and registers it again; delete needs a second click and is verified', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
     await agentAuth(t, 'admin');
     await agentModels(t);
@@ -514,14 +576,14 @@ const SUITE = suite('orchestrator', [
     await agentModels(t);
     const st = fakeAgents(t, {globals: [AG('auditor', 'keep-me', ['read'])]}); await cc(t, 'Agents'); const glob = panel(t).locator('section[aria-labelledby=ag-h]'); await glob.locator('[data-agent=auditor]').waitFor();
     let n = 0; await fake(t.page).route(['GET /api/agents/definitions/global', 'POST /api/agents/definitions/global'], r => { if (r.request().method() === 'POST' && n++ === 0) return json(r, {error: 'invalid agent definition'}, 400); return r.fallback(); });
-    await glob.getByRole('button', {name: 'Edit global agent auditor'}).click(); const af = t.page.getByRole('form', {name: 'Agent definition'}); await pick(t, 'Agent model', /^new\b/); await af.getByRole('button', {name: 'Save changes'}).click(); const bad = t.page.locator('.note.bad[role=alert]'); await bad.first().waitFor(); assert.match(await bad.first().innerText(), /invalid agent definition/);
+    await glob.getByRole('button', {name: 'Edit global agent auditor'}).click(); const af = t.page.getByRole('form', {name: 'Agent definition'}); await pick(t, 'Agent model', /^new\b/); await af.getByRole('button', {name: 'Save changes'}).click(); await af.getByRole('alert').filter({hasText: 'invalid agent definition'}).waitFor(); assert.equal(await af.getByRole('combobox', {name: 'Agent model'}).inputValue(), 'new');
     await t.page.waitForTimeout(300); assert.equal(st.globals.find(g => g.name === 'auditor')?.model, 'keep-me', 'the old definition was not restored');
   }},
   {name: 'agents: project creation rejects a global name; deleting a legacy override restores the inherited global agent', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
     await agentAuth(t, 'admin');
     const P = t.data.projectId, st = fakeAgents(t, {globals: [AG('auditor', 'g-model', ['read'])], projects: {[P]: [AG('auditor', 'p-model', [], {project: P})]}}); await cc(t, 'Agents'); const proj = panel(t).locator('section[aria-labelledby=ap-h]');
     await proj.getByRole('button', {name: 'Add project agent'}).click(); const form = t.page.getByRole('form', {name: 'Agent definition'}); await form.getByLabel(/^Name/).fill('auditor'); await form.getByLabel(/^System prompt/).fill('Audit.');
-    assert.match(await form.innerText(), /A global agent with this name exists/); assert.ok(await form.getByRole('button', {name: 'Create agent'}).isDisabled()); await form.getByRole('button', {name: 'Cancel'}).click();
+    assert.match(await form.innerText(), /A global agent with this name exists/); assert.ok(await form.getByRole('button', {name: 'Create agent'}).isDisabled()); t.page.once('dialog', d => d.accept()); await form.getByRole('button', {name: 'Cancel'}).click();
     const ov = proj.locator('[data-agent=auditor][data-kind=override]'); await ov.waitFor(); assert.equal(await proj.getByRole('list', {name: 'Inherited agents'}).locator('[data-agent=auditor]').count(), 0, 'the overridden global agent is still listed as inherited'); assert.match(await proj.innerText(), /Every global agent is overridden in this project/); await t.shot('or-override.png');
     await ov.getByRole('button', {name: 'Delete'}).click(); await ov.getByRole('button', {name: 'Confirm delete'}).click(); await t.page.locator('.note.ok', {hasText: 'Project agent auditor removed.'}).waitFor(); assert.equal(st.calls.at(-1).path, `/agents/auditor?scope=${P}`); await proj.getByRole('list', {name: 'Inherited agents'}).locator('[data-agent=auditor]').waitFor();
   }},
