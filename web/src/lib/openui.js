@@ -193,7 +193,7 @@ function toNode(v, ctx) {
     }
     case 'Button': {
       const g = ctx.group ?? {key: 'root', title: ''};
-      ctx.buttons.push({id, group: g.key});
+      ctx.buttons.push({id, group: g.key, label: text(a.label) || 'Button', value: a.value === undefined ? null : a.value});
       if (!ctx.groups.some(x => x.key === g.key)) ctx.groups.push({key: g.key, title: g.title});
       return {type: 'Button', id, props: {label: text(a.label) || 'Button', variant: ['primary', 'secondary', 'outline', 'destructive', 'ghost'].includes(a.variant) ? a.variant : 'secondary', value: a.value === undefined ? null : a.value, group: g.key}};
     }
@@ -268,6 +268,18 @@ export function buttonMessage(button, values, fields) {
   const head = `[${button.label}]${valueText(button.value) ? ' ' + valueText(button.value) : ''}`;
   const sum = valuesSummary(values, fields);
   return sum ? `${head}\n${sum}` : head;
+}
+/**
+ * True when an operator message is the answer of one of the block's Buttons: a line is "[Label] value", or "Title: [Label] value" for a card
+ * decision. A recorded transcript uses this so that a block that was answered before a reload does not take actions again.
+ */
+export function answeredBy(parsed, message) {
+  if (!parsed?.ok || !message) return false;
+  const lines = String(message).split('\n').map(l => l.trim());
+  return (parsed.buttons ?? []).some(b => {
+    const head = `[${b.label}]${valueText(b.value) ? ' ' + valueText(b.value) : ''}`;
+    return lines.some(l => l === head || l.endsWith(': ' + head));
+  });
 }
 /** Several decisions at once (one per card): one line per decision, then the values of every block. */
 export function choicesMessage(choices, blocks) {

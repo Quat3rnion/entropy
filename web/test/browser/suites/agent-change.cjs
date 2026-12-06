@@ -125,6 +125,10 @@ module.exports = suite('agent-change', [
       assert.ok(await item.getByRole('button', {name: 'Approve'}).isDisabled());
       assert.ok(await item.getByRole('button', {name: 'Deny'}).isEnabled());
     }
+    // CH-17: a request that is not in the pending list was decided or expired elsewhere; the card does not blame the controller.
+    const gone = t.page.locator('[data-chat-approval="not-on-list"]');
+    await gone.locator('[data-not-pending]').waitFor();
+    assert.doesNotMatch(await gone.innerText(), /did not provide a complete proposal/);
   }},
   {...bothScreens, viewports: ['desktop'], name: 'Unsigned Chat cannot load or approve the operator preview', fn: async t => {
     await H.agentAuth(t, null, false); H.fakeChat(t); await t.page.addInitScript(S.installStreams);

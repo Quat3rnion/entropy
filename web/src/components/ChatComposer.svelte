@@ -332,6 +332,9 @@
 
 <style>
   .command-hint { margin: 0 var(--s-3); }
+  /* While a turn streams, the right group holds the meter, Steer, Queue and Stop. On a narrow composer it may shrink and wrap, so Stop stays
+     inside the surface. */
+  .c-bar-r { flex-shrink: 1; max-width: 100%; justify-content: flex-end; }
   .command-template { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 

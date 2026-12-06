@@ -317,3 +317,26 @@ export const answerText = turn => (turn?.parts ?? []).filter(p => p.kind === 'te
 
 /** Body and decision path for an approval. */
 export const approvalPath = (requestId, verb) => `/permissions/approvals/${encodeURIComponent(requestId)}/${verb === 'approve' ? 'approve' : 'deny'}`;
+
+/**
+ * The note on the turn that started recording. turn.recordingStarted is the session the controller made; the reason names a subagent only
+ * when that session came from subagent_started (turn.parentSession), not when the controller recorded the root session lazily.
+ */
+export function recordingNote(turn) {
+  const made = typeof turn?.recordingStarted === 'string' ? turn.recordingStarted : '';
+  if (!made && turn?.recordingStarted !== true) return '';
+  return made && turn.parentSession === made
+    ? 'Recording started with this message. A subagent needs a recorded session, so the controller made one. Earlier messages of this tab are not in it.'
+    : `Recording started with this message${made ? ` in session ${made}` : ''}. Earlier messages of this tab are not in it.`;
+}
+
+/** A control response is line-based controller text: each single line break stays a line break (Markdown hard break), except in code fences. */
+export function controlText(text) {
+  const lines = String(text ?? '').split('\n');
+  let fence = false;
+  return lines.map((l, i) => {
+    if (/^\s*(```|~~~)/.test(l)) { fence = !fence; return l; }
+    const next = lines[i + 1];
+    return !fence && l.trim() && next !== undefined && next.trim() && !/^\s*(```|~~~)/.test(next) ? l.replace(/\s*$/, '  ') : l;
+  }).join('\n');
+}

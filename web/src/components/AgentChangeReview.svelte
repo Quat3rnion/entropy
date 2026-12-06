@@ -41,7 +41,10 @@
     <p class="hint" role="status">Loading the agent change for review...</p>
     {@render actions()}
   {:then result}
-    {@render reviewed(exactAgentReview(result, requestId, tool))}
+    {#if result === undefined}
+      <p class="note warn slim" role="status" data-not-pending>This request is no longer pending. It was decided or expired in another place, for example in Control Center, Permissions.</p>
+      {@render actions()}
+    {:else}{@render reviewed(exactAgentReview(result, requestId, tool))}{/if}
   {:catch}
     <p class="note warn slim" role="alert">Could not load the agent change. <button type="button" class="link" onclick={() => attempt++}>Retry</button></p>
     {@render actions()}

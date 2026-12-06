@@ -27,6 +27,16 @@
       bar.append(name, btn); cap?.remove(); fig.prepend(bar);
     }
   });
+  // A code block can scroll sideways, so the keyboard must reach it (WCAG scrollable-region-focusable): each <pre> gets tabindex 0 and a name.
+  $effect(() => {
+    if (!mdEl || !r?.ok) return; r.html;
+    for (const pre of mdEl.querySelectorAll('pre')) {
+      if (pre.hasAttribute('tabindex')) continue;
+      const lang = pre.closest('figure.md-code')?.querySelector(':scope > figcaption, :scope > .md-code-bar .md-code-lang')?.textContent?.trim();
+      pre.tabIndex = 0;
+      pre.setAttribute('aria-label', `${lang ? `${lang} code` : 'Code'} in ${label}`);
+    }
+  });
   $effect(() => {
     if (!mdEl || !r?.ok) return; r.html;
     const mounted = [];

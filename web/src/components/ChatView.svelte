@@ -24,7 +24,7 @@
   import ChatDensityToggle from './ChatDensityToggle.svelte';
   import LineHead from './LineHead.svelte';
   import CheckpointRestore from './CheckpointRestore.svelte';
-  import {turnCheckpoints} from '../lib/checkpoints.js';
+  import {turnCheckpoints, restoreRows} from '../lib/checkpoints.js';
   import {isReviewerSession} from '../lib/sessions.js';
   import {chatScope, lastChat, rememberChat, readingPosition, bookmark} from '../lib/chatView.js';
   import {zenParts, workStats, callStats} from '../lib/zen.js';
@@ -38,7 +38,7 @@
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
   import {chatSkillRecords, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
-  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, argsJson, atBottom, approvalPath} from '../lib/chatstream.js';
+  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, argsJson, atBottom, approvalPath, recordingNote, controlText} from '../lib/chatstream.js';
   import {deliveredRole} from '../lib/steering.js';
   import ApprovalChoices from './ApprovalChoices.svelte';
   import AgentChangeReview from './AgentChangeReview.svelte';
@@ -150,7 +150,6 @@
   ]);
   async function loadAgents() { const p = ui.project; projAgents = null; if (!p) return; try { const r = await api(`/agents?project=${enc(p)}`); if (p === ui.project) projAgents = r; } catch { /* the global list stays */ } }
   const orchestrator = $derived(ui.agentsGlobal?.name ?? 'orchestrator');
-  // Every action of this tab, newest first, for the activity rail.
   // A message the controller refused has no actions. A reply that failed for lack of a model keeps its actions (a tool can still have run), so the no-reply row sits before them.
   // M7.27: context occupancy of this chat (session scope with a session, else the project's chat), updated live from `event: context`.
   let ctx = $state(null), ctxErr = $state(''), modelOpen = $state(false), sessOpen = $state(false);
@@ -158,7 +157,7 @@
   const chatRoute = $derived(effRoute.route ? {...effRoute.route, key: effRoute.key} : null);
   const target = $derived(pickerTarget(modelSel, routes, providers, chatRoute, normalize(ctx)?.model ?? ''));
   const targetLabel = $derived(pickerText(target));
-  const targetTitle = $derived(`${target.via === 'default' ? 'No model chosen: the controller picks one.' + (target.model ? ` The latest measured request used ${target.model}.` : '') : `${target.via === 'chat-route' ? `Chat route ${target.route}` : target.via === 'route' ? `Route ${target.route}` : 'Direct provider'}: ${[target.provider, target.model].filter(Boolean).join(' / ')}.`} ${target.via === 'default' ? '' : windowText(target.window) + '.'}`.trim());
+  const targetTitle = $derived(`${target.via === 'default' ? 'Auto: the controller picks the model.' + (target.model ? ` The latest measured request used ${target.model}.` : '') : `${target.via === 'chat-route' ? `Chat route ${target.route}` : target.via === 'route' ? `Route ${target.route}` : 'Direct provider'}: ${[target.provider, target.model].filter(Boolean).join(' / ')}.`} ${target.via === 'default' ? '' : windowText(target.window) + '.'}`.trim());
   const waiting = $derived(turns.some(t => t.streaming && allParts(t.parts).some(p => p.kind === 'approval' && !p.orphan && !['approved', 'denied'].includes(decisions[p.requestId]?.state))));
   const runState = $derived(waiting ? {label: 'waiting for approval', tone: 'warn', k: 'waiting'} : stopping ? {label: 'stopping', tone: 'warn', k: 'stopping'} : streaming ? {label: 'running', tone: 'info', k: 'running'} : null);
   async function loadContext() {
@@ -301,7 +300,7 @@
   const now = () => performance.now();
   function bindRecorded(k, made, turn) {
     if (!mounted || k !== key || k !== draftKey || eff || typeof made !== 'string' || !made) return;
-    recorded = made; turn.recordingStarted = true;
+    recorded = made; turn.recordingStarted = made;
     sessionProfiles[made] = draftProfile || 'general';
     if (ui.reopenChat) rememberChat(scope, made);
   }
@@ -400,7 +399,7 @@
     injectErr = '';
     const ok = await submit(() => post(`/sessions/${enc(id)}/inject`, {kind, text}),
       kind === 'steer' ? 'Steer requested.' : 'Message queued.', id, {concurrent: true});
-    if (id === guidanceSession) { if (ok) queueRevision++; else injectErr = ui.failure; }
+    if (id === guidanceSession) { if (ok) queueRevision++; else injectErr = `${kind === 'steer' ? 'The steer message was not sent' : 'The message was not queued'}: ${String(ui.failure || 'another action is still running').replace(/\.\s*$/, '')}. Your text is still in the message box.`; }
     return ok;
   }
   async function stop() {
@@ -438,6 +437,9 @@
   // Persisted transcript entries (M7.28): tool rows recorded between a message and the answer sit inside the answer, as in the live stream; an
   // "echo" mark when the controller's answer repeats the message before it.
   const histRows = $derived(chatHistory(history));
+  const restoreAt = $derived(restoreRows(histRows));
+  // The operator message after each transcript row: a recorded openui-lang block that this message answered stays answered after a reload.
+  const nextInput = $derived.by(() => { const out = []; let next = ''; for (let i = histRows.length - 1; i >= 0; i--) { out[i] = next; if (['user', 'steer', 'queued'].includes(histRows[i].role)) next = histRows[i].text; } return out; });
   // M775: read state of this session's agent messages, read when the history or a finished turn has messages.
   let chatReads = $state(null);
   const msgCount = $derived((history ?? []).filter(e => e?.role === 'message').length + turns.reduce((n, t) => n + allParts(t.parts).filter(p => p.kind === 'message' || p.messages?.length).length, 0));
@@ -458,12 +460,30 @@
 
 <style>
   [data-reverted] > .msg { opacity: .65; }
+  /* A status badge in a message body keeps its own width (the body is a grid). */
+  /* :global keeps the Comfy markup free of scope classes (the m737 snapshot compares it). */
+  .console :global(.m-body > .badge) { justify-self: start; }
+  /* A phone header has two rows: title, project and view toggles, then the Session and Profile buttons and the run state (CH-4). */
+  .c-break { display: none; }
+  @media (max-width: 560px) {
+    .console .c-head > h2 { order: 0; }
+    .console .c-head > .c-proj { order: 1; flex: 1 1 0; min-width: 0; overflow: hidden; }
+    .console .c-head > .c-modes { order: 2; }
+    .console .c-head > .c-break { order: 3; display: block; flex-basis: 100%; height: 0; }
+    .console .c-head > :global(.cpop) { order: 4; flex: 1 1 0; min-width: 0; }
+    .console .c-head > :global(.cpop > .cpop-btn) { width: 100%; }
+    .console .c-head :global(.cpop-v) { flex: 1 1 auto; text-align: start; }
+    .console .c-head > .badge { order: 5; }
+  }
+  /* The session value says what it is ("not recorded", "recorded ...", a goal), and the button name keeps "Session", so a phone drops the key. */
+  @media (max-width: 420px) { .c-head :global([data-sess-key]) { display: none; } }
+  .console :global(.m-foot) { display: flex; justify-content: flex-end; margin-top: var(--s-2); }
 </style>
 
 {#snippet restoreButton(turn)}
   {@const checkpoint = checkpoints.get(turn)}
   {#if canRestore && checkpoint}
-    <button class="btn ghost small" type="button" disabled={sending || streaming} onclick={() => (restore = checkpoint)}>Restore to before this</button>
+    <div class="m-foot"><button class="btn ghost small" type="button" disabled={sending || streaming} onclick={() => (restore = checkpoint)}>Restore to before this</button></div>
   {/if}
 {/snippet}
 {#if restore}
@@ -477,10 +497,10 @@
   <ChatPop label="Model and route" bind:open={modelOpen} btnLabel="Model: {targetLabel}. Change model or route" title={targetTitle} data-model-pop>
     {#snippet button()}<span class="truncate cpop-v" data-picker-label>{targetLabel}</span>{/snippet}
     <div class="cp-sec">
-      <span class="c-lab"><span class="eyebrow">Model</span><InfoNote topic="the chat model" data-model-note>{#if modelSel.startsWith('model:')}The next message uses this provider and model, with no fallback. The saved route and provider default stay unchanged.{:else if modelSel.startsWith('route:')}Sent as route_key: the controller uses the first usable target of this route. When none is usable, it tries the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model.{:else if modelSel}Sent as provider_id: this provider answers directly, with no fallback. If it is disabled or has no credentials, the controller answers with an error.{:else}No model chosen: the controller picks one itself (the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model). With none of these it answers with an error.{/if}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</InfoNote>
+      <span class="c-lab"><span class="eyebrow">Model</span><InfoNote topic="the chat model" data-model-note>{#if modelSel.startsWith('model:')}The next message uses this provider and model, with no fallback. The saved route and provider default stay unchanged.{:else if modelSel.startsWith('route:')}Sent as route_key: the controller uses the first usable target of this route. When none is usable, it tries the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model.{:else if modelSel}Sent as provider_id: this provider answers directly, with no fallback. If it is disabled or has no credentials, the controller answers with an error.{:else}Auto: the controller picks the model itself (the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model). With none of these it answers with an error.{/if}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</InfoNote>
         {#if target.via !== 'default'}<span class="faint xs" data-model-window>{windowText(target.window)}</span>{/if}</span>
       <div class="c-model" data-model-select><Combo label="Model for this chat" hideLabel bind:value={() => modelSel, v => (ui.chatModel[ui.project] = v)} options={modelOpts} clearable loading={routes === null && providers === null && !modelErr}
-        empty="No route or chat model is available to select. The controller decides which model to use." placeholder="Model: controller default" /></div>
+        empty="No route or chat model is available to select. Auto stays on: the controller picks the model." placeholder="Auto: the controller picks the model" /></div>
     </div>
     <ChatRouteSwitch {routes} {providers} error={routesErr} absent={noRoutes} onsaved={reloadRoutes} />
   </ChatPop>
@@ -495,7 +515,7 @@
       <div class="think-b" id="think-{uid}-{t.id}-{i}" hidden={!open}><p class="pre-wrap">{redactText(p.text)}</p></div>
     </div>
   {:else if p.kind === 'text'}
-    <div class="m-text" data-answer><AnswerText text={p.text} label="assistant message" copy onaction={blockAction} disabled={t.streaming} /></div>
+    <div class="m-text" data-answer><AnswerText text={modelInfo(t).state === 'control' ? controlText(p.text) : p.text} label="assistant message" copy onaction={blockAction} disabled={t.streaming} /></div>
   {:else if p.kind === 'guidance'}
     <GuidanceLine {p} />
   {:else if p.kind === 'harness_notice'}
@@ -571,12 +591,13 @@
       <h2 id="ch-h">Chat</h2>
       <span class="c-proj" data-context="project"><span class="truncate">{projectLabel(ui.project)}</span> <code class="faint">{shortId(ui.project)}</code></span>
       <ChatPop label="Session" bind:open={sessOpen} side="down" align="end" btnLabel="Session: {sid ? (sel?.goal || shortId(sid)) : bound ? `recorded ${shortId(bound)}` : 'not recorded'}. Change" title={eff ? `Recorded in session ${eff}` : 'Messages are kept only in this browser tab'} data-session-pop>
-        {#snippet button()}<span class="cpop-k">Session</span><span class="truncate cpop-v" data-session-label data-bound={bound || undefined}>{sid ? (sel?.goal || shortId(sid)) : bound ? `recorded ${shortId(bound)}` : 'not recorded'}</span>{/snippet}
-        <div class="c-sess"><Combo label="Record in session" value={sid} options={sessionChoices} clearable={!newChatDisabled} loading={sessions === null && !sessErr} error={sessErr}
-          empty="This project has no sessions. Start a recorded session, or chat without recording." placeholder="Search sessions" onchange={id => { if (id) selectSession(id); else newChat(); sessOpen = false; }} /></div>
+        {#snippet button()}<span class="cpop-k" data-sess-key>Session</span><span class="truncate cpop-v" data-session-label data-bound={bound || undefined}>{sid ? (sel?.goal || shortId(sid)) : bound ? `recorded ${shortId(bound)}` : 'not recorded'}</span>{/snippet}
+        <!-- The actions come first: the session list opens under the search field and must not cover them. -->
         <div class="cluster"><button type="button" class="btn small" disabled={newChatDisabled} onclick={newChat}>New chat</button>
           <button type="button" class="btn small" disabled={starting} onclick={async () => { await startSession(); sessOpen = false; }}>Start recorded session</button>
           <InfoNote topic="recorded sessions">A recorded session keeps the transcript on the controller and allows file uploads. A model run starts one if you have not selected a session.</InfoNote></div>
+        <div class="c-sess"><Combo label="Record in session" value={sid} options={sessionChoices} clearable={!newChatDisabled} loading={sessions === null && !sessErr} error={sessErr}
+          empty="This project has no sessions. Start a recorded session, or chat without recording." placeholder="Search sessions" onchange={id => { if (id) selectSession(id); else newChat(); sessOpen = false; }} /></div>
       </ChatPop>
       {#if !reviewerSession && (profiles?.length || profileError)}
         <ChatPop label="Profile" bind:open={profileOpen} side="down" align="end" btnLabel="Profile: {activeProfile?.name ?? 'unavailable'}. Change" data-profile-pop>
@@ -590,6 +611,7 @@
       {/if}
       {#if runState || eff}<span class="badge" data-tone={runState ? runState.tone : sel && liveSession(sel) ? 'ok' : 'info'} data-context="session" data-run-state={runState?.k}><span class="shape" aria-hidden="true"></span>{runState ? runState.label : sid ? `session ${sel?.status ?? 'selected'}` : 'recorded'}</span>{/if}
       <span class="c-modes"><ChatDensityToggle /><ZenToggle /></span>
+      <span class="c-break" aria-hidden="true"></span>
     </header>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -617,9 +639,7 @@
           <div class="msg" data-role={m.role} data-source="transcript">
             {#if dense}<LineHead role={m.role} at={m.at} zen={ui.zen} extra={m.echo ? 'echo: the controller repeated the message, no model reply was generated' : ''} />{:else}
             <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>{/if}
-            <div class="m-body">{#if m.interrupted}<span class="badge" data-tone="warn">interrupted</span>{/if}{#if m.delivered}<span class="badge plain" data-delivered>delivered</span>{/if}{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}{@render histCall(c)}{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}{@render histCall(c)}{/each}{/if}{#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
-          </div>
-          {#if (m.role === 'assistant' || m.role === 'tool') && !m.reverted}{@render restoreButton(m.turn)}{/if}
+            <div class="m-body">{#if m.interrupted}<span class="badge" data-tone="warn">interrupted</span>{/if}{#if m.delivered}<span class="badge plain" data-delivered>delivered</span>{/if}{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}{@render histCall(c)}{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}{@render histCall(c)}{/each}{/if}{#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} answered={nextInput[i]} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>{#if restoreAt.has(i)}{@render restoreButton(m.turn)}{/if}</div>{' '}
           {/if}
         </li>
       {/each}
@@ -651,14 +671,15 @@
                   <div class="cluster" data-model-help><button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div></div>
               </div>
             {:else if t.modelError && noModelParts}
+              {@const noProvider = ready.known && modelStep(ready) && !modelStep(ready).done}
               <div class="msg" data-role="system" data-source="turn" data-model-failed>
                 {#if dense}<LineHead role="system" at={t.at} zen={ui.zen} extra="no reply" />{:else}
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="bad" data-model-state="error"><span class="shape" aria-hidden="true"></span>no reply</span>
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>{/if}
                 <div class="m-body"><p class="note bad" role="alert" data-chat-model-error><b>No model answered.</b> {redactText(t.modelError)}</p>
-                  <p class="hint xs">The controller made no reply, so none is shown. Choose another model or route with the model button under the message box, or check Providers and Model routes in Control Center.</p>
-                  <div class="cluster" data-model-help>{#if ready.known && modelStep(ready) && !modelStep(ready).done}<button class="btn small primary" onclick={() => goTo('settings:providers')}>Add a model provider</button>{:else}<button class="btn small" onclick={() => goTo('settings:agents')}>Open Control Center, Agents</button>{/if}
-                    <button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div>
+                  <p class="hint xs">The controller made no reply, so none is shown. {#if modelOpts.length}Choose another model or route with the model button under the message box, or check Providers and Model routes in Control Center.{:else if noProvider}Add a model provider in Control Center, then send the message again.{:else}No model or route is available to select. Check Providers and Model routes in Control Center.{/if}</p>
+                  <div class="cluster" data-model-help>{#if noProvider}<button class="btn small primary" onclick={() => goTo('settings:providers')}>Add a model provider</button>{:else}<button class="btn small" onclick={() => goTo('settings:agents')}>Open Control Center, Agents</button>
+                    <button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button>{/if}</div>
                   {#if t.text.trim() && t.text.trim() !== t.modelError.trim()}<details class="disclosure"><summary>Text the controller sent with the error</summary><div class="dbody"><pre aria-label="Controller text">{redactText(t.text)}</pre></div></details>{/if}</div>
               </div>
             {:else if t.parts?.length || t.streaming || t.stopped || t.interrupted || t.streamError || t.text.trim()}
@@ -671,7 +692,6 @@
                   {:else if mi.state === 'echo'}<span class="badge plain" data-echo data-model-state="echo" title={mi.text}>echo</span>
                   {:else if (!t.streamError || t.done) && !ui.zen}<span class="badge wrap m-model" data-tone={mi.state === 'model' ? 'ok' : 'unknown'} data-model-state={mi.state} data-model title={mi.text}><span class="shape" aria-hidden="true"></span>{mi.state === 'model' ? 'model ' : mi.state === 'unknown' ? 'model ' : ''}{mi.label}</span>{/if}
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>{/if}
-                {#if !t.streaming}{@render restoreButton(t.messageIndex)}{/if}
                 <div class="m-body">
                   {#if ui.zen}
                     {#each zenParts(t.parts, t.streaming) as g (g.key)}
@@ -698,9 +718,8 @@
                     {:else if t.stopped && !t.done}<span class="badge" data-tone="warn" data-stream-state="stopped"><span class="shape" aria-hidden="true"></span>stopped</span>
                     {:else if mi.state === 'echo'}<span class="badge plain" data-echo data-model-state="echo" title={mi.text}>echo</span>{/if}
                     {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>{/if}
-                  {#if t.recordingStarted}<p class="note info slim" role="status" data-recording-started>Recording started with this message. A subagent needs a recorded session, so the controller made one; earlier messages of this tab are not in it.</p>{/if}
-                </div>
-              </div>
+                  {#if t.recordingStarted}<p class="note info slim" role="status" data-recording-started>{recordingNote(t)}</p>{/if}
+                </div>{#if !t.streaming}{@render restoreButton(t.messageIndex)}{/if}</div>
             {/if}
             {#snippet turnTools()}
             {#each t.tools as tool, k (k)}
@@ -756,7 +775,7 @@
     {#if parentOf}<div class="note info slim cluster c-child" role="status" data-child-session>Subagent session: read-only. Continue in the parent chat.
       <button type="button" class="btn small" data-open-parent onclick={() => selectSession(parentOf)}>Open the parent chat</button></div>{/if}
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
-    {#if injectErr}<p class="note bad slim" role="alert">{injectErr}</p>{/if}
+    {#if injectErr}<p class="note bad slim" role="alert" data-inject-error>{injectErr}</p>{/if}
     {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
     {:else}<ChatComposer bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
       onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />

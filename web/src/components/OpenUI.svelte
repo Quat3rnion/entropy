@@ -4,8 +4,8 @@
   // call resolves true. With two or more Cards that hold Buttons, each card is one decision: a press marks the choice, and the choices are sent
   // together when every card has one, or earlier with "Send choices". Without onaction the block is display only.
   import OpenUINode from './OpenUINode.svelte';
-  import {parseOpenUI, initialValues, filledValues, buttonMessage, choicesMessage} from '../lib/openui.js';
-  let {source = '', onaction = null, disabled = false, label = 'Interface block', actionNote = ''} = $props();
+  import {parseOpenUI, initialValues, filledValues, buttonMessage, choicesMessage, answeredBy} from '../lib/openui.js';
+  let {source = '', onaction = null, disabled = false, label = 'Interface block', actionNote = '', answered = ''} = $props();
   const uid = 'oui-' + Math.random().toString(36).slice(2, 8);
   const parsed = $derived(parseOpenUI(source));
   const cardGroups = $derived(parsed.ok ? parsed.groups.filter(g => g.key !== 'root') : []);
@@ -16,6 +16,8 @@
     const src = source;
     if (src !== forSource) { forSource = src; ctx.values = parsed.ok ? initialValues(parsed.fields) : {}; ctx.picks = {}; ctx.done = false; sent = ''; err = ''; }
   });
+  // A recorded block whose answer is the next operator message in the transcript stays done after a reload.
+  $effect(() => { if (onaction && !ctx.done && answeredBy(parsed, answered)) { ctx.done = true; sent = answered; } });
   $effect(() => { ctx.collect = cardGroups.length >= 2; ctx.groupKeys = cardGroups.map(g => g.key); });
   $effect(() => { ctx.canAct = !!onaction && !disabled && !sending; });
   const chosen = $derived(cardGroups.filter(g => ctx.picks[g.key]));

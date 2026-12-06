@@ -133,7 +133,7 @@ module.exports = suite('m773', [
     await open(t); await ask(t, 'split'); const a = asst(t); await a.waitFor();
     assert.equal((await t.page.evaluate(() => window.__sse.calls))[0].session_id, undefined);
     await task(t, 'c1', 'reader', 'Read'); await started(t, 'c1', 'reader', 'Read', 'ses-m773new'); await a.locator('[data-recording-started]').waitFor();
-    assert.match(await a.locator('[data-recording-started]').innerText(), /Recording started with this message/); assert.equal(await t.page.locator('[data-session-label]').getAttribute('data-bound'), 'ses-m773new');
+    assert.match(await a.locator('[data-recording-started]').innerText(), /Recording started with this message\. A subagent needs a recorded session/); assert.equal(await t.page.locator('[data-session-label]').getAttribute('data-bound'), 'ses-m773new');
     await t.page.locator('[data-stop]').click(); await t.page.waitForFunction(() => document.querySelector('[data-stop]')?.textContent === 'Stopping...');
     assert.deepEqual(stops, ['/api/sessions/ses-m773new/inject']); await finished(t, 'c1', 'stopped', ''); await close(t); await done(t);
     await ask(t, 'again'); assert.equal((await t.page.evaluate(() => window.__sse.calls))[1].session_id, 'ses-m773new');

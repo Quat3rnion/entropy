@@ -318,3 +318,15 @@
     </div>
   </div>
 </details>
+
+<style>
+  /* Rules are :global so the row markup gets no scope class (the m737 Comfy snapshot compares it). */
+  /* Compact density: the result chips (counts, exit, tests) keep their width; the summary truncates instead (CH-13). */
+  :global([data-chat-density='compact'] .tcall[data-tool-call] > summary > .tc-chips) { flex: none; }
+  :global([data-chat-density='compact'] .tcall[data-tool-call] > summary > .tc-chips > .badge) { flex: none; overflow: visible; }
+  /* A narrow row puts the summary on its own line under the icon and status, so a path does not wrap in a thin column (CH-18). */
+  @container tcall (max-width: 480px) {
+    :global(.tcall[data-tool-call] > summary > .tc-s) { flex-basis: 100%; }
+    :global([data-chat-density='compact'] .tcall[data-tool-call] > summary > .tc-s) { flex-basis: auto; }
+  }
+</style>

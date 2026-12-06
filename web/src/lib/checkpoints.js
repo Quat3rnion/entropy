@@ -20,3 +20,12 @@ export function turnCheckpoints(rows) {
   for (const k of turns.keys()) if (!changed.has(k)) turns.delete(k);
   return turns;
 }
+
+/** Indices of the transcript rows that get the restore button: the last assistant or tool row of each turn that is not reverted, once per turn. */
+export function restoreRows(rows) {
+  const last = new Map();
+  (Array.isArray(rows) ? rows : []).forEach((m, i) => {
+    if ((m?.role === 'assistant' || m?.role === 'tool') && !m.reverted) last.set(m.turn === undefined ? `row${i}` : m.turn, i);
+  });
+  return new Set([...last.values()].sort((a, b) => a - b));
+}

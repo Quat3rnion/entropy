@@ -29,8 +29,10 @@ Following OpenChamber's chat patterns, the composer supports:
 - `@` tool names from `GET /api/tools`, inserted as `@name {}` with the caret
   inside the braces.
 - `+` attachments: file picker, drag and drop, and pasted images.
-- Enter to send, Shift+Enter for a newline, Ctrl/Cmd+Enter to send, Up and Down
-  for history, and Ctrl+N/P, Enter/Tab and Escape in pickers.
+- Enter to send. While a turn runs, Enter queues the message and
+  Ctrl/Cmd+Enter interrupts the run with it (steer). Shift+Enter adds a
+  newline. Up and Down recall earlier messages. In pickers, use Ctrl+N/P,
+  Enter/Tab and Escape.
 
 Use the model button under the composer to select a specific provider and
 model, or a saved route. The next message uses that choice in the current
@@ -140,7 +142,7 @@ sent to the configured model provider.
 The chat console uses flat message rows with role accents for user, assistant,
 tool and system. Tool cards show the tool name, success or failure, arguments
 and a bounded output preview. Action cards show a status and expandable JSON.
-A recent-actions strip stays inside the console. The decode speed indicator is
+The actions of a turn show under its answer. The decode speed indicator is
 a small floating element on the composer, not part of the global header. Before
 any recorded usage it shows `unknown`.
 
