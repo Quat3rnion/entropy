@@ -64,7 +64,7 @@ const stamp = '2026-11-29T08:00:00Z';
   const t1 = await todo('Reproduce the double reserve', true, plan); await todo('Add regression test', false, plan, [t1]); await todo('Ask ops about worktree retention', false, null);
   await call('POST', `/knowledge/plans/${plan}/review`, {status: 'proposed'});
   const revision = (await call('GET', `/knowledge/plans?project=${P}`))[0].revision;
-  await call('POST', `/knowledge/plans/${plan}/review`, {status: 'approved', reviewer: 'operator', rationale: 'Scope is small and the invariant is testable.', revision});
+  await call('POST', `/knowledge/plans/${plan}/review`, {status: 'approved', rationale: 'Scope is small and the invariant is testable.', revision});
   const plan2 = (await call('POST', '/knowledge/plans', {project_id: P, title: 'Retire shared-tree workspace mode', markdown: '## Steps\n- [ ] Inventory callers\n'})).id;
   await call('POST', `/knowledge/plans/${plan2}/review`, {status: 'proposed'});
   // M7.9 data: inheritable global agents, a project override and a project-only agent, a tool policy and pending approvals. Needs a controller from 991fd79.

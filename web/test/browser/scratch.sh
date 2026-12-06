@@ -17,6 +17,23 @@ case "$SCRATCH_DIR" in /tmp/*) echo "refusing to use /tmp" >&2; exit 2;; esac
 rm -rf "$SCRATCH_DIR"; mkdir -p "$SCRATCH_DIR/state" "$SCRATCH_DIR/tmp"
 # Use the same empty local pricing catalog as Controller::open_fixture.
 printf '%s\n' '{"fixture":{"models":{}}}' >"$SCRATCH_DIR/state/models-dev.json"
+# A card recipe (not an SSH runbook) exercises the typed form in Recipes.
+mkdir -p "$SCRATCH_DIR/state/recipes"
+cat >"$SCRATCH_DIR/state/recipes/fixture-report.toml" <<'TOML'
+name = "fixture-report"
+version = 1
+description = "Summarize a fixture report."
+agent = "orchestrator"
+prompt = "Summarize {{report}} at {{detail}} detail."
+
+[parameters.report]
+type = "string"
+
+[parameters.detail]
+type = "enum"
+choices = ["brief", "full"]
+default = "brief"
+TOML
 # Fixture checkouts for the Files view and the path picker. The controller may browse only inside FS_ROOT.
 FS_ROOT="$SCRATCH_DIR/fs"; CHECKOUT="$FS_ROOT/checkout"
 mkdir -p "$CHECKOUT/src/lib" "$CHECKOUT/docs" "$CHECKOUT/empty" "$CHECKOUT/my dir" "$FS_ROOT/second-checkout" "$FS_ROOT/plain-folder/nested"
@@ -62,7 +79,7 @@ if [ "${SEED_ONLY:-0}" = 1 ]; then exit 0; fi
 if [ "${SERVE_ONLY:-0}" = 1 ]; then echo "scratch stack ready on http://127.0.0.1:$WPORT/ (Ctrl-C to stop)"; wait; fi
 set +e
 # Pass 1: writes blocked. Any non-GET /api request fails the test, so this pass proves the read-only claims.
-ALLOW_WRITES=0 BASE_URL="http://127.0.0.1:$WPORT/" node test/browser/run.cjs
+ALLOW_WRITES=0 SCRATCH_FIXTURES=1 BASE_URL="http://127.0.0.1:$WPORT/" node test/browser/run.cjs
 code=$?
 # Pass 2 (WITH_WRITES=1): only the tests named WRITE, which create their own cards on this scratch controller.
 if [ "${WITH_WRITES:-0}" = 1 ]; then

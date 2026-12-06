@@ -13,9 +13,7 @@
   let found = $state(null), planArtifacts = $state({}), ownerKind = $state('plan'), ownerSel = $state(''), cardArtifacts = $state(null);
   let noteSel = $state(''), selPlan = $state(''), editing = $state(false), draftMd = $state('');
   let rationale = $state('');
-  // With sign-in on, the reviewer is the signed-in user and cannot be typed (UI review AI-15). With sign-in off the controller has no identity, so a name is typed.
-  const signedReviewer = $derived(ui.auth.required ? ui.auth.principal?.name ?? '' : '');
-  const reviewer = $derived(ui.auth.required ? signedReviewer : ui.reviewer);
+  const reviewer = $derived(ui.auth.required ? ui.auth.principal?.name ?? '' : 'operator');
   let nTitle = $state(''), nBody = $state(''), editNote = $state(null);
   let tText = $state(''), tPlan = $state(''), tDeps = $state([]);
   let pTitle = $state('Untitled plan'), pMd = $state('## Steps\n- [ ] First step\n'), showNewPlan = $state(false);
@@ -77,9 +75,8 @@
     selPlan = p.id; showNewPlan = false;
   }, 'Plan created.');
   const review = status => run(async () => {
-    if (!ui.auth.required) ui.reviewer = ui.reviewer.trim();
     const body = {status};
-    if (status === 'approved' || status === 'changes_requested') Object.assign(body, {reviewer: reviewer.trim(), rationale: rationale.trim(), revision: plan.revision});
+    if (status === 'approved' || status === 'changes_requested') Object.assign(body, {rationale: rationale.trim(), revision: plan.revision});
     await post(`/knowledge/plans/${enc(plan.id)}/review`, body);
     rationale = '';
   }, `Plan moved to ${PLAN_STATUS[status] ?? status}.`);
@@ -248,11 +245,10 @@
               {#if next.length}
                 {#if next.includes('approved') || next.includes('changes_requested')}
                   <div class="split">
-                    {#if ui.auth.required}<label class="field"><span>Reviewer (you are signed in)</span><input readonly value={signedReviewer} aria-readonly="true" data-reviewer-signed></label>
-                    {:else}<label class="field"><span>Reviewer name</span><input bind:value={ui.reviewer} autocomplete="name" aria-describedby="rv-who"></label>{/if}
+                    <label class="field"><span>Reviewer</span><input readonly value={reviewer} aria-describedby={ui.auth.required ? undefined : 'rv-who'}></label>
                     <label class="field"><span>Reviewing revision</span><input readonly value={plan.revision} aria-readonly="true"></label>
                   </div>
-                  {#if !ui.auth.required}<p class="hint xs" id="rv-who">Sign-in is off, so the controller records the name you type and does not check it.</p>{/if}
+                  {#if !ui.auth.required}<p class="hint xs" id="rv-who">Sign-in is off. The controller records operator, not a personal identity.</p>{/if}
                   <label class="field"><span>Rationale (required to approve or request changes)</span><textarea rows="3" bind:value={rationale}></textarea></label>
                 {/if}
                 <div class="cluster">
@@ -264,7 +260,7 @@
                     {:else if s === 'verified'}<button class="btn primary" disabled={ui.busy} onclick={() => review('verified')}>Mark verified</button>{/if}
                   {/each}
                 </div>
-                {#if next.includes('approved') && needReview}<p class="hint">{ui.auth.required ? 'Enter a rationale' : 'Enter a reviewer name and a rationale'} to enable approval or change requests.</p>{/if}
+                {#if next.includes('approved') && needReview}<p class="hint">Enter a rationale to enable approval or change requests.</p>{/if}
               {:else}<p class="hint">No further review action. This plan is verified.</p>{/if}
               <h4>Approval receipts (recorded by the controller)</h4>
               {#if planArtifacts[plan.id] === undefined}<p class="hint">Loading...</p>

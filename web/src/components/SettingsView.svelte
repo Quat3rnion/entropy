@@ -305,8 +305,6 @@
             </div>
           {/if}
           <p class="hint">Saved in this browser.<InfoNote topic="display settings">Every theme uses the same geometry. The choices are saved in this browser.</InfoNote></p>
-          <label class="field narrow"><span>Reviewer name</span><input bind:value={ui.reviewer} autocomplete="off" maxlength="120" data-reviewer aria-describedby="reviewer-hint"></label>
-          <p class="hint" id="reviewer-hint">A label kept in this browser.<InfoNote topic="the reviewer name" data-reviewer-hint>Used when you approve a plan or request changes in Knowledge, and shared with that view. It is kept only in this browser (local storage), not on the controller, and it is a label, not a sign-in.</InfoNote></p>
         </div>
       </section>
       <ThemeSettings part="custom" />

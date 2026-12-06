@@ -213,6 +213,80 @@ fn an_owner_switches_sign_in_on_and_it_persists() {
 }
 
 #[test]
+fn plan_review_uses_the_signed_in_principal() {
+    let api = api("m57-plan-review-signed");
+    let (status, body) = api.handle_with_auth(
+        "POST",
+        "/api/auth/setup",
+        r#"{"name":"ada","password":"fixture-pass"}"#,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let token = login(&api, "ada", "fixture-pass");
+    let (status, body) = api.handle_with_auth(
+        "PUT",
+        "/api/auth/settings",
+        r#"{"required":true}"#,
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_plan_reviewer(&api, Some(&token), "approved", "ada");
+}
+
+#[test]
+fn plan_review_uses_operator_when_sign_in_is_off() {
+    let api = api("m57-plan-review-open");
+    assert_plan_reviewer(&api, None, "changes_requested", "operator");
+}
+
+fn assert_plan_reviewer(api: &Api, token: Option<&str>, decision: &str, reviewer: &str) {
+    let request = |method, path: &str, body: Value, expected| {
+        let (status, body) = api.handle_with_auth(method, path, &body.to_string(), token);
+        assert_eq!(status, expected, "{body}");
+        parsed(&body)
+    };
+    let plan = request(
+        "POST",
+        "/api/knowledge/plans",
+        json!({"project_id":"demo","title":"Demo plan","markdown":"Plan steps."}),
+        201,
+    );
+    let plan_id = plan["id"].as_str().unwrap();
+    let path = format!("/api/knowledge/plans/{plan_id}/review");
+    request("POST", &path, json!({"status":"proposed"}), 200);
+    let mut review = json!({
+        "status": decision,
+        "reviewer": "someone-else",
+        "revision": plan["revision"],
+        "rationale": "Scope reviewed."
+    });
+    let result = request("POST", &path, review.clone(), 200);
+    assert_eq!(result["reviewer"], reviewer);
+
+    // The browser can omit the reviewer; retrying does not create another receipt.
+    review.as_object_mut().unwrap().remove("reviewer");
+    assert_eq!(request("POST", &path, review, 200)["reviewer"], reviewer);
+    let receipts = request(
+        "GET",
+        &format!("/api/knowledge/artifacts?project=demo&kind=plan&owner={plan_id}"),
+        Value::Null,
+        200,
+    );
+    assert_eq!(
+        receipts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["summary"].as_str())
+            .filter(|summary| summary.contains("Reviewer:"))
+            .collect::<Vec<_>>(),
+        [format!(
+            "{decision}\nReviewer: {reviewer}\nRationale: Scope reviewed."
+        )]
+    );
+}
+
+#[test]
 fn roles_limit_actions_when_sign_in_is_on() {
     let api = api("m57-roles");
     api.handle_with_auth(

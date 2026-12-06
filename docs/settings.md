@@ -21,7 +21,7 @@ budgets stay with their views because they are not global settings.
 | Usage | All-session and selected-session token, cost, latency and decode speed. |
 | Runtime | Read-only status for process-start values and host-side secrets. No endpoint reports the values themselves. |
 | Language servers | Check if a language server is installed, missing or disabled. An admin can set an executable override or disable it. |
-| Display | Theme, row density and the reviewer name used by Knowledge. |
+| Display | Theme and row density. |
 | This tab's action log | See actions and results from the current tab. |
 
 The Providers panel also sets a concurrency cap for each provider. A blank
@@ -61,6 +61,9 @@ before you try again.
   metered. An unknown cost is not zero.
 - Zen folds thinking and tool steps in chat and transcripts. Open a folded
   group to see the steps. Zen changes the display, not controller state.
+- In Knowledge, the controller records the signed-in name for a plan
+  approval or change request. With sign-in off, it records `operator`
+  without a personal identity.
 
 See the [HTTP API reference](api-reference.md) for routes and access roles.
 

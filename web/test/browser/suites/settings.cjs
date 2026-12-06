@@ -1,5 +1,5 @@
-// M7.14: the Control Center panels added for settings that were missing: Authentication, Schedules, Notifications, extension configuration editing, the reviewer name in Display
-// and the read-only Runtime page. The controller is MOCKED with small stateful fakes (page.route) so the read-only pass writes nothing and the suite runs on any controller.
+// M7.14: Authentication, Schedules, Notifications, extension configuration editing, and the read-only Runtime page.
+// The controller is MOCKED with small stateful fakes (page.route) so the read-only pass writes nothing.
 // WRITE tests use the real endpoints of a SCRATCH controller built from 9e2c95b or later.
 const {suite, assert, BASE, getJson} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
@@ -173,14 +173,6 @@ module.exports = suite('settings', [
   }},
   {name: 'notifications: an empty controller list says so', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeNotes(t, []); await cc(t, 'Notifications'); await t.page.locator('[data-empty]').waitFor(); assert.match(await t.page.locator('[data-empty]').innerText(), /No notifications/); assert.equal(await nav(t).locator('[data-unread]').count(), 0);
-  }},
-  // ================= display: reviewer =================
-  {name: 'display: the reviewer name is an editable browser-only preference kept in local storage under the key Knowledge always used, and shared with the Knowledge view in both directions', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await t.page.addInitScript(() => { if (!localStorage.getItem('entropy.reviewer')) localStorage.setItem('entropy.reviewer', 'Rae'); }); await cc(t, 'Display'); const box = t.page.locator('[data-reviewer]'); await box.waitFor(); assert.equal(await box.inputValue(), 'Rae', 'the stored name was not loaded'); assert.match(await t.page.locator('[data-reviewer-hint]').innerText(), /only in this browser[\s\S]*not on the controller[\s\S]*not a sign-in/);
-    await box.fill('Sam Ortiz'); assert.equal(await t.page.evaluate(() => localStorage.getItem('entropy.reviewer')), 'Sam Ortiz'); await t.go('knowledge'); await t.page.locator('#kn-plans').click().catch(() => {}); await t.page.waitForTimeout(300);
-    const plans = await t.page.evaluate(() => [...document.querySelectorAll('#view-panel input')].map(e => e.value)); const inKnowledge = async () => t.page.evaluate(() => [...document.querySelectorAll('#view-panel label')].filter(l => /^Reviewer/.test(l.textContent.trim())).map(l => l.querySelector('input')?.value)); void plans;
-    const k = await inKnowledge(); if (k.length) { assert.equal(k[0], 'Sam Ortiz'); const input = t.page.locator('#view-panel label', {hasText: /^Reviewer/}).locator('input').first(); await input.fill('Kim'); assert.equal(await t.page.evaluate(() => localStorage.getItem('entropy.reviewer')), 'Kim'); await t.go('settings'); await t.page.locator('.cc-nav').getByRole('button', {name: 'Display', exact: true}).click(); assert.equal(await t.page.locator('[data-reviewer]').inputValue(), 'Kim', 'Display did not follow Knowledge'); }
-    await t.page.reload(); await t.page.locator('.topbar').waitFor(); await t.go('settings'); await t.page.locator('.cc-nav').getByRole('button', {name: 'Display', exact: true}).click(); assert.ok(['Sam Ortiz', 'Kim'].includes(await t.page.locator('[data-reviewer]').inputValue()), 'the name did not survive a reload'); await t.shot(`st-display-${t.vpName}.png`); await noOverflow(t);
   }},
   // ================= runtime =================
   {name: 'runtime: process-start settings are listed read-only with what this page can read: not exposed, secret or the roots; health and the filesystem roots come from the controller; no value is invented', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

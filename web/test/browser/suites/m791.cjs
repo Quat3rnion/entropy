@@ -1,4 +1,4 @@
-const {suite, assert, getJson} = require('../lib.cjs');
+const {suite, assert, getJson, Skip} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'm791');
 const {json} = require('./_shared.cjs');
@@ -76,6 +76,30 @@ module.exports = suite('m791', [
       assert.ok(await t.page.getByRole('button', {name, exact:true}).isDisabled());
     }
     assert.deepEqual(calls, []);
+  }},
+  {name:'AI-11: a scratch recipe exposes typed parameters and enables run and schedule', needs:['project'], viewports:['desktop', 'mobile'], fn:async t => {
+    if (process.env.SCRATCH_FIXTURES !== '1') throw new Skip('needs the fixture-report recipe from scratch.sh');
+    await t.open({view:'recipes'});
+    await pick(t, 'Recipe', 'fixture-report');
+    const report = t.page.getByRole('textbox', {name:'report', exact:true});
+    const run = t.page.getByRole('button', {name:'Run recipe', exact:true});
+    const draft = t.page.getByRole('button', {name:'Create draft card', exact:true});
+    const schedule = t.page.getByRole('button', {name:'Schedule recipe', exact:true});
+    await report.waitFor();
+    assert.equal(await t.combo('detail').inputValue(), 'brief');
+    for (const button of [run, draft, schedule]) assert.ok(await button.isDisabled());
+
+    await report.fill('scheduler.txt');
+    await pick(t, 'detail', 'full');
+    for (const button of [run, draft, schedule]) assert.ok(await button.isEnabled());
+
+    const interval = t.page.getByRole('spinbutton', {name:'Interval in seconds'});
+    await interval.fill('0');
+    assert.ok(await schedule.isDisabled());
+    assert.ok(await run.isEnabled());
+    await interval.fill('7200');
+    assert.ok(await schedule.isEnabled());
+    await noOverflow(t);
   }},
   // The controller ships bundled runbook recipes (18bf3be), so the live catalog is not empty. The page must list exactly what the controller
   // returns: "No recipes." for an empty catalog, otherwise every recipe name as a choice in the Recipe select.

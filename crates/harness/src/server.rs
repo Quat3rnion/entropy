@@ -3961,26 +3961,49 @@ impl Api {
                 }
             }
             PostKnowledgePlansPlanIdReview => {
+                use crate::knowledge::PlanStatus;
+
                 let plan_id = &parts[3];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
                 };
                 let status = match payload["status"].as_str().unwrap_or("proposed") {
-                    "changes_requested" => crate::knowledge::PlanStatus::ChangesRequested,
-                    "approved" => crate::knowledge::PlanStatus::Approved,
-                    "in_progress" => crate::knowledge::PlanStatus::InProgress,
-                    "verified" => crate::knowledge::PlanStatus::Verified,
-                    _ => crate::knowledge::PlanStatus::Proposed,
+                    "changes_requested" => PlanStatus::ChangesRequested,
+                    "approved" => PlanStatus::Approved,
+                    "in_progress" => PlanStatus::InProgress,
+                    "verified" => PlanStatus::Verified,
+                    _ => PlanStatus::Proposed,
                 };
-                let reviewer = payload["reviewer"].as_str();
+                // Only decisions have a reviewer. Ignore any client-supplied name.
+                let reviewer = match status {
+                    PlanStatus::ChangesRequested | PlanStatus::Approved => {
+                        if self.auth_required() {
+                            match token
+                                .map(|token| self.controller.auth.session(token))
+                                .transpose()
+                            {
+                                Ok(Some(Some(principal))) => Some(principal.name),
+                                Ok(_) => {
+                                    return (401, json!({"error":"sign in required"}).to_string())
+                                }
+                                Err(err) => return (500, json!({"error":err}).to_string()),
+                            }
+                        } else {
+                            Some("operator".into())
+                        }
+                    }
+                    _ => None,
+                };
                 let revision = payload["revision"].as_str();
                 let rationale = payload["rationale"].as_str();
-                match self
-                    .controller
-                    .knowledge
-                    .set_plan_status(plan_id, status, reviewer, revision, rationale)
-                {
+                match self.controller.knowledge.set_plan_status(
+                    plan_id,
+                    status,
+                    reviewer.as_deref(),
+                    revision,
+                    rationale,
+                ) {
                     Ok(plan) => ok(json!(plan)),
                     Err(err) => bad(&err),
                 }

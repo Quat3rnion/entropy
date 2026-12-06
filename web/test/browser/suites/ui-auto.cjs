@@ -90,5 +90,38 @@ module.exports = suite('ui-auto', [
     await t.page.locator('#kn-plans').click(); await t.page.getByRole('button', {name: /Rollout plan/}).click();
     const lock = t.page.locator('[data-plan-locked]'); await lock.waitFor(); assert.equal(await lock.innerText(), 'Plans that are In progress cannot be edited.');
     assert.ok(await t.page.getByRole('button', {name: 'Edit markdown'}).isDisabled());
-  }}
+  }},
+  ...[false, true].map(required => ({
+    name: `AI-15: the plan reviewer is read-only with sign-in ${required ? 'on' : 'off'}`,
+    needs: ['project'], noWaitRows: true, fn: async t => {
+      const reviewer = required ? 'Ada' : 'operator';
+      const principal = required ? {id: 'ada', name: reviewer, role: 'operator'} : null;
+      let plan = {id: 'plan-ui-review', project_id: t.data.projectId, title: 'Plan to review',
+        markdown: '## Steps\n- [ ] One\n', status: 'proposed', revision: 'r1', created_at: at, updated_at: at};
+      const calls = [];
+      await t.page.addInitScript(() => localStorage.setItem('entropy.reviewer', 'Old browser name'));
+      const fakeReview = fake(t.page);
+      await fakeReview.route('GET /api/auth/state', r => json(r, {
+        required, env_forced: false, has_users: required, principal, route_hints: required ? [] : null
+      }));
+      await fakeReview.route('GET /api/knowledge/plans', r => json(r, [plan]));
+      await fakeReview.route('GET /api/knowledge/artifacts', r => json(r, []));
+      await fakeReview.route('POST /api/knowledge/plans/{plan_id}/review', r => {
+        calls.push(r.request().postDataJSON());
+        plan = {...plan, status: 'approved', reviewed_revision: plan.revision, reviewer};
+        return json(r, plan);
+      });
+      await t.open({view: 'knowledge'});
+      await t.page.getByRole('button', {name: /Plan to review/}).click();
+      const field = t.page.getByRole('textbox', {name: 'Reviewer', exact: true});
+      const approve = t.page.getByRole('button', {name: 'Approve revision'});
+      assert.equal(await field.inputValue(), reviewer);
+      assert.equal(await field.isEditable(), false);
+      assert.ok(await approve.isDisabled());
+      await t.page.getByRole('textbox', {name: /^Rationale/}).fill('Scope reviewed.');
+      await approve.click();
+      await t.page.getByRole('button', {name: 'Start work'}).waitFor();
+      assert.deepEqual(calls, [{status: 'approved', rationale: 'Scope reviewed.', revision: 'r1'}]);
+    }
+  }))
 ]);
