@@ -1950,12 +1950,50 @@ pub(crate) fn live_project_inference(
     let live = board
         .project_settings(project)
         .map_err(|error| error.to_string())?;
-    if (live.offline, live.local_only, live.plan_mode)
-        != (expected.offline, expected.local_only, expected.plan_mode)
-    {
+    // Refuse only when the live policy limits where the prompt may go more than
+    // the policy this run started with. Loosening is safe, and plan mode is
+    // enforced per tool call, so it is not an inference trust boundary.
+    if (live.offline && !expected.offline) || (live.local_only && !expected.local_only) {
         return Err("Project inference policy changed; the request was not sent.".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod live_project_inference_tests {
+    use super::live_project_inference;
+    use crate::board::Board;
+    use crate::sandbox::ProjectSettings;
+
+    fn check(expected: &ProjectSettings, live: &ProjectSettings) -> Result<(), String> {
+        let board = Board::open_in_memory().unwrap();
+        let project = board.create_project("fence").unwrap();
+        board.set_project_settings(&project.id, live).unwrap();
+        live_project_inference(&board, &project.id, expected)
+    }
+
+    #[test]
+    fn only_a_stricter_destination_policy_refuses_the_request() {
+        let base = ProjectSettings::default();
+        let with = |f: fn(&mut ProjectSettings)| {
+            let mut s = base.clone();
+            f(&mut s);
+            s
+        };
+        let offline = with(|s| s.offline = true);
+        let local = with(|s| s.local_only = true);
+        let plan = with(|s| s.plan_mode = true);
+
+        // Tightening where the prompt may go refuses the request.
+        assert!(check(&base, &offline).is_err());
+        assert!(check(&base, &local).is_err());
+        // Loosening, and plan mode in either direction, do not.
+        assert!(check(&offline, &base).is_ok());
+        assert!(check(&local, &base).is_ok());
+        assert!(check(&base, &plan).is_ok());
+        assert!(check(&plan, &base).is_ok());
+        assert!(check(&base, &base).is_ok());
+    }
 }
 
 fn label(provider: &ProviderConfig) -> String {

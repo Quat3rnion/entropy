@@ -960,34 +960,16 @@ fn deny_and_current_plan_mode_win_even_with_other_tools_allowed() {
                 },
             )
             .unwrap();
-        let first_request = requests.recv().unwrap();
-        if i == 3 {
-            // Plan mode changed during the turn. The tool is refused, and the
-            // follow-up model request is not sent under the changed policy.
-            assert!(
-                response
-                    .error
-                    .as_deref()
-                    .is_some_and(|error| error.contains("inference policy changed")),
-                "{:?}",
-                response.error
-            );
-            assert!(create_visible(&first_request));
-            assert!(controller
-                .sessions
-                .transcript(&session)
-                .unwrap()
-                .iter()
-                .any(|entry| entry.text.contains("plan mode")));
-            assert!(asked);
-            assert!(controller.agents.get(name).unwrap().is_none());
-            continue;
-        }
         assert_eq!(response.text, "Done", "{:?}", response.error);
-        assert_eq!(create_visible(&first_request), i % 2 == 1);
+        assert_eq!(create_visible(&requests.recv().unwrap()), i % 2 == 1);
         let request = requests.recv().unwrap();
         let result = tool_results(&request)[0];
-        let expected = ["is denied for agent", "denied by the operator", "plan mode"];
+        let expected = [
+            "is denied for agent",
+            "denied by the operator",
+            "plan mode",
+            "plan mode",
+        ];
         assert!(result.contains(expected[i]), "{result}");
         assert_eq!(asked, i % 2 == 1);
         assert!(controller.agents.get(name).unwrap().is_none());
