@@ -41,6 +41,9 @@ pub struct ProjectSettings {
     pub local_only: bool,
     pub plan_mode: bool,
     pub auto_triage: bool,
+    /// The background sweep starts every Ready card while capacity allows.
+    /// On by default, also for projects saved before this setting existed.
+    pub auto_dispatch: bool,
     /// Model turns one card run may use before it stops.
     pub max_turns: u32,
     /// Minutes one card run may take. None means no time limit.
@@ -75,6 +78,7 @@ impl Default for ProjectSettings {
             local_only: false,
             plan_mode: false,
             auto_triage: true,
+            auto_dispatch: true,
             max_turns: Self::DEFAULT_MAX_TURNS,
             max_minutes: None,
             max_cost_usd: None,

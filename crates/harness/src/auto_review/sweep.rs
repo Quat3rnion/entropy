@@ -10,20 +10,26 @@ use crate::sessions::SessionStatus;
 const SESSION_GOAL: &str = "Independent candidate review";
 
 impl Controller {
-    pub(crate) fn sweep_auto_work(&self) -> Result<(), String> {
+    /// Start the project's eligible Ready cards. The server calls this on a
+    /// timer; tests call it to run one pass.
+    #[doc(hidden)]
+    pub fn sweep_auto_work(&self) -> Result<(), String> {
         if self.on_phone() && !self.phone_runs.accepts() {
             return Ok(());
         }
         let policy = crate::card_run::CardRunPolicy::default();
         for project in self.board.projects().map_err(display)? {
             let settings = self.board.project_settings(&project.id).map_err(display)?;
-            if !settings.auto_triage || settings.auto_review_profile.is_none() {
+            // Triaged work needs an approved reviewer. Auto-dispatch starts
+            // every Ready card, with or without one.
+            let reviewed = settings.auto_triage && settings.auto_review_profile.is_some();
+            if !reviewed && !settings.auto_dispatch {
                 continue;
             }
             // A pending rejection reserves directly from Review. Do not
             // let newly planned work take this project's only slot first.
             for card in self.board.cards(&project.id).map_err(display)? {
-                if card.status != CardStatus::Review {
+                if !reviewed || card.status != CardStatus::Review {
                     continue;
                 }
                 let Some(admission) = self

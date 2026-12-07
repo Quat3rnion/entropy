@@ -573,6 +573,7 @@
   "DispatchTick": {"type":"object","required":["project_id"],"properties":{"project_id":{"type":"string"},"external_worker":{"type":"boolean","description":"Defaults to false. Set to true to reserve without starting controller runs. The caller must arrange heartbeats and terminal handoffs."}}},
   "ProjectSettings": {"type":"object","required":["auto_triage","auto_review_profile"],"additionalProperties":true,"properties":{
     "auto_triage":{"type":"boolean","description":"Whether automatic triage is enabled. Defaults to true unless this project has saved false."},
+    "auto_dispatch":{"type":"boolean","description":"Whether the background sweep starts every Ready card while capacity allows. Defaults to true, also for projects saved before this setting existed."},
     "max_turns":{"type":"integer","minimum":1,"maximum":10000,"description":"Model turns one card run may use. Defaults to 200. Chat has no turn limit."},
     "max_minutes":{"type":["integer","null"],"minimum":0,"maximum":10080,"description":"Minutes one card run may take. Null or 0 means no time limit."},
     "max_cost_usd":{"type":["number","null"],"minimum":0,"maximum":1000000,"description":"Recorded USD one card run may spend. Null or 0 means no cost limit. A model without a price stops a run that has a cost limit."},
@@ -580,6 +581,7 @@
   }},
   "ProjectSettingsPut": {"type":"object","additionalProperties":true,"properties":{
     "auto_triage":{"type":"boolean","description":"Set to true to enable automatic triage or false to disable it. Omit to keep the current value."},
+    "auto_dispatch":{"type":"boolean","description":"Set to true to start Ready cards automatically or false to start them only by hand. Omit to keep the current value."},
     "max_turns":{"type":"integer","minimum":1,"maximum":10000,"description":"Model turns one card run may use. Omit to keep the current value."},
     "max_minutes":{"type":["integer","null"],"minimum":0,"maximum":10080,"description":"Minutes one card run may take. Null or 0 clears the limit. Omit to keep the current value."},
     "max_cost_usd":{"type":["number","null"],"minimum":0,"maximum":1000000,"description":"Recorded USD one card run may spend. Null or 0 clears the limit. Omit to keep the current value."},
@@ -587,6 +589,7 @@
   }},
   "ProjectSettingsPatch": {"type":"object","additionalProperties":true,"properties":{
     "auto_triage":{"type":"boolean","description":"Set to true to enable automatic triage or false to disable it. Omit to keep the saved value."},
+    "auto_dispatch":{"type":"boolean","description":"Set to true to start Ready cards automatically or false to start them only by hand. Omit to keep the saved value."},
     "max_turns":{"type":"integer","minimum":1,"maximum":10000,"description":"Model turns one card run may use. Omit to keep the saved value."},
     "max_minutes":{"type":["integer","null"],"minimum":0,"maximum":10080,"description":"Minutes one card run may take. Null or 0 clears the limit. Omit to keep the saved value."},
     "max_cost_usd":{"type":["number","null"],"minimum":0,"maximum":1000000,"description":"Recorded USD one card run may spend. Null or 0 clears the limit. Omit to keep the saved value."},

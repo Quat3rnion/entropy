@@ -58,6 +58,18 @@ impl From<crate::board::BoardError> for AdmissionRefusal {
     }
 }
 
+/// True when the operator asked for changes after the latest review.
+fn human_asked_for_changes(events: &[crate::board::Event]) -> bool {
+    events
+        .iter()
+        .rposition(|event| event.kind == "card.review")
+        .is_some_and(|review| {
+            events[review..]
+                .iter()
+                .any(|event| event.kind == "review.changes_requested")
+        })
+}
+
 impl Controller {
     pub(crate) fn resume_interaction(
         &self,
@@ -295,24 +307,35 @@ impl Controller {
             .map(|report| report.outcomes)
     }
 
+    /// One pass of the background sweep for a project.
+    ///
+    /// Triaged work (single or child provenance) runs on the autonomous path
+    /// while the project has an approved reviewer: the reviewer flow decides
+    /// its result. With `auto_dispatch` on, every other Ready card, manual or
+    /// triaged, starts through the dispatcher like a manual Run and a finished
+    /// card goes to Review for a human. Cards are visited by priority, then
+    /// age, while capacity allows.
     pub(crate) fn auto_sweep_project_report(
         &self,
         project_id: &str,
         settings: &ProjectSettings,
         policy: &CardRunPolicy,
     ) -> Result<AutoSweepProjectReport, String> {
-        if !settings.auto_triage
-            || self
-                .board
-                .project_settings(project_id)
-                .map_err(|e| e.to_string())?
-                != *settings
-            || self.agents.with_definition_bindings(|| {
+        if self
+            .board
+            .project_settings(project_id)
+            .map_err(|e| e.to_string())?
+            != *settings
+        {
+            return Ok(AutoSweepProjectReport::default());
+        }
+        let autonomous = settings.auto_triage
+            && self.agents.with_definition_bindings(|| {
                 Ok(self
                     .bound_auto_review_identity(project_id, settings)
-                    .is_err())
-            })?
-        {
+                    .is_ok())
+            })?;
+        if !autonomous && !settings.auto_dispatch {
             return Ok(AutoSweepProjectReport::default());
         }
         super::reconcile(self)?;
@@ -321,22 +344,26 @@ impl Controller {
         for card in self.board.cards(project_id).map_err(|e| e.to_string())? {
             if !matches!(card.status, CardStatus::Todo | CardStatus::Ready)
                 || card.recipe.is_some()
-                || !matches!(
-                    self.board
-                        .auto_triage_provenance(project_id, &card.id)
-                        .map_err(|e| e.to_string())?,
-                    Some(Provenance::Single | Provenance::Child { .. })
-                )
                 || self
                     .board
                     .best_of_active(&card.id)
                     .map_err(|e| e.to_string())?
-                || self
-                    .board
-                    .events(&card.id)
-                    .map_err(|e| e.to_string())?
-                    .iter()
-                    .any(|event| event.kind == "card.review")
+            {
+                continue;
+            }
+            let events = self.board.events(&card.id).map_err(|e| e.to_string())?;
+            let reviewed = events.iter().any(|event| event.kind == "card.review");
+            let triaged = matches!(
+                self.board
+                    .auto_triage_provenance(project_id, &card.id)
+                    .map_err(|e| e.to_string())?,
+                Some(Provenance::Single | Provenance::Child { .. })
+            );
+            let on_reviewer_path = autonomous && triaged && !reviewed;
+            // A human who asked for changes after a review chose another run.
+            let after_review = !reviewed || human_asked_for_changes(&events);
+            if !on_reviewer_path
+                && !(settings.auto_dispatch && card.status == CardStatus::Ready && after_review)
             {
                 continue;
             }
@@ -357,6 +384,48 @@ impl Controller {
                 >= self.dispatcher.capacity
             {
                 break;
+            }
+            if !on_reviewer_path {
+                // A question that waits for the operator holds the card.
+                if !self
+                    .interactions
+                    .list(crate::interactions::Filter {
+                        project: Some(project_id),
+                        card: Some(&card.id),
+                        state: Some(crate::interactions::State::Pending),
+                        ..Default::default()
+                    })?
+                    .is_empty()
+                {
+                    continue;
+                }
+                // The operator can move the card while this pass runs. Start
+                // it only if it is still Ready.
+                if self.board.card(&card.id).map_err(|e| e.to_string())?.status != CardStatus::Ready
+                {
+                    continue;
+                }
+                match self.dispatch_target(project_id, &card.id, None, None, false) {
+                    Ok(()) => {}
+                    Err(refusal) if refusal.temporary => {}
+                    Err(refusal) => {
+                        let reason = crate::traces::TraceStore::redact(&refusal.reason);
+                        if self
+                            .board
+                            .record_auto_dispatch_failure(&card.id, false, &reason)
+                            .map_err(|e| e.to_string())?
+                        {
+                            let _ = self.notifications.append(
+                                NotificationKind::Warning,
+                                "Automatic dispatch needs attention",
+                                &reason,
+                                Some(&card.id),
+                                None,
+                            );
+                        }
+                    }
+                }
+                continue;
             }
             let taken = Cell::new(false);
             let result =
@@ -718,7 +787,7 @@ impl Controller {
     /// Start controller runs for eligible cards. A served controller waits
     /// for admission, not for inference or the terminal handoff.
     pub fn tick(&self, project_id: &str) -> Result<TickReport, String> {
-        self.tick_controller(project_id, None, None, None)
+        self.tick_controller(project_id, None, None, None, true)
             .map(|(report, _)| report)
     }
 
@@ -738,8 +807,27 @@ impl Controller {
         expected_profile: Option<&str>,
         queue_head: Option<&str>,
     ) -> Result<(), AdmissionRefusal> {
-        let (report, refusal) =
-            self.tick_controller(project_id, Some(card), expected_profile, queue_head)?;
+        self.dispatch_target(project_id, card, expected_profile, queue_head, true)
+    }
+
+    /// Reserve and start one card with the dispatcher's own admission and
+    /// the checkout fence, the path of a manual Run. `unattended` is false
+    /// when the caller has already decided that this card may start.
+    fn dispatch_target(
+        &self,
+        project_id: &str,
+        card: &str,
+        expected_profile: Option<&str>,
+        queue_head: Option<&str>,
+        unattended: bool,
+    ) -> Result<(), AdmissionRefusal> {
+        let (report, refusal) = self.tick_controller(
+            project_id,
+            Some(card),
+            expected_profile,
+            queue_head,
+            unattended,
+        )?;
         if report.reserved.iter().any(|id| id == card) {
             Ok(())
         } else {
@@ -753,8 +841,9 @@ impl Controller {
         target: Option<&str>,
         expected_profile: Option<&str>,
         queue_head: Option<&str>,
+        unattended: bool,
     ) -> Result<(TickReport, Option<AdmissionRefusal>), String> {
-        self.tick_with(project_id, target, true, |card, attempt| {
+        self.tick_with(project_id, target, unattended, |card, attempt| {
             if let Some(owner) = self.dispatch_owner.get().and_then(std::sync::Weak::upgrade) {
                 let (send, receive) = std::sync::mpsc::channel();
                 let card = card.to_owned();
@@ -1499,8 +1588,11 @@ mod tests {
         let c = Controller::open_fixture(&Controller::scratch("autonomous-dispatch"), 1).unwrap();
         let project = c.board.create_project("Enabled").unwrap().id;
         crate::git_projects::locate(&c.board, &project, repo.root.to_str().unwrap()).unwrap();
+        // This test covers the reviewer-bound path. Auto-dispatch has its own
+        // tests, so it stays off here.
         let unbound = ProjectSettings {
             auto_triage: true,
+            auto_dispatch: false,
             verification_command: Some("true".into()),
             ..Default::default()
         };

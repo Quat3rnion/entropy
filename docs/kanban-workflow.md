@@ -83,6 +83,40 @@ Kinds: `dependency`, `needs_input`, `capability`, `transient`.
   5xx, timeouts and quota are neutral requeues; auth, model and TLS errors
   block immediately.
 
+## Auto-dispatch
+
+`ProjectSettings.auto_dispatch` is on by default. Projects saved before the
+setting existed read it as true. Change it with `PATCH
+/api/projects/{id}/settings`; the Control Center needs the Admin role.
+
+When it is on, the background sweep (`auto_sweep_project_report`, run every
+15 seconds) starts Ready cards in priority order, then by age, while
+`active_dispatch_slots` is below capacity. It starts manual and triaged cards.
+It uses the same reservation path as a manual Run: the dispatcher plans the
+card, the controller claims the attempt, and the run takes the checkout fence,
+spending admission, provider and offline policy and the resource guard. A
+card that the operator moves, or a card with an open attempt, is not started.
+
+The sweep skips recipe cards, cards with an active best-of run, cards that
+have been reviewed (unless the operator asked for changes after the review),
+cards with a pending question, and cards at their retry limit
+(`auto_max_attempts` of the execution override, 3 by default, counted as
+consecutive failed runs). Blocked cards are not Ready, so it does not see them.
+A card that waits for a free checkout or model slot stays Ready; this is not
+a failure. Another card's unpublished edits in the shared checkout hold it
+until the operator publishes or reconciles them.
+
+No approved reviewer is needed. Without one, a finished card goes to Review
+for a human. With an approved reviewer and `auto_triage` on, a triaged card
+(single or child provenance) still uses the autonomous path and its reviewer
+flow, as before. Manual cards always go to a human reviewer. Automatic triage
+runs only when `auto_triage` is on.
+
+The per-card execution override `auto_run` is a legacy opt-in for projects
+that keep auto-dispatch off. With auto-dispatch on, the new sweep also starts
+those cards; the attempt claim is atomic, so a card never starts twice. The
+override sweep stays in place and keeps working.
+
 ## Run budget
 
 Each project saves a run budget for card runs in `ProjectSettings`:
@@ -114,7 +148,8 @@ apply as before.
 in the project, up to the available capacity. Each worker claims its attempt
 before it runs the card owner's agent. If a card cannot start, the tick reports
 the reason and tries the next eligible card. **Run automatically** targets
-only the selected card. The separate autonomous dispatcher handles work
+only the selected card. With auto-dispatch on, the background sweep also
+starts Ready cards. The autonomous dispatcher runs the reviewer flow for work
 admitted by automatic triage and review.
 
 Only one controller run at a time can use a shared checkout. Use separate

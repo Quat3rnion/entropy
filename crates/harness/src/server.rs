@@ -3108,6 +3108,7 @@ impl Api {
                     "local_only": settings.local_only,
                     "plan_mode": settings.plan_mode,
                     "auto_triage": settings.auto_triage,
+                    "auto_dispatch": settings.auto_dispatch,
                     "max_turns": settings.max_turns,
                     "max_minutes": settings.max_minutes,
                     "max_cost_usd": settings.max_cost_usd,
@@ -5945,7 +5946,10 @@ fn apply_project_settings(
         payload
             .entry("auto_triage")
             .or_insert_with(|| json!(settings.auto_triage));
-        // The same holds for the run budget.
+        // The same holds for auto-dispatch and the run budget.
+        payload
+            .entry("auto_dispatch")
+            .or_insert_with(|| json!(settings.auto_dispatch));
         payload
             .entry("max_turns")
             .or_insert_with(|| json!(settings.max_turns));

@@ -28,8 +28,9 @@ Publication policy**.
 3. Open the card's **Overview** to see the triage result and any linked
    cards. Open **Workflow** to see the review record and follow-up work.
 
-Automatic workers still need an approved reviewer and must follow project
-policy. If the reviewer profile or its agent changes, an administrator must
+Auto-dispatch starts Ready cards without a reviewer; a finished card then goes
+to Review for you. A triaged card runs the reviewer flow only when the project
+has an approved reviewer. Automatic workers must follow project policy. If the reviewer profile or its agent changes, an administrator must
 confirm the reviewer again. Sign-off does not replace required publication
 checks. If automatic review cannot finish, inspect the card and use the
 manual review controls.

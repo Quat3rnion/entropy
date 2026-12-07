@@ -23,6 +23,7 @@
   import ProjectLocation from './ProjectLocation.svelte';
   import ProjectPlanMode from './ProjectPlanMode.svelte';
   import ProjectAutoTriage from './ProjectAutoTriage.svelte';
+  import ProjectAutoDispatch from './ProjectAutoDispatch.svelte';
   import ProjectReviewer from './ProjectReviewer.svelte';
   import EnvironmentsPanel from './EnvironmentsPanel.svelte';
   import RepoMapSettings from './RepoMapSettings.svelte';
@@ -242,6 +243,7 @@
       <ProjectPlanMode />
       {#key ui.project}
         <ProjectAutoTriage project={ui.project} />
+        <ProjectAutoDispatch project={ui.project} />
         <ProjectReviewer project={ui.project} />
       {/key}
       <RepoMapSettings />

@@ -2569,6 +2569,10 @@
       "ProjectSettings": {
         "additionalProperties": true,
         "properties": {
+          "auto_dispatch": {
+            "description": "Whether the background sweep starts every Ready card while capacity allows. Defaults to true, also for projects saved before this setting existed.",
+            "type": "boolean"
+          },
           "auto_review_profile": {
             "description": "The selected specialist profile ID, or null when none is selected. If the profile or its agent changes, an admin must select it again.",
             "type": [
@@ -2614,6 +2618,10 @@
       "ProjectSettingsPatch": {
         "additionalProperties": true,
         "properties": {
+          "auto_dispatch": {
+            "description": "Set to true to start Ready cards automatically or false to start them only by hand. Omit to keep the saved value.",
+            "type": "boolean"
+          },
           "auto_review_profile": {
             "description": "Select an active specialist in this project with a named agent, or select the same ID again after the profile or agent changes. Set to null to clear the selection. Omit to keep the saved selection.",
             "type": [
@@ -2655,6 +2663,10 @@
       "ProjectSettingsPut": {
         "additionalProperties": true,
         "properties": {
+          "auto_dispatch": {
+            "description": "Set to true to start Ready cards automatically or false to start them only by hand. Omit to keep the current value.",
+            "type": "boolean"
+          },
           "auto_review_profile": {
             "description": "Select an active specialist in this project with a named agent. Omit or set to null to clear the selection.",
             "type": [

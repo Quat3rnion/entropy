@@ -22474,6 +22474,8 @@ export interface components {
             initialize_git?: boolean;
         };
         ProjectSettings: {
+            /** @description Whether the background sweep starts every Ready card while capacity allows. Defaults to true, also for projects saved before this setting existed. */
+            auto_dispatch?: boolean;
             /** @description The selected specialist profile ID, or null when none is selected. If the profile or its agent changes, an admin must select it again. */
             auto_review_profile: string | null;
             /** @description Whether automatic triage is enabled. Defaults to true unless this project has saved false. */
@@ -22488,6 +22490,8 @@ export interface components {
             [key: string]: unknown;
         };
         ProjectSettingsPatch: {
+            /** @description Set to true to start Ready cards automatically or false to start them only by hand. Omit to keep the saved value. */
+            auto_dispatch?: boolean;
             /** @description Select an active specialist in this project with a named agent, or select the same ID again after the profile or agent changes. Set to null to clear the selection. Omit to keep the saved selection. */
             auto_review_profile?: string | null;
             /** @description Set to true to enable automatic triage or false to disable it. Omit to keep the saved value. */
@@ -22502,6 +22506,8 @@ export interface components {
             [key: string]: unknown;
         };
         ProjectSettingsPut: {
+            /** @description Set to true to start Ready cards automatically or false to start them only by hand. Omit to keep the current value. */
+            auto_dispatch?: boolean;
             /** @description Select an active specialist in this project with a named agent. Omit or set to null to clear the selection. */
             auto_review_profile?: string | null;
             /** @description Set to true to enable automatic triage or false to disable it. Omit to keep the current value. */
