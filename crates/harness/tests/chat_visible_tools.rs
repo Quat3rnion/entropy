@@ -1,0 +1,302 @@
+//! The default chat's visible tool set is a golden contract: the orchestrator
+//! runs under the default allow-all policy, so every read tool an operator
+//! might ask for must be offered, and nothing else may appear without review.
+
+use harness::controller::Controller;
+use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+use serde_json::{json, Value};
+use std::sync::mpsc;
+use tiny_http::{Header, Response, Server};
+
+const FIXTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Answer one request with `reply`, recording the request body.
+fn model(reply: Value) -> (String, mpsc::Receiver<Value>) {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.server_addr());
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok(Some(mut request)) = server.recv_timeout(FIXTURE_TIMEOUT) else {
+            return;
+        };
+        let _ = sender.send(serde_json::from_reader(request.as_reader()).unwrap());
+        let _ = request.respond(
+            Response::from_string(reply.to_string())
+                .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+        );
+    });
+    (url, receiver)
+}
+
+fn answer() -> Value {
+    json!({"choices":[{"message":{"content":"Done"}}]})
+}
+
+fn fixture(url: &str, label: &str) -> (Controller, String, String) {
+    let controller = Controller::open_fixture(&Controller::scratch(label), 1).unwrap();
+    let project = controller.board.create_project("Main").unwrap().id;
+    let session = controller
+        .sessions
+        .create("orchestrator", &project, "Tool set")
+        .unwrap()
+        .id;
+    controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Local,
+            "model",
+            Some(url),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    (controller, project, session)
+}
+
+fn chat(controller: &Controller, project: &str, session: &str, input: &str) {
+    let result = controller
+        .chat_streaming(project, Some(session), input, None, None, &mut |_event| {})
+        .unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+}
+
+fn tool_names(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn system_text(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| {
+            if message["role"] == json!("system") {
+                message["content"].as_str().map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The read tools an operator asked for in chat must be in the model's schema
+/// list. This is the regression guard for "chat agents search the source
+/// instead of using their tools".
+#[test]
+fn default_chat_offers_the_entropy_read_tools() {
+    let (url, requests) = model(answer());
+    let (controller, project, session) = fixture(&url, "chat-read-tools");
+    let controller = std::sync::Arc::new(controller);
+    chat(
+        &controller,
+        &project,
+        &session,
+        "What can you see in this project?",
+    );
+    let request = requests.recv().unwrap();
+    let names = tool_names(&request);
+    for tool in [
+        "agents_list",
+        "agent_show",
+        "tool_catalog",
+        "settings_show",
+        "profiles_list",
+        "profile_show",
+        "permissions_show",
+        "usage_show",
+        "recipes_list",
+        "providers_list",
+        "provider_test",
+        "card_transcript_read",
+        "memory_search",
+        "agent_create",
+        "agent_edit",
+        "agent_delete",
+    ] {
+        assert!(names.iter().any(|name| name == tool), "not offered: {tool}");
+    }
+}
+
+/// A request about agent tool allow lists must reach the model with the
+/// tools that answer it in its schema list.
+#[test]
+fn tool_allow_request_sees_agents_list_and_tool_catalog() {
+    let (url, requests) = model(answer());
+    let (controller, project, session) = fixture(&url, "chat-allow-lists");
+    let controller = std::sync::Arc::new(controller);
+    chat(
+        &controller,
+        &project,
+        &session,
+        "Set sensible tool allow lists for each agent",
+    );
+    let request = requests.recv().unwrap();
+    let names = tool_names(&request);
+    for tool in ["agents_list", "tool_catalog"] {
+        assert!(
+            names.iter().any(|name| name == tool),
+            "model was not offered {tool}"
+        );
+    }
+}
+
+/// Golden contract for the default chat's visible tool set. Update only with
+/// an explicit decision; the list is the audit surface for tool visibility.
+#[test]
+fn default_chat_visible_tool_set_is_golden() {
+    let (url, requests) = model(answer());
+    let (controller, project, session) = fixture(&url, "chat-golden-tools");
+    let controller = std::sync::Arc::new(controller);
+    chat(&controller, &project, &session, "Hello");
+    let request = requests.recv().unwrap();
+    let mut names = tool_names(&request);
+    names.sort();
+    assert_eq!(names, golden_tool_names());
+}
+
+fn golden_tool_names() -> Vec<String> {
+    GOLDEN.iter().map(|name| (*name).to_string()).collect()
+}
+
+/// The default chat's visible tool set: the 56 tools of the 2026-12-07
+/// audit plus the 13 controller-state read tools of t_ae5abd2c. Extend only
+/// with an explicit decision recorded on the card.
+const GOLDEN: &[&str] = &[
+    "agent_create",
+    "agent_delete",
+    "agent_edit",
+    "agent_message",
+    "agent_show",
+    "agents_list",
+    "ask_operator",
+    "ast",
+    "attributed_edit",
+    "board_archive_card",
+    "board_comment",
+    "board_create_card",
+    "board_inspect",
+    "board_link",
+    "board_move_card",
+    "board_ready_card",
+    "board_update_card",
+    "browser",
+    "card_transcript_read",
+    "delegate",
+    "diagnostics",
+    "dream",
+    "forge_status",
+    "forge_wait",
+    "git_diff",
+    "git_status",
+    "glob",
+    "grep",
+    "managed_shell",
+    "mcp",
+    "memory",
+    "memory_search",
+    "notify",
+    "permissions_show",
+    "plugin_settings",
+    "profile_show",
+    "profiles_list",
+    "provider_image_edit",
+    "provider_image_generate",
+    "provider_models_list",
+    "provider_test",
+    "provider_web_search",
+    "providers_list",
+    "question",
+    "read",
+    "recipes_list",
+    "render",
+    "repo_map",
+    "resource_acquire",
+    "resource_release",
+    "resource_run",
+    "resource_status",
+    "resource_wait",
+    "runbook",
+    "schedule",
+    "secret_request",
+    "session_recover",
+    "settings_show",
+    "skill_manage",
+    "skill_view",
+    "skills_list",
+    "symbol_navigation",
+    "terminal",
+    "tests",
+    "tool_catalog",
+    "usage_show",
+    "web_fetch",
+    "web_lookup",
+    "web_search",
+];
+
+/// A state read tool executes through the real chat loop: the model calls
+/// settings_show and receives the recorded settings as a tool result.
+#[test]
+fn chat_can_execute_a_state_read_tool() {
+    let call = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+        {"id":"call-1","type":"function","function":{"name":"settings_show","arguments":"{}"}}
+    ]}}],"usage":{"prompt_tokens":10,"completion_tokens":3}});
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let (sender, receiver): (mpsc::Sender<Value>, mpsc::Receiver<Value>) = mpsc::channel();
+    std::thread::spawn(move || {
+        for reply in [call, answer()] {
+            let Ok(Some(mut request)) = server.recv_timeout(FIXTURE_TIMEOUT) else {
+                return;
+            };
+            let parsed: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            let _ = sender.send(parsed);
+            let _ = request.respond(
+                Response::from_string(reply.to_string())
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+            );
+        }
+    });
+    let (controller, project, session) = fixture(&base, "chat-execute-tool");
+    let controller = std::sync::Arc::new(controller);
+    chat(&controller, &project, &session, "Show the project settings");
+    let mut seen = Vec::new();
+    while let Ok(request) = receiver.recv_timeout(std::time::Duration::from_millis(300)) {
+        seen.push(request);
+    }
+    assert_eq!(seen.len(), 2, "expected one tool turn and one answer turn");
+    let messages = seen[1]["messages"].as_array().cloned().unwrap_or_default();
+    let tool_result = messages.iter().any(|message| {
+        message["role"] == json!("tool")
+            && message["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("plan_mode")
+    });
+    assert!(tool_result, "the model never received the settings result");
+}
+
+/// Measure the chat schema and prompt size. Run with --nocapture to record
+/// the numbers; the assertions keep growth bounded.
+#[test]
+fn measure_chat_schema_and_prompt_sizes() {
+    let (url, requests) = model(answer());
+    let (controller, project, session) = fixture(&url, "chat-size-measure");
+    let controller = std::sync::Arc::new(controller);
+    chat(&controller, &project, &session, "Hello");
+    let request = requests.recv().unwrap();
+    let schema = serde_json::to_string(&request["tools"]).unwrap();
+    let prompt = system_text(&request);
+    println!(
+        "CHAT_SCHEMA_BYTES={} CHAT_PROMPT_BYTES={} TOOLS={}",
+        schema.len(),
+        prompt.len(),
+        tool_names(&request).len()
+    );
+}

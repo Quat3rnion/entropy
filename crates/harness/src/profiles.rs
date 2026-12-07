@@ -459,7 +459,7 @@ pub(crate) fn memory_tool_available(profile: Option<&Profile>, name: &str) -> bo
     if crate::event_memory::is_tool(name) {
         event
     } else {
-        !event || !matches!(name, "memory" | "dream")
+        !event || !matches!(name, "memory" | "dream" | "memory_search")
     }
 }
 

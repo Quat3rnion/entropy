@@ -212,6 +212,19 @@ fn planning_tool(name: &str) -> bool {
                 | "provider_models_list"
                 | "provider_web_search"
                 | "web_lookup"
+                | "agents_list"
+                | "agent_show"
+                | "tool_catalog"
+                | "settings_show"
+                | "profiles_list"
+                | "profile_show"
+                | "permissions_show"
+                | "usage_show"
+                | "recipes_list"
+                | "providers_list"
+                | "provider_test"
+                | "card_transcript_read"
+                | "memory_search"
         )
 }
 

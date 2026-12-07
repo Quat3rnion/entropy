@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// An inventory, not a permission decision for particular arguments.
 /// MCP names identify resources of `mcp`, not additional dispatch names.
-pub(super) fn catalogue(
+pub(crate) fn catalogue(
     c: &Controller,
     project: Option<&str>,
     profile: Option<&str>,

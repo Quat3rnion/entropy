@@ -21,7 +21,7 @@ mod profiles;
 mod recipes;
 mod routes;
 mod skills_hub;
-mod tool_catalogue;
+pub(crate) mod tool_catalogue;
 mod trajectories;
 mod transfers;
 

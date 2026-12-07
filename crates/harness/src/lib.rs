@@ -118,6 +118,7 @@ mod skills_hub;
 pub mod slash_commands;
 #[doc(hidden)]
 pub mod spending;
+pub mod state_tools;
 mod stats;
 #[doc(hidden)]
 pub mod storage;

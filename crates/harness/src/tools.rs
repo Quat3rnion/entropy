@@ -344,6 +344,19 @@ pub enum Builtin {
     ProviderImageEdit,
     Task,
     Runbook,
+    AgentsList,
+    AgentShow,
+    ToolCatalog,
+    SettingsShow,
+    ProfilesList,
+    ProfileShow,
+    PermissionsShow,
+    UsageShow,
+    RecipesList,
+    ProvidersList,
+    ProviderTest,
+    CardTranscriptRead,
+    MemorySearch,
 }
 
 impl Builtin {
@@ -403,6 +416,19 @@ impl Builtin {
             Self::ProviderImageEdit => "provider_image_edit",
             Self::Task => "task",
             Self::Runbook => "runbook",
+            Self::AgentsList => "agents_list",
+            Self::AgentShow => "agent_show",
+            Self::ToolCatalog => "tool_catalog",
+            Self::SettingsShow => "settings_show",
+            Self::ProfilesList => "profiles_list",
+            Self::ProfileShow => "profile_show",
+            Self::PermissionsShow => "permissions_show",
+            Self::UsageShow => "usage_show",
+            Self::RecipesList => "recipes_list",
+            Self::ProvidersList => "providers_list",
+            Self::ProviderTest => "provider_test",
+            Self::CardTranscriptRead => "card_transcript_read",
+            Self::MemorySearch => "memory_search",
         }
     }
 
@@ -461,6 +487,19 @@ impl Builtin {
             Self::ProviderImageEdit,
             Self::Task,
             Self::Runbook,
+            Self::AgentsList,
+            Self::AgentShow,
+            Self::ToolCatalog,
+            Self::SettingsShow,
+            Self::ProfilesList,
+            Self::ProfileShow,
+            Self::PermissionsShow,
+            Self::UsageShow,
+            Self::RecipesList,
+            Self::ProvidersList,
+            Self::ProviderTest,
+            Self::CardTranscriptRead,
+            Self::MemorySearch,
         ];
         tools.extend(
             crate::board_tools::WRITE_TOOLS
@@ -481,6 +520,7 @@ impl Builtin {
                 | Self::ForgeStatus
                 | Self::ForgeWait
                 | Self::Runbook
+                | Self::ProviderTest
         )
     }
 
@@ -1932,7 +1972,54 @@ impl Builtin {
                 crate::provider_capabilities::Capability::ImageEdit,
                 run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
             ),
+            Self::AgentsList => crate::state_tools::agents_list(state_controller(run)?, args, ctx),
+            Self::AgentShow => crate::state_tools::agent_show(state_controller(run)?, args, ctx),
+            Self::ToolCatalog => {
+                let run = run.ok_or_else(|| {
+                    ToolError::EgressDenied(
+                        "Controller state read tools require a permission-checked run".into(),
+                    )
+                })?;
+                crate::state_tools::tool_catalog(
+                    run.interaction.controller,
+                    args,
+                    ctx,
+                    run.tool_allow,
+                )
+            }
+            Self::SettingsShow => crate::state_tools::settings_show(args, ctx),
+            Self::ProfilesList => {
+                crate::state_tools::profiles_list(state_controller(run)?, args, ctx)
+            }
+            Self::ProfileShow => {
+                crate::state_tools::profile_show(state_controller(run)?, args, ctx)
+            }
+            Self::PermissionsShow => {
+                crate::state_tools::permissions_show(state_controller(run)?, args, ctx)
+            }
+            Self::UsageShow => crate::state_tools::usage_show(state_controller(run)?, args, ctx),
+            Self::RecipesList => {
+                crate::state_tools::recipes_list(state_controller(run)?, args, ctx)
+            }
+            Self::ProvidersList => crate::state_tools::providers_list(args, ctx),
+            Self::ProviderTest => crate::state_tools::provider_test(state_controller(run)?, args),
+            Self::CardTranscriptRead => {
+                crate::state_tools::card_transcript_read(state_controller(run)?, args)
+            }
+            Self::MemorySearch => crate::state_tools::memory_search(args, ctx),
         }
+    }
+}
+
+/// Controller-backed read tools need the permission-checked tool loop.
+fn state_controller<'a, 'b>(
+    run: Option<&'a ToolRun<'b>>,
+) -> Result<&'b crate::controller::Controller, ToolError> {
+    match run {
+        Some(run) => Ok(run.interaction.controller),
+        None => Err(ToolError::EgressDenied(
+            "Controller state read tools require a permission-checked run".into(),
+        )),
     }
 }
 
@@ -4355,6 +4442,83 @@ pub fn schema(name: &str) -> Option<Value> {
                 "apply": {"type": "boolean", "description": "rewrite only: apply the previewed change"}
             }),
             json!(["action", "pattern"]),
+        ),
+        "agents_list" => (
+            "List agent definitions with scope, model choice, tool_allow and a permission summary, plus the profiles using each. Read-only inventory; agent_show returns one full definition. Entropy's own state: use this tool, not the source tree or the HTTP API.",
+            json!({}),
+            json!([]),
+        ),
+        "agent_show" => (
+            "Show one agent definition: prompts, model choices, tool_allow, full permission policy and the profiles and sessions using it. Requires the agent name. Read-only.",
+            json!({
+                "name": {"type": "string", "description": "Agent name"},
+                "scope": {"type": "string", "enum": ["project", "global"], "description": "Restrict the lookup to one scope"}
+            }),
+            json!(["name"]),
+        ),
+        "tool_catalog" => (
+            "Inventory of every tool name valid in an agent's tool_allow, each with a one-line purpose and its source (builtin, plugin, mcp or capability), marking which names are visible to the current agent. An allow list narrows what a run may call; policy still checks every call. Read-only.",
+            json!({}),
+            json!([]),
+        ),
+        "settings_show" => (
+            "Read this project's settings: offline, local-only, plan mode, review, budgets, sandbox policy and more. Read-only: the operator changes settings in the project settings panel; no chat tool changes them.",
+            json!({}),
+            json!([]),
+        ),
+        "profiles_list" => (
+            "List this project's profiles with memory and context mode, bound agent and model, and a permission summary. Read-only.",
+            json!({}),
+            json!([]),
+        ),
+        "profile_show" => (
+            "Show one profile's full configuration: modes, agent and model bindings, skill grants, secret references by name and its permission policy. Requires the id from profiles_list. Read-only.",
+            json!({"id": {"type": "string", "description": "Profile id from profiles_list"}}),
+            json!(["id"]),
+        ),
+        "permissions_show" => (
+            "Show one agent's tool permission policy (default and rules) and its pending approval requests without proposal bodies. Defaults to the current agent. Approvals are granted by the signed-in operator; this tool never approves. Read-only.",
+            json!({"agent": {"type": "string", "description": "Agent name; defaults to the current agent"}}),
+            json!([]),
+        ),
+        "usage_show" => (
+            "Show this project's recorded model spend today and in total against its USD limits, including unpriced calls. Read-only.",
+            json!({}),
+            json!([]),
+        ),
+        "recipes_list" => (
+            "List recipes available in this project with version, description and origin. Read-only; running one is a separate operator action.",
+            json!({}),
+            json!([]),
+        ),
+        "providers_list" => (
+            "List configured inference providers: id, kind (hosted or local), protocol, discovered model ids, enabled flag, default model, concurrency limit and auth type. Auth values are never returned. Read-only inventory; it does not verify inference.",
+            json!({}),
+            json!([]),
+        ),
+        "provider_test" => (
+            "Test one configured provider with a real models request and report ok, status, discovered models and error. This is a network call and never returns credentials. Requires the provider_id from providers_list.",
+            json!({"provider_id": {"type": "string", "description": "Provider id from providers_list"}}),
+            json!(["provider_id"]),
+        ),
+        "card_transcript_read" => (
+            "Read a card's recorded run transcript, paged: each entry's role, time and bounded text. Requires card_id from board_inspect; offset and limit page through entries; session_id reads a specific session of the card. Read-only.",
+            json!({
+                "card_id": {"type": "string", "description": "Card id from board_inspect"},
+                "session_id": {"type": "string", "description": "Optional session of this card"},
+                "offset": {"type": "integer", "minimum": 0, "description": "Entry offset, default 0"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Entries per page, default 50"}
+            }),
+            json!(["card_id"]),
+        ),
+        "memory_search" => (
+            "Recall durable memories matching a query in classic memory mode: ranked hits with title, kind, tags and bounded body. Scope defaults to this project; user recalls global memories. Read-only.",
+            json!({
+                "query": {"type": "string", "maxLength": 500},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Default 8"},
+                "scope": {"type": "string", "enum": ["project", "user"], "description": "Default project"}
+            }),
+            json!(["query"]),
         ),
         _ => return None,
     };
