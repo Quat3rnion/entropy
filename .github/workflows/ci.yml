@@ -202,7 +202,8 @@ jobs:
           ENTROPY_REQUIRE_DOCKER: '1'
         run: |
           cargo fmt --all -- --check
-          # m58 opens a real browser and takes screenshots.
+          # m58 opens a real browser and takes screenshots. Its chromium_read
+          # paging tests also need a real browser.
           # m59 takes a real screenshot to check attachment storage.
           # m61 tests redirect confinement with a real browser.
           # The native desktop test needs a graphical session and WebKit.
@@ -211,6 +212,7 @@ jobs:
           python3 scripts/test-rust-offline-pricing.py \
             cargo test --workspace --locked --no-fail-fast -- \
             --skip chromium_opens_reads_screenshots_and_closes \
+            --skip chromium_read_ \
             --skip screenshot_is_a_scoped_attachment_and_legacy_png_route_still_works \
             --skip browser_allowlist_does_not_authorize_a_redirect \
             --skip remote_panel_has_no_ipc_and_refuses_cross_origin_access \
