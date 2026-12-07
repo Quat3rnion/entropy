@@ -3064,9 +3064,8 @@ impl Controller {
                 skills.push(record.name.clone());
             }
         }
-        if !profile.specialist() {
-            skills.push("orchestrator".to_string());
-        }
+        // Only names skill_view can open are advertised. The orchestrator
+        // guidance is the agent's own prompt, not a skill record.
         let mut tools = ToolRegistry::for_platform(self.platform)
             .names()
             .into_iter()

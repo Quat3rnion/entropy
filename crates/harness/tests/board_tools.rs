@@ -1063,3 +1063,70 @@ fn live_halogen_board_tools() {
         CardStatus::Ready
     );
 }
+
+#[test]
+fn board_inspect_listing_filters_by_status_and_pages() {
+    use harness::tools::{ToolContext, ToolEgress, ToolRegistry, ToolServices};
+    use std::path::PathBuf;
+
+    let registry = ToolRegistry::builtins();
+    let board = Arc::new(harness::board::Board::open_in_memory().unwrap());
+    let project = board.create_project("demo").unwrap();
+    let mut ready = Vec::new();
+    for index in 0..3 {
+        let card = board
+            .create_card(&project.id, &format!("card {index}"), "", 2, &[])
+            .unwrap();
+        if index < 2 {
+            board.ready(&card.id).unwrap();
+            ready.push(card.id);
+        }
+    }
+    let ctx = ToolContext {
+        root: PathBuf::from("/arboretum/entropy-board-inspect"),
+        workspace: Arc::new(harness::workspace::Workspace::new(PathBuf::from(
+            "/arboretum/entropy-board-inspect",
+        ))),
+        card_id: "card-1".to_string(),
+        owner: "worker".to_string(),
+        services: ToolServices {
+            project: Some(project.id.clone()),
+            ..ToolServices::default()
+        },
+        board: Some(board.clone()),
+        journal: None,
+    };
+    let egress = ToolEgress {
+        policy: harness::tools::NetworkPolicy::Offline,
+    };
+    let call = |args: Value| {
+        registry
+            .call("board_inspect", &args, &ctx, &egress)
+            .map(|result| result.output)
+            .unwrap_or_else(|err| format!("ERR: {err}"))
+    };
+
+    let all = call(json!({}));
+    assert!(
+        all.starts_with(&format!("3 of 3 cards in project {}", project.id)),
+        "{all}"
+    );
+    let filtered = call(json!({"status": "ready"}));
+    assert!(
+        filtered.starts_with(&format!(
+            "2 of 3 cards in project {} with status Ready:",
+            project.id
+        )),
+        "{filtered}"
+    );
+    for id in &ready {
+        assert!(filtered.contains(id), "{filtered}");
+    }
+    let paged = call(json!({"limit": 1}));
+    assert!(
+        paged.starts_with(&format!("1 of 3 cards in project {}", project.id)),
+        "{paged}"
+    );
+    assert!(paged.contains("2 more cards are not shown"), "{paged}");
+    assert!(call(json!({"status": "nonsense"})).starts_with("ERR:"));
+}

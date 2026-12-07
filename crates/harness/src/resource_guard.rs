@@ -35,19 +35,19 @@ impl Request {
 pub(crate) fn schema(name: &str) -> Option<serde_json::Value> {
     use serde_json::json;
     let mut props = json!({
-        "resource":{"type":"string","description":"A configured resource, such as build or gpu."},
+        "resource":{"type":"string","description":"A configured resource name: the built-ins are build and gpu; the operator can add more. Call resource_status for the current names, capacities and holders."},
         "exclusive":{"type":"boolean","description":"Take every slot; use with build for quiet-host work."},
         "max_hold_seconds":{"type":"integer","minimum":1,"maximum":MAX_SECONDS},
     });
     let (description, properties, required) = match name {
-        "resource_acquire" => ("Request a resource ticket. If waiting, call resource_wait with the ticket ID. Release every manual hold when finished.", props, json!(["resource"])),
-        "resource_wait" => ("Wait for a ticket owned by this run. Returns the ticket, including a terminal reason if the slot could not be granted.", json!({"ticket":{"type":"string"}}), json!(["ticket"])),
-        "resource_release" => ("Release a ticket owned by this run, or leave the queue.", json!({"ticket":{"type":"string"}}), json!(["ticket"])),
-        "resource_status" => ("List resource capacities, holders, wait positions and recent ticket history.", json!({}), json!([])),
+        "resource_acquire" => ("Request a resource ticket by configured name (built-ins: build, gpu). Call resource_status first for the current names. If waiting, call resource_wait with the ticket ID. Release every manual hold when finished.", props, json!(["resource"])),
+        "resource_wait" => ("Wait for a ticket owned by this run. Returns the ticket, including a terminal reason if the slot could not be granted. Call resource_status for capacities, holders and wait positions.", json!({"ticket":{"type":"string"}}), json!(["ticket"])),
+        "resource_release" => ("Release a ticket owned by this run, or leave the queue. Call resource_status for the current ticket list.", json!({"ticket":{"type":"string"}}), json!(["ticket"])),
+        "resource_status" => ("List resource capacities, holders, wait positions and recent ticket history. This is the source of truth for resource names, including the built-ins build and gpu.", json!({}), json!([])),
         "resource_run" => {
             let shell = crate::tools::schema("managed_shell").expect("shell schema");
             props.as_object_mut()?.extend(shell["input_schema"]["properties"].as_object()?.clone());
-            ("Acquire a slot, run one managed shell command and release the slot. Use a short hold for short jobs. A command stopped at max hold exits 124.", props, json!(["resource","command"]))
+            ("Acquire a slot for a configured resource (built-ins: build, gpu; call resource_status for the current names), run one managed shell command and release the slot. Use a short hold for short jobs. A command stopped at max hold exits 124.", props, json!(["resource","command"]))
         }
         _ => return None,
     };

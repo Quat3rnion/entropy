@@ -444,6 +444,26 @@ fn agents_can_create_and_manage_schedules() {
         .unwrap();
     assert_eq!(parsed(&disabled.output)["enabled"], false);
 
+    // The explicit disable action turns a schedule off too.
+    let enabled = registry
+        .call(
+            "schedule",
+            &json!({"action":"enable","id":id,"enabled":true}),
+            &ctx,
+            &egress,
+        )
+        .unwrap();
+    assert_eq!(parsed(&enabled.output)["enabled"], true);
+    let disabled = registry
+        .call(
+            "schedule",
+            &json!({"action":"disable","id":id}),
+            &ctx,
+            &egress,
+        )
+        .unwrap();
+    assert_eq!(parsed(&disabled.output)["enabled"], false);
+
     let denied = registry.call(
         "schedule",
         &json!({
