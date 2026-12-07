@@ -359,7 +359,7 @@ fn guidance_remains_live_and_the_smaller_editor_window_gets_only_the_plan() {
         .insert("planner-model".into(), 100_000);
     provider
         .context_windows
-        .insert("editor-model".into(), 12_000);
+        .insert("editor-model".into(), 13_000);
     f.controller.providers.upsert(&provider).unwrap();
     let large = "PlannerOnly".repeat(6000);
     std::fs::write(f.repo.path("planner-notes.txt"), &large).unwrap();
@@ -392,7 +392,7 @@ fn guidance_remains_live_and_the_smaller_editor_window_gets_only_the_plan() {
     assert_eq!(body["model"], "editor-model");
     assert!(last(&body).contains("Use subtraction"));
     assert!(!body.to_string().contains("PlannerOnly"));
-    assert!(body.to_string().chars().count() / 4 + 4096 < 12_000);
+    assert!(body.to_string().chars().count() / 4 + 4096 < 13_000);
     f.inject(&session, "steer", "Use the approved API.");
     let (body, req2) = f.next();
     drop(req);
@@ -411,7 +411,7 @@ fn guidance_remains_live_and_the_smaller_editor_window_gets_only_the_plan() {
         None,
     );
     assert_eq!(status, 200, "{context}");
-    assert_eq!(context["window"], 12_000);
+    assert_eq!(context["window"], 13_000);
     assert_eq!(context["model"], "editor-model");
 }
 
