@@ -166,8 +166,9 @@ fn golden_tool_names() -> Vec<String> {
 }
 
 /// The default chat's visible tool set: the 56 tools of the 2026-12-07
-/// audit plus the 13 controller-state read tools of t_ae5abd2c. Extend only
-/// with an explicit decision recorded on the card.
+/// audit, the 13 controller-state read tools of t_ae5abd2c, and the 3 local
+/// documentation cache read tools of t_133241ca. Extend only with an
+/// explicit decision recorded on the card.
 const GOLDEN: &[&str] = &[
     "agent_create",
     "agent_delete",
@@ -190,6 +191,9 @@ const GOLDEN: &[&str] = &[
     "card_transcript_read",
     "delegate",
     "diagnostics",
+    "docs_list",
+    "docs_read",
+    "docs_search",
     "dream",
     "forge_status",
     "forge_wait",

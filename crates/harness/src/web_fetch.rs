@@ -516,7 +516,7 @@ pub(crate) fn repage_tool_result(output: &str, limit: usize) -> Option<String> {
     Some(fit_page(metadata, &text, limit, render, str::len))
 }
 
-fn html_to_markdown(html: &str, url: &Url) -> Result<(String, String), String> {
+pub(crate) fn html_to_markdown(html: &str, url: &Url) -> Result<(String, String), String> {
     let doc = Html::parse_document(html);
     let element = |selector| doc.select(&Selector::parse(selector).unwrap()).next();
     let title = element("title")

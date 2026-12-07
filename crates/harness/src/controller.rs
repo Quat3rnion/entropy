@@ -153,6 +153,9 @@ pub struct Controller {
     pub sections: Arc<SectionStore>,
     pub providers: Arc<ProviderStore>,
     pub secrets: Arc<SecretStore>,
+    /// Local documentation cache (card t_133241ca). Its own SQLite file,
+    /// never part of the board database.
+    pub docs: Arc<crate::docs_cache::DocsStore>,
     pub(crate) environments: Arc<crate::environments::Store>,
     pub(crate) hosts: crate::hosts::Store,
     #[doc(hidden)]
@@ -414,6 +417,7 @@ impl Controller {
             ),
             providers,
             secrets,
+            docs: Arc::new(crate::docs_cache::DocsStore::open(dir).map_err(|e| e.to_string())?),
             environments: Arc::new(crate::environments::Store::open(dir)?),
             hosts,
             resources,

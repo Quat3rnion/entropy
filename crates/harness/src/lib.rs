@@ -36,6 +36,7 @@ mod custom_commands;
 pub mod delegation;
 pub mod discord;
 pub mod dispatch;
+pub mod docs_cache;
 pub mod dream;
 #[doc(hidden)]
 pub mod editor_chat;
