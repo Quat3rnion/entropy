@@ -20,3 +20,14 @@ advisories = [
   "RUSTSEC-2026-0646",
   "RUSTSEC-2026-0648",
 ]
+
+[[fixes]]
+crate = "serde_json"
+previous = "1.0.154"
+version = "1.0.157"
+reference = "d93207255df68face387eb2b8b67c93bd53a5e10"
+reason = "Upgrade serde_json before the cooldown to fix RawValue validation when it deserializes from a map."
+expiry = "2026-12-12"
+advisories = [
+  "RUSTSEC-2026-0649",
+]
