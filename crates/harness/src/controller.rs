@@ -3608,7 +3608,6 @@ impl Controller {
                         worker_run_id: None,
                         resource_call: None,
                         resource_progress: None,
-                        resource_checkpoint: None,
                         plan_read_only: context.workspace_read_only(),
                         spending: Some(&spending),
                         interaction: crate::tools::InteractionContext {
@@ -3641,16 +3640,13 @@ impl Controller {
                     };
                     let execute = |run: &crate::tools::ToolRun<'_>,
                                    checkpoint: Option<crate::tools::DeferredCheckpoint<'_>>| {
-                        let run = crate::tools::ToolRun {
-                            resource_checkpoint: checkpoint,
-                            ..*run
-                        };
                         registry.call_in_run(
                             name,
                             authorized_args,
                             &ctx,
                             &egress,
-                            crate::resource_guard::inline_uses_run(name).then_some(&run),
+                            crate::resource_guard::inline_uses_run(name).then_some(run),
+                            checkpoint,
                             None,
                             Some(&redirect_policy),
                             &call_id,

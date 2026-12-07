@@ -649,6 +649,45 @@ fn review_inline_edit_without_resource_wait_has_undo() {
     );
 }
 
+/// `ast` writes the workspace but is not a resource-guarded tool, so its
+/// inline call has no `ToolRun`. Its undo checkpoint must not depend on one.
+#[cfg(target_os = "linux")]
+#[test]
+fn inline_ast_rewrite_outside_the_guard_has_undo() {
+    let w = Workers::new();
+    let repo = DisposableRepo::new("resource-inline-ast");
+    repo.write("calc.rs", "fn add(a: i32) -> i32 { a }\n");
+    harness::git_projects::locate(
+        &w.api.controller.board,
+        &w.project,
+        repo.root.to_str().unwrap(),
+    )
+    .unwrap();
+    let session = w
+        .api
+        .controller
+        .sessions
+        .create("fixture", &w.project, "Inline ast")
+        .unwrap()
+        .id;
+    let result = w.chat(
+        Some(&session),
+        r#"@ast {"action":"rewrite","pattern":"fn add($$$P) -> i32 { $$$B }","rewrite":"fn add_checked($$$P) -> i32 { $$$B }","lang":"rs","glob":"calc.rs","apply":true}"#,
+    );
+    assert!(
+        result["text"].as_str().unwrap().contains("ast succeeded"),
+        "{result}"
+    );
+    assert!(std::fs::read_to_string(repo.path("calc.rs"))
+        .unwrap()
+        .contains("add_checked"));
+    w.undo(&session);
+    assert_eq!(
+        std::fs::read_to_string(repo.path("calc.rs")).unwrap(),
+        "fn add(a: i32) -> i32 { a }\n"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn review_custom_command_shell_wait_preserves_operator_edit_on_undo() {

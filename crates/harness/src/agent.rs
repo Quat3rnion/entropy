@@ -1000,7 +1000,6 @@ impl AgentLoop {
                 worker_run_id: wiring.run_id,
                 resource_call: None,
                 resource_progress: None,
-                resource_checkpoint: None,
                 spending: None,
                 plan_read_only,
                 agent: &agent_name,
@@ -2139,6 +2138,7 @@ impl AgentLoop {
                                                             ctx,
                                                             egress,
                                                             child_tool_run,
+                                                            None,
                                                             track_paths.then_some(&mut paths),
                                                             None,
                                                             &call.id,
@@ -2151,6 +2151,7 @@ impl AgentLoop {
                                                         &call.arguments,
                                                         ctx,
                                                         egress,
+                                                        None,
                                                         None,
                                                         track_paths.then_some(&mut paths),
                                                         None,
@@ -2710,7 +2711,6 @@ impl AgentLoop {
                                                     crate::tools::ToolRun {
                                                         resource_call: Some((&call.id, &key)),
                                                         resource_progress: progress,
-                                                        resource_checkpoint: checkpoint,
                                                         ..*run
                                                     }
                                                 });
@@ -2720,6 +2720,7 @@ impl AgentLoop {
                                                     ctx,
                                                     &egress,
                                                     tool_run.as_ref(),
+                                                    checkpoint,
                                                     instructions.is_some().then_some(&mut paths),
                                                     Some(&redirect_policy),
                                                     dispatch_id.as_ref(),

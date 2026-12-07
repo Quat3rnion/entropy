@@ -228,7 +228,6 @@ pub(crate) struct ToolRun<'a> {
     pub worker_run_id: Option<&'a str>,
     pub resource_call: Option<(&'a str, &'a str)>,
     pub resource_progress: Option<&'a std::sync::mpsc::Sender<Value>>,
-    pub resource_checkpoint: Option<DeferredCheckpoint<'a>>,
     pub spending: Option<&'a crate::spending::RunSpend<'a>>,
     pub plan_read_only: bool,
     pub agent: &'a str,
@@ -3568,7 +3567,7 @@ impl ToolRegistry {
         ctx: &ToolContext,
         egress: &ToolEgress,
     ) -> Result<ToolResult, ToolError> {
-        self.call_in_run(name, args, ctx, egress, None, None, None, "", None)
+        self.call_in_run(name, args, ctx, egress, None, None, None, None, "", None)
     }
 
     pub(crate) fn call_in_run(
@@ -3578,14 +3577,14 @@ impl ToolRegistry {
         ctx: &ToolContext,
         egress: &ToolEgress,
         run: Option<&ToolRun<'_>>,
+        checkpoint: Option<DeferredCheckpoint<'_>>,
         touched: Option<&mut std::collections::BTreeSet<PathBuf>>,
         redirect_policy: Option<&crate::web_fetch::RedirectPolicy<'_>>,
         call_id: &str,
         model_preview: Option<&mut Option<String>>,
     ) -> Result<ToolResult, ToolError> {
-        // The undo snapshot is deferred in the run, so the call keeps its
-        // other arguments (grep's model_preview is independent of it).
-        let checkpoint = run.and_then(|run| run.resource_checkpoint);
+        // The undo snapshot is its own argument: whether a tool needs a run
+        // (permissions, waits) must not decide whether it can be undone.
         self.call_deferred(
             name,
             args,
