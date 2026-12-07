@@ -476,7 +476,9 @@ fn check_agent_change_grant(
     if check.denied {
         return Err(denied());
     }
-    if !crate::chat_agent_create::supports(run) {
+    if !crate::chat_agent_create::supports(run)
+        && !crate::agent_change_tool::chat_default(run, tool)
+    {
         let project = run.project().ok_or_else(denied)?;
         let policy = store.get(run.agent()).map_err(Denial::Rule)?;
         if !check

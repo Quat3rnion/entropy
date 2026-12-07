@@ -234,13 +234,40 @@ fn context_allowed(run: &RunContext<'_>) -> bool {
 }
 
 pub(crate) fn supports(run: &RunContext<'_>, tool: &str) -> Result<bool, String> {
-    Ok(context_allowed(run)
-        && (crate::chat_agent_create::supports(run)
-            || run
-                .permissions()
-                .ok_or("Agent change policies are unavailable.")?
-                .get(run.agent())?
-                .advertises_agent_change(run.project().unwrap(), tool)))
+    if !context_allowed(run) {
+        return Ok(false);
+    }
+    let specialist = run.profile().is_some_and(|profile| profile.specialist());
+    if run.kind() == RunKind::Chat && !specialist {
+        // General chat is the orchestrator's: agent changes show by default
+        // under the policy it runs with, and every call keeps its exact
+        // approval. Specialist profiles keep the explicit-rule requirement.
+        return Ok(chat_default(run, tool));
+    }
+    Ok(run
+        .permissions()
+        .ok_or("Agent change policies are unavailable.")?
+        .get(run.agent())?
+        .advertises_agent_change(run.project().unwrap(), tool))
+}
+
+/// General chat advertises agent changes when the policy the agent runs with
+/// advertises the tool. Under the default allow-all this is always true; an
+/// explicit Deny hides it. Specialist profiles and card or child runs keep
+/// the explicit-rule requirement.
+pub(crate) fn chat_default(run: &RunContext<'_>, tool: &str) -> bool {
+    if run.kind() != RunKind::Chat
+        || run.workspace_read_only()
+        || run.profile().is_some_and(|profile| profile.specialist())
+    {
+        return false;
+    }
+    let project = run.project().unwrap_or_default();
+    run.permissions().is_some_and(|store| {
+        store
+            .get(run.agent())
+            .is_ok_and(|set| set.advertises(project, tool))
+    })
 }
 
 fn check_actor(
@@ -270,7 +297,15 @@ fn check_actor(
     {
         return Err("Plan mode cannot change agent definitions.".into());
     }
-    if crate::chat_agent_create::supports(run) && interaction.card_id.is_none() {
+    // Orchestrator chat proposes through the recorded chat context, on any
+    // turn: the global identity is the actor there, not a project agent.
+    if run.kind() == RunKind::Chat
+        && interaction.card_id.is_none()
+        && c.agents
+            .global()
+            .map(|global| global.name == run.agent())
+            .unwrap_or(false)
+    {
         return crate::chat_agent_create::check_current_context(
             c,
             project,

@@ -192,6 +192,9 @@ pub(crate) fn schemas(
             Some(schema)
         })
         .collect();
+    // agent_create stays a native recorded-turn tool. agent_edit and
+    // agent_delete are shown by default in chat under the policy the agent
+    // runs with; card and child runs need an explicit Allow rule.
     if crate::chat_agent_create::supports(run) {
         schemas.push(crate::chat_agent_create::schema());
     }

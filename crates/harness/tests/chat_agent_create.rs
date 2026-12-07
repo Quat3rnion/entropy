@@ -238,6 +238,148 @@ fn native_chat_can_edit_and_delete_only_after_signed_in_exact_approval() {
         .is_none());
 }
 
+/// Chat shows agent_edit and agent_delete by default, outside the native
+/// recorded turn as well: an "@"-prefixed message is not a native turn, but
+/// the orchestrator still runs under the default allow-all policy.
+/// agent_create stays native-only.
+#[test]
+fn default_chat_shows_agent_changes_on_non_native_turns() {
+    let (url, requests) = model([answer()]);
+    let (controller, project, session) = fixture(&url);
+    let controller = Arc::new(controller);
+    let reply = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "@ghost list the agents",
+            None,
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(reply.error.is_none(), "{reply:?}");
+    let request = requests.recv().unwrap();
+    let tools: Vec<String> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    for tool in ["agent_edit", "agent_delete"] {
+        assert!(tools.iter().any(|name| name == tool), "not offered: {tool}");
+    }
+    assert!(
+        !tools.iter().any(|name| name == "agent_create"),
+        "agent_create must stay a native recorded-turn tool"
+    );
+}
+
+/// A saved policy still controls the default: an explicit Deny hides the
+/// tool from chat while the rest of the default allow-all stays visible.
+#[test]
+fn saved_policy_can_deny_agent_changes_in_chat() {
+    let (url, requests) = model([answer()]);
+    let (controller, project, session) = fixture(&url);
+    let controller = Arc::new(controller);
+    controller
+        .permissions
+        .set(
+            "orchestrator",
+            &PermissionSet {
+                default: ToolPermission::Allow,
+                rules: vec![ToolRule::legacy("agent_edit", ToolPermission::Deny)],
+                order: None,
+            },
+        )
+        .unwrap();
+    let reply = controller
+        .chat_streaming(&project, Some(&session), "Hello", None, None, &mut |_| {})
+        .unwrap();
+    assert!(reply.error.is_none(), "{reply:?}");
+    let request = requests.recv().unwrap();
+    let tools: Vec<String> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !tools.iter().any(|name| name == "agent_edit"),
+        "a denied tool must stay hidden"
+    );
+    assert!(
+        tools.iter().any(|name| name == "agent_delete"),
+        "agent_delete must stay visible under the allow-all default"
+    );
+}
+
+/// A non-native chat turn can still propose an agent edit: the exact
+/// approval is requested and the change commits only after it.
+#[test]
+fn non_native_chat_agent_edit_needs_exact_approval() {
+    use harness::agents::{AgentDefinition, AgentScope};
+
+    let proposed = json!({"scope":"project","name":"reviewer","system_prompt":"New prompt"});
+    let (url, requests) = model([
+        calls(vec![json!({
+            "id":"edit", "type":"function",
+            "function":{"name":"agent_edit","arguments":proposed.to_string()}
+        })]),
+        answer(),
+    ]);
+    let (controller, project, session) = fixture(&url);
+    let original = AgentDefinition {
+        name: "reviewer".into(),
+        scope: AgentScope::Project(project.clone()),
+        system_prompt: "Old prompt".into(),
+        soul_md: "Unchanged".into(),
+        model: "model".into(),
+        planner_model: None,
+        editor_model: None,
+        tool_allow: vec!["read".into()],
+    };
+    controller.create_named_agent(&original).unwrap();
+    let controller = Arc::new(controller);
+    let mut seen = false;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "@ghost edit the reviewer",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval {
+                    name, request_id, ..
+                } = event
+                {
+                    assert_eq!(name, "agent_edit");
+                    controller.permissions.approve(&request_id).unwrap();
+                    seen = true;
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert!(seen, "the exact approval was never requested");
+    let first = requests.recv().unwrap();
+    let tools: Vec<String> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(tools.iter().any(|name| name == "agent_edit"));
+    let current = controller
+        .agents
+        .resolve("reviewer", &project)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.system_prompt, "New prompt");
+    assert_eq!(current.tool_allow, ["read"]);
+    requests.recv().unwrap();
+}
+
 #[test]
 fn agent_name_policy_needs_exact_admin_approval_and_rejects_stale_writes() {
     use harness::agents::{AgentDefinition, AgentScope};
