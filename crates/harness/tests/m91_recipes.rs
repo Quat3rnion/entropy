@@ -62,6 +62,146 @@ fn run_pins_definition_and_renders_typed_parameters() {
         .contains("Inspect the report"));
 }
 
+#[test]
+fn a_recipe_waits_while_a_card_owns_the_same_checkout() {
+    use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+    let repo = DisposableRepo::new("m91-shared-checkout");
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m91-shared"), 2).unwrap());
+    let project = controller.board.create_project("recipe").unwrap().id;
+    harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+        .unwrap();
+    let f = Fixture {
+        controller,
+        project,
+        repo,
+    };
+    f.write("example", RECIPE);
+    let mut settings = f.controller.board.project_settings(&f.project).unwrap();
+    settings.verification_command = Some("true".into());
+    f.controller
+        .board
+        .set_project_settings(&f.project, &settings)
+        .unwrap();
+    let model = Server::http("127.0.0.1:0").unwrap();
+    f.controller
+        .providers
+        .create_with_protocol(
+            "fixture",
+            ProviderKind::Local,
+            "fixture",
+            Some(&format!("http://{}", model.server_addr())),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let card = f
+        .controller
+        .board
+        .create_card(&f.project, "owns checkout", "", 0, &[])
+        .unwrap();
+    f.controller.board.ready(&card.id).unwrap();
+    assert_eq!(
+        f.call("POST", "/api/tick", json!({"project_id":f.project}))
+            .1["reserved"],
+        json!([card.id])
+    );
+    let request = model
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap()
+        .unwrap();
+    let (status, schedule) = f.call(
+        "POST",
+        &f.recipes("/example/schedule"),
+        json!({
+            "parameters":{"item":"scheduled"}, "kind":{"type":"interval","seconds":60}
+        }),
+    );
+    assert_eq!(status, 201, "{schedule}");
+    let schedule_id = schedule["id"].as_str().unwrap();
+    let scheduled = f.controller.run_schedule(schedule_id).unwrap();
+    assert!(
+        scheduled.detail.starts_with("deferred:") && scheduled.detail.contains("shared checkout"),
+        "{scheduled:?}"
+    );
+    assert!(f
+        .controller
+        .notifications
+        .list(false)
+        .unwrap()
+        .iter()
+        .any(|note| note.title == "Recipe schedule waiting"));
+    let scheduled_card = f
+        .controller
+        .board
+        .cards(&f.project)
+        .unwrap()
+        .into_iter()
+        .find(|card| card.recipe.is_some())
+        .unwrap();
+    f.controller.board.cancel(&scheduled_card.id).unwrap();
+    let (send, received) = std::sync::mpsc::channel();
+    let recipe = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            send.send(f.call(
+                "POST",
+                &f.recipes("/example/run"),
+                json!({"parameters":{"item":"check"}}),
+            ))
+            .unwrap();
+        });
+        let result = received.recv_timeout(std::time::Duration::from_secs(5));
+        if result.is_err() {
+            if let Some(recipe) = model
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+            {
+                recipe
+                    .respond(Response::from_string(
+                        r#"{"choices":[{"message":{"content":"done"}}]}"#,
+                    ))
+                    .unwrap();
+            }
+        }
+        request
+            .respond(Response::from_string(
+                r#"{"choices":[{"message":{"content":"done"}}]}"#,
+            ))
+            .unwrap();
+        let (status, body) =
+            result.expect("recipe started inference while the other card owned the checkout");
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["outcome"]["status"], "waiting_for_checkout", "{body}");
+        assert_eq!(body["outcome"]["card_state"], "ready", "{body}");
+        body["card"]["id"].as_str().unwrap().to_owned()
+    });
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let outcomes = f.controller.auto_sweep().unwrap();
+                if let Some(run) = outcomes
+                    .iter()
+                    .find(|run| run.card_id == recipe && run.status != "waiting_for_checkout")
+                {
+                    assert_eq!(run.status, "review", "{run:?}");
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "recipe did not retry");
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        });
+        model
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap()
+            .unwrap()
+            .respond(Response::from_string(
+                r#"{"choices":[{"message":{"content":"done"}}]}"#,
+            ))
+            .unwrap();
+    });
+}
+
 impl Fixture {
     fn new() -> Self {
         let controller =

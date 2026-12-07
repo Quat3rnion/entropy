@@ -884,7 +884,7 @@ operations! {
 
     // tick
     PostTick {
-        ("POST", "/api/tick", Operator),
+        ("POST", "/api/tick", Operator, Json("DispatchTick"), "200", ""),
     }
 
     // board

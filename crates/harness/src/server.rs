@@ -61,6 +61,9 @@ pub struct Api {
 
 impl Api {
     pub fn new(controller: Arc<Controller>) -> Self {
+        controller
+            .dispatch_owner
+            .get_or_init(|| Arc::downgrade(&controller));
         let require_auth = std::env::var("ENTROPY_REQUIRE_AUTH")
             .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -827,7 +830,12 @@ impl Api {
                     return bad(&err);
                 }
                 match self.controller.schedules.delete(id) {
-                    Ok(()) => ok(json!({"id": id, "deleted": true})),
+                    Ok(()) => {
+                        if let Err(err) = self.controller.queue.remove_target("schedule", id) {
+                            return bad(&err);
+                        }
+                        ok(json!({"id": id, "deleted": true}))
+                    }
                     Err(err) => bad(&err),
                 }
             }
@@ -2661,7 +2669,19 @@ impl Api {
                 };
                 let status = parse_card_status(payload["status"].as_str().unwrap_or("ready"));
                 match self.controller.board.move_card_status(card_id, status) {
-                    Ok(card) => ok(self.card_payload(&card)),
+                    Ok(card) => {
+                        if matches!(
+                            status,
+                            crate::board::CardStatus::Paused
+                                | crate::board::CardStatus::Canceled
+                                | crate::board::CardStatus::Blocked
+                        ) {
+                            if let Err(error) = self.controller.stop_card_sessions(card_id) {
+                                return bad(&error);
+                            }
+                        }
+                        ok(self.card_payload(&card))
+                    }
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -2921,9 +2941,22 @@ impl Api {
                 }
             }
             PostTick => {
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                let project_id = payload["project_id"].as_str().unwrap_or("");
-                match self.controller.tick(project_id) {
+                #[derive(serde::Deserialize)]
+                struct TickRequest {
+                    project_id: String,
+                    #[serde(default)]
+                    external_worker: bool,
+                }
+                let request: TickRequest = match serde_json::from_str(body) {
+                    Ok(request) => request,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let result = if request.external_worker {
+                    self.controller.tick_external(&request.project_id)
+                } else {
+                    self.controller.tick(&request.project_id)
+                };
+                match result {
                     Ok(report) => ok(json!(report)),
                     Err(err) => bad(&err),
                 }
@@ -3671,7 +3704,7 @@ impl Api {
                     "transient" => crate::board::BlockKind::Transient,
                     _ => crate::board::BlockKind::NeedsInput,
                 };
-                match self.controller.board.block_card(
+                match self.controller.block_card(
                     card_id,
                     kind,
                     payload["reason"].as_str().unwrap_or(""),
@@ -3712,7 +3745,12 @@ impl Api {
             PostCardsCardArchive => {
                 let card_id = &parts[2];
                 match self.controller.board.archive(card_id) {
-                    Ok(card) => ok(self.card_payload(&card)),
+                    Ok(card) => {
+                        if let Err(err) = self.controller.queue.remove_target("card", card_id) {
+                            return bad(&err);
+                        }
+                        ok(self.card_payload(&card))
+                    }
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -5190,7 +5228,14 @@ impl Api {
             _ => return bad("unknown action"),
         };
         match result {
-            Ok(card) => ok(self.card_payload(&card)),
+            Ok(card) => {
+                if matches!(action, "pause" | "cancel") {
+                    if let Err(error) = self.controller.stop_card_sessions(card_id) {
+                        return bad(&error);
+                    }
+                }
+                ok(self.card_payload(&card))
+            }
             Err(err) => bad(&err.to_string()),
         }
     }

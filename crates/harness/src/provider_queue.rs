@@ -212,6 +212,35 @@ impl ProviderQueue {
             .map_err(|e| e.to_string())
     }
 
+    /// Drop every queued row of one kind for a target that no longer exists
+    /// or must not run, such as a deleted schedule or an archived card.
+    pub fn remove_target(&self, kind: &str, target_id: &str) -> Result<usize, String> {
+        self.conn
+            .lock()
+            .map_err(|e| e.to_string())?
+            .execute(
+                "DELETE FROM provider_queue WHERE kind = ?1 AND target_id = ?2",
+                params![kind, target_id],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Remove one row and return it, so the caller owns it. None when it is
+    /// already gone.
+    pub(crate) fn take(&self, id: &str) -> Result<Option<QueuedItem>, String> {
+        self.conn
+            .lock()
+            .map_err(|e| e.to_string())?
+            .query_row(
+                "DELETE FROM provider_queue WHERE id = ?1
+                 RETURNING id, provider_id, kind, target_id, project_id, enqueued_at",
+                params![id],
+                read_item,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
     /// Remove a queued item by id (operator cancellation).
     pub fn remove(&self, id: &str) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;

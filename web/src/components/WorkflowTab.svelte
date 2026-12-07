@@ -127,7 +127,7 @@
       <h3>Promote to ready</h3>
       {#if openParents.length}<p class="note warn">{openParents.length} open {openParents.length === 1 ? 'parent holds' : 'parents hold'} this card in todo. It is promoted automatically when they are done or archived, or when the last one is unlinked (Links tab).</p>
       {:else if review?.manual_rework}<p class="hint">Start the next run when the card is ready for rework.</p>
-      {:else}<p class="hint">No open parent.<InfoNote topic="promotion" data-promote-note>The controller promotes this card to ready the next time it plans the board: at the next board read (this page reads every 5 seconds) or at a dispatch tick. There is no per-card promote endpoint. A dispatch tick also reserves ready cards of this project.</InfoNote></p>
+      {:else}<p class="hint">No open parent.<InfoNote topic="promotion" data-promote-note>The controller promotes this card to ready the next time it plans the board: at the next board read (this page reads every 5 seconds) or at a dispatch tick. There is no per-card promote endpoint. A dispatch tick also starts agent runs for eligible cards in this project.</InfoNote></p>
         <div><button class="btn small" disabled={ui.busy} onclick={dispatchTick}>Run dispatch tick</button></div>{/if}
     </section>
   {/if}

@@ -959,7 +959,7 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
     drop(controller);
 
     let controller = harness::controller::Controller::open(dir, 1)?;
-    let tick = controller.tick(&project.id)?;
+    let tick = controller.tick_external(&project.id)?;
     println!("RESUME reserved={:?}", tick.reserved);
 
     let journal = Arc::new(Journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?);

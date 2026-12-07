@@ -8,13 +8,16 @@ pub(crate) mod split_base;
 mod state;
 
 pub(crate) use admission::{admit_request, permit};
+mod checkout;
+pub(crate) use checkout::{CheckoutGuard, CHECKOUT_BUSY};
+pub(crate) use dispatch::AdmissionRefusal;
 pub(crate) use execute::{
-    consecutive_failures, resume_phase, run_card_background, run_sibling, CardStream, CardStreams,
-    PhaseHandoff, PhoneRuns, QueuedPhase, SiblingRun,
+    consecutive_failures, resume_phase, run_sibling, CardStream, CardStreams, PhaseHandoff,
+    PhoneRuns, QueuedPhase, SiblingRun,
 };
 pub use execute::{run_card, CardRunOutcome, CardRunPolicy};
 pub(crate) use handoff::handoff_publication;
-pub(crate) use state::{close_in, initialize, start_in, Exit};
+pub(crate) use state::{close_in, initialize, project_dispatch_failure_in, start_in, Exit};
 
 pub(crate) fn reconcile(controller: &crate::controller::Controller) -> Result<(), String> {
     state::reconcile(

@@ -85,12 +85,30 @@ Kinds: `dependency`, `needs_input`, `capability`, `transient`.
 
 ## Claims and liveness
 
-The dispatcher promotes ready work, claims atomically, spawns the assignee and
-reclaims stale or dead workers. Leases have a TTL, but reclaim requires a dead
-process. A live worker extends its lease even without tool calls. A stale
-timeout plus a heartbeat window handles long-running work. `expected_run_id`
-fences a reclaimed worker. Each worker must end with exactly one terminal call:
-complete, request review, or block.
+**Dispatch** promotes eligible work and starts controller runs for Ready cards
+in the project, up to the available capacity. Each worker claims its attempt
+before it runs the card owner's agent. If a card cannot start, the tick reports
+the reason and tries the next eligible card. **Run automatically** targets
+only the selected card. The separate autonomous dispatcher handles work
+admitted by automatic triage and review.
+
+Only one controller run at a time can use a shared checkout. Use separate
+card worktrees for parallel runs. Projects on different folders of the same
+Git worktree share this limit. If another card left unpublished edits in
+the shared Git checkout, the next card waits. Publish the edits or reconcile
+the checkout before dispatching a different card. If the first model has no provider slot,
+the tick leaves the card Ready and reports that it is waiting for capacity.
+
+An external worker can request reservation only by sending
+`{"project_id":"…","external_worker":true}` to `POST /api/tick`. That worker
+must send heartbeats and a terminal handoff through the run API. Without this
+flag, the controller runs the agent and the response lists admitted cards in
+`reserved`. It does not wait for their results.
+
+Workers send heartbeats and end with one terminal handoff: complete, request
+review, or block. The controller reports a run that stops sending heartbeats as
+stalled. It does not use a stalled heartbeat to infer an effect's result or
+replay an unknown effect. Inspect the attempt before you release it.
 
 ## Review and completion
 

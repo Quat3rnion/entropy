@@ -925,7 +925,7 @@ mod tests {
             .unwrap());
         assert!(dispatches(
             &Dispatcher::new(board.clone(), 8)
-                .plan_for(&project, Some(&source.id))
+                .plan_for(&project, Some(&source.id), true)
                 .unwrap(),
             &source.id
         ));
@@ -1048,17 +1048,23 @@ mod tests {
             .promote_auto_triaged_if_clear(&project, first, &expected_settings)
             .unwrap());
         finish(&board, &prerequisite.id);
-        let after_prerequisite = dispatcher.plan_for(&project, Some(first)).unwrap();
+        let after_prerequisite = dispatcher.plan_for(&project, Some(first), true).unwrap();
         assert!(dispatches(&after_prerequisite, first));
-        assert!(!dispatches(&after_prerequisite, second));
-        assert!(!dispatches(&after_prerequisite, &dependent.id));
+        assert!(!dispatches(
+            &dispatcher.plan_for(&project, Some(second), true).unwrap(),
+            second
+        ));
+        assert!(!dispatches(
+            &dispatcher.plan(&project).unwrap(),
+            &dependent.id
+        ));
         finish(&board, first);
         board.archive(first).unwrap();
         let archived = board.split_prerequisites(second).unwrap();
         assert_eq!(archived[0].card_id, *first);
         assert!(archived[0].revision.is_none());
         assert!(dispatches(
-            &dispatcher.plan_for(&project, Some(second)).unwrap(),
+            &dispatcher.plan_for(&project, Some(second), true).unwrap(),
             second
         ));
         board

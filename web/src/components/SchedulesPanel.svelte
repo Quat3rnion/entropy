@@ -14,7 +14,7 @@
   import {api, post, del, enc} from '../lib/api.js';
   import {profileOptions, profilesPath} from '../lib/profiles.js';
   import {projectOptions, cardOptions, relTime, clock, shortId, redactText} from '../lib/format.js';
-  import {UNITS, blankSchedule, scheduleProblem, schedulePayload, frequentWarning, kindText, normaliseKind, sortSchedules, targetOf, runResult, runsSummary} from '../lib/settings.js';
+  import {UNITS, blankSchedule, scheduleProblem, schedulePayload, frequentWarning, kindText, normaliseKind, sortSchedules, targetOf, runResult, runsSummary, waitingReason} from '../lib/settings.js';
 
   let project = $state(ui.project), list = $state(null), err = $state(''), cards = $state(null), cardsErr = $state(''), f = $state({...blankSchedule(), project: ui.project}), showForm = $state(false), actionErr = $state('');
   let results = $state({}), dueRuns = $state(null);
@@ -28,6 +28,7 @@
   const warn = $derived(frequentWarning(f));
   const missing = $derived(err && /\(404\)/.test(err));
   const cardTitle = id => (cards ?? []).find(c => c.id === id)?.title;
+  const cardHref = (pid, id) => `?project=${enc(pid)}&view=board#card-${enc(id)}`;
   const name = s => { const t = targetOf(s); return t?.type === 'prompt' ? 'prompt' : (cardTitle(t?.id) ?? 'card not in the loaded list'); };
   const short = s => { const t = targetOf(s); return t?.type === 'prompt' ? 'prompt' : (cardTitle(t?.id) ?? shortId(t?.id ?? s.id)); };
 
@@ -57,8 +58,10 @@
   async function run(fn, msg, target) { actionErr = ''; const ok = await submit(fn, msg, target); if (!ok) actionErr = ui.failure; else await load(); return ok; }
   const create = async () => { if (problem) return; const ok = await run(() => post('/schedules', {...schedulePayload(f), ...(f.target === 'prompt' && profile ? {profile_id: profile} : {})}), 'Schedule created.', f.target === 'prompt' ? 'prompt schedule' : (cardTitle(f.card) ?? 'schedule')); if (ok) { showForm = false; f = {...blankSchedule(), project}; profile = ''; } };
   // The answer is the run itself. It is kept per schedule and shown under it, ok or not; a failed run is not an error of this page.
-  const runNow = s => run(async () => { const r = await post(`/schedules/${enc(s.id)}/run`, {}); results[s.id] = {at: Date.now(), res: runResult(r), raw: r}; return r; }, r => (runResult(r).known ? (r.ok ? 'Schedule ran.' : 'Schedule ran and failed. See the result under it.') : 'The controller accepted the request but returned no run result.'), short(s));
-  const runDue = () => run(async () => { const r = await post('/schedules/run-due', {}); dueRuns = {at: Date.now(), runs: Array.isArray(r) ? r : []}; for (const x of dueRuns.runs) results[x.schedule_id] = {at: Date.now(), res: runResult(x), raw: x}; return r; }, r => { const m = runsSummary(r); return m.n ? `Ran ${m.n} due ${m.n === 1 ? 'schedule' : 'schedules'}: ${m.ok} ok, ${m.failed} failed.` : 'No schedule was due.'; }, 'due schedules');
+  const waitingText = reason => `Waiting: ${redactText(reason).slice(0, 240)}, will retry`;
+  const dueSummary = ({n, ok, failed, waiting}) => n ? `${n} due ${n === 1 ? 'schedule' : 'schedules'}: ${ok} ok, ${failed} failed${waiting ? `, ${waiting} waiting` : ''}.` : 'No schedule was due.';
+  const runNow = s => run(async () => { const r = await post(`/schedules/${enc(s.id)}/run`, {}); results[s.id] = {at: Date.now(), res: runResult(r), raw: r}; return r; }, r => { const reason = waitingReason(r); return reason !== null ? waitingText(reason) : (runResult(r).known ? (r.ok ? (targetOf(s)?.type === 'card' ? 'Card dispatched.' : 'Schedule ran.') : 'Schedule ran and failed. See the result under it.') : 'The controller accepted the request but returned no run result.'); }, short(s));
+  const runDue = () => run(async () => { const r = await post('/schedules/run-due', {}); dueRuns = {at: Date.now(), runs: Array.isArray(r) ? r : []}; for (const x of dueRuns.runs) results[x.schedule_id] = {at: Date.now(), res: runResult(x), raw: x}; return r; }, r => dueSummary(runsSummary(r)), 'due schedules');
   const enable = (s, on) => run(() => post(`/schedules/${enc(s.id)}/enable`, {enabled: on}), on ? 'Schedule enabled.' : 'Schedule disabled.', short(s));
   const remove = s => run(() => del(`/schedules/${enc(s.id)}`), 'Schedule deleted.', short(s));
 </script>
@@ -75,8 +78,8 @@
       {#if dueRuns}
         <div class="note {dueRuns.runs.some(r => r.ok === false) ? 'warn' : 'ok'}" role="status" data-due-result>
           {#if !dueRuns.runs.length}<p>No schedule was due.</p>
-          {:else}<p><b>{dueRuns.runs.length} due {dueRuns.runs.length === 1 ? 'schedule' : 'schedules'} ran:</b> {runsSummary(dueRuns.runs).ok} ok, {runsSummary(dueRuns.runs).failed} failed.</p>
-            <ul class="plain stack tight">{#each dueRuns.runs as r (r.schedule_id)}<li class="xs" data-due-run={r.schedule_id}><span class="badge" data-tone={r.ok ? 'ok' : 'bad'}><span class="shape" aria-hidden="true"></span>{r.ok ? 'ok' : 'failed'}</span> <code>{r.target}</code> {redactText(String(r.detail ?? '')).slice(0, 240)}</li>{/each}</ul>{/if}
+          {:else}<p>{dueSummary(runsSummary(dueRuns.runs))}</p>
+            <ul class="plain stack tight">{#each dueRuns.runs as r (r.schedule_id)}{@const reason = waitingReason(r)}<li class="xs" data-due-run={r.schedule_id}>{#if reason !== null}<code>{r.target}</code> {waitingText(reason)}{:else}<span class="badge" data-tone={r.ok ? 'ok' : 'bad'}><span class="shape" aria-hidden="true"></span>{r.ok ? (r.target?.startsWith('card:') ? 'dispatched' : 'ok') : 'failed'}</span> <code>{r.target}</code> {redactText(String(r.detail ?? '')).slice(0, 240)}{/if}</li>{/each}</ul>{/if}
         </div>
       {/if}
       {#if !project}<p class="hint">Choose a project to see its schedules.</p>
@@ -99,8 +102,10 @@
                 {#if t?.type === 'card'}<dt>Card</dt><dd><code class="faint">{shortId(t.id)}</code></dd>{/if}
               </dl>
               {#if r}
-                <div class="note {r.res.known ? (r.res.ok ? 'ok' : 'bad') : 'warn'}" role="status" data-run-result data-run-ok={r.res.known ? String(r.res.ok) : 'unknown'}>
-                  {#if r.res.known}<p><b>{r.res.ok ? 'Run ok.' : 'Run failed.'}</b> <span class="faint xs">{r.res.target}{r.res.at ? ' | ' + clock(r.res.at) : ''}</span></p>
+                {@const reason = waitingReason(r.res)}
+                <div class="note {reason !== null || !r.res.known ? 'warn' : r.res.ok ? 'ok' : 'bad'}" role="status" data-run-result data-run-ok={reason !== null ? 'waiting' : r.res.known ? String(r.res.ok) : 'unknown'}>
+                  {#if reason !== null}<p>{waitingText(reason)}</p>
+                  {:else if r.res.known}<p>{#if r.res.ok && t?.type === 'card'}<b>Dispatched.</b> <a href={cardHref(s.project_id, t.id)}>{cardTitle(t.id) ?? 'Open card'}</a>{:else}<b>{r.res.ok ? 'Run ok.' : 'Run failed.'}</b> <span class="faint xs">{r.res.target}</span>{/if} {#if r.res.at}<span class="faint xs">{clock(r.res.at)}</span>{/if}</p>
                     {#if r.res.detail}<div data-run-detail><Markdown text={r.res.detail} label="Run result" compact /></div>{:else}<p class="hint xs">The controller gave no detail.</p>{/if}
                   {:else}<p>The controller accepted the request but did not return a run result (an older controller returns the schedule record only), so nothing is claimed about whether it worked.</p>{/if}
                 </div>

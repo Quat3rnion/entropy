@@ -473,11 +473,12 @@ export const createTriage = fields => submit(async () => {
 }, 'Card created in triage.');
 
 export const dispatchTick = () => submit(async () => {
-  const r = await post('/tick', {project_id: ui.project});
-  ui.lastTick = {at: new Date().toISOString(), reserved: Array.isArray(r?.reserved) ? r.reserved : []};
+  const project = ui.project;
+  const r = await post('/tick', {project_id: project});
+  ui.lastTick = {project, at: new Date().toISOString(), reserved: Array.isArray(r?.reserved) ? r.reserved : [], waiting: r?.waiting ?? {}};
   await Promise.all([refreshBoard(), refreshDetail()]);
   return r;
-}, r => `Dispatch tick complete. Reserved: ${r?.reserved?.length ?? 0}.`, ui.project ? projectLabel(ui.project) : '');
+}, r => `Dispatch tick complete. Started: ${r?.reserved?.length ?? 0}.`, ui.project ? projectLabel(ui.project) : '');
 
 export async function refreshSessions() {
   try {

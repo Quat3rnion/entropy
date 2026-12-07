@@ -247,7 +247,7 @@ fn warns_at_eighty_percent_finishes_tools_and_persists_pause_before_next_call() 
     assert!(f
         .api
         .controller
-        .tick(&f.project)
+        .tick_external(&f.project)
         .unwrap()
         .reserved
         .contains(&other.id));
@@ -329,6 +329,43 @@ fn in_flight_intent_is_unpriced_even_with_a_tariff() {
         .controller
         .board
         .create_card(&f.project, "Next", "Next", 0, &[])
+        .unwrap();
+    // One controller run at a time may use the shared checkout (review item:
+    // two cards must not start in one tree and mix unpublished edits), so the
+    // second card runs in its own worktree while the first request is open.
+    let worker = AgentDefinition {
+        name: "worker".into(),
+        soul_md: String::new(),
+        system_prompt: String::new(),
+        model: String::new(),
+        planner_model: None,
+        editor_model: None,
+        tool_allow: vec![],
+        scope: AgentScope::Global,
+    };
+    f.api
+        .controller
+        .overrides
+        .set(
+            &harness::overrides::ExecutionOverride {
+                card_id: other.id.clone(),
+                model: None,
+                provider: None,
+                skills: vec![],
+                tool_allow: None,
+                credential_scope: None,
+                worktree: true,
+                auto_run: false,
+                plan_mode: None,
+                planner_model: None,
+                editor_model: None,
+                auto_max_attempts: 3,
+                base_branch: None,
+                revision: 0,
+            },
+            0,
+            &worker,
+        )
         .unwrap();
     std::thread::scope(|scope| {
         let first = scope.spawn(|| f.run());

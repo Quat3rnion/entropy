@@ -25,6 +25,39 @@ pub(crate) struct AutoSweepProjectReport {
     outcomes: Vec<CardRunOutcome>,
 }
 
+pub(crate) struct AdmissionRefusal {
+    pub(crate) reason: String,
+    pub(crate) temporary: bool,
+}
+
+impl AdmissionRefusal {
+    pub(crate) fn permanent(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            temporary: false,
+        }
+    }
+
+    pub(crate) fn waiting(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            temporary: true,
+        }
+    }
+}
+
+impl From<String> for AdmissionRefusal {
+    fn from(reason: String) -> Self {
+        Self::permanent(reason)
+    }
+}
+
+impl From<crate::board::BoardError> for AdmissionRefusal {
+    fn from(error: crate::board::BoardError) -> Self {
+        Self::permanent(error.to_string())
+    }
+}
+
 impl Controller {
     pub(crate) fn resume_interaction(
         &self,
@@ -419,6 +452,27 @@ impl Controller {
         )
     }
 
+    /// Drop head rows whose target is gone (a deleted schedule, a deleted or
+    /// archived card). Such a row can never run, yet a head blocks every card
+    /// admission and drain behind it on the same provider.
+    pub(crate) fn prune_stale_queue_head(&self, provider_id: &str) -> Result<(), String> {
+        while let Some(item) = self.queue.head(provider_id)? {
+            let stale = match item.kind.as_str() {
+                "schedule" => self.schedules.get(&item.target_id)?.is_none(),
+                "card" => match self.board.card(&item.target_id) {
+                    Ok(card) => card.status == CardStatus::Archived,
+                    Err(crate::board::BoardError::NotFound(_)) => true,
+                    Err(error) => return Err(error.to_string()),
+                },
+                _ => false,
+            };
+            if !stale || !self.queue.remove(&item.id)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn drain_provider_queues_in(
         &self,
         mut launch: impl FnMut(crate::best_of::Prepared),
@@ -436,6 +490,7 @@ impl Controller {
             // that defers again is re-queued at the back and must not be
             // picked up again in the same drain.
             for _ in 0..depth {
+                self.prune_stale_queue_head(&provider_id)?;
                 if let Some(item) = self
                     .queue
                     .head(&provider_id)?
@@ -482,7 +537,7 @@ impl Controller {
                     };
                     if matches!(
                         outcome.status.as_str(),
-                        "waiting_on_model" | "waiting_on_integration"
+                        "waiting_on_model" | "waiting_on_integration" | "waiting_for_checkout"
                     ) {
                         report["deferred"] = json!(report["deferred"].as_u64().unwrap_or(0) + 1);
                         break;
@@ -515,6 +570,65 @@ impl Controller {
                 // Probe for capacity, then release it: the run takes its own
                 // permit. Holding this one made every run at a cap of 1 defer
                 // and re-queue forever.
+                if let Some(item) = self
+                    .queue
+                    .head(&provider_id)?
+                    .filter(|item| item.kind == "card")
+                {
+                    let card = match self.board.card(&item.target_id) {
+                        Ok(card) => card,
+                        Err(crate::board::BoardError::NotFound(_)) => {
+                            self.queue.remove(&item.id)?;
+                            continue;
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    if card.project_id != item.project_id
+                        || card.recipe.is_some()
+                        || !matches!(card.status, CardStatus::Draft | CardStatus::Ready)
+                    {
+                        self.queue.remove(&item.id)?;
+                        continue;
+                    }
+                    let accepted = self.board.ready_scheduled_card(&card.id).and_then(|_| {
+                        self.active_profile(&card.project_id, &card.owner_profile)?;
+                        let project = self.board.project(&card.project_id)?;
+                        if !self
+                            .workspace_root(&project)?
+                            .is_some_and(|path| path.is_dir())
+                        {
+                            return Err(AdmissionRefusal::permanent(
+                                "the project has no enrolled directory",
+                            ));
+                        }
+                        self.dispatch_card_in(&item.project_id, &card.id, None, Some(&item.id))
+                    });
+                    match accepted {
+                        Ok(()) => {
+                            self.queue.remove(&item.id)?;
+                            report["ran"] = json!(report["ran"].as_u64().unwrap_or(0) + 1);
+                        }
+                        Err(refusal) if refusal.temporary => {
+                            report["deferred"] =
+                                json!(report["deferred"].as_u64().unwrap_or(0) + 1);
+                            break;
+                        }
+                        // The operator cancelled the row while it was being
+                        // admitted: the card stays as it is.
+                        Err(_) if !self.queue.contains(&item.id)? => continue,
+                        Err(refusal) => {
+                            self.board
+                                .block_queued_refusal(
+                                    &card.id,
+                                    &crate::traces::TraceStore::redact(&refusal.reason),
+                                )
+                                .map_err(|error| error.to_string())?;
+                            self.queue.remove(&item.id)?;
+                            report["failed"] = json!(report["failed"].as_u64().unwrap_or(0) + 1);
+                        }
+                    }
+                    continue;
+                }
                 match self.gate.try_acquire(&provider_id) {
                     Ok(probe) => drop(probe),
                     Err(_) => break,
@@ -523,6 +637,11 @@ impl Controller {
                     Some(item) => item,
                     None => break,
                 };
+                if item.kind == "card" {
+                    // The queue head changed between inspection and dequeue.
+                    self.queue.restore(&item)?;
+                    break;
+                }
                 if item.kind == "best_of" {
                     use crate::best_of::Wake;
                     match crate::best_of::prepare(self, &item) {
@@ -556,23 +675,6 @@ impl Controller {
                             Ok(format!("schedule {} failed", item.target_id))
                         }
                     }),
-                    "card" => self
-                        .board
-                        .ready(&item.target_id)
-                        .map_err(|e| e.to_string())
-                        .and_then(|_| {
-                            self.tick(&item.project_id).map(|tick| {
-                                format!(
-                                    "card {} {}",
-                                    item.target_id,
-                                    if tick.reserved.contains(&item.target_id) {
-                                        "reserved"
-                                    } else {
-                                        "not dispatched"
-                                    }
-                                )
-                            })
-                        }),
                     other => Err(format!("unknown queue kind '{other}'")),
                 };
                 match outcome {
@@ -599,64 +701,184 @@ impl Controller {
         Ok(report)
     }
 
-    /// Dispatch eligible cards and record one intent per new attempt.
+    /// Start controller runs for eligible cards. A served controller waits
+    /// for admission, not for inference or the terminal handoff.
     pub fn tick(&self, project_id: &str) -> Result<TickReport, String> {
-        self.tick_for(project_id, None, true)
+        self.tick_controller(project_id, None, None, None)
             .map(|(report, _)| report)
+    }
+
+    pub(crate) fn dispatch_card(
+        &self,
+        project_id: &str,
+        card: &str,
+        expected_profile: Option<&str>,
+    ) -> Result<(), AdmissionRefusal> {
+        self.dispatch_card_in(project_id, card, expected_profile, None)
+    }
+
+    fn dispatch_card_in(
+        &self,
+        project_id: &str,
+        card: &str,
+        expected_profile: Option<&str>,
+        queue_head: Option<&str>,
+    ) -> Result<(), AdmissionRefusal> {
+        let (report, refusal) =
+            self.tick_controller(project_id, Some(card), expected_profile, queue_head)?;
+        if report.reserved.iter().any(|id| id == card) {
+            Ok(())
+        } else {
+            Err(refusal.unwrap_or_else(|| AdmissionRefusal::permanent("not eligible")))
+        }
+    }
+
+    fn tick_controller(
+        &self,
+        project_id: &str,
+        target: Option<&str>,
+        expected_profile: Option<&str>,
+        queue_head: Option<&str>,
+    ) -> Result<(TickReport, Option<AdmissionRefusal>), String> {
+        self.tick_with(project_id, target, true, |card, attempt| {
+            if let Some(owner) = self.dispatch_owner.get().and_then(std::sync::Weak::upgrade) {
+                let (send, receive) = std::sync::mpsc::channel();
+                let card = card.to_owned();
+                let attempt = attempt.to_owned();
+                let expected_profile = expected_profile.map(str::to_owned);
+                let queue_head = queue_head.map(str::to_owned);
+                std::thread::Builder::new()
+                    .spawn(move || {
+                        let started = Cell::new(false);
+                        let result = owner.run_dispatched_card(
+                            &card,
+                            &attempt,
+                            expected_profile,
+                            queue_head.as_deref(),
+                            &|| {
+                                started.set(true);
+                                let _ = send.send(Ok(()));
+                            },
+                        );
+                        if !started.get() {
+                            let _ = send.send(result);
+                        } else if let Err(reason) = result {
+                            eprintln!("Could not finish dispatched card {card}: {}", reason.reason);
+                        }
+                    })
+                    .map_err(|error| {
+                        AdmissionRefusal::waiting(format!(
+                            "could not start a dispatch worker: {error}"
+                        ))
+                    })?;
+                receive
+                    .recv()
+                    .map_err(|error| AdmissionRefusal::waiting(error.to_string()))?
+            } else {
+                self.run_dispatched_card(
+                    card,
+                    attempt,
+                    expected_profile.map(str::to_owned),
+                    queue_head,
+                    &|| {},
+                )
+            }
+        })
+    }
+
+    /// Reserve work for a caller that implements the external-worker protocol.
+    pub fn tick_external(&self, project_id: &str) -> Result<TickReport, String> {
+        self.tick_with(project_id, None, true, |card, attempt| {
+            self.reserve_card(project_id, card, attempt)?
+                .then_some(())
+                .ok_or_else(|| AdmissionRefusal::waiting("no longer eligible"))
+        })
+        .map(|(report, _)| report)
     }
 
     pub(super) fn tick_for(
         &self,
         project_id: &str,
-        tracked: Option<&str>,
+        tracked: &str,
         unattended: bool,
     ) -> Result<(TickReport, Option<String>), String> {
+        let mut claimed = None;
+        let (report, _) =
+            self.tick_with(project_id, Some(tracked), unattended, |card, attempt| {
+                if !self.reserve_agent_card(project_id, card, attempt, None, unattended)? {
+                    return Err(AdmissionRefusal::waiting("no longer eligible"));
+                }
+                claimed = Some(attempt.to_owned());
+                Ok(())
+            })?;
+        Ok((report, claimed))
+    }
+
+    fn tick_with(
+        &self,
+        project_id: &str,
+        target: Option<&str>,
+        unattended: bool,
+        mut start: impl FnMut(&str, &str) -> Result<(), AdmissionRefusal>,
+    ) -> Result<(TickReport, Option<AdmissionRefusal>), String> {
         let reconciled = self.reconcile_before_dispatch(|_| ("unchanged".to_string(), false))?;
         crate::spending::refresh_pauses(self, project_id)?;
         let decisions = self
             .dispatcher
-            .plan_for(project_id, if unattended { None } else { tracked })
+            .plan_for(project_id, target, !unattended)
             .map_err(|e| e.to_string())?;
         let mut reserved = Vec::new();
-        let mut claimed_attempt = None;
         let mut waiting = HashMap::new();
+        let mut target_refusal = None;
+        let mut record = |card_id: String, refusal: AdmissionRefusal| {
+            waiting.insert(card_id.clone(), refusal.reason.clone());
+            if target == Some(card_id.as_str()) {
+                target_refusal = Some(refusal);
+            }
+        };
         for decision in decisions {
+            // The preview budgets slots for planned cards. If one cannot
+            // start, try the next card in that same order. The writer still
+            // checks current capacity when it claims each attempt.
+            let decision = match decision {
+                Decision::Waiting {
+                    card_id,
+                    reason: WaitReason::CapacityFull { active, capacity },
+                } if reserved.len() < capacity.saturating_sub(active) => {
+                    Decision::candidate(card_id)
+                }
+                decision => decision,
+            };
             match decision {
                 Decision::Reserved {
                     card_id,
                     attempt_id,
-                } => {
-                    let claimed = if tracked == Some(card_id.as_str()) {
-                        self.reserve_agent_card(
-                            project_id,
-                            &card_id,
-                            &attempt_id,
-                            None,
-                            unattended,
-                        )?
-                    } else {
-                        self.reserve_card(project_id, &card_id, &attempt_id)?
-                    };
-                    if claimed {
-                        if tracked == Some(card_id.as_str()) {
-                            claimed_attempt = Some(attempt_id);
-                        }
-                        reserved.push(card_id);
+                } => match start(&card_id, &attempt_id) {
+                    Ok(()) => reserved.push(card_id),
+                    Err(reason) => {
+                        record(card_id, reason);
                     }
-                }
+                },
                 Decision::Waiting { card_id, reason } => {
-                    let text = match reason {
-                        WaitReason::NotReady(status) => format!("not ready: {status:?}"),
+                    let refusal = match reason {
+                        WaitReason::NotReady(CardStatus::Running) => {
+                            AdmissionRefusal::waiting("already running")
+                        }
+                        WaitReason::NotReady(status) => {
+                            AdmissionRefusal::permanent(format!("not ready: {status:?}"))
+                        }
                         WaitReason::UnfinishedDependencies(ids) => {
-                            format!("waiting on {}", ids.join(","))
+                            AdmissionRefusal::waiting(format!("waiting on {}", ids.join(",")))
                         }
-                        WaitReason::AlreadyRunning => "already running".to_string(),
-                        WaitReason::AutonomousDispatch => "waiting for autonomous dispatch".into(),
-                        WaitReason::CapacityFull { active, capacity } => {
-                            format!("capacity full {active}/{capacity}")
+                        WaitReason::AlreadyRunning => AdmissionRefusal::waiting("already running"),
+                        WaitReason::AutonomousDispatch => {
+                            AdmissionRefusal::waiting("waiting for autonomous dispatch")
                         }
+                        WaitReason::CapacityFull { active, capacity } => AdmissionRefusal::waiting(
+                            format!("capacity full {}/{capacity}", active + reserved.len()),
+                        ),
                     };
-                    waiting.insert(card_id, text);
+                    record(card_id, refusal);
                 }
             }
         }
@@ -666,8 +888,59 @@ impl Controller {
                 waiting,
                 reconciled,
             },
-            claimed_attempt,
+            target_refusal,
         ))
+    }
+
+    fn run_dispatched_card(
+        &self,
+        card: &str,
+        attempt: &str,
+        expected_profile: Option<String>,
+        queue_head: Option<&str>,
+        reserved: &dyn Fn(),
+    ) -> Result<(), AdmissionRefusal> {
+        let max_attempts = self
+            .overrides
+            .get(card)
+            .map_err(|error| error.to_string())?
+            .map(|override_| override_.auto_max_attempts)
+            .filter(|bound| *bound > 0)
+            .unwrap_or(3);
+        if consecutive_failures(&self.board, card)? >= max_attempts {
+            return Err(AdmissionRefusal::permanent(
+                "circuit breaker: consecutive failed runs",
+            ));
+        }
+        let started = Cell::new(false);
+        let outcome = super::execute::run_dispatched_card(
+            self,
+            card,
+            attempt,
+            expected_profile,
+            queue_head,
+            &|| {
+                started.set(true);
+                reserved();
+            },
+        )?;
+        if !started.get() {
+            let temporary = matches!(
+                outcome.status.as_str(),
+                "waiting_for_checkout"
+                    | "waiting_on_model"
+                    | "waiting_on_children"
+                    | "waiting_on_integration"
+                    | "waiting_for_admission"
+                    | "waiting_for_resource"
+            );
+            return Err(AdmissionRefusal {
+                temporary,
+                reason: outcome.error.unwrap_or(outcome.status),
+            });
+        }
+        self.apply_retry_limit(card, max_attempts, outcome)?;
+        Ok(())
     }
 
     pub(crate) fn reserve_card(
@@ -882,8 +1155,10 @@ mod tests {
 
     #[test]
     fn generic_tick_leaves_bound_auto_triage_for_the_scoped_worker() {
+        let repo = DisposableRepo::new("generic-auto-triage");
         let c = Controller::open_fixture(&Controller::scratch("generic-auto-triage"), 1).unwrap();
         let project = c.board.create_project("Opted in").unwrap().id;
+        crate::git_projects::locate(&c.board, &project, repo.root.to_str().unwrap()).unwrap();
         let settings = ProjectSettings {
             auto_triage: true,
             ..Default::default()
@@ -906,13 +1181,16 @@ mod tests {
         c.board.ready(&manual.id).unwrap();
         let report = c.tick(&project).unwrap();
         assert_eq!(report.reserved, [manual.id.clone()]);
+        assert_eq!(report.waiting[&auto.id], "waiting for autonomous dispatch");
+        assert!(c.board.attempts(&manual.id).unwrap()[0]
+            .finished_at
+            .is_some());
         assert!(c.board.attempts(&auto.id).unwrap().is_empty());
-        c.release_card(&manual.id).unwrap();
         assert!(!c
             .reserve_card(&project, &auto.id, "attempt-generic-stale-plan")
             .unwrap());
         assert!(c.board.attempts(&auto.id).unwrap().is_empty());
-        let (_, explicit) = c.tick_for(&project, Some(&auto.id), false).unwrap();
+        let (_, explicit) = c.tick_for(&project, &auto.id, false).unwrap();
         assert!(explicit.is_some());
     }
 

@@ -45,6 +45,13 @@ pub enum Decision {
 }
 
 impl Decision {
+    pub(crate) fn candidate(card_id: String) -> Self {
+        Self::Reserved {
+            card_id,
+            attempt_id: format!("attempt-{}", Uuid::new_v4()),
+        }
+    }
+
     pub fn card_id(&self) -> &str {
         match self {
             Self::Reserved { card_id, .. } => card_id,
@@ -66,13 +73,14 @@ impl Dispatcher {
     /// Promote eligible Todo cards, then preview decisions. A planned
     /// reservation is not a claim until it is written to the board.
     pub fn plan(&self, project_id: &str) -> Result<Vec<Decision>, BoardError> {
-        self.plan_for(project_id, None)
+        self.plan_for(project_id, None, false)
     }
 
     pub(crate) fn plan_for(
         &self,
         project_id: &str,
-        manual_target: Option<&str>,
+        target: Option<&str>,
+        manual: bool,
     ) -> Result<Vec<Decision>, BoardError> {
         self.board.promote_ready(project_id)?;
         let cards = self.board.cards(project_id)?;
@@ -83,6 +91,9 @@ impl Dispatcher {
         let mut decisions = Vec::new();
 
         for card in &cards {
+            if target.is_some_and(|id| id != card.id) {
+                continue;
+            }
             // Recipes have their own controller runner. The generic
             // dispatcher must not hand the pinned workflow to a worker as prose.
             if card.recipe.is_some() {
@@ -121,7 +132,7 @@ impl Dispatcher {
                 });
                 continue;
             }
-            if manual_target != Some(card.id.as_str())
+            if !manual
                 && self
                     .board
                     .awaits_autonomous_dispatch(project_id, &card.id)?
@@ -156,10 +167,7 @@ impl Dispatcher {
                 continue;
             }
             reserved += 1;
-            decisions.push(Decision::Reserved {
-                card_id: card.id.clone(),
-                attempt_id: format!("attempt-{}", Uuid::new_v4()),
-            });
+            decisions.push(Decision::candidate(card.id.clone()));
         }
         Ok(decisions)
     }

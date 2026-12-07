@@ -234,6 +234,923 @@ fn auto_run_route_reports_the_outcome() {
 }
 
 #[test]
+fn dispatch_tick_runs_the_card_to_a_terminal_handoff() {
+    let repo = repo_fixture("m45-tick", 0);
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m45-tick"), 1).unwrap());
+    let project = project_with_repo(&controller, &repo);
+    let card = controller
+        .board
+        .create_card(&project, "dispatch me", "body", 3, &[])
+        .unwrap();
+    controller.board.ready(&card.id).unwrap();
+    let api = harness::server::Api::new(controller.clone());
+    let (status, body) = api.handle(
+        "POST",
+        "/api/tick",
+        &json!({"project_id": project}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["reserved"],
+        json!([card.id])
+    );
+    wait_for_scripted_handoff(&controller, &card.id);
+}
+
+fn wait_for_scripted_handoff(controller: &Controller, card: &str) {
+    // With no configured provider the fixture uses the empty ScriptedModel:
+    // the attempted inference fails, but the worker must still hand off.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let run = controller.lifecycle.run_for_card(card).unwrap();
+        let attempts = controller.board.attempts(card).unwrap();
+        assert_eq!(attempts.len(), 1);
+        if let Some(terminal) = run
+            .and_then(|run| run.terminal)
+            .filter(|_| attempts[0].finished_at.is_some())
+        {
+            assert_eq!(terminal, harness::lifecycle::TerminalKind::Blocked);
+            assert!(controller.board.events(card).unwrap().iter().any(|event| {
+                event.kind == "attempt.run_outcome" && event.detail.contains("scripted")
+            }));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dispatch never handed off the attempt"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn dispatch_fills_capacity_after_a_high_priority_card_cannot_start() {
+    let repo = repo_fixture("m45-tick-skip", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let api = harness::server::Api::new(controller.clone());
+    let profile_path = format!("/api/projects/{project}/profiles");
+    let (status, body) = api.handle("POST", &profile_path, r#"{"name":"Unavailable"}"#);
+    assert_eq!(status, 201, "{body}");
+    let profile = serde_json::from_str::<Value>(&body).unwrap();
+    let profile_id = profile["id"].as_str().unwrap();
+    let [high, low, later] = [("high", 9), ("low", 1), ("later", 0)].map(|(title, priority)| {
+        let card = controller
+            .board
+            .create_card(&project, title, "body", priority, &[])
+            .unwrap();
+        controller.board.ready(&card.id).unwrap();
+        card
+    });
+    let (status, body) = api.handle(
+        "PUT",
+        &format!("/api/cards/{}/profile", high.id),
+        &json!({"profile_id":profile_id}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = api.handle(
+        "POST",
+        &format!("{profile_path}/{profile_id}/archive"),
+        "{}",
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = api.handle(
+        "POST",
+        "/api/tick",
+        &json!({"project_id":project}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let report: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["reserved"], json!([low.id]), "{report}");
+    assert!(report["waiting"][&high.id]
+        .as_str()
+        .unwrap()
+        .contains("archived"));
+    assert!(report["waiting"][&later.id]
+        .as_str()
+        .unwrap()
+        .contains("capacity full"));
+    assert!(controller.board.attempts(&high.id).unwrap().is_empty());
+    assert!(controller.board.attempts(&later.id).unwrap().is_empty());
+    wait_for_scripted_handoff(&controller, &low.id);
+}
+
+#[test]
+fn concurrent_auto_runs_leave_other_ready_cards_unclaimed() {
+    let repo = repo_fixture("m45-concurrent", 0);
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m45-concurrent"), 2).unwrap());
+    let project = project_with_repo(&controller, &repo);
+    let [first, second, other] =
+        [("first", 2), ("second", 1), ("other", 9)].map(|(title, priority)| {
+            let card = controller
+                .board
+                .create_card(&project, title, "body", priority, &[])
+                .unwrap();
+            controller.board.ready(&card.id).unwrap();
+            card
+        });
+    let api = harness::server::Api::new(controller.clone());
+    // Separate worktrees allow both runs to progress simultaneously.
+    for card in [&first, &second] {
+        let (status, body) = api.handle(
+            "PUT",
+            &format!("/api/cards/{}/execution", card.id),
+            r#"{"worktree":true}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+    }
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|threads| {
+        for target in [&first, &second] {
+            let api = &api;
+            let barrier = &barrier;
+            threads.spawn(move || {
+                barrier.wait();
+                let (status, body) =
+                    api.handle("POST", &format!("/api/cards/{}/auto-run", target.id), "{}");
+                assert_eq!(status, 200, "{body}");
+                let outcome: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(outcome["status"], "failed", "{outcome}");
+                assert!(
+                    outcome["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("scripted"),
+                    "{outcome}"
+                );
+            });
+        }
+    });
+    for card in [first, second] {
+        let attempts = controller.board.attempts(&card.id).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert!(attempts[0].finished_at.is_some());
+    }
+    assert!(controller.board.attempts(&other.id).unwrap().is_empty());
+    assert_eq!(
+        controller.board.card(&other.id).unwrap().status,
+        harness::board::CardStatus::Ready
+    );
+}
+
+fn tick(api: &harness::server::Api, project: &str) -> Value {
+    let (status, body) = api.handle(
+        "POST",
+        "/api/tick",
+        &json!({"project_id": project}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn ready_card(controller: &Controller, project: &str, title: &str, priority: i32) -> String {
+    let card = controller
+        .board
+        .create_card(project, title, "fixture", priority, &[])
+        .unwrap();
+    controller.board.ready(&card.id).unwrap();
+    card.id
+}
+
+fn route_model(controller: &Controller, project: &str, key: &str, base: &str) -> String {
+    let provider = controller
+        .providers
+        .create_with_protocol(
+            key,
+            harness::provider_config::ProviderKind::Local,
+            "model-x",
+            Some(base),
+            harness::provider_config::AuthSource::None,
+            harness::provider_config::ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    controller
+        .routes
+        .upsert(&harness::model_routing::ModelRoute {
+            key: key.into(),
+            project_id: Some(project.into()),
+            primary: harness::model_routing::ModelTarget {
+                provider_id: provider.id.clone(),
+                model: "model-x".into(),
+            },
+            fallbacks: Vec::new(),
+        })
+        .unwrap();
+    provider.id
+}
+
+fn wait_for_handoff(controller: &Controller, card: &str) -> harness::lifecycle::TerminalKind {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let attempts = controller.board.attempts(card).unwrap();
+        if let Some(terminal) = controller
+            .lifecycle
+            .run_for_card(card)
+            .unwrap()
+            .and_then(|run| run.terminal)
+            .filter(|_| attempts.len() == 1 && attempts[0].finished_at.is_some())
+        {
+            return terminal;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no handoff for {card}, events: {:?}",
+            controller.board.events(card).unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn a_card_schedule_does_not_dispatch_an_unrelated_higher_priority_card() {
+    let repo = repo_fixture("m45-scheduled-target", 0);
+    let controller = controller_with(&repo);
+    let project = project_with_repo(&controller, &repo);
+    let unrelated = ready_card(&controller, &project, "unrelated", 9);
+    let target = controller
+        .board
+        .create_card(&project, "scheduled", "fixture", 1, &[])
+        .unwrap()
+        .id;
+    let schedule = controller
+        .schedules
+        .create(
+            &target,
+            &project,
+            harness::scheduler::ScheduleKind::Interval { seconds: 3600 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let run = controller.run_schedule(&schedule.id).unwrap();
+    assert!(run.ok, "{run:?}");
+    wait_for_handoff(&controller, &target);
+    assert!(controller.board.attempts(&unrelated).unwrap().is_empty());
+}
+
+#[test]
+fn a_due_card_schedule_does_not_bypass_an_unanswered_operator_question() {
+    let repo = repo_fixture("m45-scheduled-question", 0);
+    let controller = controller_with(&repo);
+    let project = project_with_repo(&controller, &repo);
+    let card = ready_card(&controller, &project, "await an answer", 1);
+    let policy = CardRunPolicy {
+        approval_wait: Some(std::time::Duration::from_millis(20)),
+        router_builder: Some(Box::new(|| {
+            use harness::agent::{InferenceRouter, ModelResponse, ScriptedModel, ToolCall};
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "ask-1".into(),
+                    name: "question".into(),
+                    arguments: json!({"questions":[{"question":"Which color?","header":"Color","options":[{"label":"Blue","description":"Use blue"}]}]}),
+                }]),
+            ]))])
+        })),
+        ..Default::default()
+    };
+    let first = run_card(&controller, &card, &policy).unwrap();
+    assert_eq!(first.status, "waiting_for_operator", "{first:?}");
+    let schedule = controller
+        .schedules
+        .create(
+            &card,
+            &project,
+            harness::scheduler::ScheduleKind::Interval { seconds: 60 },
+            chrono::Utc::now() - chrono::Duration::minutes(2),
+        )
+        .unwrap();
+    let runs = controller.run_due_schedules().unwrap();
+    let result = runs
+        .iter()
+        .find(|run| run.schedule_id == schedule.id)
+        .unwrap();
+    assert!(
+        !result.ok && result.detail.contains("waiting for the operator"),
+        "{result:?}"
+    );
+    assert_eq!(controller.board.attempts(&card).unwrap().len(), 1);
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        harness::board::CardStatus::Blocked
+    );
+}
+
+#[test]
+fn a_busy_provider_does_not_take_the_only_dispatch_slot() {
+    let repo = repo_fixture("m45-busy-provider", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let high = ready_card(&controller, &project, "busy", 9);
+    let low = ready_card(&controller, &project, "available", 1);
+    let busy = route_model(&controller, &project, &high, "http://127.0.0.1:9");
+    controller.gate.set_limit(&busy, Some(1)).unwrap();
+    let _held = controller.gate.try_acquire(&busy).unwrap();
+    route_model(
+        &controller,
+        &project,
+        &low,
+        &serve_card_model(vec![EDIT_DONE]),
+    );
+    let api = harness::server::Api::new(controller.clone());
+    let report = tick(&api, &project);
+    assert_eq!(report["reserved"], json!([low]), "{report}");
+    let reason = report["waiting"][&high].as_str().unwrap();
+    assert!(
+        reason.contains("provider") && reason.contains("concurrency limit"),
+        "{reason}"
+    );
+    assert!(controller.board.attempts(&high).unwrap().is_empty());
+    assert_eq!(
+        controller.board.card(&high).unwrap().status,
+        harness::board::CardStatus::Ready
+    );
+    wait_for_handoff(&controller, &low);
+}
+
+#[test]
+fn queued_card_head_runs_before_the_next_item_and_readies_a_draft() {
+    let repo = repo_fixture("m45-queue-head", 0);
+    let controller = controller_with(&repo);
+    let project = project_with_repo(&controller, &repo);
+    let mut settings = controller.board.project_settings(&project).unwrap();
+    settings.verification_command = Some("test -f src/lib.rs && touch verifier-generated".into());
+    controller
+        .board
+        .set_project_settings(&project, &settings)
+        .unwrap();
+    let base = serve_card_model(vec![EDIT_DONE, EDIT_DONE]);
+    let provider = route_model(&controller, &project, "worker", &base);
+    let first = controller
+        .board
+        .create_card(&project, "first", "", 0, &[])
+        .unwrap();
+    let second = ready_card(&controller, &project, "second", 0);
+    let stale = ready_card(&controller, &project, "stale", 0);
+    controller.board.cancel(&stale).unwrap();
+    for card in [&stale, &first.id, &second] {
+        controller
+            .queue
+            .enqueue(&provider, "card", card, &project)
+            .unwrap();
+    }
+    let report = controller.drain_provider_queues().unwrap();
+    assert_eq!(report["ran"], 2, "{report}");
+    assert!(repo.root.join("verifier-generated").is_file());
+    assert_eq!(controller.queue.depth(&provider).unwrap(), 0);
+    for card in [&first.id, &second] {
+        wait_for_handoff(&controller, card);
+    }
+}
+
+#[test]
+fn an_archived_owner_does_not_hold_the_provider_queue_head() {
+    let repo = repo_fixture("m45-queue-refusal", 0);
+    let controller = controller_with(&repo);
+    let project = project_with_repo(&controller, &repo);
+    let rejected = ready_card(&controller, &project, "archived owner", 1);
+    let next = ready_card(&controller, &project, "next", 0);
+    let provider = route_model(
+        &controller,
+        &project,
+        "worker",
+        &serve_card_model(vec![EDIT_DONE]),
+    );
+    // Use the public API to assign and then archive the owner.
+    let controller = Arc::new(controller);
+    let api = harness::server::Api::new(controller.clone());
+    let path = format!("/api/projects/{project}/profiles");
+    let (status, body) = api.handle("POST", &path, r#"{"name":"old-worker"}"#);
+    assert_eq!(status, 201, "{body}");
+    let profile: Value = serde_json::from_str(&body).unwrap();
+    let id = profile["id"].as_str().unwrap();
+    assert_eq!(
+        api.handle(
+            "PUT",
+            &format!("/api/cards/{rejected}/profile"),
+            &json!({"profile_id":id}).to_string()
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        api.handle("POST", &format!("{path}/{id}/archive"), "{}").0,
+        200
+    );
+    for card in [&rejected, &next] {
+        controller
+            .queue
+            .enqueue(&provider, "card", card, &project)
+            .unwrap();
+    }
+    let report = controller.drain_provider_queues().unwrap();
+    assert_eq!(report["ran"], 1, "{report}");
+    assert_eq!(report["failed"], 1, "{report}");
+    assert_eq!(controller.queue.depth(&provider).unwrap(), 0);
+    assert!(controller.board.blocks(&rejected).unwrap()[0]
+        .reason
+        .contains("archived"));
+    wait_for_handoff(&controller, &next);
+}
+
+#[test]
+fn a_second_card_waits_for_unpublished_edits_in_the_shared_checkout() {
+    let repo = repo_fixture("m45-unpublished-checkout", 0);
+    let controller = controller_with(&repo);
+    let project = project_with_repo(&controller, &repo);
+    let first = ready_card(&controller, &project, "change calc", 9);
+    let second = ready_card(&controller, &project, "independent work", 1);
+    route_model(
+        &controller,
+        &project,
+        &first,
+        &serve_card_model(vec![EDIT_CALL, EDIT_DONE]),
+    );
+    assert_eq!(controller.tick(&project).unwrap().reserved, [first.clone()]);
+    wait_for_handoff(&controller, &first);
+    assert!(repo
+        .read("src/lib.rs")
+        .split_whitespace()
+        .collect::<String>()
+        .contains("fncalc()->i32{8}"));
+    let report = controller.tick(&project).unwrap();
+    assert!(report.reserved.is_empty(), "{report:?}");
+    assert!(report.waiting[&second].contains(&first), "{report:?}");
+    assert!(controller.board.attempts(&second).unwrap().is_empty());
+}
+
+#[test]
+fn a_second_card_waits_for_an_attributed_edit_to_an_ignored_file() {
+    let repo = repo_fixture("m45-ignored-checkout", 0);
+    repo.write(".gitignore", "notes.txt\n");
+    repo.write("notes.txt", "first\nsecond\n");
+    repo.git_ok(&["add", ".gitignore"]);
+    repo.git_ok(&["commit", "-m", "Ignore local notes"]);
+    let controller = controller_with(&repo);
+    let project = project_with_repo(&controller, &repo);
+    let mut settings = controller.board.project_settings(&project).unwrap();
+    settings.verification_command = Some("true".into());
+    controller
+        .board
+        .set_project_settings(&project, &settings)
+        .unwrap();
+    let first = ready_card(&controller, &project, "change first line", 9);
+    let second = ready_card(&controller, &project, "change second line", 1);
+    let edit = r#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"e1","type":"function","function":{"name":"attributed_edit","arguments":"{\"path\":\"notes.txt\",\"old_string\":\"first\",\"new_string\":\"unpublished\"}"}}]}}]}"#;
+    route_model(
+        &controller,
+        &project,
+        &first,
+        &serve_card_model(vec![edit, EDIT_DONE]),
+    );
+    assert_eq!(controller.tick(&project).unwrap().reserved, [first.clone()]);
+    wait_for_handoff(&controller, &first);
+    assert_eq!(repo.read("notes.txt"), "unpublished\nsecond\n");
+    let report = controller.tick(&project).unwrap();
+    assert!(report.reserved.is_empty(), "{report:?}");
+    assert!(report.waiting[&second].contains(&first), "{report:?}");
+    assert!(controller.board.attempts(&second).unwrap().is_empty());
+    repo.write("notes.txt", "first\nsecond\n");
+    assert_eq!(controller.tick(&project).unwrap().reserved, [second]);
+}
+
+#[test]
+fn an_ignored_file_edit_keeps_its_fence_when_the_operator_blocks_the_card() {
+    let repo = repo_fixture("m45-ignored-block", 0);
+    repo.write(".gitignore", "notes.txt\n");
+    repo.write("notes.txt", "first\nsecond\n");
+    repo.git_ok(&["add", ".gitignore"]);
+    repo.git_ok(&["commit", "-m", "Ignore local notes"]);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let first = ready_card(&controller, &project, "change first line", 9);
+    let second = ready_card(&controller, &project, "change second line", 1);
+    let edit = r#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"e1","type":"function","function":{"name":"attributed_edit","arguments":"{\"path\":\"notes.txt\",\"old_string\":\"first\",\"new_string\":\"unpublished\"}"}}]}}]}"#;
+    let model = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    route_model(
+        &controller,
+        &project,
+        &first,
+        &format!("http://{}", model.server_addr()),
+    );
+    let api = harness::server::Api::new(controller.clone());
+    assert_eq!(tick(&api, &project)["reserved"], json!([first]));
+    model
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap()
+        .unwrap()
+        .respond(tiny_http::Response::from_string(edit))
+        .unwrap();
+    // The edit is applied before the next model request arrives.
+    let held = model
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap()
+        .unwrap();
+    assert_eq!(repo.read("notes.txt"), "unpublished\nsecond\n");
+    let (status, body) = api.handle(
+        "POST",
+        &format!("/api/cards/{first}/block"),
+        r#"{"kind":"needs_input","reason":"operator hold"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        wait_for_handoff(&controller, &first),
+        harness::lifecycle::TerminalKind::Blocked
+    );
+    let _ = held.respond(tiny_http::Response::from_string(EDIT_DONE));
+    let report = controller.tick(&project).unwrap();
+    assert!(report.reserved.is_empty(), "{report:?}");
+    assert!(report.waiting[&second].contains(&first), "{report:?}");
+    repo.write("notes.txt", "first\nsecond\n");
+    assert_eq!(controller.tick(&project).unwrap().reserved, [second]);
+}
+
+#[test]
+fn checkout_contention_defers_the_schedule_and_does_not_abort_the_sweep() {
+    let repo = repo_fixture("m45-checkout-contended", 0);
+    let independent_repo = repo_fixture("m45-checkout-independent", 0);
+    let controller = Arc::new(
+        Controller::open_fixture(&Controller::scratch("m45-checkout-contended"), 2).unwrap(),
+    );
+    let project = project_with_repo(&controller, &repo);
+    let independent = project_with_repo(&controller, &independent_repo);
+    let first = ready_card(&controller, &project, "active", 9);
+    let second = ready_card(&controller, &project, "pending", 1);
+    let other = ready_card(&controller, &independent, "independent", 1);
+    let model = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    route_model(
+        &controller,
+        &project,
+        &first,
+        &format!("http://{}", model.server_addr()),
+    );
+    for (pid, card) in [(&project, &second), (&independent, &other)] {
+        route_model(&controller, pid, card, &serve_card_model(vec![EDIT_DONE]));
+    }
+    let api = harness::server::Api::new(controller.clone());
+    assert_eq!(tick(&api, &project)["reserved"], json!([first]));
+    let pending = model
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap()
+        .unwrap();
+    let schedule = controller
+        .schedules
+        .create(
+            &second,
+            &project,
+            harness::scheduler::ScheduleKind::Interval { seconds: 60 },
+            chrono::Utc::now() - chrono::Duration::minutes(2),
+        )
+        .unwrap();
+    let run = controller.run_schedule(&schedule.id).unwrap();
+    assert!(!run.ok && run.detail.starts_with("deferred:"), "{run:?}");
+    assert!(controller
+        .schedules
+        .get(&schedule.id)
+        .unwrap()
+        .unwrap()
+        .last_at
+        .is_none());
+    for card in [&second, &other] {
+        assert_eq!(
+            api.handle(
+                "PUT",
+                &format!("/api/cards/{card}/execution"),
+                r#"{"auto_run":true}"#
+            )
+            .0,
+            200
+        );
+    }
+    let outcomes = controller.auto_sweep().unwrap();
+    assert!(
+        outcomes.iter().any(|outcome| outcome.card_id == other),
+        "{outcomes:?}"
+    );
+    assert!(controller.board.attempts(&second).unwrap().is_empty());
+    pending
+        .respond(tiny_http::Response::from_string(EDIT_DONE))
+        .unwrap();
+    wait_for_handoff(&controller, &first);
+}
+
+#[test]
+fn root_and_subfolder_enrollments_share_the_git_checkout_guard() {
+    let repo = repo_fixture("m45-nested-enrollment", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let root = project_with_repo(&controller, &repo);
+    let nested = controller.board.create_project("Subfolder").unwrap().id;
+    harness::git_projects::locate(
+        &controller.board,
+        &nested,
+        repo.root.join("src").to_str().unwrap(),
+    )
+    .unwrap();
+    let first = ready_card(&controller, &root, "root", 1);
+    let second = ready_card(&controller, &nested, "nested", 1);
+    let model = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    route_model(
+        &controller,
+        &root,
+        &first,
+        &format!("http://{}", model.server_addr()),
+    );
+    let api = harness::server::Api::new(controller.clone());
+    assert_eq!(tick(&api, &root)["reserved"], json!([first]));
+    let held = model
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    let report = tick(&api, &nested);
+    held.respond(tiny_http::Response::from_string(EDIT_CALL))
+        .unwrap();
+    assert_eq!(report["reserved"], json!([]), "{report}");
+    assert!(
+        report["waiting"][&second]
+            .as_str()
+            .unwrap()
+            .contains("shared checkout"),
+        "{report}"
+    );
+    model
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+        .unwrap()
+        .respond(tiny_http::Response::from_string(EDIT_DONE))
+        .unwrap();
+    wait_for_handoff(&controller, &first);
+    let report = tick(&api, &nested);
+    assert_eq!(report["reserved"], json!([]), "{report}");
+    assert!(
+        report["waiting"][&second]
+            .as_str()
+            .unwrap()
+            .contains(&first),
+        "{report}"
+    );
+}
+
+#[test]
+fn blocking_a_live_card_closes_its_attempt_without_overwriting_the_block() {
+    let repo = repo_fixture("m45-operator-block", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let card = ready_card(&controller, &project, "active", 1);
+    let model = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    route_model(
+        &controller,
+        &project,
+        &card,
+        &format!("http://{}", model.server_addr()),
+    );
+    let api = harness::server::Api::new(controller.clone());
+    assert_eq!(tick(&api, &project)["reserved"], json!([card]));
+    let held = model
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    let (status, body) = api.handle(
+        "POST",
+        &format!("/api/cards/{card}/block"),
+        r#"{"kind":"needs_input","reason":"operator hold"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        wait_for_handoff(&controller, &card),
+        harness::lifecycle::TerminalKind::Blocked
+    );
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        harness::board::CardStatus::Blocked
+    );
+    assert_eq!(
+        controller.board.blocks(&card).unwrap()[0].reason,
+        "operator hold"
+    );
+    let _ = held.respond(tiny_http::Response::from_string(EDIT_DONE));
+    let (status, body) = api.handle("POST", &format!("/api/cards/{card}/unblock"), "{}");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        harness::board::CardStatus::Ready
+    );
+    assert!(controller
+        .board
+        .attempts(&card)
+        .unwrap()
+        .iter()
+        .all(|attempt| attempt.finished_at.is_some()));
+}
+
+#[test]
+fn repeated_operator_block_closes_the_attempt_parked_in_triage() {
+    let repo = repo_fixture("m45-block-recurrence", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let card = ready_card(&controller, &project, "active", 1);
+    let api = harness::server::Api::new(controller.clone());
+    let path = format!("/api/cards/{card}/block");
+    let block = r#"{"kind":"needs_input","reason":"operator hold"}"#;
+    assert_eq!(api.handle("POST", &path, block).0, 200);
+    controller.board.unblock_card(&card).unwrap();
+    let model = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    route_model(
+        &controller,
+        &project,
+        &card,
+        &format!("http://{}", model.server_addr()),
+    );
+    assert_eq!(tick(&api, &project)["reserved"], json!([card]));
+    let _request = model
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    let (status, body) = api.handle("POST", &path, block);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        harness::board::CardStatus::Triage
+    );
+    assert_eq!(
+        wait_for_handoff(&controller, &card),
+        harness::lifecycle::TerminalKind::Blocked
+    );
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        harness::board::CardStatus::Triage
+    );
+}
+
+#[test]
+fn pause_stops_verification_and_releases_the_exact_attempt() {
+    let repo = repo_fixture("m45-verifier-pause", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let card = ready_card(&controller, &project, "pause verification", 9);
+    let marker = controller.dir.join("verifier-started");
+    let mut settings = controller.board.project_settings(&project).unwrap();
+    settings.sandbox.mode = harness::sandbox::Mode::Off;
+    settings.verification_command = Some(format!("touch '{}'; sleep 120 & wait", marker.display()));
+    controller
+        .board
+        .set_project_settings(&project, &settings)
+        .unwrap();
+    route_model(
+        &controller,
+        &project,
+        &card,
+        &serve_card_model(vec![EDIT_DONE]),
+    );
+    let api = harness::server::Api::new(controller.clone());
+    assert_eq!(tick(&api, &project)["reserved"], json!([card]));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "verifier did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let (status, body) = api.handle("POST", &format!("/api/cards/{card}/pause"), "");
+    assert_eq!(status, 200, "{body}");
+    wait_for_handoff(&controller, &card);
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        harness::board::CardStatus::Paused
+    );
+    let (status, body) = api.handle("POST", &format!("/api/cards/{card}/resume"), "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        harness::board::CardStatus::Ready
+    );
+}
+
+#[test]
+fn a_shared_checkout_admits_only_one_controller_card_at_a_time() {
+    let repo = repo_fixture("m45-shared-checkout", 0);
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m45-shared-checkout"), 2).unwrap());
+    let project = project_with_repo(&controller, &repo);
+    let high = ready_card(&controller, &project, "first", 9);
+    let low = ready_card(&controller, &project, "second", 1);
+    let model = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    route_model(
+        &controller,
+        &project,
+        "worker",
+        &format!("http://{}", model.server_addr()),
+    );
+    let api = harness::server::Api::new(controller.clone());
+    let report = tick(&api, &project);
+    assert_eq!(report["reserved"], json!([high]), "{report}");
+    assert!(report["waiting"][&low]
+        .as_str()
+        .unwrap()
+        .contains("shared checkout"));
+    assert!(controller.board.attempts(&low).unwrap().is_empty());
+    for card in [&high, &low] {
+        let request = model
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap()
+            .unwrap();
+        request
+            .respond(tiny_http::Response::from_string(EDIT_DONE))
+            .unwrap();
+        wait_for_handoff(&controller, card);
+        if card == &high {
+            let report = tick(&api, &project);
+            assert_eq!(report["reserved"], json!([low]), "{report}");
+        }
+    }
+}
+
+#[test]
+fn a_malformed_plan_closes_the_attempt_and_frees_the_slot() {
+    let repo = repo_fixture("m45-malformed-plan", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let high = ready_card(&controller, &project, "invalid plan", 9);
+    let low = ready_card(&controller, &project, "next", 1);
+    route_model(
+        &controller,
+        &project,
+        "worker",
+        &serve_card_model(vec![EDIT_DONE, EDIT_DONE]),
+    );
+    let api = harness::server::Api::new(controller.clone());
+    assert_eq!(
+        api.handle(
+            "PUT",
+            &format!("/api/cards/{high}/execution"),
+            r#"{"plan_mode":true}"#
+        )
+        .0,
+        200
+    );
+    assert_eq!(tick(&api, &project)["reserved"], json!([high]));
+    assert_eq!(
+        wait_for_handoff(&controller, &high),
+        harness::lifecycle::TerminalKind::Blocked
+    );
+    assert_eq!(
+        controller.board.card(&high).unwrap().status,
+        harness::board::CardStatus::Blocked
+    );
+    assert!(controller.board.blocks(&high).unwrap()[0]
+        .reason
+        .contains("Plan must be a JSON object"));
+    assert_eq!(tick(&api, &project)["reserved"], json!([low]));
+    wait_for_handoff(&controller, &low);
+}
+
+#[test]
+fn an_error_after_the_model_returns_a_plan_closes_the_attempt() {
+    let repo = repo_fixture("m45-plan-handoff-error", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let card = ready_card(&controller, &project, "produce a valid plan", 9);
+    let plan = r#"{"choices":[{"message":{"content":"{\"steps\":[\"read the code\"],\"files\":[],\"checks\":[]}"}}]}"#;
+    route_model(
+        &controller,
+        &project,
+        "worker",
+        &serve_card_model(vec![plan]),
+    );
+    let api = harness::server::Api::new(controller.clone());
+    assert_eq!(
+        api.handle(
+            "PUT",
+            &format!("/api/cards/{card}/execution"),
+            r#"{"plan_mode":true}"#
+        )
+        .0,
+        200
+    );
+    // Inject a failure in the plan landing transaction, after the model has
+    // returned and the attempt owns capacity. Block/failure writes still work.
+    controller
+        .board
+        .conn_for_events()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fixture_refuse_plan BEFORE UPDATE OF status ON cards
+         WHEN NEW.status = 'plan_ready' BEGIN
+           SELECT RAISE(ABORT, 'fixture refused plan handoff');
+         END;",
+        )
+        .unwrap();
+    assert_eq!(tick(&api, &project)["reserved"], json!([card]));
+    assert_eq!(
+        wait_for_handoff(&controller, &card),
+        harness::lifecycle::TerminalKind::Blocked
+    );
+    assert!(controller.board.blocks(&card).unwrap()[0]
+        .reason
+        .contains("fixture refused plan handoff"));
+}
+
+#[test]
 fn circuit_breaker_blocks_after_repeated_failures_and_notifies() {
     let repo = repo_fixture("m45-breaker", 0);
     let controller =

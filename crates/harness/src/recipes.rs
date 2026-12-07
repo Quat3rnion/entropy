@@ -1032,6 +1032,19 @@ pub(crate) fn fire(
         }
         let card = enqueue(c, &snapshot.project_id, &pinned, Some(&id))?;
         let outcome = crate::card_run::run_card(c, &card.id, &Default::default())?;
+        // A shared checkout in use is a wait: the recipe card retries itself.
+        if outcome.status == "waiting_for_checkout" {
+            return Ok(report(
+                false,
+                format!(
+                    "deferred: {}",
+                    outcome
+                        .error
+                        .as_deref()
+                        .unwrap_or("waiting for the shared checkout")
+                ),
+            ));
+        }
         Ok::<_, String>(report(
             matches!(
                 outcome.status.as_str(),
@@ -1050,6 +1063,8 @@ pub(crate) fn fire(
         crate::notifications::NotificationKind::Dispatched,
         if report.ok {
             "Recipe schedule ran"
+        } else if report.detail.starts_with("deferred:") {
+            "Recipe schedule waiting"
         } else {
             "Recipe schedule failed"
         },

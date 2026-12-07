@@ -50,7 +50,7 @@ fn web_api_matches_cli_board_operations() {
     let (_, tick) = api.handle(
         "POST",
         "/api/tick",
-        &format!(r#"{{"project_id":"{project_id}"}}"#),
+        &format!(r#"{{"project_id":"{project_id}","external_worker":true}}"#),
     );
     assert_eq!(json(&tick)["reserved"][0], card_id);
 
@@ -64,6 +64,20 @@ fn web_api_matches_cli_board_operations() {
         .collect();
     assert!(kinds.contains(&"card.inspected"));
     assert!(kinds.contains(&"card.dispatched"));
+
+    let (_, body) = api.handle("GET", "/api/runs", "");
+    let runs = json(&body);
+    let run_id = runs[0]["id"].as_str().unwrap();
+    assert_eq!(runs[0]["card_id"], card_id);
+    for (action, body) in [
+        ("heartbeat", r#"{"note":"external worker active"}"#),
+        ("terminal", r#"{"kind":"review"}"#),
+    ] {
+        let (status, body) = api.handle("POST", &format!("/api/runs/{run_id}/{action}"), body);
+        assert_eq!(status, 200, "{body}");
+    }
+    let (_, body) = api.handle("GET", &format!("/api/cards/{card_id}"), "");
+    assert_eq!(json(&body)["status"], "review");
 }
 
 #[test]

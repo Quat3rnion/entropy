@@ -94,6 +94,9 @@ pub struct ReclaimResult {
 
 pub struct Controller {
     pub(crate) platform: crate::platform::PlatformCapabilities,
+    // A served controller can outlive a request without opening new stores.
+    // Standalone callers execute dispatch on the calling thread.
+    pub(crate) dispatch_owner: std::sync::OnceLock<std::sync::Weak<Self>>,
     sandbox_warmup: std::sync::OnceLock<bool>,
     pub board: Arc<Board>,
     pub dispatcher: Dispatcher,
@@ -292,6 +295,7 @@ impl Controller {
         let _ = crate::web_search::bundled::ensure_registered(&plugin_store);
         let controller = Self {
             platform,
+            dispatch_owner: Default::default(),
             sandbox_warmup: Default::default(),
             dispatcher: Dispatcher::new(board.clone(), capacity),
             card_streams: Default::default(),
@@ -512,7 +516,7 @@ impl Controller {
         Ok(actions)
     }
 
-    /// Execute one schedule now: ready and dispatch a card, or send a raw
+    /// Execute one schedule now: ready and start a card, or send a raw
     /// prompt through orchestrator chat. The run is recorded even on failure.
     pub fn run_schedule(&self, id: &str) -> Result<ScheduleRun, String> {
         let schedule = self
@@ -520,7 +524,6 @@ impl Controller {
             .get(id)?
             .ok_or_else(|| format!("no schedule {id}"))?;
         let now = chrono::Utc::now();
-        let profile = self.active_profile(&schedule.project_id, &schedule.profile_id)?;
         let (target, ok, detail) = match &schedule.target {
             ScheduleTarget::Goal { id } => return crate::goals::run(self, &schedule, id, false),
             ScheduleTarget::Recipe { .. } => return crate::recipes::fire(self, &schedule, false),
@@ -528,53 +531,68 @@ impl Controller {
                 return crate::hosts::fire_probe(self, &schedule, false)
             }
             ScheduleTarget::Card { id: card_id } => {
-                let card = self.board.card(card_id).map_err(|err| err.to_string())?;
-                if card.project_id != schedule.project_id || card.owner_profile != profile.id {
-                    return Err("The scheduled card is not owned by this profile.".into());
-                }
-                if card.recipe.is_some() {
-                    return Err("Use a recipe schedule to start a new run.".into());
-                }
-                let outcome = if profile.specialist() {
-                    match crate::card_run_lifecycle::run_card_background(
-                        self,
-                        card_id,
-                        &crate::card_run::CardRunPolicy {
-                            expected_profile: Some(profile.id.clone()),
-                            ..Default::default()
-                        },
-                    ) {
-                        Ok(outcome) => (
-                            outcome.error.is_none(),
-                            outcome.error.unwrap_or(outcome.status),
-                        ),
-                        Err(err) => (false, err),
+                use crate::card_run_lifecycle::AdmissionRefusal;
+                let dispatch = (|| -> Result<(), AdmissionRefusal> {
+                    let card = self
+                        .board
+                        .card(card_id)
+                        .map_err(|error| error.to_string())?;
+                    if card.project_id != schedule.project_id
+                        || card.owner_profile != schedule.profile_id
+                    {
+                        return Err(AdmissionRefusal::permanent(
+                            "The scheduled card is not owned by this profile.",
+                        ));
                     }
-                } else {
-                    match self.board.ready(card_id) {
-                        Ok(_) => match self.tick(&schedule.project_id) {
-                            Ok(report) if report.reserved.contains(card_id) => {
-                                (true, format!("card {card_id} reserved for dispatch"))
-                            }
-                            Ok(report) => {
-                                let reason = report
-                                    .waiting
-                                    .get(card_id)
-                                    .cloned()
-                                    .unwrap_or_else(|| "not eligible".to_string());
-                                (
-                                    false,
-                                    format!("card {card_id} was not dispatched: {reason}"),
-                                )
-                            }
-                            Err(err) => (false, format!("dispatch failed: {err}")),
-                        },
-                        Err(err) => (false, err.to_string()),
+                    if card.recipe.is_some() {
+                        return Err(AdmissionRefusal::permanent(
+                            "Use a recipe schedule to start a new run.",
+                        ));
                     }
+                    self.active_profile(&schedule.project_id, &schedule.profile_id)?;
+                    crate::spending::refresh_pauses(self, &card.project_id)?;
+                    self.board.ready_scheduled_card(card_id)?;
+                    self.dispatch_card(&card.project_id, card_id, Some(&schedule.profile_id))
+                })();
+                if let Err(refusal) = &dispatch {
+                    if refusal.temporary {
+                        // A disabled schedule never comes due and a manual run
+                        // queues nothing, so nothing retries it. Say so.
+                        let prefix = if schedule.enabled {
+                            "deferred: "
+                        } else {
+                            "not retried: the schedule is disabled; "
+                        };
+                        return Ok(ScheduleRun {
+                            schedule_id: id.to_owned(),
+                            target: format!("card:{card_id}"),
+                            ok: false,
+                            detail: format!("{prefix}{}", TraceStore::redact(&refusal.reason)),
+                            at: now,
+                        });
+                    }
+                }
+                let (ok, detail) = match dispatch {
+                    Ok(()) => (true, format!("card {card_id} dispatched")),
+                    Err(refusal) => (
+                        false,
+                        format!("card {card_id} was not dispatched: {}", refusal.reason),
+                    ),
                 };
-                (format!("card:{card_id}"), outcome.0, outcome.1)
+                let detail = if ok {
+                    detail
+                } else {
+                    let detail = TraceStore::redact(&detail);
+                    match self.board.record_schedule_failure(card_id, &detail) {
+                        Ok(()) | Err(crate::board::BoardError::NotFound(_)) => {}
+                        Err(error) => return Err(error.to_string()),
+                    }
+                    detail
+                };
+                (format!("card:{card_id}"), ok, detail)
             }
             ScheduleTarget::Prompt { text } => {
+                let profile = self.active_profile(&schedule.project_id, &schedule.profile_id)?;
                 // Fail fast at the concurrency gate: a busy provider defers
                 // the run (no mark_run) so the next sweep retries it. Chat
                 // itself would fail fast too, but we distinguish "deferred"
@@ -656,23 +674,14 @@ impl Controller {
         for schedule in due {
             // An archived specialist does not run. Keep its schedules visible
             // for review without holding up unrelated due work.
-            if self
-                .profiles
-                .get(&schedule.project_id, &schedule.profile_id)?
-                .archived
+            if !matches!(schedule.target, ScheduleTarget::Card { .. })
+                && self
+                    .profiles
+                    .get(&schedule.project_id, &schedule.profile_id)?
+                    .archived
             {
                 self.schedules.set_enabled(&schedule.id, false)?;
                 continue;
-            }
-            if let ScheduleTarget::Card { id } = &schedule.target {
-                if self
-                    .board
-                    .card(id)
-                    .is_ok_and(|card| card.owner_profile != schedule.profile_id)
-                {
-                    self.schedules.set_enabled(&schedule.id, false)?;
-                    continue;
-                }
             }
             match &schedule.target {
                 ScheduleTarget::Goal { id } => {
@@ -2801,6 +2810,11 @@ impl Controller {
         let task_parent = std::sync::Mutex::new(parent);
         let slash =
             native_input.and_then(|text| crate::slash_commands::parse(text.trim_start()).ok());
+        if matches!(slash, Some(crate::slash_commands::SlashCommand::Dispatch))
+            && (kind != UsageKind::Chat || profile.specialist())
+        {
+            return Err("Only an operator in General chat can use /dispatch.".into());
+        }
         if let Some(crate::slash_commands::SlashCommand::Recipe(args)) = &slash {
             if kind != UsageKind::Chat || profile.specialist() {
                 return Err("Use an operator-managed recipe schedule for recipes.".into());
@@ -3701,9 +3715,37 @@ impl Controller {
             .map(|run| run.state))
     }
 
+    pub(crate) fn stop_card_sessions(&self, card_id: &str) -> Result<(), String> {
+        if let Some(stream) = self.card_streams.active(card_id) {
+            if let Some(id) = stream.request_stop()? {
+                // An agent can report completion before its verifier finishes.
+                // Stop the latest linked session even if its model turn ended.
+                self.sessions
+                    .stop(&id, None)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn block_card(
+        &self,
+        card_id: &str,
+        kind: crate::board::BlockKind,
+        reason: &str,
+    ) -> Result<crate::board::Card, String> {
+        let card = self
+            .board
+            .block_card(card_id, kind, reason)
+            .map_err(|error| error.to_string())?;
+        self.stop_card_sessions(card_id)?;
+        Ok(card)
+    }
+
     /// Cancel a card so it releases capacity and cannot be dispatched again.
     pub fn cancel(&self, card_id: &str) -> Result<(), String> {
         self.board.cancel(card_id).map_err(|e| e.to_string())?;
+        self.stop_card_sessions(card_id)?;
         self.budgets.cancel(card_id).map_err(|e| e.to_string())?;
         Ok(())
     }

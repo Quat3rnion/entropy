@@ -11,11 +11,15 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// Called with a path and its content revision before an edit changes it.
+pub(crate) type EditFence = Arc<dyn Fn(&str, &Revision) -> Result<(), String> + Send + Sync>;
+
 pub struct Workspace {
     pub root: PathBuf,
     store: Arc<dyn ClaimStore>,
     log: Mutex<AttributionLog>,
     protected: Mutex<HashSet<String>>,
+    fence: Mutex<Option<EditFence>>,
 }
 
 impl Workspace {
@@ -29,7 +33,19 @@ impl Workspace {
             store,
             log: Mutex::new(AttributionLog::new()),
             protected: Mutex::new(HashSet::new()),
+            fence: Mutex::new(None),
         }
+    }
+
+    /// Record each edit durably before it changes the checkout, so a stop or
+    /// a crash at any later point still leaves the edit fenced.
+    pub(crate) fn set_edit_fence(&self, fence: EditFence) {
+        *self.fence.lock().expect("fence lock") = Some(fence);
+    }
+
+    pub(crate) fn fence_edit(&self, path: &str, base: &Revision) -> Result<(), ClaimError> {
+        let fence = self.fence.lock().expect("fence lock").clone();
+        fence.map_or(Ok(()), |fence| fence(path, base).map_err(ClaimError::Io))
     }
 
     pub(crate) fn restore_attribution(&self, deltas: &[Delta]) -> Result<(), ClaimError> {

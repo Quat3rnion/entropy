@@ -520,6 +520,38 @@ impl ProviderStore {
         self.resolve_provider_secret(provider, false)
     }
 
+    /// A routed model may differ from the provider's default model. Check the
+    /// transport and credential binding without resolving a new credential.
+    pub(crate) fn check_admitted_provider(
+        &self,
+        expected: &ProviderConfig,
+    ) -> Result<(), ProviderError> {
+        match self.get(&expected.id)? {
+            Some(current)
+                if current.enabled
+                    && current.endpoint == expected.endpoint
+                    && current.kind == expected.kind
+                    && current.protocol == expected.protocol
+                    && current.auth == expected.auth =>
+            {
+                Ok(())
+            }
+            _ => Err(ProviderError::Io(
+                "The admitted provider changed or was disabled.".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn resolve_admitted_secret(
+        &self,
+        expected: &ProviderConfig,
+    ) -> Result<Option<String>, ProviderError> {
+        self.check_admitted_provider(expected)?;
+        let secret = self.resolve_provider_secret(expected, true)?;
+        self.check_admitted_provider(expected)?;
+        Ok(secret)
+    }
+
     /// Return only the configured provider's cached credential set for
     /// exact-data review inspection. This cannot refresh or sign in.
     pub(crate) fn resolve_cached_oauth(

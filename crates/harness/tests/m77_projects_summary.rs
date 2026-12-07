@@ -66,7 +66,7 @@ fn summary_counts_cards_sessions_and_repo_state_per_project() {
         .create_card(&a.id, "run me", "body", 3, &[])
         .unwrap();
     controller.board.ready(&run.id).unwrap();
-    let tick = controller.tick(&a.id).unwrap();
+    let tick = controller.tick_external(&a.id).unwrap();
     assert!(tick.reserved.contains(&run.id));
     let ready = controller
         .board

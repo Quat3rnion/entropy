@@ -17,7 +17,8 @@ const stamp = '2026-11-29T08:00:00Z';
   const P = (await call('POST', '/projects', {name: 'Scheduler hardening'})).id;
   if (process.env.SEED_DIRECTORY) await call('POST', `/projects/${P}/location`, {directory: process.env.SEED_DIRECTORY}); // enroll a checkout so the Files view has data
   const card = async (title, body, priority, deps = []) => (await call('POST', `/projects/${P}/cards`, {title, body, priority, dependencies: deps})).id;
-  const tick = () => call('POST', '/tick', {project_id: P});
+  // Hold deterministic workflow fixtures; the normal tick starts a controller agent.
+  const tick = () => call('POST', '/tick', {project_id: P, external_worker: true});
   const dispatch = async (id, title) => {
     await call('POST', `/cards/${id}/ready`);
     const report = await tick();

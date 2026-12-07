@@ -19,7 +19,7 @@ fn running_card(controller: &Controller) -> (String, String) {
         .create_card(&project.id, "stuck", "body", 3, &[])
         .unwrap();
     controller.board.ready(&card.id).unwrap();
-    let tick = controller.tick(&project.id).unwrap();
+    let tick = controller.tick_external(&project.id).unwrap();
     assert!(tick.reserved.contains(&card.id));
     (project.id, card.id)
 }
@@ -56,7 +56,7 @@ fn a_running_card_without_a_worker_is_stalled_and_release_frees_the_slot() {
     // Release returns the card to Ready and frees the slot.
     let released = controller.release_card(&card).unwrap();
     assert_eq!(released.status, CardStatus::Ready);
-    let tick = controller.tick(&project).unwrap();
+    let tick = controller.tick_external(&project).unwrap();
     assert!(tick.reserved.contains(&card), "{tick:?}");
 }
 

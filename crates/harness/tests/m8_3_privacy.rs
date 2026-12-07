@@ -52,7 +52,7 @@ fn cancel_during_a_long_command_releases_capacity() {
         .unwrap();
     controller.board.ready(&long.id).unwrap();
     controller.board.ready(&other.id).unwrap();
-    controller.tick(&project.id).unwrap();
+    controller.tick_external(&project.id).unwrap();
 
     let ledger = BudgetLedger::open_in_memory().unwrap();
     ledger.set_budget(&long.id, &Budget::boundless()).unwrap();

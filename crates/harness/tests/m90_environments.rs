@@ -365,6 +365,10 @@ fn setup_image_runs_the_shell_and_verifier() {
     assert_eq!(result.checks["environment"]["id"], id);
     let first = transcript(&f.api().controller, &card);
     assert!(first.contains("marker:ready-one:count:1"), "{first}");
+    // The first card left its edit unpublished in the shared checkout, and
+    // the next card waits for it (it would seal that edit into its own
+    // candidate). Reconcile the checkout, as publishing the edit would.
+    f.repo.git_ok(&["checkout", "--", "answer.txt"]);
     let build = f.build();
     assert_eq!(build["state"], "ready");
     assert!(build["size"].as_u64().unwrap() > 0);

@@ -40,7 +40,7 @@ enough. See [Authentication](#authentication) for the role table.
 | POST | `/api/cards/:id/auto-run` | Reserve, run and verify a card. Body `{max_attempts?}` (default 3, maximum 10). Returns the outcome and final card state. |
 | GET | `/api/projects/:id/stalled?minutes=` | Running cards without recent worker activity. Default age: 10 minutes; range: 0 to 1440. Returns rows with `card_id`, `title`, `attempt_id`, `last_seen` and `reason`. |
 | POST | `/api/cards/:id/release` | Finish the open attempt and free the slot of a Running card. Returns the card to Ready; does not start a new attempt. |
-| POST | `/api/tick` | Dispatch eligible cards and reconcile intents. |
+| POST | `/api/tick` | Start eligible cards and reconcile intents. To reserve work without starting controller agents, set `external_worker` to `true`. |
 | GET | `/api/board` | Full board state. |
 | GET, PUT, PATCH | `/api/projects/:id/settings` | Get or update project settings. Writes require the admin role when sign-in is on. See [Project formatter settings](#project-formatter-settings). |
 | GET | `/api/projects/:id/sections` | Sections. |

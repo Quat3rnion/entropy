@@ -47,12 +47,21 @@ fn run(
     command: &str,
     sandbox: &Sandbox,
     notices: &mut Vec<String>,
+    cancel: Option<&crate::subagents::Cancellation>,
 ) -> (CheckOutcome, String) {
     // A per-checkout cargo target dir keeps artifacts from one verification
     // from satisfying another's fingerprints (same package name, shared
     // target dir => cargo skips compilation and stale binaries pass).
     let script = format!("exec 2>&1\n{command}");
-    match sandbox.run(dir, "sh", &["-c", &script], &[], None, ".verify-target") {
+    match sandbox.run_interruptible(
+        dir,
+        "sh",
+        &["-c", &script],
+        &[],
+        None,
+        ".verify-target",
+        cancel,
+    ) {
         Ok(out) => {
             if let Some(reason) = out.interrupted {
                 notices.push(reason.into());
@@ -178,6 +187,7 @@ pub fn verify_with_deltas(
         regression_command,
         &Sandbox::default(),
         false,
+        None,
     )
     .map(|(proof, _, _)| proof)
 }
@@ -189,6 +199,7 @@ pub(crate) fn verify_with_evidence(
     regression_command: &str,
     sandbox: &Sandbox,
     capture_patch: bool,
+    cancel: Option<&crate::subagents::Cancellation>,
 ) -> Result<(Verification, FailedExcerpts, Option<CandidatePatch>), String> {
     let head = repo.git(&["rev-parse", "--verify", "HEAD"]);
     if !head.status.success() {
@@ -207,6 +218,7 @@ pub(crate) fn verify_with_evidence(
         capture_patch,
         &base_revision,
         GitMode::Standard,
+        cancel,
     )
 }
 
@@ -267,12 +279,20 @@ pub(crate) fn verify_at_revision(
     capture_patch: bool,
     base_revision: &str,
     mode: GitMode,
+    cancel: Option<&crate::subagents::Cancellation>,
 ) -> Result<(Verification, FailedExcerpts, Option<CandidatePatch>), String> {
     let base_revision = base_revision.to_string();
     let base_dir = checkout(repo, "verify-base", &base_revision, mode)?;
     let mut sandbox_notices = Vec::new();
-    let (base, base_output) = run(&base_dir, regression_command, sandbox, &mut sandbox_notices);
+    let (base, base_output) = run(
+        &base_dir,
+        regression_command,
+        sandbox,
+        &mut sandbox_notices,
+        cancel,
+    );
     remove_checkout(repo, &base_dir)?;
+    check_cancel(cancel)?;
     let candidate_dir = checkout(repo, "verify-candidate", &base_revision, mode)?;
 
     let checked = (|| -> Result<_, String> {
@@ -297,6 +317,7 @@ pub(crate) fn verify_at_revision(
                 sandbox,
                 &mut sandbox_notices,
                 mode,
+                cancel,
             )?
         } else {
             run(
@@ -304,6 +325,7 @@ pub(crate) fn verify_at_revision(
                 regression_command,
                 sandbox,
                 &mut sandbox_notices,
+                cancel,
             )
         };
         Ok(((check, output), patch, revision))
@@ -311,6 +333,7 @@ pub(crate) fn verify_at_revision(
     let cleanup = remove_checkout(repo, &candidate_dir);
     let ((candidate, candidate_output), patch, sealed) = checked?;
     cleanup?;
+    check_cancel(cancel)?;
     let applied = deltas;
     let candidate_revision = if let Some(sealed) = sealed {
         sealed
@@ -329,10 +352,12 @@ pub(crate) fn verify_at_revision(
         regression_command,
         sandbox,
         &mut sandbox_notices,
+        cancel,
     );
     // The per-checkout cargo target must not stay behind in the wrapped
     // project directory; the worktree checkouts are removed whole below.
     let _ = std::fs::remove_dir_all(repo.root.join(".verify-target"));
+    check_cancel(cancel)?;
 
     let result = Verification {
         card_id: card_id.to_string(),
@@ -406,12 +431,19 @@ fn check_revision(
     sandbox: &Sandbox,
     notices: &mut Vec<String>,
     mode: GitMode,
+    cancel: Option<&crate::subagents::Cancellation>,
 ) -> Result<(CheckOutcome, String), String> {
     // Verify a fresh checkout of the same commit the publisher will push.
     let dir = checkout(repo, "verify-sealed", sha, mode)?;
-    let checked = run(&dir, command, sandbox, notices);
+    let checked = run(&dir, command, sandbox, notices, cancel);
     remove_checkout(repo, &dir)?;
     Ok(checked)
+}
+
+fn check_cancel(cancel: Option<&crate::subagents::Cancellation>) -> Result<(), String> {
+    cancel
+        .and_then(crate::subagents::Cancellation::reason)
+        .map_or(Ok(()), |reason| Err(reason.into()))
 }
 
 fn seal_candidate(
@@ -444,7 +476,7 @@ pub(crate) fn rebuild(
 ) -> Result<(Revision, CheckOutcome), String> {
     let mode = GitMode::Standard;
     let base_dir = checkout(repo, "publish-base", new_base, mode)?;
-    let (base_check, _) = run(&base_dir, command, sandbox, &mut Vec::new());
+    let (base_check, _) = run(&base_dir, command, sandbox, &mut Vec::new(), None);
     remove_checkout(repo, &base_dir)?;
     let dir = checkout(repo, "publish-candidate", new_base, mode)?;
     let result = (|| {
@@ -480,8 +512,15 @@ pub(crate) fn rebuild(
             format!("the approved patch does not apply on {new_base}: {message}")
         })?;
         let revision = commit_index(&dir, new_base, card, true, mode)?;
-        let (check, log) =
-            check_revision(repo, &revision, command, sandbox, &mut Vec::new(), mode)?;
+        let (check, log) = check_revision(
+            repo,
+            &revision,
+            command,
+            sandbox,
+            &mut Vec::new(),
+            mode,
+            None,
+        )?;
         if check != CheckOutcome::Passed {
             return Err(format!(
                 "verification on {new_base} did not pass ({check:?}): {log}"
@@ -588,6 +627,7 @@ pub(crate) fn verify_rework(
     sandbox: &Sandbox,
     base_revision: &str,
     predecessor: &str,
+    cancel: Option<&crate::subagents::Cancellation>,
 ) -> Result<(Verification, FailedExcerpts, Option<CandidatePatch>), String> {
     use crate::types::revision_of;
     if deltas.is_empty() {
@@ -654,7 +694,9 @@ pub(crate) fn verify_rework(
             sandbox,
             &mut sandbox_notices,
             mode,
+            cancel,
         )?;
+        check_cancel(cancel)?;
         let (candidate_check, candidate_output) = check_revision(
             repo,
             &candidate,
@@ -662,7 +704,9 @@ pub(crate) fn verify_rework(
             sandbox,
             &mut sandbox_notices,
             mode,
+            cancel,
         )?;
+        check_cancel(cancel)?;
         Ok((
             Verification {
                 card_id: card_id.into(),

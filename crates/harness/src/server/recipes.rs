@@ -55,6 +55,7 @@ impl Api {
                         }
                         _ => {
                             c.schedules.delete(id)?;
+                            c.queue.remove_target("schedule", id)?;
                             Ok((200, json!({"deleted":true})))
                         }
                     }

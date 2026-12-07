@@ -544,7 +544,7 @@ fn parked_card_releases_capacity_and_sweep_resolves_after_restart() {
             .unwrap();
         controller.board.ready(&other.id).unwrap();
         assert!(controller
-            .tick(&project)
+            .tick_external(&project)
             .unwrap()
             .reserved
             .contains(&other.id));

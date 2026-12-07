@@ -4,13 +4,13 @@
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
   import {ui, selectCard, dispatchTick} from '../lib/store.svelte.js';
-  import {queueRows, filterCards, shortId, STATUSES, STATUS_HELP} from '../lib/format.js';
+  import {queueRows, filterCards, redactText, shortId, STATUSES, STATUS_HELP} from '../lib/format.js';
   import {queueDecision} from '../lib/boardText.js';
   const rows = $derived(queueRows(ui.board));
   const visible = $derived(rows.filter(r => r.card && filterCards([r.card], ui.filters, ui.meta).length));
   const missing = $derived(rows.filter(r => !r.card).length);
   const title = id => ui.board?.cards.find(c => c.id === id)?.title ?? shortId(id);
-  const tick = $derived(ui.lastTick);
+  const tick = $derived(ui.lastTick?.project === ui.project ? ui.lastTick : null);
   let grouped = $state(false);
   // Controller order is kept inside each group. Statuses follow the lane order of the board.
   const sections = $derived(grouped
@@ -22,10 +22,10 @@
 {:else}
   {#if ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
   {#if tick}
-    <p class="note ok" role="status"><b>Last dispatch tick</b> {tick.at.slice(11, 19)}Z from this tab: reserved {tick.reserved.length} {tick.reserved.length === 1 ? 'card' : 'cards'}{#if tick.reserved.length}: {tick.reserved.map(id => title(typeof id === 'string' ? id : id?.card_id ?? '')).join(', ')}{/if}.</p>
+    <p class="note ok" role="status"><b>Last dispatch tick</b> {tick.at.slice(11, 19)}Z from this tab: started {tick.reserved.length} {tick.reserved.length === 1 ? 'card' : 'cards'}{#if tick.reserved.length}: {tick.reserved.map(id => title(typeof id === 'string' ? id : id?.card_id ?? '')).join(', ')}{/if}.</p>
   {/if}
   <section class="panel" aria-labelledby="queue-h">
-    <header><span class="cluster"><h2 id="queue-h">Dispatch plan {#if ui.board}<span class="count">{visible.length}</span>{/if}</h2><InfoNote topic="the dispatch plan" data-queue-note>The rows are the controller's current plan, in its order. A row marked <b>next</b> is reserved on the next tick. A <b>waiting</b> row can be reserved later, for example when its dependencies finish or capacity is free. A <b>not eligible</b> row has a status that the dispatcher does not reserve, for example draft, running or done. This page only reads the plan and can ask for a tick; the controller decides.</InfoNote></span>
+    <header><span class="cluster"><h2 id="queue-h">Dispatch plan {#if ui.board}<span class="count">{visible.length}</span>{/if}</h2><InfoNote topic="the dispatch plan" data-queue-note>The rows show the controller's current plan. A row marked <b>next</b> is a candidate to start on the next tick. A <b>waiting</b> row can start later, for example when its dependencies finish or capacity is free. A <b>not eligible</b> row has a status that prevents dispatch, for example draft, running or done. The controller checks eligibility again before each run.</InfoNote></span>
       <div class="cluster"><label class="check"><input type="checkbox" bind:checked={grouped}> Group by status</label>
         <button class="btn primary" disabled={ui.busy || !rows.length} onclick={dispatchTick}>Run dispatch tick</button></div></header>
     <FilterBar shown={visible.length} />
@@ -42,14 +42,16 @@
             <tbody>
               {#if g.status}<tr class="grp"><th colspan="4" scope="colgroup"><span class="cluster"><span class="badge plain" data-status={g.status}><span class="shape" aria-hidden="true"></span>{g.status}</span><span class="count">{g.rows.length}</span><InfoNote topic="status {g.status}">{STATUS_HELP[g.status]}</InfoNote></span></th></tr>{/if}
               {#each g.rows as r (r.cardId)}
+                {@const lastWait = tick?.waiting[r.cardId]}
                 <tr aria-current={ui.selected === r.cardId ? 'true' : undefined} class:secondary={r.card.status === 'archived'} onclick={() => selectCard(r.cardId)}>
                   <td data-label="Position"><span class="pos" aria-label="Queue position {r.position}">{r.position}</span></td>
                   <td data-label="Card" class="wrap"><button class="cell-title" onclick={e => { e.stopPropagation(); selectCard(r.cardId); }} aria-pressed={ui.selected === r.cardId}>{r.card.title}</button></td>
                   <td data-label="Decision" class="wrap">
-                    {#if r.next}<span class="badge" data-tone="ok"><span class="shape" aria-hidden="true"></span>next</span> <span class="faint">will be reserved on the next tick</span>
+                    {#if r.next}<span class="badge" data-tone="ok"><span class="shape" aria-hidden="true"></span>next</span> <span class="faint">candidate to start on the next tick</span>
                     {:else}{@const d = queueDecision(r)}<span class="badge" class:plain={!d.tone} data-tone={d.tone || undefined} data-decision={d.label}><span class="shape" aria-hidden="true"></span>{d.label}</span> {r.wait?.text ?? 'No reason reported'}
                       {#if r.wait?.ids?.length}<span class="faint"> ({r.wait.ids.map(title).join(', ')})</span>{/if}
                     {/if}
+                    {#if r.card.status === 'ready' && typeof lastWait === 'string'}<span class="cell-sub">Last tick: {redactText(lastWait)}</span>{/if}
                   </td>
                   <td data-label="Status"><StatusMark status={r.card.status} /></td>
                 </tr>

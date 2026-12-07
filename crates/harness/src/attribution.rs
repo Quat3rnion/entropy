@@ -152,6 +152,7 @@ impl AttributionLog {
             }
             .into());
         }
+        ws.fence_edit(path, worker_base.unwrap_or(&claim.base_revision))?;
         // The workspace service owns the write, so the captured delta can
         // never describe content that was not actually applied.
         std::fs::write(ws.root.join(path), after)

@@ -59,6 +59,206 @@ fn prompt_schedules_are_stored_and_due() {
 }
 
 #[test]
+fn a_scheduled_prompt_cannot_run_the_native_dispatch_command() {
+    let controller =
+        Controller::open_fixture(&Controller::scratch("m30-prompt-dispatch"), 1).unwrap();
+    let project = controller.board.create_project("demo").unwrap();
+    let repo = harness::fixture::DisposableRepo::new("m30-prompt-dispatch");
+    harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(&project.id, "keep Ready", "", 0, &[])
+        .unwrap();
+    controller.board.ready(&card.id).unwrap();
+    let schedule = controller
+        .schedules
+        .create_prompt(
+            &project.id,
+            "/dispatch",
+            ScheduleKind::Interval { seconds: 60 },
+            Utc::now(),
+        )
+        .unwrap();
+    let run = controller.run_schedule(&schedule.id).unwrap();
+    assert!(!run.ok && run.detail.contains("operator"), "{run:?}");
+    assert!(controller.board.attempts(&card.id).unwrap().is_empty());
+}
+
+#[test]
+fn a_card_schedule_refreshes_an_expired_spending_hold() {
+    let controller = Controller::open_fixture(&Controller::scratch("m30-spend-hold"), 1).unwrap();
+    let project = controller.board.create_project("demo").unwrap();
+    let repo = harness::fixture::DisposableRepo::new("m30-spend-hold");
+    harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(&project.id, "resume eligible work", "", 0, &[])
+        .unwrap();
+    controller.board.ready(&card.id).unwrap();
+    controller
+        .board
+        .force_block(
+            &card.id,
+            harness::board::BlockKind::SpendingLimit,
+            "prior spending cap",
+        )
+        .unwrap();
+    let schedule = controller
+        .schedules
+        .create(
+            &card.id,
+            &project.id,
+            ScheduleKind::Interval { seconds: 60 },
+            Utc::now(),
+        )
+        .unwrap();
+    let run = controller.run_schedule(&schedule.id).unwrap();
+    assert!(run.ok, "{run:?}");
+    assert_eq!(controller.board.attempts(&card.id).unwrap().len(), 1);
+}
+
+#[test]
+fn a_card_schedule_stays_due_when_project_capacity_is_full() {
+    let controller =
+        Controller::open_fixture(&Controller::scratch("m30-capacity-wait"), 1).unwrap();
+    let project = controller.board.create_project("demo").unwrap();
+    let repo = harness::fixture::DisposableRepo::new("m30-capacity-wait");
+    harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
+        .unwrap();
+    let busy = controller
+        .board
+        .create_card(&project.id, "occupied", "", 0, &[])
+        .unwrap();
+    controller.board.ready(&busy.id).unwrap();
+    assert_eq!(
+        controller.tick_external(&project.id).unwrap().reserved,
+        [busy.id]
+    );
+    let card = controller
+        .board
+        .create_card(&project.id, "scheduled", "", 0, &[])
+        .unwrap();
+    let schedule = controller
+        .schedules
+        .create(
+            &card.id,
+            &project.id,
+            ScheduleKind::Interval { seconds: 60 },
+            Utc::now() - TimeDelta::seconds(120),
+        )
+        .unwrap();
+    let run = controller.run_schedule(&schedule.id).unwrap();
+    assert!(
+        !run.ok && run.detail.starts_with("deferred:") && run.detail.contains("capacity full"),
+        "{run:?}"
+    );
+    assert!(controller
+        .schedules
+        .get(&schedule.id)
+        .unwrap()
+        .unwrap()
+        .last_at
+        .is_none());
+    controller
+        .schedules
+        .set_enabled(&schedule.id, false)
+        .unwrap();
+    let run = controller.run_schedule(&schedule.id).unwrap();
+    assert!(
+        !run.ok && run.detail.starts_with("not retried:") && run.detail.contains("disabled"),
+        "{run:?}"
+    );
+    assert!(controller
+        .schedules
+        .get(&schedule.id)
+        .unwrap()
+        .unwrap()
+        .last_at
+        .is_none());
+}
+
+#[test]
+fn a_card_schedule_stays_due_when_provider_is_busy_or_queued() {
+    let controller =
+        Controller::open_fixture(&Controller::scratch("m30-provider-wait"), 1).unwrap();
+    let project = controller.board.create_project("demo").unwrap();
+    let repo = harness::fixture::DisposableRepo::new("m30-provider-wait");
+    harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(&project.id, "scheduled", "", 0, &[])
+        .unwrap();
+    let (base, _) = mock_model();
+    let provider = controller
+        .providers
+        .create_with_protocol(
+            "local",
+            ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    controller.gate.set_limit(&provider.id, Some(1)).unwrap();
+    let schedule = controller
+        .schedules
+        .create(
+            &card.id,
+            &project.id,
+            ScheduleKind::Interval { seconds: 60 },
+            Utc::now() - TimeDelta::seconds(120),
+        )
+        .unwrap();
+    let held = controller.gate.try_acquire(&provider.id).unwrap();
+    let run = controller.run_schedule(&schedule.id).unwrap();
+    assert!(
+        !run.ok
+            && run
+                .detail
+                .starts_with("deferred: Waiting for provider capacity"),
+        "{run:?}"
+    );
+    drop(held);
+    let other = controller
+        .board
+        .create_card(&project.id, "queued ahead", "", 0, &[])
+        .unwrap();
+    controller.board.ready(&other.id).unwrap();
+    let queued = controller
+        .queue
+        .enqueue(&provider.id, "card", &other.id, &project.id)
+        .unwrap();
+    let run = controller.run_schedule(&schedule.id).unwrap();
+    assert!(
+        !run.ok
+            && run
+                .detail
+                .starts_with("deferred: Waiting for the local provider queue"),
+        "{run:?}"
+    );
+    assert!(controller
+        .schedules
+        .get(&schedule.id)
+        .unwrap()
+        .unwrap()
+        .last_at
+        .is_none());
+    controller.queue.remove(&queued.id).unwrap();
+    assert!(controller.run_schedule(&schedule.id).unwrap().ok);
+    assert!(controller
+        .schedules
+        .get(&schedule.id)
+        .unwrap()
+        .unwrap()
+        .last_at
+        .is_some());
+}
+
+#[test]
 fn running_a_prompt_schedule_calls_the_model() {
     let (base, calls) = mock_model();
     let controller =
@@ -114,10 +314,44 @@ fn running_a_prompt_schedule_calls_the_model() {
 }
 
 #[test]
-fn running_a_card_schedule_readies_and_dispatches_it() {
+fn running_a_card_schedule_starts_the_owner_agent() {
+    let (base, calls) = mock_model();
     let controller =
         Arc::new(Controller::open_fixture(&Controller::scratch("m30-card"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
+    let repo = harness::fixture::DisposableRepo::new("m30-card");
+    std::fs::write(
+        repo.root.join("Cargo.toml"),
+        "[package]\nname = \"scheduled-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"app.rs\"\n",
+    )
+    .unwrap();
+    repo.git_ok(&["add", "Cargo.toml"]);
+    repo.git_ok(&["commit", "-q", "-m", "add fixture manifest"]);
+    harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
+        .unwrap();
+    let provider = controller
+        .providers
+        .create_with_protocol(
+            "fixture",
+            ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    controller
+        .routes
+        .upsert(&harness::model_routing::ModelRoute {
+            key: "worker".into(),
+            project_id: Some(project.id.clone()),
+            primary: harness::model_routing::ModelTarget {
+                provider_id: provider.id,
+                model: "model-x".into(),
+            },
+            fallbacks: Vec::new(),
+        })
+        .unwrap();
     let card = controller
         .board
         .create_card(&project.id, "Scheduled work", "body", 3, &[])
@@ -134,10 +368,21 @@ fn running_a_card_schedule_readies_and_dispatches_it() {
     let run = controller.run_schedule(&schedule.id).unwrap();
     assert!(run.ok, "{}", run.detail);
     assert!(run.detail.contains(&card.id));
+    assert_eq!(*calls.lock().unwrap(), 1);
     assert_eq!(
         controller.board.card(&card.id).unwrap().status,
-        harness::board::CardStatus::Running,
-        "a scheduled card must be reserved by dispatch"
+        harness::board::CardStatus::Review,
+        "{:?}",
+        controller.board.events(&card.id).unwrap()
+    );
+    let sessions = controller.sessions.list(Some(&project.id)).unwrap();
+    assert!(
+        sessions.iter().any(|session| {
+            session.card_id.as_deref() == Some(&card.id)
+                && session.profile_id == "general"
+                && session.agent == "worker"
+        }),
+        "{sessions:?}"
     );
 }
 
@@ -250,7 +495,25 @@ fn schedules_can_be_created_from_a_card_and_run_through_the_api() {
 
     let (status, body) = api.handle("POST", &format!("/api/schedules/{id}/run"), "");
     assert_eq!(status, 200, "{body}");
-    assert_eq!(parsed(&body)["ok"], true, "{body}");
+    let run = parsed(&body);
+    assert_eq!(run["ok"], false, "{body}");
+    let reason = run["detail"].as_str().unwrap();
+    assert!(reason.contains("no enrolled directory"), "{reason}");
+    let (status, body) = api.handle("GET", &format!("/api/cards/{}/events", card.id), "");
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        parsed(&body)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["kind"] == "schedule.card_failed" && event["detail"] == reason }),
+        "{body}"
+    );
+    assert_eq!(
+        controller.board.card(&card.id).unwrap().status,
+        harness::board::CardStatus::Ready
+    );
+    assert!(controller.board.attempts(&card.id).unwrap().is_empty());
     let (status, _) = api.handle("POST", "/api/schedules/run-due", "");
     assert_eq!(status, 200);
 }

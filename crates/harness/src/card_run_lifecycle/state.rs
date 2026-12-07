@@ -327,6 +327,21 @@ pub(super) fn project_worker(
     Ok(true)
 }
 
+/// A live runner observed an error before its handoff committed. Replace
+/// provisional phase success; a finished or released attempt is immutable.
+pub(crate) fn project_dispatch_failure_in(
+    db: &Connection,
+    attempt: &str,
+    session: Option<&str>,
+) -> Result<(), BoardError> {
+    if let Some(mut state) = load(db, attempt)? {
+        state.projection.worker = Some(TerminalKind::Blocked);
+        state.projection.session = session.map(|id| (id.into(), SessionStatus::Failed));
+        save(db, attempt, &state)?;
+    }
+    Ok(())
+}
+
 pub(super) struct Claimed<'a> {
     key: String,
     stage: Stage,

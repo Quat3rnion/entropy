@@ -818,6 +818,14 @@ impl Board {
         Self::event(&*self.lock()?, card_id, "sandbox.unconfined", detail)
     }
 
+    pub(crate) fn record_schedule_failure(
+        &self,
+        card_id: &str,
+        detail: &str,
+    ) -> Result<(), BoardError> {
+        Self::event(&*self.lock()?, card_id, "schedule.card_failed", detail)
+    }
+
     /// Remove a project that was created but never enrolled successfully.
     /// Used to roll back a failed clone; only empty projects are eligible.
     pub fn delete_project(&self, id: &str) -> Result<(), BoardError> {
@@ -1420,6 +1428,63 @@ impl Board {
     pub fn ready(&self, id: &str) -> Result<Card, BoardError> {
         self.transition(id, CardStatus::Ready, "card.ready")
     }
+
+    /// A schedule may admit a Draft but cannot clear a hold. Check the
+    /// current phase in the write transaction so a concurrent block wins.
+    pub(crate) fn ready_scheduled_card(
+        &self,
+        id: &str,
+    ) -> Result<(), crate::card_run_lifecycle::AdmissionRefusal> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
+        let hold = tx
+            .query_row(
+                "SELECT kind, reason FROM blocks WHERE card_id = ?1 AND active
+                 ORDER BY created_at DESC LIMIT 1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(board_io)?;
+        if let Some((kind, reason)) = hold {
+            return Err(
+                if matches!(
+                    kind.as_str(),
+                    "waiting_on_model"
+                        | "waiting_on_children"
+                        | "waiting_on_forge"
+                        | "spending_limit"
+                        | "spending_limit_with_edits"
+                ) {
+                    crate::card_run_lifecycle::AdmissionRefusal::waiting(reason)
+                } else {
+                    crate::card_run_lifecycle::AdmissionRefusal::permanent(reason)
+                },
+            );
+        }
+        match card.status {
+            CardStatus::Ready => {}
+            CardStatus::Draft => {
+                Self::transition_in(&tx, &mut card, CardStatus::Ready, "card.ready", true, None)?;
+            }
+            CardStatus::Running => {
+                return Err(crate::card_run_lifecycle::AdmissionRefusal::waiting(
+                    "already running",
+                ));
+            }
+            status => {
+                return Err(crate::card_run_lifecycle::AdmissionRefusal::permanent(
+                    format!("card is not ready: {status:?}"),
+                ));
+            }
+        }
+        tx.commit().map_err(board_io)?;
+        Ok(())
+    }
+
     pub fn mark_running(&self, id: &str) -> Result<Card, BoardError> {
         self.transition(id, CardStatus::Running, "card.dispatched")
     }
@@ -1448,6 +1513,25 @@ impl Board {
         let card = Self::block_in(&tx, id, kind, reason)?;
         tx.commit().map_err(board_io)?;
         Ok(card)
+    }
+
+    pub(crate) fn block_queued_refusal(&self, id: &str, reason: &str) -> Result<(), BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        match Self::card_in(&tx, id) {
+            Ok(card)
+                if card.status == CardStatus::Ready
+                    && Self::active_block_source(&tx, id)?.is_none()
+                    && !best_of::active(&tx, id)? =>
+            {
+                Self::block_in(&tx, id, BlockKind::Capability, reason)?;
+            }
+            Ok(_) | Err(BoardError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        tx.commit().map_err(board_io)
     }
 
     fn block_in(
@@ -2244,6 +2328,28 @@ impl Board {
         candidate: Option<review::Candidate<'_>>,
         result: Option<&crate::delegation::Deliverable>,
     ) -> Result<CardStatus, BoardError> {
+        self.finish_run_with_projection(attempt_id, detail, failure, candidate, result, None)
+    }
+
+    pub(crate) fn finish_dispatch_failure(
+        &self,
+        attempt_id: &str,
+        detail: &str,
+        reason: &str,
+        session: Option<&str>,
+    ) -> Result<CardStatus, BoardError> {
+        self.finish_run_with_projection(attempt_id, detail, Some(reason), None, None, Some(session))
+    }
+
+    fn finish_run_with_projection(
+        &self,
+        attempt_id: &str,
+        detail: &str,
+        failure: Option<&str>,
+        candidate: Option<review::Candidate<'_>>,
+        result: Option<&crate::delegation::Deliverable>,
+        dispatch_failure: Option<Option<&str>>,
+    ) -> Result<CardStatus, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2272,10 +2378,17 @@ impl Board {
         let mut attempt: Attempt = serde_json::from_str(&payload)
             .map_err(|error| BoardError::Corrupt(error.to_string()))?;
         let mut card = Self::card_in(&tx, &attempt.card_id)?;
-        if attempt.finished_at.is_some() || card.status != CardStatus::Running {
+        // An operator stop moves the card away from Running whatever state it
+        // ends in (a repeated Block parks it in Triage). Close the exact open
+        // attempt in every such state so re-readying cannot hit AlreadyRunning.
+        let stopped = dispatch_failure.is_some() && card.status != CardStatus::Running;
+        if attempt.finished_at.is_some() || (card.status != CardStatus::Running && !stopped) {
             return Err(BoardError::Io(
                 "card run no longer owns its reservation".into(),
             ));
+        }
+        if let Some(session) = dispatch_failure {
+            crate::card_run_lifecycle::project_dispatch_failure_in(&tx, attempt_id, session)?;
         }
         attempt.finished_at = Some(Utc::now());
         let payload = serde_json::to_string(&attempt)
@@ -2293,10 +2406,17 @@ impl Board {
             ],
         )
         .map_err(board_io)?;
-        Self::event(&tx, &card.id, "attempt.run_outcome", detail)?;
+        let evidence_event = if stopped {
+            "attempt.operator_stopped"
+        } else {
+            "attempt.run_outcome"
+        };
+        Self::event(&tx, &card.id, evidence_event, detail)?;
         if let Some(reason) = failure {
             Self::event(&tx, &card.id, "attempt.released", attempt_id)?;
-            card = Self::block_in(&tx, &card.id, BlockKind::Transient, reason)?;
+            if !stopped {
+                card = Self::block_in(&tx, &card.id, BlockKind::Transient, reason)?;
+            }
         } else {
             if let Some(result) = result {
                 delegation::record_deliverable(&tx, &card.id, result)?;

@@ -84,7 +84,7 @@
 
   <section class="panel" aria-labelledby="rail-work">
     <header><h2 id="rail-work" class="eyebrow">In work {#if ui.project}<span class="count">{inWork.length}</span>{/if}</h2>
-      <button class="btn small primary" disabled={ui.busy || !ui.project} onclick={() => { dispatchTick(); ui.rail = false; }} title="Ask the controller to reserve work for ready cards in this project">Dispatch</button></header>
+      <button class="btn small primary" disabled={ui.busy || !ui.project} onclick={() => { dispatchTick(); ui.rail = false; }} title="Start agent runs for eligible cards in this project">Dispatch</button></header>
     <div class="body">
       {#if !ui.project}<p class="hint" style="padding: var(--s-2)">Open a project to see running cards.</p>
       {:else if !ui.board}<p class="hint" style="padding: var(--s-2)">Loading...</p>

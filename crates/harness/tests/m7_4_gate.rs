@@ -36,7 +36,7 @@ fn discord_and_board_operator_gate() {
     assert!(first.iter().all(|o| o.session_id == "session-1"));
 
     controller.board.ready(&feature.id).unwrap();
-    let tick = controller.tick(&project.id).unwrap();
+    let tick = controller.tick_external(&project.id).unwrap();
     assert_eq!(tick.reserved, vec![feature.id.clone()], "one run");
 
     assert!(bridge.receive(&steer).unwrap().is_empty(), "replay deduped");

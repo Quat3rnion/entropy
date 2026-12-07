@@ -235,6 +235,69 @@ fn deferred_schedules_queue_and_drain_fifo() {
 }
 
 #[test]
+fn deleted_schedules_and_archived_cards_do_not_hold_provider_queue_slots() {
+    let c = Arc::new(Controller::open_fixture(&Controller::scratch("m46-stale-queue"), 1).unwrap());
+    let p = c.board.create_project("demo").unwrap();
+    let provider = c
+        .providers
+        .create_with_protocol(
+            "local",
+            ProviderKind::Local,
+            "model",
+            Some("http://127.0.0.1:1"),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let schedule = c
+        .schedules
+        .create_prompt(
+            &p.id,
+            "queued",
+            harness::scheduler::ScheduleKind::Interval { seconds: 60 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let lost = c
+        .schedules
+        .create_prompt(
+            &p.id,
+            "stale",
+            harness::scheduler::ScheduleKind::Interval { seconds: 60 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    c.queue
+        .enqueue(&provider.id, "schedule", &schedule.id, &p.id)
+        .unwrap();
+    c.queue
+        .enqueue(&provider.id, "schedule", &lost.id, &p.id)
+        .unwrap();
+    c.schedules.delete(&lost.id).unwrap();
+    let card = c.board.create_card(&p.id, "queued", "", 0, &[]).unwrap();
+    c.board.ready(&card.id).unwrap();
+    c.board.cancel(&card.id).unwrap();
+    c.queue
+        .enqueue(&provider.id, "card", &card.id, &p.id)
+        .unwrap();
+    let api = harness::server::Api::new(c.clone());
+    assert_eq!(
+        api.handle("DELETE", &format!("/api/schedules/{}", schedule.id), "")
+            .0,
+        200
+    );
+    assert_eq!(c.queue.depth(&provider.id).unwrap(), 2);
+    assert_eq!(
+        api.handle("POST", &format!("/api/cards/{}/archive", card.id), "{}")
+            .0,
+        200
+    );
+    assert_eq!(c.queue.depth(&provider.id).unwrap(), 1);
+    c.drain_provider_queues().unwrap();
+    assert_eq!(c.queue.depth(&provider.id).unwrap(), 0);
+}
+
+#[test]
 fn queue_api_reports_depths_and_drains() {
     let controller =
         Arc::new(Controller::open_fixture(&Controller::scratch("m46-queue-api"), 1).unwrap());

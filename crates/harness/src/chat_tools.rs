@@ -1425,6 +1425,7 @@ pub struct ProviderAdapter {
     record: Arc<Mutex<AdapterRecord>>,
     context_sink: Option<ContextSink>,
     cancellation: Option<crate::subagents::Cancellation>,
+    admitted_provider_store: Option<Arc<ProviderStore>>,
     transport_retries: bool,
     partial: Mutex<String>,
 }
@@ -1514,6 +1515,7 @@ impl ProviderAdapter {
             })),
             context_sink: None,
             cancellation: None,
+            admitted_provider_store: None,
             transport_retries: true,
             partial: Mutex::new(String::new()),
             observer: None,
@@ -1535,6 +1537,11 @@ impl ProviderAdapter {
         active.permit = permit.into();
         self.fallback = Some(failover);
         self.fixed_target = None;
+        self
+    }
+
+    pub(crate) fn with_admitted_provider_check(mut self, providers: Arc<ProviderStore>) -> Self {
+        self.admitted_provider_store = Some(providers);
         self
     }
 
@@ -1760,6 +1767,26 @@ impl ModelAdapter for ProviderAdapter {
                 }
             }
             let request_id = spending.map(|s| s.begin(&active.provider)).transpose()?;
+            if let Some(providers) = &self.admitted_provider_store {
+                if let Err(error) = providers.check_admitted_provider(&active.provider) {
+                    if let Some((spending, id)) = spending.zip(request_id.as_deref()) {
+                        spending.finish(
+                            id,
+                            &UsageSample {
+                                cost: Some(0.0),
+                                ..Default::default()
+                            },
+                            crate::agent::InferenceMeasurements {
+                                requests: 1,
+                                errors: 1,
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                    drop(active.permit.take());
+                    return Err(AgentError::Tool(error.to_string()));
+                }
+            }
             let record = |sample: &UsageSample, metrics: crate::agent::InferenceMeasurements| {
                 if let Some((spending, id)) = spending.zip(request_id.as_deref()) {
                     let mut normalized = UsageSample::default();

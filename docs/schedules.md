@@ -5,11 +5,16 @@ or a raw prompt.
 
 ## Targets
 
-- `{"type":"card","id":"<card-id>"}` readies the card, dispatches it on the
-  next tick and reserves an attempt. The result says whether the card was
-  reserved or why it was not dispatched.
+- `{"type":"card","id":"<card-id>"}` starts only that card with its owner's
+  agent. A schedule can move its Draft card to Ready. It does not clear an
+  active hold or resume a paused card. The result and card history explain
+  why a scheduled card did not start. When a checkout or slot is not
+  available, the occurrence stays due and the controller retries it on a
+  later sweep. A permanent refusal records the reason and advances the
+  schedule.
 - `{"type":"prompt","text":"..."}` sends the text to orchestrator chat with the
   configured model route. The result is the model's reply or an error.
+  A scheduled prompt cannot run the native `/dispatch` command.
 
 Legacy schedules that only store `card_id` remain readable and are treated as
 card targets.

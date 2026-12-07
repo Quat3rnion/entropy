@@ -65,7 +65,7 @@ test('prompt and card targets: the payload, the checks, and reading a stored tar
 });
 test('a run result is only claimed when the controller sent ok; a bare schedule record is not a result', () => {
   assert.deepEqual(runResult({schedule_id: 's', target: 'card:c', ok: false, detail: 'no', at: 't'}), {known: true, ok: false, detail: 'no', target: 'card:c', at: 't'}); assert.equal(runResult({id: 'sch-1', enabled: true}).known, false); assert.equal(runResult(null).known, false); assert.equal(runResult({ok: 'yes'}).known, false);
-  assert.deepEqual(runsSummary([{ok: true}, {ok: false}, {ok: true}]), {n: 3, ok: 2, failed: 1}); assert.deepEqual(runsSummary(null), {n: 0, ok: 0, failed: 0});
+  assert.deepEqual(runsSummary([{ok: true}, {ok: false}, {ok: true}, {ok: false, detail: 'deferred: busy'}]), {n: 4, ok: 2, failed: 1, waiting: 1}); assert.deepEqual(runsSummary(null), {n: 0, ok: 0, failed: 0, waiting: 0});
 });
 
 test('language servers: state from the server row and the override; disabled wins; missing keeps its install hint', async () => {

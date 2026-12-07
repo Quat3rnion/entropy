@@ -20403,7 +20403,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** POST tick */
+        /**
+         * POST tick
+         * @description Start eligible Ready cards with their controller agents. Returns admitted card IDs in reserved without waiting for the runs to finish. External workers can explicitly request reservation without controller execution.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -20411,14 +20414,14 @@ export interface paths {
                 path?: never;
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["DispatchTick"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -21578,6 +21581,11 @@ export interface components {
             name: string;
             /** Format: password */
             password: string;
+        };
+        DispatchTick: {
+            /** @description Defaults to false. Set to true to reserve without starting controller runs. The caller must arrange heartbeats and terminal handoffs. */
+            external_worker?: boolean;
+            project_id: string;
         };
         EditorAccepted: {
             /** @constant */

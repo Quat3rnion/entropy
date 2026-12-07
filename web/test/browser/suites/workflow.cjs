@@ -49,7 +49,7 @@ async function make(t, title, to) {
   const P = t.data.projectId, id = (await api('POST', `/projects/${P}/cards`, {title, body: 'test card', priority: 0, dependencies: []})).id;
   if (to === 'draft') return id;
   await api('POST', `/cards/${id}/ready`); if (to === 'ready') return id;
-  await api('POST', '/tick', {project_id: P}); // running
+  await api('POST', '/tick', {project_id: P, external_worker: true}); // hold Running for workflow actions
   if (to === 'running') return id;
   if (to === 'review') { await api('POST', `/cards/${id}/review`); return id; }
   throw new Error('unknown state ' + to);
@@ -131,7 +131,7 @@ module.exports = suite('workflow', [
   }},
   {name: 'todo card without a parent: says the dispatcher promotes it and offers an explicit dispatch tick', needs: ['cards'], fn: async t => {
     const c = find(t, T.specified); const st = await freshStatus(t, c.title); if (st !== 'todo') throw new Skip('card is ' + st + ' now: reading the board already promoted it'); await t.open(); await workflowTab(t, c.title);
-    const p = section(t, 'Promote'); assert.match(await p.innerText(), /No per-card promote endpoint|There is no per-card promote endpoint/); assert.match(await p.innerText(), /Also reserves ready cards/);
+    const p = section(t, 'Promote'); assert.match(await p.innerText(), /No per-card promote endpoint|There is no per-card promote endpoint/); assert.match(await p.innerText(), /Starts agent runs for eligible cards/i);
     assert.equal(await p.getByRole('button', {name: 'Run dispatch tick'}).count(), 1);
   }},
   {name: 'blocked card shows kind, reason, recurrence count, source phase and the expected unblock phase', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {

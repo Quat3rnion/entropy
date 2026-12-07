@@ -55,11 +55,11 @@ the grant without sending the request. The operator can grant it again
 
 ## Scope
 
-This change tracks single-agent card attempts. Other entry paths retain
-their existing rules pending t_0eb212ae:
+This change tracks single-agent card attempts, including those started by
+controller dispatch. Other entry paths retain their existing rules:
 
-- Generic dispatch stores a reservation and worker. It reports a stalled
-  attempt for operator release; it does not replay the worker.
+- Explicit external dispatch reserves a worker for the external caller
+  without starting a controller agent. It does not replay a stalled attempt.
 - Pinned recipes use their own durable step intents, approval gates, and
   explicit retry rules.
 - Best-of siblings use durable batch and candidate claims. Restart marks

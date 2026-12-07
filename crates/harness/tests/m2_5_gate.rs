@@ -151,7 +151,7 @@ fn dispatch_and_recovery_gate() {
         tie_new_id = tie_new.id.clone();
         blocked_id = blocked.id.clone();
 
-        let first = controller.tick(&project.id).unwrap();
+        let first = controller.tick_external(&project.id).unwrap();
         println!(
             "TICK 1 reserved={:?} waiting={:?}",
             first.reserved, first.waiting
@@ -167,7 +167,7 @@ fn dispatch_and_recovery_gate() {
     {
         let restarted = Controller::open_fixture(&dir, 1).unwrap();
         assert_eq!(restarted.pricing.status().providers_known, 1);
-        let second = restarted.tick(&project_id).unwrap();
+        let second = restarted.tick_external(&project_id).unwrap();
         println!(
             "TICK 2 after restart reserved={:?} waiting={:?}",
             second.reserved, second.waiting
@@ -188,7 +188,7 @@ fn dispatch_and_recovery_gate() {
         );
 
         restarted.cancel(&high_id).unwrap();
-        let third = restarted.tick(&project_id).unwrap();
+        let third = restarted.tick_external(&project_id).unwrap();
         println!(
             "TICK 3 after cancel reserved={:?} waiting={:?}",
             third.reserved, third.waiting

@@ -183,6 +183,118 @@ fn card_tool_waits_without_holding_capacity_then_assembles_both_children() {
 }
 
 #[test]
+fn pausing_parent_interrupts_assembly_verification() {
+    let f = Fixture::new();
+    let result = f.run(
+        &f.parent,
+        vec![
+            call(
+                "delegate",
+                json!({"children":[child("app.rs","Edit app"), child("parser.rs","Edit parser")]}),
+            ),
+            ModelResponse::Text("Waiting for the edits.".into()),
+        ],
+    );
+    assert_eq!(result.status, "waiting_on_children");
+    let c = &f.api.controller;
+    let marker = f.repo.root.join("assembly-started");
+    let mut settings = c.board.project_settings(&f.project).unwrap();
+    settings.sandbox.mode = harness::sandbox::Mode::Off;
+    settings.verification_command = Some(format!(
+        "if grep -q combined app.rs && grep -q parsed parser.rs; then touch '{}' && sleep 12; fi",
+        marker.display()
+    ));
+    c.board.set_project_settings(&f.project, &settings).unwrap();
+    std::thread::scope(|scope| {
+        let (send, done) = std::sync::mpsc::channel();
+        let f = &f;
+        scope.spawn(move || {
+            for row in f.children() {
+                let (path, after) = if row["title"] == "Edit app" {
+                    ("app.rs", "combined\n")
+                } else {
+                    ("parser.rs", "parsed\n")
+                };
+                f.run(
+                    row["card_id"].as_str().unwrap(),
+                    vec![
+                        call("attributed_edit", json!({"path":path, "after":after})),
+                        ModelResponse::Text("Done.".into()),
+                    ],
+                );
+            }
+            send.send(()).unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        while !marker.is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "assembly check never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (status, body) = f
+            .api
+            .handle("POST", &format!("/api/cards/{}/pause", f.parent), "{}");
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            done.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "assembly did not stop"
+        );
+        assert_eq!(
+            c.board.card(&f.parent).unwrap().status,
+            harness::board::CardStatus::Paused
+        );
+        assert!(c
+            .board
+            .attempts(&f.parent)
+            .unwrap()
+            .iter()
+            .all(|attempt| attempt.finished_at.is_some()));
+    });
+}
+
+#[test]
+fn an_assembly_check_report_does_not_block_the_next_card() {
+    let f = Fixture::new();
+    let result = f.run(
+        &f.parent,
+        vec![
+            call("delegate", json!({"children":[child("app.rs","Edit app")]})),
+            ModelResponse::Text("Waiting for the edit.".into()),
+        ],
+    );
+    assert_eq!(result.status, "waiting_on_children");
+    let c = &f.api.controller;
+    let mut settings = c.board.project_settings(&f.project).unwrap();
+    settings.verification_command = Some("touch assembly-report".into());
+    c.board.set_project_settings(&f.project, &settings).unwrap();
+    let row = &f.children()[0];
+    let result = f.run(
+        row["card_id"].as_str().unwrap(),
+        vec![
+            call(
+                "attributed_edit",
+                json!({"path":"app.rs", "after":"combined\n"}),
+            ),
+            ModelResponse::Text("Done.".into()),
+        ],
+    );
+    assert_eq!(result.status, "review");
+    assert!(f.repo.root.join("assembly-report").is_file());
+    assert_eq!(
+        c.board.card(&f.parent).unwrap().status,
+        harness::board::CardStatus::Review
+    );
+    let next = c
+        .board
+        .create_card(&f.project, "Next", "Run", 0, &[])
+        .unwrap();
+    c.board.ready(&next.id).unwrap();
+    assert_eq!(c.tick(&f.project).unwrap().reserved, [next.id]);
+}
+
+#[test]
 fn pasted_or_replayed_chat_call_returns_the_same_child() {
     use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
     let f = Fixture::new();

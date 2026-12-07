@@ -724,6 +724,21 @@
         ],
         "type": "object"
       },
+      "DispatchTick": {
+        "properties": {
+          "external_worker": {
+            "description": "Defaults to false. Set to true to reserve without starting controller runs. The caller must arrange heartbeats and terminal handoffs.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      },
       "EditorAccepted": {
         "properties": {
           "accepted": {
@@ -21809,17 +21824,20 @@
     },
     "/api/tick": {
       "post": {
+        "description": "Start eligible Ready cards with their controller agents. Returns admitted card IDs in reserved without waiting for the runs to finish. External workers can explicitly request reservation without controller execution.",
         "parameters": [],
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/DispatchTick"
+              }
             }
           },
-          "required": false
+          "required": true
         },
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
                 "schema": {}

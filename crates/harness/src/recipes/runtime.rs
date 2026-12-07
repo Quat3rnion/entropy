@@ -137,10 +137,20 @@ pub(crate) fn run(
     let directory = project_dir(c, &card.project_id)?
         .filter(|dir| dir.is_dir())
         .ok_or("The recipe project has no enrolled directory")?;
-    let settings = c.board.project_settings(&card.project_id).map_err(error)?;
     if card.status == CardStatus::Draft {
-        c.board.ready(id).map_err(error)?;
+        card = c.board.ready(id).map_err(error)?;
     }
+    let checkout_wait = |reason| {
+        c.board.recipe_set_retry(id, true).map_err(error)?;
+        report(c, &card, "waiting_for_checkout", Some(reason))
+    };
+    let Some(mut checkout) = crate::card_run_lifecycle::CheckoutGuard::claim(&directory)? else {
+        return checkout_wait(crate::card_run_lifecycle::CHECKOUT_BUSY.into());
+    };
+    if let Some(reason) = checkout.check_owner(&c.dir, id)? {
+        return checkout_wait(reason);
+    }
+    let settings = c.board.project_settings(&card.project_id).map_err(error)?;
     let attempt = format!("attempt-{}", uuid::Uuid::new_v4());
     if !c.reserve_card(&card.project_id, id, &attempt)? {
         c.board.recipe_set_retry(id, true).map_err(error)?;
@@ -169,6 +179,10 @@ pub(crate) fn run(
     {
         approved.push(gate);
     }
+    let workspace = Arc::new(crate::workspace::Workspace::new(directory.clone()));
+    if let Some(fence) = checkout.edit_fence(&directory) {
+        workspace.set_edit_fence(fence);
+    }
     let runtime = Runtime {
         c,
         card: &card,
@@ -176,22 +190,26 @@ pub(crate) fn run(
         stream,
         approved,
         agents,
-        workspace: Arc::new(crate::workspace::Workspace::new(directory)),
+        workspace,
     };
-    let result = runtime.heartbeat("recipe attempt started").and_then(|_| {
-        if settings.plan_mode {
-            runtime.gate("@project-plan", "Run the pinned recipe in this project")?;
-        }
-        runtime.node(
-            &snapshot.root,
-            "",
-            &Values::new(),
-            Scope {
-                ceilings: &[],
-                environment: None,
-            },
-        )
-    });
+    let result = checkout
+        .persist()
+        .map_err(Stop::Failed)
+        .and_then(|_| runtime.heartbeat("recipe attempt started"))
+        .and_then(|_| {
+            if settings.plan_mode {
+                runtime.gate("@project-plan", "Run the pinned recipe in this project")?;
+            }
+            runtime.node(
+                &snapshot.root,
+                "",
+                &Values::new(),
+                Scope {
+                    ceilings: &[],
+                    environment: None,
+                },
+            )
+        });
     let failure = |reason: Option<String>| {
         json!({
         "attempt_id": attempt,"instructions":[],"error":reason,"files_changed":"","failed_checks":[],

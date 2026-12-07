@@ -2,7 +2,7 @@
 
 ## Does creating a card start an agent?
 
-No. Creating or viewing a card does not start a run. Move eligible work to Ready. The dispatcher can then reserve it when capacity and dependencies allow.
+No. Creating or viewing a card does not start a run. Move eligible work to Ready, then select **Dispatch** to start work in the project, or **Run automatically** to target one card. The controller uses the card owner's agent when capacity, dependencies, and project policy allow it.
 
 ## Does a healthy controller mean worker runs are ready?
 

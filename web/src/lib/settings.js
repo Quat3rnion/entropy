@@ -55,7 +55,11 @@ export function runResult(r) {
   if (!r || typeof r !== 'object' || typeof r.ok !== 'boolean') return {known: false, ok: null, detail: '', target: '', at: null};
   return {known: true, ok: r.ok, detail: typeof r.detail === 'string' ? r.detail : '', target: typeof r.target === 'string' ? r.target : '', at: r.at ?? null};
 }
-export const runsSummary = runs => { const l = Array.isArray(runs) ? runs : []; return {n: l.length, ok: l.filter(r => r?.ok === true).length, failed: l.filter(r => r?.ok === false).length}; };
+export const waitingReason = r => r?.ok === false && typeof r.detail === 'string' && r.detail.startsWith('deferred: ') ? r.detail.slice('deferred: '.length) : null;
+export const runsSummary = runs => {
+  const l = Array.isArray(runs) ? runs : [];
+  return {n: l.length, ok: l.filter(r => r?.ok === true).length, failed: l.filter(r => r?.ok === false && waitingReason(r) === null).length, waiting: l.filter(r => waitingReason(r) !== null).length};
+};
 // A short warning, not a rule of the controller: it accepts any interval of one second or more.
 export const frequentWarning = f => (f.type === 'interval' && intervalSeconds(f) >= 1 && intervalSeconds(f) < 60 ? 'An interval under one minute runs this card very often.' : '');
 export function intervalText(seconds) {

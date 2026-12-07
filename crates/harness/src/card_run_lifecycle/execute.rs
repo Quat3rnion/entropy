@@ -8,6 +8,7 @@
 //! transition is the same one a worker via the CLI would take.
 
 use super::state::{Claimed, Projection, Run, Stage};
+use super::{CheckoutGuard, CHECKOUT_BUSY};
 use crate::agent::{AgentLoop, ProjectPolicy, RunOptions};
 use crate::board::plan::{Draft, State as PlanState};
 use crate::board::review::automation::Identity;
@@ -113,6 +114,8 @@ pub(crate) struct CardStream {
 #[derive(Default)]
 struct CardFrames {
     session: Option<Arc<str>>,
+    live_session: Option<String>,
+    stop_requested: bool,
     frames: VecDeque<Arc<str>>,
     first: usize,
     bytes: usize,
@@ -120,6 +123,18 @@ struct CardFrames {
 }
 
 impl CardStream {
+    fn bind_session(&self, id: &str) -> Result<bool, String> {
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        state.live_session = Some(id.into());
+        Ok(state.stop_requested)
+    }
+
+    pub(crate) fn request_stop(&self) -> Result<Option<String>, String> {
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        state.stop_requested = true;
+        Ok(state.live_session.clone())
+    }
+
     pub(crate) fn event(&self, event: ChatEvent) {
         let session = matches!(event, ChatEvent::SessionStarted { .. });
         self.push(event.sse_frame().into(), session, false);
@@ -263,6 +278,48 @@ fn policy_for(
     } else {
         ProjectPolicy::scripted()
     }
+}
+
+/// Resolve the configured first model the same way before and after dispatch.
+fn card_model_targets(
+    controller: &crate::controller::Controller,
+    card: &Card,
+    specialist: &crate::profiles::Profile,
+    agent: Option<&crate::agents::AgentDefinition>,
+    phase: Option<&PhaseTarget>,
+    policy: ProjectPolicy,
+) -> Result<Option<(crate::provider_config::ProviderConfig, Vec<ModelTarget>)>, String> {
+    if let Some(target) = phase {
+        return controller
+            .phase_targets(&card.project_id, target, policy.local_only)
+            .map(Some)
+            .ok_or_else(|| "The selected model phase has no usable provider.".into());
+    }
+    if let Some(target) = specialist.config.model.as_ref() {
+        return controller
+            .phase_targets(
+                &card.project_id,
+                target,
+                policy.local_only || policy.offline,
+            )
+            .map(Some)
+            .ok_or_else(|| "The owner profile has no usable model.".into());
+    }
+    if let Some(target) = agent.and_then(|a| a.explicit_default_model()) {
+        return controller
+            .phase_targets(
+                &card.project_id,
+                &target,
+                policy.local_only || policy.offline,
+            )
+            .map(Some)
+            .ok_or_else(|| "The agent's saved model is unavailable.".into());
+    }
+    Ok(controller.agent_provider(
+        &card.project_id,
+        &card.id,
+        agent.map_or("worker", |agent| agent.name.as_str()),
+    ))
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -959,6 +1016,115 @@ pub(crate) fn run_card_background(
     run_card_stream(controller, card_id, run, None, None, None, true, None)
 }
 
+#[derive(Clone, Copy)]
+enum StartSignal<'a> {
+    Autonomous(&'a std::cell::Cell<bool>),
+    Dispatch {
+        attempt: &'a str,
+        reserved: &'a dyn Fn(),
+        session: &'a std::cell::OnceCell<String>,
+        queue_head: Option<&'a str>,
+    },
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_MODEL_CONTEXT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static BEFORE_DISPATCH_RESERVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+pub(super) fn run_dispatched_card(
+    controller: &crate::controller::Controller,
+    card_id: &str,
+    attempt: &str,
+    expected_profile: Option<String>,
+    queue_head: Option<&str>,
+    reserved: &dyn Fn(),
+) -> Result<CardRunOutcome, String> {
+    let session = std::cell::OnceCell::new();
+    run_card_stream(
+        controller,
+        card_id,
+        &CardRunPolicy {
+            expected_profile,
+            ..Default::default()
+        },
+        None,
+        None,
+        None,
+        true,
+        Some(StartSignal::Dispatch {
+            attempt,
+            reserved,
+            session: &session,
+            queue_head,
+        }),
+    )
+}
+
+fn dispatched_error(
+    controller: &crate::controller::Controller,
+    card_id: &str,
+    attempt: &str,
+    session: Option<&str>,
+    error: String,
+) -> Result<CardRunOutcome, String> {
+    if !controller
+        .board
+        .attempts(card_id)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|open| open.id == attempt && open.finished_at.is_none())
+    {
+        return Err(error);
+    }
+    let reason = bounded(&error);
+    let evidence = RunEvidence {
+        attempt_id: attempt.into(),
+        error: Some(reason.clone()),
+        ..Default::default()
+    };
+    let detail = serde_json::to_string(&evidence).map_err(|e| e.to_string())?;
+    let card_state = controller
+        .board
+        .finish_dispatch_failure(attempt, &detail, &reason, session)
+        .map_err(|error| error.to_string())?;
+    super::reconcile(controller)?;
+    // Legacy assembly has no tracked projection. Close its worker via the
+    // legacy protocol after the board has accepted this exact handoff.
+    if let Some(worker) = controller
+        .lifecycle
+        .run_for_attempt(attempt)
+        .map_err(|e| e.to_string())?
+    {
+        if worker.terminal.is_none() {
+            controller
+                .lifecycle
+                .terminal(&worker.id, TerminalKind::Blocked)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(CardRunOutcome {
+        card_id: card_id.into(),
+        status: if session.is_some_and(|id| controller.sessions.is_stopped(id))
+            || matches!(
+                card_state,
+                CardStatus::Paused | CardStatus::Canceled | CardStatus::Ready
+            ) {
+            "stopped"
+        } else {
+            "failed"
+        }
+        .into(),
+        card_state,
+        steps: 0,
+        checks: json!({}),
+        error: Some(reason),
+        steps_summary: Vec::new(),
+        instructions: Vec::new(),
+    })
+}
+
 pub(super) fn run_card_autonomous(
     controller: &crate::controller::Controller,
     card_id: &str,
@@ -974,7 +1140,7 @@ pub(super) fn run_card_autonomous(
         Some(settings),
         None,
         true,
-        Some(claimed),
+        Some(StartSignal::Autonomous(claimed)),
     )
 }
 
@@ -1197,7 +1363,7 @@ fn run_card_stream(
     autonomous_settings: Option<&ProjectSettings>,
     rework: Option<&ReworkRun<'_>>,
     unattended: bool,
-    claimed: Option<&std::cell::Cell<bool>>,
+    signal: Option<StartSignal<'_>>,
 ) -> Result<CardRunOutcome, String> {
     if let Some(reason) = controller.platform.remote_worker_refusal() {
         return Err(reason.into());
@@ -1207,35 +1373,71 @@ fn run_card_stream(
         .then(|| controller.phone_runs.start())
         .transpose()?;
     let stream = controller.card_streams.start(card_id);
+    let dispatched = matches!(signal, Some(StartSignal::Dispatch { .. }));
+    if dispatched && stream.is_none() {
+        let card = controller
+            .board
+            .card(card_id)
+            .map_err(|error| error.to_string())?;
+        return Ok(CardRunOutcome {
+            status: "waiting_for_admission".into(),
+            error: Some("a run is already starting for this card".into()),
+            ..waiting_for_model(&card)
+        });
+    }
     if (queued.is_some() || autonomous_settings.is_some()) && stream.is_none() {
         let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
         return Ok(waiting_for_model(&card));
     }
-    let result = if autonomous_settings.is_none()
-        && queued.is_none()
-        && controller
-            .board
-            .card(card_id)
-            .is_ok_and(|card| card.recipe.is_some())
-    {
-        crate::recipes::run(
-            controller,
-            card_id,
-            stream.as_ref().map(|scope| &scope.stream),
-        )
+    let execute = || {
+        if !dispatched
+            && autonomous_settings.is_none()
+            && queued.is_none()
+            && controller
+                .board
+                .card(card_id)
+                .is_ok_and(|card| card.recipe.is_some())
+        {
+            crate::recipes::run(
+                controller,
+                card_id,
+                stream.as_ref().map(|scope| &scope.stream),
+            )
+        } else {
+            run_card_inner(
+                controller,
+                card_id,
+                run,
+                stream.as_ref().map(|scope| &scope.stream),
+                None,
+                queued,
+                autonomous_settings,
+                rework,
+                unattended,
+                signal,
+            )
+        }
+    };
+    let result = if dispatched {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute))
+            .unwrap_or_else(|_| Err("The admitted card worker panicked.".into()))
     } else {
-        run_card_inner(
+        execute()
+    };
+    let result = match (result, signal) {
+        (
+            Err(error),
+            Some(StartSignal::Dispatch {
+                attempt, session, ..
+            }),
+        ) => dispatched_error(
             controller,
             card_id,
-            run,
-            stream.as_ref().map(|scope| &scope.stream),
-            None,
-            queued,
-            autonomous_settings,
-            rework,
-            unattended,
-            claimed,
-        )
+            attempt,
+            session.get().map(String::as_str),
+            error,
+        ),
+        (result, _) => result,
     };
     let reconcile = super::reconcile(controller);
     let result = result.and_then(|outcome| reconcile.map(|()| outcome));
@@ -1285,9 +1487,20 @@ fn run_card_inner(
     autonomous_settings: Option<&ProjectSettings>,
     rework: Option<&ReworkRun<'_>>,
     unattended: bool,
-    claimed: Option<&std::cell::Cell<bool>>,
+    signal: Option<StartSignal<'_>>,
 ) -> Result<CardRunOutcome, String> {
     let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
+    if matches!(signal, Some(StartSignal::Dispatch { .. })) && card.status != CardStatus::Ready {
+        if card.status == CardStatus::Running {
+            return Ok(CardRunOutcome {
+                status: "waiting_for_admission".into(),
+                card_state: card.status,
+                error: Some("already running".into()),
+                ..waiting_for_model(&card)
+            });
+        }
+        return Err(format!("not ready: {:?}", card.status));
+    }
     if run
         .expected_profile
         .as_ref()
@@ -1313,6 +1526,14 @@ fn run_card_inner(
             .best_of_active(card_id)
             .map_err(|e| e.to_string())?
     {
+        if matches!(signal, Some(StartSignal::Dispatch { .. })) {
+            return Ok(CardRunOutcome {
+                status: "waiting_for_admission".into(),
+                card_state: card.status,
+                error: Some("This card has an active best-of batch.".into()),
+                ..waiting_for_model(&card)
+            });
+        }
         return Err("This card has an active best-of batch.".into());
     }
     if card.status == CardStatus::PlanReady {
@@ -1579,6 +1800,80 @@ fn run_card_inner(
     } else {
         directory
     };
+    let checkout = if opens_child_checkout
+        || split_base.is_some()
+        || (wants_worktree && autonomous_settings.is_some())
+    {
+        // These branches open an isolated checkout after claiming the attempt.
+        None
+    } else {
+        let waiting = |reason: String| CardRunOutcome {
+            status: "waiting_for_checkout".into(),
+            error: Some(reason),
+            ..waiting_for_model(&card)
+        };
+        let Some(mut checkout) = CheckoutGuard::claim(&directory)? else {
+            return Ok(waiting(CHECKOUT_BUSY.into()));
+        };
+        if !wants_worktree && !comparing && rework.is_none() {
+            if let Some(reason) = checkout.check_owner(&controller.dir, card_id)? {
+                return Ok(waiting(reason));
+            }
+        }
+        Some(checkout)
+    };
+
+    let mut policy = policy_for(controller, &card, run);
+    policy.offline |= run.offline || settings.offline;
+    policy.local_only |= settings.local_only;
+    settings.offline |= policy.offline;
+    settings.local_only |= policy.local_only;
+    specialist.restrict_sandbox(&mut settings);
+    let mut dispatch_provider = None;
+    if let Some(StartSignal::Dispatch { queue_head, .. }) = signal.filter(|_| !assembling) {
+        let phase = phases.map(|(planner, editor)| {
+            if planning || card.plan.is_none() {
+                planner
+            } else {
+                editor
+            }
+        });
+        if phase.is_some() && policy.offline {
+            return Err("Model phases are not available with inference offline.".into());
+        }
+        if !policy.offline {
+            if let Some((provider, remaining)) =
+                card_model_targets(controller, &card, &specialist, agent, phase, policy)?
+            {
+                if policy.local_only && provider.kind != crate::provider_config::ProviderKind::Local
+                {
+                    return Err("Project policy does not permit a hosted model.".into());
+                }
+                controller.prune_stale_queue_head(&provider.id)?;
+                if controller
+                    .queue
+                    .head(&provider.id)?
+                    .is_some_and(|item| Some(item.id.as_str()) != queue_head)
+                {
+                    return Ok(CardRunOutcome {
+                        error: Some(format!("Waiting for the {} provider queue.", provider.name)),
+                        ..waiting_for_model(&card)
+                    });
+                }
+                let permit = match controller.gate.try_acquire_owned(&provider.id) {
+                    Ok(permit) => permit,
+                    Err(error @ crate::concurrency::GateError::Busy { .. }) => {
+                        return Ok(CardRunOutcome {
+                            error: Some(format!("Waiting for provider capacity: {error}")),
+                            ..waiting_for_model(&card)
+                        });
+                    }
+                    Err(error) => return Err(error.to_string()),
+                };
+                dispatch_provider = Some((provider, remaining, permit));
+            }
+        }
+    }
 
     // Resolve specialist services before reserving capacity. Failure to open
     // a private store must not strand a worker before a session exists.
@@ -1723,7 +2018,10 @@ fn run_card_inner(
                     settings,
                     &binding,
                     continuation,
-                    claimed,
+                    match signal {
+                        Some(StartSignal::Autonomous(claimed)) => Some(claimed),
+                        _ => None,
+                    },
                     split_base.as_ref(),
                 )?
             };
@@ -1769,6 +2067,70 @@ fn run_card_inner(
         attempt_id = Some(attempt);
         controller.queue.remove(&queued.handoff.queue_id)?;
         None
+    } else if let Some(StartSignal::Dispatch {
+        attempt,
+        reserved,
+        queue_head,
+        ..
+    }) = signal
+    {
+        #[cfg(test)]
+        BEFORE_DISPATCH_RESERVATION.with(|hook| {
+            if let Some(before) = hook.take() {
+                before();
+            }
+        });
+        // An operator can cancel the legacy queue row during preflight. Take
+        // the row as the claim (one DELETE), so a cancel cannot slip between
+        // a check and the reservation; put it back if the card is not
+        // reserved.
+        let taken =
+            match queue_head.filter(|_| !assembling) {
+                Some(row) => Some(controller.queue.take(row)?.ok_or(
+                    "The queued card item was cancelled before the run started.".to_string(),
+                )?),
+                None => None,
+            };
+        let restore = |taken: &Option<crate::provider_queue::QueuedItem>| {
+            if let Some(item) = taken {
+                let _ = controller.queue.restore(item);
+            }
+        };
+        let claimed = if assembling {
+            controller.reserve_assembly_card(&card.project_id, card_id, attempt)
+        } else {
+            controller.reserve_agent_card(&card.project_id, card_id, attempt, None, true)
+        };
+        let claimed = match claimed {
+            Ok(true) => true,
+            Ok(false) => {
+                restore(&taken);
+                false
+            }
+            Err(error) => {
+                restore(&taken);
+                return Err(error);
+            }
+        };
+        if claimed {
+            attempt_id = Some(attempt.to_owned());
+            reserved();
+        } else {
+            let current = controller
+                .board
+                .card(card_id)
+                .map_err(|error| error.to_string())?;
+            if matches!(current.status, CardStatus::Ready | CardStatus::Running) {
+                return Ok(CardRunOutcome {
+                    status: "waiting_for_admission".into(),
+                    error: Some(
+                        "Card admission changed; waiting for a work slot or an active run.".into(),
+                    ),
+                    ..waiting_for_model(&current)
+                });
+            }
+        }
+        (!claimed).then(|| "no longer eligible".to_string())
     } else {
         let current = controller.board.card(card_id).map_err(|e| e.to_string())?;
         if current.status != CardStatus::Ready {
@@ -1792,8 +2154,7 @@ fn run_card_inner(
             }
             (!claimed).then(|| "capacity full or card not eligible".to_string())
         } else {
-            let (tick, claimed) =
-                controller.tick_for(&card.project_id, Some(card_id), unattended)?;
+            let (tick, claimed) = controller.tick_for(&card.project_id, card_id, unattended)?;
             attempt_id = claimed;
             (!tick.reserved.iter().any(|id| id == card_id)).then(|| {
                 tick.waiting
@@ -1844,8 +2205,31 @@ fn run_card_inner(
             None,
         ),
     };
+    if let Some(checkout) = &checkout {
+        if let Err(error) = checkout.persist() {
+            return before_model_failure(controller, &card, &worker, &error);
+        }
+    }
     if assembling {
-        return assemble_children(controller, &card, &worker, directory);
+        let session_id = std::cell::OnceCell::new();
+        return assemble_children(
+            controller,
+            &card,
+            &worker,
+            directory,
+            stream,
+            &session_id,
+            checkout.as_ref(),
+        )
+        .or_else(|error| {
+            dispatched_error(
+                controller,
+                card_id,
+                &worker.attempt_id,
+                session_id.get().map(String::as_str),
+                error,
+            )
+        });
     }
     let lifecycle = (!comparing).then(|| Run::new(&controller.board, &worker.attempt_id));
     let begin = |stage| -> Result<Option<Claimed<'_>>, String> {
@@ -1970,6 +2354,12 @@ fn run_card_inner(
         Err(err) => return before_model_failure(controller, &card, &worker, &err),
     };
     let workspace = Arc::new(crate::workspace::Workspace::new(directory.clone()));
+    if let Some(fence) = checkout
+        .as_ref()
+        .and_then(|guard| guard.edit_fence(&directory))
+    {
+        workspace.set_edit_fence(fence);
+    }
     let journal = Arc::new(crate::journal::Journal::open_in_memory().unwrap());
     if let Some(checkout) = &paused_checkout {
         if let Err(err) = workspace.restore_attribution(&checkout.deltas) {
@@ -1981,12 +2371,6 @@ fn run_card_inner(
             );
         }
     }
-    let mut policy = policy_for(controller, &card, run);
-    policy.offline |= run.offline || settings.offline;
-    policy.local_only |= settings.local_only;
-    settings.offline |= policy.offline;
-    settings.local_only |= policy.local_only;
-    specialist.restrict_sandbox(&mut settings);
     // Do not replace an operator's saved policy.
     if assignment.is_none()
         && (!specialist.specialist() || specialist.config.agent.is_none())
@@ -2039,6 +2423,25 @@ fn run_card_inner(
             .create_card_profile(&agent_name, &card)
             .map_err(|err| err.to_string())?
     };
+    if let Some(StartSignal::Dispatch {
+        session: admitted_session,
+        ..
+    }) = signal
+    {
+        let _ = admitted_session.set(session.id.clone());
+    }
+    if let Err(error) = bind_run_session(controller, &card, &session.id, stream) {
+        if comparing {
+            return Err(error);
+        }
+        return dispatched_error(
+            controller,
+            card_id,
+            &worker.attempt_id,
+            Some(&session.id),
+            error,
+        );
+    }
     if autonomous_binding.is_some()
         && !controller
             .board
@@ -2182,6 +2585,7 @@ fn run_card_inner(
             .transpose()?;
         let mut policy = policy;
         let was_queued = queued.is_some();
+        let was_admitted = dispatch_provider.is_some();
         let provider = if let Some(queued) = queued.take() {
             let target = PhaseTarget::Direct {
                 provider_id: queued.handoff.model.provider_id,
@@ -2202,52 +2606,19 @@ fn run_card_inner(
                 }
             }
             Some((provider, queued.handoff.fallbacks, Some(queued.permit)))
-        } else if let Some(target) = phase
-            .and_then(|phase| phase.target)
-            .filter(|_| run.router_builder.is_none())
-        {
-            Some(
-                controller
-                    .phase_targets(&card.project_id, target, policy.local_only)
-                    .map(|(provider, remaining)| (provider, remaining, None))
-                    .ok_or_else(|| {
-                        "The selected model phase has no usable provider.".to_string()
-                    })?,
-            )
+        } else if let Some((provider, remaining, permit)) = dispatch_provider.take() {
+            Some((provider, remaining, Some(permit)))
         } else {
-            if let Some(target) = specialist.config.model.as_ref() {
-                Some(
-                    controller
-                        .phase_targets(
-                            &card.project_id,
-                            target,
-                            policy.local_only || policy.offline,
-                        )
-                        .map(|(provider, remaining)| (provider, remaining, None))
-                        .ok_or_else(|| "The owner profile has no usable model.".to_string())?,
-                )
-            } else {
-                match provider.take() {
-                    Some(routed) => Some((routed.provider, routed.remaining, Some(routed.permit))),
-                    None if agent.and_then(|a| a.explicit_default_model()).is_some() => {
-                        let target = agent.and_then(|a| a.explicit_default_model()).unwrap();
-                        Some(
-                            controller
-                                .phase_targets(
-                                    &card.project_id,
-                                    &target,
-                                    policy.local_only || policy.offline,
-                                )
-                                .map(|(provider, remaining)| (provider, remaining, None))
-                                .ok_or_else(|| {
-                                    "The agent's saved model is unavailable.".to_string()
-                                })?,
-                        )
-                    }
-                    None => controller
-                        .agent_provider(&card.project_id, &card.id, &agent_name)
-                        .map(|(provider, remaining)| (provider, remaining, None)),
-                }
+            let target = phase
+                .and_then(|phase| phase.target)
+                .filter(|_| run.router_builder.is_none());
+            match provider
+                .take()
+                .filter(|_| target.is_none() && specialist.config.model.is_none())
+            {
+                Some(routed) => Some((routed.provider, routed.remaining, Some(routed.permit))),
+                None => card_model_targets(controller, &card, &specialist, agent, target, policy)?
+                    .map(|(provider, remaining)| (provider, remaining, None)),
             }
         };
         if phase.is_some() && policy.offline && run.router_builder.is_none() {
@@ -2380,6 +2751,11 @@ fn run_card_inner(
                                 .into());
                         }
                         secret
+                    } else if was_admitted {
+                        controller
+                            .providers
+                            .resolve_admitted_secret(&provider)
+                            .map_err(|error| error.to_string())?
                     } else {
                         controller
                             .providers
@@ -2414,12 +2790,22 @@ fn run_card_inner(
                             scope_id: card.id.clone(),
                         })
                         .with_cancellation(cancellation.clone());
+                    if was_admitted {
+                        adapter =
+                            adapter.with_admitted_provider_check(controller.providers.clone());
+                    }
                     if rework.is_some() || (assignment.is_some() && phase.is_none()) {
                         adapter = adapter.without_transport_retries();
                     }
                     if let Some(stream) = stream.cloned() {
                         adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
                     }
+                    #[cfg(test)]
+                    BEFORE_MODEL_CONTEXT.with(|hook| {
+                        if let Some(disable) = hook.take() {
+                            disable();
+                        }
+                    });
                     AgentLoop::new(
                         crate::agent::InferenceRouter::new(vec![Box::new(adapter)]),
                         ToolRegistry::for_platform(controller.platform),
@@ -2778,6 +3164,21 @@ fn run_card_inner(
             return Ok(waiting_for_model(&card));
         }
     };
+    if !comparing
+        && cancellation.stopped()
+        && controller
+            .board
+            .card(card_id)
+            .is_ok_and(|current| current.status == CardStatus::Blocked)
+    {
+        return dispatched_error(
+            controller,
+            card_id,
+            &worker.attempt_id,
+            Some(&session.id),
+            "The operator blocked the card run.".into(),
+        );
+    }
     // Errors before model dispatch do not pass through the agent's handoff.
     if steps.is_err()
         && docker_handoff
@@ -3120,6 +3521,7 @@ fn run_card_inner(
                 &sandbox,
                 &rework.snapshot.base_revision,
                 &rework.snapshot.candidate_revision,
+                Some(&cancellation),
             )
         } else if controller.on_phone() {
             crate::verifier::seal_without_checks(
@@ -3139,6 +3541,7 @@ fn run_card_inner(
                 true,
                 base,
                 git_mode,
+                Some(&cancellation),
             )
         } else {
             crate::verifier::verify_with_evidence(
@@ -3148,9 +3551,15 @@ fn run_card_inner(
                 sandbox.settings.verification_command(),
                 &sandbox,
                 true,
+                Some(&cancellation),
             )
         }
     };
+    let check_baseline = checkout
+        .as_ref()
+        .map(CheckoutGuard::begin_checks)
+        .transpose()?
+        .flatten();
     let verification = if let Some(run) = &lifecycle {
         run.prepare(Stage::Verify)
             .map_err(|error| error.to_string())?;
@@ -3159,6 +3568,29 @@ fn run_card_inner(
     } else {
         verify("")
     };
+    if let Some(baseline) = check_baseline {
+        baseline.finish()?;
+    }
+    if cancellation.stopped() {
+        let reason = "The operator stopped the card run during verification.";
+        if !comparing
+            && controller
+                .board
+                .card(card_id)
+                .is_ok_and(|current| current.status == CardStatus::Blocked)
+        {
+            return dispatched_error(
+                controller,
+                card_id,
+                &worker.attempt_id,
+                Some(&session.id),
+                reason.into(),
+            );
+        }
+        if matches!(signal, Some(StartSignal::Dispatch { .. })) {
+            return Err(reason.into());
+        }
+    }
     if docker_handoff {
         let passed = verification
             .as_ref()
@@ -3367,11 +3799,41 @@ fn waiting_for_integration(
     })
 }
 
+fn bind_run_session(
+    controller: &crate::controller::Controller,
+    card: &Card,
+    session: &str,
+    stream: Option<&Arc<CardStream>>,
+) -> Result<(), String> {
+    let stop_requested = stream
+        .map(|stream| stream.bind_session(session))
+        .transpose()?
+        .unwrap_or(false);
+    if stop_requested
+        || controller
+            .board
+            .card(&card.id)
+            .map_err(|error| error.to_string())?
+            .status
+            != CardStatus::Running
+    {
+        controller
+            .sessions
+            .stop(session, Some(&card.project_id))
+            .map_err(|error| error.to_string())?;
+        return Err("The operator stopped the card run.".into());
+    }
+    Ok(())
+}
+
 fn assemble_children(
     controller: &crate::controller::Controller,
     card: &Card,
     worker: &crate::lifecycle::WorkerRun,
     directory: PathBuf,
+    stream: Option<&Arc<CardStream>>,
+    session_id: &std::cell::OnceCell<String>,
+    checkout: Option<&CheckoutGuard>,
 ) -> Result<CardRunOutcome, String> {
     use crate::lifecycle::TerminalKind;
     let repo = crate::fixture::DisposableRepo::wrap(directory.clone());
@@ -3414,27 +3876,31 @@ fn assemble_children(
         .sessions
         .create("assembler", &card.project_id, &card.title)
         .map_err(|e| e.to_string())?;
+    let _ = session_id.set(session.id.clone());
     controller
         .sessions
         .link_card(&card.id, &session.id)
         .map_err(|e| e.to_string())?;
+    bind_run_session(controller, card, &session.id, stream)?;
+    let cancellation = crate::subagents::Cancellation::new(&controller.sessions, &session.id);
     controller
         .sessions
         .append(&session.id, "assistant", &summary)
         .map_err(|e| e.to_string())?;
-    controller
-        .sessions
-        .set_status(&session.id, crate::sessions::SessionStatus::Completed)
-        .map_err(|e| e.to_string())?;
     if deltas.is_empty() {
+        let card_state = finish_run(&controller.board, &evidence)?;
         controller
             .lifecycle
             .terminal(&worker.id, TerminalKind::Review)
             .map_err(|e| e.to_string())?;
+        controller
+            .sessions
+            .set_status(&session.id, SessionStatus::Completed)
+            .map_err(|e| e.to_string())?;
         return Ok(CardRunOutcome {
             card_id: card.id.clone(),
             status: "review".into(),
-            card_state: finish_run(&controller.board, &evidence)?,
+            card_state,
             steps: 0,
             checks: json!({"regression":"not_run"}),
             error: None,
@@ -3442,6 +3908,12 @@ fn assemble_children(
             instructions: Vec::new(),
         });
     }
+    // Same finish path as an ordinary run: a report the check leaves in the
+    // shared tree is not unpublished work of this card.
+    let check_baseline = checkout
+        .map(CheckoutGuard::begin_checks)
+        .transpose()?
+        .flatten();
     let verification = if controller.on_phone() {
         crate::verifier::seal_without_checks(
             &repo,
@@ -3460,8 +3932,15 @@ fn assemble_children(
             true,
             &base,
             crate::verifier::GitMode::Standard,
+            Some(&cancellation),
         )
     };
+    if let Some(baseline) = check_baseline {
+        baseline.finish()?;
+    }
+    if cancellation.stopped() {
+        return Err("The operator stopped the card run during assembly verification.".into());
+    }
     let terminal = if verification.as_ref().is_ok_and(|(check, _, _)| {
         controller.on_phone() || check.candidate == crate::verifier::CheckOutcome::Passed
     }) {
@@ -3469,11 +3948,7 @@ fn assemble_children(
     } else {
         TerminalKind::Blocked
     };
-    controller
-        .lifecycle
-        .terminal(&worker.id, terminal)
-        .map_err(|e| e.to_string())?;
-    verified_outcome(
+    let outcome = verified_outcome(
         controller,
         card,
         &session.id,
@@ -3482,7 +3957,16 @@ fn assemble_children(
         &sandbox,
         verification,
         false,
-    )
+    )?;
+    controller
+        .lifecycle
+        .terminal(&worker.id, terminal)
+        .map_err(|e| e.to_string())?;
+    controller
+        .sessions
+        .set_status(&session.id, SessionStatus::Completed)
+        .map_err(|e| e.to_string())?;
+    Ok(outcome)
 }
 #[cfg(test)]
 mod restart_tests {
@@ -3490,6 +3974,144 @@ mod restart_tests {
     use crate::controller::Controller;
     use crate::fixture::DisposableRepo;
     use serde_json::json;
+
+    #[test]
+    fn a_queue_row_removed_during_preflight_does_not_start_a_card() {
+        let repo = DisposableRepo::new("dispatch-queue-cancel");
+        let c = Arc::new(
+            Controller::open_fixture(&Controller::scratch("dispatch-queue-cancel"), 1).unwrap(),
+        );
+        let project = c.board.create_project("Queue cancellation").unwrap();
+        crate::git_projects::locate(&c.board, &project.id, repo.root.to_str().unwrap()).unwrap();
+        let card = c.board.create_card(&project.id, "run", "", 0, &[]).unwrap();
+        c.board.ready(&card.id).unwrap();
+        let item = c
+            .queue
+            .enqueue("provider", "card", &card.id, &project.id)
+            .unwrap();
+        let duplicate = c.clone();
+        let id = item.id.clone();
+        BEFORE_DISPATCH_RESERVATION.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                assert!(duplicate.queue.remove(&id).unwrap());
+            })))
+        });
+        let result = run_dispatched_card(
+            &c,
+            &card.id,
+            "attempt-canceled-queue",
+            None,
+            Some(&item.id),
+            &|| {},
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert!(c.board.attempts(&card.id).unwrap().is_empty());
+        assert_eq!(c.board.card(&card.id).unwrap().status, CardStatus::Ready);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn dispatch_unwind_closes_the_attempt_without_replaying_work() {
+        let repo = DisposableRepo::new("dispatch-panic");
+        let c = Controller::open_fixture(&Controller::scratch("dispatch-panic"), 1).unwrap();
+        let project = c.board.create_project("Dispatch panic").unwrap();
+        crate::git_projects::locate(&c.board, &project.id, repo.root.to_str().unwrap()).unwrap();
+        let card = c.board.create_card(&project.id, "run", "", 0, &[]).unwrap();
+        c.board.ready(&card.id).unwrap();
+        let outcome = run_dispatched_card(&c, &card.id, "attempt-panicked", None, None, &|| {
+            panic!("fixture worker panic after claim");
+        })
+        .unwrap();
+        assert_eq!(outcome.status, "failed", "{outcome:?}");
+        assert!(c.board.attempts(&card.id).unwrap()[0].finished_at.is_some());
+        assert_eq!(
+            c.lifecycle
+                .run_for_attempt("attempt-panicked")
+                .unwrap()
+                .unwrap()
+                .terminal,
+            Some(TerminalKind::Blocked)
+        );
+    }
+
+    #[test]
+    fn dispatch_refuses_a_provider_disabled_after_admission() {
+        refuses_disabled_provider(false);
+    }
+
+    #[test]
+    fn dispatch_refuses_a_provider_disabled_during_context_setup() {
+        refuses_disabled_provider(true);
+    }
+
+    fn refuses_disabled_provider(late: bool) {
+        use crate::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let repo = DisposableRepo::new("dispatch-provider-snapshot");
+        let c = Controller::open_fixture(&Controller::scratch("dispatch-provider-snapshot"), 1)
+            .unwrap();
+        let project = c.board.create_project("Dispatch snapshot").unwrap();
+        crate::git_projects::locate(&c.board, &project.id, repo.root.to_str().unwrap()).unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let provider = c
+            .providers
+            .create_with_protocol(
+                "local",
+                ProviderKind::Local,
+                "fixture",
+                Some(&format!("http://{}", server.server_addr())),
+                AuthSource::None,
+                ProviderProtocol::OpenAI,
+            )
+            .unwrap();
+        let requested = AtomicBool::new(false);
+        let card = c.board.create_card(&project.id, "run", "", 0, &[]).unwrap();
+        c.board.ready(&card.id).unwrap();
+        let outcome = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                if let Some(request) = server.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    requested.store(true, Ordering::Release);
+                    request
+                        .respond(tiny_http::Response::from_string(
+                            r#"{"choices":[{"message":{"content":"fixture"}}]}"#,
+                        ))
+                        .unwrap();
+                }
+            });
+            run_dispatched_card(
+                &c,
+                &card.id,
+                "attempt-provider-snapshot",
+                None,
+                None,
+                &|| {
+                    let mut edited = provider.clone();
+                    edited.enabled = false;
+                    let providers = c.providers.clone();
+                    let disable = move || providers.upsert(&edited).map(|_| ()).unwrap();
+                    if late {
+                        BEFORE_MODEL_CONTEXT.with(|hook| hook.replace(Some(Box::new(disable))));
+                    } else {
+                        disable();
+                    }
+                },
+            )
+            .unwrap()
+        });
+        assert!(
+            !requested.load(Ordering::Acquire),
+            "sent to the disabled provider: {outcome:?}"
+        );
+        assert_eq!(outcome.status, "failed", "{outcome:?}");
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("provider changed or was disabled"),
+            "{outcome:?}"
+        );
+    }
 
     #[test]
     fn autonomous_worker_does_not_retry_or_fall_back_after_a_provider_failure() {
