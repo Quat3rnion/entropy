@@ -34,7 +34,7 @@ Entropy pre-releases have five distribution formats:
 - Android APK for a local controller or a connection to a remote controller.
 
 See [INSTALL.md](INSTALL.md) for verification, installation, and first sign-in.
-The [v0.2.2 release notes](docs/release-notes/v0.2.2.md) list the limits of this
+The [v0.3.0 release notes](docs/release-notes/v0.3.0.md) list the limits of this
 pre-release. In particular, the [M8.4 release gate](docs/evidence/M8.4-release.md)
 is still open: a live Discord bot has not driven the two-agent feature on the
 installed candidate.
