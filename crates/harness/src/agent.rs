@@ -9,7 +9,7 @@ use crate::effect::{effect_key, EffectLedger, EffectStatus};
 use crate::lifecycle::{Lifecycle, TerminalKind};
 use crate::model_routing::{ModelRouteStore, ModelTarget};
 use crate::provider_config::{AuthStatus, ProviderKind, ProviderStore};
-use crate::run_context::{RunContext, RunIdentity};
+use crate::run_context::{RunContext, RunIdentity, RunKind};
 use crate::run_wiring::RunWiring;
 use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
 use crate::subagents::{SubagentRun, Tasks};
@@ -18,6 +18,10 @@ use crate::tool_permissions::PermissionStore;
 use crate::tools::{authorize, Authorization, ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord, UsageSample};
+
+/// The short form of the Entropy guide for card workers and subagents. Chat
+/// carries the full guide through its own prompt sections instead.
+const WORKER_ENTROPY_RULE: &str = "\n\nEntropy's own state and configuration: use the Entropy tools in your schemas (board_inspect, agents_list, settings_show, schedule, resource_status and the like). Do not read Entropy's source, curl the controller API, or run entropy-cli to learn about or change Entropy. If no tool covers a task, say so and stop.";
 use chrono::Utc;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -590,6 +594,103 @@ fn exact_child_approval_releases_its_only_model_slot() {
     assert!(gate.try_acquire("local").is_ok());
 }
 
+#[cfg(test)]
+#[test]
+fn worker_prompts_carry_the_entropy_rule_and_chat_prompts_do_not_duplicate_it() {
+    use crate::board::Board;
+    use crate::fixture::DisposableRepo;
+    use crate::journal::Journal;
+    use crate::tools::ToolServices;
+    use crate::workspace::Workspace;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<ModelMessage>>>);
+
+    impl ModelAdapter for Capture {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            self.0.lock().unwrap().extend_from_slice(messages);
+            Ok(ModelResponse::Text("done".to_string()))
+        }
+    }
+
+    fn system_of(capture: &Capture) -> String {
+        capture
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|message| match message {
+                ModelMessage::System(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn run_with(kind: crate::run_context::RunKind) -> String {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let loop_ = AgentLoop::new(
+            InferenceRouter::new(vec![Box::new(Capture(seen.clone()))]),
+            ToolRegistry::builtins(),
+        );
+        let repo = DisposableRepo::new("agent-entropy-rule");
+        let ctx = ToolContext {
+            root: repo.root.clone(),
+            workspace: Arc::new(Workspace::new(repo.root.clone())),
+            card_id: "card-1".to_string(),
+            owner: "worker".to_string(),
+            services: ToolServices::default(),
+            board: Some(Arc::new(Board::open_in_memory().unwrap())),
+            journal: Some(Arc::new(Journal::open_in_memory().unwrap())),
+        };
+        let identity = RunIdentity::new(
+            crate::platform::PlatformCapabilities::default(),
+            "project",
+            "worker",
+            None,
+            "card-1",
+        );
+        let context = match kind {
+            crate::run_context::RunKind::Chat => RunContext::chat(identity, None, false, &[], &[]),
+            _ => RunContext::card(identity, None, false, &[], &[]),
+        };
+        loop_
+            .run_with_instructions(
+                "Inspect the project",
+                ProjectPolicy::scripted(),
+                &ctx,
+                &context,
+                RunOptions::default(),
+                None,
+            )
+            .expect("the scripted run finishes");
+        system_of(&Capture(seen))
+    }
+
+    let card = run_with(crate::run_context::RunKind::Card);
+    assert!(
+        card.contains(
+            "Entropy's own state and configuration: use the Entropy tools in your schemas"
+        ),
+        "card worker prompt lacks the entropy rule: {card}"
+    );
+    assert!(
+        card.contains("say so and stop"),
+        "card worker prompt lacks the stop rule"
+    );
+    // Chat prompts carry the full guide through their own prompt sections,
+    // not the worker rule, so the rule is not duplicated there.
+    let chat = run_with(crate::run_context::RunKind::Chat);
+    assert!(
+        !chat.contains("use the Entropy tools in your schemas"),
+        "chat prompt duplicates the worker rule"
+    );
+}
+
 // Model text is a preview. Live observers need the exact text to parse and
 // format tool results before applying their own display rules.
 fn tool_feedback(
@@ -1110,6 +1211,11 @@ impl AgentLoop {
                 system.push_str(
             "\n\nTools: read returns up to 2000 numbered lines. For long lines or saved grep output, use byte_offset/max_bytes and follow the continuation offset. grep saves all matching lines and returns a bounded preview with totals and the saved path. Use a narrow glob for a faster search. symbol_navigation finds definitions. attributed_edit prefers old_string/new_string exact replacement: old_string must match exactly once unless replace_all is true; it returns a bounded diff, and on failure tells you why (not found, or ambiguous with the first match location) so you can retry with more context. managed_shell is confined: only allowed paths are applied; it reports exit status, applied and denied paths, stderr and truncation. Check your work: run tests or diagnostics after edits, and verify the diff the edit returns matches your intent.",
         );
+            }
+            // Card workers and subagents get the short form; chat carries the
+            // full guide through its own prompt sections.
+            if context.kind() != RunKind::Chat {
+                system.push_str(WORKER_ENTROPY_RULE);
             }
             if ctx.services.schedules.is_some() {
                 system.push_str(

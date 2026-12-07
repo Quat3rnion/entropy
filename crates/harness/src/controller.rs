@@ -60,6 +60,32 @@ Charts: BarChart, LineChart, Series.
 Input: Choice, Input, DateInput, Slider, Button. Button actions arrive as the next user message.
 Never ask for a secret in chat. Use secret_request; refer to the returned name, not the value.
 Use notify when you are blocked on the operator or when long work is done."#;
+
+/// Heading of the built-in Entropy guide. The built-in orchestrator prompt
+/// carries it; a saved definition that overrides the repo prompt does not,
+/// so the controller adds the guide as a chat section whenever the marker is
+/// missing. It always applies; nobody has to reset a definition to get it.
+const ENTROPY_GUIDE_MARK: &str = "## Entropy map";
+const ENTROPY_GUIDE: &str = r#"## Entropy map
+
+Entropy's own state and configuration: use these tools. Do not read Entropy's source, curl the controller API, or run entropy-cli to learn about or change Entropy. If no tool covers a task, say so and stop.
+
+- Cards and the board: `board_inspect` lists and reads cards; `card_transcript_read` reads a card's recorded run. `board_create_card`, `board_update_card`, `board_comment`, `board_link`, `board_move_card`, `board_ready_card` and `board_archive_card` change them; `delegate` splits a card into children.
+- Agents: `agents_list` and `agent_show` inspect definitions; `agent_create`, `agent_edit` and `agent_delete` propose changes, each with one exact approval.
+- Profiles: `profiles_list` and `profile_show` inspect profiles; the operator changes them in the panel.
+- Providers and models: `providers_list` and `provider_models_list` list providers and model ids; `provider_test` probes one endpoint.
+- Skills: `skills_list` and `skill_view` read skills; `skill_manage` proposes skills for operator trust.
+- Settings: `settings_show` reads project settings; only the operator changes them, in the panel.
+- Permissions and approvals: `permissions_show` reads an agent's policy and pending approvals; the signed-in operator grants them in the panel.
+- Resources: `resource_status` lists capacities and tickets; `resource_acquire`, `resource_wait`, `resource_release` and `resource_run` hold them.
+- Schedules: `schedule` creates, lists, enables, disables or deletes recurring card or prompt work.
+- Recipes: `recipes_list` lists recipes; the operator starts one with /recipe.
+- Runbooks: `runbook` lists trusted hosts and dry-runs an allowed recipe.
+- Usage: `usage_show` reads project spend against its limits.
+- Memory: classic mode recalls with `memory_search` and saves with `memory`; `dream` previews consolidation. Event-log mode uses the read-only `event_memory_*` tools.
+- MCP and plugins: `mcp` lists and calls trusted MCP tools; `plugin_settings` reads plugin settings; plugin tools are named `plugin_*`.
+- Web: `web_fetch` reads one known URL. For discovery, `web_search` uses the web-search plugin; `web_lookup` and `provider_web_search` use a provider with native grounded search, the latter naming one provider. `browser` drives a headless page.
+"#;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3309,8 +3335,16 @@ impl Controller {
                     } else {
                         "Use the memory tool for durable preferences, corrections and lessons;"
                     };
+                    // Saved orchestrator definitions override the repo prompt,
+                    // so the controller adds the guide unless the agent's own
+                    // prompt already carries it.
+                    let guide = if agent.system_prompt.contains(ENTROPY_GUIDE_MARK) {
+                        ""
+                    } else {
+                        ENTROPY_GUIDE
+                    };
                     let system = format!(
-                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. {memory_tip} skills you create need operator approval. Skills available: {}.\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.\n{CHAT_INTERACTIONS}\n{memory_context}{skill_context}",
+                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. {memory_tip} skills you create need operator approval. Skills available: {}.\n{guide}\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.\n{CHAT_INTERACTIONS}\n{memory_context}{skill_context}",
                         skills.join(", ")
                     );
                     match self.providers.admit_model_credential(&provider, true) {

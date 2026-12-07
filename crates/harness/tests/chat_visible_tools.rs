@@ -282,6 +282,65 @@ fn chat_can_execute_a_state_read_tool() {
     assert!(tool_result, "the model never received the settings result");
 }
 
+/// The built-in chat prompt carries the Entropy guide.
+#[test]
+fn chat_prompt_contains_the_entropy_guide() {
+    let (url, requests) = model(answer());
+    let (controller, project, session) = fixture(&url, "chat-guide");
+    let controller = std::sync::Arc::new(controller);
+    chat(&controller, &project, &session, "Hello");
+    let request = requests.recv().unwrap();
+    let prompt = system_text(&request);
+    assert!(prompt.contains("## Entropy map"), "guide missing: {prompt}");
+    assert!(prompt.contains(
+        "Entropy's own state and configuration: use these tools. Do not read Entropy's source, curl the controller API, or run entropy-cli to learn about or change Entropy. If no tool covers a task, say so and stop."
+    ));
+    for tool in [
+        "board_inspect",
+        "agents_list",
+        "settings_show",
+        "usage_show",
+    ] {
+        assert!(prompt.contains(tool), "guide does not map {tool}");
+    }
+    // The guide appears exactly once: the built-in prompt carries it and the
+    // controller does not duplicate it.
+    assert_eq!(prompt.matches("## Entropy map").count(), 1);
+}
+
+/// A saved orchestrator definition overrides the repo prompt, so the
+/// controller adds the guide itself: the rule still applies and nobody has
+/// to reset a definition to get it.
+#[test]
+fn saved_orchestrator_override_still_gets_the_guide() {
+    let (url, requests) = model(answer());
+    let (controller, project, session) = fixture(&url, "chat-guide-saved");
+    use harness::agents::{AgentDefinition, AgentScope};
+    controller
+        .agents
+        .set_global(&AgentDefinition {
+            name: "orchestrator".into(),
+            scope: AgentScope::Global,
+            soul_md: "Saved soul.".into(),
+            system_prompt: "A saved orchestrator prompt without the guide.".into(),
+            model: String::new(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: Vec::new(),
+        })
+        .unwrap();
+    let controller = std::sync::Arc::new(controller);
+    chat(&controller, &project, &session, "Hello");
+    let request = requests.recv().unwrap();
+    let prompt = system_text(&request);
+    assert!(prompt.contains("A saved orchestrator prompt"));
+    assert!(
+        prompt.contains("## Entropy map"),
+        "saved override lost the guide"
+    );
+    assert!(prompt.contains("Entropy's own state and configuration: use these tools."));
+}
+
 /// Measure the chat schema and prompt size. Run with --nocapture to record
 /// the numbers; the assertions keep growth bounded.
 #[test]
