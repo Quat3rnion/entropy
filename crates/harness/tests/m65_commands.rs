@@ -19,6 +19,35 @@ struct Fixture {
     project: String,
 }
 
+#[test]
+fn inline_grep_does_not_advertise_an_expired_artifact() {
+    let f = Fixture::new("m65-inline-grep");
+    let _ = provider(&f, 1);
+    fs::write(f.repo.root.join("example.txt"), "needle source\n").unwrap();
+    f.controller
+        .permissions
+        .set("orchestrator", &PermissionSet::new(ToolPermission::Allow))
+        .unwrap();
+    let response = f
+        .controller
+        .chat(
+            &f.project,
+            None,
+            r#"@grep {"pattern":"needle"}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert!(response.text.contains("needle source"), "{}", response.text);
+    assert!(
+        response.text.contains("only the excerpt is kept"),
+        "{}",
+        response.text
+    );
+    assert!(!response.text.contains("artifact://grep/"));
+}
+
 fn provider(f: &Fixture, replies: usize) -> (String, Arc<Mutex<Vec<Value>>>) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", server.server_addr());

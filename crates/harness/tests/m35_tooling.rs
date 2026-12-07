@@ -126,6 +126,88 @@ fn read_is_bounded_numbered_and_resumes() {
 }
 
 #[test]
+fn read_pages_the_utf8_tail_of_a_single_long_line() {
+    let repo = DisposableRepo::new("m35-byte-read");
+    std::fs::write(
+        repo.root.join("bundle.js"),
+        "x".repeat(999_999) + "é readable tail",
+    )
+    .unwrap();
+    let output = call(
+        "read",
+        json!({"path":"bundle.js","byte_offset":1_000_000,"max_bytes":128}),
+        &context(&repo),
+    );
+    assert!(output.len() < 512);
+    assert!(
+        output
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("é readable tail"),
+        "{output}"
+    );
+    assert!(
+        output.contains("bytes 999999-1000015 of 1000015]"),
+        "{output}"
+    );
+}
+
+#[test]
+fn read_byte_page_labels_source_text_that_starts_with_error() {
+    let repo = DisposableRepo::new("m35-byte-error");
+    std::fs::write(repo.root.join("log.txt"), "error: source text").unwrap();
+    let output = call(
+        "read",
+        json!({"path":"log.txt","byte_offset":0}),
+        &context(&repo),
+    );
+    assert_eq!(
+        output.lines().next(),
+        Some("[read \"log.txt\"; bytes 0-18 of 18]")
+    );
+    assert!(output.contains("\nerror: source text"));
+}
+
+#[test]
+fn grep_artifact_byte_page_fits_with_eight_digit_offsets() {
+    let repo = DisposableRepo::new("m35-page-overhead");
+    std::fs::write(
+        repo.root.join("long.txt"),
+        "needle ".to_owned() + &"x".repeat(10_200_000),
+    )
+    .unwrap();
+    let ctx = context(&repo);
+    let registry = registry();
+    let path = registry
+        .call("grep", &json!({"pattern":"needle"}), &ctx, &egress())
+        .unwrap()
+        .log_handle
+        .unwrap();
+    let page = registry
+        .call(
+            "read",
+            &json!({"path":path,"byte_offset":10_000_000,"max_bytes":49152}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap()
+        .output;
+    assert!(page.len() <= 49152, "{} bytes", page.len());
+    let next: usize = page
+        .lines()
+        .last()
+        .unwrap()
+        .trim_end_matches(']')
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(next - 10_000_000, page.lines().nth(1).unwrap().len());
+}
+
+#[test]
 fn grep_is_regex_with_modes_filters_and_limits() {
     let repo = DisposableRepo::new("m35-grep");
     std::fs::write(
@@ -161,7 +243,7 @@ fn grep_is_regex_with_modes_filters_and_limits() {
         json!({"pattern": "add_two", "mode": "files_with_matches"}),
         &ctx,
     );
-    assert_eq!(output.trim(), "app.rs", "{output}");
+    assert_eq!(output.lines().skip(1).collect::<Vec<_>>(), ["app.rs"]);
 
     // count mode.
     let output = call(
@@ -183,29 +265,37 @@ fn grep_is_regex_with_modes_filters_and_limits() {
         ("documented", "docs/notes.md:1"),
     ] {
         let output = call("grep", json!({"pattern": pattern, "head_limit": 1}), &ctx);
-        assert!(output.starts_with(expected), "{output}");
-        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(
+            output.lines().nth(3).unwrap().starts_with(expected),
+            "{output}"
+        );
+        assert_eq!(output.lines().count(), 4, "{output}");
     }
     let output = call(
         "grep",
         json!({"pattern": "add_one", "glob": "*.rs", "head_limit": 1}),
         &ctx,
     );
-    assert_eq!(output.lines().count(), 1, "{output}");
+    assert_eq!(output.lines().count(), 4, "{output}");
 
     // Above the limit, report the omitted match.
     let output = call("grep", json!({"pattern": "x", "head_limit": 1}), &ctx);
     assert!(output.contains("app.rs:1"), "{output}");
     assert!(!output.contains("app.rs:2"), "{output}");
-    assert!(output.contains("stopped at 1 matches"), "{output}");
+    assert!(output.contains("grep preview truncated"), "{output}");
+    assert!(output.contains("2 matches in 1 files"), "{output}");
 
-    // Count mode returns the full aggregate and does not omit matches.
+    // Count mode reports complete totals, even if one preview row is omitted.
     let output = call(
         "grep",
         json!({"pattern": "add_one", "mode": "count", "head_limit": 1}),
         &ctx,
     );
-    assert_eq!(output.trim(), "app.rs:1\ndocs/notes.md:1");
+    assert!(output.contains("2 matches in 2 files"), "{output}");
+    assert!(
+        output.contains("app.rs:1") && !output.contains("docs/notes.md:1"),
+        "{output}"
+    );
 
     // Bad regex is an actionable error, not a literal fallback.
     let output = call("grep", json!({"pattern": "([unclosed"}), &ctx);
@@ -213,7 +303,779 @@ fn grep_is_regex_with_modes_filters_and_limits() {
 
     // No matches is a plain statement.
     let output = call("grep", json!({"pattern": "zzz_nowhere"}), &ctx);
-    assert!(output.contains("no matches for"), "{output}");
+    assert!(output.contains("0 matches in 0 files"), "{output}");
+}
+
+#[test]
+fn grep_bounds_generated_long_line_and_total_output() {
+    let repo = DisposableRepo::new("m35-grep-bounds");
+    std::fs::create_dir_all(repo.root.join("web/dist/assets")).unwrap();
+    std::fs::write(
+        repo.root.join("web/dist/assets/app.min.js"),
+        "x".repeat(1_000_000) + "needle end-of-bundle",
+    )
+    .unwrap();
+    std::fs::write(repo.root.join("vendor.min.css"), "needle").unwrap();
+    std::fs::write(repo.root.join("minified.txt"), "needle".repeat(10_000)).unwrap();
+    std::fs::write(repo.root.join("source.rs"), "needle source").unwrap();
+    std::fs::write(
+        repo.root.join("z.rs"),
+        (("é".repeat(350) + "needle" + &"é".repeat(350) + "\n").repeat(200)).as_bytes(),
+    )
+    .unwrap();
+    let ctx = context(&repo);
+    std::fs::write(repo.root.join("zz.rs"), "needle last file").unwrap();
+    let registry = registry();
+    let result = registry
+        .call(
+            "grep",
+            &json!({"pattern":"needle", "head_limit":1}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(result.output.len() <= 48 * 1024);
+    let path = result
+        .log_handle
+        .expect("grep exposes the full result path");
+    assert!(result.output.contains(&path));
+    assert!(
+        result.output.contains("205 matches in 6 files"),
+        "{}",
+        result.output
+    );
+    assert!(!result.output.contains("zz.rs:1:"));
+    let tail = registry
+        .call(
+            "grep",
+            &json!({"pattern":"end-of-bundle|last file","glob":path}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(tail.output.contains("needle end-of-bundle"));
+    assert!(tail.output.contains("zz.rs:1:needle last file"));
+    let broad = registry
+        .call(
+            "grep",
+            &json!({"pattern":"needle","head_limit":2000}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(broad.output.len() <= 48 * 1024);
+    assert!(broad.output.contains("grep preview truncated"));
+    assert!(broad.output.contains("205 matches in 6 files"));
+    assert!(!broad.output.contains("zz.rs:1:needle last file"));
+    let bundle = registry
+        .call(
+            "grep",
+            &json!({"pattern":"needle","glob":"web/dist/**"}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(bundle.output.contains("app.min.js:1:"));
+    assert!(bundle.output.contains("[line truncated: 1000020 chars]"));
+    let path = bundle.log_handle.unwrap();
+    let tail = registry
+        .call(
+            "read",
+            &json!({"path":path,"byte_offset":1_000_000,"max_bytes":128}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(tail.output.contains("needle end-of-bundle"));
+    assert!(ToolRegistry::builtins()
+        .call("read", &json!({"path":path}), &ctx, &egress())
+        .is_err());
+}
+
+#[test]
+fn grep_keeps_original_exclusions() {
+    let repo = DisposableRepo::new("m35-grep-scope");
+    for dir in ["target", "nested/target", "web/dist", ".git"] {
+        std::fs::create_dir_all(repo.root.join(dir)).unwrap();
+        std::fs::write(repo.root.join(dir).join("fixture.txt"), "needle\nsecond\n").unwrap();
+    }
+    std::fs::write(repo.root.join("hidden.db"), "needle\nsecond\n").unwrap();
+    let out = call("grep", json!({"pattern":"needle"}), &context(&repo));
+    assert!(out.contains("1 matches in 1 files"), "{out}");
+    assert!(out.contains("web/dist/fixture.txt:1:needle"), "{out}");
+}
+
+#[test]
+fn grep_count_matches_across_newlines() {
+    let repo = DisposableRepo::new("m35-grep-count-newline");
+    std::fs::write(repo.root.join("fixture.txt"), "needle\nsecond\n").unwrap();
+    let out = call(
+        "grep",
+        json!({"pattern":"needle\\nsecond","mode":"count"}),
+        &context(&repo),
+    );
+    assert!(out.contains("1 matches in 1 files"), "{out}");
+}
+
+#[test]
+fn grep_redacts_saved_lines_and_keeps_them_out_of_state() {
+    let repo = DisposableRepo::new("m35-grep-secret");
+    let state = DisposableRepo::new("m35-grep-secret-state");
+    let mut ctx = context(&repo);
+    ctx.services.state_dir = Some(state.root.clone());
+    let key = "private-token-not-in-preview";
+    std::fs::write(repo.root.join("a.txt"), "needle first\n").unwrap();
+    std::fs::write(
+        repo.root.join("z.txt"),
+        format!("needle DB_PASSWORD={key}\n"),
+    )
+    .unwrap();
+    let registry = registry();
+    let output = registry
+        .call(
+            "grep",
+            &json!({"pattern":"needle","head_limit":1}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    let path = output.log_handle.unwrap();
+    let saved = registry
+        .call("read", &json!({"path":path}), &ctx, &egress())
+        .unwrap();
+    assert!(
+        !saved.output.contains(key),
+        "saved artifact retains credentials"
+    );
+    assert!(
+        saved.output.contains("DB_PASSWORD=[redacted]"),
+        "{}",
+        saved.output
+    );
+    assert!(!state.root.join("tool-results").exists());
+}
+
+#[test]
+fn grep_masks_all_cookie_pairs_but_preserves_their_names() {
+    let repo = DisposableRepo::new("grep-cookie-header");
+    std::fs::write(repo.root.join("auth.txt"), "Cookie: session=cookie-private; prefs=prefs-private; id=\"quoted-private;still-private\"\nSet-Cookie: session=set-private; Path=/scope; SameSite=Lax; Secure\n").unwrap();
+    let (preview, saved) = grep_pair(&repo, "(?i)cookie", 0);
+    for output in [&preview, &saved] {
+        for value in [
+            "cookie-private",
+            "prefs-private",
+            "quoted-private",
+            "still-private",
+            "set-private",
+            "/scope",
+            "Lax",
+        ] {
+            assert!(!output.contains(value), "cookie value was not masked");
+        }
+        for pair in [
+            "session=[redacted]",
+            "prefs=[redacted]",
+            "id=[redacted]",
+            "Path=[redacted]",
+            "SameSite=[redacted]",
+        ] {
+            assert!(output.contains(pair), "lost {pair}");
+        }
+    }
+}
+
+#[test]
+fn grep_masks_yaml_plain_scalar_continuations_without_masking_siblings() {
+    let repo = DisposableRepo::new("grep-yaml-continued");
+    std::fs::write(repo.root.join("auth.yaml"),
+        "password: first part\n  needle-private-one\n  needle-private-two\npublic: needle-visible\nitems:\n  - password: first part\n      needle-private-three\n    public: needle-sibling\n"
+    ).unwrap();
+    let (preview, saved) = grep_pair(&repo, "needle-", 0);
+    for output in [&preview, &saved] {
+        assert!(!output.contains("needle-private"));
+        assert_eq!(output.matches("[redacted]").count(), 3);
+        assert!(output.contains("public: needle-visible"));
+        assert!(output.contains("public: needle-sibling"));
+    }
+}
+
+#[test]
+fn grep_masks_exported_credentials_starting_with_equals() {
+    let repo = DisposableRepo::new("grep-export-equals");
+    std::fs::write(
+        repo.root.join("setup.sh"),
+        "export API_TOKEN==fixture-private\nif [ \"$API_TOKEN\" == expected ]; then :; fi\n",
+    )
+    .unwrap();
+    let (preview, saved) = grep_pair(&repo, "API_TOKEN", 0);
+    for output in [&preview, &saved] {
+        assert!(!output.contains("fixture-private"));
+        assert!(output.contains("export API_TOKEN=[redacted]"));
+        assert!(output.contains("\"$API_TOKEN\" == expected"));
+    }
+}
+
+#[test]
+fn grep_masks_dotenv_passphrases_with_spaces_but_keeps_comments() {
+    let repo = DisposableRepo::new("grep-env-passphrase");
+    std::fs::write(
+        repo.root.join(".env"),
+        "PASSPHRASE=correct horse battery # visible note\nDB_PASSWORD=fixture second third#part\n",
+    )
+    .unwrap();
+    let (preview, saved) = grep_pair(&repo, "PASSPHRASE|DB_PASSWORD", 0);
+    for output in [&preview, &saved] {
+        assert!(output.contains("PASSPHRASE=[redacted] # visible note"));
+        assert!(output.contains("DB_PASSWORD=[redacted]"));
+        for secret in [
+            "correct",
+            "horse",
+            "battery",
+            "fixture",
+            "second",
+            "third#part",
+        ] {
+            assert!(
+                !output.contains(secret),
+                "dotenv secret was not fully masked"
+            );
+        }
+    }
+}
+
+#[test]
+fn grep_masks_entire_yaml_plain_credential_but_keeps_comment() {
+    let repo = DisposableRepo::new("grep-yaml-plain");
+    std::fs::write(
+        repo.root.join("auth.yaml"),
+        "password: fixture alpha beta#gamma delta # visible note\n",
+    )
+    .unwrap();
+    let (preview, saved) = grep_pair(&repo, "password", 0);
+    for output in [&preview, &saved] {
+        assert!(output.contains("password: [redacted] # visible note"));
+        assert!(!output.contains("alpha"));
+        assert!(!output.contains("beta#gamma"));
+        assert!(!output.contains("delta"));
+    }
+}
+
+#[test]
+fn grep_masks_every_prefixed_cookie_pair() {
+    let repo = DisposableRepo::new("grep-prefixed-cookies");
+    std::fs::write(
+        repo.root.join("curl.txt"),
+        "> Cookie: a=fixture-a; session=fixture-b\n< Set-Cookie: c=fixture-c; Path=fixture-d; Secure\ncurl -H 'Cookie: e=fixture-e; f=fixture-f' -v\ncurl --header \"Set-Cookie: g=fixture-g; Path=fixture-h\" -v\n\"Cookie: i=fixture-i; j=fixture-j\"\n",
+    )
+    .unwrap();
+    let (preview, saved) = grep_pair(&repo, "Cookie", 0);
+    for output in [&preview, &saved] {
+        assert!(!output.contains("fixture-"));
+        for line in [
+            "> Cookie: a=[redacted]; session=[redacted]",
+            "< Set-Cookie: c=[redacted]; Path=[redacted]; Secure",
+            "curl -H 'Cookie: e=[redacted]; f=[redacted]' -v",
+            "curl --header \"Set-Cookie: g=[redacted]; Path=[redacted]\" -v",
+            "\"Cookie: i=[redacted]; j=[redacted]\"",
+        ] {
+            assert!(output.contains(line), "lost header shape: {line}");
+        }
+    }
+}
+
+#[test]
+fn grep_keeps_generic_annotations_but_masks_quoted_credentials() {
+    let repo = DisposableRepo::new("grep-generic-annotation");
+    std::fs::write(
+        repo.root.join("auth.rs"),
+        "    token: Option<String>,\n    password: Option<Result<String, Error>>,\n    password: \"fixture-private\",\n",
+    )
+    .unwrap();
+    let (preview, saved) = grep_pair(&repo, "token|password", 0);
+    for output in [&preview, &saved] {
+        assert!(output.contains("token: Option<String>,"));
+        assert!(output.contains("password: Option<Result<String, Error>>,"));
+        assert!(!output.contains("fixture-private"));
+    }
+}
+
+#[test]
+fn grep_masks_yaml_cookie_block_continuations() {
+    let repo = DisposableRepo::new("grep-cookie-block");
+    std::fs::write(
+        repo.root.join("auth.yml"),
+        "cookie: |-\n  session=fixture-one; prefs=fixture-two\nset-cookie: |\n  visitor=fixture-three; Path=/fixture-four\npublic: fixture-visible\n",
+    )
+    .unwrap();
+    let (preview, saved) = grep_pair(&repo, "fixture-", 0);
+    for output in [&preview, &saved] {
+        for value in [
+            "fixture-one",
+            "fixture-two",
+            "fixture-three",
+            "fixture-four",
+        ] {
+            assert!(!output.contains(value), "cookie block value was not masked");
+        }
+        assert_eq!(output.matches("[redacted]").count(), 2);
+        assert!(output.contains("public: fixture-visible"));
+    }
+}
+
+#[test]
+fn grep_masks_leading_equals_in_dotenv_without_masking_comparisons() {
+    let repo = DisposableRepo::new("grep-env-equals");
+    std::fs::write(repo.root.join(".env"), "API_TOKEN==fixture-private\n").unwrap();
+    std::fs::write(
+        repo.root.join("check.ts"),
+        "if (API_TOKEN==expected) check();\n",
+    )
+    .unwrap();
+    let (preview, saved) = grep_pair(&repo, "API_TOKEN", 0);
+    for output in [&preview, &saved] {
+        assert!(
+            !output.contains("fixture-private"),
+            "dotenv value was not masked"
+        );
+        assert!(output.contains("API_TOKEN=[redacted]"));
+        assert!(output.contains("if (API_TOKEN==expected) check();"));
+    }
+}
+
+#[test]
+fn grep_masks_every_auth_header_scheme_and_credential_tail() {
+    let repo = DisposableRepo::new("grep-all-auth-schemes");
+    let schemes = [
+        "Basic",
+        "Bearer",
+        "Digest",
+        "NTLM",
+        "Negotiate",
+        "AWS4-HMAC-SHA256",
+        "Token",
+        "Custom",
+    ];
+    let headers = ["Proxy-Authorization", "Authorization"];
+    let mut source = String::new();
+    for header in headers {
+        for scheme in schemes {
+            source.push_str(&format!(
+                "{header}: {scheme} fixture-private, signature=fixture-signature\n"
+            ));
+        }
+    }
+    std::fs::write(repo.root.join("auth.txt"), source).unwrap();
+    let (preview, saved) = grep_pair(&repo, "Authorization", 0);
+    for output in [&preview, &saved] {
+        assert!(!output.contains("fixture-private"));
+        assert!(!output.contains("fixture-signature"));
+        for header in headers {
+            for scheme in schemes {
+                assert!(output.contains(&format!("{header}: {scheme} [redacted]")));
+            }
+        }
+    }
+}
+
+#[test]
+fn grep_masks_proxy_authorization_credentials() {
+    let repo = DisposableRepo::new("grep-proxy-auth");
+    std::fs::write(
+        repo.root.join("auth.txt"),
+        "Proxy-Authorization: Basic ZmFrZS1jcmVkZW50aWFs\n",
+    )
+    .unwrap();
+    let (preview, saved) = grep_pair(&repo, "Proxy-Authorization", 0);
+    for output in [&preview, &saved] {
+        assert!(!output.contains("ZmFrZS1jcmVkZW50aWFs"));
+        assert!(output.contains("Proxy-Authorization: Basic [redacted]"));
+    }
+}
+
+#[test]
+fn grep_masks_yaml_decorated_values() {
+    let repo = DisposableRepo::new("grep-decorators");
+    std::fs::write(repo.root.join("auth.yml"), "password: &pw |\n  needle anchor-private\npassword: !secret >-\n  needle tag-private\npassword: !secret direct-private\npublic: needle public\n").unwrap();
+    let (preview, saved) = grep_pair(&repo, "needle|direct-private", 0);
+    for output in [&preview, &saved] {
+        for secret in ["anchor-private", "tag-private", "direct-private"] {
+            assert!(!output.contains(secret), "fixture value was not masked");
+        }
+        assert!(output.contains("needle public"));
+    }
+}
+
+#[test]
+fn grep_masks_punctuation_in_environment_assignments() {
+    let repo = DisposableRepo::new("grep-env-punctuation");
+    std::fs::write(repo.root.join(".env"), "API_TOKEN=-abc\nAPI_TOKEN=@x\nAPI_TOKEN=!bang-private\nAPI_TOKEN=&amp-private\nAPI_TOKEN=;semi-private\nAPI_TOKEN=>greater-private\n").unwrap();
+    let (preview, saved) = grep_pair(&repo, "API_TOKEN", 0);
+    for output in [&preview, &saved] {
+        assert_eq!(output.matches("API_TOKEN=[redacted]").count(), 6);
+    }
+}
+
+#[test]
+fn grep_keeps_typescript_declarations_but_masks_real_values() {
+    let repo = DisposableRepo::new("grep-ts-types");
+    // Taken from clients/ts/src/index.ts and clients/ts/src/generated.ts.
+    let declarations = [
+        "  token?: string;",
+        "  readonly #token?: string;",
+        "            token: string;",
+        "            password: string;",
+        "function useToken(token: string)",
+        "password?: string",
+    ];
+    std::fs::write(
+        repo.root.join("client.ts"),
+        declarations.join("\n") + "\nconst data = { password: 'fixture-secret' };\n",
+    )
+    .unwrap();
+    let (preview, saved) = grep_pair(&repo, "token|password", 0);
+    for output in [&preview, &saved] {
+        for line in declarations {
+            assert!(
+                output.contains(line.trim_start()),
+                "lost declaration {line}"
+            );
+        }
+        assert!(!output.contains("fixture-secret"));
+    }
+}
+
+#[test]
+fn grep_does_not_redact_saved_record_paths_again() {
+    let repo = DisposableRepo::new("grep-search-saved");
+    std::fs::create_dir(repo.root.join("src")).unwrap();
+    std::fs::write(repo.root.join("src/hf_tokenizer.rs"), "needle Token\n").unwrap();
+    let ctx = context(&repo);
+    let registry = registry();
+    let first = registry
+        .call("grep", &json!({"pattern":"needle"}), &ctx, &egress())
+        .unwrap();
+    let next = registry
+        .call(
+            "grep",
+            &json!({"pattern":"needle","glob":first.log_handle.unwrap()}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(next.output.contains("src/hf_tokenizer.rs:1:needle Token"));
+    let saved = registry
+        .call(
+            "read",
+            &json!({"path":next.log_handle.unwrap()}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(saved.output.contains("src/hf_tokenizer.rs:1:needle Token"));
+}
+
+#[test]
+fn grep_keeps_file_names_and_centres_case_insensitive_redacted_matches() {
+    let repo = DisposableRepo::new("m35-grep-case-redact");
+    std::fs::create_dir(repo.root.join("src")).unwrap();
+    let file = "src/hf_tokenizer.rs";
+    std::fs::write(
+        repo.root.join(file),
+        format!("token=private-value {} NEEDLE END\n", "x".repeat(1_500)),
+    )
+    .unwrap();
+    let output = call(
+        "grep",
+        json!({"pattern":"needle end","case_sensitive":false}),
+        &context(&repo),
+    );
+    assert!(output.contains(&format!("{file}:1:")), "{}", output);
+    assert!(output.contains("NEEDLE END"), "{}", output);
+    assert!(!output.contains("private-value"));
+}
+
+#[test]
+fn grep_redacts_url_userinfo_and_http_authentication() {
+    let repo = DisposableRepo::new("m35-grep-auth");
+    let data = [
+        (
+            "remote=https://git-user:remote-private@forge.example/repo.git",
+            "remote-private",
+            "git-user:[redacted]@forge.example",
+        ),
+        (
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+            "dXNlcjpwYXNzd29yZA==",
+            "Basic [redacted]",
+        ),
+        (
+            "Authorization: Token opaque-header-value",
+            "opaque-header-value",
+            "Token [redacted]",
+        ),
+        (
+            "Authorization: Digest username=\"x\", response=\"digest-private\"",
+            "digest-private",
+            "Digest [redacted]",
+        ),
+        (
+            "password: 'it''s-secret'",
+            "s-secret",
+            "password: [redacted]",
+        ),
+        (
+            "password: \"it\\\"s-private\"",
+            "s-private",
+            "password: [redacted]",
+        ),
+    ];
+    let text = data
+        .iter()
+        .map(|(line, _, _)| format!("check {line}\n"))
+        .collect::<String>();
+    std::fs::write(repo.root.join("auth.txt"), text).unwrap();
+    let (preview, saved) = grep_pair(&repo, "^check", 0);
+    for (_, credential, expected) in data {
+        for view in [&preview, &saved] {
+            assert!(!view.contains(credential), "credential was not masked");
+            assert!(view.contains(expected), "missing marker {expected}");
+        }
+    }
+}
+
+#[test]
+fn grep_masks_continuation_lines_even_when_the_credential_key_did_not_match() {
+    let repo = DisposableRepo::new("m35-grep-multiline");
+    for (name, text) in [
+        ("config.yml", "password: |\n  check yaml-private\n  check yaml-continuation\npublic: check safe-yaml\nrefresh_token: >-\n  check folded-private\n"),
+        ("config.toml", "private_key = \"\"\"\ncheck toml-private\ncheck quoted-tail\"\"\"\npublic = \"check safe-toml\"\nsecret = '''\ncheck literal-private\n'''\n"),
+        ("other.cfg", "password = \"start\ncheck quoted-private\"\npublic = \"check safe-quoted\"\n"),
+    ] {
+        std::fs::write(repo.root.join(name), text).unwrap();
+    }
+    for context in [0, 1] {
+        let (preview, saved) = grep_pair(&repo, "check", context);
+        for view in [&preview, &saved] {
+            assert!(view.matches("[redacted]").count() >= 7);
+            for credential in [
+                "yaml-private",
+                "yaml-continuation",
+                "folded-private",
+                "toml-private",
+                "quoted-tail",
+                "literal-private",
+                "quoted-private",
+            ] {
+                assert!(
+                    !view.contains(credential),
+                    "multiline credential was not masked"
+                );
+            }
+            for public in ["safe-yaml", "safe-toml", "safe-quoted"] {
+                assert!(
+                    view.contains(public),
+                    "lost public text following credential"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn grep_retains_code_fields_types_comparisons_and_non_credentials() {
+    let repo = DisposableRepo::new("m35-grep-source-names");
+    let lines = [
+        "pub key: String,",
+        "pub token: Option<&'a str>,",
+        "let secret: String = get_setting();",
+        "if key == other && token == original && private_key != other {",
+        "let enabled = key != other;",
+        "public_key: PublicKey,",
+    ];
+    std::fs::write(repo.root.join("registry_index.rs"), lines.join("\n")).unwrap();
+    let (preview, saved) = grep_pair(&repo, "key|token|secret", 0);
+    for line in lines {
+        assert!(preview.contains(line), "preview modified {line}");
+        assert!(saved.contains(line), "saved result modified {line}");
+    }
+}
+
+fn grep_pair(repo: &DisposableRepo, pattern: &str, context_lines: usize) -> (String, String) {
+    let ctx = context(repo);
+    let registry = registry();
+    let result = registry
+        .call(
+            "grep",
+            &json!({"pattern":pattern,"context":context_lines}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    let saved = registry
+        .call(
+            "read",
+            &json!({"path":result.log_handle.unwrap()}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    (result.output, saved.output)
+}
+
+#[test]
+fn grep_only_advertises_artifacts_when_there_is_saved_content() {
+    let repo = DisposableRepo::new("m35-grep-empty");
+    std::fs::write(repo.root.join("source.txt"), "visible match\n").unwrap();
+    let ctx = context(&repo);
+    let registry = registry();
+    let empty = registry
+        .call("grep", &json!({"pattern":"not present"}), &ctx, &egress())
+        .unwrap();
+    assert!(empty.log_handle.is_none());
+    assert!(!empty.output.contains("artifact://"));
+    assert!(empty.output.contains("0 matches in 0 files"));
+    let matched = registry
+        .call("grep", &json!({"pattern":"visible"}), &ctx, &egress())
+        .unwrap();
+    assert!(matched.log_handle.is_some());
+    assert!(matched.output.contains("source.txt:1:visible match"));
+}
+
+#[test]
+fn grep_live_preview_has_rows_even_with_many_files() {
+    let repo = DisposableRepo::new("m35-grep-live");
+    for i in 0..125 {
+        std::fs::write(
+            repo.root
+                .join(format!("{i:03}-long-fixture-source-file-name.txt")),
+            "needle\n",
+        )
+        .unwrap();
+    }
+    let output = call("grep", json!({"pattern":"needle"}), &context(&repo));
+    let live: String = output.chars().take(4000).collect();
+    assert!(live.contains(".txt:1:needle"), "{live}");
+}
+
+#[test]
+fn grep_reports_an_oversized_line_instead_of_claiming_no_matches() {
+    use std::io::Write;
+    let repo = DisposableRepo::new("m35-grep-oversized");
+    let mut big = std::fs::File::create(repo.root.join("huge.txt")).unwrap();
+    let chunk = "x".repeat(1024 * 1024);
+    for _ in 0..17 {
+        big.write_all(chunk.as_bytes()).unwrap();
+    }
+    big.write_all(b"needle-end\nsearched after oversized line\n")
+        .unwrap();
+    let registry = registry();
+    let ctx = context(&repo);
+    let result = registry
+        .call(
+            "grep",
+            &json!({"pattern":"^x+needle-end$"}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(
+        result.output.contains("not searched: huge.txt line 1"),
+        "{}",
+        result.output.lines().next().unwrap()
+    );
+    assert!(result.output.contains("16777216 byte limit"));
+    let saved = registry
+        .call(
+            "read",
+            &json!({"path":result.log_handle.unwrap()}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(
+        saved.output.contains("not searched: huge.txt line 1"),
+        "{}",
+        saved.output
+    );
+    let later = registry
+        .call(
+            "grep",
+            &json!({"pattern":"^searched after oversized line$"}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(later
+        .output
+        .contains("huge.txt:2:searched after oversized line"));
+    big.set_len(65 * 1024 * 1024).unwrap();
+    let result = registry
+        .call(
+            "grep",
+            &json!({"pattern":"needle","mode":"count"}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(
+        result.output.contains("not searched: huge.txt"),
+        "{}",
+        result.output
+    );
+    assert!(
+        result.output.contains("67108864 byte limit"),
+        "{}",
+        result.output
+    );
+}
+
+#[test]
+fn grep_marks_the_saved_file_truncated_at_the_disk_limit() {
+    use std::io::Write;
+    let repo = DisposableRepo::new("m35-grep-quota");
+    let mut input = std::fs::File::create(repo.root.join("big.txt")).unwrap();
+    let line = "needle:".to_owned() + &"x".repeat(1024 * 1024 - 8) + "\n";
+    for _ in 0..65 {
+        input.write_all(line.as_bytes()).unwrap();
+    }
+    let ctx = context(&repo);
+    let registry = registry();
+    let result = registry
+        .call(
+            "grep",
+            &json!({"pattern":"^needle","head_limit":1}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(
+        result.output.contains("65 matches in 1 files"),
+        "{}",
+        result.output
+    );
+    assert!(
+        result.output.contains("saved result truncated"),
+        "{}",
+        result.output
+    );
+    let header = result.output.lines().next().unwrap();
+    let bytes: u64 = header
+        .split("; ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(" bytes")
+        .parse()
+        .unwrap();
+    assert!(bytes <= 64 * 1024 * 1024);
+    let saved = registry
+        .call(
+            "read",
+            &json!({"path":result.log_handle.unwrap(),"byte_offset":bytes - 64}),
+            &ctx,
+            &egress(),
+        )
+        .unwrap();
+    assert!(saved.output.contains("saved result truncated"));
 }
 
 #[test]

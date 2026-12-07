@@ -15,7 +15,10 @@ fn message(id: &str, role: &str, text: &str) -> CompactMessage {
 
 #[test]
 fn elide_keeps_tool_pairs_and_protected_messages_in_place() {
-    let text = "x".repeat(961);
+    let text = "abc ".repeat(241);
+    let edge = "abc ".repeat(240);
+    assert_eq!(estimate_tokens(&text), 241);
+    assert_eq!(estimate_tokens(&edge), 240);
     let mut protected = message("protected", "system", &text);
     protected.protected = true;
     let messages = [
@@ -23,7 +26,7 @@ fn elide_keeps_tool_pairs_and_protected_messages_in_place() {
         message("call", "tool_call", "Run the tests."),
         message("result/1", "tool_result", &text),
         message("result%2f1", "tool_result", &text),
-        message("edge", "user", &"x".repeat(960)),
+        message("edge", "user", &edge),
     ];
     let original = messages.clone();
     let result = shake(&messages, ShakeTarget::Elide);
@@ -55,6 +58,34 @@ fn token_estimates_account_for_characters_and_words() {
     assert_eq!(estimate_tokens("abcde"), 2);
     assert_eq!(estimate_tokens("a b c d"), 4);
     assert_eq!(estimate_tokens("abcd\u{e9}"), 2);
+}
+
+#[test]
+fn compaction_never_grows_context_or_replays_a_full_bulk_result() {
+    let bulk = "[x,a:b;{}]".repeat(100_000);
+    assert!(estimate_tokens(&bulk) >= bulk.len() * 3 / 4);
+    let messages = [
+        message("goal", "user", "Find matching sources."),
+        message("large", "tool_result", &bulk),
+    ];
+    for method in [Method::Soft, Method::Handoff] {
+        let result = compact(&messages, method, Some(&"focus".repeat(300_000)));
+        assert!(result.after_tokens < result.before_tokens);
+        assert!(result.kept.iter().all(|entry| entry.text.len() <= 16_384));
+        assert!(result.summary.as_deref().unwrap_or_default().len() <= 16_384);
+        if method == Method::Soft {
+            assert!(result.kept[1].text.contains("[tool result truncated"));
+        }
+    }
+
+    let tiny = [message("tiny", "user", "Hi")];
+    for method in [Method::Soft, Method::Handoff] {
+        let result = compact(&tiny, method, None);
+        assert!(result.after_tokens <= result.before_tokens);
+    }
+    let long_id = message(&"%".repeat(1000), "tool_result", &"x".repeat(1000));
+    let result = shake(&[long_id], ShakeTarget::Elide);
+    assert!(result.after_tokens <= result.before_tokens);
 }
 
 #[test]
@@ -163,6 +194,11 @@ fn handoff_separates_explicit_goals_decisions_progress_and_next_steps() {
             "second",
             "assistant",
             "Decision: Use the existing build.\nProgress: Unit checks passed.\nNext step: Run smoke tests.",
+        ),
+        message(
+            "log",
+            "tool_result",
+            &("Progress: Unit checks passed. ".repeat(100)),
         ),
     ];
     let result = compact(&messages, Method::Handoff, Some("release"));

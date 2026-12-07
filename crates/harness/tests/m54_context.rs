@@ -11,6 +11,8 @@ use std::io::Read;
 use std::sync::Arc;
 use tiny_http::{Header, Response, Server};
 
+const MODEL_WINDOW: u64 = 32_768;
+
 /// Serve /v1/models with a context length, and chat replies in order.
 fn serve(replies: Vec<&'static str>) -> String {
     let server = Server::http("127.0.0.1:0").unwrap();
@@ -21,11 +23,14 @@ fn serve(replies: Vec<&'static str>) -> String {
             let mut body = String::new();
             let _ = request.as_reader().read_to_string(&mut body);
             let reply = if request.url().ends_with("/models") {
-                r#"{"data":[{"id":"model-x","context_length":1000},{"id":"other"}]}"#
+                format!(
+                    r#"{{"data":[{{"id":"model-x","context_length":{MODEL_WINDOW}}},{{"id":"other"}}]}}"#
+                )
             } else {
                 replies
                     .next()
                     .unwrap_or(r#"{"choices":[{"message":{"content":"end"}}]}"#)
+                    .to_owned()
             };
             let _ = request.respond(Response::from_string(reply).with_header(
                 Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
@@ -63,7 +68,7 @@ fn discovery_stores_context_windows_and_updates_keep_them() {
     let probe = controller.refresh_provider_models(&provider).unwrap();
     assert!(probe.ok, "{:?}", probe.error);
     let stored = controller.providers.get(&provider).unwrap().unwrap();
-    assert_eq!(stored.context_window("model-x"), Some(1000));
+    assert_eq!(stored.context_window("model-x"), Some(MODEL_WINDOW));
     assert_eq!(
         stored.context_window("other"),
         None,
@@ -83,7 +88,7 @@ fn discovery_stores_context_windows_and_updates_keep_them() {
     assert_eq!(status, 200, "{body}");
     let stored = controller.providers.get(&provider).unwrap().unwrap();
     assert_eq!(stored.name, "renamed");
-    assert_eq!(stored.context_window("model-x"), Some(1000));
+    assert_eq!(stored.context_window("model-x"), Some(MODEL_WINDOW));
 }
 
 #[test]
@@ -102,7 +107,7 @@ fn chat_reports_the_latest_request_not_a_sum() {
         context.tokens, 430,
         "latest request: 400 prompt + 30 completion"
     );
-    assert_eq!(context.window, Some(1000));
+    assert_eq!(context.window, Some(MODEL_WINDOW));
     assert!(!context.estimated);
 
     let measured: Vec<u64> = events
@@ -119,7 +124,7 @@ fn chat_reports_the_latest_request_not_a_sum() {
     assert_eq!(status, 200, "{body}");
     let snapshot: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(snapshot["tokens"], 430);
-    assert_eq!(snapshot["window"], 1000);
+    assert_eq!(snapshot["window"], MODEL_WINDOW);
     let (_, body) = api.handle("GET", &format!("/api/projects/{project}/context"), "");
     let all: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(all["chat"]["tokens"], 430, "{all}");
@@ -135,6 +140,19 @@ fn a_provider_without_usage_gives_an_estimate_and_unknown_window() {
     assert!(context.estimated);
     assert!(context.tokens > 0);
     assert_eq!(context.window, None);
+}
+
+#[test]
+fn unknown_window_sends_protected_chat_input_above_soft_target() {
+    let (controller, project, provider) = setup("m54-large-unknown", vec![NO_USAGE]);
+    let stored = controller.providers.get(&provider).unwrap().unwrap();
+    assert_eq!(stored.context_window("model-x"), None);
+    let input = "[x,y]".repeat(110_000);
+    let response = controller.chat(&project, None, &input, None, None).unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let context = response.context.expect("provider received protected input");
+    assert_eq!(context.window, None);
+    assert!(context.tokens > 96_000);
 }
 
 #[test]

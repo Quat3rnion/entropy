@@ -23,6 +23,43 @@ fn selected(ch: char) -> bool {
     )
 }
 
+pub(crate) fn has_hidden_controls(text: &str) -> bool {
+    text.chars().any(selected)
+}
+
+pub(crate) fn escape_page_body(text: &str) -> Cow<'_, str> {
+    if !text.contains('\\') {
+        return escape(text, true, false);
+    }
+    if has_hidden_controls(text) {
+        return escape(text, true, false);
+    }
+    Cow::Owned(text.replace('\\', "\\\\"))
+}
+
+pub(crate) fn decode_page_body(body: &str) -> Option<String> {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '\\' => out.push('\\'),
+            'u' => {
+                let mut value = 0;
+                for _ in 0..4 {
+                    value = value * 16 + chars.next()?.to_digit(16)?;
+                }
+                out.push(char::from_u32(value)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 /// Remove selected controls from known prose. Keep tabs, line feeds, joiners,
 /// variation selectors, combining marks and other language content.
 pub fn prose(text: &str) -> Cow<'_, str> {
@@ -79,6 +116,16 @@ pub(crate) fn json_wire(json: &str) -> Cow<'_, str> {
 pub fn model<'a>(name: &str, text: &'a str) -> Cow<'a, str> {
     if !text.chars().any(selected) {
         return Cow::Borrowed(text);
+    }
+    if name == "read" {
+        if let Some(page) = crate::tools::byte_page_model_view(text) {
+            return Cow::Owned(page);
+        }
+    }
+    if name == "web_fetch" {
+        if let Some(page) = crate::web_fetch::page_model_view(text) {
+            return Cow::Owned(page);
+        }
     }
     let (header, content) = match text
         .split_once('\n')

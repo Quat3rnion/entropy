@@ -292,6 +292,9 @@ impl Controller {
         } else {
             FileExplorer::default_roots()
         };
+        if let Err(error) = crate::grep::cleanup_stale(dir) {
+            eprintln!("Could not clean temporary grep results: {error}");
+        }
         let secrets = Arc::new(SecretStore::open(dir).map_err(|e| e.to_string())?);
         let forge_credentials =
             crate::forge_credentials::ForgeCredentials::open(dir, secrets.clone())
@@ -3523,7 +3526,8 @@ impl Controller {
                     let egress = ToolEgress {
                         policy: crate::tools::NetworkPolicy::Online,
                     };
-                    let registry = ToolRegistry::for_platform(self.platform);
+                    let registry =
+                        ToolRegistry::for_platform(self.platform).without_grep_artifacts();
                     let call_id = uuid::Uuid::new_v4().to_string();
                     let display = crate::agent::display_tool_arguments(name, arguments);
                     if let Some(emit) = &mut sink {
@@ -3643,6 +3647,7 @@ impl Controller {
                             None,
                             Some(&redirect_policy),
                             &call_id,
+                            None,
                         )
                     };
                     let denied = |error| Err(crate::tools::ToolError::Workspace(error));

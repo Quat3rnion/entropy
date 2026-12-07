@@ -526,8 +526,24 @@ impl ToolCheck {
                         "path"
                     };
                     if let Some(path) = arg(field) {
-                        resource.path = Some(normalized_path(&ctx.root, &path)?);
+                        resource.path =
+                            Some(if name == "read" && path.starts_with(crate::grep::PREFIX) {
+                                crate::grep::artifact_name(&path)
+                                    .ok_or("invalid grep result path")?;
+                                path
+                            } else {
+                                normalized_path(&ctx.root, &path)?
+                            });
                     }
+                }
+                "grep"
+                    if args["glob"]
+                        .as_str()
+                        .is_some_and(|path| path.trim().starts_with(crate::grep::PREFIX)) =>
+                {
+                    let path = args["glob"].as_str().expect("artifact glob").trim();
+                    crate::grep::artifact_name(path).ok_or("invalid grep result path")?;
+                    resource.path = Some(path.to_owned());
                 }
                 "browser" if args["action"] == "open" => {
                     resource.host = arg("url").as_deref().and_then(host)

@@ -209,17 +209,15 @@ fn extraction_is_background_and_only_accepted_facts_enter_context() {
         .to_string()
         .contains("Operator prefers tabular summaries."));
 
-    let input_size: usize = baseline
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| harness::compaction::estimate_tokens(m["content"].as_str().unwrap_or("")))
-        .sum();
+    // Baseline occupancy includes the tool schemas and the synthetic reply.
+    // Leave room for that baseline prompt, per-message framing and the
+    // provider's reply allowance, but not for the optional facts.
+    let input_size = without["context"]["tokens"].as_u64().unwrap();
+    let framing = baseline.as_array().unwrap().len() as u64 * 8;
     let mut provider = f.c.providers.get(&f.provider).unwrap().unwrap();
-    provider.context_windows.insert(
-        provider.model.clone(),
-        (input_size + 2).div_ceil(3) as u64 * 4,
-    );
+    provider
+        .context_windows
+        .insert(provider.model.clone(), input_size + framing + 4096);
     f.c.providers.upsert(&provider).unwrap();
     chat("general");
     let compacted = seen.recv().unwrap();

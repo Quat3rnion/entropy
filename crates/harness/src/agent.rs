@@ -20,7 +20,7 @@ use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord, UsageSample};
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Mutex;
 
@@ -99,6 +99,29 @@ impl fmt::Display for AgentError {
     }
 }
 impl std::error::Error for AgentError {}
+
+fn provider_context_refusal(error: &AgentError) -> bool {
+    let AgentError::Tool(message) = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    let Some((status, detail)) = message
+        .strip_prefix("model request failed: http ")
+        .and_then(|message| message.split_once(':'))
+    else {
+        return false;
+    };
+    matches!(status, "400" | "413" | "422")
+        && [
+            "context_length_exceeded",
+            "maximum context length",
+            "prompt is too long",
+            "prompt too long",
+            "prompt does not fit",
+        ]
+        .iter()
+        .any(|marker| detail.contains(marker))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelMessage {
@@ -379,8 +402,7 @@ pub struct RunOptions<'a> {
     pub editor_turn: Option<i64>,
     /// Context pressure bound in estimated tokens. When the conversation
     /// passes it, the loop compacts mechanically (soft compaction keeps the
-    /// summary and the recent window) and continues. None disables in-loop
-    /// compaction.
+    /// summary and the recent window). None uses the adapter's limits, if known.
     pub context_budget: Option<usize>,
     /// Earlier conversation turns placed between the system prompt and the
     /// goal (interactive chat).
@@ -571,6 +593,7 @@ fn tool_feedback(
     call: &ToolCall,
     raw: &str,
     view: std::borrow::Cow<'_, str>,
+    limit: usize,
 ) -> String {
     if let Some(observer) = observer {
         observer(crate::chat_model::ChatEvent::ToolResult {
@@ -579,8 +602,10 @@ fn tool_feedback(
             output: raw.to_owned(),
         });
     }
-    view.into_owned()
+    crate::compaction::bound_tool_text(view, limit)
 }
+
+const REPLAYED_TOOL_PREFIX: &str = "[tool result] ";
 
 fn refresh_instructions(
     message: &mut ModelMessage,
@@ -1069,7 +1094,7 @@ impl AgentLoop {
                 system.push_str("\n\nUse the in-process file tools to inspect or change this phone workspace. Local checks cannot run. Use Git status and diff only to inspect changes.");
             } else {
                 system.push_str(
-            "\n\nTools: read returns numbered lines, bounded at 2000 lines with a continuation offset - use offset/limit for large files. grep takes a regex with an optional glob filter, mode (content|files_with_matches|count), context and head_limit. symbol_navigation finds definitions. attributed_edit prefers old_string/new_string exact replacement: old_string must match exactly once unless replace_all is true; it returns a bounded diff, and on failure tells you why (not found, or ambiguous with the first match location) so you can retry with more context. managed_shell is confined: only allowed paths are applied; it reports exit status, applied and denied paths, stderr and truncation. Check your work: run tests or diagnostics after edits, and verify the diff the edit returns matches your intent.",
+            "\n\nTools: read returns up to 2000 numbered lines. For long lines or saved grep output, use byte_offset/max_bytes and follow the continuation offset. grep saves all matching lines and returns a bounded preview with totals and the saved path. Use a narrow glob for a faster search. symbol_navigation finds definitions. attributed_edit prefers old_string/new_string exact replacement: old_string must match exactly once unless replace_all is true; it returns a bounded diff, and on failure tells you why (not found, or ambiguous with the first match location) so you can retry with more context. managed_shell is confined: only allowed paths are applied; it reports exit status, applied and denied paths, stderr and truncation. Check your work: run tests or diagnostics after edits, and verify the diff the edit returns matches your intent.",
         );
             }
             if ctx.services.schedules.is_some() {
@@ -1261,6 +1286,7 @@ impl AgentLoop {
             spending: spending.as_ref(),
             ..run
         });
+        let tools = self.tools.for_run();
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result: Result<Vec<Step>, AgentError> = (|| {
                 if let Some(extra) = options.system_extra {
@@ -1364,12 +1390,17 @@ impl AgentLoop {
                     }
                 });
                 let mut tool_image_positions = VecDeque::new();
+                // Compacted calls and results use plain messages on the wire.
+                // Do not mistake them for protected user input next time.
+                let mut replayed = BTreeSet::new();
+                let mut replayed_tools = BTreeSet::new();
                 let mut steps = Vec::new();
                 let mut first_task = options.first_task.clone();
                 let mut task_ids = std::collections::HashSet::new();
                 let mut turn_complete = false;
                 let mut started = false;
                 let mut checkpoint = options.checkpoint;
+                let mut retry_context = false;
                 loop {
                     if options
                         .deadline
@@ -1480,10 +1511,45 @@ impl AgentLoop {
                     // the budget, compact mechanically before the next inference.
                     // The system prompt and the recent window survive; the elided
                     // middle is summarized so constraints and open work survive.
-                    let model = (wiring.phase.is_some() || working.is_some())
-                        .then(|| adapter.phase_model())
-                        .flatten();
+                    let model = adapter.phase_model();
                     let phase_model = wiring.phase.zip(model.as_ref());
+                    // A configured window reserves space for the reply. An
+                    // estimated target controls compaction, not admission.
+                    let hard_budget = model
+                        .as_ref()
+                        .and_then(|(_, window, _)| *window)
+                        .map(|window| window.saturating_sub(4096) as usize);
+                    let adapter_budget = adapter.context_budget().or(options.context_budget);
+                    let page_budget = hard_budget.or(adapter_budget);
+                    let result_limit =
+                        page_budget.map_or(48 * 1024, |budget| (budget / 8).min(48 * 1024));
+                    tools.set_preview_limit(result_limit);
+                    // Earlier results may come from history or a larger model.
+                    // Only the model projection changes, not recorded output.
+                    for (index, message) in messages.iter_mut().enumerate() {
+                        match message {
+                            ModelMessage::ToolResult { output, .. }
+                                if output.len() > result_limit =>
+                            {
+                                *output = crate::compaction::bound_tool_text(
+                                    output.as_str(),
+                                    result_limit,
+                                );
+                            }
+                            ModelMessage::User(text) if replayed_tools.contains(&index) => {
+                                let output = text
+                                    .strip_prefix(REPLAYED_TOOL_PREFIX)
+                                    .expect("replayed tool prefix");
+                                if output.len() > result_limit {
+                                    *text = format!(
+                                        "{REPLAYED_TOOL_PREFIX}{}",
+                                        crate::compaction::bound_tool_text(output, result_limit)
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     // Reload on every inference, never persist operator facts to
                     // history or summaries, and give this optional block the
                     // lowest priority if the prompt needs to shrink.
@@ -1507,27 +1573,34 @@ impl AgentLoop {
                     let skill_tokens = skill_block
                         .as_ref()
                         .map_or(0, crate::chat_tools::message_tokens);
-                    let overhead = phase_model
-                        .as_ref()
-                        .map_or(0, |(_, (_, _, size))| *size + 8 * messages.len());
+                    let tool_tokens = model.as_ref().map_or(0, |(_, _, size)| *size);
+                    let framing = if model.is_some() { 8 } else { 0 };
+                    let message_tokens = |messages: &[ModelMessage]| -> usize {
+                        messages
+                            .iter()
+                            .map(crate::chat_tools::message_tokens)
+                            .sum::<usize>()
+                            + framing * messages.len()
+                    };
                     let footer = meter.as_ref().and_then(crate::turn_meter::Meter::footer);
+                    // Reserve the maximum footer size, including an additional
+                    // message if there is no target.
+                    let footer_tokens = footer
+                        .as_ref()
+                        .map_or(0, |line| crate::compaction::estimate_tokens(line) + 12);
                     if let Some(working) = &mut working {
                         working.sync(&messages, messages.len());
                         working.injected(facts.as_ref(), skill_block.as_ref());
-                        let window = model.as_ref().and_then(|(_, window, _)| *window);
-                        if let Some(budget) = window
-                            .map(|n| n.saturating_sub(4096) as usize)
-                            .or_else(|| adapter.context_budget().or(options.context_budget))
-                        {
-                            let extra = model.as_ref().map_or(0, |(_, _, size)| *size)
-                                + skill_block.as_ref().map_or(0, |block| crate::chat_tools::message_tokens(block) + 8)
-                                + facts.as_ref().map_or(0, |block| crate::chat_tools::message_tokens(block) + 8)
-                                // Reserve the maximum footer size, including
-                                // an additional message if there is no target.
-                                + footer.as_ref().map_or(0, |line| crate::compaction::estimate_tokens(line) + 12);
-                            if let Some((before, after)) = working
-                                .compact_to(&messages, budget.saturating_sub(extra))
-                                .map_err(|reason| AgentError::Tool(reason.into()))?
+                        if let Some(budget) = if retry_context { Some(0) } else { page_budget } {
+                            let extra = tool_tokens
+                                + skill_tokens
+                                + 8 * usize::from(skill_block.is_some())
+                                + facts.as_ref().map_or(0, |block| {
+                                    crate::chat_tools::message_tokens(block) + 8
+                                })
+                                + footer_tokens;
+                            if let Some((before, after)) =
+                                working.compact_to(&messages, budget.saturating_sub(extra))
                             {
                                 emit_trace(
                                     wiring.traces,
@@ -1544,20 +1617,16 @@ impl AgentLoop {
                                 });
                             }
                         }
-                    } else if let Some(budget) = adapter.context_budget().or(options.context_budget)
-                    {
-                        // The provider request allows up to 4096 output tokens.
-                        let budget = match phase_model.as_ref() {
-                            Some((_, (_, Some(window), _))) => {
-                                budget.min(window.saturating_sub(4096) as usize)
-                            }
-                            _ => budget,
-                        };
-                        let budget = budget.saturating_sub(overhead + skill_tokens);
-                        let mut tokens: usize =
-                            messages.iter().map(crate::chat_tools::message_tokens).sum();
+                    } else if let Some(budget) = if retry_context { Some(0) } else { page_budget } {
+                        let budget = budget.min(adapter_budget.unwrap_or(budget)).saturating_sub(
+                            tool_tokens
+                                + skill_tokens
+                                + framing * usize::from(skill_block.is_some())
+                                + footer_tokens,
+                        );
+                        let mut tokens = message_tokens(&messages);
                         if facts.as_ref().is_some_and(|block| {
-                            tokens + crate::chat_tools::message_tokens(block) > budget
+                            tokens + crate::chat_tools::message_tokens(block) + framing > budget
                         }) {
                             facts = None;
                         }
@@ -1590,6 +1659,14 @@ impl AgentLoop {
                                 .map(|(index, message)| crate::compaction::CompactMessage {
                                     id: index.to_string(),
                                     role: match message {
+                                        ModelMessage::User(_) if replayed.contains(&index) => {
+                                            if replayed_tools.contains(&index) {
+                                                "tool"
+                                            } else {
+                                                "assistant"
+                                            }
+                                            .to_string()
+                                        }
                                         ModelMessage::User(_) | ModelMessage::UserImages { .. } => {
                                             "user".to_string()
                                         }
@@ -1599,8 +1676,15 @@ impl AgentLoop {
                                     },
                                     text: match message {
                                         ModelMessage::System(text)
-                                        | ModelMessage::User(text)
                                         | ModelMessage::UserImages { text, .. } => text.clone(),
+                                        ModelMessage::User(text)
+                                            if replayed_tools.contains(&index) =>
+                                        {
+                                            text.strip_prefix(REPLAYED_TOOL_PREFIX)
+                                                .expect("replayed tool prefix")
+                                                .to_owned()
+                                        }
+                                        ModelMessage::User(text) => text.clone(),
                                         ModelMessage::ToolResult { output, .. } => output.clone(),
                                         // Compaction drops call ids, so a kept
                                         // call is replayed as plain text, like
@@ -1625,11 +1709,11 @@ impl AgentLoop {
                                         _ => 0,
                                     },
                                     thinking: None,
-                                    // Keep the goal and the latest tool results.
-                                    protected: matches!(
-                                        message,
-                                        ModelMessage::User(_) | ModelMessage::UserImages { .. }
-                                    ),
+                                    protected: !replayed.contains(&index)
+                                        && matches!(
+                                            message,
+                                            ModelMessage::User(_) | ModelMessage::UserImages { .. }
+                                        ),
                                 })
                                 .collect();
                             let result = crate::compaction::compact(
@@ -1638,20 +1722,21 @@ impl AgentLoop {
                                 None,
                             );
                             let mut compacted = vec![messages[0].clone()];
-                            if let Some(summary) = &result.summary {
-                                compacted.push(ModelMessage::User(format!(
-                                    "[context summary] {summary}"
-                                )));
-                            }
+                            let mut next_replayed = BTreeSet::new();
+                            let mut next_replayed_tools = BTreeSet::new();
                             let mut remapped_positions = VecDeque::new();
                             for kept in &result.kept {
+                                if !kept.protected {
+                                    next_replayed.insert(compacted.len());
+                                }
                                 if kept.role == "tool" {
                                     // Tool results lose their call ids in the
                                     // summary model; a compacted tool result is
                                     // delivered as user text so the next
                                     // inference sees the content.
+                                    next_replayed_tools.insert(compacted.len());
                                     compacted.push(ModelMessage::User(format!(
-                                        "[tool result] {}",
+                                        "{REPLAYED_TOOL_PREFIX}{}",
                                         kept.text
                                     )));
                                 } else if kept.images > 0 {
@@ -1665,36 +1750,52 @@ impl AgentLoop {
                                     compacted.push(ModelMessage::User(kept.text.clone()));
                                 }
                             }
-                            emit_trace(
-                                wiring.traces,
-                                &trace_id,
-                                &attempt_id,
-                                &agent_name,
-                                "context.compacted",
-                                &format!(
-                                    "{} -> {} tokens",
-                                    result.before_tokens, result.after_tokens
-                                ),
-                                None,
-                            );
-                            notice(HarnessNoticeKind::Compaction {
-                                before_tokens: result.before_tokens,
-                                after_tokens: result.after_tokens,
-                            });
-                            messages = compacted;
-                            tool_image_positions = remapped_positions;
-                        }
-                        if phase_model.is_some()
-                            && messages
-                                .iter()
-                                .map(crate::chat_tools::message_tokens)
-                                .sum::<usize>()
-                                > budget
-                        {
-                            return Err(AgentError::Tool(
-                                "The phase input and tools do not fit the model context window."
-                                    .into(),
-                            ));
+                            let mut after = message_tokens(&compacted);
+                            if let Some(summary) = &result.summary {
+                                let summary =
+                                    ModelMessage::User(format!("[context summary] {summary}"));
+                                let with_summary =
+                                    after + message_tokens(std::slice::from_ref(&summary));
+                                if !retry_context
+                                    && with_summary < tokens
+                                    && with_summary
+                                        + tool_tokens
+                                        + skill_tokens
+                                        + framing * usize::from(skill_block.is_some())
+                                        + footer_tokens
+                                        <= hard_budget.unwrap_or(usize::MAX)
+                                {
+                                    compacted.insert(1, summary);
+                                    next_replayed =
+                                        next_replayed.into_iter().map(|index| index + 1).collect();
+                                    next_replayed.insert(1);
+                                    next_replayed_tools = next_replayed_tools
+                                        .into_iter()
+                                        .map(|index| index + 1)
+                                        .collect();
+                                    remapped_positions.iter_mut().for_each(|index| *index += 1);
+                                    after = with_summary;
+                                }
+                            }
+                            if after < tokens {
+                                emit_trace(
+                                    wiring.traces,
+                                    &trace_id,
+                                    &attempt_id,
+                                    &agent_name,
+                                    "context.compacted",
+                                    &format!("{tokens} -> {after} tokens"),
+                                    None,
+                                );
+                                notice(HarnessNoticeKind::Compaction {
+                                    before_tokens: tokens,
+                                    after_tokens: after,
+                                });
+                                messages = compacted;
+                                replayed = next_replayed;
+                                replayed_tools = next_replayed_tools;
+                                tool_image_positions = remapped_positions;
+                            }
                         }
                     }
 
@@ -1703,12 +1804,6 @@ impl AgentLoop {
                     let response = if let Some(call) = first_task.take() {
                         ModelResponse::ToolCalls(vec![call])
                     } else {
-                        if let Some((ledger, card)) =
-                            options.card_budget.filter(|_| spending.is_none())
-                        {
-                            ledger.charge_model_call(card).map_err(AgentError::Tool)?;
-                        }
-                        requests += 1;
                         let extras =
                             usize::from(skill_block.is_some()) + usize::from(facts.is_some());
                         let mut projected = if let Some(working) = &working {
@@ -1723,6 +1818,18 @@ impl AgentLoop {
                             meter.append(input, footer);
                         }
                         input.splice(1..1, facts.into_iter().chain(skill_block));
+                        let estimated_input = message_tokens(input) + tool_tokens;
+                        if let Some(limit) = hard_budget.filter(|limit| estimated_input > *limit) {
+                            return Err(AgentError::Tool(format!(
+                                "The input and tools do not fit the model context window: estimated {estimated_input} prompt tokens, limit {limit}. Shorten the input or narrow the tool requests."
+                            )));
+                        }
+                        if let Some((ledger, card)) =
+                            options.card_budget.filter(|_| spending.is_none())
+                        {
+                            ledger.charge_model_call(card).map_err(AgentError::Tool)?;
+                        }
+                        requests += 1;
                         if !skill_versions.is_empty() {
                             if let Some((scope, p)) = upkeep_scope {
                                 scope
@@ -1735,11 +1842,7 @@ impl AgentLoop {
                                 phase,
                                 model: model.clone(),
                                 window: *window,
-                                estimated_input: input
-                                    .iter()
-                                    .map(crate::chat_tools::message_tokens)
-                                    .sum::<usize>()
-                                    + overhead,
+                                estimated_input,
                             };
                             if let (Some(sessions), Some(id)) = (wiring.sessions, &session_id) {
                                 sessions
@@ -1760,6 +1863,14 @@ impl AgentLoop {
                         if interrupt().is_some() {
                             continue;
                         }
+                        if !retry_context
+                            && hard_budget.is_none()
+                            && result.as_ref().is_err_and(provider_context_refusal)
+                        {
+                            retry_context = true;
+                            continue;
+                        }
+                        retry_context = false;
                         result?
                     };
                     if !direct && !matches!(response, ModelResponse::ModelSwitched { .. }) {
@@ -1958,13 +2069,14 @@ impl AgentLoop {
                                 let cancellation = cancellation.as_ref();
                                 let child_tool_run = tool_run.as_ref();
                                 let outcomes: Vec<_> = std::thread::scope(|scope| {
-                                    let registry = &self.tools;
+                                    let registry = &tools;
                                     let handles: Vec<_> = calls
                                         .iter()
                                         .map(|call| {
                                             let egress = &egress;
                                             scope.spawn(move || {
                                                 let mut paths = Default::default();
+                                                let mut model_preview = None;
                                                 let notices = std::cell::RefCell::new(Vec::new());
                                                 let result = if let Some(reason) = interrupt() {
                                                     Err(crate::tools::ToolError::Interrupted(
@@ -2004,6 +2116,7 @@ impl AgentLoop {
                                                             track_paths.then_some(&mut paths),
                                                             None,
                                                             &call.id,
+                                                            Some(&mut model_preview),
                                                         )
                                                     }
                                                 } else {
@@ -2016,9 +2129,10 @@ impl AgentLoop {
                                                         track_paths.then_some(&mut paths),
                                                         None,
                                                         &call.id,
+                                                        Some(&mut model_preview),
                                                     )
                                                 };
-                                                (result, paths, notices.into_inner())
+                                                (result, paths, notices.into_inner(), model_preview)
                                             })
                                         })
                                         .collect();
@@ -2032,6 +2146,7 @@ impl AgentLoop {
                                                     )),
                                                     Default::default(),
                                                     Vec::new(),
+                                                    None,
                                                 )
                                             })
                                         })
@@ -2040,7 +2155,7 @@ impl AgentLoop {
                                 if cancelled() {
                                     return Ok(steps);
                                 }
-                                for (call, (outcome, _, _)) in calls.iter().zip(&outcomes) {
+                                for (call, (outcome, _, _, _)) in calls.iter().zip(&outcomes) {
                                     if outcome
                                         .as_ref()
                                         .map_or(true, |r| r.output.starts_with("error:"))
@@ -2050,7 +2165,8 @@ impl AgentLoop {
                                     }
                                 }
                                 let mut spending_pause = None;
-                                for (call, (outcome, paths, notices)) in calls.iter().zip(outcomes)
+                                for (call, (outcome, paths, notices, model_preview)) in
+                                    calls.iter().zip(outcomes)
                                 {
                                     for kind in notices {
                                         notice(kind);
@@ -2090,7 +2206,11 @@ impl AgentLoop {
                                         options.observer,
                                         call,
                                         &step.result.output,
-                                        crate::tool_text::model(&call.name, &step.result.output),
+                                        crate::tool_text::model(
+                                            &call.name,
+                                            model_preview.as_deref().unwrap_or(&step.result.output),
+                                        ),
+                                        result_limit,
                                     );
                                     if !paths.is_empty() {
                                         if let Some(instructions) = instructions.as_deref_mut() {
@@ -2162,6 +2282,7 @@ impl AgentLoop {
                                         &call,
                                         &output,
                                         crate::tool_text::prose(&output),
+                                        result_limit,
                                     );
                                     record_tool(
                                         wiring.sessions,
@@ -2354,6 +2475,7 @@ impl AgentLoop {
                                             &call,
                                             &result.output,
                                             crate::tool_text::model(&call.name, &result.output),
+                                            result_limit,
                                         );
                                         record_tool(
                                             wiring.sessions,
@@ -2446,6 +2568,7 @@ impl AgentLoop {
                                     None => None,
                                 };
                                 let mut paths = Default::default();
+                                let mut model_preview = None;
                                 let result = if let Some(status) = previously_done {
                                     emit_trace(
                                         wiring.traces,
@@ -2527,7 +2650,7 @@ impl AgentLoop {
                                                 context, ctx, initial, target,
                                             )
                                         };
-                                        self.tools.call_in_run(
+                                        tools.call_in_run(
                                             &call.name,
                                             authorized_args,
                                             ctx,
@@ -2536,6 +2659,7 @@ impl AgentLoop {
                                             instructions.is_some().then_some(&mut paths),
                                             Some(&redirect_policy),
                                             dispatch_id.as_ref(),
+                                            Some(&mut model_preview),
                                         )
                                     };
                                     let outcome = if let Some(scope) = checkpoint.filter(|_| {
@@ -2654,7 +2778,11 @@ impl AgentLoop {
                                     options.observer,
                                     &call,
                                     &result.output,
-                                    crate::tool_text::model(&call.name, &result.output),
+                                    crate::tool_text::model(
+                                        &call.name,
+                                        model_preview.as_deref().unwrap_or(&result.output),
+                                    ),
+                                    result_limit,
                                 );
                                 if !paths.is_empty() {
                                     if let Some(instructions) = instructions.as_deref_mut() {

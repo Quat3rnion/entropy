@@ -32,6 +32,7 @@ struct Request {
     deadline: Instant,
     reply: mpsc::Sender<Result<String, String>>,
     cancellation: Option<crate::subagents::Cancellation>,
+    preview_limit: usize,
 }
 
 struct Worker {
@@ -44,6 +45,79 @@ pub struct Browser {
     executable: Option<PathBuf>,
     worker: Mutex<Option<Worker>>,
     controller_address: Mutex<Option<std::net::SocketAddr>>,
+}
+
+fn format_read_page(title: &str, visible: &Value, limit: usize) -> Result<String, String> {
+    let offset = visible["offset"]
+        .as_u64()
+        .ok_or("browser read did not return an offset")?;
+    let text = visible["text"]
+        .as_str()
+        .ok_or("browser read did not return text")?;
+    let end = offset
+        .checked_add(text.encode_utf16().count() as u64)
+        .ok_or("browser read offset overflow")?;
+    let more = visible["next_offset"].as_u64().is_some();
+    let render = |title: &str, part: &str| {
+        let next = (more || part.len() < text.len()).then(|| {
+            if part.len() == text.len() {
+                end
+            } else {
+                offset + part.encode_utf16().count() as u64
+            }
+        });
+        json!({"title":title,"text":part,"offset":offset,"next_offset":next}).to_string()
+    };
+    let size = |output: &str| crate::tool_text::model("browser", output).len();
+    let fit =
+        |title: &str| crate::tools::fit_text_page(text, limit, |part| render(title, part), size);
+    if let Some(page) = fit(title) {
+        return Ok(page);
+    }
+    // Browser read carries a title, but no URL. Keep a short title only if
+    // the complete frame fits; source offsets never depend on metadata.
+    let end = title.floor_char_boundary(title.len().min(128));
+    if end < title.len() {
+        let title = format!("{}…", &title[..end]);
+        if let Some(page) = fit(&title) {
+            return Ok(page);
+        }
+    }
+    if let Some(page) = fit("") {
+        return Ok(page);
+    }
+    let empty = render("", "");
+    if size(&empty) <= limit {
+        return Ok(empty);
+    }
+    // Leave the offset unchanged when no text was shown.
+    let marker = if more || !text.is_empty() {
+        format!("offset={offset}")
+    } else {
+        "end of page".into()
+    };
+    Ok(if marker.len() <= limit {
+        marker
+    } else {
+        "[cut]"[..limit.min(5)].to_owned()
+    })
+}
+
+pub(crate) fn repage_read(output: &str, limit: usize) -> Option<String> {
+    let page: Value = serde_json::from_str(output).ok()?;
+    if page.as_object()?.len() != 4 {
+        return None;
+    }
+    let title = page["title"].as_str()?;
+    page.get("next_offset")?;
+    let offset = page["offset"].as_u64()?;
+    let count = page["text"].as_str()?.encode_utf16().count() as u64;
+    let end = offset.checked_add(count)?;
+    if !page["next_offset"].is_null() && page["next_offset"].as_u64()? != end {
+        return None;
+    }
+    let output = format_read_page(title, &page, limit).ok()?;
+    Some(crate::tool_text::model("browser", &output).into_owned())
 }
 
 fn executable(path: &Path) -> bool {
@@ -141,6 +215,7 @@ impl Browser {
             args,
             allowlist,
             None,
+            48 * 1024,
         )
     }
 
@@ -154,6 +229,7 @@ impl Browser {
         args: &Value,
         allowlist: &[String],
         cancellation: Option<&crate::subagents::Cancellation>,
+        preview_limit: usize,
     ) -> Result<String, String> {
         let destinations = self.destinations(allowlist)?;
         let action = args["action"]
@@ -179,7 +255,15 @@ impl Browser {
                         .ok_or("browser text is required (up to 4096 bytes)")?;
                 }
             }
-            "read" | "screenshot" | "close" => {}
+            "read" => {
+                if args
+                    .get("limit")
+                    .is_some_and(|limit| !limit.as_u64().is_some_and(|n| (1..=6000).contains(&n)))
+                {
+                    return Err("browser read limit must be an integer from 1 to 6000".into());
+                }
+            }
+            "screenshot" | "close" => {}
             _ => return Err("unsupported browser action".into()),
         }
         let deadline = Instant::now() + TIMEOUT;
@@ -217,6 +301,7 @@ impl Browser {
             reply,
             deadline,
             cancellation: cancellation.map(|token| token.for_operation()),
+            preview_limit,
         })
         .map_err(|_| "browser is busy")?;
         receive
@@ -311,6 +396,7 @@ fn serve(recv: mpsc::Receiver<Request>, root: PathBuf, executable: PathBuf) {
                     &request.args,
                     request.deadline,
                     request.attachment_scope.as_ref(),
+                    request.preview_limit,
                 );
                 let interrupted = page.cancellation.take().and_then(|token| token.reason());
                 if interrupted.is_some() || (result.is_err() && (action == "open" || page.failed)) {
@@ -614,6 +700,7 @@ impl Page {
         args: &Value,
         deadline: Instant,
         attachment_scope: Option<&(Arc<AttachmentStore>, String)>,
+        preview_limit: usize,
     ) -> Result<String, String> {
         let action = args["action"].as_str().expect("validated action");
         if action == "open" {
@@ -645,12 +732,17 @@ impl Page {
             "open" => Ok(json!({"title":title}).to_string()),
             "read" => {
                 let offset = args["offset"].as_u64().unwrap_or(0).min(u32::MAX.into());
+                let limit = args["limit"].as_u64().unwrap_or(6000);
                 let visible = self.evaluate(&format!(
-                    "(() => {{ const t = document.body?.innerText || ''; const start = Math.min({offset}, t.length);\
-                      const end = Math.min(start + 6000, t.length);\
+                    "(() => {{ const t = document.body?.innerText || ''; let start = Math.min({offset}, t.length);\
+                      const low = i => t.charCodeAt(i) >= 0xdc00 && t.charCodeAt(i) <= 0xdfff;\
+                      if (start && low(start)) --start;\
+                      let end = Math.min(start + {limit}, t.length);\
+                      if (low(end)) --end;\
+                      if (end === start && start < t.length) throw Error('limit splits a character');\
                       return {{text:t.slice(start,end), offset:start, next_offset:end < t.length ? end : null}}; }})()"
                 ), deadline)?;
-                Ok(json!({"title":title,"text":visible["text"],"offset":visible["offset"],"next_offset":visible["next_offset"]}).to_string())
+                format_read_page(title, &visible, preview_limit)
             }
             "screenshot" => {
                 let screenshot = self.cdp(

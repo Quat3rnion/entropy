@@ -3,11 +3,724 @@
 //! loop keeps its constraints and recent work instead of failing on context.
 
 use harness::agent::{
-    AgentLoop, InferenceRouter, ModelResponse, ProjectPolicy, RunOptions, ScriptedModel, ToolCall,
+    AgentError, AgentLoop, InferenceRoute, InferenceRouter, ModelAdapter, ModelMessage,
+    ModelResponse, ProjectPolicy, RunOptions, ScriptedModel, ToolCall,
 };
+use harness::fixture::DisposableRepo;
 use harness::tools::{ToolContext, ToolRegistry, ToolServices};
 use serde_json::json;
 use std::sync::Arc;
+
+#[test]
+fn smaller_fallback_recaps_results_that_compaction_replayed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Default)]
+    struct Switch(AtomicBool);
+    impl ModelAdapter for Switch {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn context_budget(&self) -> Option<usize> {
+            Some(40_000)
+        }
+        fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+            let window = if self.0.load(Ordering::Relaxed) {
+                32_768
+            } else {
+                160_000
+            };
+            Some(("fixture".into(), Some(window), 0))
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            let results: Vec<_> = messages
+                .iter()
+                .filter_map(|message| match message {
+                    ModelMessage::User(text) => text.strip_prefix("[tool result] "),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(results.len(), 4);
+            if !self.0.swap(true, Ordering::Relaxed) {
+                assert!(results.iter().all(|text| text.len() > 10_000));
+                return Ok(ModelResponse::ModelSwitched {
+                    from: "large".into(),
+                    to: "small".into(),
+                    reason: "fixture".into(),
+                });
+            }
+            assert!(results.iter().all(|text| text.len() <= (32_768 - 4096) / 8));
+            Ok(ModelResponse::Text("done".into()))
+        }
+    }
+    let repo = DisposableRepo::new("m47-fallback");
+    let ctx = basic_context(&repo);
+    let history = (0..4)
+        .map(|i| ModelMessage::ToolResult {
+            id: i.to_string(),
+            output: format!("result {i}\n{}", "x".repeat(18_000)),
+        })
+        .collect::<Vec<_>>();
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::<Switch>::default()]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        &"g".repeat(12_000),
+        ProjectPolicy::scripted(),
+        &ctx,
+        RunOptions {
+            history: Some(&history),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn smaller_fallback_preserves_numbered_read_continuation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Fallback(AtomicUsize);
+    impl ModelAdapter for Fallback {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+            Some((
+                "fixture".into(),
+                Some(if self.0.load(Ordering::Relaxed) > 1 {
+                    32_768
+                } else {
+                    524_288
+                }),
+                0,
+            ))
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            let turn = self.0.fetch_add(1, Ordering::Relaxed);
+            if turn == 0 {
+                return Ok(ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "numbered".into(),
+                    name: "read".into(),
+                    arguments: json!({"path":"lines.txt","offset":10,"limit":200}),
+                }]));
+            }
+            let Some(ModelMessage::ToolResult { output, .. }) = messages.last() else {
+                panic!("no read")
+            };
+            if turn == 1 {
+                assert!(output.contains("continue with offset 210"));
+                assert!(output.len() > 3584);
+                return Ok(ModelResponse::ModelSwitched {
+                    from: "large".into(),
+                    to: "small".into(),
+                    reason: "fixture".into(),
+                });
+            }
+            assert!(output.len() <= 3584);
+            let mut lines = output.lines().rev();
+            let footer = lines.next().unwrap();
+            let number = lines
+                .next()
+                .unwrap()
+                .split_once('\t')
+                .unwrap()
+                .0
+                .trim()
+                .parse::<usize>()
+                .unwrap();
+            assert!(number < 210);
+            assert_eq!(
+                footer,
+                format!("[10-{number} of 400 lines] continue with offset {number}")
+            );
+            Ok(ModelResponse::Text("done".into()))
+        }
+    }
+    let repo = DisposableRepo::new("m47-numbered-fallback");
+    std::fs::write(
+        repo.root.join("lines.txt"),
+        format!("line {}\n", "é".repeat(48)).repeat(400),
+    )
+    .unwrap();
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::<Fallback>::default()]),
+        ToolRegistry::builtins(),
+    )
+    .run(
+        "read line pages",
+        ProjectPolicy::scripted(),
+        &basic_context(&repo),
+    )
+    .unwrap();
+}
+
+#[test]
+fn smaller_fallback_keeps_artifact_byte_page_offsets_exact() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Fallback(AtomicUsize);
+    impl ModelAdapter for Fallback {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+            let window = if self.0.load(Ordering::Relaxed) >= 3 {
+                32_768
+            } else {
+                524_288
+            };
+            Some(("fixture".into(), Some(window), 0))
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            let turn = self.0.fetch_add(1, Ordering::Relaxed);
+            let output = match messages.last() {
+                Some(ModelMessage::ToolResult { output, .. }) => output.as_str(),
+                _ => "",
+            };
+            let request = match turn {
+                0 => ("grep", json!({"pattern":"needle"})),
+                1 => {
+                    let (_, path) = output
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .trim_end_matches(']')
+                        .rsplit_once("; ")
+                        .unwrap();
+                    (
+                        "read",
+                        json!({"path":path,"byte_offset":10_000,"max_bytes":48_000}),
+                    )
+                }
+                2 => {
+                    assert!(output.len() > 40_000);
+                    return Ok(ModelResponse::ModelSwitched {
+                        from: "large".into(),
+                        to: "small".into(),
+                        reason: "transient".into(),
+                    });
+                }
+                _ => {
+                    assert!(output.len() <= 3584);
+                    let (head, body) = output.split_once('\n').unwrap();
+                    let (_, span) = head.split_once("; bytes 10000-").unwrap();
+                    let next: usize = span.split_once(" of ").unwrap().0.parse().unwrap();
+                    let (body, footer) = body
+                        .rsplit_once("\n[tool result truncated; continue with byte_offset ")
+                        .expect("continued byte page");
+                    assert_eq!(next - 10_000, body.len());
+                    assert_eq!(footer.trim_end(), format!("{next}]"));
+                    return Ok(ModelResponse::Text("done".into()));
+                }
+            };
+            Ok(ModelResponse::ToolCalls(vec![ToolCall {
+                id: turn.to_string(),
+                name: request.0.into(),
+                arguments: request.1,
+            }]))
+        }
+    }
+    let repo = DisposableRepo::new("m47-repage");
+    std::fs::write(
+        repo.root.join("source.txt"),
+        "needle ".to_string() + &"é".repeat(60_000),
+    )
+    .unwrap();
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::<Fallback>::default()]),
+        ToolRegistry::builtins(),
+    )
+    .run(
+        "read artifact",
+        ProjectPolicy::scripted(),
+        &basic_context(&repo),
+    )
+    .unwrap();
+}
+
+#[test]
+fn compaction_drops_optional_summary_when_it_alone_would_overflow() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    #[derive(Default)]
+    struct Switch(AtomicU64);
+    impl ModelAdapter for Switch {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+            let window = self.0.load(Ordering::Relaxed);
+            Some((
+                "fixture".into(),
+                Some(if window == 0 { 100_000 } else { window }),
+                0,
+            ))
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            if self.0.load(Ordering::Relaxed) == 0 {
+                // Set just enough space for the protected input and four
+                // short retained messages, but not a 512-byte recap.
+                let kept = messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != 1)
+                    .map(|(_, m)| harness::chat_tools::message_tokens(m) + 8)
+                    .sum::<usize>();
+                self.0.store((kept + 16 + 4096) as u64, Ordering::Relaxed);
+                return Ok(ModelResponse::ModelSwitched {
+                    from: "large".into(),
+                    to: "small".into(),
+                    reason: "fixture".into(),
+                });
+            }
+            assert!(!messages
+                .iter()
+                .any(|m| matches!(m, ModelMessage::User(t) if t.starts_with("[context summary]"))));
+            assert!(messages
+                .iter()
+                .any(|m| matches!(m, ModelMessage::User(t) if t.starts_with("protected goal"))));
+            Ok(ModelResponse::Text("done".into()))
+        }
+    }
+    let repo = DisposableRepo::new("m47-summary");
+    let ctx = basic_context(&repo);
+    let history = std::iter::once("x".repeat(12_000))
+        .chain((0..4).map(|_| "prior reply".into()))
+        .map(|text| ModelMessage::Assistant {
+            text,
+            tool_calls: vec![],
+        })
+        .collect::<Vec<_>>();
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::<Switch>::default()]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        &format!("protected goal\n{}", "g".repeat(4000)),
+        ProjectPolicy::scripted(),
+        &ctx,
+        RunOptions {
+            history: Some(&history),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+}
+
+fn basic_context(repo: &DisposableRepo) -> ToolContext<'_> {
+    ToolContext {
+        root: repo.root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),
+        card_id: "card-ctx".into(),
+        owner: "tester".into(),
+        services: ToolServices::default(),
+        board: None,
+        journal: None,
+    }
+}
+
+#[test]
+fn artifact_read_permission_rules_keep_the_advertised_uri() {
+    use harness::tool_permissions::{
+        OrderedRule, PermissionSet, PermissionStore, ToolPermission, ToolRule,
+    };
+    let repo = DisposableRepo::new("m47-artifact-permission");
+    let ctx = basic_context(&repo);
+    let permission = |allowed| {
+        let uri = "artifact://grep/abcd0123-4321-4321-4321-abcdabcdabcd.txt";
+        let store = PermissionStore::open_in_memory().unwrap();
+        let action = if allowed {
+            ToolPermission::Allow
+        } else {
+            ToolPermission::Deny
+        };
+        let default = if allowed {
+            ToolPermission::Deny
+        } else {
+            ToolPermission::Allow
+        };
+        let mut set = PermissionSet::new(default);
+        let rule: OrderedRule = serde_json::from_value(json!({
+            "tool": "read", "path": uri, "literal": true, "permission":action
+        }))
+        .unwrap();
+        set.rules.push(ToolRule::Ordered(rule));
+        store.set("worker", &set).unwrap();
+        let steps = AgentLoop::new(
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "artifact-read".into(),
+                    name: "read".into(),
+                    arguments: json!({"path":uri}),
+                }]),
+                ModelResponse::Text("done".into()),
+            ]))]),
+            ToolRegistry::builtins(),
+        )
+        .run_with(
+            "read artifact",
+            ProjectPolicy::scripted(),
+            &ctx,
+            RunOptions {
+                permissions: Some(&store),
+                tool_errors_to_model: true,
+                ..RunOptions::default()
+            },
+        );
+        if allowed {
+            assert!(steps.unwrap()[0]
+                .result
+                .output
+                .contains("grep result is not available in this run"));
+        } else {
+            assert!(steps.unwrap_err().to_string().contains("denied"));
+        }
+    };
+    permission(true);
+    permission(false);
+}
+
+#[test]
+fn parallel_read_preview_and_record_use_the_same_file_snapshot() {
+    use harness::chat_model::ChatEvent;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct ReadBoth(AtomicUsize);
+    impl ModelAdapter for ReadBoth {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn context_budget(&self) -> Option<usize> {
+            Some(8192)
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Ok(ModelResponse::ToolCalls(
+                    ["first.txt", "second.txt"]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, path)| ToolCall {
+                            id: i.to_string(),
+                            name: "read".into(),
+                            arguments: json!({"path":path}),
+                        })
+                        .collect(),
+                ));
+            }
+            let Some(ModelMessage::ToolResult { output, .. }) = messages.last() else {
+                panic!("read result missing")
+            };
+            assert!(output.lines().nth(1).unwrap().starts_with("ORIGINAL"));
+            assert!(output.contains("continue with byte_offset"));
+            Ok(ModelResponse::Text("done".into()))
+        }
+    }
+    let repo = DisposableRepo::new("m47-read-snapshot");
+    std::fs::write(repo.root.join("first.txt"), "first").unwrap();
+    let second = repo.root.join("second.txt");
+    std::fs::write(&second, "ORIGINAL".repeat(4000)).unwrap();
+    let observer = |event| {
+        if matches!(event, ChatEvent::ToolResult { id, .. } if id == "0") {
+            std::fs::write(&second, "REPLACED".repeat(4000)).unwrap();
+        }
+    };
+    let output = AgentLoop::new(
+        InferenceRouter::new(vec![Box::<ReadBoth>::default()]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "read two files",
+        ProjectPolicy::scripted(),
+        &basic_context(&repo),
+        RunOptions {
+            observer: Some(&observer),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(output[1].result.output.starts_with("     1\tORIGINAL"));
+}
+
+#[test]
+fn agent_can_read_full_grep_artifact_during_run() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Search(AtomicUsize);
+    impl ModelAdapter for Search {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn context_budget(&self) -> Option<usize> {
+            Some(8192)
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            let turn = self.0.fetch_add(1, Ordering::Relaxed);
+            let output = match messages.last() {
+                Some(ModelMessage::ToolResult { output, .. }) => output.as_str(),
+                _ => "",
+            };
+            let (name, arguments) = match turn {
+                0 => ("grep", json!({"pattern":"needle","head_limit":1})),
+                1 => {
+                    let (_, path) = output
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .trim_end_matches(']')
+                        .rsplit_once("; ")
+                        .expect("grep summary with path");
+                    assert!(path.starts_with("artifact://grep/"));
+                    (
+                        "read",
+                        json!({"path":path,"byte_offset":1_000_000,"max_bytes":128}),
+                    )
+                }
+                2 => {
+                    assert!(output.contains("needle end-of-bundle"));
+                    ("read", json!({"path":"web/dist/app.min.js","limit":1}))
+                }
+                3 => {
+                    assert!(output.len() <= 1024);
+                    assert!(output.contains("continue with byte_offset "));
+                    (
+                        "read",
+                        json!({"path":"web/dist/app.min.js","byte_offset":1_000_000}),
+                    )
+                }
+                _ => {
+                    assert_eq!(output.lines().nth(1), Some("needle end-of-bundle"));
+                    return Ok(ModelResponse::Text("done".into()));
+                }
+            };
+            Ok(ModelResponse::ToolCalls(vec![ToolCall {
+                id: turn.to_string(),
+                name: name.into(),
+                arguments,
+            }]))
+        }
+    }
+    let repo = DisposableRepo::new("m47-grep-artifact");
+    std::fs::create_dir_all(repo.root.join("web/dist")).unwrap();
+    std::fs::write(repo.root.join("a"), "needle first\n").unwrap();
+    std::fs::write(
+        repo.root.join("web/dist/app.min.js"),
+        "x".repeat(1_000_000) + "needle end-of-bundle\n",
+    )
+    .unwrap();
+    let state = DisposableRepo::new("m47-grep-state");
+    let mut ctx = basic_context(&repo);
+    ctx.services.state_dir = Some(state.root.clone());
+    let steps = AgentLoop::new(
+        InferenceRouter::new(vec![Box::<Search>::default()]),
+        ToolRegistry::builtins(),
+    )
+    .run("find needle", ProjectPolicy::scripted(), &ctx)
+    .unwrap();
+    assert_eq!(steps.len(), 4);
+    assert!(steps[1].result.output.contains("needle end-of-bundle"));
+    assert!(!state.root.join("tool-results").exists());
+    let hash = harness::types::revision_of(
+        state
+            .root
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    let temp = std::env::temp_dir().join(format!("entropy-grep-results-{hash}"));
+    assert!(!std::fs::read_dir(temp).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("run-")));
+}
+
+#[test]
+fn model_gets_bounded_tool_previews_but_transcript_keeps_exact_output() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ReadModel {
+        turn: AtomicUsize,
+        parallel: bool,
+    }
+    impl ModelAdapter for ReadModel {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn context_budget(&self) -> Option<usize> {
+            Some(32 * 1024)
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            if self.turn.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Ok(ModelResponse::ToolCalls(
+                    (0..if self.parallel { 2 } else { 1 })
+                        .map(|index| ToolCall {
+                            id: index.to_string(),
+                            name: "read".into(),
+                            arguments: json!({"path":format!("bulk-{index}.txt")}),
+                        })
+                        .collect(),
+                ));
+            }
+            let results: Vec<_> = messages
+                .iter()
+                .filter_map(|msg| match msg {
+                    ModelMessage::ToolResult { output, .. } => Some(output),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(results.len(), if self.parallel { 2 } else { 1 });
+            for result in results {
+                assert!(result.len() <= 4096, "{} bytes sent to model", result.len());
+                assert!(result.contains("[tool result truncated"));
+                assert!(!result.contains("exact tail"));
+            }
+            Ok(ModelResponse::Text("done".into()))
+        }
+    }
+    let repo = DisposableRepo::new("m47-bulk");
+    let data = "é".repeat(500_000) + "exact tail";
+    for index in 0..2 {
+        std::fs::write(repo.root.join(format!("bulk-{index}.txt")), &data).unwrap();
+    }
+    let ctx = ToolContext {
+        root: repo.root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),
+        card_id: "card-ctx".into(),
+        owner: "tester".into(),
+        services: ToolServices::default(),
+        board: None,
+        journal: None,
+    };
+    let registry = harness::sessions::SessionRegistry::open_in_memory().unwrap();
+    for parallel in [false, true] {
+        let session = registry.create("tester", "fixture", "read files").unwrap();
+        let steps = AgentLoop::new(
+            InferenceRouter::new(vec![Box::new(ReadModel {
+                turn: AtomicUsize::new(0),
+                parallel,
+            })]),
+            ToolRegistry::builtins(),
+        )
+        .run_with(
+            "read files",
+            ProjectPolicy::scripted(),
+            &ctx,
+            RunOptions {
+                sessions: Some(&registry),
+                session_id: Some(&session.id),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        let expected_count = if parallel { 2 } else { 1 };
+        assert_eq!(steps.len(), expected_count);
+        for step in steps {
+            assert!(step.result.output.contains(&data));
+        }
+        let transcript = registry.transcript(&session.id).unwrap();
+        let rows: Vec<_> = transcript.iter().filter(|row| row.role == "tool").collect();
+        assert_eq!(rows.len(), expected_count);
+        for row in rows {
+            let payload: serde_json::Value = serde_json::from_str(&row.text).unwrap();
+            assert!(payload["output"].as_str().unwrap().contains(&data));
+        }
+    }
+}
+
+#[test]
+fn unknown_window_retries_a_provider_context_refusal_once_after_compaction() {
+    struct Refuses(std::sync::atomic::AtomicUsize);
+    impl ModelAdapter for Refuses {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+            Some(("unknown".into(), None, 0))
+        }
+        fn context_budget(&self) -> Option<usize> {
+            Some(96_000)
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            let attempt = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let old = messages.iter().any(|message| {
+                matches!(message, ModelMessage::Assistant { text, .. } if text.starts_with("old"))
+            });
+            assert_eq!(old, attempt == 0, "retry must compact the old replies");
+            assert!(
+                matches!(messages.last(), Some(ModelMessage::User(goal)) if goal == "keep this goal")
+            );
+            assert!(attempt < 2, "context retries must stop after one");
+            Err(AgentError::Tool(format!(
+                "model request failed: HTTP 400: context_length_exceeded ({attempt})"
+            )))
+        }
+    }
+    let repo = DisposableRepo::new("m47-provider-context-refusal");
+    let history: Vec<_> = (0..6)
+        .map(|_| ModelMessage::Assistant {
+            text: format!("old {}", "[x,y]".repeat(100)),
+            tool_calls: Vec::new(),
+        })
+        .collect();
+    let error = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(Refuses(Default::default()))]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "keep this goal",
+        ProjectPolicy::scripted(),
+        &basic_context(&repo),
+        RunOptions {
+            history: Some(&history),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("context_length_exceeded (1)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn oversized_protected_input_is_not_sent_to_an_adapter() {
+    struct NoRequests;
+    impl ModelAdapter for NoRequests {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+            Some(("small".into(), Some(8192), 200))
+        }
+        fn infer(&self, _: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            panic!("oversized prompt reached inference");
+        }
+    }
+    let repo = DisposableRepo::new("m47-over-budget");
+    let ctx = ToolContext {
+        root: repo.root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),
+        card_id: "card-ctx".into(),
+        owner: "tester".into(),
+        services: ToolServices::default(),
+        board: None,
+        journal: None,
+    };
+    let error = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(NoRequests)]),
+        ToolRegistry::builtins(),
+    )
+    .run(&"[x,y]".repeat(40_000), ProjectPolicy::scripted(), &ctx)
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("do not fit the model context window"),
+        "{error}"
+    );
+}
 
 fn scratch_dir(name: &str) -> std::path::PathBuf {
     let dir = harness::types::scratch_root().join(format!("m47-{name}-{}", uuid::Uuid::new_v4()));
@@ -15,9 +728,8 @@ fn scratch_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-/// A tool loop that reads a large file across two turns: with no budget the
-/// tool output stays in the transcript untouched; with a budget the loop
-/// compacts before the second inference and records the event in the trace.
+/// Under pressure from earlier history, the loop compacts before inference
+/// and records the event in the trace.
 #[test]
 fn the_loop_compacts_under_context_pressure_and_traces_it() {
     let dir = scratch_dir("m47-read");
@@ -55,7 +767,14 @@ fn the_loop_compacts_under_context_pressure_and_traces_it() {
         .unwrap();
     assert_eq!(steps.len(), 1);
 
-    // A tiny budget forces compaction between the two turns.
+    let history = ["x".repeat(4_000)]
+        .into_iter()
+        .chain((0..4).map(|_| "Earlier work.".into()))
+        .map(|text| ModelMessage::Assistant {
+            text,
+            tool_calls: vec![],
+        })
+        .collect::<Vec<_>>();
     let traces = harness::traces::TraceStore::open_in_memory().unwrap();
     let registry = harness::sessions::SessionRegistry::open_in_memory().unwrap();
     let session = registry
@@ -74,7 +793,8 @@ fn the_loop_compacts_under_context_pressure_and_traces_it() {
         traces: Some(&traces),
         sessions: Some(&registry),
         session_id: Some(&session.id),
-        context_budget: Some(700),
+        context_budget: Some(1600),
+        history: Some(&history),
         observer: Some(&observe),
         ..RunOptions::default()
     };
@@ -104,6 +824,7 @@ fn the_loop_compacts_under_context_pressure_and_traces_it() {
     assert_eq!(id.get_version_num(), 4);
     let before = notice["before_tokens"].as_u64().unwrap();
     let after = notice["after_tokens"].as_u64().unwrap();
+    assert!(after < before);
     assert!(trace.contains(&format!("{before} -> {after} tokens")));
     assert!(!transcript
         .iter()

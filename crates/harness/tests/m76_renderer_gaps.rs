@@ -75,6 +75,109 @@ fn reply(request: Request, mime: &str, body: &str) {
 }
 
 #[test]
+fn web_fetch_pages_fit_a_32k_model_without_skipping_text() {
+    check_web_fetch_model_page(32_768, 3584, false);
+}
+
+#[test]
+fn web_fetch_long_url_fits_a_16k_model() {
+    check_web_fetch_model_page(16_384, 1536, true);
+}
+
+fn check_web_fetch_model_page(window: u64, cap: usize, long_url: bool) {
+    struct Fetch {
+        url: String,
+        window: u64,
+        cap: usize,
+        long_url: bool,
+        turn: std::sync::atomic::AtomicUsize,
+    }
+    impl ModelAdapter for Fetch {
+        fn route(&self) -> harness::agent::InferenceRoute {
+            harness::agent::InferenceRoute::Scripted
+        }
+        fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+            Some(("small".into(), Some(self.window), 0))
+        }
+        fn infer(
+            &self,
+            messages: &[ModelMessage],
+        ) -> Result<ModelResponse, harness::agent::AgentError> {
+            let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let args = |offset| {
+                let mut args = json!({"url":self.url,"offset":offset});
+                if self.long_url {
+                    args["max_chars"] = json!(1);
+                }
+                args
+            };
+            if turn == 0 {
+                return Ok(ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "fetch".into(),
+                    name: "web_fetch".into(),
+                    arguments: args(0),
+                }]));
+            }
+            let Some(ModelMessage::ToolResult { output, .. }) = messages.last() else {
+                panic!("no web result")
+            };
+            assert!(output.len() <= self.cap);
+            let (header, body) = output.split_once("\n\n").unwrap();
+            let metadata: Value = serde_json::from_str(header.split_once(": ").unwrap().1).unwrap();
+            if self.long_url {
+                let short_url = metadata["url"].as_str().unwrap();
+                assert!(self.url.starts_with(short_url.strip_suffix("...").unwrap()));
+                assert!(short_url.contains("/fixture/"));
+                assert_eq!(metadata["url_bytes"], self.url.len());
+            }
+            let (body, continuation) = body
+                .rsplit_once("\n\ncontinue with offset=")
+                .expect("complete continuation");
+            let offset = metadata["offset"].as_u64().unwrap();
+            let next = metadata["next_offset"].as_u64().unwrap();
+            assert_eq!(metadata["end_offset"], next);
+            assert_eq!(next - offset, body.chars().count() as u64);
+            assert_eq!(continuation, next.to_string());
+            assert!(body.chars().all(|c| c == 'é'));
+            if self.long_url {
+                assert_eq!(next, turn as u64);
+                assert_eq!(body, "é");
+            }
+            if turn == 1 {
+                assert_eq!(offset, 0);
+                return Ok(ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "fetch-next".into(),
+                    name: "web_fetch".into(),
+                    arguments: args(next),
+                }]));
+            }
+            assert!(offset > 0);
+            Ok(ModelResponse::Text("done".into()))
+        }
+    }
+    let addr = http(|request| reply(request, "text/plain", &"é".repeat(21_000)));
+    let ctl = Controller::open_fixture(&Controller::scratch("m76-page-model"), 1).unwrap();
+    let ctx = allow(&ctl, vec![addr.clone()]);
+    let url = if long_url {
+        format!("http://{addr}/fixture/{}", "a".repeat(1600))
+    } else {
+        format!("http://{addr}/")
+    };
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(Fetch {
+            url,
+            window,
+            cap,
+            long_url,
+            turn: Default::default(),
+        })]),
+        ToolRegistry::builtins(),
+    )
+    .run("read web page", ProjectPolicy::scripted(), &ctx)
+    .unwrap();
+}
+
+#[test]
 fn web_fetch_converts_content_and_pages_by_characters() {
     let addr = http(|request| match request.url() {
         "/html" => reply(

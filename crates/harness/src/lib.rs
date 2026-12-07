@@ -62,6 +62,7 @@ pub mod git_timeline;
 pub mod gitlab;
 pub(crate) mod glob_pattern;
 mod goals;
+mod grep;
 mod harness_notice;
 mod hosts;
 mod instructions;

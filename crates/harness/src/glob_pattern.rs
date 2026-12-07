@@ -201,15 +201,13 @@ impl GlobPattern {
     }
 }
 
-// Use the compiled form instead when filtering multiple paths.
-#[allow(dead_code)] // Shared with the grep file filter at integration.
-pub(crate) fn matches(pattern: &str, rel_path: &str) -> bool {
-    GlobPattern::new(pattern).is_ok_and(|glob| glob.matches(rel_path))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches(pattern: &str, rel_path: &str) -> bool {
+        GlobPattern::new(pattern).is_ok_and(|glob| glob.matches(rel_path))
+    }
 
     #[test]
     fn trailing_globstar_and_literal_escapes() {

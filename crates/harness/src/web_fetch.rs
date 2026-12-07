@@ -7,6 +7,7 @@ use crate::tools::ToolError;
 use reqwest::{header, StatusCode};
 use scraper::{ElementRef, Html, Node, Selector};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -32,6 +33,7 @@ pub(crate) fn fetch(
     destinations: Destinations,
     redirect_policy: Option<&RedirectPolicy<'_>>,
     cancellation: Option<&Cancellation>,
+    preview_limit: usize,
 ) -> Result<String, ToolError> {
     let input = args["url"]
         .as_str()
@@ -62,7 +64,7 @@ pub(crate) fn fetch(
                 _ => ToolError::Workspace(error),
             }
         })? {
-            Hop::Page(page) => return Ok(page.render(offset, max)),
+            Hop::Page(page) => return Ok(page.render(offset, max, preview_limit)),
             Hop::Redirect(next) => {
                 if let Some(check) = redirect_policy {
                     check(first.as_str(), next.as_str()).map_err(ToolError::EgressDenied)?;
@@ -339,20 +341,179 @@ struct Page {
 }
 
 impl Page {
-    fn render(&self, offset: usize, max: usize) -> String {
+    fn render(&self, offset: usize, max: usize, limit: usize) -> String {
         let mut chars = self.body.chars().skip(offset);
         let excerpt: String = chars.by_ref().take(max).collect();
-        let next = chars.next().map(|_| offset + max);
+        let more = chars.next().is_some();
         let metadata = json!({
-            "url": self.url.as_str(), "status": self.status.as_u16(), "content_type": self.content_type,
-            "title": self.title, "next_offset": next,
+            "url": self.url.as_str(), "status": self.status.as_u16(),
+            "content_type": self.content_type, "title": self.title, "offset": offset,
         });
-        let mut output = format!("{PAGE_OUTPUT_PREFIX}{metadata}\n\n{excerpt}");
-        if let Some(next) = next {
-            output.push_str(&format!("\n\ncontinue with offset={next}"));
-        }
-        output
+        let render = |metadata: &Value, part: &str| {
+            let end = offset + part.chars().count();
+            let next = (more || part.len() < excerpt.len()).then_some(end);
+            render_excerpt(metadata.clone(), part, end, next)
+        };
+        fit_page(metadata, &excerpt, limit, render, |out| {
+            crate::tool_text::model("web_fetch", out).len()
+        })
     }
+}
+
+fn render_excerpt(mut metadata: Value, excerpt: &str, end: usize, next: Option<usize>) -> String {
+    metadata["end_offset"] = json!(end);
+    metadata["next_offset"] = json!(next);
+    render_page(metadata, excerpt, next)
+}
+
+fn fit_page(
+    mut metadata: Value,
+    text: &str,
+    limit: usize,
+    render: impl Fn(&Value, &str) -> String,
+    model_size: impl Fn(&str) -> usize,
+) -> String {
+    let fit = |meta: &Value| {
+        crate::tools::fit_text_page(text, limit, |part| render(meta, part), &model_size)
+    };
+    if let Some(page) = fit(&metadata) {
+        return page;
+    }
+    if metadata.get("url_bytes").is_none() {
+        if let Some(raw) = metadata["url"].as_str() {
+            if let Ok(url) = Url::parse(raw) {
+                let origin = &url[..url::Position::BeforePath];
+                let path = url.path();
+                let prefix = &path[..path.floor_char_boundary(path.len().min(48))];
+                let short = format!("{origin}{prefix}...");
+                if short.len() < raw.len() {
+                    metadata["url_bytes"] = json!(raw.len());
+                    metadata["url"] = json!(short);
+                    if let Some(page) = fit(&metadata) {
+                        return page;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(fields) = metadata.as_object_mut() {
+        fields.remove("title");
+    }
+    if let Some(page) = fit(&metadata) {
+        return page;
+    }
+    // A successful fetch must not become a tool error because of framing.
+    // Keep just the offsets and status if there is no room for the URL or MIME.
+    let minimal = json!({"offset": metadata["offset"], "status": metadata["status"]});
+    if let Some(page) = fit(&minimal) {
+        return page;
+    }
+    let empty = render(&minimal, "");
+    if model_size(&empty) <= limit {
+        return empty;
+    }
+    // An exceptionally small cap may fit only the continuation.
+    let marker = parse_page(&empty).and_then(|page| page.next).map_or_else(
+        || "end of page".to_owned(),
+        |offset| format!("offset={offset}"),
+    );
+    if marker.len() <= limit {
+        marker
+    } else {
+        "[cut]"[..limit.min(5)].to_owned()
+    }
+}
+
+fn render_page(metadata: Value, excerpt: &str, next: Option<usize>) -> String {
+    let header = metadata.to_string();
+    let header = crate::tool_text::json_wire(&header);
+    let mut output = format!("{PAGE_OUTPUT_PREFIX}{header}\n\n{excerpt}");
+    if let Some(next) = next {
+        output.push_str(&format!("\n\ncontinue with offset={next}"));
+    }
+    output
+}
+
+struct TextPage<'a> {
+    metadata: Value,
+    body: &'a str,
+    offset: usize,
+    end: usize,
+    next: Option<usize>,
+}
+
+fn parse_page(output: &str) -> Option<TextPage<'_>> {
+    let (head, body) = output
+        .strip_prefix(PAGE_OUTPUT_PREFIX)?
+        .split_once("\n\n")?;
+    let metadata: Value = serde_json::from_str(head).ok()?;
+    let number = |name| usize::try_from(metadata[name].as_u64()?).ok();
+    let offset = number("offset")?;
+    let end = number("end_offset")?;
+    let next = if metadata.get("next_offset")?.is_null() {
+        None
+    } else {
+        Some(number("next_offset")?)
+    };
+    if end < offset || next.is_some_and(|next| next != end) {
+        return None;
+    }
+    let body = if let Some(next) = next {
+        body.strip_suffix(&format!("\n\ncontinue with offset={next}"))?
+    } else {
+        body
+    };
+    Some(TextPage {
+        metadata,
+        body,
+        offset,
+        end,
+        next,
+    })
+}
+
+pub(crate) fn page_model_view(output: &str) -> Option<String> {
+    let mut page = parse_page(output)?;
+    if !crate::tool_text::has_hidden_controls(page.body) {
+        return None;
+    }
+    page.metadata["escaped"] = json!(true);
+    let body = crate::tool_text::escape_page_body(page.body);
+    Some(render_page(page.metadata, &body, page.next))
+}
+
+pub(crate) fn repage_tool_result(output: &str, limit: usize) -> Option<String> {
+    let TextPage {
+        metadata,
+        body,
+        offset,
+        end,
+        next,
+    } = parse_page(output)?;
+    let text = if metadata["escaped"] == true {
+        Cow::Owned(crate::tool_text::decode_page_body(body)?)
+    } else {
+        Cow::Borrowed(body)
+    };
+    let retry =
+        || format!("[web_fetch page omitted; repeat with offset={offset} and a smaller max_chars]");
+    if offset.checked_add(text.chars().count())? != end {
+        return Some(retry());
+    }
+    let escaped = metadata["escaped"] == true || crate::tool_text::has_hidden_controls(&text);
+    let render = |metadata: &Value, part: &str| {
+        let end = offset + part.chars().count();
+        let next = (next.is_some() || part.len() < text.len()).then_some(end);
+        let mut metadata = metadata.clone();
+        let part = if escaped {
+            metadata["escaped"] = json!(true);
+            crate::tool_text::escape_page_body(part)
+        } else {
+            Cow::Borrowed(part)
+        };
+        render_excerpt(metadata, &part, end, next)
+    };
+    Some(fit_page(metadata, &text, limit, render, str::len))
 }
 
 fn html_to_markdown(html: &str, url: &Url) -> Result<(String, String), String> {
@@ -517,4 +678,55 @@ fn html_to_markdown(html: &str, url: &Url) -> Result<(String, String), String> {
         return Err("web_fetch converted HTML exceeds 10 MB".into());
     }
     Ok((title, output.trim().to_owned()))
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    #[test]
+    fn minimal_page_retries_at_the_first_unshown_character() {
+        let page = Page {
+            url: Url::parse("https://example.invalid/").unwrap(),
+            status: StatusCode::OK,
+            content_type: "text/plain".into(),
+            title: "\"".repeat(250),
+            body: "é🦀text".into(),
+        };
+        // The empty minimal frame fits, but adding the first scalar does not.
+        let cap = render_excerpt(json!({"offset":1,"status":200}), "", 1, Some(1)).len();
+        let output = page.render(1, 1, cap);
+        assert!(output.len() <= cap);
+        let shown = parse_page(&output).unwrap();
+        assert_eq!(shown.body, "");
+        assert_eq!(shown.next, Some(1));
+    }
+
+    #[test]
+    fn escaped_web_page_keeps_source_character_offsets_when_recapped() {
+        let page = Page {
+            url: Url::parse("https://example.invalid/").unwrap(),
+            status: StatusCode::OK,
+            content_type: "text/plain".into(),
+            title: "test".into(),
+            body: "é\\u200b\u{200b}🦀".repeat(200),
+        };
+        let raw = page.render(11, 500, 48 * 1024);
+        let shown = crate::tool_text::model("web_fetch", &raw);
+        let cut = repage_tool_result(&shown, 250).unwrap();
+        assert!(cut.len() <= 250);
+        assert!(!cut.contains('\u{200b}'));
+        let cut = parse_page(&cut).unwrap();
+        let text = crate::tool_text::decode_page_body(cut.body).unwrap();
+        assert!(!text.is_empty());
+        assert_eq!(cut.next, Some(11 + text.chars().count()));
+        assert_eq!(
+            text,
+            page.body
+                .chars()
+                .skip(11)
+                .take(text.chars().count())
+                .collect::<String>()
+        );
+    }
 }

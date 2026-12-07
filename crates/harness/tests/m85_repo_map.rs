@@ -475,6 +475,11 @@ fn automatic_map_is_dropped_before_tool_history_under_pressure() {
                 budget => budget,
             })
         }
+        fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+            // The compaction trigger moves between requests; the model's
+            // actual window and its tool preview limit do not.
+            Some(("fixture".into(), Some(32_768), 0))
+        }
         fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
             if self.0.load(Ordering::Relaxed) == 0 {
                 assert!(
@@ -487,7 +492,8 @@ fn automatic_map_is_dropped_before_tool_history_under_pressure() {
                 };
                 let base = harness::chat_tools::message_tokens(&messages[0]) + harness::compaction::estimate_tokens(GOAL)
                     + harness::chat_tools::message_tokens(&ModelMessage::Assistant {text: String::new(), tool_calls: vec![call.clone()]})
-                    + harness::compaction::estimate_tokens("     1\tpub fn add(a: i32, b: i32) -> i32 { a + b }\n[0-1 of 1 lines] (end of file)\n");
+                    + harness::compaction::estimate_tokens("     1\tpub fn add(a: i32, b: i32) -> i32 { a + b }\n[0-1 of 1 lines] (end of file)\n")
+                    + 4 * 8;
                 self.0.store(base, Ordering::Relaxed);
                 Ok(ModelResponse::ToolCalls(vec![call]))
             } else {

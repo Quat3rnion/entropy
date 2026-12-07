@@ -15,10 +15,21 @@ use crate::types::Revision;
 use crate::workspace::Workspace;
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+mod byte_page;
+mod fit_text_page;
+mod numbered_read;
+use byte_page::format_byte_page;
+pub(crate) use byte_page::{byte_page_model_view, repage_tool_result};
+pub(crate) use fit_text_page::fit_text_page;
+pub(crate) use numbered_read::repage_numbered_read;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolError {
@@ -453,6 +464,7 @@ impl Builtin {
         args: &Value,
         ctx: &ToolContext,
         run: &ToolRun<'_>,
+        preview_limit: usize,
     ) -> Result<ToolResult, ToolError> {
         use crate::chat_model::ChatEvent;
         use crate::interactions::{Kind, State};
@@ -601,6 +613,7 @@ impl Builtin {
                         args,
                         &settings.sandbox.browser_allowlist,
                         run.cancellation,
+                        preview_limit,
                     )
                     .map_err(
                         |error| match run.cancellation.and_then(|token| token.reason()) {
@@ -759,11 +772,13 @@ impl Builtin {
         args: &Value,
         ctx: &ToolContext,
         run: Option<&ToolRun<'_>>,
-        mut touched: Option<&mut std::collections::BTreeSet<PathBuf>>,
+        touched: Option<&mut std::collections::BTreeSet<PathBuf>>,
         sandbox: &Sandbox,
         formatter: Option<&crate::formatters::Formatter<'_>>,
         redirect_policy: Option<&crate::web_fetch::RedirectPolicy<'_>>,
         call_id: &str,
+        registry: &ToolRegistry,
+        model_preview: Option<&mut Option<String>>,
     ) -> Result<ToolResult, ToolError> {
         if matches!(
             self,
@@ -788,6 +803,22 @@ impl Builtin {
             )),
             Self::Read => {
                 let path = Self::arg_str(args, "path")?;
+                if path.starts_with(crate::grep::PREFIX) {
+                    return byte_page(
+                        registry.grep_files.open(path, &ctx.root)?,
+                        path,
+                        args,
+                        registry.preview_limit(),
+                    );
+                }
+                if args.get("byte_offset").is_some() || args.get("max_bytes").is_some() {
+                    let file = File::open(workspace_path(&ctx.root, path)?)
+                        .map_err(|e| ToolError::Io(format!("read {path}: {e}")))?;
+                    if let Some(paths) = touched {
+                        paths.insert(ctx.root.join(path));
+                    }
+                    return byte_page(file, path, args, registry.preview_limit());
+                }
                 let full = std::fs::read_to_string(workspace_path(&ctx.root, path)?)
                     .map_err(|e| ToolError::Io(format!("read {path}: {e}")))?;
                 if let Some(paths) = touched {
@@ -819,6 +850,19 @@ impl Builtin {
                 } else {
                     out.push_str(&format!("[{start}-{end} of {total} lines] (end of file)\n"));
                 }
+                let cap = registry.preview_limit();
+                if let Some(preview) = model_preview {
+                    if crate::tool_text::model("read", &out).len() > cap {
+                        let mut lines = full.split_inclusive('\n');
+                        let offset = lines.by_ref().take(start).map(str::len).sum();
+                        let len: usize = lines.take(end - start).map(str::len).sum();
+                        let page = &full[offset..offset + len];
+                        let page = &page[..page.floor_char_boundary(page.len().min(cap))];
+                        *preview =
+                            format_byte_page(path, page, offset as u64, full.len() as u64, cap)
+                                .ok();
+                    }
+                }
                 Ok(ToolResult {
                     output: out,
                     log_handle: None,
@@ -846,115 +890,19 @@ impl Builtin {
                     revision: None,
                 })
             }
-            Self::Grep => {
-                let needle = Self::arg_str(args, "pattern")?;
-                let mode = args["mode"].as_str().unwrap_or("content");
-                let glob_filter = args["glob"].as_str().unwrap_or("");
-                let case_sensitive = args["case_sensitive"].as_bool().unwrap_or(true);
-                let context = args["context"].as_u64().unwrap_or(0).clamp(0, 10) as usize;
-                let head_limit = args["head_limit"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
-                // Case folding applies to the pattern too: a lowercased
-                // regex still folds character classes correctly.
-                let pattern_text = if case_sensitive {
-                    needle.to_string()
-                } else {
-                    needle.to_lowercase()
-                };
-                let regex = regex_lite(&pattern_text)
-                    .map_err(|err| ToolError::BadArguments(format!("invalid pattern: {err}")))?;
-                let mut hits = 0usize;
-                let mut output = String::new();
-                let mut truncated = false;
-                let mut counts = BTreeMap::new();
-                'files: for entry in walk(&ctx.root) {
-                    let relative = entry.strip_prefix(&ctx.root).unwrap().display().to_string();
-                    if !glob_filter.is_empty() && !glob_matches(glob_filter, &relative) {
-                        continue;
-                    }
-                    let Ok(text) = std::fs::read_to_string(&entry) else {
-                        continue;
-                    };
-                    if mode == "count" {
-                        let count = if case_sensitive {
-                            regex.find_iter(&text).count()
-                        } else {
-                            regex.find_iter(&text.to_lowercase()).count()
-                        };
-                        if count > 0 {
-                            counts.insert(relative, count);
-                            if let Some(paths) = touched.as_deref_mut() {
-                                paths.insert(entry);
-                            }
-                        }
-                        continue;
-                    }
-                    let lines: Vec<&str> = text.lines().collect();
-                    let mut printed = std::collections::BTreeSet::new();
-                    for (index, line) in lines.iter().enumerate() {
-                        let matched = if case_sensitive {
-                            regex.is_match(line)
-                        } else {
-                            regex.is_match(&line.to_lowercase())
-                        };
-                        if !matched {
-                            continue;
-                        }
-                        // A limit is reached before results are necessarily
-                        // truncated. Stop only at the first omitted match.
-                        if hits == head_limit {
-                            truncated = true;
-                            break 'files;
-                        }
-                        hits += 1;
-                        match mode {
-                            "files_with_matches" => {
-                                output.push_str(&relative);
-                                output.push('\n');
-                            }
-                            _ => {
-                                let from = index.saturating_sub(context);
-                                let to = (index + context + 1).min(lines.len());
-                                for show in from..to {
-                                    if printed.insert(show) {
-                                        output.push_str(&format!(
-                                            "{}:{}:{}\n",
-                                            relative,
-                                            show + 1,
-                                            lines[show].trim()
-                                        ));
-                                    }
-                                }
-                                if context > 0 {
-                                    output.push_str("--\n");
-                                }
-                            }
-                        }
-                        if let Some(paths) = touched.as_deref_mut() {
-                            paths.insert(entry.clone());
-                        }
-                    }
-                }
-                if mode == "count" {
-                    output = counts
-                        .into_iter()
-                        .map(|(path, count)| format!("{path}:{count}"))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                }
-                if truncated {
-                    output.push_str(&format!(
-                        "[stopped at {head_limit} matches; narrow the pattern or raise head_limit]\n"
-                    ));
-                }
-                if output.is_empty() {
-                    output = format!("no matches for {needle}").to_string();
-                }
-                Ok(ToolResult {
-                    output,
-                    log_handle: None,
-                    revision: None,
-                })
-            }
+            Self::Grep => crate::grep::search(
+                args,
+                ctx,
+                &registry.grep_files,
+                run.and_then(|run| run.cancellation),
+                registry.save_grep,
+                touched,
+                || {
+                    let mut files = walk(&ctx.root);
+                    files.sort_unstable();
+                    files
+                },
+            ),
             Self::RepoMap => {
                 let mut focus: crate::repo_map::Focus = serde_json::from_value(args.clone())
                     .map_err(|err| ToolError::BadArguments(err.to_string()))?;
@@ -1478,6 +1426,7 @@ impl Builtin {
                         destinations,
                         redirect_policy,
                         run.and_then(|run| run.cancellation),
+                        registry.preview_limit(),
                     )?,
                     log_handle: None,
                     revision: None,
@@ -1537,12 +1486,12 @@ impl Builtin {
                 let run = run.ok_or_else(|| {
                     ToolError::Workspace("operator tools require a controller run".into())
                 })?;
-                self.call_interaction(args, ctx, run)
+                self.call_interaction(args, ctx, run, registry.preview_limit())
             }
             // Standalone registries still support legacy journal recovery.
             Self::AskOperator => {
                 if let Some(run) = run {
-                    return self.call_interaction(args, ctx, run);
+                    return self.call_interaction(args, ctx, run, registry.preview_limit());
                 }
                 let prompt = Self::arg_str(args, "prompt")?;
                 let journal = ctx
@@ -3329,6 +3278,55 @@ fn workspace_path(root: &Path, relative: &str) -> Result<PathBuf, ToolError> {
     Ok(file)
 }
 
+fn byte_page(
+    mut file: File,
+    path: &str,
+    args: &Value,
+    preview_limit: usize,
+) -> Result<ToolResult, ToolError> {
+    let number = |name, default| {
+        args.get(name).map_or(Ok(default), |arg| {
+            arg.as_u64().ok_or_else(|| {
+                ToolError::BadArguments(format!("{name} must be a nonnegative integer"))
+            })
+        })
+    };
+    if args.get("offset").is_some() || args.get("limit").is_some() {
+        return Err(ToolError::BadArguments(
+            "use either byte paging or line paging, not both".into(),
+        ));
+    }
+    let io_error = |err| ToolError::Io(format!("read bytes: {err}"));
+    let total = file.metadata().map_err(io_error)?.len();
+    let offset = number("byte_offset", 0)?.min(total);
+    let requested = number("max_bytes", 16 * 1024)?.clamp(4, 48 * 1024) as usize;
+    let maximum = requested.min(preview_limit);
+    // Back up at most three bytes when an initial offset points inside a
+    // UTF-8 character. Continuation offsets already land on a boundary.
+    let base = offset.saturating_sub(3);
+    file.seek(SeekFrom::Start(base)).map_err(io_error)?;
+    let mut buf = Vec::new();
+    file.take((maximum + 7) as u64)
+        .read_to_end(&mut buf)
+        .map_err(io_error)?;
+    let mut start = ((offset - base) as usize).min(buf.len());
+    let continuation = |index| buf.get(index).is_some_and(|byte| byte & 0xc0 == 0x80);
+    while start > 0 && continuation(start) {
+        start -= 1;
+    }
+    let mut end = (start + maximum).min(buf.len());
+    while end > start && continuation(end) {
+        end -= 1;
+    }
+    let text = std::str::from_utf8(&buf[start..end])
+        .map_err(|_| ToolError::Io("byte range is not valid UTF-8".into()))?;
+    Ok(ToolResult {
+        output: format_byte_page(path, text, base + start as u64, total, preview_limit)?,
+        log_handle: None,
+        revision: None,
+    })
+}
+
 fn prepare_phone_file(root: &Path, relative: &str) -> Result<(), ToolError> {
     if !crate::policy::canonical_path(relative) {
         return Err(ToolError::BadArguments(
@@ -3356,26 +3354,6 @@ fn prepare_phone_file(root: &Path, relative: &str) -> Result<(), ToolError> {
     }
 }
 
-/// A tiny backtracking regex good enough for tool patterns: literals plus
-/// ^ $ . * + ? [] [^] \d \w \s and groups. Anything exotic is an error the
-/// model can read and fix, rather than silent literal matching.
-fn regex_lite(pattern: &str) -> Result<regex_lite::Regex, String> {
-    regex_lite::Regex::new(pattern).map_err(|err| err.to_string())
-}
-
-/// Suffix/prefix glob matching for the grep file filter: * is a wildcard,
-/// otherwise the pattern must appear as a path component suffix.
-fn glob_matches(pattern: &str, path: &str) -> bool {
-    let pattern = pattern.trim();
-    if let Some(suffix) = pattern.strip_prefix('*') {
-        return path.ends_with(suffix) || path.split('/').any(|part| part.ends_with(suffix));
-    }
-    if let Some(prefix) = pattern.strip_suffix("/**") {
-        return path.starts_with(prefix);
-    }
-    path == pattern || path.ends_with(pattern) || path.split('/').any(|part| part == pattern)
-}
-
 fn collect_files(
     root: &PathBuf,
     pattern: &crate::glob_pattern::GlobPattern,
@@ -3396,6 +3374,9 @@ fn collect_files(
 #[derive(Debug, Clone)]
 pub struct ToolRegistry {
     known: HashMap<String, Builtin>,
+    grep_files: Arc<crate::grep::Files>,
+    model_preview_limit: Arc<AtomicUsize>,
+    save_grep: bool,
 }
 
 impl ToolRegistry {
@@ -3409,7 +3390,32 @@ impl ToolRegistry {
             .filter(|tool| platform.allows_tool(tool.name()))
             .map(|b| (b.name().to_string(), b))
             .collect();
-        Self { known }
+        Self {
+            known,
+            grep_files: Default::default(),
+            model_preview_limit: Arc::new(AtomicUsize::new(48 * 1024)),
+            save_grep: true,
+        }
+    }
+
+    pub(crate) fn for_run(&self) -> Self {
+        Self {
+            grep_files: Default::default(),
+            model_preview_limit: Arc::new(AtomicUsize::new(48 * 1024)),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn without_grep_artifacts(mut self) -> Self {
+        self.save_grep = false;
+        self
+    }
+    pub(crate) fn set_preview_limit(&self, limit: usize) {
+        self.model_preview_limit.store(limit, Ordering::Relaxed);
+    }
+
+    fn preview_limit(&self) -> usize {
+        self.model_preview_limit.load(Ordering::Relaxed)
     }
 
     pub fn names(&self) -> Vec<&str> {
@@ -3431,7 +3437,7 @@ impl ToolRegistry {
         ctx: &ToolContext,
         egress: &ToolEgress,
     ) -> Result<ToolResult, ToolError> {
-        self.call_in_run(name, args, ctx, egress, None, None, None, "")
+        self.call_in_run(name, args, ctx, egress, None, None, None, "", None)
     }
 
     pub(crate) fn call_in_run(
@@ -3444,6 +3450,7 @@ impl ToolRegistry {
         touched: Option<&mut std::collections::BTreeSet<PathBuf>>,
         redirect_policy: Option<&crate::web_fetch::RedirectPolicy<'_>>,
         call_id: &str,
+        model_preview: Option<&mut Option<String>>,
     ) -> Result<ToolResult, ToolError> {
         use crate::tool_call_policy as policy;
         policy::registry_gate(name, args, ctx, run)?;
@@ -3615,6 +3622,8 @@ impl ToolRegistry {
             formatter.as_ref(),
             redirect_policy,
             call_id,
+            self,
+            model_preview,
         );
         if let Some(formatter) = formatter.as_ref() {
             let mut notices = Vec::new();
@@ -3761,11 +3770,13 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["agent", "prompt", "description"]),
         ),
         "read" => (
-            "Read a file with line numbers. Bounded: returns at most 2000 lines per call with an explicit continuation offset. Use offset/limit for large files; do not re-read the whole file.",
+            "Read a UTF-8 file with up to 2000 numbered lines, or use byte_offset and max_bytes to page through long lines. Grep artifact paths use byte paging; follow the returned byte_offset to continue.",
             json!({
-                "path": {"type": "string", "description": "Relative file path"},
+                "path": {"type": "string", "description": "Relative file path or saved grep artifact path"},
                 "offset": {"type": "integer", "description": "0-based line offset"},
-                "limit": {"type": "integer", "description": "Lines to return (1-2000, default 2000)"}
+                "limit": {"type": "integer", "description": "Lines to return (1-2000, default 2000)"},
+                "byte_offset": {"type": "integer", "minimum":0, "description": "0-based byte offset; use instead of line offset/limit"},
+                "max_bytes": {"type": "integer", "minimum":4, "maximum":49152, "description": "Maximum source bytes in the UTF-8 page (default 16384; may be lowered to fit context)"}
             }),
             json!(["path"]),
         ),
@@ -3775,14 +3786,14 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["pattern"]),
         ),
         "grep" => (
-            "Search file contents with a regex. Returns path:line:text with optional context lines. Prefer a narrow glob and head_limit over broad scans.",
+                "Search text files with a regex, including generated and minified files. Shows totals, omissions and a preview up to 48 KiB. Saves results to a temporary path for read or grep during this run, subject to storage limits. Count mode counts across newlines.",
             json!({
                 "pattern": {"type": "string", "description": "Regex to match"},
-                "glob": {"type": "string", "description": "Only files matching this pattern, e.g. *.rs"},
+                "glob": {"type": "string", "description": "Only files matching this pattern, e.g. *.rs, or one saved grep artifact path"},
                 "mode": {"type": "string", "description": "content (default) | files_with_matches | count"},
                 "context": {"type": "integer", "description": "Context lines around each match (0-10)"},
                 "case_sensitive": {"type": "boolean", "description": "Default true"},
-                "head_limit": {"type": "integer", "description": "Max matches (default 200)"}
+                "head_limit": {"type": "integer", "description": "Max preview matches (files in count mode, default 200); does not limit the search or saved result"}
             }),
             json!(["pattern"]),
         ),
@@ -3904,7 +3915,8 @@ pub fn schema(name: &str) -> Option<Value> {
             json!({
                 "action":{"type":"string","enum":["open","screenshot","read","click","type","close"]},
                 "url":{"type":"string"}, "selector":{"type":"string"}, "text":{"type":"string"},
-                "offset":{"type":"integer","minimum":0,"description":"Read offset from the preceding next_offset, default 0"}
+                "offset":{"type":"integer","minimum":0,"description":"Read offset from the preceding next_offset (UTF-16 units), default 0"},
+                "limit":{"type":"integer","minimum":1,"maximum":6000,"description":"Maximum UTF-16 units to read, default 6000 (may be reduced to fit the model)"}
             }),
             json!(["action"]),
         ),

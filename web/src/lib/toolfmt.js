@@ -255,14 +255,16 @@ export function matchView(output, {pattern = '', caseSensitive = true, mode = 'c
   }
   let re = null;
   try { if (pattern) re = new RegExp(pattern, caseSensitive ? 'g' : 'gi'); } catch { re = null; }
-  const files = [], byPath = new Map(); let hits = 0, other = [];
+  const files = [], byPath = new Map(); let hits = 0, other = [], rowMatch;
   for (const l of ls) {
+    if (l === '[grep row: match]' || l === '[grep row: context]') { rowMatch = l === '[grep row: match]'; continue; }
     if (l === '--') { const last = files.at(-1); if (last) last.hits.push({gap: true}); continue; }
     const stop = /^\[stopped at .*\]$/.exec(l); if (stop) { notes.push(l.slice(1, -1)); continue; }
     const m = /^(.+?):(\d+):(.*)$/.exec(l);
     if (!m) { if (l.trim()) other.push(l); continue; }
     let f = byPath.get(m[1]); if (!f) { f = {path: m[1], hits: [], n: 0}; byPath.set(m[1], f); files.push(f); }
-    const parts = highlight(m[3], re), match = !re || parts.some(p => p.hit);
+    const parts = highlight(m[3], rowMatch === false ? null : re), match = rowMatch ?? (!re || parts.some(p => p.hit));
+    rowMatch = undefined;
     if (match) { f.n++; hits++; }
     f.hits.push({n: Number(m[2]), t: m[3], match, parts});
   }
@@ -522,15 +524,15 @@ export function fetchView(output) {
   const split = output.indexOf('\n\n');
   if (!output.startsWith(prefix) || split < 0) return null;
   const meta = jsonOf(output.slice(prefix.length, split));
-  if (!meta || !safeHref(meta.url) || !Number.isInteger(meta.status) || typeof meta.content_type !== 'string') return null;
-  const url = new URL(meta.url);
-  const mime = meta.content_type.split(';')[0].trim().toLowerCase();
-  const nextOffset = Number.isSafeInteger(meta.next_offset) && meta.next_offset > 0 ? meta.next_offset : null;
+  if (!meta || !Number.isInteger(meta.status) || (meta.url != null && !safeHref(meta.url))) return null;
+  const url = meta.url ? new URL(meta.url) : null;
+  const mime = typeof meta.content_type === 'string' ? meta.content_type.split(';')[0].trim().toLowerCase() : '';
+  const nextOffset = Number.isSafeInteger(meta.next_offset) && meta.next_offset >= 0 ? meta.next_offset : null;
   const tail = `\n\ncontinue with offset=${nextOffset}`;
   const excerpt = output.slice(split + 2);
-  const body = nextOffset && excerpt.endsWith(tail) ? excerpt.slice(0, -tail.length) : excerpt;
+  const body = nextOffset !== null && excerpt.endsWith(tail) ? excerpt.slice(0, -tail.length) : excerpt;
   const isJson = mime === 'application/json' || mime.endsWith('+json');
-  return {kind: 'page', url: url.href, host: url.hostname, title: typeof meta.title === 'string' ? meta.title : '', status: meta.status,
+  return {kind: 'page', url: meta.url_bytes ? null : url?.href ?? null, host: url?.hostname ?? '', title: typeof meta.title === 'string' ? meta.title : '', status: meta.status,
     tone: meta.status >= 400 ? 'bad' : meta.status >= 300 ? 'warn' : 'ok', mime, markdown: ['text/html', 'application/xhtml+xml'].includes(mime), body, nextOffset,
     ...(isJson ? {jsonPreview: toolJsonFragment(redactText(body))} : {})};
 }
@@ -680,8 +682,33 @@ function familyView(name, a, out) {
       return {kind: 'files', groups: groupByDir(files), total: files.length, unit: '', notes: []};
     }
     case 'grep': {
-      if (/^no matches for /.test(out)) return {kind: 'empty', text: `No matches for '${a.pattern ?? ''}'.`};
-      return matchView(out, {pattern: String(a.pattern ?? ''), caseSensitive: a.case_sensitive !== false, mode: String(a.mode ?? 'content')});
+      const lines = out.split('\n'), notes = [], counts = new Map();
+      const summary = /^\[grep results: (\d+) matches in (\d+) files; (\d+) bytes; (artifact:\/\/grep\/[a-z0-9-]+\.txt|(?:saved result unavailable; )?only the excerpt is kept|no matches)\]$/.exec(lines[0]);
+      let grep;
+      if (summary) {
+        grep = {matches: Number(summary[1]), files: Number(summary[2]), bytes: Number(summary[3]), path: summary[4].startsWith('artifact:') ? summary[4] : null};
+        if (summary[4].startsWith('saved result unavailable')) notes.push('Saved result unavailable.');
+        lines.shift();
+        for (let i = 0; i < lines.length; ) {
+          const line = lines[i];
+          const file = /^\[grep file: (\d+); (".*")\]$/.exec(line);
+          if (file) {
+            try { counts.set(JSON.parse(file[2]), Number(file[1])); } catch { i++; continue; }
+          } else if (/^\[(grep preview truncated;|grep saved result truncated|grep search incomplete:|grep result unavailable:|not searched:).*\]$/.test(line)) {
+            notes.push(line.slice(1, -1));
+          } else { i++; continue; }
+          lines.splice(i, 1);
+        }
+      }
+      const body = lines.join('\n');
+      if (!grep && /^no matches for /.test(body)) return {kind: 'empty', text: `No matches for '${a.pattern ?? ''}'.`};
+      const result = body.trim() && matchView(body, {pattern: String(a.pattern ?? ''), caseSensitive: a.case_sensitive !== false, mode: String(a.mode ?? 'content')});
+      if (!grep) return result || null;
+      const view = result || {kind: 'empty', text: grep.matches ? 'No matches fit in the preview.' : notes.some(n => n.startsWith('grep search incomplete:')) ? 'No matches in the searched text.' : `No matches for '${a.pattern ?? ''}'.`};
+      if (view.kind === 'matches') {
+        for (const file of view.files) if (counts.has(file.path)) file.n = counts.get(file.path);
+      }
+      return {...view, grep, notes: [...(view.notes ?? []), ...notes]};
     }
     case 'symbol_navigation': return /^no definitions matching /.test(out) ? {kind: 'empty', text: `No definitions contain '${a.pattern ?? ''}'.`} : symbolView(out);
     case 'repo_map': { const map = repoMapOf(jsonOf(out)); return map ? {kind: 'repomap', map} : null; }
@@ -737,6 +764,10 @@ export function summaryChips(name, args, output, status) {
   if (status === 'running' || status === 'stopped' || status === 'no_result' || !out.trim() || isErrorOutput(out) || status !== 'done') return chips;
   const v = formatOutput(name, a, out, {status});
   const c = (key, text, tone = '', title = '') => chips.push({key, text, tone, title: title || text});
+  if (v.grep) {
+    c('count', `${plural(v.grep.matches, 'match', 'matches')} in ${plural(v.grep.files, 'file')}`);
+    return chips;
+  }
   switch (v.kind) {
     case 'text': if (v.globMiss) c('no-matches', 'No files match', '', v.lines[0]); break;
     case 'repomap':

@@ -213,7 +213,8 @@ def create(state, logs, dest, version):
     dest.mkdir(parents=True, exist_ok=True)
     target = Path(tempfile.mkdtemp(prefix=started.strftime("%Y%m%dT%H%M%S-"), dir=dest))
     print(f"Backing up {state} to {target}", flush=True)
-    snapshot(state, target / "state", skip={"workstations"}, state_root=True)
+    # Older builds could leave grep artifacts in state after a crash.
+    snapshot(state, target / "state", skip={"workstations", "tool-results"}, state_root=True)
     snapshot_workstations(state, target / "state" / "workstations")
     if logs.is_dir():
         snapshot(logs, target / "logs")

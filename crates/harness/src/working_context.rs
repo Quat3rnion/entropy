@@ -191,20 +191,20 @@ impl WorkingContext {
             .collect()
     }
 
-    /// Make room only at the hard ceiling. Drop the oldest complete,
-    /// unprotected entries first. Keep the latest tool exchange actionable.
+    /// Drop the oldest complete unprotected entries toward the target. Keep
+    /// protected input and the latest tool exchange even above the target.
     pub(crate) fn compact_to(
         &mut self,
         raw: &[ModelMessage],
         budget: usize,
-    ) -> Result<Option<(usize, usize)>, &'static str> {
+    ) -> Option<(usize, usize)> {
         let before: usize = self
             .entries
             .iter()
             .map(|entry| request_tokens(entry.active(raw)))
             .sum();
         if before <= budget {
-            return Ok(None);
+            return None;
         }
         let latest_batch = self
             .entries
@@ -218,11 +218,11 @@ impl WorkingContext {
                 after -= request_tokens(entry.active(raw));
                 entry.state = State::Dropped;
                 if after <= budget {
-                    return Ok(Some((before, after)));
+                    break;
                 }
             }
         }
-        Err("The protected input and tools do not fit the model context window.")
+        (after < before).then_some((before, after))
     }
 
     fn view(&self, raw: &[ModelMessage]) -> Value {

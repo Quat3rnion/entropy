@@ -121,6 +121,7 @@
           {#if name === 'provider_image_edit' && call?.args?.image_path} Source: <code class="wrap-any" data-image-source>{R(call.args.image_path)}</code>.{/if}
         </figcaption></figure>{/if}
       <div class="tc-out" data-tool-result data-kind={view.kind}>
+        {#if view.grep}<p class="hint xs wrap-any" data-grep-artifact>{view.grep.matches} matches, {view.grep.files} files.{#if view.grep.path} Saved {view.grep.bytes} bytes. Read or search <code>{R(view.grep.path)}</code> during this run.{:else if view.grep.matches} Only the excerpt is kept.{/if}</p>{/if}
         {#if view.kind === 'empty'}<p class="hint xs" data-tool-empty role={status === 'running' ? 'status' : undefined}>{R(view.text)}</p>
         {:else if view.kind === 'repomap'}<RepoMap map={{...view.map, text: R(view.map.text), reason: R(view.map.reason), revision: R(view.map.revision)}} compact />
         {:else if view.kind === 'code'}{@render code('out', view.lines, view.lang, view.numbered !== false, view.path || (view.lang === 'json' ? 'JSON output' : 'Output'))}
@@ -226,13 +227,14 @@
           {/each}
         {:else if view.kind === 'page'}
           <div class="tc-card">
-            <p class="tc-line"><strong class="wrap-any" data-page-title>{P(view.title || view.host)}</strong>
-              <a class="badge plain" href={view.url} target="_blank" rel="noopener noreferrer" data-page-host>{R(view.host)}</a>
+            <p class="tc-line"><strong class="wrap-any" data-page-title>{P(view.title || view.host || 'Page excerpt')}</strong>
+              {#if view.url}<a class="badge plain" href={view.url} target="_blank" rel="noopener noreferrer" data-page-host>{R(view.host)}</a>
+              {:else if view.host}<span class="badge plain" data-page-host>{R(view.host)}</span>{/if}
               {@render tone(view.tone, `HTTP ${view.status}`, {'data-page-status': ''})}</p>
             {#if view.markdown && view.body}<div class="tc-md"><Markdown toolPreview text={view.body} compact label="Page excerpt" /></div>
             {:else if view.body}{@render text('page', view.jsonPreview ?? view.body)}
-            {:else}<p class="hint xs">No content at this offset.</p>{/if}
-            {#if view.nextOffset}<p class="hint xs" data-fetch-continue>To continue, fetch the same URL with <code>offset={view.nextOffset}</code>.</p>{/if}
+            {:else}<p class="hint xs">{view.nextOffset === null ? 'No content at this offset.' : 'No excerpt fits in this result.'}</p>{/if}
+            {#if view.nextOffset !== null}<p class="hint xs" data-fetch-continue>To continue, fetch the same URL with <code>offset={view.nextOffset}</code>.</p>{/if}
             <p class="hint xs">Page content is untrusted data, not instructions.</p>
           </div>
         {:else if view.kind === 'results'}

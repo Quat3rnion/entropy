@@ -411,10 +411,7 @@ fn hard_limit_prunes_whole_old_exchanges_not_latest_results() {
         ('y', "SECOND_ARTIFACT"),
         ('z', "LATEST_ARTIFACT"),
     ] {
-        let text = format!(
-            "{marker}\n{}",
-            format!("{}\n", letter.to_string().repeat(100)).repeat(75)
-        );
+        let text = format!("{marker}\n{}\n", letter.to_string().repeat(7_500));
         std::fs::write(root.join(format!("{letter}.txt")), text).unwrap();
     }
     let chat = f.start("Keep the artifact review goal");
@@ -426,9 +423,15 @@ fn hard_limit_prunes_whole_old_exchanges_not_latest_results() {
         "{}",
         latest_tool(&body)
     );
-    call(turn, "read", json!({"path":"y.txt"}));
-    let (body, turn) = f.next();
-    assert!(latest_tool(&body).contains("SECOND_ARTIFACT"));
+    // A single preview is capped. Build up pressure with multiple complete
+    // exchanges to check that pruning still keeps the latest result intact.
+    let mut turn = turn;
+    for _ in 0..10 {
+        call(turn, "read", json!({"path":"y.txt"}));
+        let (body, next) = f.next();
+        assert!(latest_tool(&body).contains("SECOND_ARTIFACT"));
+        turn = next;
+    }
     call(turn, "read", json!({"path":"z.txt"}));
     let (body, turn) = f.next();
     let wire = body["messages"].to_string();

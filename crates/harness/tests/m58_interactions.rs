@@ -695,6 +695,107 @@ fn offline_card_refuses_browser_egress() {
 }
 
 #[test]
+fn chromium_read_fits_a_32k_model_and_supports_followup_pages() {
+    check_chromium_read_pages(32_768, 3584, false);
+}
+
+#[test]
+fn chromium_read_with_a_long_cjk_title_fits_a_16k_model() {
+    check_chromium_read_pages(16_384, 1536, true);
+}
+
+fn check_chromium_read_pages(window: u64, cap: usize, long_title: bool) {
+    if harness::browser::find_chromium().is_none() {
+        eprintln!("browser paging not_run: no Chromium found");
+        return;
+    }
+    let site = Server::http("127.0.0.1:0").unwrap();
+    let address = site.server_addr().to_string();
+    let url = format!("http://{address}/");
+    std::thread::spawn(move || {
+        if let Some(request) = site.recv_timeout(Duration::from_secs(15)).unwrap() {
+            let _ = request.respond(
+                Response::from_string(format!(
+                    "<title>{}</title><p>{}</p>",
+                    if long_title {
+                        "漢".repeat(500)
+                    } else {
+                        "Paging".into()
+                    },
+                    "🦀é".repeat(4000)
+                ))
+                .with_header(
+                    Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap(),
+                ),
+            );
+        }
+    });
+    let (base, requests) = mock(vec![
+        tool("browser", json!({"action":"open","url":url})),
+        tool(
+            "browser",
+            if long_title {
+                json!({"action":"read","offset":2,"limit":1})
+            } else {
+                json!({"action":"read"})
+            },
+        ),
+        tool("browser", json!({"action":"read","offset":5,"limit":4})),
+        json!({"content":"Done"}),
+    ]);
+    let (ctl, project, session) = setup(&base);
+    let mut provider = ctl.providers.list().unwrap().remove(0);
+    provider.context_windows.insert("model-x".into(), window);
+    ctl.providers.upsert(&provider).unwrap();
+    let mut settings = ctl.board.project_settings(&project).unwrap();
+    settings.sandbox.browser_allowlist = vec![address];
+    ctl.board.set_project_settings(&project, &settings).unwrap();
+    let result = chat(Arc::new(Api::new(ctl)), &project, &session)
+        .1
+        .join()
+        .unwrap();
+    assert!(result.contains("Done"), "chat did not finish: {result}");
+    let payloads: Vec<_> = requests
+        .try_iter()
+        .map(|body| serde_json::from_str::<Value>(&body).unwrap())
+        .collect();
+    let page = |i: usize| {
+        let output = payloads[i]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(output.len() <= cap);
+        serde_json::from_str::<Value>(output).expect("complete browser page")
+    };
+    let first = page(2);
+    let first_text = first["text"].as_str().unwrap();
+    if long_title {
+        assert_eq!(first_text, "é");
+        assert_eq!(first["offset"], 2);
+        assert_eq!(first["next_offset"], 3);
+        let title = first["title"].as_str().unwrap();
+        assert!(title.starts_with('漢') && title.ends_with('…'));
+    } else {
+        assert_eq!(first["offset"], 0);
+        assert!(!first_text.is_empty());
+        assert_eq!(first["next_offset"], first_text.encode_utf16().count());
+    }
+    let next = page(3);
+    assert_eq!(next["offset"], 5);
+    let text = next["text"].as_str().unwrap();
+    assert_eq!(text, "é🦀é");
+    assert_eq!(
+        next["next_offset"].as_u64().unwrap(),
+        next["offset"].as_u64().unwrap() + text.encode_utf16().count() as u64
+    );
+}
+
+#[test]
 fn chromium_opens_reads_screenshots_and_closes() {
     if harness::browser::find_chromium().is_none() {
         eprintln!("browser live path not_run: no Chromium found");

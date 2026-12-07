@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,19 +41,66 @@ pub struct CompactionResult {
     pub note: String,
 }
 
-/// Estimate text tokens as the greater of word count and one token per four characters.
+/// Estimate prose by words and bytes. For long, dense lines (such as minified
+/// code), use one token per byte instead of assuming prose-like compression.
 pub fn estimate_tokens(text: &str) -> usize {
     let words = text.split_whitespace().count();
-    if words == 0 {
-        return 0;
-    }
-    words.max(text.trim().chars().count().div_ceil(4))
+    let bytes = text.trim().len();
+    let dense = text
+        .lines()
+        .filter(|line| {
+            line.len() >= 256
+                && line.bytes().filter(u8::is_ascii_whitespace).count() < line.len() / 16
+        })
+        .map(str::len)
+        .sum::<usize>();
+    words.max(dense + bytes.saturating_sub(dense).div_ceil(4))
 }
 
 const ELIDE_THRESHOLD: usize = 240;
 const RECENT_MESSAGES: usize = 4;
+const COMPACTED_TOOL_BYTES: usize = 16 * 1024;
+const SUMMARY_EXCERPT_BYTES: usize = 512;
 // Image dimensions are not available. Use a fixed estimate per image block.
 pub(crate) const IMAGE_TOKENS: usize = 256;
+
+pub(crate) fn bound_tool_text<'a>(text: impl Into<Cow<'a, str>>, limit: usize) -> String {
+    let text = text.into();
+    if text.len() <= limit {
+        return text.into_owned();
+    }
+    if let Some(page) = crate::tools::repage_tool_result(&text, limit)
+        .or_else(|| crate::tools::repage_numbered_read(&text, limit))
+        .or_else(|| crate::web_fetch::repage_tool_result(&text, limit))
+        .or_else(|| crate::browser::repage_read(&text, limit))
+    {
+        return if page.len() <= limit {
+            page
+        } else {
+            "[cut]"[..limit.min(5)].to_owned()
+        };
+    }
+    let marker = format!(
+        "\n[tool result truncated: {} original bytes; narrow the tool request]",
+        text.len()
+    );
+    if marker.len() > limit {
+        return "[cut]"[..limit.min(5)].to_string();
+    }
+    let excerpt = prefix(&text, limit - marker.len());
+    let mut preview = String::with_capacity(excerpt.len() + marker.len());
+    preview.push_str(excerpt);
+    preview.push_str(&marker);
+    preview
+}
+
+fn prefix(text: &str, limit: usize) -> &str {
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 
 fn message_tokens(messages: &[CompactMessage]) -> usize {
     messages.iter().fold(0, |tokens, message| {
@@ -116,8 +164,12 @@ pub fn shake(messages: &[CompactMessage], target: ShakeTarget) -> CompactionResu
         match target {
             ShakeTarget::Elide if estimate_tokens(&message.text) > ELIDE_THRESHOLD => {
                 let reference = artifact_reference("message", &message.id);
-                message.text.clone_from(&reference);
-                result.artifacts.push(reference);
+                if reference.len() < message.text.len()
+                    && estimate_tokens(&reference) < estimate_tokens(&message.text)
+                {
+                    message.text.clone_from(&reference);
+                    result.artifacts.push(reference);
+                }
             }
             ShakeTarget::Elide => {}
             ShakeTarget::Images => {
@@ -200,6 +252,17 @@ pub fn compact(
                     false
                 }
             });
+            for message in &mut result.kept {
+                if !message.protected
+                    && matches!(message.role.as_str(), "tool" | "tool_result")
+                    && message.text.len() > COMPACTED_TOOL_BYTES
+                {
+                    message.text = bound_tool_text(
+                        std::mem::take(&mut message.text),
+                        COMPACTED_TOOL_BYTES,
+                    );
+                }
+            }
             result.summary = Some(soft_summary(messages, focus));
             "Created a mechanical summary and kept up to four recent unprotected messages."
         }
@@ -207,12 +270,21 @@ pub fn compact(
     }
     .into();
     result.recount();
+    if result.after_tokens > result.before_tokens && method == Method::Soft {
+        result.summary = None;
+        result.note = "Kept recent context without a summary that would increase its size.".into();
+        result.recount();
+    }
+    if result.after_tokens > result.before_tokens {
+        result = CompactionResult::new(method, messages);
+        result.note = "Compaction would increase context size; context was not changed.".into();
+    }
     result
 }
 
 fn summary_header(title: &str, focus: Option<&str>) -> String {
     match focus {
-        Some(focus) => format!("{title}\nFocus: {focus}"),
+        Some(focus) => format!("{title}\nFocus: {}", prefix(focus, SUMMARY_EXCERPT_BYTES)),
         None => title.into(),
     }
 }
@@ -222,13 +294,18 @@ fn soft_summary(messages: &[CompactMessage], focus: Option<&str>) -> String {
     match messages {
         [] => summary.push_str("\nNo messages."),
         [only] => {
-            let _ = write!(summary, "\nOldest and newest message: {}", only.text);
+            let _ = write!(
+                summary,
+                "\nOldest and newest message: {}",
+                prefix(&only.text, SUMMARY_EXCERPT_BYTES)
+            );
         }
         [first, .., last] => {
             let _ = write!(
                 summary,
                 "\nOldest message: {}\nNewest message: {}",
-                first.text, last.text
+                prefix(&first.text, SUMMARY_EXCERPT_BYTES),
+                prefix(&last.text, SUMMARY_EXCERPT_BYTES)
             );
         }
     }
