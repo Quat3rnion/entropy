@@ -6,6 +6,8 @@ use std::{
 };
 use url::Url;
 
+pub mod window_bridge;
+
 #[cfg(all(target_os = "android", feature = "mobile"))]
 #[tauri::mobile_entry_point]
 pub fn mobile_main() {

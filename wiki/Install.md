@@ -20,7 +20,9 @@ first if your controller requires sign-in.
 
 In the web panel, open **Control Center → Updates**. In the terminal app,
 press **?** for Help, then **u** to show the update status. Press **u** again for
-a manual check. The desktop and Android apps have separate update controls.
+a manual check. The Android app has separate update controls. The Linux
+desktop app shows an **Update** button in the panel header when a newer
+release is available. Select it to open **Control Center → Updates**.
 
 The web panel reports its own version. The desktop and Android apps also
 report their installed app version, which can differ from the panel on a

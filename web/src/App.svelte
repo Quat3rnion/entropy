@@ -36,7 +36,10 @@
   import {ui, startPolling, selectCard, focusProjects, projectLabel, loadAuth} from './lib/store.svelte.js';
   import {viewLabel} from './lib/nav.js';
   import {gateOf} from './lib/auth.js';
-  import {panelUpdate, startUpdateCheck} from './lib/updates.svelte.js';
+  import {panelUpdate, startUpdateCheck, showUpdates} from './lib/updates.svelte.js';
+  import {desktop, titlebar} from './lib/desktop.svelte.js';
+  import WindowControls from './components/WindowControls.svelte';
+  import ResizeBands from './components/ResizeBands.svelte';
   import {chatScope} from './lib/chatView.js';
   const viewName = $derived(viewLabel(ui.view));
 
@@ -47,10 +50,6 @@
   $effect(() => { if (gate === 'app') return untrack(() => startPolling()); });
   $effect(() => { if (gate === 'app') startUpdateCheck(); });
   const update = $derived(panelUpdate());
-  async function showUpdates() {
-    ui.view = 'settings'; ui.cc = 'updates'; ui.rail = false;
-    await tick(); document.getElementById('updates-heading')?.focus();
-  }
   // The inspector shows a card of the open project only. Without a project it does not open (SH-2).
   const drawerOpen = $derived(!!ui.selected && !!ui.project && ['board', 'queue', 'activity'].includes(ui.view));
   // At 760px and narrower the rail and the inspector are full-height sheets over the page. While one is open it is modal: the rest of the
@@ -111,6 +110,11 @@
 </script>
 
 <svelte:window onkeydown={keydown} />
+{#if desktop.titleBar && gate !== 'app'}
+  <!-- The desktop app has no OS title bar. Before the app shell loads, a plain bar keeps the window movable. -->
+  <header class="topbar" data-titlebar use:titlebar><span class="brand">Entropy</span></header>
+  <WindowControls base />
+{/if}
 {#if gate === 'signin'}<SignIn />
 {:else if gate === 'loading'}<p class="boot-note muted" role="status" data-auth-loading>Connecting to the controller…</p>
 {:else}
@@ -121,6 +125,7 @@
   <Header />
   <JobStrip />
 </div>
+<WindowControls base />
 
 <div class="app" class:has-drawer={drawerOpen}>
   <Rail inert={cardSheet} />
@@ -172,3 +177,4 @@
 <FiremanEgg />
 <Fireworks />
 {/if}
+{#if desktop.titleBar}<ResizeBands />{/if}

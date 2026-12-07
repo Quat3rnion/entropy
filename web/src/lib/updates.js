@@ -28,6 +28,20 @@ export function compareVersions(left, right) {
   return order(a.pre.length, b.pre.length);
 }
 
+// t_c5c14e97 review: when to check again after a failed update check. A 401 waits for a new sign-in (the old desktop strip did the same);
+// a missing endpoint (404) is final; anything else is retried once per interval, not on every poll.
+export const RETRY_MS = 5 * 60 * 1000;
+export function retryPlan(error, now) {
+  if (error?.status === 404) return null;
+  if (error?.status === 401) return {afterSignIn: true, at: 0};
+  return {afterSignIn: false, at: now + RETRY_MS};
+}
+
+// An answered check can still fail: status 'unavailable' means the controller could not reach the release source. Retry it like a failure.
+export function resultRetry(result, now) {
+  return result?.status === 'unavailable' ? {afterSignIn: false, at: now + RETRY_MS} : null;
+}
+
 export function releaseNotes({version, tag, url} = {}) {
   if (!parse(version) || (tag !== version && tag !== 'v' + version)) return '';
   const base = 'https://github.com/Quat3rnion/entropy/releases/tag/';

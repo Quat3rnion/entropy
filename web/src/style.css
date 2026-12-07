@@ -27,9 +27,11 @@
      65  --z-celebrate     completed-card fireworks canvas and toast (pointer-events none on the canvas)
       70  --z-modal-scrim   command palette scrim
       71  --z-modal         command palette
-     100  --z-skip          skip link */
+     100  --z-skip          skip link
+     105  --z-resize        desktop app resize bands at the window edges
+     110  --z-caption       desktop app caption buttons (a top-layer popover; the z-index is the fallback without popover support) */
   --z-sticky: 2; --z-side: 10; --z-foot: 20; --z-chrome: 30; --z-drawer: 35; --z-drawer-sheet: 42; --z-scrim: 44; --z-rail: 45;
-  --z-popover: 60; --z-celebrate: 65; --z-modal-scrim: 70; --z-modal: 71; --z-skip: 100;
+  --z-popover: 60; --z-celebrate: 65; --z-modal-scrim: 70; --z-modal: 71; --z-skip: 100; --z-resize: 105; --z-caption: 110;
   --rail-w: 252px; --drawer-w: 440px; --chrome-h: 56px; --foot-h: 34px; --row-py: 8px;
   /* Control heights. One set per breakpoint: every field, select, button and segmented button takes its height from here, so companion controls in one row match.
      --ctl is a field or a button; --ctl-sm a small button (a segmented button sits in 2px of padding, so --ctl-sm + 6px = --ctl); --ctl-bar a header or toolbar control;
@@ -1894,3 +1896,34 @@ details.err-detail > code { display: block; margin-top: var(--s-1); font-size: v
 .jobs .chip > .faint, .msgl .faint,
 :is(.sel, [aria-current='true'], [aria-selected='true'], [data-selected='true'], .msg[data-role='user'], .transcript > li[data-role='user'], .transcript > li[data-role='operator']) .faint { color: var(--text-2); }
 .chip-kind { flex: none; font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-2); }
+
+/* Desktop title bar (t_c5c14e97). Only with the desktop bridge: html[data-desktop] and header[data-titlebar] are set by
+   lib/desktop.svelte.js. Caption buttons use the native size (46px wide, the height of the first header row); close is red on hover. */
+:root { --caption-btn-w: 46px; --caption-w: calc(3 * var(--caption-btn-w)); --caption-h: calc(var(--ctl) + 2 * var(--s-2)); --edge: 4px; }
+.topbar[data-titlebar] { padding-right: calc(var(--caption-w) + var(--s-2)); -webkit-user-select: none; user-select: none; }
+.topbar[data-titlebar] :is(input, textarea, [contenteditable]) { -webkit-user-select: text; user-select: text; }
+.caption { position: fixed; z-index: var(--z-caption); inset: 0 0 auto auto; margin: 0; padding: 0; border: 0; overflow: visible; display: flex; height: var(--caption-h); background: transparent; color: var(--text-2); }
+.caption .cap { display: inline-flex; align-items: center; justify-content: center; width: var(--caption-btn-w); height: 100%; padding: 0; border: 0; border-radius: 0; background: transparent; color: inherit; cursor: default; transition: background-color 120ms var(--ease), color 120ms var(--ease); }
+.caption .cap:hover { background: var(--surface-2); color: var(--text); }
+.caption .cap:active { background: var(--line); }
+.caption .cap.close:hover, .caption .cap.close:active { background: var(--bad); color: var(--on-bad); }
+.caption .cap:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+.caption .cap svg { shape-rendering: crispEdges; }
+/* While a modal dialog is open the page is inert: the dialog shows its own caption buttons, so hide the page's set. */
+:root:has(dialog[open]) .caption[data-base] { visibility: hidden; }
+.resize-bands .rb { position: fixed; z-index: var(--z-resize); }
+.rb[data-edge='n'] { top: 0; left: var(--edge); right: var(--caption-w); height: var(--edge); cursor: n-resize; }
+.rb[data-edge='s'] { bottom: var(--sb-y); left: var(--edge); right: calc(var(--sb-x) + var(--edge)); height: var(--edge); cursor: s-resize; }
+.rb[data-edge='w'] { left: 0; top: var(--edge); bottom: var(--edge); width: var(--edge); cursor: w-resize; }
+.rb[data-edge='e'] { right: var(--sb-x); top: var(--caption-h); bottom: calc(var(--sb-y) + var(--edge)); width: var(--edge); cursor: e-resize; }
+.rb[data-edge='nw'] { top: 0; left: 0; width: var(--edge); height: var(--edge); cursor: nw-resize; }
+.rb[data-edge='ne'] { display: none; } /* the caption buttons own the top-right corner */
+.rb[data-edge='sw'] { bottom: 0; left: 0; width: calc(2 * var(--edge)); height: calc(2 * var(--edge)); cursor: sw-resize; }
+.rb[data-edge='se'] { bottom: var(--sb-y); right: var(--sb-x); width: calc(2 * var(--edge)); height: calc(2 * var(--edge)); cursor: se-resize; }
+.upd-badge { min-height: var(--ctl-bar); border-color: var(--info-line); background: var(--info-bg); color: var(--text); }
+.upd-badge .shape { width: 8px; height: 8px; border-radius: 50%; background: var(--info); flex: none; }
+/* At phone widths: narrower caption buttons, an icon-only update badge, no view name, and the header may wrap to a second row, so no control goes under the caption buttons. */
+@media (max-width: 760px) { :root { --caption-btn-w: 36px; } [data-desktop] .topbar .view-name { display: none; } [data-desktop] .topbar { flex-wrap: wrap; } [data-desktop] .topbar .proj-now { min-width: 72px; } .upd-badge { padding: 0 var(--s-2); } .upd-badge .upd-t { display: none; } .topbar[data-titlebar] { padding-right: calc(var(--caption-w) + var(--s-1)); } }
+/* Narrow sheets start below the caption buttons, so their own close buttons stay reachable. */
+@media (max-width: 760px) { [data-desktop] .rail, [data-desktop] .drawer { top: var(--caption-h); } }
+@media (prefers-reduced-motion: reduce) { .caption .cap { transition: none; } }

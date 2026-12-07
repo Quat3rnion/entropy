@@ -24,3 +24,30 @@ test('notes link must match the exact version, repository, protocol and tag page
     root + tag + '?go=elsewhere', 'javascript:alert(1)']) assert.equal(releaseNotes({version, tag, url}), '');
   assert.equal(releaseNotes({version, tag: '../elsewhere', url: root + '../elsewhere'}), '');
 });
+
+// t_c5c14e97 review: the update check (every api() call) resolves under the panel's base, and a failed check is retried.
+import {apiBase} from '../src/lib/api.js';
+import {retryPlan, RETRY_MS} from '../src/lib/updates.js';
+
+test('API calls resolve under the directory the panel bundle was served from, so a path prefix works', () => {
+  assert.equal(apiBase('https://host.example/entropy/assets/index-x.js'), 'https://host.example/entropy/api');
+  assert.equal(apiBase('https://host.example/assets/index-x.js'), 'https://host.example/api');
+  assert.equal(apiBase('http://127.0.0.1:18391/a/b/assets/index-x.js'), 'http://127.0.0.1:18391/a/b/api');
+  // No module URL (tests, dev server): the same-origin root, as before.
+  assert.equal(apiBase(undefined), '/api');
+  assert.equal(apiBase('not a url'), '/api');
+});
+
+test('a failed update check is retried: after sign-in for a 401, on the next interval for other failures, never for a missing endpoint', () => {
+  assert.deepEqual(retryPlan({status: 401}, 1000), {afterSignIn: true, at: 0});
+  assert.deepEqual(retryPlan({status: 500}, 1000), {afterSignIn: false, at: 1000 + RETRY_MS});
+  assert.deepEqual(retryPlan({name: 'TimeoutError', status: 0}, 1000), {afterSignIn: false, at: 1000 + RETRY_MS});
+  assert.equal(retryPlan({status: 404}, 1000), null);
+  assert.ok(RETRY_MS >= 60000, 'a failing endpoint is not hammered');
+});
+
+test('an answered check with status unavailable is retried on the next interval; ok is not', async () => {
+  const {resultRetry} = await import('../src/lib/updates.js');
+  assert.deepEqual(resultRetry({status: 'unavailable', release: null}, 1000), {afterSignIn: false, at: 1000 + RETRY_MS});
+  assert.equal(resultRetry({status: 'ok', release: null}, 1000), null);
+});

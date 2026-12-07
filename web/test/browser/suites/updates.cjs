@@ -111,5 +111,26 @@ module.exports = suite('updates', [
     await section.getByText('No release reported').waitFor();
     await t.go('board'); await t.go('settings');
     assert.deepEqual(calls, ['GET']);
+  }},
+  {name: 'panel updates: a 401 at startup is checked again after sign-in (t_c5c14e97 review)', allowResourceErrors: true, fn: async t => {
+    const fake = controller(t.page, 'updates'), calls = [];
+    let signedIn = true, rejectNext = true;
+    const state = () => ({required: true, has_users: true, env_forced: false, route_hints: [{method: 'GET', path: '/updates', allowed: true, required: 'viewer'}],
+      principal: signedIn ? {id: 'p1', name: 'ana', role: 'admin'} : null});
+    await fake.json('GET /api/auth/state', state);
+    await fake.route(['POST /api/auth/login'], r => { signedIn = true; return json(r, {token: 'x', principal: {id: 'p1', name: 'ana', role: 'admin'}, created_at: '2026-12-01T10:00:00Z'}); });
+    await fake.route(['GET /api/updates'], r => {
+      calls.push('GET');
+      if (rejectNext) { rejectNext = false; signedIn = false; return json(r, {error: 'sign in required'}, 401); }
+      return json(r, result('ok', release));
+    });
+    await t.page.goto(t.BASE);
+    const gate = t.page.locator('[data-signin]');
+    await gate.waitFor();
+    assert.deepEqual(calls, ['GET']);
+    await gate.getByLabel('User name').fill('ana'); await gate.getByLabel('Password', {exact: true}).fill('pw');
+    await gate.getByRole('button', {name: 'Sign in', exact: true}).click();
+    await t.page.getByRole('button', {name: 'View update'}).waitFor({timeout: 10000});
+    assert.deepEqual(calls, ['GET', 'GET']);
   }}
 ]);

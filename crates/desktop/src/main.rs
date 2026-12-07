@@ -6,8 +6,6 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod local;
-#[cfg(target_os = "linux")]
-mod updates;
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -21,15 +19,21 @@ fn main() {
 mod linux {
     use crate::local::Local;
     use entropy_client::{Auth, Client};
-    use entropy_desktop::{Config, NotificationBackoff};
-    use gtk::prelude::*;
+    use entropy_desktop::{
+        window_bridge::{self, Edge, Load, Message, TitleBar, WindowCommand},
+        Config, NotificationBackoff,
+    };
+    use gtk::{gdk, prelude::*};
     use harness::platform::{PlatformCapabilities, WorkerSandbox};
+    use javascriptcore::ValueExt;
     use std::{
+        cell::{Cell, RefCell},
         collections::HashSet,
         error::Error,
         fs, io,
         os::unix::fs::DirBuilderExt,
         path::Path,
+        rc::Rc,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
@@ -42,11 +46,13 @@ mod linux {
     };
     use tauri_plugin_notification::NotificationExt;
     use url::Url;
+    use webkit2gtk::LoadEvent;
     use webkit2gtk::{
         gio, glib, CookieManagerExt, CookiePersistentStorage, NavigationPolicyDecision,
         NavigationPolicyDecisionExt, NavigationType, NetworkProxyMode, PolicyDecisionExt,
-        PolicyDecisionType, SettingsExt, URIRequestExt, WebContext, WebContextExt, WebView,
-        WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
+        PolicyDecisionType, SettingsExt, URIRequestExt, UserContentInjectedFrames,
+        UserContentManager, UserContentManagerExt, UserScript, UserScriptInjectionTime, WebContext,
+        WebContextExt, WebView, WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
     };
 
     struct Poll {
@@ -65,17 +71,138 @@ mod linux {
         }
     }
 
+    /// What the window bridge may do to the native window.
+    trait WindowHost {
+        fn command(&self, command: WindowCommand);
+        fn set_decorated(&self, decorated: bool);
+        fn maximized(&self) -> bool;
+    }
+
+    type Bar = Rc<RefCell<TitleBar>>;
+
     fn panel_view(
         context: &WebContext,
         config: Arc<Config>,
+        version: &str,
         open_external: impl Fn(&Url) + 'static,
-    ) -> WebView {
+        host: impl WindowHost + 'static,
+    ) -> (WebView, Bar) {
+        // The panel can draw the title bar. Its only native access is the
+        // window bridge (see window_bridge.rs): the handler lives in a private
+        // script world, and only the top frame of the controller origin gets
+        // the script that posts to it. Page scripts and subframes cannot.
+        let content = UserContentManager::new();
+        content
+            .register_script_message_handler_in_world(window_bridge::HANDLER, window_bridge::WORLD);
+        content.add_script(&UserScript::for_world(
+            &window_bridge::world_script(&config),
+            UserContentInjectedFrames::TopFrame,
+            UserScriptInjectionTime::Start,
+            window_bridge::WORLD,
+            &[],
+            &[],
+        ));
+        content.add_script(&UserScript::new(
+            &window_bridge::page_script(&config, version),
+            UserContentInjectedFrames::TopFrame,
+            UserScriptInjectionTime::Start,
+            &[],
+            &[],
+        ));
         // Construct the webview directly: Tauri's asset CSP does not apply
         // to remote pages. This view also has no Tauri IPC handlers/scripts.
         let view = WebView::builder()
             .web_context(context)
+            .user_content_manager(&content)
             .default_content_security_policy(config.csp())
             .build();
+        let host = Rc::new(host);
+        let bar: Bar = Rc::new(RefCell::new(TitleBar::default()));
+        // Apply a title bar change: the OS decorations first, then tell the page.
+        let apply = {
+            let (host, bar) = (host.clone(), bar.clone());
+            move |view: &WebView, before: bool| {
+                let (decorated, active) = {
+                    let bar = bar.borrow();
+                    (bar.decorated(), bar.active())
+                };
+                if decorated != before {
+                    host.set_decorated(decorated);
+                }
+                send_state(view, host.maximized(), active);
+            }
+        };
+        {
+            let (sender, config, bar, host, apply) = (
+                view.downgrade(),
+                config.clone(),
+                bar.clone(),
+                host.clone(),
+                apply.clone(),
+            );
+            content.connect_script_message_received(
+                Some(window_bridge::HANDLER),
+                move |_, message| {
+                    let Some(view) = sender.upgrade() else {
+                        return;
+                    };
+                    if !window_bridge::accepts_sender(&config, view.uri().as_deref()) {
+                        return;
+                    }
+                    // Only a number is read. A string or object from the page is
+                    // dropped by type, before any conversion or copy.
+                    let Some(message) = message
+                        .js_value()
+                        .filter(|value| value.is_number())
+                        .and_then(|value| Message::from_code(value.to_double()))
+                    else {
+                        return;
+                    };
+                    let before = bar.borrow().decorated();
+                    let command = bar.borrow_mut().on_message(message);
+                    match command {
+                        Some(command) => host.command(command),
+                        None => apply(&view, before),
+                    }
+                },
+            );
+        }
+        {
+            let (bar, config, apply) = (bar.clone(), config.clone(), apply.clone());
+            view.connect_load_changed(move |view, event| {
+                let load = match event {
+                    LoadEvent::Started => Load::Started,
+                    LoadEvent::Committed => Load::Committed {
+                        trusted: window_bridge::accepts_sender(&config, view.uri().as_deref()),
+                    },
+                    LoadEvent::Finished => {
+                        apply(view, bar.borrow().decorated());
+                        return;
+                    }
+                    _ => return,
+                };
+                let before = bar.borrow().decorated();
+                bar.borrow_mut().on_load(load);
+                apply(view, before);
+            });
+        }
+        {
+            let (bar, apply) = (bar.clone(), apply.clone());
+            view.connect_load_failed(move |view, _, _, _| {
+                let before = bar.borrow().decorated();
+                bar.borrow_mut().on_load(Load::Failed);
+                apply(view, before);
+                false
+            });
+        }
+        {
+            let (bar, apply) = (bar.clone(), apply);
+            view.connect_web_process_terminated(move |view, _| {
+                let before = bar.borrow().decorated();
+                bar.borrow_mut().on_load(Load::Terminated);
+                apply(view, before);
+            });
+        }
         if let Some(settings) = WebViewExt::settings(&view) {
             settings.set_enable_webrtc(false);
             settings.set_javascript_can_open_windows_automatically(false);
@@ -119,7 +246,7 @@ mod linux {
             decision.ignore();
             true
         });
-        view
+        (view, bar)
     }
 
     pub fn run() -> Result<(), Box<dyn Error>> {
@@ -202,15 +329,49 @@ mod linux {
                         CookiePersistentStorage::Sqlite,
                     );
                 }
-                let view = panel_view(&context, config.clone(), |target| {
-                    let _ = gio::AppInfo::launch_default_for_uri(
-                        target.as_str(),
-                        None::<&gio::AppLaunchContext>,
-                    );
-                });
+                let native_window = window.gtk_window()?;
+                // The last button press in the panel. A move or resize starts
+                // from it, so the window manager gets a real pointer event.
+                let press = Rc::new(Cell::new(None::<Press>));
+                // The OS title bar stays on until the loaded panel registers
+                // its own title bar through the bridge.
+                let (view, bar) = panel_view(
+                    &context,
+                    config.clone(),
+                    &app.package_info().version.to_string(),
+                    |target| {
+                        let _ = gio::AppInfo::launch_default_for_uri(
+                            target.as_str(),
+                            None::<&gio::AppLaunchContext>,
+                        );
+                    },
+                    Native { native: native_window.clone(), window: window.clone(), press: press.clone() },
+                );
+                {
+                    let held = press.clone();
+                    view.connect_button_press_event(move |_, event| {
+                        if event.event_type() == gdk::EventType::ButtonPress {
+                            let (x, y) = event.root();
+                            held.set(Some(Press { button: event.button(), x, y, time: event.time() }));
+                        }
+                        glib::Propagation::Proceed
+                    });
+                    view.connect_button_release_event(move |_, _| {
+                        press.set(None);
+                        glib::Propagation::Proceed
+                    });
+                    let state = view.downgrade();
+                    native_window.connect_window_state_event(move |_, event| {
+                        if event.changed_mask().contains(gdk::WindowState::MAXIMIZED) {
+                            if let Some(view) = state.upgrade() {
+                                send_state(&view, event.new_window_state().contains(gdk::WindowState::MAXIMIZED), bar.borrow().active());
+                            }
+                        }
+                        glib::Propagation::Proceed
+                    });
+                }
                 // Tauri's default box has an expanding container for Tauri webviews.
                 // Replace it so that unused container cannot take room from our panel.
-                let native_window = window.gtk_window()?;
                 native_window.remove(&window.default_vbox()?);
                 let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 native_window.add(&content);
@@ -220,19 +381,6 @@ mod linux {
                     content.pack_start(&banner, false, false, 8);
                     banner.show();
                 }
-                let updates = crate::updates::update_strip(
-                    context.cookie_manager(),
-                    config.clone(),
-                    local,
-                    app.package_info().version.to_string(),
-                    |url| {
-                        let _ = gio::AppInfo::launch_default_for_uri(
-                            url,
-                            None::<&gio::AppLaunchContext>,
-                        );
-                    },
-                );
-                content.pack_start(&updates, false, false, 0);
                 content.pack_start(&view, true, true, 0);
                 content.show();
                 view.show();
@@ -395,6 +543,85 @@ mod linux {
         Remote(Config),
     }
 
+    #[derive(Clone, Copy)]
+    struct Press {
+        button: u32,
+        x: f64,
+        y: f64,
+        time: u32,
+    }
+
+    struct Native {
+        native: gtk::ApplicationWindow,
+        window: tauri::Window,
+        press: Rc<Cell<Option<Press>>>,
+    }
+
+    impl WindowHost for Native {
+        fn set_decorated(&self, decorated: bool) {
+            self.native.set_decorated(decorated);
+        }
+
+        fn maximized(&self) -> bool {
+            self.native.is_maximized()
+        }
+
+        fn command(&self, command: WindowCommand) {
+            let (native, window, press) = (&self.native, &self.window, self.press.get());
+            match command {
+                WindowCommand::Drag => {
+                    if let Some(p) = press {
+                        native.begin_move_drag(p.button as i32, p.x as i32, p.y as i32, p.time);
+                    }
+                }
+                WindowCommand::Resize(edge) => {
+                    if let Some(p) = press {
+                        let edge = match edge {
+                            Edge::North => gdk::WindowEdge::North,
+                            Edge::South => gdk::WindowEdge::South,
+                            Edge::East => gdk::WindowEdge::East,
+                            Edge::West => gdk::WindowEdge::West,
+                            Edge::NorthEast => gdk::WindowEdge::NorthEast,
+                            Edge::NorthWest => gdk::WindowEdge::NorthWest,
+                            Edge::SouthEast => gdk::WindowEdge::SouthEast,
+                            Edge::SouthWest => gdk::WindowEdge::SouthWest,
+                        };
+                        native.begin_resize_drag(
+                            edge,
+                            p.button as i32,
+                            p.x as i32,
+                            p.y as i32,
+                            p.time,
+                        );
+                    }
+                }
+                WindowCommand::Minimize => native.iconify(),
+                WindowCommand::ToggleMaximize => {
+                    if native.is_maximized() {
+                        native.unmaximize();
+                    } else {
+                        native.maximize();
+                    }
+                }
+                // The same path as a close request from the window manager:
+                // hide to the tray, or exit in local or portal mode.
+                WindowCommand::Close => {
+                    let _ = window.close();
+                }
+            }
+        }
+    }
+
+    fn send_state(view: &WebView, maximized: bool, title_bar: bool) {
+        view.evaluate_javascript(
+            &window_bridge::state_script(maximized, title_bar),
+            None,
+            None,
+            None::<&gio::Cancellable>,
+            |_| {},
+        );
+    }
+
     fn save_local(path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -502,6 +729,69 @@ mod linux {
         use super::*;
         use tiny_http::{Header, Response, Server};
 
+        // The page tries every way around the bridge: replacing it, posting
+        // to the handler from the page and from a script-enabled subframe,
+        // posting huge strings, and dispatching bridge events from the
+        // subframe. A command before registration is ignored. After the
+        // title bar is registered only the two valid bridge calls arrive.
+        const PROBE: &str = r#"
+const ipc = typeof window.__TAURI__ === 'undefined' && typeof window.__TAURI_INTERNALS__ === 'undefined' && typeof window.ipc === 'undefined' && !window.webkit?.messageHandlers?.ipc && !document.cookie.includes('entropy_session');
+const bridge = window.entropyDesktop;
+const narrow = bridge?.desktop === true && Object.isFrozen(bridge) && bridge.version === '9.8.7' && bridge.maximized === false && bridge.titleBar === false && typeof bridge.open === 'undefined';
+const hidden = typeof window.webkit?.messageHandlers?.entropyWindow === 'undefined';
+try { window.entropyDesktop = {desktop: false}; } catch (e) {}
+bridge.close();
+for (const m of ['{"cmd":"close"}', 4, {cmd: 'close'}, 'x'.repeat(1 << 20)]) { try { window.webkit.messageHandlers.entropyWindow.postMessage(m); } catch (e) {} }
+window.addEventListener('entropy-desktop-state', e => {
+  if (e.detail.titleBar !== true || window.registered) return;
+  window.registered = true;
+  const frame = document.createElement('iframe');
+  frame.sandbox = 'allow-scripts';
+  // A sandboxed child with an opaque origin and scripts on, like the panel's
+  // agent and plugin frames. Its document and script come from the
+  // controller origin, because the desktop CSP allows nothing else.
+  frame.src = location.origin + '/child.html';
+  // Go on only after the child confirms that its script ran, so its ignored
+  // bridge attempts are real, not blocked before they started.
+  window.addEventListener('message', m => {
+    if (m.source !== frame.contentWindow || typeof m.data !== 'string' || !m.data.startsWith('child-ran:')) return;
+    const childHidden = m.data === 'child-ran:undefined';
+    bridge.minimize(); bridge.resize('se'); bridge.resize('../x');
+    window.open('__OUTSIDE__/popup');
+    setTimeout(() => fetch('__OUTSIDE__/probe').then(() => document.title = 'escaped', () => document.title = ipc && narrow && hidden && childHidden && bridge.titleBar && window.entropyDesktop === bridge ? 'isolated' : 'ipc'), 500);
+  });
+  document.documentElement.append(frame);
+});
+setTimeout(() => bridge.setTitleBar(true), 100);
+"#;
+        // The script of the sandboxed (opaque-origin) child frame.
+        const CHILD: &str = r#"
+for (const m of ['{"cmd":"close"}', 3, 4, 'x'.repeat(1 << 20)]) { try { window.webkit.messageHandlers.entropyWindow.postMessage(m); } catch (e) {} }
+try { parent.document.dispatchEvent(new Event('entropy-window:close')); } catch (e) {}
+try { parent.entropyDesktop.close(); } catch (e) {}
+try { top.entropyDesktop.toggleMaximize(); } catch (e) {}
+parent.postMessage('child-ran:' + typeof window.webkit?.messageHandlers?.entropyWindow, '*');
+"#;
+        // A same-origin page that does not register a title bar.
+        const PLAIN: &str = "entropyDesktop.close(); entropyDesktop.minimize(); setTimeout(() => document.title = 'plain', 300);";
+
+        #[derive(Clone, Default)]
+        struct Recorder {
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl WindowHost for Recorder {
+            fn command(&self, command: WindowCommand) {
+                self.log.borrow_mut().push(format!("{command:?}"));
+            }
+            fn set_decorated(&self, decorated: bool) {
+                self.log.borrow_mut().push(format!("decorated={decorated}"));
+            }
+            fn maximized(&self) -> bool {
+                false
+            }
+        }
+
         #[test]
         fn remote_panel_has_no_ipc_and_refuses_cross_origin_access() {
             gtk::init().expect("Run this check under a desktop session or Xvfb.");
@@ -511,33 +801,40 @@ mod linux {
             let outside = format!("http://{}", foreign.server_addr());
             let js_outside = outside.clone();
             let server = std::thread::spawn(move || {
-                for (method, expected, media, code, body) in [
-                    (tiny_http::Method::Get, "/", "text/html", 200, "<!doctype html><title>waiting</title><script src='/probe.js'></script>".into()),
-                    (tiny_http::Method::Get, "/probe.js", "application/javascript", 200, format!(
-                        "const ipc = typeof window.__TAURI__ === 'undefined' && typeof window.__TAURI_INTERNALS__ === 'undefined' && typeof window.ipc === 'undefined' && !window.webkit?.messageHandlers?.ipc && !document.cookie.includes('entropy_session'); window.open('{js_outside}/popup'); fetch('{js_outside}/probe').then(() => document.title = 'escaped', () => document.title = ipc ? 'isolated' : 'ipc');"
-                    )),
-                    (tiny_http::Method::Get, "/api/updates", "application/json", 401, String::new()),
-                    (tiny_http::Method::Get, "/sign-in", "text/html", 200, "<!doctype html><title>Signed in</title>".into()),
-                    (tiny_http::Method::Get, "/api/updates", "application/json", 200, r#"{"checked_at":null,"status":"ok","release":{"version":"0.2.0","tag":"v0.2.0","prerelease":false,"url":"https://github.com/Quat3rnion/entropy/releases/tag/v0.2.0"}}"#.into()),
-                    (tiny_http::Method::Post, "/api/updates/check", "application/json", 200, r#"{"checked_at":null,"status":"ok","release":{"version":"0.3.0-rc.1","tag":"v0.3.0-rc.1","prerelease":true,"url":"https://github.com/Quat3rnion/entropy/releases/tag/v0.3.0-rc.1"}}"#.into()),
-                    (tiny_http::Method::Post, "/api/updates/check", "application/json", 200, r#"{"checked_at":null,"status":"ok","release":null}"#.into()),
-                    (tiny_http::Method::Post, "/api/updates/check", "application/json", 200, r#"{"checked_at":null,"status":"unavailable","release":null}"#.into()),
+                for (expected, media, body) in [
+                    (
+                        "/",
+                        "text/html",
+                        "<!doctype html><title>waiting</title><script src='/probe.js'></script>"
+                            .to_string(),
+                    ),
+                    (
+                        "/probe.js",
+                        "application/javascript",
+                        PROBE.replace("__OUTSIDE__", &js_outside),
+                    ),
+                    (
+                        "/child.html",
+                        "text/html",
+                        "<!doctype html><script src='/child.js'></script>".to_string(),
+                    ),
+                    ("/child.js", "application/javascript", CHILD.to_string()),
+                    (
+                        "/plain",
+                        "text/html",
+                        "<!doctype html><title>plain page</title><script src='/plain.js'></script>"
+                            .to_string(),
+                    ),
+                    ("/plain.js", "application/javascript", PLAIN.to_string()),
                 ] {
-                    let req = panel.recv_timeout(Duration::from_secs(15)).unwrap().unwrap();
-                    assert_eq!(req.method(), &method);
+                    let req = panel
+                        .recv_timeout(Duration::from_secs(15))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(req.method(), &tiny_http::Method::Get);
                     assert_eq!(req.url(), expected);
-                    let mut response = Response::from_string(body)
-                        .with_status_code(code)
+                    let response = Response::from_string(body)
                         .with_header(Header::from_bytes("Content-Type", media).unwrap());
-                    let cookie = req.headers().iter().find(|header| header.field.equiv("Cookie"));
-                    if matches!(expected, "/" | "/sign-in") {
-                        assert!(cookie.is_none());
-                        response.add_header(Header::from_bytes("Set-Cookie", "entropy_session=fixture; Path=/; HttpOnly; SameSite=Strict").unwrap());
-                    } else if code == 401 {
-                        assert!(cookie.is_none());
-                    } else {
-                        assert!(cookie.is_some_and(|header| header.value.as_str() == "entropy_session=fixture"));
-                    }
                     req.respond(response).unwrap();
                 }
             });
@@ -545,131 +842,73 @@ mod linux {
             let window = gtk::Window::new(gtk::WindowType::Toplevel);
             let config = Arc::new(Config::parse(&origin).unwrap());
             let context = WebContext::new_ephemeral();
-            let view = panel_view(&context, config.clone(), |_| {
-                panic!("No user gesture opened a browser")
-            });
+            let host = Recorder::default();
+            let log = host.log.clone();
+            let (view, bar) = panel_view(
+                &context,
+                config,
+                "9.8.7",
+                |_| panic!("No user gesture opened a browser"),
+                host,
+            );
             window.add(&view);
             window.show_all();
-            let loaded = std::rc::Rc::new(std::cell::Cell::new(false));
-            {
-                let ready_view = view.clone();
-                let loop_handle = runner.clone();
-                let loaded = loaded.clone();
-                view.connect_title_notify(move |view| {
-                    if view.title().as_deref() == Some("isolated") {
-                        ready_view.load_uri(&outside);
-                        loaded.set(true);
-                        let clock = loop_handle.clone();
+            let run_until = |title: &'static str| {
+                let done = Rc::new(Cell::new(false));
+                let (clock, flag) = (runner.clone(), done.clone());
+                let handler = view.connect_title_notify(move |view| {
+                    if view.title().as_deref() == Some(title) {
+                        flag.set(true);
+                        let clock = clock.clone();
                         glib::timeout_add_local_once(Duration::from_millis(300), move || {
                             clock.quit()
                         });
                     }
                 });
-            }
-            let clock = runner.clone();
-            let timeout =
-                glib::timeout_add_local_once(Duration::from_secs(15), move || clock.quit());
+                let clock = runner.clone();
+                let timeout =
+                    glib::timeout_add_local_once(Duration::from_secs(15), move || clock.quit());
+                runner.run();
+                view.disconnect(handler);
+                if done.get() {
+                    timeout.remove();
+                }
+                assert!(
+                    done.get(),
+                    "Page did not report {title}: {:?}",
+                    view.title()
+                );
+            };
             view.load_uri(&origin);
-            runner.run();
-            if loaded.get() {
-                timeout.remove();
-            }
-            assert!(
-                loaded.get(),
-                "Probe did not report isolation: {:?}",
-                view.title()
-            );
-            assert_eq!(view.title().as_deref(), Some("isolated"));
+            run_until("isolated");
+            view.load_uri(&outside);
+            glib::MainContext::default().block_on(glib::timeout_future(Duration::from_millis(300)));
             assert!(
                 foreign.try_recv().unwrap().is_none(),
                 "Cross-origin request reached the other origin"
             );
-
-            // Start a fresh profile and sign in through its own WebKit panel.
-            let context = WebContext::new_ephemeral();
-            let cookies = context.cookie_manager().unwrap();
-            let login_view = panel_view(&context, config.clone(), |_| {
-                panic!("Sign-in must stay in the panel")
-            });
-            window.remove(&view);
-            window.add(&login_view);
-            login_view.show();
-            let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let strip = crate::updates::update_strip(
-                Some(cookies.clone()),
-                config,
-                false,
-                "0.2.0".into(),
-                {
-                    let opened = opened.clone();
-                    move |url| opened.borrow_mut().push(url.to_owned())
-                },
-            );
-            let mut children = strip.children().into_iter();
-            let status = children.next().unwrap().downcast::<gtk::Label>().unwrap();
-            let check = children.next().unwrap().downcast::<gtk::Button>().unwrap();
-            let notes = children
-                .next()
-                .unwrap()
-                .downcast::<gtk::LinkButton>()
-                .unwrap();
-            let wait_for_check = || {
-                glib::MainContext::default().block_on(async {
-                    let deadline = Instant::now() + Duration::from_secs(15);
-                    while !check.is_sensitive() && Instant::now() < deadline {
-                        glib::timeout_future(Duration::from_millis(10)).await;
-                    }
-                });
-                assert!(check.is_sensitive(), "Update request did not finish");
-            };
-            assert!(
-                !check.is_sensitive(),
-                "Startup did not start an update check"
-            );
-            wait_for_check();
-            assert!(status.text().contains("Sign in to the controller"));
-            assert!(!notes.is_visible());
-
-            login_view.load_uri(&format!("{origin}/sign-in"));
-            glib::MainContext::default().block_on(async {
-                let deadline = Instant::now() + Duration::from_secs(15);
-                while !notes.is_visible() && Instant::now() < deadline {
-                    glib::timeout_future(Duration::from_millis(10)).await;
-                }
-            });
-            assert_eq!(status.text(), "Desktop app 0.2.0: Latest published version");
-            assert!(notes.is_visible());
-            assert!(opened.borrow().is_empty());
-
-            // Further cookie observations must not issue another startup GET.
-            cookies.emit_by_name::<()>("changed", &[]);
-            glib::MainContext::default().block_on(glib::timeout_future(Duration::from_millis(50)));
-            check.emit_clicked();
-            wait_for_check();
+            // The early close, the page-level and subframe posts, the huge
+            // strings and the bad edge are ignored. The OS title bar went
+            // off only after the panel registered its own.
             assert_eq!(
-                status.text(),
-                "Desktop app 0.2.0: Update available: 0.3.0-rc.1 (pre-release)"
+                log.borrow().as_slice(),
+                ["decorated=false", "Minimize", "Resize(SouthEast)"]
             );
-            assert!(notes.is_visible());
-            assert!(opened.borrow().is_empty());
-            notes.emit_clicked();
+            assert!(bar.borrow().active());
+            // A same-origin page that never registers gets the OS title bar
+            // back, and its commands are ignored.
+            view.load_uri(&format!("{origin}/plain"));
+            run_until("plain");
             assert_eq!(
-                opened.borrow().as_slice(),
-                ["https://github.com/Quat3rnion/entropy/releases/tag/v0.3.0-rc.1"]
+                log.borrow().as_slice(),
+                [
+                    "decorated=false",
+                    "Minimize",
+                    "Resize(SouthEast)",
+                    "decorated=true"
+                ]
             );
-
-            check.emit_clicked();
-            wait_for_check();
-            assert_eq!(
-                status.text(),
-                "Desktop app 0.2.0: No published release found"
-            );
-            assert!(!notes.is_visible());
-
-            check.emit_clicked();
-            wait_for_check();
-            assert_eq!(status.text(), "Desktop app 0.2.0: Update check unavailable");
-            assert!(!notes.is_visible());
+            assert!(!bar.borrow().active());
             server.join().unwrap();
         }
     }

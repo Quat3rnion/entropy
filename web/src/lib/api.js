@@ -54,11 +54,23 @@ export function httpMessage(status, body, statusText = '') {
   return KEEP_CODE.has(status) ? `${reason} (${status})` : reason;
 }
 
+/** The API root for a panel bundle served from moduleUrl (<base>/assets/index-*.js): <base>/api, so a controller under a path prefix
+ * works. Without a usable bundle URL (unit tests, the Vite dev server) it is the same-origin '/api', as before. */
+export function apiBase(moduleUrl) {
+  try {
+    const url = new URL('../api', moduleUrl);
+    return /^https?:$/.test(url.protocol) ? url.href : '/api';
+  } catch { return '/api'; }
+}
+// In a production build every chunk is in <base>/assets/, so import.meta.url gives the panel base. The dev server serves modules from
+// /src/..., so it keeps '/api' (its proxy). Component code that builds a /api URL by hand does not use this yet (see t_c5c14e97).
+const API = typeof import.meta.env === 'object' && import.meta.env.PROD ? apiBase(import.meta.url) : '/api';
+
 export async function api(path, options = {}) {
   const timeout = options.timeout ?? 12000;
   let res;
   try {
-    res = await fetch('/api' + path, {
+    res = await fetch(API + path, {
       ...options,
       headers: typeof options.body === 'string' ? {'Content-Type': 'application/json'} : {},
       signal: options.signal ?? AbortSignal.timeout(timeout)

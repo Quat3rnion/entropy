@@ -1,9 +1,10 @@
 <script>
   import {need} from '../lib/store.svelte.js';
   import {needText} from '../lib/auth.js';
-  import {panelVersion, panelUpdate, connected, checkUpdates} from '../lib/updates.svelte.js';
+  import {panelVersion, panelUpdate, connected, checkUpdates, desktopVersion, desktopUpdate} from '../lib/updates.svelte.js';
 
   const update = $derived(panelUpdate());
+  const dupdate = $derived(desktopUpdate());
   const readNeed = $derived(need('GET', '/updates'));
   const checkNeed = $derived(need('POST', '/updates/check'));
 </script>
@@ -16,6 +17,8 @@
   <div class="body">
     <dl class="kv">
       <dt>Panel version</dt><dd><code>{panelVersion}</code></dd>
+      {#if dupdate}<dt>Desktop app version</dt><dd data-desktop-version><code>{desktopVersion}</code>
+        <span class="badge" data-tone={dupdate.tone}><span class="shape" aria-hidden="true"></span>{dupdate.status}</span></dd>{/if}
       <dt>{update.cached ? 'Last known release' : 'Available release'}</dt>
       <dd>{#if typeof update.release?.version === 'string'}<code>{update.release.version}</code>
         {#if update.release.prerelease}<span class="badge plain">Pre-release</span>{/if}

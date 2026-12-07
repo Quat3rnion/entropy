@@ -2264,6 +2264,8 @@ dependencies = [
  "entropy-client",
  "gtk",
  "harness",
+ "javascriptcore-rs",
+ "serde_json",
  "sha2 0.11.1",
  "tauri",
  "tauri-build",

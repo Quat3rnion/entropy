@@ -27,7 +27,7 @@ test('the token list covers every colour token style.css declares for the dark a
 
 test('every token style.css uses as a colour is a theme token (no colour variable outside the theme)', () => {
   const used = new Set([...css.matchAll(/var\(--([a-z0-9-]+)/g)].map(m => m[1]));
-  const layout = /^(s-\d|r-|fs-|z-|ctl|gap-|pad-|chip-h|head-h|rail-w|drawer-w|chrome-h|foot-h|row-py|font-|ease|tone|fam|iw|dx|dy|depth|ar|weeks|v|float-clear|chart-|cl-)/;
+  const layout = /^(s-\d|r-|fs-|z-|ctl|gap-|pad-|chip-h|head-h|rail-w|drawer-w|chrome-h|foot-h|row-py|font-|ease|tone|fam|iw|dx|dy|depth|ar|weeks|v|float-clear|chart-|cl-|caption-|edge$|sb-)/;
   const stray = [...used].filter(k => !TOKENS.includes(k) && !layout.test(k));
   assert.deepEqual(stray, [], 'colour variables that no theme defines');
 });

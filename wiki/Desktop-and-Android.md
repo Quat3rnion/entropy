@@ -8,6 +8,15 @@ Use a desktop package or the Android app as a client for a local or remote contr
 4. Add a remote model provider for local desktop or Android mode. Expected result: chat and model work can use that provider.
 5. Check the platform limits before you run a card. Expected result: you know which checks and tools are available on that client.
 
+When the panel has loaded, the Linux desktop app removes the system title bar and the panel header becomes the title bar. While the panel loads, after a load error, and with an older controller panel, the system title bar stays. In the panel header:
+
+- Drag an empty part of the header to move the window. Double-click it to maximize or restore the window.
+- Use the minimize, maximize, and close buttons at the right end of the header. Close hides the window to the tray, or quits when the app uses a local controller or desktop portals.
+- Drag a window edge to resize the window.
+- When a newer release is available, the header shows an **Update** button. It opens **Control Center → Updates**, which shows the installed desktop app version, the release notes link, and **Check now**.
+
+The panel can send only these window commands to the app, and only from the controller URL that you connected to.
+
 The AppImage can run a bundled controller on Linux. The Flatpak's local mode cannot start worker sandboxes; use a remote controller for agent runs. Android local mode uses SQLite and a remote model provider. It cannot run local shell or check tools, and its local listener is private to the app.
 
 The Android release has no local state backup or restore command. Export needed review patches before you uninstall. These patches are not full backups. For remote mode, back up the controller on its host.
