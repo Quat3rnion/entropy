@@ -26,6 +26,7 @@
   import ProjectReviewer from './ProjectReviewer.svelte';
   import EnvironmentsPanel from './EnvironmentsPanel.svelte';
   import RepoMapSettings from './RepoMapSettings.svelte';
+  import ProjectRunBudget from './ProjectRunBudget.svelte';
   import SpendingForm from './SpendingForm.svelte';
   import ForgeFeedSettings from './ForgeFeedSettings.svelte';
   import PathField from './PathField.svelte';
@@ -244,6 +245,7 @@
         <ProjectReviewer project={ui.project} />
       {/key}
       <RepoMapSettings />
+      <ProjectRunBudget />
 
     {:else if ui.cc === 'environments'}
       <EnvironmentsPanel />

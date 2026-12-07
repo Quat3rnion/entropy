@@ -24,12 +24,18 @@ pub(super) fn deadline(
     card: &str,
     assignment: Option<&crate::delegation::AssignmentRecord>,
     started: Instant,
-) -> Result<Option<Instant>, String> {
-    Ok(assignment
+    settings: &crate::sandbox::ProjectSettings,
+) -> Result<Option<crate::subagents::Deadline>, String> {
+    let delegated = assignment
         .map(|child| crate::delegation::prepare_budget(c, card, child))
         .transpose()?
         .flatten()
-        .and_then(|left| started.checked_add(left)))
+        .and_then(|left| started.checked_add(left))
+        .map(crate::subagents::Deadline::card_budget);
+    Ok(crate::subagents::Deadline::earliest(
+        delegated,
+        crate::run_budget::RunBudget::from_settings(settings).deadline(started),
+    ))
 }
 
 pub(super) fn record_elapsed(c: &Controller, card: &str, started: Instant) -> Result<(), String> {

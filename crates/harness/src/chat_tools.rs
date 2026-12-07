@@ -1867,9 +1867,6 @@ pub fn message_tokens(message: &ModelMessage) -> usize {
     }
 }
 
-/// Model turns allowed in one chat run before it is stopped.
-pub const MAX_TURNS: usize = 25;
-
 /// What the adapter observed across all turns of one run.
 #[derive(Debug, Clone, Default)]
 pub struct AdapterRecord {
@@ -1916,6 +1913,8 @@ pub struct ProviderAdapter {
     record: Arc<Mutex<AdapterRecord>>,
     context_sink: Option<ContextSink>,
     cancellation: Option<crate::subagents::Cancellation>,
+    /// The project's run budget. Only card runs have one.
+    run_meter: Option<crate::run_budget::RunMeter>,
     partial: Mutex<String>,
 }
 
@@ -2079,6 +2078,7 @@ impl ProviderAdapter {
             })),
             context_sink: None,
             cancellation: None,
+            run_meter: None,
             partial: Mutex::new(String::new()),
             observer: None,
         }
@@ -2152,6 +2152,12 @@ impl ProviderAdapter {
         cancellation: crate::subagents::Cancellation,
     ) -> Self {
         self.cancellation = Some(cancellation);
+        self
+    }
+
+    /// Apply the project's run budget to this card run.
+    pub(crate) fn with_run_meter(mut self, meter: crate::run_budget::RunMeter) -> Self {
+        self.run_meter = Some(meter);
         self
     }
 
@@ -2266,17 +2272,15 @@ impl ModelAdapter for ProviderAdapter {
     ) -> Result<ModelResponse, AgentError> {
         self.check_cancelled()?;
         self.take_partial();
-        // The agent loop has no turn limit of its own; a model that keeps
-        // calling tools is stopped here with an honest error.
-        if self
-            .record
-            .lock()
-            .map(|record| record.turns >= MAX_TURNS)
-            .unwrap_or(false)
-        {
-            return Err(AgentError::Tool(format!(
-                "stopped after {MAX_TURNS} model turns without a final answer"
-            )));
+        // Only a card run has a run budget (turns, minutes, cost). Chat and
+        // subagents started from chat have no limit of their own; the
+        // operator stops them with Stop, and the project spending limits
+        // apply as before.
+        if let Some(meter) = &self.run_meter {
+            meter.check_turns().map_err(AgentError::Tool)?;
+            if let Some((limit, spending)) = meter.budget.max_cost_usd.zip(spending) {
+                crate::spending::check_run_cost(spending, limit).map_err(AgentError::Tool)?;
+            }
         }
         let events = self
             .events
@@ -2721,6 +2725,9 @@ impl ModelAdapter for ProviderAdapter {
                 cost: record.sample.cost,
             };
             record.turns += 1;
+            if let Some(meter) = &self.run_meter {
+                meter.count_turn();
+            }
         }
         Ok(if turn.tool_calls.is_empty() {
             ModelResponse::Text(turn.text)

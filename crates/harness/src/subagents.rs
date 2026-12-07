@@ -22,11 +22,42 @@ const MAX_DESCRIPTION_BYTES: usize = 120;
 const MAX_RESULT_BYTES: usize = 8192;
 type Observer<'a> = &'a (dyn Fn(ChatEvent) + Sync);
 
+/// A wall-clock limit on one run and the reason shown when it passes.
+#[derive(Clone, Copy, Debug)]
+pub struct Deadline {
+    pub(crate) at: Instant,
+    pub(crate) reason: &'static str,
+}
+
+impl Deadline {
+    const CARD_BUDGET: &'static str = "Card budget: duration limit reached";
+
+    /// The limit of a delegated card's budget.
+    pub(crate) fn card_budget(at: Instant) -> Self {
+        Self {
+            at,
+            reason: Self::CARD_BUDGET,
+        }
+    }
+
+    pub(crate) fn reached(&self) -> bool {
+        Instant::now() >= self.at
+    }
+
+    /// The limit that passes first.
+    pub(crate) fn earliest(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(if b.at < a.at { b } else { a }),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Cancellation(
     Arc<crate::sessions::SessionSignals>,
     Option<u64>,
-    Option<Instant>,
+    Option<Deadline>,
 );
 
 impl Cancellation {
@@ -34,7 +65,7 @@ impl Cancellation {
         Self(registry.cancellation(id), None, None)
     }
 
-    pub(crate) fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+    pub(crate) fn with_deadline(mut self, deadline: Option<Deadline>) -> Self {
         self.2 = deadline;
         self
     }
@@ -61,8 +92,8 @@ impl Cancellation {
     pub(crate) fn reason(&self) -> Option<&'static str> {
         if self.stopped() {
             Some("session stopped")
-        } else if self.2.is_some_and(|deadline| Instant::now() >= deadline) {
-            Some("Card budget: duration limit reached")
+        } else if let Some(deadline) = self.2.filter(Deadline::reached) {
+            Some(deadline.reason)
         } else if self.steering() {
             Some("interrupted by the operator")
         } else {
@@ -424,7 +455,12 @@ impl Tasks<'_> {
                         .child(self.controller, card, &child.id),
                 );
             let schemas = schemas(self.controller, &run_context, None, false, false)?;
-            let cancellation = Cancellation::new(&self.controller.sessions, &child.id);
+            // A subagent of a card run is part of that run and uses the
+            // project's run budget. A subagent started from chat has no limit.
+            let budget = card.map(|_| crate::run_budget::RunBudget::from_settings(&settings));
+            let deadline = budget.and_then(|budget| budget.deadline(Instant::now()));
+            let cancellation =
+                Cancellation::new(&self.controller.sessions, &child.id).with_deadline(deadline);
             let (sender, receiver) = mpsc::channel();
             let policy = ProjectPolicy {
                 inference: ProviderAdapter::route_for(&provider),
@@ -456,6 +492,10 @@ impl Tasks<'_> {
                         scope: "session".into(),
                         scope_id: child.id.clone(),
                     });
+            let adapter = match budget {
+                Some(budget) => adapter.with_run_meter(crate::run_budget::RunMeter::new(budget)),
+                None => adapter,
+            };
             let record = adapter.record();
             let ctx = ToolContext {
                 root: self.ctx.root.clone(),
@@ -512,6 +552,7 @@ impl Tasks<'_> {
                         system_extra: (!context.is_empty()).then_some(context.as_str()),
                         environment: self.options.environment,
                         observer: Some(&observer),
+                        deadline,
                         tool_errors_to_model: self.options.tool_errors_to_model,
                         checkpoint: project.directory.is_some().then_some(
                             crate::checkpoints::RunScope {

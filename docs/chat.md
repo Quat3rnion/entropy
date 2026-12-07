@@ -57,6 +57,14 @@ bridge. Approval applies to one request only. It does not replace a definition,
 start the agent or give it tool permissions. Agent creation is unavailable
 in plan mode.
 
+## Limits
+
+Chat has no turn, time or cost limit of its own. A chat turn that calls tools
+many times continues until the model gives a final answer or you select
+**Stop**. Subagents that a chat starts follow the same rule. The project
+spending limits still apply. The per-project run budget applies to card runs
+only.
+
 ## Edit or delete an agent
 
 In recorded General Chat, ask the orchestrator to edit or delete a named

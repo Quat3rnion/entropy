@@ -573,14 +573,23 @@
   "DispatchTick": {"type":"object","required":["project_id"],"properties":{"project_id":{"type":"string"},"external_worker":{"type":"boolean","description":"Defaults to false. Set to true to reserve without starting controller runs. The caller must arrange heartbeats and terminal handoffs."}}},
   "ProjectSettings": {"type":"object","required":["auto_triage","auto_review_profile"],"additionalProperties":true,"properties":{
     "auto_triage":{"type":"boolean","description":"Whether automatic triage is enabled. Defaults to true unless this project has saved false."},
+    "max_turns":{"type":"integer","minimum":1,"maximum":10000,"description":"Model turns one card run may use. Defaults to 200. Chat has no turn limit."},
+    "max_minutes":{"type":["integer","null"],"minimum":0,"maximum":10080,"description":"Minutes one card run may take. Null or 0 means no time limit."},
+    "max_cost_usd":{"type":["number","null"],"minimum":0,"maximum":1000000,"description":"Recorded USD one card run may spend. Null or 0 means no cost limit. A model without a price stops a run that has a cost limit."},
     "auto_review_profile":{"type":["string","null"],"description":"The selected specialist profile ID, or null when none is selected. If the profile or its agent changes, an admin must select it again."}
   }},
   "ProjectSettingsPut": {"type":"object","additionalProperties":true,"properties":{
     "auto_triage":{"type":"boolean","description":"Set to true to enable automatic triage or false to disable it. Omit to keep the current value."},
+    "max_turns":{"type":"integer","minimum":1,"maximum":10000,"description":"Model turns one card run may use. Omit to keep the current value."},
+    "max_minutes":{"type":["integer","null"],"minimum":0,"maximum":10080,"description":"Minutes one card run may take. Null or 0 clears the limit. Omit to keep the current value."},
+    "max_cost_usd":{"type":["number","null"],"minimum":0,"maximum":1000000,"description":"Recorded USD one card run may spend. Null or 0 clears the limit. Omit to keep the current value."},
     "auto_review_profile":{"type":["string","null"],"description":"Select an active specialist in this project with a named agent. Omit or set to null to clear the selection."}
   }},
   "ProjectSettingsPatch": {"type":"object","additionalProperties":true,"properties":{
     "auto_triage":{"type":"boolean","description":"Set to true to enable automatic triage or false to disable it. Omit to keep the saved value."},
+    "max_turns":{"type":"integer","minimum":1,"maximum":10000,"description":"Model turns one card run may use. Omit to keep the saved value."},
+    "max_minutes":{"type":["integer","null"],"minimum":0,"maximum":10080,"description":"Minutes one card run may take. Null or 0 clears the limit. Omit to keep the saved value."},
+    "max_cost_usd":{"type":["number","null"],"minimum":0,"maximum":1000000,"description":"Recorded USD one card run may spend. Null or 0 clears the limit. Omit to keep the saved value."},
     "auto_review_profile":{"type":["string","null"],"description":"Select an active specialist in this project with a named agent, or select the same ID again after the profile or agent changes. Set to null to clear the selection. Omit to keep the saved selection."}
   }},
   "ProjectLocation": {"type":"object","required":["directory"],"properties":{"directory":{"type":"string"},"initialize_git":{"type":"boolean","description":"Initialize a plain folder inside the controller browse roots before enrollment. Omit or set to false to enroll an existing checkout."},"create_agents_md":{"type":"boolean","description":"Create AGENTS.md if absent at the exact checkout root inside the controller browse roots. Each parent must be owned by the controller user or root and must not be group- or world-writable. A plain folder also requires initialize_git. Existing entries are not changed. Omit or set to false for no guidance write."}}},

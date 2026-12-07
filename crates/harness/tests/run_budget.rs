@@ -1,0 +1,256 @@
+//! Project run budget: model turns, minutes and cost for card runs.
+
+use harness::card_run::run_card;
+use harness::controller::Controller;
+use harness::fixture::DisposableRepo;
+use harness::model_routing::{ModelRoute, ModelTarget};
+use harness::pricing::{PriceOverride, Rates};
+use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+use harness::server::Api;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+struct Fixture {
+    _repo: DisposableRepo,
+    api: Api,
+    project: String,
+    card: String,
+    provider: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = Controller::scratch("run-budget");
+        std::fs::create_dir_all(&dir).unwrap();
+        let controller = Controller::open_fixture(&dir, 1).unwrap();
+        let repo = DisposableRepo::new("run-budget");
+        let project = controller.board.create_project("run budget").unwrap().id;
+        harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+            .unwrap();
+        let card = controller
+            .board
+            .create_card(&project, "Explore", "Read the project.", 1, &[])
+            .unwrap()
+            .id;
+        Self {
+            _repo: repo,
+            api: Api::new(Arc::new(controller)),
+            project,
+            card,
+            provider: String::new(),
+        }
+    }
+
+    /// A provider that answers with the given replies, then plain text.
+    fn provider(&mut self, replies: Vec<Value>) -> Arc<AtomicUsize> {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let provider = self
+            .api
+            .controller
+            .providers
+            .create_with_protocol(
+                "Budget fixture",
+                ProviderKind::Local,
+                "test-model",
+                Some(&format!("http://{}", server.server_addr())),
+                AuthSource::None,
+                ProviderProtocol::OpenAI,
+            )
+            .unwrap();
+        self.provider = provider.id;
+        self.api
+            .controller
+            .routes
+            .upsert(&ModelRoute {
+                key: self.card.clone(),
+                project_id: Some(self.project.clone()),
+                primary: ModelTarget {
+                    provider_id: self.provider.clone(),
+                    model: "test-model".into(),
+                },
+                fallbacks: vec![],
+            })
+            .unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            let mut replies = replies.into_iter();
+            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(10)) {
+                std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+                seen.fetch_add(1, Ordering::SeqCst);
+                let reply = replies.next().unwrap_or_else(|| answer("Finished"));
+                let _ = request.respond(tiny_http::Response::from_string(reply.to_string()));
+            }
+        });
+        count
+    }
+
+    fn prices(&self) {
+        self.api
+            .controller
+            .pricing
+            .set_override(&PriceOverride {
+                provider_id: self.provider.clone(),
+                model_id: "test-model".into(),
+                rates: Rates {
+                    input: 1_000_000.0,
+                    ..Default::default()
+                },
+                free: false,
+            })
+            .unwrap();
+    }
+
+    fn settings(&self, method: &str, body: Value, expected: u16) -> Value {
+        let (status, text) = self.api.handle(
+            method,
+            &format!("/api/projects/{}/settings", self.project),
+            &body.to_string(),
+        );
+        assert_eq!(status, expected, "{method} settings: {text}");
+        serde_json::from_str(&text).unwrap_or(Value::Null)
+    }
+
+    fn block_reason(&self) -> String {
+        self.api
+            .controller
+            .board
+            .blocks(&self.card)
+            .unwrap()
+            .last()
+            .map(|block| block.reason.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn tool(prompt_tokens: u64, id: &str) -> Value {
+    json!({
+        "choices":[{"message":{"tool_calls":[{"id":id,"type":"function",
+            "function":{"name":"glob","arguments":json!({"pattern":"*"}).to_string()}}]}}],
+        "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":1}
+    })
+}
+
+fn answer(text: &str) -> Value {
+    json!({"choices":[{"message":{"content":text}}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1}})
+}
+
+fn tools(count: usize, prompt_tokens: u64) -> Vec<Value> {
+    (0..count)
+        .map(|n| tool(prompt_tokens, &format!("call-{n}")))
+        .collect()
+}
+
+#[test]
+fn run_budget_settings_have_defaults_ranges_and_zero_means_unset() {
+    let f = Fixture::new();
+    let current = f.settings("GET", Value::Null, 200);
+    assert_eq!(current["max_turns"], 200, "{current}");
+    assert_eq!(current["max_minutes"], Value::Null);
+    assert_eq!(current["max_cost_usd"], Value::Null);
+
+    let saved = f.settings(
+        "PATCH",
+        json!({"max_turns": 40, "max_minutes": 45, "max_cost_usd": 5.5}),
+        200,
+    );
+    assert_eq!(saved["max_turns"], 40);
+    assert_eq!(saved["max_minutes"], 45);
+    assert_eq!(saved["max_cost_usd"], 5.5);
+    assert_eq!(f.settings("GET", Value::Null, 200)["max_minutes"], 45);
+
+    // 0 and null both mean "not used" for the optional limits.
+    let cleared = f.settings(
+        "PATCH",
+        json!({"max_minutes": 0, "max_cost_usd": null}),
+        200,
+    );
+    assert_eq!(cleared["max_minutes"], Value::Null);
+    assert_eq!(cleared["max_cost_usd"], Value::Null);
+    assert_eq!(cleared["max_turns"], 40, "other limits are kept");
+
+    for bad in [
+        json!({"max_turns": 0}),
+        json!({"max_turns": 10001}),
+        json!({"max_turns": -1}),
+        json!({"max_minutes": 10081}),
+        json!({"max_minutes": -5}),
+        json!({"max_cost_usd": -0.5}),
+        json!({"max_cost_usd": 1000001}),
+    ] {
+        f.settings("PATCH", bad, 400);
+    }
+    assert_eq!(f.settings("GET", Value::Null, 200)["max_turns"], 40);
+
+    // A full replacement that omits the budget keeps the saved budget.
+    f.settings("PUT", json!({"plan_mode": false}), 200);
+    assert_eq!(f.settings("GET", Value::Null, 200)["max_turns"], 40);
+}
+
+#[test]
+fn a_card_run_may_use_more_than_the_old_fixed_twenty_five_turns() {
+    let mut f = Fixture::new();
+    let calls = f.provider(tools(30, 1));
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_ne!(out.status, "failed", "{out:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 31, "{out:?}");
+}
+
+#[test]
+fn the_turn_limit_ends_the_run_and_the_block_reason_names_it() {
+    let mut f = Fixture::new();
+    let calls = f.provider(tools(10, 1));
+    f.settings("PATCH", json!({"max_turns": 3}), 200);
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(out.status, "failed", "{out:?}");
+    let error = out.error.clone().unwrap();
+    assert!(
+        error.contains("stopped after 3 model turns (project limit)"),
+        "{error}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(
+        f.block_reason()
+            .contains("stopped after 3 model turns (project limit)"),
+        "{}",
+        f.block_reason()
+    );
+}
+
+#[test]
+fn the_cost_limit_ends_the_run_with_the_limit_in_the_message() {
+    let mut f = Fixture::new();
+    // Each request is priced at $2.
+    let calls = f.provider(tools(10, 2));
+    f.prices();
+    f.settings("PATCH", json!({"max_cost_usd": 5}), 200);
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(out.status, "failed", "{out:?}");
+    let error = out.error.unwrap();
+    assert!(
+        error.contains("stopped at $5.00 (project cost limit)"),
+        "{error}"
+    );
+    // $2 + $2 is below the limit; the third request takes the spend to $6.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(f.block_reason().contains("project cost limit"));
+}
+
+#[test]
+fn unknown_cost_is_not_counted_as_zero() {
+    let mut f = Fixture::new();
+    // No price for this model: the spend cannot be known.
+    let calls = f.provider(tools(10, 2));
+    f.settings("PATCH", json!({"max_cost_usd": 5}), 200);
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(out.status, "failed", "{out:?}");
+    let error = out.error.unwrap();
+    assert!(
+        error.contains("project cost limit") && error.contains("no price"),
+        "{error}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

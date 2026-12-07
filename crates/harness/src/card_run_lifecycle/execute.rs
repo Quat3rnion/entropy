@@ -990,7 +990,7 @@ fn admit_phase(
     worker: &crate::lifecycle::WorkerRun,
     provider: &str,
     cancellation: &crate::subagents::Cancellation,
-    budget_deadline: Option<std::time::Instant>,
+    budget_deadline: Option<crate::subagents::Deadline>,
     wait: Duration,
 ) -> Result<Result<crate::concurrency::OwnedPermit, QueuedItem>, String> {
     let item = controller
@@ -1012,8 +1012,8 @@ fn admit_phase(
             return Err("Session stopped by the operator.".into());
         }
         let now = std::time::Instant::now();
-        if budget_deadline.is_some_and(|deadline| now >= deadline) {
-            return Err("Card budget: duration limit reached".into());
+        if let Some(deadline) = budget_deadline.filter(|deadline| deadline.reached()) {
+            return Err(deadline.reason.into());
         }
         if controller.queue.is_first(&item)? {
             match controller
@@ -2393,10 +2393,14 @@ fn run_card_inner(
         card_id,
         assignment.as_ref(),
         budget_started,
+        &settings,
     ) {
         Ok(deadline) => deadline,
         Err(err) => return before_model_failure(controller, &card, &worker, &err),
     };
+    // The project's run budget. The planner and editor phases share its turns.
+    let run_meter =
+        crate::run_budget::RunMeter::new(crate::run_budget::RunBudget::from_settings(&settings));
     let workspace = Arc::new(crate::workspace::Workspace::new(directory.clone()));
     if let Some(fence) = checkout
         .as_ref()
@@ -2824,6 +2828,7 @@ fn run_card_inner(
                             scope_id: card.id.clone(),
                         })
                         .with_cancellation(cancellation.clone())
+                        .with_run_meter(run_meter.clone())
                         .with_inline_queue_provider(inline_queue_provider.as_deref());
                     if let Some(binding) = autonomous_binding.clone() {
                         let board = controller.board.clone();

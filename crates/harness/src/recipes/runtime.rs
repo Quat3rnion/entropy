@@ -630,6 +630,10 @@ impl Runtime<'_> {
         let lifecycle = self.c.lifecycle.clone();
         let worker = self.worker.id.clone();
         let attempt = self.worker.attempt_id.clone();
+        // Each recipe step uses the project's run budget, like a card run.
+        let budget = crate::run_budget::RunBudget::from_settings(&settings);
+        let deadline = budget.deadline(std::time::Instant::now());
+        let cancellation = cancellation.with_deadline(deadline);
         let mut adapter = ProviderAdapter::new_admitted(provider, credential, schemas, None)
             .with_failover(
                 permit,
@@ -642,6 +646,7 @@ impl Runtime<'_> {
                 fallbacks,
             )
             .with_cancellation(cancellation)
+            .with_run_meter(crate::run_budget::RunMeter::new(budget))
             .with_send_validation(move || {
                 crate::chat_tools::live_project_inference(&board, &project, &settings)?;
                 if !lifecycle.get(&worker).map_err(error)?.is_some_and(|run| {
@@ -687,6 +692,7 @@ impl Runtime<'_> {
             agent: Some(agent),
             observer: Some(&observer),
             environment: scope.environment,
+            deadline,
             ..Default::default()
         };
         self.set(id, json!({"state":"running","session":session.id}))?;

@@ -446,7 +446,7 @@ pub struct RunOptions<'a> {
     #[doc(hidden)]
     pub card_budget: Option<(&'a crate::budget::BudgetLedger, &'a str)>,
     #[doc(hidden)]
-    pub deadline: Option<std::time::Instant>,
+    pub deadline: Option<crate::subagents::Deadline>,
     #[doc(hidden)]
     pub defer_terminal_handoff: bool,
     #[doc(hidden)]
@@ -1340,6 +1340,7 @@ impl AgentLoop {
                                     crate::repo_map::RUN_WAIT,
                                     |deadline| {
                                         deadline
+                                            .at
                                             .saturating_duration_since(std::time::Instant::now())
                                             .min(crate::repo_map::RUN_WAIT)
                                     },
@@ -1413,13 +1414,8 @@ impl AgentLoop {
                 let mut checkpoint = options.checkpoint;
                 let mut retry_context = false;
                 loop {
-                    if options
-                        .deadline
-                        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-                    {
-                        return Err(AgentError::Tool(
-                            "Card budget: duration limit reached".into(),
-                        ));
+                    if let Some(deadline) = options.deadline.filter(|d| d.reached()) {
+                        return Err(AgentError::Tool(deadline.reason.into()));
                     }
                     if cancelled() {
                         return Ok(steps);

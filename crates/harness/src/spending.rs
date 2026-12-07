@@ -637,6 +637,40 @@ pub(crate) fn assess(
 
 pub(crate) use crate::card_run_lifecycle::permit;
 
+/// Stop a card run whose recorded spend has reached the project's per-run
+/// cost limit. The spend is the rows of this attempt, priced like Stats.
+/// A model call without a price has an unknown cost. It is not counted as
+/// zero: the limit cannot be checked, so the run stops and says why.
+pub(crate) fn check_run_cost(spend: &RunSpend<'_>, limit: f64) -> Result<(), String> {
+    let c = spend.controller;
+    let mut total = Spend::default();
+    for (row, cost) in priced_rows(c, spend.project, Utc::now())? {
+        if row.usage.attempt_id == spend.attempt && row.details.requests > 0 {
+            total.add(cost, row.details.requests);
+        }
+    }
+    let reason = crate::run_budget::RunBudget::cost_reason(limit);
+    if total.unpriced_calls > 0 {
+        return Err(format!(
+            "{reason}: {} model calls in this run have no price, so the cost cannot be checked. Add a price for the model or remove the cost limit.",
+            total.unpriced_calls
+        ));
+    }
+    let check = Check {
+        key: String::new(),
+        label: "Run cost limit",
+        limit,
+        spend: total,
+    };
+    if check.reached(1.0) {
+        return Err(format!(
+            "{reason}: recorded spend is ${:.2}.",
+            total.known_usd
+        ));
+    }
+    Ok(())
+}
+
 /// Per-run usage identity. Its request rows exist before the HTTP effect,
 /// are completed before its reply is used, and are not written again at end.
 #[doc(hidden)]

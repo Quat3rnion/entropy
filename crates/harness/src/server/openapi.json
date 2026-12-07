@@ -2579,6 +2579,30 @@
           "auto_triage": {
             "description": "Whether automatic triage is enabled. Defaults to true unless this project has saved false.",
             "type": "boolean"
+          },
+          "max_cost_usd": {
+            "description": "Recorded USD one card run may spend. Null or 0 means no cost limit. A model without a price stops a run that has a cost limit.",
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_minutes": {
+            "description": "Minutes one card run may take. Null or 0 means no time limit.",
+            "maximum": 10080,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_turns": {
+            "description": "Model turns one card run may use. Defaults to 200. Chat has no turn limit.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "required": [
@@ -2600,6 +2624,30 @@
           "auto_triage": {
             "description": "Set to true to enable automatic triage or false to disable it. Omit to keep the saved value.",
             "type": "boolean"
+          },
+          "max_cost_usd": {
+            "description": "Recorded USD one card run may spend. Null or 0 clears the limit. Omit to keep the saved value.",
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_minutes": {
+            "description": "Minutes one card run may take. Null or 0 clears the limit. Omit to keep the saved value.",
+            "maximum": 10080,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_turns": {
+            "description": "Model turns one card run may use. Omit to keep the saved value.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "type": "object"
@@ -2617,6 +2665,30 @@
           "auto_triage": {
             "description": "Set to true to enable automatic triage or false to disable it. Omit to keep the current value.",
             "type": "boolean"
+          },
+          "max_cost_usd": {
+            "description": "Recorded USD one card run may spend. Null or 0 clears the limit. Omit to keep the current value.",
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_minutes": {
+            "description": "Minutes one card run may take. Null or 0 clears the limit. Omit to keep the current value.",
+            "maximum": 10080,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_turns": {
+            "description": "Model turns one card run may use. Omit to keep the current value.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "type": "object"

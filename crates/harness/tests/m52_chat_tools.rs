@@ -130,6 +130,32 @@ fn chat_model_calls_a_tool_and_answers_from_its_result() {
     ));
 }
 
+/// Interactive chat has no turn, time or cost limit of its own. The operator
+/// stops it with Stop. Only card runs use the project run budget.
+#[test]
+fn a_chat_turn_with_thirty_tool_calls_finishes_normally() {
+    let mut replies: Vec<String> = (0..30)
+        .map(|n| CALL_READ.replace("\"c1\"", &format!("\"call-{n}\"")))
+        .collect();
+    replies.push(ANSWER.to_string());
+    let (base, seen) = serve(replies);
+    let (controller, project) = controller_with_project("m52-many-turns", &base);
+    let response = controller
+        .chat_streaming(
+            &project,
+            None,
+            "read notes.txt again and again",
+            None,
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert_eq!(response.text, "The file says hello.");
+    assert_eq!(response.tool_calls.len(), 30);
+    assert_eq!(seen.lock().unwrap().len(), 31);
+}
+
 #[test]
 fn a_denied_tool_is_not_offered_to_the_model() {
     let (base, seen) = serve(vec![ANSWER]);

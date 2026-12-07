@@ -40,6 +40,7 @@ names.push('cc-fixes');
 names.push('shell-fixes');
 names.push('titlebar');
 names.push('resources');
+names.push('run-budget');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 const unknown = requested.filter(n => !names.includes(n));
 if (unknown.length) { console.error(`unknown browser suites: ${unknown.join(', ')}`); process.exit(2); }

@@ -13,6 +13,20 @@ Creating or viewing a card does not start it. The controller runs dispatched wor
 
 Do not treat a missing check as success. Inspect the transcript and patch, then use [Review and Publish](Review-and-Publish) if the attempt is ready for review.
 
+## Set a run budget
+
+Each project has a run budget for card runs. Open **Settings**, then **Project workflow**, then **Run budget**. When sign-in is on, you need the Admin or Owner role to change it.
+
+- **Model turns**: the most model turns that one card run can use. The default is 200.
+- **Minutes**: the most time that one card run can take. Leave it blank to not use it.
+- **Cost (USD)**: the most recorded spend that one card run can reach. Leave it blank to not use it.
+
+A card run stops when it reaches the first limit that you set. The block reason names the limit and its value, for example `stopped after 200 model turns (project limit)`, `stopped after 45 minutes (project time limit)`, or `stopped at $5.00 (project cost limit)`. The time limit also stops a long tool call or model wait. Planner and editor phases share the turn limit of the run.
+
+The cost limit uses the recorded spend of the attempt. If a model has no price, its cost is unknown. The controller does not count that cost as zero. It stops a run that has a cost limit and says that the model has no price. Add a price for the model, or remove the cost limit.
+
+The run budget applies to card runs only. Chat has no turn, time, or cost limit; use **Stop** to end a chat turn. Subagents that a chat starts have no limit. Subagents of a card run, and recipe steps, use the run budget. Goals keep their own heartbeat limit. The project spending limits are a separate control and still apply to chat and card runs.
+
 ## Restore a workstation
 
 On a Linux controller, open **Workstations** in the project. Use **Take snapshot** to save the agent's home and overlay. Use **View snapshots** to see the snapshot IDs, dates, sizes, and scope. When sign-in is on, these actions require Admin or Owner.

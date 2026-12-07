@@ -3108,6 +3108,9 @@ impl Api {
                     "local_only": settings.local_only,
                     "plan_mode": settings.plan_mode,
                     "auto_triage": settings.auto_triage,
+                    "max_turns": settings.max_turns,
+                    "max_minutes": settings.max_minutes,
+                    "max_cost_usd": settings.max_cost_usd,
                     "auto_review_profile": settings.auto_review_profile,
                     "repo_map_budget": settings.repo_map_budget,
                     "verification_command": settings.verification_command,
@@ -5942,10 +5945,21 @@ fn apply_project_settings(
         payload
             .entry("auto_triage")
             .or_insert_with(|| json!(settings.auto_triage));
+        // The same holds for the run budget.
+        payload
+            .entry("max_turns")
+            .or_insert_with(|| json!(settings.max_turns));
+        payload
+            .entry("max_minutes")
+            .or_insert_with(|| json!(settings.max_minutes));
+        payload
+            .entry("max_cost_usd")
+            .or_insert_with(|| json!(settings.max_cost_usd));
         Value::Object(payload)
     };
-    let updated: crate::sandbox::ProjectSettings =
+    let mut updated: crate::sandbox::ProjectSettings =
         serde_json::from_value(worker).map_err(|err| BoardError::Io(err.to_string()))?;
+    updated.normalize_run_budget().map_err(BoardError::Io)?;
     if updated
         .repo_map_budget
         .is_some_and(|budget| budget > crate::repo_map::MAX_BUDGET)

@@ -1,0 +1,194 @@
+//! Project run budget for card runs: model turns, minutes and recorded cost.
+//!
+//! Each limit works alone or with the others. A limit of 0 for minutes or
+//! cost means "not used". Chat and goals have their own limits and do not use
+//! this budget. The time limit covers the whole run and ends it through the
+//! run's cancellation token, so it also stops a long tool call or model wait.
+//! The turn limit counts the model turns of one run across its planner and
+//! editor phases. The cost limit uses the recorded spend of the attempt.
+
+use crate::sandbox::ProjectSettings;
+use crate::subagents::Deadline;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RunBudget {
+    pub max_turns: usize,
+    pub max_minutes: Option<u32>,
+    pub max_cost_usd: Option<f64>,
+}
+
+impl RunBudget {
+    pub(crate) fn from_settings(settings: &ProjectSettings) -> Self {
+        Self {
+            max_turns: settings.max_turns.max(1) as usize,
+            max_minutes: settings.max_minutes.filter(|minutes| *minutes > 0),
+            max_cost_usd: settings
+                .max_cost_usd
+                .filter(|cost| cost.is_finite() && *cost > 0.0),
+        }
+    }
+
+    pub(crate) fn turn_reason(&self) -> String {
+        format!(
+            "stopped after {} model turns (project limit)",
+            self.max_turns
+        )
+    }
+
+    /// The wall-clock limit of a run that started at `started`.
+    pub(crate) fn deadline(&self, started: Instant) -> Option<Deadline> {
+        let minutes = self.max_minutes?;
+        let at = started.checked_add(Duration::from_secs(u64::from(minutes) * 60))?;
+        Some(Deadline {
+            at,
+            reason: time_reason(minutes),
+        })
+    }
+
+    pub(crate) fn cost_reason(limit: f64) -> String {
+        format!("stopped at ${limit:.2} (project cost limit)")
+    }
+}
+
+/// The deadline reason must be a `&'static str`. The set of distinct values
+/// is small (one per saved limit), so each text is made once and kept.
+fn time_reason(minutes: u32) -> &'static str {
+    static REASONS: OnceLock<Mutex<BTreeMap<u32, &'static str>>> = OnceLock::new();
+    let mut reasons = REASONS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reasons.entry(minutes).or_insert_with(|| {
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        Box::leak(format!("stopped after {minutes} {unit} (project time limit)").into_boxed_str())
+    })
+}
+
+/// The turn count of one card run. The planner and editor phases share it.
+#[derive(Clone)]
+pub(crate) struct RunMeter {
+    pub budget: RunBudget,
+    turns: Arc<AtomicUsize>,
+}
+
+impl RunMeter {
+    pub(crate) fn new(budget: RunBudget) -> Self {
+        Self {
+            budget,
+            turns: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn check_turns(&self) -> Result<(), String> {
+        if self.turns.load(Ordering::SeqCst) >= self.budget.max_turns {
+            return Err(self.budget.turn_reason());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn count_turn(&self) {
+        self.turns.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_map_to_a_budget_and_zero_means_not_used() {
+        let mut settings = ProjectSettings::default();
+        let budget = RunBudget::from_settings(&settings);
+        assert_eq!(budget.max_turns, 200);
+        assert_eq!(budget.max_minutes, None);
+        assert_eq!(budget.max_cost_usd, None);
+        settings.max_minutes = Some(0);
+        settings.max_cost_usd = Some(0.0);
+        let budget = RunBudget::from_settings(&settings);
+        assert_eq!((budget.max_minutes, budget.max_cost_usd), (None, None));
+        assert!(budget.deadline(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn the_time_limit_is_a_deadline_with_its_own_reason() {
+        let budget = RunBudget {
+            max_turns: 10,
+            max_minutes: Some(45),
+            max_cost_usd: None,
+        };
+        let started = Instant::now();
+        let deadline = budget.deadline(started).unwrap();
+        assert_eq!(deadline.at, started + Duration::from_secs(45 * 60));
+        assert_eq!(
+            deadline.reason,
+            "stopped after 45 minutes (project time limit)"
+        );
+        assert!(!deadline.reached());
+        let one = RunBudget {
+            max_minutes: Some(1),
+            ..budget
+        };
+        assert_eq!(
+            one.deadline(started).unwrap().reason,
+            "stopped after 1 minute (project time limit)"
+        );
+    }
+
+    #[test]
+    fn the_turn_meter_stops_at_the_limit_and_names_it() {
+        let meter = RunMeter::new(RunBudget {
+            max_turns: 2,
+            max_minutes: None,
+            max_cost_usd: None,
+        });
+        assert!(meter.check_turns().is_ok());
+        meter.count_turn();
+        meter.clone().count_turn();
+        assert_eq!(
+            meter.check_turns().unwrap_err(),
+            "stopped after 2 model turns (project limit)"
+        );
+    }
+
+    #[test]
+    fn the_cost_reason_shows_the_limit() {
+        assert_eq!(
+            RunBudget::cost_reason(5.0),
+            "stopped at $5.00 (project cost limit)"
+        );
+    }
+
+    /// A deadline that has passed ends the run through its cancellation
+    /// token, which the tool and model waits already poll.
+    #[test]
+    fn a_passed_time_limit_cancels_through_the_token() {
+        let dir = crate::controller::Controller::scratch("run-budget-token");
+        let controller = crate::controller::Controller::open_fixture(&dir, 1).unwrap();
+        let budget = RunBudget {
+            max_turns: 10,
+            max_minutes: Some(30),
+            max_cost_usd: None,
+        };
+        let started = Instant::now();
+        let deadline = budget.deadline(started).unwrap();
+        let project = controller.board.create_project("budget token").unwrap().id;
+        let session = controller
+            .sessions
+            .create("agent", &project, "Run the budget test")
+            .unwrap();
+        let token = crate::subagents::Cancellation::new(&controller.sessions, &session.id);
+        assert_eq!(token.clone().with_deadline(Some(deadline)).reason(), None);
+        let passed = Deadline {
+            at: Instant::now() - Duration::from_secs(1),
+            ..deadline
+        };
+        assert_eq!(
+            token.with_deadline(Some(passed)).reason(),
+            Some("stopped after 30 minutes (project time limit)")
+        );
+    }
+}

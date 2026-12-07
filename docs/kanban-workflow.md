@@ -83,6 +83,31 @@ Kinds: `dependency`, `needs_input`, `capability`, `transient`.
   5xx, timeouts and quota are neutral requeues; auth, model and TLS errors
   block immediately.
 
+## Run budget
+
+Each project saves a run budget for card runs in `ProjectSettings`:
+`max_turns` (default 200, range 1 to 10000), `max_minutes` (null or 0 means not
+used, maximum 10080) and `max_cost_usd` (null or 0 means not used). Set them
+with `PATCH /api/projects/{id}/settings`. A run stops at the first limit it
+reaches, and the block reason names the limit and its value:
+
+- `stopped after 200 model turns (project limit)`
+- `stopped after 45 minutes (project time limit)`
+- `stopped at $5.00 (project cost limit)`
+
+The turn count covers the planner and editor phases of one run. The time limit
+uses the run's cancellation token, so it also ends a long tool call or model
+wait. The cost limit sums the priced spend that the usage ledger recorded for
+the attempt before each model request. A model call without a price has an
+unknown cost, and the controller does not count it as zero: a run with a cost
+limit stops and reports the unpriced calls. Subagents of a card run and recipe
+steps use the same budget.
+
+Chat has no turn, time or cost limit and ends only through Stop. Subagents
+started from chat follow chat. Goals keep their own heartbeat limit. The
+project spending limits (total and daily caps) are a separate control and
+apply as before.
+
 ## Claims and liveness
 
 **Dispatch** promotes eligible work and starts controller runs for Ready cards

@@ -34,13 +34,21 @@ pub struct Policy {
     pub browser_allowlist: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectSettings {
     pub offline: bool,
     pub local_only: bool,
     pub plan_mode: bool,
     pub auto_triage: bool,
+    /// Model turns one card run may use before it stops.
+    pub max_turns: u32,
+    /// Minutes one card run may take. None means no time limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_minutes: Option<u32>,
+    /// Recorded USD one card run may spend. None means no cost limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_review_profile: Option<String>,
     /// Controller-owned fingerprint of the explicitly approved reviewer.
@@ -67,6 +75,9 @@ impl Default for ProjectSettings {
             local_only: false,
             plan_mode: false,
             auto_triage: true,
+            max_turns: Self::DEFAULT_MAX_TURNS,
+            max_minutes: None,
+            max_cost_usd: None,
             auto_review_profile: None,
             auto_review_binding: None,
             repo_map_budget: None,
@@ -105,6 +116,45 @@ impl WorkstationSettings {
 }
 
 impl ProjectSettings {
+    pub const DEFAULT_MAX_TURNS: u32 = 200;
+    pub const MAX_TURNS_CEILING: u32 = 10_000;
+    pub const MAX_MINUTES_CEILING: u32 = 10_080;
+    pub const MAX_COST_CEILING_USD: f64 = 1_000_000.0;
+
+    /// Check the run budget ranges and turn "0" into "not used".
+    pub fn normalize_run_budget(&mut self) -> Result<(), String> {
+        if !(1..=Self::MAX_TURNS_CEILING).contains(&self.max_turns) {
+            return Err(format!(
+                "max_turns must be between 1 and {}.",
+                Self::MAX_TURNS_CEILING
+            ));
+        }
+        if self.max_minutes == Some(0) {
+            self.max_minutes = None;
+        }
+        if self
+            .max_minutes
+            .is_some_and(|minutes| minutes > Self::MAX_MINUTES_CEILING)
+        {
+            return Err(format!(
+                "max_minutes must be null, 0, or between 1 and {} minutes.",
+                Self::MAX_MINUTES_CEILING
+            ));
+        }
+        if self.max_cost_usd == Some(0.0) {
+            self.max_cost_usd = None;
+        }
+        if self.max_cost_usd.is_some_and(|cost| {
+            !cost.is_finite() || cost < 0.0 || cost > Self::MAX_COST_CEILING_USD
+        }) {
+            return Err(format!(
+                "max_cost_usd must be null, 0, or a positive amount of at most {} USD.",
+                Self::MAX_COST_CEILING_USD
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn verification_command(&self) -> &str {
         self.verification_command
             .as_deref()

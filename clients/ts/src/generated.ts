@@ -22478,6 +22478,12 @@ export interface components {
             auto_review_profile: string | null;
             /** @description Whether automatic triage is enabled. Defaults to true unless this project has saved false. */
             auto_triage: boolean;
+            /** @description Recorded USD one card run may spend. Null or 0 means no cost limit. A model without a price stops a run that has a cost limit. */
+            max_cost_usd?: number | null;
+            /** @description Minutes one card run may take. Null or 0 means no time limit. */
+            max_minutes?: number | null;
+            /** @description Model turns one card run may use. Defaults to 200. Chat has no turn limit. */
+            max_turns?: number;
         } & {
             [key: string]: unknown;
         };
@@ -22486,6 +22492,12 @@ export interface components {
             auto_review_profile?: string | null;
             /** @description Set to true to enable automatic triage or false to disable it. Omit to keep the saved value. */
             auto_triage?: boolean;
+            /** @description Recorded USD one card run may spend. Null or 0 clears the limit. Omit to keep the saved value. */
+            max_cost_usd?: number | null;
+            /** @description Minutes one card run may take. Null or 0 clears the limit. Omit to keep the saved value. */
+            max_minutes?: number | null;
+            /** @description Model turns one card run may use. Omit to keep the saved value. */
+            max_turns?: number;
         } & {
             [key: string]: unknown;
         };
@@ -22494,6 +22506,12 @@ export interface components {
             auto_review_profile?: string | null;
             /** @description Set to true to enable automatic triage or false to disable it. Omit to keep the current value. */
             auto_triage?: boolean;
+            /** @description Recorded USD one card run may spend. Null or 0 clears the limit. Omit to keep the current value. */
+            max_cost_usd?: number | null;
+            /** @description Minutes one card run may take. Null or 0 clears the limit. Omit to keep the current value. */
+            max_minutes?: number | null;
+            /** @description Model turns one card run may use. Omit to keep the current value. */
+            max_turns?: number;
         } & {
             [key: string]: unknown;
         };
