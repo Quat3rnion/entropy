@@ -327,6 +327,8 @@ struct RunEvidence {
     attempt_id: String,
     instructions: Vec<String>,
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_kind: Option<crate::board::BlockKind>,
     files_changed: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     focus_paths: Vec<String>,
@@ -346,6 +348,9 @@ pub(crate) fn consecutive_failures(board: &crate::board::Board, card: &str) -> R
         if event.kind == "attempt.run_outcome" {
             let outcome: RunEvidence =
                 serde_json::from_str(&event.detail).map_err(|err| err.to_string())?;
+            if outcome.block_kind == Some(crate::board::BlockKind::ProviderQuota) {
+                continue;
+            }
             if outcome.error.is_none() {
                 break;
             }
@@ -481,11 +486,19 @@ fn finish_run_with_candidate(
 ) -> Result<CardStatus, String> {
     let detail = serde_json::to_string(evidence).map_err(|error| error.to_string())?;
     board
-        .finish_card_run(
+        .finish_card_run_in(
             &evidence.attempt_id,
             &detail,
-            evidence.error.as_deref(),
+            evidence.error.as_deref().map(|reason| {
+                (
+                    evidence
+                        .block_kind
+                        .unwrap_or(crate::board::BlockKind::Transient),
+                    reason,
+                )
+            }),
             candidate,
+            None,
         )
         .map_err(|error| error.to_string())
 }
@@ -753,6 +766,36 @@ fn route_fingerprint(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())
+}
+
+fn check_autonomous_model_policy(
+    board: &crate::board::Board,
+    sessions: &crate::sessions::SessionRegistry,
+    project: &str,
+    card: &str,
+    attempt: &str,
+    session: &str,
+    binding: &Pending,
+) -> Result<(), String> {
+    let changed = || "The autonomous implementation inputs changed before model I/O.".to_string();
+    if !board
+        .autonomous_attempt_matches(project, card, attempt, session, binding)
+        .map_err(|error| error.to_string())?
+        || sessions
+            .get(session)
+            .map_err(|error| error.to_string())?
+            .is_none_or(|live| {
+                live.status != SessionStatus::Running
+                    || live.project != project
+                    || live.card_id.as_deref() != Some(card)
+                    || live.profile_id != binding.implementer.profile_id
+                    || live.agent != binding.implementer.agent_name
+                    || live.parent_id.is_some()
+            })
+    {
+        return Err(changed());
+    }
+    Ok(())
 }
 
 impl crate::controller::Controller {
@@ -1278,6 +1321,7 @@ pub(crate) struct QueuedPhase {
     pub intent: String,
     pub handoff: PhaseHandoff,
     pub permit: crate::concurrency::OwnedPermit,
+    pub inline: bool,
 }
 
 fn waiting_for_model(card: &Card) -> CardRunOutcome {
@@ -2540,32 +2584,20 @@ fn run_card_inner(
     let validate_binding = |binding: &Pending| -> Result<Value, String> {
         let expected = autonomous_settings.ok_or("A bound autonomous attempt needs settings.")?;
         let routes = implementer_routes(controller, &card, &specialist, agent, expected, run)?;
-        let live_session = controller
-            .sessions
-            .get(&session.id)
-            .map_err(|e| e.to_string())?;
-        if live_session.as_ref().is_none_or(|live| {
-            live.status != SessionStatus::Running
-                || live.project != card.project_id
-                || live.card_id.as_deref() != Some(card_id)
-                || live.profile_id != binding.implementer.profile_id
-                || live.agent != binding.implementer.agent_name
-                || live.parent_id.is_some()
-        }) {
-            return Err("The bound implementation session changed before model I/O.".into());
-        }
+        check_autonomous_model_policy(
+            &controller.board,
+            &controller.sessions,
+            &card.project_id,
+            card_id,
+            &worker.attempt_id,
+            &session.id,
+            binding,
+        )?;
         controller.agents.with_definition_bindings(|| {
             let live = implementer_identity(controller, &card, &specialist, agent, &routes)?;
             let (_, _, reviewer) =
                 controller.bound_auto_review_identity(&card.project_id, expected)?;
-            let stamp = controller
-                .board
-                .auto_review_policy_stamp(&card.project_id)
-                .map_err(|error| error.to_string())?;
-            if live != binding.implementer
-                || reviewer != binding.reviewer.fingerprint
-                || stamp != binding.work_policy_stamp
-            {
+            if live != binding.implementer || reviewer != binding.reviewer.fingerprint {
                 return Err(
                     "The autonomous implementation inputs changed before model I/O.".into(),
                 );
@@ -2576,6 +2608,10 @@ fn run_card_inner(
 
     // Without an injected router the run uses the configured provider, the
     // same model chat uses, and holds a concurrency permit for its duration.
+    let inline_queue_provider = queued
+        .as_ref()
+        .filter(|queued| queued.inline)
+        .map(|queued| queued.handoff.model.provider_id.clone());
     let mut model_loop = |phase: Option<&PhaseRequest<'_>>,
                           context: &RunContext<'_>|
      -> Result<(AgentLoop, ProjectPolicy), PhaseError> {
@@ -2585,7 +2621,6 @@ fn run_card_inner(
             .transpose()?;
         let mut policy = policy;
         let was_queued = queued.is_some();
-        let was_admitted = dispatch_provider.is_some();
         let provider = if let Some(queued) = queued.take() {
             let target = PhaseTarget::Direct {
                 provider_id: queued.handoff.model.provider_id,
@@ -2717,11 +2752,10 @@ fn run_card_inner(
                     if let Some(binding) = &autonomous_binding {
                         validate_binding(binding)?;
                     }
-                    // The autonomous phase uses only its admitted config and
-                    // one in-memory credential. Never reload a fallback or
-                    // refresh OAuth after the attempt is bound.
+                    // Bind the autonomous phase to its admitted config and
+                    // cached sign-in before allowing any token renewal.
                     let fixed = autonomous_binding.is_some();
-                    let secret = if fixed {
+                    let credential = if fixed {
                         use crate::provider_config::AuthSource;
                         if matches!(provider.auth, AuthSource::File { .. }) {
                             return Err("Automatic implementation does not use provider credentials from files."
@@ -2737,12 +2771,13 @@ fn run_card_inner(
                                     .into(),
                             );
                         }
-                        let secret = controller.providers.resolve_cached_secret(&provider).map_err(|_| {
+                        let credential = controller.providers.admit_model_credential(&provider, false).map_err(|_| {
                             "The automatic implementation provider needs a current credential. Review its connection settings."
                                 .to_string()
                         })?;
                         if !matches!(provider.auth, AuthSource::None)
-                            && secret
+                            && credential
+                                .access
                                 .as_deref()
                                 .is_none_or(|secret| secret.trim().is_empty())
                         {
@@ -2750,26 +2785,24 @@ fn run_card_inner(
                                 .to_string()
                                 .into());
                         }
-                        secret
-                    } else if was_admitted {
-                        controller
-                            .providers
-                            .resolve_admitted_secret(&provider)
-                            .map_err(|error| error.to_string())?
+                        credential
                     } else {
                         controller
                             .providers
-                            .resolve_secret(&provider.id)
+                            .admit_model_credential(&provider, true)
                             .map_err(|e| e.to_string())?
                     };
                     let schemas = crate::subagents::schemas(controller, context, None, true, true)?;
                     policy.inference = crate::chat_tools::ProviderAdapter::route_for(&provider);
-                    let adapter =
-                        crate::chat_tools::ProviderAdapter::new(provider, secret, schemas, None);
+                    let adapter = crate::chat_tools::ProviderAdapter::new_admitted(
+                        provider, credential, schemas, None,
+                    );
                     let adapter = if fixed {
                         adapter.with_fixed_target(
                             permit,
+                            controller.providers.clone(),
                             controller.gate.clone(),
+                            controller.queue.clone(),
                             policy.local_only,
                         )
                     } else {
@@ -2778,6 +2811,7 @@ fn run_card_inner(
                             crate::chat_tools::Failover {
                                 providers: controller.providers.clone(),
                                 gate: controller.gate.clone(),
+                                queue: controller.queue.clone(),
                                 local_only: policy.local_only,
                             },
                             remaining,
@@ -2789,13 +2823,27 @@ fn run_card_inner(
                             scope: "card".to_string(),
                             scope_id: card.id.clone(),
                         })
-                        .with_cancellation(cancellation.clone());
-                    if was_admitted {
-                        adapter =
-                            adapter.with_admitted_provider_check(controller.providers.clone());
-                    }
-                    if rework.is_some() || (assignment.is_some() && phase.is_none()) {
-                        adapter = adapter.without_transport_retries();
+                        .with_cancellation(cancellation.clone())
+                        .with_inline_queue_provider(inline_queue_provider.as_deref());
+                    if let Some(binding) = autonomous_binding.clone() {
+                        let board = controller.board.clone();
+                        let sessions = controller.sessions.clone();
+                        let project = card.project_id.clone();
+                        let card = card.id.clone();
+                        let attempt = worker.attempt_id.clone();
+                        let session = session.id.clone();
+                        adapter = adapter.with_send_validation(move || {
+                            check_autonomous_model_policy(
+                                &board, &sessions, &project, &card, &attempt, &session, &binding,
+                            )
+                        });
+                    } else {
+                        let board = controller.board.clone();
+                        let project = card.project_id.clone();
+                        let expected = settings.clone();
+                        adapter = adapter.with_send_validation(move || {
+                            crate::chat_tools::live_project_inference(&board, &project, &expected)
+                        });
                     }
                     if let Some(stream) = stream.cloned() {
                         adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
@@ -3180,20 +3228,24 @@ fn run_card_inner(
         );
     }
     // Errors before model dispatch do not pass through the agent's handoff.
+    let explicit_failure = matches!(
+        steps,
+        Err(crate::agent::AgentError::Tool(_) | crate::agent::AgentError::ProviderQuota(_))
+    );
     if steps.is_err()
         && docker_handoff
         && !matches!(steps, Err(crate::agent::AgentError::SpendingPaused(_)))
-        || matches!(steps, Err(crate::agent::AgentError::Tool(_)))
+        || explicit_failure
     {
         if let Some(lifecycle) = &lifecycle {
-            if matches!(steps, Err(crate::agent::AgentError::Tool(_))) {
+            if explicit_failure {
                 lifecycle
                     .project_failed_session(&session.id)
                     .map_err(|error| error.to_string())?;
             }
             project_status(None, Some(TerminalKind::Blocked))?;
         } else {
-            if matches!(steps, Err(crate::agent::AgentError::Tool(_))) {
+            if explicit_failure {
                 let _ = controller.sessions.fail_running(&session.id);
             }
             let _ = controller
@@ -3431,6 +3483,9 @@ fn run_card_inner(
         Err(err) => {
             let _handoff = begin(Stage::Handoff)?;
             evidence.error = Some(bounded(&err.to_string()));
+            if matches!(err, crate::agent::AgentError::ProviderQuota(_)) {
+                evidence.block_kind = Some(crate::board::BlockKind::ProviderQuota);
+            }
             let card_state = finish_run(&controller.board, &evidence)?;
             return Ok(CardRunOutcome {
                 card_id: card.id.clone(),
@@ -4113,8 +4168,20 @@ mod restart_tests {
         );
     }
 
-    #[test]
-    fn autonomous_worker_does_not_retry_or_fall_back_after_a_provider_failure() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ProviderChange {
+        None,
+        GoOffline,
+        RenewOAuth,
+    }
+
+    fn run_autonomous_with_provider_error(
+        status: u16,
+        body: &str,
+        recover: bool,
+        sweep: bool,
+        change: ProviderChange,
+    ) -> (CardRunOutcome, Option<crate::board::Block>, Vec<String>) {
         use crate::agents::{AgentDefinition, AgentScope};
         use crate::model_routing::ModelRoute;
         use crate::profiles::ProfileConfig;
@@ -4152,7 +4219,8 @@ mod restart_tests {
             auto_triage: true,
             auto_review_binding: Some(c.auto_review_identity(&project, &profile.id).unwrap().2),
             auto_review_profile: Some(profile.id),
-            local_only: true,
+            local_only: change == ProviderChange::None,
+            verification_command: Some("test -f app.rs".into()),
             ..Default::default()
         };
         c.board.set_project_settings(&project, &settings).unwrap();
@@ -4167,61 +4235,258 @@ mod restart_tests {
         .unwrap();
         c.board.apply_auto_triage(&triage, &decision).unwrap();
         let server = Server::http("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.server_addr());
+        if change == ProviderChange::RenewOAuth {
+            crate::provider_oauth::use_mock(&c.providers, &origin);
+        }
         let target = |name: &str| {
+            let (endpoint, auth) = if name == "first" && change == ProviderChange::RenewOAuth {
+                (
+                    origin.clone(),
+                    AuthSource::OAuth {
+                        preset: "qwen_code".into(),
+                        context: None,
+                    },
+                )
+            } else {
+                (format!("{origin}/{name}"), AuthSource::None)
+            };
             let provider = c
                 .providers
                 .create(
                     name,
-                    ProviderKind::Local,
+                    if change == ProviderChange::None {
+                        ProviderKind::Local
+                    } else {
+                        ProviderKind::Hosted
+                    },
                     name,
-                    Some(&format!("http://{}/{name}", server.server_addr())),
-                    AuthSource::None,
+                    Some(&endpoint),
+                    auth.clone(),
                 )
                 .unwrap();
+            if auth.oauth_preset().is_some() {
+                c.providers
+                    .install_oauth_tokens(
+                        &provider,
+                        &endpoint,
+                        auth,
+                        &crate::provider_oauth::Tokens {
+                            access: "initial-access".into(),
+                            refresh: Some("initial-refresh".into()),
+                            expires_at: None,
+                        },
+                    )
+                    .unwrap();
+            }
             ModelTarget {
                 provider_id: provider.id,
                 model: provider.model,
             }
         };
+        let primary = target("first");
+        let primary_id = primary.provider_id.clone();
         c.routes
             .upsert(&ModelRoute {
                 key: card.id.clone(),
                 project_id: Some(project.clone()),
-                primary: target("first"),
+                primary,
                 fallbacks: vec![target("alternate")],
             })
             .unwrap();
+        if sweep {
+            let api = crate::server::Api::new(std::sync::Arc::new(
+                Controller::open_fixture(&c.dir, 1).unwrap(),
+            ));
+            let (code, detail) = api.handle(
+                "PUT",
+                &format!("/api/cards/{}/execution", card.id),
+                r#"{"auto_max_attempts":1}"#,
+            );
+            assert_eq!(code, 200, "{detail}");
+        }
         let finished = AtomicBool::new(false);
         let (result, requests) = std::thread::scope(|scope| {
             let handle = scope.spawn(|| {
                 let mut paths = Vec::new();
                 while !finished.load(Ordering::Acquire) {
-                    let Some(request) = server.recv_timeout(Duration::from_millis(50)).unwrap() else {
+                    let Some(mut request) = server.recv_timeout(Duration::from_millis(50)).unwrap()
+                    else {
                         continue;
                     };
                     let path = request.url().to_owned();
-                    let response = if path.starts_with("/first/") {
-                        Response::from_string("fixture provider unavailable").with_status_code(503)
+                    std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+                    let mut response = if change == ProviderChange::RenewOAuth && path == "/api/oauth/token" {
+                        Response::from_string(r#"{"access_token":"renewed-access","refresh_token":"rotated-refresh","expires_in":3600}"#)
+                    } else if change == ProviderChange::RenewOAuth && path == "/chat/completions" && paths.is_empty() {
+                        assert!(request.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer initial-access"));
+                        c.providers.expire_oauth_fixture_token(&primary_id);
+                        Response::from_string(r#"{"choices":[{"message":{"tool_calls":[{"id":"call","type":"function","function":{"name":"glob","arguments":"{\"pattern\":\"*.rs\"}"}}]}}]}"#)
+                    } else if path.starts_with("/first/")
+                        && (!recover || paths.is_empty())
+                    {
+                        Response::from_string(body.to_owned()).with_status_code(status)
                     } else {
-                        Response::from_string(r#"{"choices":[{"message":{"content":"The alternate returned text."}}]}"#)
+                        if change == ProviderChange::RenewOAuth && path == "/chat/completions" {
+                            assert!(request.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer renewed-access"));
+                        }
+                        Response::from_string(
+                            r#"{"choices":[{"message":{"content":"The model returned text."}}]}"#,
+                        )
                     };
+                    let change_policy = change == ProviderChange::GoOffline && paths.is_empty();
+                    if change_policy {
+                        response = response.with_header(
+                            tiny_http::Header::from_bytes("Retry-After", "3").unwrap(),
+                        );
+                    }
                     paths.push(path);
                     let _ = request.respond(response);
+                    if change_policy {
+                        // The rejected POST releases its provider permit before
+                        // backing off. Change policy while that retry is pending.
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while c.gate.status(&primary_id).unwrap().in_flight != 0 {
+                            assert!(std::time::Instant::now() < deadline);
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        c.board
+                            .set_project_settings(
+                                &project,
+                                &ProjectSettings {
+                                    offline: true,
+                                    ..settings.clone()
+                                },
+                            )
+                            .unwrap();
+                    }
                 }
                 paths
             });
-            let result = run_card_autonomous(
-                &c,
-                &card.id,
-                &CardRunPolicy::default(),
-                &settings,
-                &std::cell::Cell::new(false),
-            );
+            let result = if sweep {
+                let run = || c.auto_sweep_project(&project, &settings, &Default::default());
+                let first = run();
+                let unblocked = c.board.unblock_card(&card.id);
+                let second = run();
+                finished.store(true, Ordering::Release);
+                let paths = handle.join().unwrap();
+                let first = first.unwrap().pop().expect("quota run");
+                assert_eq!(first.status, "failed", "{first:?}");
+                assert!(first
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("usage or billing limit"));
+                let blocks = c.board.blocks(&card.id).unwrap();
+                assert_eq!(blocks.len(), 1, "{blocks:?}");
+                assert!(!c
+                    .notifications
+                    .list(false)
+                    .unwrap()
+                    .iter()
+                    .any(|note| note.title == "Circuit breaker"));
+                unblocked.unwrap();
+                return (
+                    Ok(second
+                        .unwrap()
+                        .pop()
+                        .expect("no new run after unblocking quota")),
+                    paths,
+                );
+            } else {
+                run_card_autonomous(
+                    &c,
+                    &card.id,
+                    &CardRunPolicy::default(),
+                    &settings,
+                    &std::cell::Cell::new(false),
+                )
+            };
             finished.store(true, Ordering::Release);
             (result, handle.join().unwrap())
         });
+        (
+            result.unwrap(),
+            c.board.blocks(&card.id).unwrap().pop(),
+            requests,
+        )
+    }
+
+    #[test]
+    fn autonomous_worker_retries_transient_failure_on_the_admitted_target() {
+        let (result, block, requests) = run_autonomous_with_provider_error(
+            503,
+            "fixture provider unavailable",
+            true,
+            false,
+            ProviderChange::None,
+        );
+        assert_eq!(requests, ["/first/chat/completions"; 2], "{result:?}");
+        assert_eq!(result.card_state, CardStatus::Review, "{result:?}");
+        assert!(result.error.is_none(), "{result:?}");
+        assert!(block.is_none(), "{block:?}");
+    }
+
+    #[test]
+    fn autonomous_worker_blocks_on_quota_without_using_a_mutable_fallback() {
+        let (result, block, requests) = run_autonomous_with_provider_error(
+            403,
+            r#"{"error":{"message":"Your credit balance is too low. fixture-private"}}"#,
+            false,
+            false,
+            ProviderChange::None,
+        );
         assert_eq!(requests, ["/first/chat/completions"], "{result:?}");
-        assert!(result.unwrap().error.is_some());
+        let block = block.unwrap();
+        assert_eq!(json!(block.kind), "provider_quota");
+        assert!(
+            block
+                .reason
+                .contains("Provider first model first: usage or billing limit reached"),
+            "{block:?}"
+        );
+        assert!(!block.reason.contains("fixture-private"));
+    }
+
+    #[test]
+    fn review_auto_sweep_preserves_quota_block_and_runs_after_unblock() {
+        let (result, block, requests) = run_autonomous_with_provider_error(
+            402,
+            "insufficient credits",
+            true,
+            true,
+            ProviderChange::None,
+        );
+        assert_eq!(result.card_state, CardStatus::Review, "{result:?}");
+        assert_eq!(json!(block.unwrap().kind), "provider_quota");
+        assert_eq!(requests, ["/first/chat/completions"; 2]);
+    }
+
+    #[test]
+    fn review_autonomous_resend_stops_after_project_goes_offline() {
+        let (result, _, requests) =
+            run_autonomous_with_provider_error(503, "", true, false, ProviderChange::GoOffline);
+        assert_eq!(requests, ["/first/chat/completions"], "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("inputs changed")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn autonomous_worker_renews_the_same_oauth_sign_in_between_tool_turns() {
+        let (result, block, requests) =
+            run_autonomous_with_provider_error(200, "", false, false, ProviderChange::RenewOAuth);
+        assert_eq!(
+            requests,
+            ["/chat/completions", "/api/oauth/token", "/chat/completions"],
+            "{result:?}"
+        );
+        assert_eq!(result.card_state, CardStatus::Review, "{result:?}");
+        assert!(block.is_none(), "{block:?}");
     }
 
     #[test]

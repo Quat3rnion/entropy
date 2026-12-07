@@ -91,6 +91,43 @@ and records token and latency usage. A missing or failed model produces a
 non-null `error`, not a fabricated reply. Built-in slash commands report no
 model.
 
+## Provider failures
+
+- For a temporary connection error, overload, or short-term rate limit,
+  Entropy tries the same model up to five times in total. The delay grows
+  between attempts and includes a small random wait. Entropy honors provider
+  delays up to 120 seconds. If a provider asks for a longer wait, Entropy does
+  not retry that target. Stop cancels the wait for a chat or card run.
+- If temporary failures continue, Entropy tries the next available model on
+  the route. If the provider reports a usage, quota, billing, or credential
+  problem, Entropy skips to the next model without a retry. Project policy,
+  model capability checks, and provider concurrency caps still apply. A
+  provider policy refusal does not go to a fallback.
+- A retry releases the provider slot during the wait and takes a new slot
+  before it sends again. Before each request, Entropy checks that the
+  selected provider and its credential still match. For OAuth, a token can
+  renew within the same sign-in. A sign-out or a new sign-in stops the run.
+  If the connection fails after the request may have been sent, Entropy does not
+  resend it or try a fallback. Spending treats this result as unpriced, not
+  zero cost.
+- A successful HTTP status means the provider accepted the request. If a
+  stream ends before its completion marker, Entropy records any reported
+  usage and does not resend, even if the provider sent no stream events.
+  A direct model selection has no fallback.
+- An autonomous implementation phase retries only the admitted model, with
+  the same provider credential. Before a retry, it checks that project policy
+  and the active attempt still permit inference. It does not load another
+  target during the run. A usage or billing limit blocks the card
+  with kind `provider_quota`. If a chat turn has no usable fallback, it
+  reports the error. The reason names the provider and model and does not
+  include the provider response body.
+- Automatic triage and review can retry a connection that failed before the
+  request was sent. Before waiting, they record the failed connection at
+  zero cost. Before sending again, they check the claim, project policy,
+  model, credential, and spending limit. Retries wait behind queued work.
+  Automatic triage and review do not retry after sending, switch providers,
+  or replay an unknown request after a restart.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/providers` | List providers, redacted. |

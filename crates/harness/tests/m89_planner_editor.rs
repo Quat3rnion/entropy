@@ -451,12 +451,8 @@ fn both_phases_wait_their_turn_and_a_route_can_fail_over() {
     drop(held);
     let (body, req) = f.next();
     assert_eq!(body["model"], "busy-model");
-    req.respond(
-        Response::from_string("Provider is busy")
-            .with_status_code(429)
-            .with_header(tiny_http::Header::from_bytes("Retry-After", "31").unwrap()),
-    )
-    .unwrap();
+    req.respond(Response::from_string("Provider usage limit reached").with_status_code(429))
+        .unwrap();
     let (body, req) = f.next();
     assert_eq!(body["model"], "planner-model");
     gate.set_limit(&f.provider, Some(0)).unwrap();
@@ -506,6 +502,7 @@ fn planner_cost_counts_against_the_editor_before_it_can_call() {
 #[test]
 fn a_busy_editor_parks_the_plan_in_fifo_and_resumes_without_replanning() {
     use harness::card_run::{run_card, CardRunPolicy};
+    use harness::scheduler::ScheduleKind;
     let f = Fixture::new();
     let mut editor = f.controller.providers.get(&f.provider).unwrap().unwrap();
     editor.id = "editor-provider".into();
@@ -571,6 +568,35 @@ fn a_busy_editor_parks_the_plan_in_fifo_and_resumes_without_replanning() {
         f.controller.queue.items(&editor.id).unwrap()[0].id,
         waiting[0].id
     );
+    f.controller
+        .routes
+        .upsert(&ModelRoute {
+            key: "orchestrator".into(),
+            project_id: Some(f.project.clone()),
+            primary: ModelTarget {
+                provider_id: editor.id.clone(),
+                model: "editor-model".into(),
+            },
+            fallbacks: vec![],
+        })
+        .unwrap();
+    let schedule = f
+        .controller
+        .schedules
+        .create_prompt(
+            &f.project,
+            "Run after the editor",
+            ScheduleKind::Interval { seconds: 0 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    assert!(f
+        .controller
+        .run_schedule(&schedule.id)
+        .unwrap()
+        .detail
+        .starts_with("deferred"));
+    assert_eq!(f.controller.queue.depth(&editor.id).unwrap(), 2);
     drop(occupied);
     let restarted = Arc::new(Controller::open_fixture(&f.controller.dir, 1).unwrap());
     assert_eq!(
@@ -582,15 +608,121 @@ fn a_busy_editor_parks_the_plan_in_fifo_and_resumes_without_replanning() {
     let (body, req) = f.next();
     assert_eq!(body["model"], "editor-model");
     assert!(last(&body).contains("Use subtraction"), "{body}");
+    req.respond(Response::from_string("").with_status_code(503))
+        .unwrap();
+    let (retry, req) = f.next();
+    assert_eq!(retry, body);
     say(req, "Done.");
-    assert_eq!(drain.join().unwrap()["ran"], 1);
+    let (body, req) = f.next();
+    assert_eq!(last(&body), "Run after the editor");
+    say(req, "Done.");
+    assert_eq!(drain.join().unwrap()["ran"], 2);
     assert_eq!(restarted.queue.depth(&editor.id).unwrap(), 0);
+    assert!(restarted
+        .notifications
+        .list(false)
+        .unwrap()
+        .iter()
+        .any(|note| {
+            note.session_id.as_deref() == Some(&schedule.id) && note.title == "Schedule ran"
+        }));
     assert_eq!(
         restarted.sessions.card_sessions(&f.card).unwrap(),
         vec![session]
     );
     assert_eq!(
         restarted.board.card(&f.card).unwrap().status,
+        harness::board::CardStatus::Review
+    );
+}
+
+#[test]
+fn review_editor_keeps_inline_precedence_after_resuming_the_planner() {
+    use harness::card_run::{run_card, CardRunPolicy};
+    use harness::scheduler::ScheduleKind;
+    let f = Fixture::new();
+    let mut editor = f.controller.providers.get(&f.provider).unwrap().unwrap();
+    editor.id = "editor-provider".into();
+    editor.name = "Fixture editor".into();
+    f.controller.providers.upsert(&editor).unwrap();
+    assert_eq!(
+        f.api(
+            "PUT",
+            &f.card_path("/execution"),
+            json!({
+                "planner_model":{"route":"architect"},
+                "editor_model":{"provider_id":editor.id,"model":"editor-model"},
+            }),
+            None
+        )
+        .0,
+        200
+    );
+    f.controller
+        .routes
+        .upsert(&ModelRoute {
+            key: "orchestrator".into(),
+            project_id: Some(f.project.clone()),
+            primary: ModelTarget {
+                provider_id: editor.id.clone(),
+                model: "editor-model".into(),
+            },
+            fallbacks: vec![],
+        })
+        .unwrap();
+    f.controller.gate.set_limit(&f.provider, Some(0)).unwrap();
+    let parked = run_card(
+        &f.controller,
+        &f.card,
+        &CardRunPolicy {
+            phase_queue_wait: Some(Duration::from_millis(100)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(parked.status, "waiting_on_model", "{parked:?}");
+    f.controller.gate.set_limit(&f.provider, Some(1)).unwrap();
+    f.controller.gate.set_limit(&editor.id, Some(1)).unwrap();
+    let c = f.controller.clone();
+    let drain = std::thread::spawn(move || {
+        let phases = c.drain_provider_queues().unwrap();
+        let prompts = c.drain_provider_queues().unwrap();
+        (phases, prompts)
+    });
+    let (body, req) = f.next();
+    assert_eq!(body["model"], "planner-model");
+    plan(req);
+    let (body, req) = f.next();
+    assert_eq!(body["model"], "editor-model");
+    assert!(last(&body).contains("Use subtraction"));
+    let schedule = f
+        .controller
+        .schedules
+        .create_prompt(
+            &f.project,
+            "Queued after editor",
+            ScheduleKind::Interval { seconds: 0 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    assert!(f
+        .controller
+        .run_schedule(&schedule.id)
+        .unwrap()
+        .detail
+        .starts_with("deferred"));
+    req.respond(Response::empty(503)).unwrap();
+    let (retry, req) = f.next();
+    assert_eq!(retry, body);
+    say(req, "Done.");
+    let (body, req) = f.next();
+    assert_eq!(last(&body), "Queued after editor");
+    say(req, "Done.");
+    let (phases, prompts) = drain.join().unwrap();
+    assert_eq!(phases["ran"], 1, "{phases}");
+    assert_eq!(prompts["ran"], 1, "{prompts}");
+    assert_eq!(
+        f.controller.board.card(&f.card).unwrap().status,
         harness::board::CardStatus::Review
     );
 }

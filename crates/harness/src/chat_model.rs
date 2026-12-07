@@ -133,9 +133,23 @@ pub enum ChatModelError {
     NoCredential(String),
     Http(String),
     Decode(String),
+    NotSent,
+    Unknown,
+    StreamIncomplete,
+    Policy,
+    Quota {
+        partial: bool,
+        rejected_before_inference: bool,
+    },
+    Auth(u16),
+    RetryRefused {
+        status: u16,
+        rejected_before_inference: bool,
+    },
     Transient {
         message: String,
         retry_after: Option<std::time::Duration>,
+        rejected_before_inference: bool,
     },
 }
 
@@ -147,11 +161,498 @@ impl std::fmt::Display for ChatModelError {
             Self::NoCredential(source) => write!(f, "no credential available from {source}"),
             Self::Http(msg) => write!(f, "model request failed: {msg}"),
             Self::Decode(msg) => write!(f, "model response could not be read: {msg}"),
-            Self::Transient { message, .. } => write!(f, "model request failed: {message}"),
+            Self::NotSent => f.write_str("could not connect to the provider"),
+            Self::Unknown => f.write_str("the provider request may have run; it was not retried"),
+            Self::StreamIncomplete => f.write_str("provider stream ended before a completion marker; the request may have run and was not retried"),
+            Self::Policy => {
+                f.write_str("request refused by provider policy; no fallback was tried")
+            }
+            Self::Quota { .. } => f.write_str("usage or billing limit reached"),
+            Self::Auth(status) => write!(f, "HTTP {status}: check the provider credential"),
+            Self::RetryRefused { status, .. } => write!(f, "HTTP {status}: the provider declined a retry"),
+            Self::Transient { message, retry_after, .. } => {
+                write!(f, "model request failed: {message}")?;
+                if let Some(delay) = retry_after {
+                    write!(f, "; provider requested a wait of {:.3} seconds", delay.as_secs_f64())?;
+                }
+                Ok(())
+            }
         }
     }
 }
 impl std::error::Error for ChatModelError {}
+
+impl ChatModelError {
+    pub(crate) fn rejected_before_inference(&self) -> bool {
+        matches!(
+            self,
+            Self::NotSent
+                | Self::Auth(401)
+                | Self::RetryRefused {
+                    rejected_before_inference: true,
+                    ..
+                }
+                | Self::Quota {
+                    rejected_before_inference: true,
+                    ..
+                }
+                | Self::Transient {
+                    rejected_before_inference: true,
+                    ..
+                }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    Transient,
+    QuotaRateLimited(Option<std::time::Duration>),
+    Quota,
+    QuotaRejected,
+    Unknown,
+    Auth,
+    Policy,
+    Permanent,
+}
+
+/// Classify a rejected HTTP request or an explicit error event (no status).
+/// Callers supply only a bounded, redacted sample and never persist it.
+pub(crate) fn classify_failure(status: Option<u16>, snippet: &str) -> FailureKind {
+    use FailureKind::*;
+    if status.is_some_and(|code| code >= 500)
+        && serde_json::from_str::<Value>(snippet)
+            .is_ok_and(|payload| payload["error"]["type"] == "timeout_error")
+    {
+        return Unknown;
+    }
+    if matches!(status, None | Some(400 | 402 | 403 | 429 | 451)) {
+        let text = snippet.to_ascii_lowercase();
+        let words: Vec<_> = text
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let phrase = format!(" {} ", words.join(" "));
+        let has = |marker: &str| phrase.contains(&format!(" {marker} "));
+        if status == Some(400) {
+            if let Ok(body) = serde_json::from_str::<Value>(snippet) {
+                let error = &body["error"];
+                if [
+                    &error["metadata"]["error_type"],
+                    &error["error_type"],
+                    &body["error_type"],
+                    &error["code"],
+                ]
+                .into_iter()
+                .any(|code| code == "token_limit_exceeded")
+                {
+                    return QuotaRejected;
+                }
+            }
+        }
+        // OpenRouter documents these as budget checks, even when its
+        // message uses the word "guardrail" or the status is 402.
+        if status == Some(402) && has("openrouter in flight budget") {
+            return Transient;
+        }
+        if status == Some(403)
+            && [
+                "openrouter guardrail budget",
+                "openrouter workspace budget",
+                "openrouter key limit",
+            ]
+            .into_iter()
+            .any(has)
+        {
+            return QuotaRejected;
+        }
+        if status == Some(451)
+            || [
+                "content policy",
+                "content filter",
+                "content blocked",
+                "moderation blocked",
+                "request blocked",
+                "refusal",
+                "guardrail",
+                "safety policy",
+                "safety filter",
+                "responsible ai policy",
+                "prohibited content",
+            ]
+            .into_iter()
+            .any(has)
+        {
+            return Policy;
+        }
+        if status == Some(429) {
+            if let Some(limit) = google_quota_limit(snippet) {
+                return limit;
+            }
+        }
+        if status == Some(402)
+            || (status.is_some()
+                && [
+                    "insufficient quota",
+                    "enforced spend limit reached",
+                    "your api usage limits",
+                    "credit balance is too low",
+                    "quotafailure",
+                    "usage limit reached",
+                ]
+                .into_iter()
+                .any(has))
+        {
+            return QuotaRejected;
+        }
+        if [
+            "quota",
+            "quotafailure",
+            "billing",
+            "credit balance",
+            "credit limit",
+            "credit exhausted",
+            "credit is exhausted",
+            "insufficient credit",
+            "insufficient credits",
+            "more credits",
+            "not enough credits",
+            "out of credits",
+            "payment required",
+            "payment declined",
+            "payment failed",
+            "insufficient funds",
+            "insufficient balance",
+            "balance is too low",
+            "usage limit",
+            "usage limits",
+            "enforced spend limit reached",
+            "spending limit",
+            "spend limit",
+            "plan limit",
+        ]
+        .into_iter()
+        .any(has)
+        {
+            return Quota;
+        }
+        if status.is_none()
+            && [" rate limit ", " rate limit error ", " overloaded error "]
+                .iter()
+                .any(|marker| phrase.contains(marker))
+        {
+            return Transient;
+        }
+        if status == Some(403)
+            && [
+                "credential",
+                "invalid api key",
+                "api key",
+                "authentication",
+                "authentication error",
+                "permission error",
+                "access token",
+                "unauthorized",
+            ]
+            .into_iter()
+            .any(has)
+        {
+            return Auth;
+        }
+    }
+    match status {
+        Some(401) => Auth,
+        Some(502 | 504) => Unknown,
+        Some(408 | 425 | 429 | 500 | 503 | 529) => Transient,
+        _ => Permanent,
+    }
+}
+
+pub(crate) const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Google uses RESOURCE_EXHAUSTED for both throttling and longer quotas.
+fn google_quota_limit(snippet: &str) -> Option<FailureKind> {
+    use std::time::Duration;
+    let body: Value = serde_json::from_str(snippet).ok()?;
+    let error = &body["error"];
+    if error["status"] != "RESOURCE_EXHAUSTED" && error["code"].as_u64() != Some(429) {
+        return None;
+    }
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let billing_quota = [
+        "insufficient credit",
+        "out of credit",
+        "credit balance",
+        "credit exhausted",
+        "credit is exhausted",
+        "payment required",
+        "payment declined",
+        "billing disabled",
+        "billing is disabled",
+        "spend cap",
+    ]
+    .into_iter()
+    .any(|marker| message.contains(marker));
+    let mut short_window = false;
+    let mut delay = None;
+    for detail in error["details"].as_array()? {
+        match detail["@type"].as_str() {
+            Some("type.googleapis.com/google.rpc.ErrorInfo")
+                if detail["reason"] == "INSUFFICIENT_G1_CREDITS_BALANCE" =>
+            {
+                return Some(FailureKind::QuotaRejected);
+            }
+            Some("type.googleapis.com/google.rpc.ErrorInfo")
+                if detail["domain"] == "cloudcode-pa.googleapis.com" =>
+            {
+                match detail["reason"].as_str() {
+                    Some("QUOTA_EXHAUSTED") => return Some(FailureKind::QuotaRejected),
+                    Some("RATE_LIMIT_EXCEEDED") => short_window = true,
+                    _ => {}
+                }
+            }
+            Some("type.googleapis.com/google.rpc.QuotaFailure") => {
+                for violation in detail["violations"].as_array().into_iter().flatten() {
+                    // A zero allowance never recovers by waiting.
+                    let zero = match &violation["quotaValue"] {
+                        Value::String(text) => text.trim().parse::<f64>().is_ok_and(|n| n == 0.0),
+                        Value::Number(number) => number.as_f64() == Some(0.0),
+                        _ => false,
+                    };
+                    if zero {
+                        return Some(FailureKind::QuotaRejected);
+                    }
+                    for key in ["quotaId", "quotaMetric"] {
+                        let name = violation[key]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .replace(['_', '-'], "");
+                        if ["perday", "daily", "permonth", "billing", "credit"]
+                            .iter()
+                            .any(|part| name.contains(part))
+                        {
+                            return Some(FailureKind::QuotaRejected);
+                        }
+                        short_window |= name.contains("perminute") || name.contains("persecond");
+                    }
+                }
+            }
+            Some("type.googleapis.com/google.rpc.RetryInfo") => {
+                delay = detail["retryDelay"]
+                    .as_str()
+                    .and_then(|text| text.strip_suffix('s'))
+                    .and_then(|text| text.parse::<f64>().ok())
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+            }
+            _ => {}
+        }
+    }
+    if short_window || (!billing_quota && delay.is_some_and(|delay| delay <= MAX_RETRY_AFTER)) {
+        return Some(FailureKind::QuotaRateLimited(delay));
+    }
+    if billing_quota {
+        return Some(FailureKind::QuotaRejected);
+    }
+    None
+}
+
+#[cfg(test)]
+mod provider_failure_tests {
+    use super::{classify_failure, FailureKind::*};
+
+    #[test]
+    fn review_gemini_zero_quota_wins_over_a_short_window() {
+        for violation in [
+            serde_json::json!({"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier","quotaValue":"0"}),
+            serde_json::json!({"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier","quotaValue":0}),
+        ] {
+            let body = serde_json::json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED",
+                "message":"You exceeded your current quota, please check your plan and billing details.",
+                "details":[
+                    {"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[violation]},
+                    {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1s"}
+                ]
+            }}).to_string();
+            assert_eq!(classify_failure(Some(429), &body), QuotaRejected, "{body}");
+        }
+    }
+
+    #[test]
+    fn review_cloud_code_error_info_takes_precedence_over_prose() {
+        // Gemini CLI googleQuotaErrors.test.ts at caa04664: the two reasons
+        // have identical messages and delay metadata.
+        for (reason, expected) in [
+            ("QUOTA_EXHAUSTED", QuotaRejected),
+            (
+                "RATE_LIMIT_EXCEEDED",
+                QuotaRateLimited(Some(std::time::Duration::from_nanos(539_477_544))),
+            ),
+            (
+                "UNSPECIFIED",
+                QuotaRateLimited(Some(std::time::Duration::from_nanos(539_477_544))),
+            ),
+        ] {
+            let body = serde_json::json!({"error":{"code":429,
+                "message":"You have exhausted your capacity on this model. Your quota will reset after 0s.",
+                "details":[
+                    {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":reason,
+                     "domain":"cloudcode-pa.googleapis.com","metadata":{"uiMessage":"true","model":"gemini-2.5-pro",
+                         "quotaResetDelay":"539.477544ms","quotaResetTimeStamp":"2025-10-20T19:14:08Z"}},
+                    {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.539477544s"}
+                ]
+            }}).to_string();
+            assert_eq!(classify_failure(Some(429), &body), expected, "{reason}");
+        }
+    }
+
+    #[test]
+    fn review_gemini_short_quota_windows_retry_but_daily_limits_do_not() {
+        // Gemini API community topic 109678, with Python repr quotes converted to JSON.
+        let reported = r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/usage?tab=rate-limit. \n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 2, model: gemini-2.5-pro\nPlease retry in 39.163101425s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.Help","links":[{"description":"Learn more about Gemini API quotas","url":"https://ai.google.dev/gemini-api/docs/rate-limits"}]},{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generativelanguage.googleapis.com/generate_content_free_tier_requests","quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier","quotaDimensions":{"location":"global","model":"gemini-2.5-pro"},"quotaValue":"2"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"39s"}]}}"#;
+        assert_eq!(
+            classify_failure(Some(429), reported),
+            QuotaRateLimited(Some(std::time::Duration::from_secs(39)))
+        );
+        for (id, metric, delay, expected) in [
+            (
+                "GenerateContentInputTokensPerModelPerMinute-FreeTier",
+                "generate_content_free_tier_input_token_count",
+                "3.25s",
+                QuotaRateLimited(Some(std::time::Duration::from_millis(3250))),
+            ),
+            (
+                "UnspecifiedRateWindow",
+                "generate_content_free_tier_requests",
+                "2s",
+                QuotaRateLimited(Some(std::time::Duration::from_secs(2))),
+            ),
+            (
+                "UnspecifiedRateWindow",
+                "generate_content_requests_per_second",
+                "0.5s",
+                QuotaRateLimited(Some(std::time::Duration::from_millis(500))),
+            ),
+            (
+                "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                "generate_content_free_tier_requests",
+                "5s",
+                QuotaRejected,
+            ),
+        ] {
+            let body = serde_json::json!({"error":{"code":429, "status":"RESOURCE_EXHAUSTED",
+                "message":"You exceeded your current quota, please check your plan and billing details.",
+                "details":[
+                    {"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":id, "quotaMetric":format!("generativelanguage.googleapis.com/{metric}"), "quotaValue":"2"}]},
+                    {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":delay},
+                ]
+            }}).to_string();
+            assert_eq!(classify_failure(Some(429), &body), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn review_vendor_budget_rejections_distinguish_spend_from_in_flight_limits() {
+        for (status, body, expected) in [
+            (
+                429,
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits. This limit resets monthly.","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
+                QuotaRejected,
+            ),
+            (
+                402,
+                r#"{"error":{"code":402,"message":"Your in-flight budget is temporarily exhausted.","metadata":{"error_type":"openrouter_in_flight_budget"}}}"#,
+                Transient,
+            ),
+            (
+                403,
+                r#"{"error":{"code":403,"message":"Request blocked by guardrail budget.","metadata":{"error_type":"openrouter_guardrail_budget"}}}"#,
+                QuotaRejected,
+            ),
+        ] {
+            assert_eq!(classify_failure(Some(status), body), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn review_openrouter_workspace_and_key_limits_are_quota() {
+        for body in [
+            r#"{"error":{"code":403,"message":"Workspace budget exceeded","metadata":{"error_type":"openrouter_workspace_budget"}}}"#,
+            r#"{"error":{"code":403,"message":"API key limit exceeded","metadata":{"error_type":"openrouter_key_limit"}}}"#,
+        ] {
+            assert_eq!(classify_failure(Some(403), body), QuotaRejected, "{body}");
+        }
+    }
+
+    #[test]
+    fn provider_failure_classification() {
+        for (status, body, expected) in [
+            (
+                Some(429),
+                r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}"#,
+                QuotaRejected,
+            ),
+            (
+                Some(429),
+                r#"{"error":{"message":"Rate limit reached for tokens per min.","code":"rate_limit_exceeded"}}"#,
+                Transient,
+            ),
+            (
+                Some(400),
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
+                QuotaRejected,
+            ),
+            (
+                Some(429),
+                r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}}"#,
+                QuotaRejected,
+            ),
+            (
+                Some(429),
+                r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted."}}"#,
+                Transient,
+            ),
+            (
+                Some(402),
+                r#"{"error":{"code":402,"message":"This request requires more credits, or fewer max_tokens."}}"#,
+                QuotaRejected,
+            ),
+            (
+                Some(403),
+                r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus"}}"#,
+                QuotaRejected,
+            ),
+            (
+                None,
+                r#"{"type":"response.failed","response":{"error":{"code":"usage_limit_reached"}}}"#,
+                Quota,
+            ),
+            (Some(401), r#"{"error":{"code":"invalid_api_key"}}"#, Auth),
+            (
+                Some(403),
+                r#"{"type":"error","error":{"type":"permission_error","message":"Your API key does not have permission to use the specified resource."}}"#,
+                Auth,
+            ),
+            (
+                Some(400),
+                r#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens."}}"#,
+                Permanent,
+            ),
+            (Some(404), "model not found", Permanent),
+            (Some(409), "conflict", Permanent),
+            (Some(503), "", Transient),
+        ] {
+            assert_eq!(
+                classify_failure(status, body),
+                expected,
+                "{status:?}: {body}"
+            );
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -529,20 +1030,18 @@ impl<'a> Accumulator<'a> {
 
 /// Read a server-sent-events body line by line and hand each `data:` payload
 /// (with its `event:` name, if any) to `on_data`. Stops at `[DONE]`.
-pub(crate) fn read_sse(
-    response: reqwest::blocking::Response,
-    on_data: impl FnMut(Option<&str>, &str),
-) -> Result<bool, ChatModelError> {
-    read_sse_lines(std::io::BufReader::new(response), on_data)
-}
-
 pub(crate) fn read_sse_lines(
     reader: impl std::io::BufRead,
-    mut on_data: impl FnMut(Option<&str>, &str),
+    mut on_data: impl FnMut(Option<&str>, &str) -> Result<(), ChatModelError>,
 ) -> Result<bool, ChatModelError> {
     let mut event: Option<String> = None;
     for line in reader.lines() {
-        let line = line.map_err(|err| ChatModelError::Decode(err.to_string()))?;
+        let line = line.map_err(|err| {
+            err.get_ref()
+                .and_then(|err| err.downcast_ref::<ChatModelError>())
+                .cloned()
+                .unwrap_or_else(|| ChatModelError::Decode(err.to_string()))
+        })?;
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
             event = None;
@@ -555,7 +1054,7 @@ pub(crate) fn read_sse_lines(
             if data == "[DONE]" {
                 return Ok(true);
             }
-            on_data(event.as_deref(), data);
+            on_data(event.as_deref(), data)?;
         }
     }
     Ok(false)
@@ -572,187 +1071,34 @@ pub fn complete_streaming(
     messages: &[ChatMessage],
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Completion, ChatModelError> {
-    if provider.auth.oauth_preset().is_some() {
-        let mut history = vec![crate::agent::ModelMessage::System(system.into())];
-        history.extend(messages.iter().map(|message| {
-            if message.role == "assistant" {
-                crate::agent::ModelMessage::Assistant {
-                    text: message.content.clone(),
-                    tool_calls: vec![],
-                }
-            } else {
-                crate::agent::ModelMessage::User(message.content.clone())
-            }
-        }));
-        let turn = crate::chat_tools::converse(provider, secret, &history, &[], sink)?;
-        return Ok(Completion {
-            text: turn.text,
-            thinking: turn.thinking,
-            sample: turn.sample,
-        });
-    }
-    let endpoint = provider
-        .endpoint
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or(ChatModelError::MissingEndpoint)?;
-    match provider.protocol {
-        ProviderProtocol::OpenAI => {
-            stream_openai(provider, endpoint, secret, system, messages, sink)
-        }
-        ProviderProtocol::Anthropic => {
-            stream_anthropic(provider, endpoint, secret, system, messages, sink)
-        }
-        ProviderProtocol::Gemini => {
-            let completion =
-                complete_gemini_chat(provider, endpoint, secret.unwrap_or(""), system, messages)?;
-            if !completion.thinking.is_empty() {
-                sink(ChatEvent::Thinking(completion.thinking.clone()));
-            }
-            sink(ChatEvent::Delta(completion.text.clone()));
-            Ok(completion)
-        }
-    }
+    stream_completion(provider, secret, system, messages, sink)
 }
 
-pub(crate) fn streaming_client() -> Result<reqwest::blocking::Client, ChatModelError> {
-    // A long answer streams for minutes; the bound is generous but finite,
-    // and connecting still fails fast on a dead peer.
-    reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(900))
-        .build()
-        .map_err(|err| ChatModelError::Http(err.to_string()))
-}
-
-fn stream_openai(
+fn stream_completion(
     provider: &ProviderConfig,
-    endpoint: &str,
     secret: Option<&str>,
     system: &str,
     messages: &[ChatMessage],
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Completion, ChatModelError> {
-    let mut all = Vec::with_capacity(messages.len() + 1);
-    all.push(json!({ "role": "system", "content": system }));
-    for message in messages {
-        all.push(json!({ "role": message.role, "content": message.content }));
-    }
-    let body = json!({
-        "model": provider.model,
-        "messages": all,
-        "max_tokens": 4096,
-        "stream": true,
-        "stream_options": {"include_usage": true},
-    });
-    let started = Instant::now();
-    let mut request = streaming_client()?.post(join_url(endpoint, "chat/completions"));
-    if let Some(secret) = secret {
-        request = oauth::authenticate(request, provider, secret);
-    }
-    let response = request
-        .json(&body)
-        .send()
-        .map_err(|err| ChatModelError::Http(err.to_string()))?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        let raw = response.text().unwrap_or_default();
-        return Err(status_error(status, &raw, secret));
-    }
-    let mut acc = Accumulator::new(sink);
-    let mut sample = UsageSample::default();
-    read_sse(response, |_, data| {
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-            return;
-        };
-        let delta = &chunk["choices"][0]["delta"];
-        for key in ["reasoning_content", "reasoning"] {
-            if let Some(text) = delta[key].as_str() {
-                acc.reasoning(text);
+    use crate::agent::ModelMessage;
+    let mut history = vec![ModelMessage::System(system.into())];
+    history.extend(messages.iter().map(|message| {
+        if message.role == "assistant" {
+            ModelMessage::Assistant {
+                text: message.content.clone(),
+                tool_calls: vec![],
             }
+        } else {
+            ModelMessage::User(message.content.clone())
         }
-        if let Some(text) = delta["content"].as_str() {
-            acc.content(text);
-        }
-        if chunk["usage"].is_object() {
-            sample.input_tokens = chunk["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-            sample.output_tokens = chunk["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-            sample.cache_read_tokens = chunk["usage"]["prompt_tokens_details"]["cached_tokens"]
-                .as_u64()
-                .unwrap_or(0);
-        }
-    })?;
-    sample.latency_ms = (started.elapsed().as_millis() as u64).max(1);
-    Ok(acc.finish(sample))
-}
-
-fn stream_anthropic(
-    provider: &ProviderConfig,
-    endpoint: &str,
-    secret: Option<&str>,
-    system: &str,
-    messages: &[ChatMessage],
-    sink: &mut dyn FnMut(ChatEvent),
-) -> Result<Completion, ChatModelError> {
-    let all: Vec<Value> = messages
-        .iter()
-        .map(|message| json!({ "role": message.role, "content": message.content }))
-        .collect();
-    let body = json!({
-        "model": provider.model,
-        "system": system,
-        "messages": all,
-        "max_tokens": 4096,
-        "stream": true,
-    });
-    let started = Instant::now();
-    let mut request = streaming_client()?
-        .post(join_url(endpoint, "v1/messages"))
-        .header("anthropic-version", "2023-06-01");
-    if let Some(secret) = secret {
-        request = oauth::authenticate(request, provider, secret);
-    }
-    let response = request
-        .json(&body)
-        .send()
-        .map_err(|err| ChatModelError::Http(err.to_string()))?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        let raw = response.text().unwrap_or_default();
-        return Err(status_error(status, &raw, secret));
-    }
-    let mut acc = Accumulator::new(sink);
-    let mut sample = UsageSample::default();
-    read_sse(response, |_, data| {
-        let Ok(event) = serde_json::from_str::<Value>(data) else {
-            return;
-        };
-        match event["type"].as_str() {
-            Some("message_start") => {
-                let usage = &event["message"]["usage"];
-                sample.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
-                sample.cache_read_tokens = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
-            }
-            Some("content_block_delta") => {
-                let delta = &event["delta"];
-                match delta["type"].as_str() {
-                    Some("thinking_delta") => {
-                        acc.reasoning(delta["thinking"].as_str().unwrap_or(""))
-                    }
-                    Some("text_delta") => acc.content(delta["text"].as_str().unwrap_or("")),
-                    _ => {}
-                }
-            }
-            Some("message_delta") => {
-                if let Some(output) = event["usage"]["output_tokens"].as_u64() {
-                    sample.output_tokens = output;
-                }
-            }
-            _ => {}
-        }
-    })?;
-    sample.latency_ms = (started.elapsed().as_millis() as u64).max(1);
-    Ok(acc.finish(sample))
+    }));
+    let turn = crate::chat_tools::converse(provider, secret, &history, &[], sink)?;
+    Ok(Completion {
+        text: turn.text,
+        thinking: turn.thinking,
+        sample: turn.sample,
+    })
 }
 
 pub(crate) fn join_url(base: &str, path: &str) -> String {
@@ -1059,7 +1405,7 @@ pub fn complete(
     messages: &[ChatMessage],
 ) -> Result<Completion, ChatModelError> {
     if provider.auth.oauth_preset().is_some() {
-        return complete_streaming(provider, secret, system, messages, &mut |_| {});
+        return stream_completion(provider, secret, system, messages, &mut |_| {});
     }
     let endpoint = provider
         .endpoint
@@ -1083,6 +1429,16 @@ pub fn complete(
     }
 }
 
+fn completion_client() -> Result<reqwest::blocking::Client, ChatModelError> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(crate::chat_tools::transport_error)
+}
+
 fn complete_openai(
     provider: &ProviderConfig,
     endpoint: &str,
@@ -1101,10 +1457,7 @@ fn complete_openai(
         "max_tokens": 2048,
         "stream": false,
     });
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|err| ChatModelError::Http(err.to_string()))?;
+    let client = completion_client()?;
     let started = Instant::now();
     let mut request = client.post(join_url(endpoint, "chat/completions"));
     if let Some(secret) = secret {
@@ -1113,7 +1466,7 @@ fn complete_openai(
     let response = request
         .json(&body)
         .send()
-        .map_err(|err| ChatModelError::Http(err.to_string()))?;
+        .map_err(crate::chat_tools::transport_error)?;
     let status = response.status().as_u16();
     let raw = response
         .text()
@@ -1173,10 +1526,7 @@ fn complete_anthropic(
         "max_tokens": 2048,
         "stream": false,
     });
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|err| ChatModelError::Http(err.to_string()))?;
+    let client = completion_client()?;
     let started = Instant::now();
     let mut request = client
         .post(join_url(endpoint, "v1/messages"))
@@ -1187,7 +1537,7 @@ fn complete_anthropic(
     let response = request
         .json(&body)
         .send()
-        .map_err(|err| ChatModelError::Http(err.to_string()))?;
+        .map_err(crate::chat_tools::transport_error)?;
     let status = response.status().as_u16();
     let raw = response
         .text()
@@ -1255,18 +1605,14 @@ fn complete_gemini_chat(
         "generationConfig": {"maxOutputTokens": 2048},
     });
     let (url, body) = oauth::gemini_request(provider, endpoint, model, body);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|err| ChatModelError::Http(err.to_string()))?;
+    let client = completion_client()?;
     let started = Instant::now();
     let mut request = client.post(url);
     request = oauth::authenticate(request, provider, secret);
     let response = request
         .json(&body)
         .send()
-        .map_err(|err| ChatModelError::Http(err.to_string()))?;
+        .map_err(crate::chat_tools::transport_error)?;
     let status = response.status().as_u16();
     let raw = response
         .text()

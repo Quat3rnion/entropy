@@ -177,6 +177,20 @@ pub struct ProviderStore {
     oauth_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
+pub(crate) struct AdmittedCredential {
+    pub(crate) access: Option<String>,
+    oauth_sign_in: Option<String>,
+}
+
+impl AdmittedCredential {
+    pub(crate) fn static_access(access: Option<String>) -> Self {
+        Self {
+            access,
+            oauth_sign_in: None,
+        }
+    }
+}
+
 impl ProviderStore {
     pub fn open_in_memory() -> Result<Self, ProviderError> {
         Self::open(Path::new(":memory:"))
@@ -230,6 +244,10 @@ impl ProviderStore {
             [],
         );
         let _ = conn.execute("ALTER TABLE providers ADD COLUMN model_source TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE oauth_credentials ADD COLUMN sign_in TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
             secrets: None,
@@ -486,7 +504,7 @@ impl ProviderStore {
             AuthSource::Antigravity { .. } | AuthSource::OAuth { .. } => {
                 let credential = self.oauth_row(id).map_err(oauth_error)?;
                 match credential {
-                    Some((_, true)) => AuthStatus::SignInExpired,
+                    Some((_, true, _)) => AuthStatus::SignInExpired,
                     None if matches!(provider.auth, AuthSource::OAuth { .. }) => {
                         AuthStatus::SignedOut
                     }
@@ -520,8 +538,8 @@ impl ProviderStore {
         self.resolve_provider_secret(provider, false)
     }
 
-    /// A routed model may differ from the provider's default model. Check the
-    /// transport and credential binding without resolving a new credential.
+    /// Check the admitted transport binding without reading a new credential.
+    /// The default model may differ from the resolved route model.
     pub(crate) fn check_admitted_provider(
         &self,
         expected: &ProviderConfig,
@@ -542,14 +560,67 @@ impl ProviderStore {
         }
     }
 
-    pub(crate) fn resolve_admitted_secret(
+    /// An admitted target can use only the same still-valid credential.
+    /// This check cannot refresh a token or adopt a replacement credential.
+    pub(crate) fn check_admitted_credential(
         &self,
         expected: &ProviderConfig,
-    ) -> Result<Option<String>, ProviderError> {
+        admitted: Option<&str>,
+    ) -> Result<(), ProviderError> {
+        let changed =
+            || ProviderError::Io("The admitted provider credential changed or expired.".into());
         self.check_admitted_provider(expected)?;
-        let secret = self.resolve_provider_secret(expected, true)?;
+        let current = self
+            .resolve_cached_secret(expected)
+            .map_err(|_| changed())?;
+        if current
+            .as_deref()
+            .filter(|secret| !secret.trim().is_empty())
+            != admitted.filter(|secret| !secret.trim().is_empty())
+        {
+            return Err(changed());
+        }
+        self.check_admitted_provider(expected)
+    }
+
+    pub(crate) fn admit_model_credential(
+        &self,
+        expected: &ProviderConfig,
+        refresh: bool,
+    ) -> Result<AdmittedCredential, ProviderError> {
         self.check_admitted_provider(expected)?;
-        Ok(secret)
+        let credential = if expected.auth.oauth_preset().is_some() {
+            let (tokens, sign_in) = self
+                .oauth_grant(expected, refresh, None, true)
+                .map_err(oauth_error)?;
+            AdmittedCredential {
+                access: Some(tokens.access),
+                oauth_sign_in: Some(sign_in),
+            }
+        } else {
+            AdmittedCredential::static_access(self.resolve_cached_secret(expected)?)
+        };
+        self.check_admitted_provider(expected)?;
+        Ok(credential)
+    }
+
+    pub(crate) fn revalidate_model_credential(
+        &self,
+        expected: &ProviderConfig,
+        credential: &mut AdmittedCredential,
+    ) -> Result<(), ProviderError> {
+        if expected.auth.oauth_preset().is_none() {
+            return self.check_admitted_credential(expected, credential.access.as_deref());
+        }
+        let changed =
+            || ProviderError::Io("The admitted provider credential changed or expired.".into());
+        let sign_in = credential.oauth_sign_in.as_deref().ok_or_else(changed)?;
+        let (tokens, _) = self
+            .oauth_grant(expected, true, Some(sign_in), true)
+            .map_err(|_| changed())?;
+        self.check_admitted_provider(expected)?;
+        credential.access = Some(tokens.access);
+        Ok(())
     }
 
     /// Return only the configured provider's cached credential set for
@@ -605,10 +676,6 @@ impl ProviderStore {
         Ok(lock)
     }
 
-    pub(crate) fn oauth_access(&self, expected: &ProviderConfig) -> Result<String, OAuthError> {
-        self.oauth_credential(expected).map(|tokens| tokens.access)
-    }
-
     pub(crate) fn oauth_credential(&self, expected: &ProviderConfig) -> Result<Tokens, OAuthError> {
         self.oauth_credential_with_refresh(expected, true)
     }
@@ -618,6 +685,17 @@ impl ProviderStore {
         expected: &ProviderConfig,
         allow_refresh: bool,
     ) -> Result<Tokens, OAuthError> {
+        self.oauth_grant(expected, allow_refresh, None, !allow_refresh)
+            .map(|(tokens, _)| tokens)
+    }
+
+    fn oauth_grant(
+        &self,
+        expected: &ProviderConfig,
+        allow_refresh: bool,
+        admitted_sign_in: Option<&str>,
+        exact_binding: bool,
+    ) -> Result<(Tokens, String), OAuthError> {
         let id = &expected.id;
         let lock = self.oauth_lock(id)?;
         let _locked = if allow_refresh {
@@ -632,10 +710,11 @@ impl ProviderStore {
             .ok_or(OAuthError::Missing)?;
         if config.endpoint != expected.endpoint
             || config.auth.oauth_preset() != expected.auth.oauth_preset()
-            || (!allow_refresh
+            || (exact_binding
                 && (!config.enabled
                     || config.auth != expected.auth
-                    || config.kind != expected.kind))
+                    || config.kind != expected.kind
+                    || config.protocol != expected.protocol))
             || !oauth::endpoint_allowed(self, &config)
         {
             return Err(OAuthError::Input("Provider sign-in changed. Try again."));
@@ -644,24 +723,36 @@ impl ProviderStore {
         if preset == "claude" && !self.claude_oauth_allowed()? {
             return Err(OAuthError::Denied);
         }
-        let prior = match self.oauth_row(id)? {
-            Some((_, true)) => return Err(OAuthError::Expired),
-            Some((encrypted, false)) => self.decode_oauth_tokens(&encrypted)?,
-            None if !allow_refresh => return Err(OAuthError::Missing),
+        let (prior, sign_in) = match self.oauth_row(id)? {
+            Some((_, _, sign_in))
+                if admitted_sign_in.is_some_and(|admitted| admitted != sign_in) =>
+            {
+                return Err(OAuthError::State)
+            }
+            Some((_, true, _)) => return Err(OAuthError::Expired),
+            Some((encrypted, false, sign_in)) => {
+                (self.decode_oauth_tokens(&encrypted)?, Some(sign_in))
+            }
+            None if !allow_refresh || admitted_sign_in.is_some() => {
+                return Err(OAuthError::Missing)
+            }
             None => match &config.auth {
                 AuthSource::Antigravity { refresh_pair } => {
                     let pair = self.open_oauth_secret(refresh_pair)?;
-                    Tokens {
-                        access: String::new(),
-                        refresh: Some(pair.split('|').next().unwrap_or_default().into()),
-                        expires_at: Some(0),
-                    }
+                    (
+                        Tokens {
+                            access: String::new(),
+                            refresh: Some(pair.split('|').next().unwrap_or_default().into()),
+                            expires_at: Some(0),
+                        },
+                        None,
+                    )
                 }
                 _ => return Err(OAuthError::Input("Provider is signed out. Sign in again.")),
             },
         };
         if !prior.should_refresh() {
-            return Ok(prior);
+            return Ok((prior, sign_in.ok_or(OAuthError::State)?));
         }
         if !allow_refresh {
             return Err(OAuthError::Expired);
@@ -671,11 +762,12 @@ impl ProviderStore {
             .and_then(|registration| self.oauth_transport.refresh(spec, &registration, &prior));
         match refreshed {
             Ok(tokens) => {
-                self.write_oauth_row(id, &tokens, false)?;
-                Ok(tokens)
+                let sign_in =
+                    self.write_refreshed_oauth_row(id, &tokens, false, sign_in.as_deref())?;
+                Ok((tokens, sign_in))
             }
             Err(_) => {
-                self.write_oauth_row(id, &prior, true)?;
+                self.write_refreshed_oauth_row(id, &prior, true, sign_in.as_deref())?;
                 Err(OAuthError::Expired)
             }
         }
@@ -757,13 +849,13 @@ impl ProviderStore {
         Ok(())
     }
 
-    fn oauth_row(&self, id: &str) -> Result<Option<(String, bool)>, OAuthError> {
+    fn oauth_row(&self, id: &str) -> Result<Option<(String, bool, String)>, OAuthError> {
         self.lock()
             .map_err(|_| OAuthError::Storage)?
             .query_row(
-                "SELECT encrypted, expired FROM oauth_credentials WHERE provider_id=?1",
+                "SELECT encrypted, expired, sign_in FROM oauth_credentials WHERE provider_id=?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|_| OAuthError::Storage)
@@ -776,7 +868,7 @@ impl ProviderStore {
 
     pub(crate) fn oauth_tokens(&self, id: &str) -> Result<Option<Tokens>, OAuthError> {
         self.oauth_row(id)?
-            .map(|(row, _)| self.decode_oauth_tokens(&row))
+            .map(|(row, _, _)| self.decode_oauth_tokens(&row))
             .transpose()
     }
 
@@ -786,10 +878,42 @@ impl ProviderStore {
         serde_json::to_string(&encrypted).map_err(|_| OAuthError::Storage)
     }
 
-    fn write_oauth_row(&self, id: &str, tokens: &Tokens, expired: bool) -> Result<(), OAuthError> {
+    /// Refresh replaces the tokens, not the sign-in. A stale refresh must not
+    /// restore a sign-in that was removed or replaced during OAuth I/O.
+    fn write_refreshed_oauth_row(
+        &self,
+        id: &str,
+        tokens: &Tokens,
+        expired: bool,
+        sign_in: Option<&str>,
+    ) -> Result<String, OAuthError> {
         let encrypted = self.encrypt_tokens(tokens)?;
         let conn = self.lock().map_err(|_| OAuthError::Storage)?;
-        save_oauth_row(&conn, id, &encrypted, expired)
+        let fresh = Uuid::new_v4().to_string();
+        let (changed, sign_in) = match sign_in {
+            Some(sign_in) => (conn.execute(
+                "UPDATE oauth_credentials SET encrypted=?2, expired=?3 WHERE provider_id=?1 AND sign_in=?4",
+                params![id, encrypted, expired, sign_in],
+            ), sign_in),
+            None => (conn.execute(
+                "INSERT INTO oauth_credentials (provider_id, encrypted, expired, sign_in)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(provider_id) DO NOTHING",
+                params![id, encrypted, expired, fresh],
+            ), fresh.as_str()),
+        };
+        if changed.map_err(|_| OAuthError::Storage)? != 1 {
+            return Err(OAuthError::State);
+        }
+        Ok(sign_in.to_owned())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_oauth_fixture_token(&self, id: &str) {
+        let mut tokens = self.oauth_tokens(id).unwrap().unwrap();
+        tokens.expires_at = Some(0);
+        let sign_in = self.oauth_row(id).unwrap().unwrap().2;
+        self.write_refreshed_oauth_row(id, &tokens, false, Some(&sign_in))
+            .unwrap();
     }
 
     pub(crate) fn install_oauth_tokens(
@@ -861,9 +985,9 @@ fn save_oauth_row(
     expired: bool,
 ) -> Result<(), OAuthError> {
     conn.execute(
-        "INSERT INTO oauth_credentials (provider_id, encrypted, expired) VALUES (?1, ?2, ?3)
-         ON CONFLICT(provider_id) DO UPDATE SET encrypted=excluded.encrypted, expired=excluded.expired",
-        params![id, encrypted, expired],
+        "INSERT INTO oauth_credentials (provider_id, encrypted, expired, sign_in) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(provider_id) DO UPDATE SET encrypted=excluded.encrypted, expired=excluded.expired, sign_in=excluded.sign_in",
+        params![id, encrypted, expired, Uuid::new_v4().to_string()],
     ).map_err(|_| OAuthError::Storage)?;
     Ok(())
 }

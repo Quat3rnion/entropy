@@ -333,6 +333,66 @@ fn validate_recipe_schema_and_reject_widening() {
 }
 
 #[test]
+fn review_recipe_does_not_resend_after_offline() {
+    use harness::provider_config::{AuthSource, ProviderKind};
+    use std::time::Duration;
+    let f = Fixture::new();
+    f.write("example", RECIPE);
+    let server = Server::http("127.0.0.1:0").unwrap();
+    f.controller
+        .providers
+        .create(
+            "hosted",
+            ProviderKind::Hosted,
+            "fixture",
+            Some(&format!("http://{}", server.server_addr())),
+            AuthSource::None,
+        )
+        .unwrap();
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            f.call(
+                "POST",
+                &f.recipes("/example/run"),
+                json!({"parameters":{"item":"test"}}),
+            )
+        });
+        let mut first = server
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap()
+            .expect("first POST");
+        std::io::copy(first.as_reader(), &mut std::io::sink()).unwrap();
+        first
+            .respond(
+                Response::empty(503)
+                    .with_header(tiny_http::Header::from_bytes("Retry-After", "2").unwrap()),
+            )
+            .unwrap();
+        let mut settings = f.controller.board.project_settings(&f.project).unwrap();
+        settings.offline = true;
+        f.controller
+            .board
+            .set_project_settings(&f.project, &settings)
+            .unwrap();
+        let second = server.recv_timeout(Duration::from_secs(4)).unwrap();
+        let sent = second.is_some();
+        if let Some(second) = second {
+            second
+                .respond(Response::from_string(
+                    r#"{"choices":[{"message":{"content":"unexpected"}}]}"#,
+                ))
+                .unwrap();
+        }
+        let (status, result) = run.join().unwrap();
+        assert!(!sent, "recipe resent after Offline: {status} {result}");
+        assert!(
+            result.to_string().contains("policy changed"),
+            "{status} {result}"
+        );
+    });
+}
+
+#[test]
 fn sequence_and_parallel_branches_receive_outputs_and_join_before_the_next_step() {
     let f = Fixture::new();
     let requests = f.provider();

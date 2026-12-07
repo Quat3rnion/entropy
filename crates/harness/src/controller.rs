@@ -83,6 +83,8 @@ pub(crate) struct ChatSelection<'a> {
     pub provider_id: Option<&'a str>,
     pub model: Option<&'a str>,
     pub route_key: Option<&'a str>,
+    pub(crate) inline_queue_provider: Option<&'a str>,
+    pub(crate) inline_deferral: Option<&'a std::cell::Cell<Option<String>>>,
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -144,6 +146,10 @@ pub struct Controller {
     pub gate: Arc<crate::concurrency::ConcurrencyGate>,
     pub queue: Arc<crate::provider_queue::ProviderQueue>,
     pub(crate) queue_drain: std::sync::Mutex<()>,
+    /// Schedules whose current firing has started. The due sweep and the
+    /// queue drain share it, so a firing that waits to retry (and holds no
+    /// provider slot) is never started a second time.
+    pub(crate) schedule_firings: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub lsp: Arc<LspSettings>,
     pub registry: Arc<RegistryIndex>,
     pub forge: Arc<ForgeStore>,
@@ -166,6 +172,34 @@ fn event_recording() -> bool {
 impl Drop for Controller {
     fn drop(&mut self) {
         self.pricing.shutdown();
+    }
+}
+
+/// The right to run one schedule firing; released on drop.
+pub(crate) struct FiringClaim {
+    held: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    id: String,
+}
+
+impl FiringClaim {
+    fn take(
+        held: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        id: &str,
+    ) -> Option<Self> {
+        let mut set = held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.insert(id.to_string()).then(|| Self {
+            held: Arc::clone(held),
+            id: id.to_string(),
+        })
+    }
+}
+
+impl Drop for FiringClaim {
+    fn drop(&mut self) {
+        self.held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -387,6 +421,7 @@ impl Controller {
                     .map_err(|e| e.to_string())?,
             ),
             queue_drain: Default::default(),
+            schedule_firings: Default::default(),
             plugins: Arc::new(plugin_store),
             lsp: Arc::new(LspSettings::open(&dir.join("lsp.db")).map_err(|e| e.to_string())?),
             registry: Arc::new(RegistryIndex::open(
@@ -519,11 +554,59 @@ impl Controller {
     /// Execute one schedule now: ready and start a card, or send a raw
     /// prompt through orchestrator chat. The run is recorded even on failure.
     pub fn run_schedule(&self, id: &str) -> Result<ScheduleRun, String> {
+        self.run_schedule_in(id, None)
+    }
+
+    /// An inline drain cannot take the next item until this one returns.
+    pub(crate) fn run_schedule_in(
+        &self,
+        id: &str,
+        inline_queue_provider: Option<&str>,
+    ) -> Result<ScheduleRun, String> {
+        self.run_schedule_with(id, inline_queue_provider, false)
+    }
+
+    /// `only_if_due` is for the sweep, which works from an older snapshot:
+    /// the schedule is read again under the firing claim.
+    fn run_schedule_with(
+        &self,
+        id: &str,
+        inline_queue_provider: Option<&str>,
+        only_if_due: bool,
+    ) -> Result<ScheduleRun, String> {
         let schedule = self
             .schedules
             .get(id)?
             .ok_or_else(|| format!("no schedule {id}"))?;
         let now = chrono::Utc::now();
+        // Held until next_at moves, after the run is recorded.
+        let mut firing = None;
+        if matches!(
+            schedule.target,
+            ScheduleTarget::Card { .. } | ScheduleTarget::Prompt { .. }
+        ) {
+            // One firing at a time: the claim is held until this run is
+            // recorded, including any wait to retry that holds no slot.
+            let skip = |detail: &str| ScheduleRun {
+                schedule_id: id.to_string(),
+                target: format!("schedule:{id}"),
+                ok: false,
+                detail: detail.into(),
+                at: now,
+            };
+            let Some(claim) = FiringClaim::take(&self.schedule_firings, id) else {
+                return Ok(skip("deferred: this schedule is already running"));
+            };
+            if only_if_due
+                && !self
+                    .schedules
+                    .get(id)?
+                    .is_some_and(|current| current.enabled && current.next_at <= now)
+            {
+                return Ok(skip("skipped: this schedule is no longer due"));
+            }
+            firing = Some(claim);
+        }
         let (target, ok, detail) = match &schedule.target {
             ScheduleTarget::Goal { id } => return crate::goals::run(self, &schedule, id, false),
             ScheduleTarget::Recipe { .. } => return crate::recipes::fire(self, &schedule, false),
@@ -598,13 +681,26 @@ impl Controller {
                 // itself would fail fast too, but we distinguish "deferred"
                 // from "failed" so the notification reads honestly.
                 let label = format!("prompt:{}", text.chars().take(48).collect::<String>());
+                if inline_queue_provider.is_none()
+                    && self.queue.has_target("schedule", id).unwrap_or(false)
+                {
+                    return Ok(ScheduleRun {
+                        schedule_id: id.to_string(),
+                        target: label,
+                        ok: false,
+                        detail: "deferred: this schedule is already queued".into(),
+                        at: now,
+                    });
+                }
                 let provider = self
                     .profile_targets(&profile, None, None)
                     .map(|(provider, _)| provider);
                 // Probe the gate and release the probe at once: chat takes its
                 // own permit. Holding this one across chat() made a cap of 1
                 // refuse every scheduled prompt.
-                match provider {
+                match provider
+                    .filter(|provider| inline_queue_provider.is_none_or(|id| id == provider.id))
+                {
                     Some(provider) => match self.gate.try_acquire(&provider.id) {
                         Ok(probe) => drop(probe),
                         Err(busy) => {
@@ -625,17 +721,34 @@ impl Controller {
                     },
                     None => {}
                 }
+                let inline_deferral = std::cell::Cell::new(None);
                 let response = self.chat_with_kind(
                     &schedule.project_id,
                     None,
                     text,
-                    ChatSelection::default(),
+                    ChatSelection {
+                        inline_queue_provider,
+                        inline_deferral: inline_queue_provider.map(|_| &inline_deferral),
+                        ..Default::default()
+                    },
                     &[],
                     None,
                     UsageKind::Schedule,
                     Some(&profile.id),
                     None,
                 );
+                if let Some(provider) = inline_deferral.into_inner() {
+                    let queued =
+                        self.queue
+                            .enqueue(&provider, "schedule", id, &schedule.project_id)?;
+                    return Ok(ScheduleRun {
+                        schedule_id: id.into(),
+                        target: label,
+                        ok: false,
+                        detail: format!("deferred: the new provider has waiting work or no free slot; queued as {}", queued.id),
+                        at: now,
+                    });
+                }
                 let (ok, detail) = match response {
                     Ok(response) => match response.error {
                         Some(error) => (false, error),
@@ -647,6 +760,7 @@ impl Controller {
             }
         };
         self.schedules.mark_run(id, now)?;
+        drop(firing);
         let _ = self.notifications.append(
             crate::notifications::NotificationKind::Dispatched,
             if ok {
@@ -693,7 +807,7 @@ impl Controller {
                 ScheduleTarget::HostProbe { .. } => {
                     runs.push(crate::hosts::fire_probe(self, &schedule, true)?)
                 }
-                _ => runs.push(self.run_schedule(&schedule.id)?),
+                _ => runs.push(self.run_schedule_with(&schedule.id, None, true)?),
             }
         }
         Ok(runs)
@@ -711,7 +825,7 @@ impl Controller {
         session_id: Option<&str>,
         message_index: Option<i64>,
         provider: &ProviderConfig,
-        secret: Option<String>,
+        credential: crate::provider_config::AdmittedCredential,
         permit: Option<crate::concurrency::OwnedPermit>,
         remaining: Vec<ModelTarget>,
         system: &str,
@@ -729,6 +843,7 @@ impl Controller {
         agent: &crate::agents::AgentDefinition,
         editor: Option<&crate::editor_chat::Editor<'_>>,
         native_operator_turn: bool,
+        inline_queue_provider: Option<&str>,
     ) -> Result<ChatTurn, String> {
         // The operator chose "allow everything" for the orchestrator; seed
         // that once so a fresh controller is not silently tool-less. A saved
@@ -775,9 +890,9 @@ impl Controller {
         let schemas = crate::subagents::schemas(self, &run_context, editor, true, true)?;
 
         let (sender, receiver) = std::sync::mpsc::channel::<chat_model::ChatEvent>();
-        let adapter = crate::chat_tools::ProviderAdapter::new(
+        let adapter = crate::chat_tools::ProviderAdapter::new_admitted(
             provider.clone(),
-            secret,
+            credential,
             schemas,
             Some(sender.clone()),
         );
@@ -797,15 +912,23 @@ impl Controller {
             local_only: project_settings.local_only,
             offline: project_settings.offline,
         };
-        let mut adapter = adapter.with_failover(
-            permit,
-            crate::chat_tools::Failover {
-                providers: self.providers.clone(),
-                gate: self.gate.clone(),
-                local_only: policy.local_only || policy.offline,
-            },
-            remaining,
-        );
+        let mut adapter = adapter
+            .with_failover(
+                permit,
+                crate::chat_tools::Failover {
+                    providers: self.providers.clone(),
+                    gate: self.gate.clone(),
+                    queue: self.queue.clone(),
+                    local_only: policy.local_only || policy.offline,
+                },
+                remaining,
+            )
+            .with_inline_queue_provider(inline_queue_provider);
+        let board = self.board.clone();
+        let project = project_id.to_owned();
+        adapter = adapter.with_send_validation(move || {
+            crate::chat_tools::live_project_inference(&board, &project, &project_settings)
+        });
         if let Some(id) = session_id {
             adapter =
                 adapter.with_cancellation(crate::subagents::Cancellation::new(&self.sessions, id));
@@ -3135,13 +3258,27 @@ impl Controller {
                         "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. {memory_tip} skills you create need operator approval. Skills available: {}.\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.\n{CHAT_INTERACTIONS}\n{memory_context}{skill_context}",
                         skills.join(", ")
                     );
-                    match self.providers.resolve_secret(&provider.id) {
-                        Ok(secret) => {
+                    match self.providers.admit_model_credential(&provider, true) {
+                        Ok(credential) => {
                             // Interactive chat fails fast when the provider is
                             // at its concurrency limit rather than blocking
                             // the operator's request.
+                            let moved = selection
+                                .inline_queue_provider
+                                .is_some_and(|id| id != provider.id);
                             let permit = if first_task.is_some() {
                                 Ok(None)
+                            } else if moved {
+                                match self.queue.try_acquire_unqueued(&self.gate, &provider.id) {
+                                    Ok(Some(permit)) => Ok(Some(permit)),
+                                    Ok(None) | Err(crate::concurrency::GateError::Busy { .. }) => {
+                                        if let Some(deferred) = selection.inline_deferral {
+                                            deferred.set(Some(provider.id.clone()));
+                                        }
+                                        return Ok(response);
+                                    }
+                                    Err(err) => Err(err.to_string()),
+                                }
                             } else {
                                 self.gate
                                     .try_acquire_owned(&provider.id)
@@ -3176,7 +3313,7 @@ impl Controller {
                                 session_id,
                                 response.message_index,
                                 &provider,
-                                secret,
+                                credential,
                                 permit,
                                 remaining,
                                 &system,
@@ -3198,6 +3335,7 @@ impl Controller {
                                     && !response.actions.iter().any(|action| {
                                         matches!(action, OrchestratorAction::RunTool { .. })
                                     }),
+                                selection.inline_queue_provider,
                             );
                             match outcome {
                                 Ok(turn) => {

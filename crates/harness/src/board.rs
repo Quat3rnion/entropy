@@ -300,6 +300,7 @@ pub enum BlockKind {
     NeedsInput,
     Capability,
     Transient,
+    ProviderQuota,
     WaitingOnForge,
     WaitingOnModel,
     ForgeNeedsInput,
@@ -315,6 +316,7 @@ impl BlockKind {
             Self::NeedsInput => "needs_input",
             Self::Capability => "capability",
             Self::Transient => "transient",
+            Self::ProviderQuota => "provider_quota",
             Self::WaitingOnForge => "waiting_on_forge",
             Self::WaitingOnModel => "waiting_on_model",
             Self::ForgeNeedsInput => "forge_needs_input",
@@ -1566,7 +1568,9 @@ impl Board {
         let (to, event) = if block.count >= BLOCK_RECURRENCE_LIMIT
             && !matches!(
                 kind,
-                BlockKind::SpendingLimit | BlockKind::SpendingLimitWithEdits
+                BlockKind::SpendingLimit
+                    | BlockKind::SpendingLimitWithEdits
+                    | BlockKind::ProviderQuota
             ) {
             (CardStatus::Triage, "block.recurrence_triage")
         } else if kind == BlockKind::Dependency && Self::has_open_parent(conn, id)? {
@@ -2241,6 +2245,7 @@ impl Board {
                         "needs_input" => Ok(BlockKind::NeedsInput),
                         "capability" => Ok(BlockKind::Capability),
                         "transient" => Ok(BlockKind::Transient),
+                        "provider_quota" => Ok(BlockKind::ProviderQuota),
                         "waiting_on_forge" => Ok(BlockKind::WaitingOnForge),
                         "waiting_on_model" => Ok(BlockKind::WaitingOnModel),
                         "forge_needs_input" => Ok(BlockKind::ForgeNeedsInput),
@@ -2293,6 +2298,20 @@ impl Board {
             .map_err(|e| BoardError::Io(e.to_string()))
     }
 
+    pub(crate) fn has_active_block(
+        &self,
+        card_id: &str,
+        kind: BlockKind,
+    ) -> Result<bool, BoardError> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM blocks WHERE card_id=?1 AND kind=?2 AND active)",
+                params![card_id, kind.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(board_io)
+    }
+
     pub fn attempts(&self, card_id: &str) -> Result<Vec<Attempt>, BoardError> {
         let conn = self.lock()?;
         let mut stmt = conn
@@ -2328,6 +2347,23 @@ impl Board {
         candidate: Option<review::Candidate<'_>>,
         result: Option<&crate::delegation::Deliverable>,
     ) -> Result<CardStatus, BoardError> {
+        self.finish_card_run_in(
+            attempt_id,
+            detail,
+            failure.map(|reason| (BlockKind::Transient, reason)),
+            candidate,
+            result,
+        )
+    }
+
+    pub(crate) fn finish_card_run_in(
+        &self,
+        attempt_id: &str,
+        detail: &str,
+        failure: Option<(BlockKind, &str)>,
+        candidate: Option<review::Candidate<'_>>,
+        result: Option<&crate::delegation::Deliverable>,
+    ) -> Result<CardStatus, BoardError> {
         self.finish_run_with_projection(attempt_id, detail, failure, candidate, result, None)
     }
 
@@ -2338,14 +2374,21 @@ impl Board {
         reason: &str,
         session: Option<&str>,
     ) -> Result<CardStatus, BoardError> {
-        self.finish_run_with_projection(attempt_id, detail, Some(reason), None, None, Some(session))
+        self.finish_run_with_projection(
+            attempt_id,
+            detail,
+            Some((BlockKind::Transient, reason)),
+            None,
+            None,
+            Some(session),
+        )
     }
 
     fn finish_run_with_projection(
         &self,
         attempt_id: &str,
         detail: &str,
-        failure: Option<&str>,
+        failure: Option<(BlockKind, &str)>,
         candidate: Option<review::Candidate<'_>>,
         result: Option<&crate::delegation::Deliverable>,
         dispatch_failure: Option<Option<&str>>,
@@ -2354,7 +2397,7 @@ impl Board {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
-        if let Some(reason) = failure {
+        if let Some((_, reason)) = failure {
             if let Some(status) = best_of::finish_in(
                 &tx,
                 attempt_id,
@@ -2412,10 +2455,10 @@ impl Board {
             "attempt.run_outcome"
         };
         Self::event(&tx, &card.id, evidence_event, detail)?;
-        if let Some(reason) = failure {
+        if let Some((kind, reason)) = failure {
             Self::event(&tx, &card.id, "attempt.released", attempt_id)?;
             if !stopped {
-                card = Self::block_in(&tx, &card.id, BlockKind::Transient, reason)?;
+                card = Self::block_in(&tx, &card.id, kind, reason)?;
             }
         } else {
             if let Some(result) = result {

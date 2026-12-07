@@ -168,7 +168,10 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
         )
         .ok_or("No usable provider is configured for the goal's owner.")?;
     let permit = c.gate.try_acquire_owned(&provider.id).map_err(error)?;
-    let secret = c.providers.resolve_secret(&provider.id).map_err(error)?;
+    let credential = c
+        .providers
+        .admit_model_credential(&provider, true)
+        .map_err(error)?;
     let context = RunContext::heartbeat(
         RunIdentity::new(c.platform, project, &agent.name, Some(session), &agent.name),
         &c.permissions,
@@ -176,17 +179,27 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
     );
     let schemas =
         tool_call_policy::visible_tools(&context, vec![tool_schema()], None, false, false)?;
-    let adapter = ProviderAdapter::new(provider, secret, schemas, None)
+    let board = c.board.clone();
+    let schedules = c.schedules.clone();
+    let goal_id = goal.id.clone();
+    let revision = goal.revision;
+    let project_id = goal.project_id.clone();
+    let local_only = settings.local_only || settings.offline;
+    let adapter = ProviderAdapter::new_admitted(provider, credential, schemas, None)
         .with_failover(
             permit,
             Failover {
                 providers: c.providers.clone(),
                 gate: c.gate.clone(),
-                local_only: settings.local_only || settings.offline,
+                queue: c.queue.clone(),
+                local_only,
             },
             fallbacks,
         )
-        .without_transport_retries();
+        .with_send_validation(move || {
+            same_revision(&load(&schedules, &goal_id)?, revision)?;
+            crate::chat_tools::live_project_inference(&board, &project_id, &settings)
+        });
     let spend = RunSpend {
         controller: c,
         project,
@@ -282,12 +295,12 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
 }
 
 fn check_current(c: &Controller, start: &Goal) -> Result<(), String> {
-    same_revision(&load(&c.schedules, &start.id)?, start)
+    same_revision(&load(&c.schedules, &start.id)?, start.revision)
 }
 
-fn same_revision(current: &Goal, start: &Goal) -> Result<(), String> {
+fn same_revision(current: &Goal, revision: u64) -> Result<(), String> {
     current.ensure_active()?;
-    if current.revision != start.revision {
+    if current.revision != revision {
         return Err("The operator changed this goal; heartbeat stopped.".into());
     }
     Ok(())
@@ -359,7 +372,7 @@ fn apply(c: &Controller, start: &Goal, key: &str, action: Action) -> Result<Stri
     let mut conn = c.schedules.lock()?;
     let tx = conn.transaction().map_err(error)?;
     let mut goal = required(&tx, &start.id)?;
-    same_revision(&goal, start)?;
+    same_revision(&goal, start.revision)?;
     let result = match action {
         Action::Note { text: value } => {
             goal.notes.push(Note {

@@ -183,6 +183,22 @@ impl UsageStorage for SurrealStorage {
         })
     }
 
+    fn rearm_request(&self, id: &str, at: DateTime<Utc>) -> Result<(), String> {
+        self.0.transaction(|tx| {
+            let updated: Option<String> = tx.value(
+                "UPDATE ONLY type::record('entropy_usage', $id)
+                 SET at=$at, data.usage.recorded_at=$recorded_at, data.usage.sample.cost=$cost
+                 WHERE data.details.errors=1 AND data.usage.sample.cost=0
+                 RETURN VALUE data.usage.id",
+                json!({"id":id,"at":time(at),"recorded_at":at,"cost":null}),
+            )?;
+            if updated.is_none() {
+                return Err("usage ledger: retry intent is not settled as unsent".into());
+            }
+            Ok(())
+        })
+    }
+
     fn finish_tools(
         &self,
         attempt: &str,

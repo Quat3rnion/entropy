@@ -17,6 +17,12 @@ Add an inference provider before you assign a card that needs a model. Provider 
 
 If no relevant model list is available from either source, Entropy does not add the provider.
 
+## Set fallback models
+
+Add fallback models to a saved route when more than one provider or model can do the work. Entropy retries temporary rate limits and connection failures that occur before the request was sent. It tries a fallback immediately for billing, usage, quota, or credential errors. Only models that meet project policy and have a free provider slot can receive the request. Entropy does not try a fallback after a provider policy refusal or when a connection failure leaves the request outcome unknown.
+
+A direct model selection has no fallback. An autonomous implementation phase stays on its admitted model. If it reaches a usage or billing limit, read the provider and model in the card's block reason.
+
 ## Compare Codex usage with API pricing
 
 Usage and Statistics can show an **API-equivalent estimate** for measured requests through the Codex subscription. This is what the tokens would cost at standard OpenAI API rates. It is not a charge and does not count toward spending limits.
@@ -26,8 +32,8 @@ Entropy uses the current saved provider configuration and requires an exact mode
 ## Set a provider concurrency cap
 
 1. Open Control Center. Select Providers. Find the provider. Expected result: its Concurrency controls are visible.
-2. Enter a whole number from 0 to 10000 in `Maximum concurrent requests`. Select `Save cap`. Expected result: chat and scheduled prompts share this limit for the provider.
-3. Enter `0` to pause chat and scheduled prompts for this provider. At the cap, chat fails fast with `Model busy`; scheduled prompts wait in the queue. Automatic card runs do not use this cap.
+2. Enter a whole number from 0 to 10000 in `Maximum concurrent requests`. Select `Save cap`. Expected result: chat, scheduled prompts, and card runs share this limit for the provider.
+3. Enter `0` to pause new requests to this provider. At the cap, chat can report `Model busy`; scheduled prompts or card phases can wait in the queue.
 4. Leave the field empty. Select `Save cap` to remove the cap. You can also select `Clear cap`. Expected result: no concurrency limit remains.
 
 When the controller requires sign-in, use an Admin or Owner account to save or clear a cap.

@@ -658,6 +658,39 @@ pub(crate) fn is_capability_request(id: &str) -> bool {
 }
 
 impl RunSpend<'_> {
+    pub(crate) fn finish_without_charge(&self, id: &str) -> Result<(), AgentError> {
+        self.finish(
+            id,
+            &UsageSample {
+                cost: Some(0.0),
+                ..Default::default()
+            },
+            InferenceMeasurements {
+                requests: 1,
+                errors: 1,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The row was settled at zero when the connector proved no send. Check
+    /// current limits before making it pending again; no grant is reused.
+    pub(crate) fn resume_unsent_request(&self, id: &str) -> Result<(), AgentError> {
+        let c = self.controller;
+        let _guard = c
+            .spend_gate
+            .lock()
+            .map_err(error)
+            .map_err(AgentError::Tool)?;
+        if let Some(reason) = assess(c, self.project, self.card, Some(self.session), Utc::now())
+            .map_err(AgentError::Tool)?
+        {
+            return Err(AgentError::SpendingPaused(reason));
+        }
+        c.usage
+            .rearm_request(id, Utc::now())
+            .map_err(AgentError::Tool)
+    }
     /// Capabilities share the USD limits, but do not consume a model-call
     /// allowance. The stable key also fences duplicate or unknown effects:
     /// if the intent already exists, the insert fails before any dispatch.
@@ -787,5 +820,81 @@ impl RunSpend<'_> {
         self.controller
             .usage
             .finish_request_tools(self.attempt, session, self.details.phase, rows)
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn review_rearmed_intent_moves_into_the_current_spending_day() {
+        let dir = Controller::scratch("retry-spend-day");
+        check_rearmed_intent_day(&dir);
+    }
+
+    #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
+    #[test]
+    fn storage_rearmed_intent_moves_into_the_current_spending_day() {
+        let dir = Controller::scratch("retry-spend-day-surreal");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("storage.toml"), "backend = 'surreal-embedded'\n").unwrap();
+        check_rearmed_intent_day(&dir);
+    }
+
+    fn check_rearmed_intent_day(dir: &std::path::Path) {
+        let c = Controller::open_fixture(dir, 1).unwrap();
+        let project = c.board.create_project("retry usage").unwrap().id;
+        let spend = RunSpend {
+            controller: &c,
+            project: &project,
+            card: None,
+            session: "test",
+            attempt: "test",
+            agent: "test",
+            call_budget: None,
+            details: UsageDetails {
+                project_id: Some(project.clone()),
+                requests: 1,
+                errors: 1,
+                ..Default::default()
+            },
+        };
+        let now = Utc::now();
+        let id = "request-retry-midnight";
+        c.usage
+            .record_with_details(
+                &UsageRecord {
+                    id: id.into(),
+                    session_id: "test".into(),
+                    attempt_id: "test".into(),
+                    agent: "test".into(),
+                    model: "model".into(),
+                    sample: UsageSample {
+                        cost: Some(0.0),
+                        ..Default::default()
+                    },
+                    recorded_at: now - chrono::Duration::days(1),
+                },
+                &spend.details,
+            )
+            .unwrap();
+        spend.resume_unsent_request(id).unwrap();
+        let rows = c
+            .usage
+            .stats_records(
+                Some(&project),
+                None,
+                None,
+                None,
+                None,
+                Some(now),
+                Utc::now(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].usage.recorded_at >= now);
+        assert_eq!(rows[0].usage.sample.cost, None);
     }
 }

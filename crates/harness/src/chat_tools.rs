@@ -15,7 +15,7 @@ use crate::agent::{
     AgentError, InferenceRoute, ModelAdapter, ModelMessage, ModelResponse, ModelUsage, ToolCall,
 };
 use crate::chat_model::{
-    join_url, read_sse_lines, status_error, Accumulator, ChatEvent, ChatModelError,
+    classify_failure, join_url, read_sse_lines, Accumulator, ChatEvent, ChatModelError, FailureKind,
 };
 use crate::concurrency::{ConcurrencyGate, OwnedPermit};
 use crate::model_routing::ModelTarget;
@@ -132,19 +132,21 @@ fn is_event_stream(response: &reqwest::Response) -> bool {
         .is_some_and(|value| value.starts_with("text/event-stream"))
 }
 
-/// Providers can echo rejected request bodies. Do not return an upstream
-/// error body when the request included image bytes.
 fn request_status_error(
     io: &RequestIo<'_>,
-    response: reqwest::Response,
+    mut response: reqwest::Response,
     secret: Option<&str>,
-    messages: &[ModelMessage],
 ) -> ChatModelError {
     let status = response.status().as_u16();
-    if io.response_limit.is_some() {
-        // Autonomous inference never reads or propagates an error body.
-        return ChatModelError::Http(format!("HTTP {status}"));
-    }
+    let should_retry =
+        response
+            .headers()
+            .get("x-should-retry")
+            .and_then(|value| match value.to_str().ok()? {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            });
     let retry_after = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
@@ -160,30 +162,138 @@ fn request_status_error(
                         .map(|date| date.duration_since(SystemTime::now()).unwrap_or_default())
                 })
         });
-    let error = if messages
-        .iter()
-        .any(|message| matches!(message, ModelMessage::UserImages { .. }))
-    {
-        ChatModelError::Http(format!(
-            "HTTP {status}: provider rejected a request containing images"
-        ))
-    } else {
-        status_error(
-            status,
-            &io.run(|| response.text()).unwrap_or_default(),
-            secret,
+    // Errors may echo credentials or input. Inspect only a short prefix for
+    // classification, never include it in the resulting error.
+    let mut snippet = Vec::new();
+    if matches!(status, 400 | 402 | 403 | 429) || status >= 500 {
+        let _ = io.run_cancellable(|| async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while snippet.len() < ERROR_SNIPPET_BYTES {
+                    let Ok(Some(chunk)) = response.chunk().await else {
+                        break;
+                    };
+                    snippet.extend_from_slice(
+                        &chunk[..chunk.len().min(ERROR_SNIPPET_BYTES - snippet.len())],
+                    );
+                }
+            })
+            .await;
+            Ok(())
+        });
+    }
+    let message = format!("HTTP {status}");
+    let kind = classify_failure(Some(status), &redact_error(&snippet, secret));
+    // A gateway timeout or an explicit "do not retry" on a 5xx means the
+    // request may have run. A plain 500 stays transient (see classify_failure).
+    if status >= 500 && should_retry == Some(false) {
+        return ChatModelError::Unknown;
+    }
+    // The header forbids another request to this target. It does not hide
+    // what the rejection means: quota and credential errors keep their kind,
+    // so a fallback can take over or the card blocks with its real reason.
+    if should_retry == Some(false)
+        && matches!(
+            kind,
+            FailureKind::Transient | FailureKind::QuotaRateLimited(_) | FailureKind::Permanent
         )
+    {
+        return ChatModelError::RetryRefused {
+            status,
+            rejected_before_inference: matches!(kind, FailureKind::QuotaRateLimited(_))
+                || status == 401
+                || status == 402,
+        };
+    }
+    match kind {
+        FailureKind::Quota | FailureKind::QuotaRejected => ChatModelError::Quota {
+            partial: false,
+            rejected_before_inference: kind == FailureKind::QuotaRejected,
+        },
+        FailureKind::Auth => ChatModelError::Auth(status),
+        FailureKind::Unknown => ChatModelError::Unknown,
+        FailureKind::Policy => ChatModelError::Policy,
+        FailureKind::QuotaRateLimited(provider_delay) => ChatModelError::Transient {
+            message,
+            retry_after: retry_after.max(provider_delay),
+            rejected_before_inference: true,
+        },
+        FailureKind::Transient => ChatModelError::Transient {
+            message,
+            retry_after,
+            rejected_before_inference: status == 402,
+        },
+        FailureKind::Permanent if should_retry == Some(true) => ChatModelError::Transient {
+            message,
+            retry_after,
+            rejected_before_inference: false,
+        },
+        FailureKind::Permanent => ChatModelError::Http(message),
+    }
+}
+
+const ERROR_SNIPPET_BYTES: usize = 4096;
+pub(crate) const MAX_RETRIES: u32 = 4;
+
+fn redact_error(data: &[u8], secret: Option<&str>) -> String {
+    let text = String::from_utf8_lossy(&data[..data.len().min(ERROR_SNIPPET_BYTES)]);
+    let text = match secret.filter(|secret| !secret.is_empty()) {
+        Some(secret) => text.replace(secret, "[redacted]"),
+        None => text.into_owned(),
     };
+    crate::traces::TraceStore::redact(&text)
+}
+
+fn stream_failure(error: &Value, data: &str, secret: Option<&str>) -> ChatModelError {
+    let status = error["code"]
+        .as_u64()
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| (400..600).contains(code));
+    match classify_failure(status, &redact_error(data.as_bytes(), secret)) {
+        FailureKind::Quota | FailureKind::QuotaRejected => ChatModelError::Quota {
+            partial: true,
+            rejected_before_inference: false,
+        },
+        FailureKind::Policy => ChatModelError::Policy,
+        _ => ChatModelError::StreamIncomplete,
+    }
+}
+
+fn retry_delay(retry: u32, retry_after: Option<Duration>) -> Duration {
+    let base = 500 * (1 << retry);
+    let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) * base / (256 * 4);
+    let requested = retry_after.unwrap_or_default();
+    requested.max(Duration::from_millis(base + jitter))
+}
+
+fn transient_delay(error: &ChatModelError, retry: u32) -> Option<Duration> {
+    if retry >= MAX_RETRIES {
+        return None;
+    }
     match error {
-        ChatModelError::Http(message)
-            if matches!(status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504) =>
+        ChatModelError::NotSent => Some(retry_delay(retry, None)),
+        ChatModelError::Transient { retry_after, .. }
+            if retry_after.is_none_or(|delay| delay <= crate::chat_model::MAX_RETRY_AFTER) =>
         {
-            ChatModelError::Transient {
-                message,
-                retry_after,
-            }
+            Some(retry_delay(retry, *retry_after))
         }
-        other => other,
+        _ => None,
+    }
+}
+
+fn wait_for_retry(
+    delay: Duration,
+    cancellation: Option<&crate::subagents::Cancellation>,
+) -> Result<(), AgentError> {
+    let deadline = Instant::now() + delay;
+    loop {
+        if let Some(reason) = cancellation.and_then(|token| token.reason()) {
+            return Err(AgentError::Tool(reason.into()));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
     }
 }
 
@@ -210,6 +320,7 @@ impl<'a> RequestIo<'a> {
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(900))
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
     }
 
     fn build(
@@ -235,10 +346,17 @@ impl<'a> RequestIo<'a> {
         &self,
         request: impl FnOnce() -> F,
     ) -> Result<T, ChatModelError> {
+        self.run_cancellable(|| async { request().await.map_err(transport_error) })
+    }
+
+    fn run_cancellable<T, F: Future<Output = Result<T, ChatModelError>>>(
+        &self,
+        request: impl FnOnce() -> F,
+    ) -> Result<T, ChatModelError> {
         self.runtime.block_on(async {
             let request = request();
             let Some(token) = self.cancellation else {
-                return request.await.map_err(transport_error);
+                return request.await;
             };
             let mut request = std::pin::pin!(request);
             let mut wake = tokio::time::interval(Duration::from_millis(50));
@@ -248,10 +366,7 @@ impl<'a> RequestIo<'a> {
                 }
                 // Tick again even when the socket has no new data to wake us.
                 while wake.poll_tick(cx).is_ready() {}
-                request
-                    .as_mut()
-                    .poll(cx)
-                    .map(|result| result.map_err(transport_error))
+                request.as_mut().poll(cx)
             })
             .await
         })
@@ -283,7 +398,7 @@ impl<'a> RequestIo<'a> {
     fn sse(
         &self,
         response: reqwest::Response,
-        on_data: impl FnMut(Option<&str>, &str),
+        on_data: impl FnMut(Option<&str>, &str) -> Result<(), ChatModelError>,
     ) -> Result<bool, ChatModelError> {
         struct ResponseRead<'a, 'b> {
             io: &'a RequestIo<'b>,
@@ -325,12 +440,7 @@ impl<'a> RequestIo<'a> {
     }
 
     fn capture_partial(&self, sample: &UsageSample) {
-        if self
-            .cancellation
-            .is_some_and(|token| token.reason().is_some())
-        {
-            self.partial_usage.replace(Some(sample.clone()));
-        }
+        self.partial_usage.replace(Some(sample.clone()));
     }
 }
 
@@ -338,7 +448,15 @@ impl<'a> RequestIo<'a> {
 pub(crate) struct ModelOnlyTurn(RequestIo<'static>);
 
 #[derive(Debug)]
-pub(crate) struct ModelOnlyRequestError;
+pub(crate) enum ModelOnlyRequestError {
+    Unavailable,
+    NotSent,
+    RetryDenied,
+    SpendingPaused,
+    Accounting,
+    Rejected(ChatModelError),
+    Uncertain(Option<UsageSample>),
+}
 
 pub(crate) struct ModelOnlyReply {
     pub(crate) text: Option<String>,
@@ -405,24 +523,76 @@ impl ModelOnlyTurn {
         }
         RequestIo::build(None, client, Some(256 * 1024))
             .map(Self)
-            .map_err(|_| ModelOnlyRequestError)
+            .map_err(|_| ModelOnlyRequestError::Unavailable)
     }
 
     /// Return usage but no text for a reply containing unrequested tools or
     /// a non-text stop. Never expose the unrequested calls to the caller.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run(
         self,
         provider: &ProviderConfig,
         secret: Option<&str>,
         system: &str,
         data: String,
+        gate: &Arc<ConcurrencyGate>,
+        queue: &crate::provider_queue::ProviderQueue,
+        mut permit: OwnedPermit,
+        send_allowed: impl Fn(bool) -> bool,
+        settle_unsent: impl Fn() -> Result<(), AgentError>,
+        resume: impl Fn() -> Result<(), AgentError>,
     ) -> Result<ModelOnlyReply, ModelOnlyRequestError> {
         let messages = [
             ModelMessage::System(system.into()),
             ModelMessage::User(data),
         ];
-        let turn = converse_with(&self.0, provider, secret, &messages, &[], &mut |_| {})
-            .map_err(|_| ModelOnlyRequestError)?;
+        // This caller owns one durable request intent. Only a connector
+        // failure proves that this intent still has not sent a request.
+        let mut retries = 0;
+        let turn = loop {
+            // Admission and re-arm both wait on spending and the ledger.
+            // Do not send if the claim or target changed while they waited.
+            if !send_allowed(retries > 0) {
+                settle_unsent().map_err(|_| ModelOnlyRequestError::Accounting)?;
+                return Err(ModelOnlyRequestError::RetryDenied);
+            }
+            match converse_with(&self.0, provider, secret, &messages, &[], &mut |_| {}) {
+                Ok(turn) => break turn,
+                Err(error @ ChatModelError::NotSent) => {
+                    settle_unsent().map_err(|_| ModelOnlyRequestError::Accounting)?;
+                    let delay =
+                        transient_delay(&error, retries).ok_or(ModelOnlyRequestError::NotSent)?;
+                    drop(permit);
+                    std::thread::sleep(delay);
+                    permit = wait_provider_slot(gate, Some(queue), provider, || {
+                        send_allowed(true).then_some(()).ok_or_else(|| {
+                            AgentError::Tool("The request is no longer admitted.".into())
+                        })
+                    })
+                    .map_err(|_| ModelOnlyRequestError::RetryDenied)?;
+                    if !send_allowed(true) {
+                        return Err(ModelOnlyRequestError::RetryDenied);
+                    }
+                    resume().map_err(|error| match error {
+                        AgentError::SpendingPaused(_) => ModelOnlyRequestError::SpendingPaused,
+                        _ => ModelOnlyRequestError::Accounting,
+                    })?;
+                    retries += 1;
+                }
+                Err(error) if error.rejected_before_inference() => {
+                    settle_unsent().map_err(|_| ModelOnlyRequestError::Accounting)?;
+                    return Err(ModelOnlyRequestError::Rejected(error));
+                }
+                Err(_) => {
+                    let sample = self.0.partial_usage.take().map(|partial| {
+                        let mut sample = UsageSample::default();
+                        accumulate(&mut sample, &partial, provider.protocol, true);
+                        sample
+                    });
+                    return Err(ModelOnlyRequestError::Uncertain(sample));
+                }
+            }
+        };
         let text_only = !self.0.unexpected_output.get() && turn.tool_calls.is_empty();
         let mut sample = UsageSample::default();
         accumulate(&mut sample, &turn.sample, provider.protocol, true);
@@ -439,38 +609,362 @@ impl ModelOnlyTurn {
     }
 }
 
-fn transport_error(err: reqwest::Error) -> ChatModelError {
-    let retry = err.is_connect() || err.is_timeout();
-    let message = err.without_url().to_string();
-    if retry {
-        ChatModelError::Transient {
-            message,
-            retry_after: None,
+#[cfg(test)]
+pub(crate) mod provider_recovery_tests {
+    use super::*;
+
+    pub(crate) fn paused_listener() -> (tokio::net::TcpSocket, String) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = format!("http://{}", socket.local_addr().unwrap());
+        (socket, endpoint)
+    }
+
+    pub(crate) fn start_listener(socket: tokio::net::TcpSocket) -> tiny_http::Server {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime.block_on(async { socket.listen(16).unwrap().into_std().unwrap() });
+        listener.set_nonblocking(false).unwrap();
+        tiny_http::Server::from_listener(listener, None).unwrap()
+    }
+
+    #[test]
+    fn provider_recovery_stops_first_request_if_provider_was_disabled_after_admission() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let providers = Arc::new(ProviderStore::open_in_memory().unwrap());
+        let mut provider = providers
+            .create(
+                "fixture",
+                ProviderKind::Local,
+                "model",
+                Some(&endpoint),
+                crate::provider_config::AuthSource::None,
+            )
+            .unwrap();
+        let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
+        let permit = gate.try_acquire_owned(&provider.id).unwrap();
+        let adapter = ProviderAdapter::new(provider.clone(), None, vec![], None).with_fixed_target(
+            permit,
+            providers.clone(),
+            gate.clone(),
+            Arc::new(crate::provider_queue::ProviderQueue::open_in_memory().unwrap()),
+            true,
+        );
+        provider.enabled = false;
+        providers.upsert(&provider).unwrap();
+
+        let (result, received) = std::thread::scope(|scope| {
+            let request = scope.spawn(|| adapter.infer(&[ModelMessage::User("hello".into())]));
+            let received = server
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .map(|mut req| {
+                    std::io::copy(req.as_reader(), &mut std::io::sink()).unwrap();
+                    req.respond(tiny_http::Response::from_string(
+                        r#"{"choices":[{"message":{"content":"sent"}}]}"#,
+                    ))
+                    .unwrap();
+                })
+                .is_some();
+            (request.join().unwrap(), received)
+        });
+        assert!(
+            !received,
+            "sent a request after the admitted provider was disabled"
+        );
+        assert!(
+            matches!(result, Err(AgentError::Tool(error)) if error.contains("changed or was disabled"))
+        );
+        assert_eq!(gate.status(&provider.id).unwrap().in_flight, 0);
+    }
+
+    #[test]
+    fn provider_recovery_oauth_refresh_keeps_the_admitted_sign_in_between_tool_turns() {
+        for fixed in [false, true] {
+            for same_sign_in in [true, false] {
+                same_oauth_sign_in_fixture(fixed, same_sign_in);
+            }
         }
+    }
+
+    fn same_oauth_sign_in_fixture(fixed: bool, same_sign_in: bool) {
+        use crate::provider_config::AuthSource;
+        use tiny_http::Response;
+        let c = crate::controller::Controller::open_fixture(
+            &crate::controller::Controller::scratch("provider-recovery-oauth"),
+            1,
+        )
+        .unwrap();
+        let providers = &c.providers;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        crate::provider_oauth::use_mock(providers, &endpoint);
+        let auth = AuthSource::OAuth {
+            preset: "qwen_code".into(),
+            context: None,
+        };
+        let provider = providers
+            .create(
+                "fixture",
+                ProviderKind::Hosted,
+                "model",
+                Some(&endpoint),
+                auth.clone(),
+            )
+            .unwrap();
+        let initial = crate::provider_oauth::Tokens {
+            access: "first-access".into(),
+            refresh: Some("first-refresh".into()),
+            expires_at: None,
+        };
+        providers
+            .install_oauth_tokens(&provider, &endpoint, auth.clone(), &initial)
+            .unwrap();
+        let permit = c.gate.try_acquire_owned(&provider.id).unwrap();
+        let credential = providers.admit_model_credential(&provider, !fixed).unwrap();
+        let adapter = ProviderAdapter::new_admitted(provider.clone(), credential, vec![], None);
+        let adapter = if fixed {
+            adapter.with_fixed_target(
+                permit,
+                providers.clone(),
+                c.gate.clone(),
+                c.queue.clone(),
+                true,
+            )
+        } else {
+            adapter.with_failover(
+                permit,
+                Failover {
+                    providers: providers.clone(),
+                    gate: c.gate.clone(),
+                    queue: c.queue.clone(),
+                    local_only: false,
+                },
+                Vec::new(),
+            )
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| adapter.infer(&[ModelMessage::User("hello".into())]));
+            let mut request = server
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+            assert_eq!(request.url(), "/chat/completions");
+            assert!(request.headers().iter().any(
+                |h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer first-access"
+            ));
+            request.respond(Response::from_string(
+                r#"{"choices":[{"message":{"tool_calls":[{"id":"call","type":"function","function":{"name":"glob","arguments":"{}"}}]}}]}"#,
+            )).unwrap();
+            assert!(matches!(
+                first.join().unwrap(),
+                Ok(ModelResponse::ToolCalls(_))
+            ));
+
+            if same_sign_in {
+                providers.expire_oauth_fixture_token(&provider.id);
+            } else {
+                providers.clear_oauth_tokens(&provider.id).unwrap();
+                // Even an identical access token must not re-admit a new sign-in.
+                providers
+                    .install_oauth_tokens(&provider, &endpoint, auth, &initial)
+                    .unwrap();
+            }
+            let second = scope.spawn(|| {
+                adapter.infer(&[ModelMessage::ToolResult {
+                    id: "call".into(),
+                    output: "result".into(),
+                }])
+            });
+            let mut paths = Vec::new();
+            while let Some(mut request) = server.recv_timeout(Duration::from_secs(3)).unwrap() {
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                paths.push(request.url().to_string());
+                let reply = if request.url() == "/api/oauth/token" {
+                    assert!(body.contains("refresh_token=first-refresh"));
+                    r#"{"access_token":"renewed-access","refresh_token":"rotated-refresh","expires_in":3600}"#
+                } else {
+                    if same_sign_in {
+                        assert!(request
+                            .headers()
+                            .iter()
+                            .any(|h| h.field.equiv("Authorization")
+                                && h.value.as_str() == "Bearer renewed-access"));
+                    }
+                    r#"{"choices":[{"message":{"content":"done"}}]}"#
+                };
+                request.respond(Response::from_string(reply)).unwrap();
+                if paths.last().is_some_and(|path| path == "/chat/completions") {
+                    break;
+                }
+            }
+            let result = second.join().unwrap();
+            if same_sign_in {
+                assert_eq!(paths, ["/api/oauth/token", "/chat/completions"]);
+                assert!(matches!(result, Ok(ModelResponse::Text(text)) if text == "done"));
+            } else {
+                assert!(paths.is_empty(), "{paths:?}");
+                assert!(
+                    matches!(result, Err(AgentError::Tool(message)) if message.contains("credential changed"))
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn provider_recovery_honors_retry_after_or_skips_retry() {
+        for (seconds, expected) in [(39, Some(39)), (60, Some(60)), (121, None)] {
+            let error = ChatModelError::Transient {
+                message: "fixture throttle".into(),
+                retry_after: Some(Duration::from_secs(seconds)),
+                rejected_before_inference: true,
+            };
+            assert_eq!(
+                transient_delay(&error, 0),
+                expected.map(Duration::from_secs)
+            );
+        }
+        for retry in 0..MAX_RETRIES {
+            let base = Duration::from_millis(500 << retry);
+            assert!((base..=base * 5 / 4).contains(&retry_delay(retry, None)));
+        }
+        assert!(transient_delay(&ChatModelError::NotSent, MAX_RETRIES).is_none());
+    }
+
+    #[test]
+    fn stop_interrupts_retry_backoff() {
+        let sessions = crate::sessions::SessionRegistry::open_in_memory().unwrap();
+        let session = sessions.create("test", "project", "Retry").unwrap();
+        let token = crate::subagents::Cancellation::new(&sessions, &session.id);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                sessions.stop(&session.id, None).unwrap();
+            });
+            let start = Instant::now();
+            assert_eq!(
+                wait_for_retry(Duration::from_secs(30), Some(&token)),
+                Err(AgentError::Tool("session stopped".into()))
+            );
+            assert!(start.elapsed() < Duration::from_secs(5));
+        });
+    }
+
+    #[test]
+    fn model_only_turn_retries_a_refused_connection_before_its_only_request() {
+        // Reserve this port without listening. The first connect must fail
+        // until the fixture starts listening on the same socket.
+        let (socket, endpoint) = paused_listener();
+        let provider = ProviderStore::open_in_memory()
+            .unwrap()
+            .create(
+                "fixture",
+                ProviderKind::Local,
+                "model",
+                Some(&endpoint),
+                crate::provider_config::AuthSource::None,
+            )
+            .unwrap();
+        let turn = ModelOnlyTurn::new(true).unwrap();
+        let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
+        let permit = gate.try_acquire_owned(&provider.id).unwrap();
+        std::thread::scope(|scope| {
+            let listener = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                let server = start_listener(socket);
+                let request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                let reply =
+                    r#"{"choices":[{"message":{"content":"ready"},"finish_reason":"stop"}]}"#;
+                request
+                    .respond(tiny_http::Response::from_string(reply))
+                    .unwrap();
+                assert!(server.try_recv().unwrap().is_none());
+            });
+            let reply = turn
+                .run(
+                    &provider,
+                    None,
+                    "system",
+                    "data".into(),
+                    &gate,
+                    &crate::provider_queue::ProviderQueue::open_in_memory().unwrap(),
+                    permit,
+                    |_| true,
+                    || Ok(()),
+                    || Ok(()),
+                )
+                .unwrap();
+            assert_eq!(reply.text.as_deref(), Some("ready"));
+            listener.join().unwrap();
+        });
+    }
+}
+
+pub(crate) fn transport_error(err: reqwest::Error) -> ChatModelError {
+    if err.is_connect() || err.is_dns() {
+        ChatModelError::NotSent
+    } else if err.is_timeout() || err.is_request() || err.is_body() {
+        // Reqwest's request errors also include a peer that consumed the
+        // POST and closed before headers. We cannot prove it did not run.
+        ChatModelError::Unknown
     } else {
-        ChatModelError::Http(message)
+        ChatModelError::Http("could not send or read the provider request".into())
     }
 }
 
 fn check_stream(
     end: Result<bool, ChatModelError>,
     protocol_end: bool,
-    has_content: bool,
 ) -> Result<(), ChatModelError> {
-    if matches!(end, Ok(true)) || (protocol_end && matches!(end, Ok(false))) {
-        return Ok(());
+    match end {
+        Ok(done) if done || protocol_end => Ok(()),
+        // Explicit post-acceptance quota and policy errors remain actionable,
+        // but cannot authorize another request.
+        Err(error @ (ChatModelError::Quota { .. } | ChatModelError::Policy)) => Err(error),
+        _ => Err(ChatModelError::StreamIncomplete),
     }
-    let mut message = "provider stream ended before a completion marker".to_string();
-    if let Err(error) = end {
-        message.push_str(&format!(" ({error})"));
-    }
-    if has_content {
-        Err(ChatModelError::Decode(message))
-    } else {
-        Err(ChatModelError::Transient {
-            message,
-            retry_after: None,
-        })
+}
+
+fn wait_provider_slot(
+    gate: &Arc<ConcurrencyGate>,
+    queue: Option<&crate::provider_queue::ProviderQueue>,
+    provider: &ProviderConfig,
+    check: impl Fn() -> Result<(), AgentError>,
+) -> Result<OwnedPermit, AgentError> {
+    use crate::concurrency::GateError;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        check()?;
+        match queue.map_or_else(
+            || gate.try_acquire_owned(&provider.id).map(Some),
+            |queue| queue.try_acquire_unqueued(gate, &provider.id),
+        ) {
+            Ok(Some(permit)) => return Ok(permit),
+            Err(GateError::Busy { max: 0, .. }) => {
+                return Err(AgentError::Tool(format!(
+                    "Provider {} is paused.",
+                    provider.name
+                )));
+            }
+            Ok(None) | Err(GateError::Busy { .. }) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                return Err(AgentError::Tool(format!(
+                    "Waiting for the {} provider queue timed out.",
+                    provider.name
+                )))
+            }
+            Err(error) => return Err(AgentError::Tool(error.to_string())),
+        }
     }
 }
 
@@ -482,14 +976,8 @@ pub fn converse(
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Turn, ChatModelError> {
-    converse_with(
-        &RequestIo::new(None)?,
-        provider,
-        secret,
-        messages,
-        tools,
-        sink,
-    )
+    let io = RequestIo::new(None)?;
+    converse_with(&io, provider, secret, messages, tools, sink)
 }
 
 fn converse_with(
@@ -633,7 +1121,7 @@ fn openai(
     }
     let response = io.run(|| request.json(&body).send())?;
     if !response.status().is_success() {
-        return Err(request_status_error(io, response, secret, messages));
+        return Err(request_status_error(io, response, secret));
     }
     let first = FirstToken::new(started, &response);
     let mut observe = |event| {
@@ -668,18 +1156,23 @@ fn openai(
         }
     };
     if first.streaming {
-        let mut stream_error = false;
         let mut complete = false;
         let end = io.sse(response, |event, data| {
             let Ok(chunk) = serde_json::from_str::<Value>(data) else {
                 io.reject_output_if(true);
-                return;
+                return Ok(());
             };
-            if event == Some("error") || chunk["error"].is_object() {
-                stream_error = true;
-                return;
-            }
             let choice = &chunk["choices"][0];
+            usage(&chunk["usage"], &mut sample);
+            if event == Some("error") || chunk["error"].is_object() {
+                return Err(stream_failure(&chunk["error"], data, secret));
+            }
+            if choice["error"].is_object() {
+                return Err(stream_failure(&choice["error"], data, secret));
+            }
+            if choice["finish_reason"] == "error" {
+                return Err(ChatModelError::StreamIncomplete);
+            }
             io.reject_output_if(
                 choice["finish_reason"]
                     .as_str()
@@ -720,20 +1213,23 @@ fn openai(
                     entry.2.push_str(arguments);
                 }
             }
-            usage(&chunk["usage"], &mut sample);
+            Ok(())
         });
         io.capture_partial(&sample);
-        if stream_error {
-            return Err(ChatModelError::Http(
-                "provider returned an error in the stream".into(),
-            ));
-        }
-        check_stream(end, complete, first.elapsed.get().is_some())?;
+        check_stream(end, complete)?;
     } else {
         let raw = io.text(response)?;
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
         let choice = &parsed["choices"][0];
+        usage(&parsed["usage"], &mut sample);
+        if let Some(error) = [&parsed["error"], &choice["error"]]
+            .into_iter()
+            .find(|error| error.is_object())
+        {
+            io.capture_partial(&sample);
+            return Err(stream_failure(error, &raw, secret));
+        }
         let message = &choice["message"];
         io.reject_output_if(
             openai_non_text(message)
@@ -768,7 +1264,6 @@ fn openai(
                 ),
             );
         }
-        usage(&parsed["usage"], &mut sample);
     }
     sample.latency_ms = (started.elapsed().as_millis() as u64).max(1);
     let completion = acc.finish(sample);
@@ -859,9 +1354,11 @@ fn codex(
     }
     let response = io.run(|| request.json(&body).send())?;
     if !response.status().is_success() {
-        return Err(request_status_error(io, response, secret, messages));
+        return Err(request_status_error(io, response, secret));
     }
-    let first = FirstToken::new(start, &response);
+    let mut first = FirstToken::new(start, &response);
+    // Codex is decoded as SSE even if the server omits Content-Type.
+    first.streaming = true;
     let mut observe = |event| {
         first.observe(&event);
         sink(event);
@@ -871,11 +1368,10 @@ fn codex(
     let mut sample = UsageSample::default();
     let mut reported = ReportedUsage::default();
     let mut complete = false;
-    let mut failed = false;
     let end = io.sse(response, |_, data| {
         let Ok(event) = serde_json::from_str::<Value>(data) else {
             io.reject_output_if(true);
-            return;
+            return Ok(());
         };
         match event["type"].as_str() {
             Some("response.output_text.delta") => {
@@ -920,17 +1416,16 @@ fn codex(
                 complete = true;
             }
             Some("response.refusal.delta" | "response.refusal.done") => io.reject_output_if(true),
-            Some("response.failed" | "response.incomplete" | "error") => failed = true,
+            Some("response.failed" | "response.incomplete" | "error") => {
+                let detail = event.get("error").unwrap_or(&event["response"]["error"]);
+                return Err(stream_failure(detail, data, secret));
+            }
             _ => {}
         }
+        Ok(())
     });
     io.capture_partial(&sample);
-    if failed {
-        return Err(ChatModelError::Http(
-            "Codex returned an error in the stream.".into(),
-        ));
-    }
-    check_stream(end, complete, first.elapsed.get().is_some())?;
+    check_stream(end, complete)?;
     io.reject_output_if(!complete);
     sample.latency_ms = start.elapsed().as_millis().max(1) as u64;
     let completion = acc.finish(sample);
@@ -1026,7 +1521,7 @@ fn anthropic(
     }
     let response = io.run(|| request.json(&body).send())?;
     if !response.status().is_success() {
-        return Err(request_status_error(io, response, secret, messages));
+        return Err(request_status_error(io, response, secret));
     }
     let first = FirstToken::new(started, &response);
     let mut observe = |event| {
@@ -1039,17 +1534,15 @@ fn anthropic(
     let mut reported = ReportedUsage::default();
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
     if first.streaming {
-        let mut stream_error = false;
         let mut complete = false;
         let end = io.sse(response, |name, data| {
             let Ok(event) = serde_json::from_str::<Value>(data) else {
                 io.reject_output_if(true);
-                return;
+                return Ok(());
             };
             let index = event["index"].as_u64().unwrap_or(0);
             if name == Some("error") || event["type"] == "error" {
-                stream_error = true;
-                return;
+                return Err(stream_failure(&event["error"], data, secret));
             }
             match event["type"].as_str() {
                 Some("message_stop") => complete = true,
@@ -1125,14 +1618,10 @@ fn anthropic(
                 }
                 _ => {}
             }
+            Ok(())
         });
         io.capture_partial(&sample);
-        if stream_error {
-            return Err(ChatModelError::Http(
-                "provider returned an error in the stream".into(),
-            ));
-        }
-        check_stream(end, complete, first.elapsed.get().is_some())?;
+        check_stream(end, complete)?;
     } else {
         let raw = io.text(response)?;
         let parsed: Value =
@@ -1292,7 +1781,7 @@ fn gemini(
     }
     let response = io.run(|| request.json(&body).send())?;
     if !response.status().is_success() {
-        return Err(request_status_error(io, response, secret, messages));
+        return Err(request_status_error(io, response, secret));
     }
     let raw = io.text(response)?;
     let parsed: Value =
@@ -1419,21 +1908,22 @@ pub struct ProviderAdapter {
     active: Mutex<ActiveTarget>,
     fallback: Option<Failover>,
     fixed_target: Option<FixedTarget>,
+    inline_drain: bool,
+    validate_send: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     tools: Vec<Value>,
     events: Option<Mutex<mpsc::Sender<ChatEvent>>>,
     observer: Option<Arc<dyn Fn(ChatEvent) + Send + Sync>>,
     record: Arc<Mutex<AdapterRecord>>,
     context_sink: Option<ContextSink>,
     cancellation: Option<crate::subagents::Cancellation>,
-    admitted_provider_store: Option<Arc<ProviderStore>>,
-    transport_retries: bool,
     partial: Mutex<String>,
 }
 
 struct ActiveTarget {
     provider: ProviderConfig,
-    secret: Option<String>,
+    credential: crate::provider_config::AdmittedCredential,
     permit: Option<OwnedPermit>,
+    inline_queue_head: Option<String>,
     remaining: VecDeque<ModelTarget>,
     usage: Vec<ModelUsage>,
 }
@@ -1441,12 +1931,31 @@ struct ActiveTarget {
 pub(crate) struct Failover {
     pub providers: Arc<ProviderStore>,
     pub gate: Arc<ConcurrencyGate>,
+    pub queue: Arc<crate::provider_queue::ProviderQueue>,
     pub local_only: bool,
 }
 
 struct FixedTarget {
+    providers: Arc<ProviderStore>,
     gate: Arc<ConcurrencyGate>,
+    queue: Arc<crate::provider_queue::ProviderQueue>,
     no_proxy: bool,
+}
+
+pub(crate) fn live_project_inference(
+    board: &crate::board::Board,
+    project: &str,
+    expected: &crate::sandbox::ProjectSettings,
+) -> Result<(), String> {
+    let live = board
+        .project_settings(project)
+        .map_err(|error| error.to_string())?;
+    if (live.offline, live.local_only, live.plan_mode)
+        != (expected.offline, expected.local_only, expected.plan_mode)
+    {
+        return Err("Project inference policy changed; the request was not sent.".into());
+    }
+    Ok(())
 }
 
 fn label(provider: &ProviderConfig) -> String {
@@ -1493,6 +2002,20 @@ impl ProviderAdapter {
         tools: Vec<Value>,
         events: Option<mpsc::Sender<ChatEvent>>,
     ) -> Self {
+        Self::new_admitted(
+            provider,
+            crate::provider_config::AdmittedCredential::static_access(secret),
+            tools,
+            events,
+        )
+    }
+
+    pub(crate) fn new_admitted(
+        provider: ProviderConfig,
+        credential: crate::provider_config::AdmittedCredential,
+        tools: Vec<Value>,
+        events: Option<mpsc::Sender<ChatEvent>>,
+    ) -> Self {
         let initial_route = Self::route_for(&provider);
         let usage = vec![empty_usage(&provider)];
         let model = label(&provider);
@@ -1500,13 +2023,16 @@ impl ProviderAdapter {
             initial_route,
             active: Mutex::new(ActiveTarget {
                 provider,
-                secret,
+                credential,
                 permit: None,
+                inline_queue_head: None,
                 remaining: VecDeque::new(),
                 usage,
             }),
             fallback: None,
             fixed_target: None,
+            inline_drain: false,
+            validate_send: None,
             tools,
             events: events.map(Mutex::new),
             record: Arc::new(Mutex::new(AdapterRecord {
@@ -1515,8 +2041,6 @@ impl ProviderAdapter {
             })),
             context_sink: None,
             cancellation: None,
-            admitted_provider_store: None,
-            transport_retries: true,
             partial: Mutex::new(String::new()),
             observer: None,
         }
@@ -1540,26 +2064,48 @@ impl ProviderAdapter {
         self
     }
 
-    pub(crate) fn with_admitted_provider_check(mut self, providers: Arc<ProviderStore>) -> Self {
-        self.admitted_provider_store = Some(providers);
+    pub(crate) fn with_inline_queue_provider(mut self, provider: Option<&str>) -> Self {
+        self.inline_drain = provider.is_some();
+        if let Some(provider) = provider {
+            let active = self.active.get_mut().expect("new adapter");
+            active.inline_queue_head = Some(if active.permit.is_some() {
+                active.provider.id.clone()
+            } else {
+                provider.to_owned()
+            });
+        }
+        self
+    }
+
+    pub(crate) fn with_send_validation(
+        mut self,
+        validate: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.validate_send = Some(Arc::new(validate));
         self
     }
 
     /// Keep the admitted target and credential for this automatic worker phase.
     /// Reacquire the same provider after a tool yields its slot; do not reload
-    /// credentials, retry transport, or switch to a mutable alternate target.
+    /// credentials or switch to a mutable alternate target.
     pub(crate) fn with_fixed_target(
         mut self,
         permit: OwnedPermit,
+        providers: Arc<ProviderStore>,
         gate: Arc<ConcurrencyGate>,
+        queue: Arc<crate::provider_queue::ProviderQueue>,
         no_proxy: bool,
     ) -> Self {
         let active = self.active.get_mut().expect("new adapter");
         active.remaining.clear();
         active.permit = Some(permit);
         self.fallback = None;
-        self.fixed_target = Some(FixedTarget { gate, no_proxy });
-        self.transport_retries = false;
+        self.fixed_target = Some(FixedTarget {
+            providers,
+            gate,
+            queue,
+            no_proxy,
+        });
         self
     }
 
@@ -1573,13 +2119,6 @@ impl ProviderAdapter {
 
     pub(crate) fn with_observer(mut self, observer: Arc<dyn Fn(ChatEvent) + Send + Sync>) -> Self {
         self.observer = Some(observer);
-        self
-    }
-
-    pub(crate) fn without_transport_retries(mut self) -> Self {
-        // One actual request per budgeted model call. Retrying a child
-        // requires a new, budget-checked card attempt.
-        self.transport_retries = false;
         self
     }
 
@@ -1638,6 +2177,10 @@ impl ModelAdapter for ProviderAdapter {
         if let Ok(mut active) = self.active.lock() {
             drop(active.permit.take());
         }
+    }
+
+    fn inline_queue_head(&self) -> Option<String> {
+        self.active.lock().ok()?.inline_queue_head.clone()
     }
 
     fn accepts_images(&self) -> bool {
@@ -1726,26 +2269,25 @@ impl ModelAdapter for ProviderAdapter {
             .as_ref()
             .map(|fixed| &fixed.gate)
             .or_else(|| self.fallback.as_ref().map(|failover| &failover.gate));
-        if let Some(gate) = gate.filter(|_| active.permit.is_none()) {
-            let deadline = Instant::now() + Duration::from_secs(45);
-            loop {
-                self.check_cancelled()?;
-                let wait = deadline.saturating_duration_since(Instant::now());
-                match gate.acquire_owned(&active.provider.id, wait.min(Duration::from_millis(100)))
-                {
-                    Ok(permit) => {
-                        active.permit = Some(permit);
-                        break;
-                    }
-                    Err(crate::concurrency::GateError::Busy { .. }) if !wait.is_zero() => continue,
-                    Err(err) => return Err(AgentError::Tool(err.to_string())),
-                }
-            }
-        }
+        let providers = self
+            .fixed_target
+            .as_ref()
+            .map(|fixed| &fixed.providers)
+            .or_else(|| self.fallback.as_ref().map(|failover| &failover.providers));
+        let queue = self
+            .fixed_target
+            .as_ref()
+            .map(|fixed| fixed.queue.as_ref())
+            .or_else(|| {
+                self.fallback
+                    .as_ref()
+                    .map(|failover| failover.queue.as_ref())
+            });
         let mut retries = 0;
+        let mut retry_budget = crate::chat_model::MAX_RETRY_AFTER;
         let io = match &self.fixed_target {
             Some(fixed) => {
-                let mut client = RequestIo::provider_client().retry(reqwest::retry::never());
+                let mut client = RequestIo::provider_client();
                 if fixed.no_proxy {
                     client = client.no_proxy();
                 }
@@ -1755,37 +2297,51 @@ impl ModelAdapter for ProviderAdapter {
         }
         .map_err(|err| AgentError::Tool(err.to_string()))?;
         let turn = loop {
-            self.check_cancelled()?;
-            if active.provider.auth.oauth_preset().is_some() {
-                if let Some(failover) = &self.fallback {
-                    active.secret = Some(
-                        failover
-                            .providers
-                            .oauth_access(&active.provider)
-                            .map_err(|err| AgentError::Tool(err.to_string()))?,
-                    );
+            let check_retry = || {
+                self.check_cancelled()?;
+                if let Some(validate) = &self.validate_send {
+                    validate().map_err(AgentError::Tool)?;
+                }
+                Ok(())
+            };
+            if let Some(gate) = gate.filter(|_| active.permit.is_none()) {
+                // This drained item has already claimed the head. Work
+                // behind it cannot advance while an inline drain runs it.
+                let queue = queue
+                    .filter(|_| active.inline_queue_head.as_deref() != Some(&active.provider.id));
+                active.permit = Some(wait_provider_slot(
+                    gate,
+                    queue,
+                    &active.provider,
+                    check_retry,
+                )?);
+                if self.inline_drain {
+                    active.inline_queue_head = Some(active.provider.id.clone());
                 }
             }
             let request_id = spending.map(|s| s.begin(&active.provider)).transpose()?;
-            if let Some(providers) = &self.admitted_provider_store {
-                if let Err(error) = providers.check_admitted_provider(&active.provider) {
-                    if let Some((spending, id)) = spending.zip(request_id.as_deref()) {
-                        spending.finish(
-                            id,
-                            &UsageSample {
-                                cost: Some(0.0),
-                                ..Default::default()
-                            },
-                            crate::agent::InferenceMeasurements {
-                                requests: 1,
-                                errors: 1,
-                                ..Default::default()
-                            },
-                        )?;
-                    }
-                    drop(active.permit.take());
-                    return Err(AgentError::Tool(error.to_string()));
+            // Spending admission can wait for the ledger. Check the live
+            // binding after that wait and never replace the admitted secret.
+            let admitted = check_retry().and_then(|()| {
+                if let Some(providers) = providers {
+                    let ActiveTarget {
+                        provider,
+                        credential,
+                        ..
+                    } = &mut *active;
+                    providers
+                        .revalidate_model_credential(provider, credential)
+                        .map_err(|error| AgentError::Tool(error.to_string()))?;
                 }
+                // An OAuth refresh can wait on the authentication service.
+                check_retry()
+            });
+            if let Err(error) = admitted {
+                drop(active.permit.take());
+                if let Some((spending, id)) = spending.zip(request_id.as_deref()) {
+                    spending.finish_without_charge(id)?;
+                }
+                return Err(error);
             }
             let record = |sample: &UsageSample, metrics: crate::agent::InferenceMeasurements| {
                 if let Some((spending, id)) = spending.zip(request_id.as_deref()) {
@@ -1796,10 +2352,11 @@ impl ModelAdapter for ProviderAdapter {
                 Ok::<_, AgentError>(())
             };
             let started = Instant::now();
+            io.partial_usage.take();
             match converse_with(
                 &io,
                 &active.provider,
-                active.secret.as_deref(),
+                active.credential.access.as_deref(),
                 messages,
                 &self.tools,
                 &mut sink,
@@ -1816,7 +2373,7 @@ impl ModelAdapter for ProviderAdapter {
                     )?;
                     break turn;
                 }
-                Err(_) if self.cancelled() => {
+                Err(error) if self.cancelled() && !error.rejected_before_inference() => {
                     let latency = (started.elapsed().as_millis() as u64).max(1);
                     let mut partial = io.partial_usage.take().unwrap_or_default();
                     let estimated = partial.input_tokens == 0
@@ -1856,106 +2413,143 @@ impl ModelAdapter for ProviderAdapter {
                 }
                 Err(error) => {
                     let latency = (started.elapsed().as_millis() as u64).max(1);
+                    let mut sample = io.partial_usage.take().unwrap_or_default();
+                    if error.rejected_before_inference() {
+                        sample.cost = Some(0.0);
+                    }
+                    sample.latency_ms = latency;
                     record(
-                        &UsageSample {
-                            latency_ms: latency,
-                            ..Default::default()
-                        },
+                        &sample,
                         crate::agent::InferenceMeasurements {
                             requests: 1,
                             errors: 1,
                             ..Default::default()
                         },
                     )?;
+                    let protocol = active.provider.protocol;
                     let usage = active.usage.last_mut().expect("active model usage");
                     usage.metrics.requests += 1;
                     usage.metrics.errors += 1;
-                    usage.sample.latency_ms += latency;
+                    if sample.input_tokens != 0
+                        || sample.output_tokens != 0
+                        || sample.cache_read_tokens != 0
+                        || sample.cache_write_tokens != 0
+                        || sample.cost.is_some_and(|cost| cost != 0.0)
+                    {
+                        accumulate(&mut usage.sample, &sample, protocol, usage.turns == 0);
+                        usage.turns += 1;
+                    } else {
+                        usage.sample.latency_ms += latency;
+                    }
                     if let Ok(mut record) = self.record.lock() {
                         record.requests += 1;
                         record.errors += 1;
                         record.sample.latency_ms += latency;
                     }
-                    if let (true, ChatModelError::Transient { retry_after, .. }) =
-                        (self.transport_retries, &error)
+                    if let Some(delay) = self
+                        .validate_send
+                        .as_ref()
+                        .and_then(|_| transient_delay(&error, retries))
+                        .filter(|delay| *delay <= retry_budget)
                     {
-                        let requested = retry_after.unwrap_or_default();
-                        if retries < 2 && requested <= Duration::from_secs(30) {
-                            let backoff = Duration::from_millis(100 * (1 << retries));
-                            let deadline = Instant::now() + requested.max(backoff);
-                            while Instant::now() < deadline {
-                                self.check_cancelled()?;
-                                std::thread::sleep(
-                                    deadline
-                                        .saturating_duration_since(Instant::now())
-                                        .min(Duration::from_millis(100)),
-                                );
+                        drop(active.permit.take());
+                        wait_for_retry(delay, self.cancellation.as_ref())?;
+                        retry_budget -= delay;
+                        retries += 1;
+                        // Each request, including a retry, passes through
+                        // spending admission and gets its own usage intent.
+                        continue;
+                    }
+                    if let Some(failover) = self.fallback.as_ref().filter(|_| {
+                        matches!(
+                            error,
+                            ChatModelError::Transient { .. }
+                                | ChatModelError::NotSent
+                                | ChatModelError::Quota { partial: false, .. }
+                                | ChatModelError::Auth(_)
+                        )
+                    }) {
+                        // Release A before acquiring B, including when the
+                        // next model uses the same provider's only slot.
+                        drop(active.permit.take());
+                        // The allowed route was resolved under a policy
+                        // snapshot. Do not use it if the live policy changed.
+                        check_retry()?;
+                        let images = messages
+                            .iter()
+                            .any(|message| matches!(message, ModelMessage::UserImages { .. }));
+                        while let Some(target) = active.remaining.pop_front() {
+                            let Ok(Some(mut provider)) =
+                                failover.providers.get(&target.provider_id)
+                            else {
+                                continue;
+                            };
+                            provider.model = target.model;
+                            if !provider.enabled
+                                || !provider
+                                    .endpoint
+                                    .as_deref()
+                                    .is_some_and(|url| !url.trim().is_empty())
+                                || (failover.local_only && provider.kind != ProviderKind::Local)
+                                || (images && !provider.accepts_images(&provider.model))
+                            {
+                                continue;
                             }
-                            retries += 1;
-                            continue;
-                        }
-                        if let Some(failover) = &self.fallback {
-                            // Release A before acquiring B, including when the
-                            // next model uses the same provider's only slot.
-                            drop(active.permit.take());
-                            let images = messages
-                                .iter()
-                                .any(|message| matches!(message, ModelMessage::UserImages { .. }));
-                            while let Some(target) = active.remaining.pop_front() {
-                                let Ok(Some(mut provider)) =
-                                    failover.providers.get(&target.provider_id)
-                                else {
-                                    continue;
-                                };
-                                provider.model = target.model;
-                                if !provider.enabled
-                                    || !provider
-                                        .endpoint
-                                        .as_deref()
-                                        .is_some_and(|url| !url.trim().is_empty())
-                                    || (failover.local_only && provider.kind != ProviderKind::Local)
-                                    || (images && !provider.accepts_images(&provider.model))
-                                {
-                                    continue;
-                                }
-                                let secret = match failover.providers.resolve_secret(&provider.id) {
-                                    Ok(secret) => secret,
-                                    Err(err) if provider.auth.oauth_preset().is_some() => {
-                                        return Err(AgentError::Tool(err.to_string()))
-                                    }
-                                    Err(_) => continue,
-                                };
-                                if provider.auth != crate::provider_config::AuthSource::None
-                                    && !secret
-                                        .as_deref()
-                                        .is_some_and(|secret| !secret.trim().is_empty())
-                                {
-                                    continue;
-                                }
-                                let Ok(permit) = failover.gate.try_acquire_owned(&provider.id)
-                                else {
-                                    continue;
-                                };
-                                let from = label(&active.provider);
-                                let to = label(&provider);
-                                // Only bounded, redacted provider errors enter
-                                // the transcript, trace and SSE.
-                                let reason = crate::traces::TraceStore::redact(&error.to_string())
-                                    .chars()
-                                    .take(400)
-                                    .collect();
-                                active.usage.push(empty_usage(&provider));
-                                active.provider = provider;
-                                active.secret = secret;
-                                active.permit = Some(permit);
-                                if let Ok(mut record) = self.record.lock() {
-                                    record.model = to.clone();
-                                }
-                                return Ok(ModelResponse::ModelSwitched { from, to, reason });
+                            let Ok(credential) =
+                                failover.providers.admit_model_credential(&provider, true)
+                            else {
+                                continue;
+                            };
+                            if provider.auth != crate::provider_config::AuthSource::None
+                                && !credential
+                                    .access
+                                    .as_deref()
+                                    .is_some_and(|secret| !secret.trim().is_empty())
+                            {
+                                continue;
                             }
+                            let permit =
+                                if active.inline_queue_head.as_deref() == Some(&provider.id) {
+                                    failover.gate.try_acquire_owned(&provider.id).map(Some)
+                                } else {
+                                    failover
+                                        .queue
+                                        .try_acquire_unqueued(&failover.gate, &provider.id)
+                                };
+                            let Ok(Some(permit)) = permit else {
+                                continue;
+                            };
+                            check_retry()?;
+                            let from = label(&active.provider);
+                            let to = label(&provider);
+                            let reason = error.to_string();
+                            active.usage.push(empty_usage(&provider));
+                            active.provider = provider;
+                            active.credential = credential;
+                            active.permit = Some(permit);
+                            if self.inline_drain {
+                                active.inline_queue_head = Some(active.provider.id.clone());
+                            }
+                            if let Ok(mut record) = self.record.lock() {
+                                record.model = to.clone();
+                            }
+                            return Ok(ModelResponse::ModelSwitched { from, to, reason });
                         }
                     }
-                    return Err(AgentError::Tool(error.to_string()));
+                    let provider = &active.provider;
+                    let target = format!("Provider {} model {}", provider.name, provider.model);
+                    return Err(match error {
+                        ChatModelError::Quota { .. } => AgentError::ProviderQuota(format!(
+                            "{target}: usage or billing limit reached; add credit, check your plan, or choose another model."
+                        )),
+                        ChatModelError::Transient { .. } | ChatModelError::NotSent => {
+                            AgentError::Tool(format!(
+                                "{target}: temporary failure after {} attempts ({error}).",
+                                retries + 1
+                            ))
+                        }
+                        _ => AgentError::Tool(format!("{target}: {error}")),
+                    });
                 }
             }
         };

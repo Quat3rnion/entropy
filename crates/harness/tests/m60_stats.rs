@@ -616,7 +616,7 @@ fn chat_counts_streamed_reasoning_requests_errors_and_tools() {
     use tiny_http::{Header, Response, StatusCode};
     let state = State::new();
     let api = state.api();
-    let responder = MockServer::new(5, |n, mut req| {
+    let responder = MockServer::new(7, |n, mut req| {
         std::io::copy(req.as_reader(), &mut std::io::sink()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(25));
         if n >= 2 {
@@ -668,7 +668,7 @@ fn chat_counts_streamed_reasoning_requests_errors_and_tools() {
     };
     assert_eq!(turn("Please answer").text, "finished");
     assert!(turn("Please try again").error.is_some());
-    responder.finish(5);
+    responder.finish(7);
     let stats = call(
         &api,
         "GET",
@@ -681,9 +681,9 @@ fn chat_counts_streamed_reasoning_requests_errors_and_tools() {
     );
     let totals = &stats["totals"];
     assert_eq!(totals["sessions"], 1);
-    // The unsuccessful turn sends an initial request followed by two retries.
-    assert_eq!(totals["requests"], 5);
-    assert_eq!(totals["errors"], 3);
+    // The unsuccessful turn sends an initial request followed by four retries.
+    assert_eq!(totals["requests"], 7);
+    assert_eq!(totals["errors"], 5);
     assert_eq!(totals["reasoning"], 4);
     assert_eq!(totals["input"], 18);
     assert_eq!(totals["cache_read"], 6);

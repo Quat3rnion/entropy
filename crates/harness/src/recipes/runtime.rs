@@ -581,10 +581,10 @@ impl Runtime<'_> {
         }
         .ok_or_else(|| format!("No usable provider for recipe agent {}", agent.name))?;
         let permit = self.admit(&provider.id, id)?;
-        let secret = self
+        let credential = self
             .c
             .providers
-            .resolve_secret(&provider.id)
+            .admit_model_credential(&provider, true)
             .map_err(error)?;
         let advertised: Vec<_> = node
             .recipe
@@ -624,18 +624,35 @@ impl Runtime<'_> {
             }
         };
         let route = ProviderAdapter::route_for(&provider);
-        let mut adapter = ProviderAdapter::new(provider, secret, schemas, None)
+        let local_only = settings.local_only;
+        let board = self.c.board.clone();
+        let project = project.clone();
+        let lifecycle = self.c.lifecycle.clone();
+        let worker = self.worker.id.clone();
+        let attempt = self.worker.attempt_id.clone();
+        let mut adapter = ProviderAdapter::new_admitted(provider, credential, schemas, None)
             .with_failover(
                 permit,
                 Failover {
                     providers: self.c.providers.clone(),
                     gate: self.c.gate.clone(),
-                    local_only: settings.local_only,
+                    queue: self.c.queue.clone(),
+                    local_only,
                 },
                 fallbacks,
             )
             .with_cancellation(cancellation)
-            .without_transport_retries();
+            .with_send_validation(move || {
+                crate::chat_tools::live_project_inference(&board, &project, &settings)?;
+                if !lifecycle.get(&worker).map_err(error)?.is_some_and(|run| {
+                    run.attempt_id == attempt
+                        && run.state == crate::lifecycle::RunState::Active
+                        && run.terminal.is_none()
+                }) {
+                    return Err("The recipe run is no longer active.".into());
+                }
+                Ok(())
+            });
         if let Some(stream) = self.stream.cloned() {
             adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
         }
@@ -678,7 +695,7 @@ impl Runtime<'_> {
             ProjectPolicy {
                 inference: route,
                 offline: false,
-                local_only: settings.local_only,
+                local_only,
             },
             &ctx,
             &run_context,

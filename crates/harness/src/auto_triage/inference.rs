@@ -2,7 +2,9 @@
 
 use super::decision::Decision;
 use crate::agent::AgentError;
-use crate::chat_tools::{validate_model_only_target, ModelOnlyTargetError, ModelOnlyTurn};
+use crate::chat_tools::{
+    validate_model_only_target, ModelOnlyRequestError, ModelOnlyTargetError, ModelOnlyTurn,
+};
 use crate::concurrency::GateError;
 use crate::profiles::GENERAL;
 use crate::provider_config::AuthSource;
@@ -61,17 +63,9 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
         .map_err(|_| Unavailable("The General profile agent is not available for triage."))?;
     // Resolve like General chat, but ignore all subsequent fallbacks and
     // deliberately do not use agent prompts, tools, or context.
-    let (provider, _) = match (
-        &profile.config.model,
-        &profile.config.agent,
-        agent.explicit_default_model(),
-    ) {
-        (None, Some(_), Some(target)) => controller.phase_targets(project, &target, restricted),
-        _ => controller.profile_targets(&profile, None, None),
-    }
-    .ok_or(Unavailable(
-        "No usable General model is configured for triage.",
-    ))?;
+    let (provider, _) = triage_targets(controller, &profile, &agent, restricted).ok_or(
+        Unavailable("No usable General model is configured for triage."),
+    )?;
     validate_model_only_target(&provider, settings.offline, settings.local_only).map_err(|e| {
         match e {
             ModelOnlyTargetError::HostedDenied => {
@@ -93,9 +87,9 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
             "The card text exceeds the automatic triage input limit.",
         ));
     }
-    let _permit = controller
+    let permit = controller
         .gate
-        .try_acquire(&provider.id)
+        .try_acquire_owned(&provider.id)
         .map_err(|error| match error {
             GateError::Busy { max: 0, .. } => Denied("The triage provider is paused."),
             GateError::Busy { .. } => PlanError::Busy,
@@ -164,9 +158,71 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
     })?;
     // After admission a transport or accounting failure may have charged the
     // provider. Never tell the durable claim owner to retry it automatically.
-    let reply = request
-        .run(&provider, secret, SYSTEM, data)
-        .map_err(|_| PlanError::Uncertain)?;
+    let reply = match request.run(
+        &provider,
+        secret,
+        SYSTEM,
+        data,
+        &controller.gate,
+        &controller.queue,
+        permit,
+        |_| {
+            controller
+                .board
+                .auto_triage_claim_is_current(claim, &settings)
+                .unwrap_or(false)
+                && controller
+                    .active_profile(project, GENERAL)
+                    .ok()
+                    .and_then(|profile| {
+                        let agent = controller.profile_agent(&profile).ok()?;
+                        triage_targets(controller, &profile, &agent, restricted)
+                    })
+                    .is_some_and(|(current, _)| current == provider)
+                && controller
+                    .providers
+                    .check_admitted_credential(&provider, secret)
+                    .is_ok()
+        },
+        || spend.finish_without_charge(&request_id),
+        || spend.resume_unsent_request(&request_id),
+    ) {
+        Ok(reply) => reply,
+        Err(error @ (ModelOnlyRequestError::NotSent | ModelOnlyRequestError::RetryDenied)) => {
+            return Err(match error {
+                ModelOnlyRequestError::NotSent => {
+                    Unavailable("Could not connect to the triage model after retries.")
+                }
+                _ => {
+                    Denied("The automatic triage request no longer meets the conditions for retry.")
+                }
+            });
+        }
+        Err(ModelOnlyRequestError::SpendingPaused) => {
+            return Err(Denied(
+                "A spending limit prevents the automatic triage retry.",
+            ))
+        }
+        Err(ModelOnlyRequestError::Rejected(error)) => {
+            return Err(Unavailable(match error {
+                crate::chat_model::ChatModelError::Auth(_) => "The triage provider rejected its credential.",
+                _ => "The triage provider rejected the request before inference due to a usage or billing limit.",
+            }));
+        }
+        Err(ModelOnlyRequestError::Uncertain(Some(sample))) => {
+            let _ = spend.finish(
+                &request_id,
+                &sample,
+                crate::agent::InferenceMeasurements {
+                    requests: 1,
+                    errors: 1,
+                    ..Default::default()
+                },
+            );
+            return Err(PlanError::Uncertain);
+        }
+        Err(_) => return Err(PlanError::Uncertain),
+    };
     spend
         .finish(&request_id, &reply.sample, reply.metrics)
         .map_err(|_| PlanError::Uncertain)?;
@@ -195,6 +251,25 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
         return Err(PlanError::InvalidDecision);
     }
     Ok(decision)
+}
+
+fn triage_targets(
+    c: &Controller,
+    profile: &crate::profiles::Profile,
+    agent: &crate::agents::AgentDefinition,
+    restricted: bool,
+) -> Option<(
+    crate::provider_config::ProviderConfig,
+    Vec<crate::model_routing::ModelTarget>,
+)> {
+    match (
+        &profile.config.model,
+        &profile.config.agent,
+        agent.explicit_default_model(),
+    ) {
+        (None, Some(_), Some(target)) => c.phase_targets(&profile.project_id, &target, restricted),
+        _ => c.profile_targets(profile, None, None),
+    }
 }
 
 #[cfg(test)]
@@ -270,6 +345,247 @@ mod tests {
         assert!(observed.is_none(), "stale source sent a planner request");
         assert!(matches!(result, Err(PlanError::Denied(_))));
         assert_eq!(c.usage.summary_all().unwrap().records, 0);
+    }
+
+    #[test]
+    fn review_retry_does_not_send_after_triage_policy_changes() {
+        retry_after_triage_change("policy");
+    }
+
+    #[test]
+    fn review_retry_does_not_send_after_triage_route_changes() {
+        retry_after_triage_change("route");
+    }
+
+    #[test]
+    fn review_retry_does_not_send_after_spending_limit_is_lowered() {
+        retry_after_triage_change("spending");
+    }
+
+    #[test]
+    fn review_retry_does_not_send_after_oauth_sign_out() {
+        retry_after_triage_change("oauth");
+    }
+
+    fn retry_after_triage_change(change: &str) {
+        use crate::chat_tools::provider_recovery_tests::{paused_listener, start_listener};
+        use std::time::Instant;
+
+        let (c, card) = fixture();
+        let (socket, endpoint) = paused_listener();
+        let original = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = route(&c, &card, &original, ProviderKind::Local);
+        provider.endpoint = Some(endpoint);
+        if change == "oauth" {
+            provider.kind = ProviderKind::Hosted;
+            provider.auth = AuthSource::OAuth {
+                preset: "codex".into(),
+                context: None,
+            };
+            crate::provider_oauth::use_mock(&c.providers, provider.endpoint.as_deref().unwrap());
+            c.providers
+                .add_oauth_provider(
+                    &provider,
+                    &crate::provider_oauth::Tokens {
+                        access: "fixture-access".into(),
+                        refresh: None,
+                        expires_at: Some(chrono::Utc::now().timestamp() + 3600),
+                    },
+                )
+                .unwrap();
+        } else {
+            c.providers.upsert(&provider).unwrap();
+        }
+        let claim = c.board.claim_auto_triage(&card).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| plan(&c, &claim));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while c.usage.summary_all().unwrap().records == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            if change == "route" {
+                let mut route = c.routes.get("orchestrator").unwrap().unwrap();
+                route.primary.model = "different-model".into();
+                c.routes.upsert(&route).unwrap();
+            } else if change == "oauth" {
+                c.providers.clear_oauth_tokens(&provider.id).unwrap();
+            } else if change == "spending" {
+                c.board
+                    .save_project_spending(
+                        &card.project_id,
+                        &crate::spending::ProjectLimit {
+                            limit_usd: Some(0.0),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            } else {
+                let mut settings = c.board.project_settings(&card.project_id).unwrap();
+                settings.offline = true;
+                c.board
+                    .set_project_settings(&card.project_id, &settings)
+                    .unwrap();
+            }
+            let server = start_listener(socket);
+            let seen = server.recv_timeout(Duration::from_secs(2)).unwrap();
+            let sent = seen.is_some();
+            if let Some(request) = seen {
+                if change == "oauth" {
+                    request.respond(Response::empty(500)).unwrap();
+                } else {
+                    request.respond(json_reply(VALID)).unwrap();
+                }
+            }
+            let result = run.join().unwrap();
+            assert!(!sent, "stale triage claim sent a retry: {result:?}");
+            assert!(matches!(result, Err(PlanError::Denied(_))), "{result:?}");
+            assert_eq!(c.usage.summary_all().unwrap().cost, Some(0.0));
+        });
+    }
+
+    #[test]
+    fn review_refused_connection_is_zero_during_backoff_and_waits_for_a_busy_slot() {
+        use crate::chat_tools::provider_recovery_tests::{paused_listener, start_listener};
+        use std::time::Instant;
+        let (c, card) = fixture();
+        let (socket, endpoint) = paused_listener();
+        let original = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = route(&c, &card, &original, ProviderKind::Local);
+        provider.endpoint = Some(endpoint);
+        c.providers.upsert(&provider).unwrap();
+        c.gate.set_limit(&provider.id, Some(1)).unwrap();
+        let claim = c.board.claim_auto_triage(&card).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| plan(&c, &claim));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while c.usage.summary_all().unwrap().records == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let held = loop {
+                if let Ok(permit) = c.gate.try_acquire(&provider.id) {
+                    break permit;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let settled_cost = c.usage.summary_all().unwrap().cost;
+            let server = start_listener(socket);
+            assert!(server
+                .recv_timeout(Duration::from_millis(850))
+                .unwrap()
+                .is_none());
+            drop(held);
+            let request = server.recv_timeout(Duration::from_secs(2)).unwrap();
+            let sent = request.is_some();
+            if let Some(req) = request {
+                req.respond(json_reply(VALID)).unwrap();
+            }
+            let result = run.join().unwrap();
+            assert_eq!((settled_cost, sent), (Some(0.0), true), "{result:?}");
+            assert!(result.is_ok(), "{result:?}");
+        });
+    }
+
+    #[test]
+    fn review_triage_does_not_send_if_project_goes_offline_during_rearm() {
+        use crate::chat_tools::provider_recovery_tests::{paused_listener, start_listener};
+        use std::time::Duration;
+
+        let (c, card) = fixture();
+        let (socket, endpoint) = paused_listener();
+        let original = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = route(&c, &card, &original, ProviderKind::Local);
+        provider.endpoint = Some(endpoint);
+        c.providers.upsert(&provider).unwrap();
+        let settings = c.board.project_settings(&card.project_id).unwrap();
+        let spend = RunSpend {
+            controller: &c,
+            project: &card.project_id,
+            card: Some(&card.id),
+            session: "triage-rearm",
+            attempt: "triage-rearm",
+            agent: "fixture",
+            call_budget: None,
+            details: UsageDetails {
+                project_id: Some(card.project_id.clone()),
+                ..Default::default()
+            },
+        };
+        let permit = c.gate.try_acquire_owned(&provider.id).unwrap();
+        let id = spend.begin(&provider).unwrap();
+        let (rearming, about_to_rearm) = std::sync::mpsc::channel();
+        let blocked = c.spend_gate.lock().unwrap();
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                let claim = c.board.claim_auto_triage(&card).unwrap().unwrap();
+                ModelOnlyTurn::new(true).unwrap().run(
+                    &provider,
+                    None,
+                    SYSTEM,
+                    json!({"title":card.title, "body":card.body}).to_string(),
+                    &c.gate,
+                    &c.queue,
+                    permit,
+                    |_| {
+                        c.board
+                            .auto_triage_claim_is_current(&claim, &settings)
+                            .unwrap()
+                    },
+                    || spend.finish_without_charge(&id),
+                    || {
+                        rearming.send(()).unwrap();
+                        spend.resume_unsent_request(&id)
+                    },
+                )
+            });
+            about_to_rearm
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let server = start_listener(socket);
+            c.board
+                .set_project_settings(
+                    &card.project_id,
+                    &ProjectSettings {
+                        offline: true,
+                        ..settings.clone()
+                    },
+                )
+                .unwrap();
+            drop(blocked);
+            let request = server.recv_timeout(Duration::from_secs(3)).unwrap();
+            let sent = request.is_some();
+            if let Some(request) = request {
+                let _ = request.respond(json_reply(VALID));
+            }
+            let result = run.join().unwrap();
+            assert!(!sent, "triage sent the card after the project went Offline");
+            assert!(
+                matches!(result, Err(ModelOnlyRequestError::RetryDenied)),
+                "{:?}",
+                result.err()
+            );
+            let usage = c.usage.summary_all().unwrap();
+            assert_eq!(usage.records, 1);
+            assert_eq!(usage.cost, Some(0.0));
+        });
+    }
+
+    #[test]
+    fn review_exhausted_triage_connection_settles_its_intent() {
+        let (c, card) = fixture();
+        let (_socket, endpoint) = crate::chat_tools::provider_recovery_tests::paused_listener();
+        let original = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = route(&c, &card, &original, ProviderKind::Local);
+        provider.endpoint = Some(endpoint);
+        c.providers.upsert(&provider).unwrap();
+        let claim = c.board.claim_auto_triage(&card).unwrap().unwrap();
+        assert!(matches!(plan(&c, &claim), Err(PlanError::Unavailable(_))));
+        let usage = c.usage.summary_all().unwrap();
+        assert_eq!(usage.records, 1);
+        assert_eq!(usage.cost, Some(0.0));
     }
 
     #[test]
@@ -405,6 +721,32 @@ mod tests {
         }
         assert_eq!(c.board.card(&card.id).unwrap().status, card.status);
         assert_eq!(c.usage.summary_all().unwrap().records, 4);
+    }
+
+    #[test]
+    fn review_preinference_budget_rejection_settles_without_retry() {
+        let (c, card) = fixture();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        route(&c, &card, &server, ProviderKind::Local);
+        let claim = c.board.claim_auto_triage(&card).unwrap().unwrap();
+        let (result, seen) = request(
+            &server,
+            &c,
+            &claim,
+            Response::from_string(
+                r#"{"error":{"code":403,"metadata":{"error_type":"openrouter_guardrail_budget"}}}"#,
+            )
+            .with_status_code(403),
+        );
+        assert!(seen.is_some());
+        assert!(
+            matches!(result, Err(PlanError::Unavailable(_))),
+            "{result:?}"
+        );
+        let usage = c.usage.summary_all().unwrap();
+        assert_eq!(usage.records, 1);
+        assert_eq!(usage.cost, Some(0.0));
+        assert!(server.try_recv().unwrap().is_none());
     }
 
     #[test]

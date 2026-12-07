@@ -298,6 +298,589 @@ fn deleted_schedules_and_archived_cards_do_not_hold_provider_queue_slots() {
 }
 
 #[test]
+fn review_inline_queue_head_retries_before_the_second_scheduled_prompt() {
+    check_inline_head("retry");
+}
+
+#[test]
+fn review_inline_head_can_switch_models_on_the_same_provider() {
+    check_inline_head("fallback");
+}
+
+#[test]
+fn review_inline_head_passes_precedence_to_its_subagent() {
+    check_inline_head("task");
+}
+
+#[test]
+fn review_inline_child_on_another_provider_runs_before_that_queue_drains() {
+    check_inline_head("task-other");
+}
+
+fn check_inline_head(case: &str) {
+    use harness::model_routing::{ModelRoute, ModelTarget};
+    use harness::scheduler::ScheduleKind;
+    use tiny_http::{Response, Server};
+
+    let c = Arc::new(Controller::open_fixture(&Controller::scratch("m46-retry-fifo"), 1).unwrap());
+    let project = c.board.create_project("demo").unwrap().id;
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let provider = c
+        .providers
+        .create(
+            "mock",
+            ProviderKind::Local,
+            "model",
+            Some(&format!("http://{}", server.server_addr())),
+            AuthSource::None,
+        )
+        .unwrap();
+    c.routes
+        .upsert(&ModelRoute {
+            key: "orchestrator".into(),
+            project_id: Some(project.clone()),
+            primary: ModelTarget {
+                provider_id: provider.id.clone(),
+                model: provider.model.clone(),
+            },
+            fallbacks: if case == "fallback" {
+                vec![ModelTarget {
+                    provider_id: provider.id.clone(),
+                    model: "second-model".into(),
+                }]
+            } else {
+                vec![]
+            },
+        })
+        .unwrap();
+    let child_provider = (case == "task-other").then(|| {
+        c.providers
+            .create(
+                "other",
+                ProviderKind::Local,
+                "child-model",
+                Some(&format!("http://{}", server.server_addr())),
+                AuthSource::None,
+            )
+            .unwrap()
+    });
+    if case.starts_with("task") {
+        use harness::agents::{AgentDefinition, AgentScope};
+        c.agents
+            .upsert(&AgentDefinition {
+                name: "child".into(),
+                soul_md: String::new(),
+                system_prompt: "Do the task.".into(),
+                model: String::new(),
+                planner_model: None,
+                editor_model: None,
+                tool_allow: vec![],
+                scope: AgentScope::Project(project.clone()),
+            })
+            .unwrap();
+    }
+    if let Some(child) = &child_provider {
+        c.routes
+            .upsert(&ModelRoute {
+                key: "child".into(),
+                project_id: Some(project.clone()),
+                primary: ModelTarget {
+                    provider_id: child.id.clone(),
+                    model: child.model.clone(),
+                },
+                fallbacks: vec![],
+            })
+            .unwrap();
+        c.gate.set_limit(&child.id, Some(0)).unwrap();
+    }
+    c.gate.set_limit(&provider.id, Some(0)).unwrap();
+    for input in ["first queued prompt", "second queued prompt"] {
+        let schedule = c
+            .schedules
+            .create_prompt(
+                &project,
+                input,
+                ScheduleKind::Interval { seconds: 0 },
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        assert!(c
+            .run_schedule(&schedule.id)
+            .unwrap()
+            .detail
+            .starts_with("deferred"));
+    }
+    assert_eq!(c.queue.depth(&provider.id).unwrap(), 2);
+    c.gate.set_limit(&provider.id, Some(1)).unwrap();
+    let drainer = c.clone();
+    let run = std::thread::spawn(move || drainer.drain_provider_queues().unwrap());
+    let expected: &[(&str, &str)] = match case {
+        "task-other" => &[
+            ("first queued prompt", "model"),
+            ("child prompt", "child-model"),
+            ("first queued prompt", "model"),
+            ("second queued prompt", "model"),
+        ],
+        "task" => &[
+            ("first queued prompt", "model"),
+            ("child prompt", "model"),
+            ("first queued prompt", "model"),
+            ("second queued prompt", "model"),
+        ],
+        "fallback" => &[
+            ("first queued prompt", "model"),
+            ("first queued prompt", "second-model"),
+            ("second queued prompt", "model"),
+        ],
+        _ => &[
+            ("first queued prompt", "model"),
+            ("first queued prompt", "model"),
+            ("second queued prompt", "model"),
+        ],
+    };
+    for (index, &(expected, model)) in expected.iter().enumerate() {
+        let mut request = server
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap()
+            .unwrap_or_else(|| panic!("No request {index} for {expected} within 20 seconds"));
+        let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+        assert_eq!(body["model"], model);
+        let input = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|msg| msg["role"] == "user")
+            .unwrap();
+        assert_eq!(input["content"], expected);
+        let response = if index == 0 {
+            match case {
+                "task" | "task-other" => Response::from_string(
+                    r#"{"choices":[{"message":{"tool_calls":[{"id":"task1","type":"function","function":{"name":"task","arguments":"{\"agent\":\"child\",\"prompt\":\"child prompt\",\"description\":\"Handle the child prompt\"}"}}]}}]}"#,
+                ),
+                "fallback" => Response::from_string("").with_status_code(402),
+                _ => Response::from_string("").with_status_code(503),
+            }
+        } else {
+            Response::from_string(r#"{"choices":[{"message":{"content":"done"}}]}"#)
+        };
+        if case == "task-other" && index == 0 {
+            let child = child_provider.as_ref().unwrap();
+            let project = c.board.create_project("Other project").unwrap().id;
+            // This item arrives after the drain began, and can run only in
+            // the next drain. It must not stop the parent's child.
+            let other = c
+                .schedules
+                .create_prompt(
+                    &project,
+                    "other queue prompt",
+                    ScheduleKind::Interval { seconds: 0 },
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            c.queue
+                .enqueue(&child.id, "schedule", &other.id, &project)
+                .unwrap();
+            c.gate.set_limit(&child.id, Some(1)).unwrap();
+        }
+        request.respond(response).unwrap();
+    }
+    let report = run.join().unwrap();
+    assert_eq!(report["ran"], 2, "{report}");
+    assert_eq!(c.queue.depth(&provider.id).unwrap(), 0);
+    if let Some(child) = &child_provider {
+        assert_eq!(c.queue.depth(&child.id).unwrap(), 1);
+    }
+    let notes = c.notifications.list(false).unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|note| note.title == "Schedule ran")
+            .count(),
+        2,
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn review_due_sweep_rereads_a_schedule_finished_since_its_snapshot() {
+    use harness::model_routing::{ModelRoute, ModelTarget};
+    use harness::scheduler::ScheduleKind;
+    use tiny_http::{Response, Server};
+
+    let c = Arc::new(Controller::open_fixture(&Controller::scratch("m46-due-reread"), 1).unwrap());
+    let project = c.board.create_project("demo").unwrap().id;
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let provider = c
+        .providers
+        .create(
+            "mock",
+            ProviderKind::Local,
+            "model",
+            Some(&format!("http://{}", server.server_addr())),
+            AuthSource::None,
+        )
+        .unwrap();
+    c.routes
+        .upsert(&ModelRoute {
+            key: "orchestrator".into(),
+            project_id: Some(project.clone()),
+            primary: ModelTarget {
+                provider_id: provider.id.clone(),
+                model: provider.model.clone(),
+            },
+            fallbacks: vec![],
+        })
+        .unwrap();
+    let now = chrono::Utc::now();
+    let mut ids = Vec::new();
+    for (text, age) in [("first prompt", 20), ("second prompt", 10)] {
+        ids.push(
+            c.schedules
+                .create_prompt(
+                    &project,
+                    text,
+                    ScheduleKind::Interval { seconds: 3600 },
+                    now - chrono::Duration::seconds(3600 + age),
+                )
+                .unwrap()
+                .id,
+        );
+    }
+    let prompt = |request: &mut tiny_http::Request| {
+        let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+        body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let done = |request: tiny_http::Request| {
+        request
+            .respond(Response::from_string(
+                r#"{"choices":[{"message":{"content":"done"}}]}"#,
+            ))
+            .unwrap()
+    };
+    let sweeper = c.clone();
+    let sweep = thread::spawn(move || sweeper.run_due_schedules().unwrap());
+    let mut held = server
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt(&mut held), "first prompt");
+    // The sweep holds a snapshot of both. A manual run finishes the second.
+    let manual = c.clone();
+    let second = ids[1].clone();
+    let manual = thread::spawn(move || manual.run_schedule(&second).unwrap());
+    let mut request = server
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt(&mut request), "second prompt");
+    done(request);
+    assert!(manual.join().unwrap().ok);
+    done(held);
+    // Serve a stray request, so a faulty sweep ends instead of hanging.
+    let stray = server.recv_timeout(Duration::from_secs(2)).unwrap();
+    let sent = stray.is_some();
+    if let Some(stray) = stray {
+        done(stray);
+    }
+    let swept = sweep.join().unwrap();
+    assert!(!sent, "The sweep sent a schedule that was no longer due");
+    assert_eq!(swept.len(), 2, "{swept:?}");
+    assert!(swept[1].detail.starts_with("skipped"), "{swept:?}");
+    let notes = c.notifications.list(false).unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|note| note.title == "Schedule ran")
+            .count(),
+        2,
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn review_one_schedule_firing_has_one_queue_row() {
+    let queue = harness::provider_queue::ProviderQueue::open_in_memory().unwrap();
+    let first = queue.enqueue("prv-a", "schedule", "sch-1", "prj").unwrap();
+    let again = queue.enqueue("prv-a", "schedule", "sch-1", "prj").unwrap();
+    let elsewhere = queue.enqueue("prv-b", "schedule", "sch-1", "prj").unwrap();
+    assert_eq!((&first.id, &elsewhere.id), (&again.id, &first.id));
+    assert_eq!(
+        queue.depth("prv-a").unwrap() + queue.depth("prv-b").unwrap(),
+        1
+    );
+    queue.enqueue("prv-a", "schedule", "sch-2", "prj").unwrap();
+    assert_eq!(queue.depth("prv-a").unwrap(), 2);
+}
+
+#[test]
+fn review_due_sweep_does_not_start_a_prompt_that_is_waiting_to_retry() {
+    use harness::model_routing::{ModelRoute, ModelTarget};
+    use harness::scheduler::ScheduleKind;
+    use tiny_http::{Header, Response, Server};
+
+    let c = Arc::new(Controller::open_fixture(&Controller::scratch("m46-due-claim"), 1).unwrap());
+    let project = c.board.create_project("demo").unwrap().id;
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let provider = c
+        .providers
+        .create(
+            "mock",
+            ProviderKind::Local,
+            "model",
+            Some(&format!("http://{}", server.server_addr())),
+            AuthSource::None,
+        )
+        .unwrap();
+    c.routes
+        .upsert(&ModelRoute {
+            key: "orchestrator".into(),
+            project_id: Some(project.clone()),
+            primary: ModelTarget {
+                provider_id: provider.id.clone(),
+                model: provider.model.clone(),
+            },
+            fallbacks: vec![],
+        })
+        .unwrap();
+    c.gate.set_limit(&provider.id, Some(0)).unwrap();
+    let schedule = c
+        .schedules
+        .create_prompt(
+            &project,
+            "scheduled prompt",
+            ScheduleKind::Interval { seconds: 0 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    assert!(c
+        .run_schedule(&schedule.id)
+        .unwrap()
+        .detail
+        .starts_with("deferred"));
+    c.gate.set_limit(&provider.id, Some(1)).unwrap();
+    let drainer = c.clone();
+    let run = thread::spawn(move || drainer.drain_provider_queues().unwrap());
+    let first = server
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap()
+        .expect("The queued prompt did not reach the provider");
+    first
+        .respond(
+            Response::from_string("")
+                .with_status_code(503)
+                .with_header(Header::from_bytes("Retry-After", "3").unwrap()),
+        )
+        .unwrap();
+    // The first run waits for its retry without holding the provider slot.
+    // The due sweep and a second queue row must not start the same firing.
+    thread::sleep(Duration::from_millis(500));
+    let sweeper = c.clone();
+    let sweep = thread::spawn(move || sweeper.run_due_schedules().unwrap());
+    thread::sleep(Duration::from_millis(300));
+    let run_again = c.run_schedule(&schedule.id);
+    assert!(
+        run_again
+            .as_ref()
+            .is_ok_and(|run| run.detail.starts_with("deferred")),
+        "{run_again:?}"
+    );
+    assert!(c.queue.depth(&provider.id).unwrap() <= 1);
+    assert!(
+        server
+            .recv_timeout(Duration::from_millis(1500))
+            .unwrap()
+            .is_none(),
+        "A second run of the same schedule reached the provider during backoff"
+    );
+    let retry = server
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap()
+        .expect("No retry after the provider's delay");
+    retry
+        .respond(Response::from_string(
+            r#"{"choices":[{"message":{"content":"done"}}]}"#,
+        ))
+        .unwrap();
+    run.join().unwrap();
+    let swept = sweep.join().unwrap();
+    assert!(
+        swept.iter().all(|run| run.detail.starts_with("deferred")),
+        "{swept:?}"
+    );
+    // Drain any row the checks above left behind, then prove there was
+    // never a second send for this firing.
+    c.drain_provider_queues().unwrap();
+    assert!(server
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap()
+        .is_none());
+    let notes = c.notifications.list(false).unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|note| note.title == "Schedule ran")
+            .count(),
+        1,
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn review_inline_retry_after_failover_does_not_wait_for_its_own_drain() {
+    check_inline_route_retry(false, false);
+}
+
+#[test]
+fn review_inline_retry_after_route_edit_does_not_wait_for_its_own_drain() {
+    check_inline_route_retry(true, false);
+}
+
+#[test]
+fn review_inline_route_edit_does_not_jump_the_new_providers_queue() {
+    check_inline_route_retry(true, true);
+}
+
+fn check_inline_route_retry(route_changed: bool, already_queued: bool) {
+    use harness::model_routing::{ModelRoute, ModelTarget};
+    use harness::scheduler::ScheduleKind;
+    use tiny_http::{Response, Server};
+
+    let c = Arc::new(Controller::open_fixture(&Controller::scratch("m46-drain-route"), 1).unwrap());
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let provider = |name| {
+        let provider = c
+            .providers
+            .create(
+                name,
+                ProviderKind::Local,
+                name,
+                Some(&format!("http://{}", server.server_addr())),
+                AuthSource::None,
+            )
+            .unwrap();
+        ModelTarget {
+            provider_id: provider.id,
+            model: provider.model,
+        }
+    };
+    let mut a = provider("original");
+    let mut b = provider("alternate");
+    if a.provider_id > b.provider_id {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let first = c.board.create_project("First").unwrap().id;
+    let second = c.board.create_project("Second").unwrap().id;
+    let route = |project: &str, primary: &ModelTarget, fallbacks| {
+        c.routes
+            .upsert(&ModelRoute {
+                key: project.into(),
+                project_id: Some(project.into()),
+                primary: primary.clone(),
+                fallbacks,
+            })
+            .unwrap();
+    };
+    route(&first, &a, vec![b.clone()]);
+    route(&second, &b, vec![]);
+    let schedule = |project, text| {
+        c.schedules
+            .create_prompt(
+                project,
+                text,
+                ScheduleKind::Interval { seconds: 0 },
+                chrono::Utc::now(),
+            )
+            .unwrap()
+            .id
+    };
+    let head = schedule(&first, "head prompt");
+    let later = schedule(&second, "alternate prompt");
+    let defer = |id| {
+        let run = c.run_schedule(id).unwrap();
+        assert!(run.detail.starts_with("deferred"), "{run:?}");
+    };
+    c.gate.set_limit(&a.provider_id, Some(0)).unwrap();
+    c.gate.set_limit(&b.provider_id, Some(1)).unwrap();
+    defer(&head);
+    if route_changed {
+        route(&first, &b, vec![]);
+    }
+    if already_queued {
+        let held = c.gate.try_acquire(&b.provider_id).unwrap();
+        defer(&later);
+        drop(held);
+    }
+    c.gate.set_limit(&a.provider_id, Some(1)).unwrap();
+    let drainer = c.clone();
+    let run = thread::spawn(move || {
+        [
+            drainer.drain_provider_queues().unwrap(),
+            drainer.drain_provider_queues().unwrap(),
+        ]
+    });
+    let receive = |model: &str, input: &str| {
+        let mut request = server
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap()
+            .unwrap_or_else(|| panic!("No request for {input} on {model} within 20 seconds"));
+        let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+        assert_eq!(body["model"], model);
+        assert_eq!(
+            body["messages"].as_array().unwrap().last().unwrap()["content"],
+            input
+        );
+        request
+    };
+    let done = |request: tiny_http::Request| {
+        request
+            .respond(Response::from_string(
+                r#"{"choices":[{"message":{"content":"done"}}]}"#,
+            ))
+            .unwrap()
+    };
+    if already_queued {
+        done(receive(&b.model, "alternate prompt"));
+        done(receive(&b.model, "head prompt"));
+    } else {
+        if !route_changed {
+            receive(&a.model, "head prompt")
+                .respond(Response::from_string("").with_status_code(402))
+                .unwrap();
+        }
+        let request = receive(&b.model, "head prompt");
+        defer(&later);
+        assert_eq!(c.queue.depth(&b.provider_id).unwrap(), 1);
+        request
+            .respond(Response::from_string("").with_status_code(503))
+            .unwrap();
+        done(receive(&b.model, "head prompt"));
+        done(receive(&b.model, "alternate prompt"));
+    }
+    let reports = run.join().unwrap();
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| report["ran"].as_u64().unwrap())
+            .sum::<u64>(),
+        2,
+        "{reports:?}"
+    );
+    assert!(c.queue.depths().unwrap().is_empty());
+    let notes = c.notifications.list(false).unwrap();
+    for id in [&head, &later] {
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.title == "Schedule ran" && note.session_id.as_ref() == Some(id)),
+            "{notes:?}"
+        );
+    }
+}
+
+#[test]
 fn queue_api_reports_depths_and_drains() {
     let controller =
         Arc::new(Controller::open_fixture(&Controller::scratch("m46-queue-api"), 1).unwrap());

@@ -40,6 +40,7 @@ fn chat_selection(payload: &Value) -> Result<ChatSelection<'_>, &'static str> {
         provider_id: payload["provider_id"].as_str(),
         model,
         route_key: payload["route_key"].as_str(),
+        ..Default::default()
     })
 }
 

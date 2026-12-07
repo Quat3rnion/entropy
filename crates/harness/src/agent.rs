@@ -70,6 +70,7 @@ pub enum AgentError {
     Offline(String),
     ScriptExhausted,
     Tool(String),
+    ProviderQuota(String),
     InteractionPending(String),
     SpendingPaused(String),
     ForgePending(Box<crate::forge_wait::Parked>),
@@ -86,6 +87,7 @@ impl fmt::Display for AgentError {
             Self::Offline(what) => write!(f, "offline project refuses outbound {what}"),
             Self::ScriptExhausted => write!(f, "scripted model has no more responses"),
             Self::Tool(msg) => write!(f, "tool error: {msg}"),
+            Self::ProviderQuota(reason) => f.write_str(reason),
             Self::InteractionPending(id) => write!(f, "waiting for interaction {id}"),
             Self::SpendingPaused(reason) => f.write_str(reason),
             Self::ForgePending(wait) => f.write_str(&wait.label()),
@@ -192,6 +194,10 @@ pub trait ModelAdapter: Send {
     }
     /// A run waiting synchronously for tasks or approvals is not using inference.
     fn yield_provider(&self) {}
+    #[doc(hidden)]
+    fn inline_queue_head(&self) -> Option<String> {
+        None
+    }
     fn accepts_images(&self) -> bool {
         false
     }
@@ -1032,7 +1038,7 @@ impl AgentLoop {
                         .is_some_and(|id| scope.controller.sessions.is_stopped(&id))
                 })
         };
-        let task = |call: &ToolCall| {
+        let task = |call: &ToolCall, inline_head: Option<&str>| {
             tasks
                 .as_ref()
                 .ok_or_else(|| {
@@ -1040,7 +1046,7 @@ impl AgentLoop {
                         "task requires an active controller run".into(),
                     )
                 })?
-                .call(call, options.audit_goal.unwrap_or(goal))
+                .call(call, options.audit_goal.unwrap_or(goal), inline_head)
         };
         let mut system = match options.agent {
             Some(agent) => format!("{}\n\n{}", agent.soul_md, agent.system_prompt),
@@ -1825,6 +1831,7 @@ impl AgentLoop {
                                 turn_complete = true;
                                 continue;
                             }
+                            let inline_head = adapter.inline_queue_head();
                             if !plan_read_only && calls.iter().any(|call| call.name == "task") {
                                 adapter.yield_provider();
                             }
@@ -1946,6 +1953,7 @@ impl AgentLoop {
                                 // the parent, which records them after the join.
                                 let track_paths = instructions.is_some();
                                 let task = &task;
+                                let inline_head = inline_head.as_deref();
                                 let cancelled = &cancelled;
                                 let cancellation = cancellation.as_ref();
                                 let child_tool_run = tool_run.as_ref();
@@ -1985,7 +1993,7 @@ impl AgentLoop {
                                                             denial.reason(),
                                                         ))
                                                     } else if call.name == "task" {
-                                                        task(call)
+                                                        task(call, inline_head)
                                                     } else {
                                                         registry.call_in_run(
                                                             &call.name,
@@ -2461,7 +2469,7 @@ impl AgentLoop {
                                             ));
                                         }
                                         if call.name == "task" {
-                                            return task(&call);
+                                            return task(&call, inline_head.as_deref());
                                         }
                                         if agent_create {
                                             return crate::chat_agent_create::execute(

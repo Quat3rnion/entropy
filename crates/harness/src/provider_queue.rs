@@ -74,8 +74,52 @@ impl ProviderQueue {
             project_id: project_id.to_string(),
             enqueued_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
         };
+        if kind == "schedule" {
+            // One row per firing: a repeated sweep keeps the first place.
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let existing = conn
+                .query_row(
+                    "SELECT id, provider_id, kind, target_id, project_id, enqueued_at
+                     FROM provider_queue WHERE kind='schedule' AND target_id=?1
+                     ORDER BY enqueued_at, id LIMIT 1",
+                    [target_id],
+                    read_item,
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(existing) = existing {
+                return Ok(existing);
+            }
+            conn.execute(
+                "INSERT INTO provider_queue (id, provider_id, kind, target_id, project_id, enqueued_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    item.id,
+                    item.provider_id,
+                    item.kind,
+                    item.target_id,
+                    item.project_id,
+                    item.enqueued_at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(item);
+        }
         self.insert(&item)?;
         Ok(item)
+    }
+
+    /// Whether any row of this kind already waits for the target.
+    pub(crate) fn has_target(&self, kind: &str, target_id: &str) -> Result<bool, String> {
+        self.conn
+            .lock()
+            .map_err(|e| e.to_string())?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_queue WHERE kind=?1 AND target_id=?2)",
+                [kind, target_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn is_first(&self, item: &QueuedItem) -> Result<bool, String> {
@@ -111,6 +155,31 @@ impl ProviderQueue {
             )
             .optional()
             .map_err(|e| e.to_string())
+    }
+
+    /// New work yields to the same queue head used by dispatcher admission.
+    /// Keep the queue check and gate acquisition ordered against enqueue.
+    pub(crate) fn try_acquire_unqueued(
+        &self,
+        gate: &std::sync::Arc<crate::concurrency::ConcurrencyGate>,
+        provider: &str,
+    ) -> Result<Option<crate::concurrency::OwnedPermit>, crate::concurrency::GateError> {
+        use crate::concurrency::GateError;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|error| GateError::Persist(error.to_string()))?;
+        let queued: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_queue WHERE provider_id=?1)",
+                [provider],
+                |row| row.get(0),
+            )
+            .map_err(|error| GateError::Persist(error.to_string()))?;
+        if queued && gate.limit_for(provider).map_err(GateError::Persist)? != Some(0) {
+            return Ok(None);
+        }
+        gate.try_acquire_owned(provider).map(Some)
     }
 
     pub(crate) fn enqueue_best_of(

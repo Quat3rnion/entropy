@@ -290,6 +290,50 @@ fn linked_card_and_heartbeat_spend_share_one_limit() {
 }
 
 #[test]
+fn review_heartbeat_does_not_resend_after_goal_is_paused() {
+    use tiny_http::{Header, Response, Server};
+    let f = Fixture::new();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    f.api
+        .controller
+        .providers
+        .create(
+            "mock",
+            ProviderKind::Local,
+            "test",
+            Some(&format!("http://{}", server.server_addr())),
+            AuthSource::None,
+        )
+        .unwrap();
+    let goal = f.create(100.0);
+    let path = format!("/api/goals/{}", goal["id"].as_str().unwrap());
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| f.request("POST", &format!("{path}/run"), json!({}), 200));
+        let mut first = server
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap()
+            .expect("first POST");
+        std::io::copy(first.as_reader(), &mut std::io::sink()).unwrap();
+        first
+            .respond(
+                Response::empty(503).with_header(Header::from_bytes("Retry-After", "2").unwrap()),
+            )
+            .unwrap();
+        f.request("POST", &format!("{path}/pause"), json!({}), 200);
+        let second = server.recv_timeout(Duration::from_secs(4)).unwrap();
+        let sent = second.is_some();
+        if let Some(second) = second {
+            second
+                .respond(Response::from_string(answer("unexpected").to_string()))
+                .unwrap();
+        }
+        let result = run.join().unwrap();
+        assert!(!sent, "paused goal sent a retry: {result}");
+        assert!(result.to_string().contains("heartbeat stopped"), "{result}");
+    });
+}
+
+#[test]
 fn exhausted_budget_pauses_heartbeat_and_only_operator_can_close() {
     let f = Fixture::new();
     let seen = f.provider(vec![]);

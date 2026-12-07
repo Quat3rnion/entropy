@@ -232,7 +232,12 @@ fn emit(observer: Option<Observer<'_>>, event: ChatEvent) {
 }
 
 impl Tasks<'_> {
-    pub(crate) fn call(&self, call: &ToolCall, goal: &str) -> Result<ToolResult, ToolError> {
+    pub(crate) fn call(
+        &self,
+        call: &ToolCall,
+        goal: &str,
+        inline_head: Option<&str>,
+    ) -> Result<ToolResult, ToolError> {
         let err = ToolError::Workspace;
         let bad = ToolError::BadArguments;
         let depth = self.context.ancestors().len() + 1;
@@ -300,7 +305,7 @@ impl Tasks<'_> {
             })),
         );
         let (result, thinking, instructions) =
-            self.run_child(&agent, &parent, &child, card, &call.id, prompt);
+            self.run_child(&agent, &parent, &child, card, &call.id, prompt, inline_head);
         let cancellation = Cancellation::new(&self.controller.sessions, &child.id);
         let status = if cancellation.stopped() {
             "stopped"
@@ -375,20 +380,33 @@ impl Tasks<'_> {
         card: Option<&str>,
         call_id: &str,
         prompt: &str,
+        inline_head: Option<&str>,
     ) -> (
         Result<String, AgentError>,
         String,
         Option<crate::instructions::Instructions>,
     ) {
         let run = || -> Result<_, String> {
+            let settings = self
+                .controller
+                .board
+                .project_settings(&parent.project)
+                .map_err(|e| e.to_string())?;
+            let policy = ProjectPolicy {
+                offline: self.policy.offline || settings.offline,
+                local_only: self.policy.local_only || settings.local_only,
+                ..self.policy
+            };
             let (provider, remaining) = self
                 .controller
-                .subagent_targets(&parent.project, agent, self.policy)
+                .subagent_targets(&parent.project, agent, policy)
                 .ok_or_else(|| format!("No usable model for subagent {}.", agent.name))?;
-            let secret = self
+            let board = self.controller.board.clone();
+            let project = parent.project.clone();
+            let credential = self
                 .controller
                 .providers
-                .resolve_secret(&provider.id)
+                .admit_model_credential(&provider, true)
                 .map_err(|err| err.to_string())?;
             let run_context = self
                 .context
@@ -410,24 +428,34 @@ impl Tasks<'_> {
             let (sender, receiver) = mpsc::channel();
             let policy = ProjectPolicy {
                 inference: ProviderAdapter::route_for(&provider),
-                ..self.policy
+                ..policy
             };
-            let adapter = ProviderAdapter::new(provider, secret, schemas, Some(sender.clone()))
-                .with_failover(
-                    None,
-                    Failover {
-                        providers: self.controller.providers.clone(),
-                        gate: self.controller.gate.clone(),
-                        local_only: policy.local_only || policy.offline,
-                    },
-                    remaining,
-                )
-                .with_cancellation(cancellation.clone())
-                .with_context_sink(ContextSink {
-                    ledger: self.controller.usage.clone(),
-                    scope: "session".into(),
-                    scope_id: child.id.clone(),
-                });
+            // This child is part of the running inline item, not another
+            // drainable queue item. It may wait for capacity, not for that
+            // queue to advance while the parent waits for its result.
+            let inline_provider = inline_head.map(|_| provider.id.clone());
+            let adapter =
+                ProviderAdapter::new_admitted(provider, credential, schemas, Some(sender.clone()))
+                    .with_failover(
+                        None,
+                        Failover {
+                            providers: self.controller.providers.clone(),
+                            gate: self.controller.gate.clone(),
+                            queue: self.controller.queue.clone(),
+                            local_only: policy.local_only || policy.offline,
+                        },
+                        remaining,
+                    )
+                    .with_inline_queue_provider(inline_provider.as_deref())
+                    .with_send_validation(move || {
+                        crate::chat_tools::live_project_inference(&board, &project, &settings)
+                    })
+                    .with_cancellation(cancellation.clone())
+                    .with_context_sink(ContextSink {
+                        ledger: self.controller.usage.clone(),
+                        scope: "session".into(),
+                        scope_id: child.id.clone(),
+                    });
             let record = adapter.record();
             let ctx = ToolContext {
                 root: self.ctx.root.clone(),

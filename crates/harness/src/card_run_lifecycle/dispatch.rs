@@ -102,6 +102,13 @@ impl Controller {
         max_attempts: u32,
         outcome: CardRunOutcome,
     ) -> Result<CardRunOutcome, String> {
+        if self
+            .board
+            .has_active_block(card_id, crate::board::BlockKind::ProviderQuota)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(outcome);
+        }
         // Review decisions and block recurrence are not failed runs. Count
         // recorded run outcomes since the last verified candidate instead.
         let failures = consecutive_failures(&self.board, card_id)?;
@@ -425,6 +432,7 @@ impl Controller {
     pub fn drain_provider_queues(&self) -> Result<Value, String> {
         std::thread::scope(|workers| {
             self.drain_provider_queues_in(
+                true,
                 |prepared| {
                     workers.spawn(move || crate::best_of::run(self, prepared));
                 },
@@ -435,6 +443,7 @@ impl Controller {
 
     pub(crate) fn spawn_queued_workers(self: &Arc<Self>) -> Result<Value, String> {
         self.drain_provider_queues_in(
+            false,
             |prepared| {
                 let c = Arc::clone(self);
                 std::thread::spawn(move || crate::best_of::run(&c, prepared));
@@ -475,6 +484,7 @@ impl Controller {
 
     fn drain_provider_queues_in(
         &self,
+        inline_phases: bool,
         mut launch: impl FnMut(crate::best_of::Prepared),
         mut launch_phase: impl FnMut(
             &str,
@@ -528,6 +538,7 @@ impl Controller {
                             intent,
                             handoff,
                             permit,
+                            inline: inline_phases,
                         },
                     )?;
                     let Some(outcome) = outcome else {
@@ -666,15 +677,17 @@ impl Controller {
                 let outcome = match item.kind.as_str() {
                     // A run that deferred again has re-queued itself; count it
                     // as deferred, not ran.
-                    "schedule" => self.run_schedule(&item.target_id).and_then(|run| {
-                        if run.detail.starts_with("deferred") {
-                            Err(format!("schedule {} deferred again", item.target_id))
-                        } else if run.ok {
-                            Ok(format!("schedule {} ran", item.target_id))
-                        } else {
-                            Ok(format!("schedule {} failed", item.target_id))
-                        }
-                    }),
+                    "schedule" => self
+                        .run_schedule_in(&item.target_id, Some(&provider_id))
+                        .and_then(|run| {
+                            if run.detail.starts_with("deferred") {
+                                Err(format!("schedule {} deferred again", item.target_id))
+                            } else if run.ok {
+                                Ok(format!("schedule {} ran", item.target_id))
+                            } else {
+                                Ok(format!("schedule {} failed", item.target_id))
+                            }
+                        }),
                     other => Err(format!("unknown queue kind '{other}'")),
                 };
                 match outcome {

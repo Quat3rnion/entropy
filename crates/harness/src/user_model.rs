@@ -31,6 +31,60 @@ pub(crate) struct Job {
     error: Option<String>,
 }
 
+#[cfg(test)]
+#[test]
+fn review_upkeep_is_one_shot_after_a_transient_error() {
+    use crate::provider_config::{AuthSource, ProviderKind};
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", server.server_addr());
+    let c = Controller::open_fixture(&Controller::scratch("upkeep-one-shot"), 1).unwrap();
+    let project = c.board.create_project("Private upkeep").unwrap().id;
+    let provider = c
+        .providers
+        .create(
+            "fixture",
+            ProviderKind::Local,
+            "model",
+            Some(&endpoint),
+            AuthSource::None,
+        )
+        .unwrap();
+    let profile = c
+        .active_profile(&project, crate::profiles::GENERAL)
+        .unwrap();
+    let job = Job {
+        id: "upkeep-fixture".into(),
+        project,
+        profile: profile.id.clone(),
+        provider_id: Some(provider.id.clone()),
+        work: Work::Improve {
+            skill_id: "fixture".into(),
+            version: "fixture".into(),
+        },
+        status: "running".into(),
+        error: None,
+    };
+    std::thread::scope(|scope| {
+        let run =
+            scope.spawn(|| c.upkeep_completion(&profile, &job, "fixture", "private input".into()));
+        let first = server
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .expect("The upkeep request did not arrive");
+        first
+            .respond(
+                tiny_http::Response::from_string("")
+                    .with_status_code(503)
+                    .with_header(tiny_http::Header::from_bytes("Retry-After", "0").unwrap()),
+            )
+            .unwrap();
+        let second = server.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(second.is_none(), "Upkeep sent a second request");
+        assert!(run.join().unwrap().is_err());
+    });
+}
+
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Status {
@@ -530,7 +584,10 @@ impl Controller {
         {
             return Err("Project policy restricts upkeep to a local provider.".into());
         }
-        let secret = self.providers.resolve_secret(&provider.id).map_err(error)?;
+        let credential = self
+            .providers
+            .admit_model_credential(&provider, true)
+            .map_err(error)?;
         let _permit = self.gate.try_acquire_owned(&provider.id).map_err(error)?;
         let spend = crate::spending::RunSpend {
             controller: self,
@@ -546,13 +603,31 @@ impl Controller {
             },
         };
         let id = spend.begin(&provider).map_err(error)?;
-        let reply = crate::chat_model::complete(
+        let check = self
+            .providers
+            .check_admitted_credential(&provider, credential.access.as_deref())
+            .map_err(error)
+            .and_then(|()| {
+                crate::chat_tools::live_project_inference(&self.board, &p.project_id, &settings)
+            });
+        if let Err(err) = check {
+            spend.finish_without_charge(&id).map_err(error)?;
+            return Err(err);
+        }
+        let reply = match crate::chat_model::complete(
             &provider,
-            secret.as_deref(),
+            credential.access.as_deref(),
             system,
             &[crate::chat_model::ChatMessage::user(input)],
-        )
-        .map_err(|_| "The upkeep model request failed.".to_string())?;
+        ) {
+            Ok(reply) => reply,
+            Err(err) => {
+                if err.rejected_before_inference() {
+                    spend.finish_without_charge(&id).map_err(error)?;
+                }
+                return Err("The upkeep model request failed.".into());
+            }
+        };
         spend
             .finish(
                 &id,

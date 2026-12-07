@@ -169,6 +169,34 @@ impl Board {
         Self::autonomous_run_binding_in(&*self.lock()?, attempt_id)
     }
 
+    pub(crate) fn autonomous_attempt_matches(
+        &self,
+        project: &str,
+        card: &str,
+        attempt: &str,
+        session: &str,
+        binding: &Pending,
+    ) -> Result<bool, BoardError> {
+        let mut db = self.lock()?;
+        let tx = db.transaction().map_err(board_io)?;
+        let running: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM attempts a JOIN cards c ON c.id=a.card_id
+             WHERE a.id=?1 AND c.id=?2 AND c.status='running' AND a.status='reserved')",
+                params![attempt, card],
+                |row| row.get(0),
+            )
+            .map_err(board_io)?;
+        Ok(running
+            && Self::auto_review_policy_stamp_in(&tx, project)? == binding.work_policy_stamp
+            && Self::autonomous_run_binding_in(&tx, attempt)?.is_some_and(|row| {
+                row.project_id == project
+                    && row.card_id == card
+                    && row.session_id == session
+                    && row.pending == *binding
+            }))
+    }
+
     /// Project the actual worker binding only for the current verified review
     /// candidate. The runner must still revalidate both identities, the
     /// actual session and this candidate when it claims and applies review.

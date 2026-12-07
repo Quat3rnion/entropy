@@ -222,6 +222,7 @@ UsageLedger(UsageStorage, SqliteUsageLedger) -> String;
     [in_memory open_in_memory;]
     pub fn record_with_details(&self, record: &UsageRecord, details: &UsageDetails) -> Result<(), String>;
     pub(crate) fn finish_request(&self, id: &str, sample: &UsageSample, metrics: crate::agent::InferenceMeasurements) -> Result<(), String>;
+    pub(crate) fn rearm_request(&self, id: &str, at: DateTime<Utc>) -> Result<(), String>;
     fn finish_tools(&self, attempt: &str, session: &str, phase: Option<crate::model_routing::RunPhase>, rows: &mut dyn Iterator<Item = (String, String, BTreeMap<String, ToolCount>)>) -> Result<(), String>;
     pub(crate) fn backfill(&self, sessions: &crate::sessions::SessionRegistry, providers: &[crate::provider_config::ProviderConfig]) -> Result<(), String>;
     pub(crate) fn stats_records(&self, project: Option<&str>, provider: Option<&str>, model: Option<&str>, kind: Option<&str>, phase: Option<crate::model_routing::RunPhase>, from: Option<DateTime<Utc>>, to: DateTime<Utc>, with_tools: bool) -> Result<Vec<StatsRecord>, String>;
@@ -482,6 +483,21 @@ impl SqliteUsageLedger {
             .map_err(ledger_error)?;
         if n != 1 {
             return Err("usage ledger: request intent not found".into());
+        }
+        Ok(())
+    }
+
+    fn rearm_request(&self, id: &str, at: DateTime<Utc>) -> Result<(), String> {
+        let n = self
+            .lock()?
+            .execute(
+                "UPDATE usage_records SET cost=NULL, recorded_at=?2
+             WHERE id=?1 AND errors=1 AND cost=0",
+                params![id, at.to_rfc3339_opts(SecondsFormat::Nanos, true)],
+            )
+            .map_err(ledger_error)?;
+        if n != 1 {
+            return Err("usage ledger: retry intent is not settled as unsent".into());
         }
         Ok(())
     }
