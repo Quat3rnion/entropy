@@ -113,6 +113,14 @@ module.exports = suite('agent-change', [
     assert.ok(await card.getByRole('button', {name: 'Approve', exact: true}).evaluate(e => e === document.activeElement));
     await t.page.keyboard.press('Enter');
     await card.locator('[data-decision]').waitFor();
+    const disclosure = card.locator('summary');
+    await disclosure.waitFor();
+    assert.match(await disclosure.innerText(), /agent_delete[\s\S]*approved/i);
+    assert.doesNotMatch(await disclosure.innerText(), /untrusted stream/);
+    assert.equal(await card.getByLabel('Exact agent change').isVisible(), false);
+    await disclosure.press('Enter');
+    await card.getByLabel('Exact agent change').waitFor();
+    assert.deepEqual(await card.locator('pre').allTextContents(), [JSON.stringify(del.proposal, null, 2)]);
     assert.deepEqual(calls, [['delete', {reviewed_hash: hash}]]);
     // Zen re-renders the review after the accepted request leaves the pending list.
     await t.page.locator('.c-head [data-zen-toggle]').click();
@@ -143,6 +151,106 @@ module.exports = suite('agent-change', [
     assert.equal(await item.locator('pre').count(), 0);
     assert.ok(await item.getByRole('button', {name: 'Approve'}).isDisabled());
   }},
+  {...bothScreens, viewports: ['desktop'], name: 'Live recorded Chat: an Operator can open the protected preview after approval in another tab', fn: async t => {
+    const session = 'ses-live-agent-edit';
+    const edit = row('live-edit', 'agent_edit', t.data.projectId);
+    await H.agentAuth(t, 'operator', false);
+    H.fakeChat(t, {sessions: [H.SESS(session, 'Live agent edit')]});
+    await t.page.addInitScript(S.installStreams);
+    await pending(t, [edit]);
+    const reads = [];
+    await controller(t.page, 'agent-change').route(['GET /api/sessions/{session}/approvals/{id}/review'], r => {
+      reads.push([r.params.session, r.params.id]);
+      if (r.params.session !== session || r.params.id !== edit.id || edit.state !== 'approved') {
+        return json(r, {error: 'Review unavailable'}, 404);
+      }
+      return json(r, edit);
+    });
+    await H.chatOpen(t);
+    await H.pick(t, 'Record in session', /Live agent edit/);
+    await H.send(t, 'Edit the reviewer.');
+    await S.streamReady(t, 'chat');
+    await S.send(t, 'chat', 'approval', {id: 'call', request_id: edit.id, name: edit.tool,
+      arguments: {name: 'untrusted stream target'}, transcript_session: session});
+    const item = t.page.locator('[data-chat-approval="live-edit"]');
+    await item.getByLabel('Exact agent change').waitFor();
+    const other = {...t, page: await t.page.context().newPage()};
+    try {
+      await H.agentAuth(other, 'operator', false);
+      const fake = controller(other.page, 'agent-change');
+      await fake.route(['GET /api/permissions/pending'], r => json(r, edit.state === 'pending' ? [edit] : []));
+      await fake.route(['POST /api/permissions/approvals/{id}/approve'], r => {
+        assert.equal(r.params.id, edit.id);
+        assert.deepEqual(r.request().postDataJSON(), {reviewed_hash: hash});
+        edit.state = 'approved';
+        return json(r, {id: edit.id, state: edit.state});
+      });
+      await other.page.goto(`${t.BASE}?project=${encodeURIComponent(t.data.projectId)}`);
+      await other.page.locator('#view-settings').click();
+      await other.page.locator('.cc-nav').getByRole('button', {name: 'Tool permissions', exact: true}).click();
+      const card = other.page.locator('[data-approval="live-edit"]');
+      await card.getByRole('button', {name: 'Approve', exact: true}).click();
+      await card.getByRole('button', {name: 'Confirm approve'}).click();
+      await other.page.locator('.note.ok', {hasText: 'Approved agent_edit'}).waitFor();
+      await S.send(t, 'chat', 'approval_resolved', {request_id: edit.id, state: edit.state, transcript_session: session});
+      const summary = item.locator('summary');
+      await summary.waitFor();
+      assert.match(await summary.innerText(), /approved/i);
+      assert.doesNotMatch(await summary.innerText(), /untrusted stream/);
+      assert.deepEqual(reads, []);
+      await summary.press('Enter');
+      const preview = item.getByLabel('Exact agent change');
+      await preview.waitFor({timeout: 4000}).catch(async error => {
+        throw new Error(`${error.message}\nRow: ${await item.innerText()}`);
+      });
+      assert.equal(await preview.innerText(), JSON.stringify(edit.proposal, null, 2));
+      assert.deepEqual(reads, [[session, edit.id]]);
+      await t.page.locator('.c-head [data-zen-toggle]').click();
+      await summary.press('Enter');
+      await preview.waitFor();
+      assert.equal(await preview.innerText(), JSON.stringify(edit.proposal, null, 2));
+      assert.deepEqual(reads, [[session, edit.id], [session, edit.id]]);
+    } finally {
+      await other.page.close();
+    }
+  }},
+  {...bothScreens, viewports: ['desktop'], name: 'Recorded Chat: a decided approval stays compact through reload', fn: async t => {
+    const session = 'ses-agent-change-history';
+    const edit = {...row('historical-edit', 'agent_edit', t.data.projectId), state: 'approved'};
+    let signedIn = true;
+    const auth = controller(t.page, 'agent-change');
+    await auth.route(['GET /api/auth/state'], r => json(r, {required: false, env_forced: false, has_users: true,
+      route_hints: null, principal: signedIn ? {id: 'agent-tester', name: 'Agent tester', role: 'operator'} : null}));
+    await auth.route(['POST /api/auth/logout'], r => { signedIn = false; return json(r, {ok: true}); });
+    H.fakeChat(t, {sessions: [H.SESS(session, 'Agent change history', 'completed')], transcript: {[session]: [
+      {at: edit.created_at, role: 'user', text: 'Edit the reviewer.'},
+      {at: edit.created_at, role: 'tool_approval', text: JSON.stringify({request_id: edit.id, name: edit.tool, arguments: {name: 'reviewer'}, state: 'approved', transcript_session: session})},
+      {at: edit.created_at, role: 'assistant', text: 'Done.'},
+    ]}});
+    let reads = 0;
+    await controller(t.page, 'agent-change').route(['GET /api/sessions/{session}/approvals/{id}/review'], r => {
+      reads++;
+      return json(r, edit);
+    });
+    await H.chatOpen(t);
+    await H.pick(t, 'Record in session', /Agent change history/);
+    const card = t.page.locator('[data-chat-approval="historical-edit"]');
+    await card.locator('summary').waitFor();
+    await t.page.reload();
+    if (!(await card.count())) await H.pick(t, 'Record in session', /Agent change history/);
+    await card.locator('summary').waitFor();
+    assert.equal(await card.getByLabel('Exact agent change').isVisible(), false);
+    assert.equal(reads, 0, 'loading a transcript does not load the exact preview');
+    await card.locator('summary').press('Enter');
+    await card.getByLabel('Exact agent change').waitFor();
+    assert.equal(await card.getByLabel('Exact agent change').innerText(), JSON.stringify(edit.proposal, null, 2));
+    assert.equal(reads, 1);
+    await t.page.locator('[data-user-btn]').click();
+    await t.page.locator('[data-sign-out]').click();
+    await card.getByLabel('Exact agent change').waitFor({state: 'detached'});
+    assert.equal(await t.page.getByText('Old prompt', {exact: false}).count(), 0);
+    assert.equal(reads, 1);
+  }},
   {...bothScreens, needs: ['cards'], name: 'Card run: an edit requires the same signed-in review', fn: async t => {
     await H.agentAuth(t, 'operator', false);
     const seed = t.data.cards.find(c => c.status !== 'archived'), card = {...seed, status: 'running'};
@@ -156,7 +264,11 @@ module.exports = suite('agent-change', [
     await item.scrollIntoViewIfNeeded(); await t.shot(`card-agent-edit-${t.vpName}.png`);
     assert.deepEqual(await item.locator('pre').allTextContents(), [JSON.stringify(edit.proposal, null, 2)]);
     await item.getByRole('button', {name: 'Approve'}).press('Enter');
-    await item.getByText('Approved', {exact: true}).waitFor();
+    const disclosure = item.locator('summary');
+    await disclosure.waitFor();
+    assert.match(await disclosure.innerText(), /agent_edit[\s\S]*approved/i);
+    await disclosure.press('Enter');
+    await item.getByLabel('Exact agent change').waitFor();
     assert.deepEqual(calls, [['card-edit', {remember: 'once', reviewed_hash: hash}]]);
   }}
 ]);

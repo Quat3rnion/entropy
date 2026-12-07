@@ -246,6 +246,13 @@ pub enum ChatEvent {
         arguments: Value,
         resources: Vec<crate::tool_permissions::PermissionResource>,
         remember_options: Vec<crate::tool_permissions::Remember>,
+        transcript_session: Option<String>,
+    },
+    ApprovalResolved {
+        request_id: String,
+        state: String,
+        remembered: bool,
+        transcript_session: Option<String>,
     },
     Interaction {
         id: String,
@@ -359,11 +366,25 @@ impl ChatEvent {
                 arguments,
                 resources,
                 remember_options,
+                transcript_session,
             } => (
                 "approval",
                 json!({
                     "id":id,"name":name,"request_id":request_id,"arguments":arguments,
-                    "resources":resources,"remember_options":remember_options
+                    "resources":resources,"remember_options":remember_options,
+                    "transcript_session":transcript_session
+                }),
+            ),
+            Self::ApprovalResolved {
+                request_id,
+                state,
+                remembered,
+                transcript_session,
+            } => (
+                "approval_resolved",
+                json!({
+                    "request_id":request_id,"state":state,"remembered":remembered,
+                    "transcript_session":transcript_session
                 }),
             ),
             Self::Interaction { id, kind, payload } => (

@@ -17,10 +17,15 @@
   },
   "blocked_todo": {
     "allowed_actions": [
+      "cancel",
       "unblock",
-      "promote"
+      "promote",
+      "archive"
     ],
-    "allowed_moves": [],
+    "allowed_moves": [
+      "canceled",
+      "archived"
+    ],
     "status": "todo"
   },
   "canceled": {
@@ -43,10 +48,14 @@
   },
   "draft": {
     "allowed_actions": [
-      "ready"
+      "cancel",
+      "ready",
+      "archive"
     ],
     "allowed_moves": [
-      "ready"
+      "ready",
+      "canceled",
+      "archived"
     ],
     "status": "draft"
   },
@@ -111,16 +120,26 @@
   "todo": {
     "allowed_actions": [
       "block",
-      "promote"
+      "cancel",
+      "promote",
+      "archive"
     ],
-    "allowed_moves": [],
+    "allowed_moves": [
+      "canceled",
+      "archived"
+    ],
     "status": "todo"
   },
   "triage": {
     "allowed_actions": [
-      "specify"
+      "specify",
+      "cancel",
+      "archive"
     ],
-    "allowed_moves": [],
+    "allowed_moves": [
+      "canceled",
+      "archived"
+    ],
     "status": "triage"
   }
 }

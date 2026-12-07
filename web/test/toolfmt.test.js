@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {parseToolEntry, parseArgs, toolStatus, toolSummary, summaryText, formatOutput, terminalView, argsDiff, argsContent, collapse, rawOf, rawCopyText, langOf, prettyJson, runChoices,
-  transcriptItems, chatHistory} from '../src/lib/toolfmt.js';
+  transcriptItems, chatHistory, summaryChips} from '../src/lib/toolfmt.js';
 
 const S = (name, args, opts) => summaryText(toolSummary(name, args, opts));
 
@@ -120,4 +120,12 @@ test('a recorded chat shows tool rows inside the answer that follows them, as th
     {at: '4', role: 'user', text: 'hi'}, {at: '5', role: 'assistant', text: 'hi'}, {at: '6', role: 'user', text: 'x'}, {at: '7', role: 'tool', text: 'old output'}]);
   assert.deepEqual(h.map(m => [m.role, m.tools.length, m.echo]), [['user', 0, false], ['assistant', 1, false], ['user', 0, false], ['assistant', 0, true], ['user', 0, false], ['tool', 1, false]]);
   assert.equal(h[1].tools[0].name, 'board_inspect'); assert.equal(h[5].at, '7'); assert.deepEqual(chatHistory(null), []);
+});
+test('glob misses show the pattern, not one file', () => {
+  const args = {pattern: 'src/**/no*.rs'};
+  const output = 'No files match "src/**/no*.rs". Use ** across directories, * and ? within a segment.';
+  assert.deepEqual(formatOutput('glob', args, output).lines, [output]);
+  const chips = summaryChips('glob', args, output, 'done');
+  assert.deepEqual(chips.map(chip => chip.text), ['No files match']);
+  assert.equal(chips[0].title, output);
 });

@@ -298,6 +298,71 @@ approval = true
     assert_eq!(run["checks"]["check:missing"]["state"], "not_run");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_recipe_check_approval_is_decided_in_the_card_transcript() {
+    use harness::tool_permissions::{PermissionSet, ToolPermission, ToolRule};
+    let f = Fixture::new();
+    let _requests = f.provider();
+    f.allow_shell();
+    f.controller
+        .permissions
+        .set(
+            "orchestrator",
+            &PermissionSet {
+                default: ToolPermission::Allow,
+                order: None,
+                rules: vec![ToolRule::legacy("managed_shell", ToolPermission::Ask)],
+            },
+        )
+        .unwrap();
+    f.write(
+        "example",
+        &RECIPE.replace(
+            "[parameters.item]",
+            r#"
+tools = ["managed_shell"]
+[checks]
+report = "printf 'fixture check\n'"
+[parameters.item]"#,
+        ),
+    );
+    let c = f.controller.clone();
+    let approve = std::thread::spawn(move || {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < limit {
+            if let Some(request) = c.permissions.pending(None).unwrap().into_iter().next() {
+                c.permissions.approve(&request.id).unwrap();
+                return request.id;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("No recipe check approval requested");
+    });
+    let (status, run) = f.call(
+        "POST",
+        &f.recipes("/example/run"),
+        json!({"parameters":{"item":"test"}}),
+    );
+    assert_eq!(status, 201, "{run}");
+    let id = approve.join().unwrap();
+    let card = run["card"]["id"].as_str().unwrap();
+    assert_eq!(
+        run["outcome"]["checks"]["check:report"]["state"], "passed",
+        "{run}"
+    );
+    let (status, transcript) = f.call("GET", &format!("/api/cards/{card}/transcript"), json!(null));
+    assert_eq!(status, 200, "{transcript}");
+    let rows = transcript["entries"].as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row["role"] == "tool_approval")
+        .expect("recipe check approval entry");
+    let info: Value = serde_json::from_str(row["text"].as_str().unwrap()).unwrap();
+    assert_eq!(info["request_id"], id);
+    assert_eq!(info["state"], "approved");
+}
+
 #[test]
 fn chat_and_schedule_start_new_cards_and_edited_schedules_refuse_to_run() {
     let f = Fixture::new();

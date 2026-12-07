@@ -9,13 +9,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub(crate) const NAME: &str = "agent_create";
-pub(crate) const CHAT_ONLY: &str =
-    "Agent creation requires a single model tool call in native recorded orchestrator Chat.";
+pub(crate) const CHAT_ONLY: &str = "Agent creation requires native recorded orchestrator Chat.";
+pub(crate) const BATCH_REFUSED: &str =
+    "Other calls in this turn were handled normally; this agent change did not run. Send just one agent_create, agent_edit, or agent_delete call with no other tool calls in your next model turn so the operator can review that exact proposal.";
 
 pub(crate) fn schema() -> Value {
     json!({
         "name": NAME,
-        "description": "Create a new agent in the current project or globally. Send this call alone. The operator must approve the exact definition each time. This does not grant tools or a model.",
+        "description": "Create a new agent in the current project or globally. This must be the only tool call in a native recorded orchestrator Chat turn. The operator must approve the exact definition once. This does not grant tools or a model.",
         "input_schema": {
             "type": "object",
             "additionalProperties": false,

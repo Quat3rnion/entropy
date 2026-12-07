@@ -342,6 +342,7 @@ fn managed_shell_output_is_inlined_and_bounded_after_approval() {
         "Preamble\n!`printf 'SHELL-MARKER:'; printf '%9000s' tail`\nEnd",
     );
     let (approved, answered) = std::sync::mpsc::channel();
+    let (resolved, decision) = std::sync::mpsc::channel();
     let controller = Arc::clone(&f.controller);
     let project = f.project.clone();
     let turn = std::thread::spawn(move || {
@@ -362,6 +363,11 @@ fn managed_shell_output_is_inlined_and_bounded_after_approval() {
                 );
                 assert!(remember_options.contains(&harness::tool_permissions::Remember::Project));
                 approved.send(request_id).unwrap();
+            } else if let ChatEvent::ApprovalResolved {
+                request_id, state, ..
+            } = event
+            {
+                resolved.send((request_id, state)).unwrap();
             } else if let ChatEvent::ToolResult { output, .. } = event {
                 assert!(
                     !output.contains("SHELL-MARKER"),
@@ -376,6 +382,7 @@ fn managed_shell_output_is_inlined_and_bounded_after_approval() {
     assert_eq!(f.controller.permissions.pending(None).unwrap()[0].id, id);
     f.controller.permissions.approve(&id).unwrap();
     let result = turn.join().unwrap().unwrap();
+    assert_eq!(decision.try_recv().unwrap(), (id, "approved".into()));
     assert_eq!(result.error, None);
     let requests = seen.lock().unwrap();
     let text = user_message(&requests[0]);

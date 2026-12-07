@@ -77,7 +77,7 @@ module.exports = suite('m726', [
     await r1.locator('summary').focus(); await t.page.keyboard.press('Enter'); await r1.locator('[data-tool-result]').waitFor(); await r1.locator('[data-raw-toggle]').click(); assert.match(await r1.locator('[data-raw-args]').innerText(), /"limit": 20/); assert.match(await r1.locator('[data-truncated]').innerText(), /4000 characters/);
     await r2.locator('summary').click(); assert.ok(await r2.locator('pre.tc-err').isVisible(), 'error output is not error-toned'); await noOverflow(t); await view(t); await t.shot(`m726-tools-${t.vpName}.png`);
   }},
-  {name: 'm726 approval: the card shows tool and arguments; Approve and Deny call the endpoints, show the outcome and disable; an unanswered card says the run continued', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'm726 approval: decided calls collapse and keep details; an unanswered card says the run continued', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const posted = []; await fake(t.page).route(['POST /api/permissions/approvals/{id}/approve', 'POST /api/permissions/approvals/{id}/deny'], r => { posted.push([r.request().method() + ' ' + new URL(r.request().url()).pathname, r.request().postDataJSON()]); return json(r, {id: r.params.id, state: r.op.key.endsWith('/approve') ? 'approved' : 'denied'}); }, {url: /\/api\/permissions\/approvals\/[^/]+\/(approve|deny)$/});
     await open(t); await ask(t, 'run it'); const a = asst(t); await a.waitFor();
     await ev(t, 'approval', {id: 'c1', name: 'bash', request_id: 'apr-1111', arguments: {command: 'ls -la'}, resources: [{command: 'ls -la'}], remember_options: ['once', 'session', 'project']}); await ev(t, 'approval', {id: 'c2', name: 'write_file', request_id: 'apr-2222', arguments: {path: 'a.txt'}});
@@ -86,11 +86,15 @@ module.exports = suite('m726', [
     assert.match(await c1.getByRole('list', {name: 'Permission resources'}).innerText(), /command: ls -la/);
     const scope = c1.getByLabel('Approve for');
     assert.deepEqual(await scope.locator('option').allTextContents(), ['Once', 'This session', 'Always for this project']);
-    await scope.selectOption('session');
-    await c1.locator('[data-approve]').click(); await c1.locator('[data-decision]').waitFor(); assert.match(await c1.locator('[data-decision]').innerText(), /Approved/);
-    assert.ok(await c1.locator('[data-approve]').isDisabled() && await c1.locator('[data-deny]').isDisabled(), 'buttons stay enabled after a decision');
-    await c2.locator('[data-deny]').click(); await c2.locator('[data-decision]').waitFor(); assert.match(await c2.locator('[data-decision]').innerText(), /Denied/);
-    assert.deepEqual(posted, [['POST /api/permissions/approvals/apr-1111/approve', {remember: 'session'}], ['POST /api/permissions/approvals/apr-2222/deny', {}]]);
+    await scope.selectOption('project');
+    await c1.locator('[data-approve]').click(); await c1.locator('[data-decision]').waitFor();
+    assert.match(await c1.locator('[data-decision]').innerText(), /approved.*remembered/);
+    assert.equal(await c1.getByLabel('Command', {exact: true}).isVisible(), false);
+    await c1.locator('summary').press('Enter');
+    await c1.getByLabel('Command', {exact: true}).waitFor();
+    assert.equal(await c1.locator('[data-approve], [data-deny]').count(), 0);
+    await c2.locator('[data-deny]').click(); await c2.locator('[data-decision]').waitFor(); assert.match(await c2.locator('[data-decision]').innerText(), /denied/);
+    assert.deepEqual(posted, [['POST /api/permissions/approvals/apr-1111/approve', {remember: 'project'}], ['POST /api/permissions/approvals/apr-2222/deny', {}]]);
     await ev(t, 'approval', {id: 'c3', name: 'bash', request_id: 'apr-3333', arguments: {command: 'rm x'}}); await ev(t, 'done', DONE('The tool awaits approval.'));
     const c3 = a.locator('[data-chat-approval=apr-3333]'); await c3.locator('[data-orphan]').waitFor(); assert.match(await c3.locator('[data-orphan]').innerText(), /run continued without it/); assert.equal(await c1.locator('[data-orphan]').count(), 0);
     await noOverflow(t); await view(t); await t.shot(`m726-approval-done-${t.vpName}.png`);

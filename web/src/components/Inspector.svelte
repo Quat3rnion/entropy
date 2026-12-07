@@ -41,11 +41,9 @@
   import {runForAttempt, quickLabel, autoRunOffered} from '../lib/boardText.js';
 
   // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
-  // Cancel is accepted from ready and running; the controller refuses it elsewhere.
   const QUICK = {draft: ['ready'], ready: ['pause'], running: ['review', 'pause'], paused: ['resume']};
-  const CANCELLABLE = new Set(['ready', 'running', 'plan_ready']);
   // Automatic runs (M7.22) are offered until the card is finished. A running card has a run, so the form is hidden (see autoRunOffered).
-  const NEEDS_WORKFLOW = new Set(['triage', 'todo', 'blocked', 'review', 'done', 'canceled']);
+  const NEEDS_WORKFLOW = new Set(['draft', 'triage', 'todo', 'blocked', 'review', 'done', 'canceled']);
 
   const d = $derived(ui.detail);
   const card = $derived(d?.card);
@@ -112,7 +110,7 @@
           {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}
           {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{quickLabel(a)}</button>{/each}
           {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={() => (ui.tab = 'workflow')}>Workflow actions</button>{/if}
-          {#if !bestOfActive && CANCELLABLE.has(card.status)}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
+          {#if !bestOfActive && card.allowed_moves?.includes('canceled')}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
         </div>
         {#if stall && bestOfActive}<p class="note warn" role="status" data-stalled-card><b>Best-of attempt stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. It will not retry automatically.</p>
         {:else if stall}<div class="note warn" role="status" data-stalled-card><p><b>Stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. Nothing works on this card, and it still takes a capacity slot. The controller does not release it by itself.</p>

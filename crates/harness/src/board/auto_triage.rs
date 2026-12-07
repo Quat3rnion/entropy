@@ -143,6 +143,39 @@ pub(super) fn is_tracker(conn: &Connection, id: &str) -> Result<bool, BoardError
     .map_err(board_io)
 }
 
+pub(super) fn require_early_close_allowed(
+    conn: &Connection,
+    card: &Card,
+) -> Result<(), BoardError> {
+    if is_tracker(conn, &card.id)? {
+        return Err(BoardError::PlanConflict(format!(
+            "Cannot close auto-triage tracker {} before it settles. Its children must record their handoffs and the tracker must satisfy its completion checks.",
+            card.id
+        )));
+    }
+    let tracker: Option<String> = conn
+        .query_row(
+            "SELECT child.source_id FROM auto_triage_children child WHERE child.card_id=?1
+             AND (
+                 NOT EXISTS (SELECT 1 FROM card_handoffs WHERE card_id=?1)
+                 OR NOT EXISTS (
+                     SELECT 1 FROM cards tracker WHERE tracker.id=child.source_id
+                     AND tracker.status IN ('done','archived')
+                 )
+             )",
+            [&card.id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(board_io)?;
+    if let Some(tracker) = tracker {
+        return Err(BoardError::PlanConflict(format!(
+            "Cannot close this auto-triage child in an early phase. Its tracker needs a handoff from finished work, not an earlier attempt. Open tracker card {tracker} to see the split."
+        )));
+    }
+    Ok(())
+}
+
 impl Board {
     pub(crate) fn split_prerequisites(
         &self,
@@ -933,6 +966,27 @@ mod tests {
             .force_block(&source.id, super::super::BlockKind::NeedsInput, "reopen")
             .is_err());
         assert!(board.archive(&source.id).is_err());
+        for (id, name) in [(&source.id, "tracker"), (first, "child"), (second, "child")] {
+            let card = board.card(id).unwrap();
+            let moves = board.card_moves(&card).unwrap();
+            assert!(!moves.allowed_moves.contains(&CardStatus::Canceled));
+            assert!(!moves.allowed_moves.contains(&CardStatus::Archived));
+            let agent = board.inspect_for_agent(&project, id).unwrap();
+            assert!(!agent["allowed_moves"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|move_to| { move_to == "canceled" || move_to == "archived" }));
+            for result in [board.cancel(id), board.archive(id)] {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains(&source.id) && error.contains(name) && error.contains("handoff"),
+                    "{error}"
+                );
+                assert_eq!(board.card(id).unwrap(), card);
+                assert_eq!(board.card(&dependent.id).unwrap().status, CardStatus::Todo);
+            }
+        }
         assert!(board
             .delegate_batch("duplicate", &source.id, Vec::new(), false)
             .is_err());
@@ -1016,6 +1070,10 @@ mod tests {
             &dependent.id
         ));
         assert_eq!(board.card(&source.id).unwrap().status, CardStatus::Triage);
+        assert!(
+            board.archive(&source.id).is_err(),
+            "the tracker's own completion checks still gate its dependents"
+        );
         board.set_completion_contract(&source.id, &[]).unwrap();
         assert!(dispatches(
             &dispatcher.plan(&project).unwrap(),
@@ -1023,6 +1081,10 @@ mod tests {
         ));
         assert_eq!(board.card(&source.id).unwrap().status, CardStatus::Done);
         assert!(!dispatches(&dispatcher.plan(&project).unwrap(), &source.id));
+        assert_eq!(
+            board.archive(&source.id).unwrap().status,
+            CardStatus::Archived
+        );
     }
 
     fn finish(board: &Board, id: &str) {
@@ -1031,6 +1093,87 @@ mod tests {
         }
         board.mark_running(id).unwrap();
         board.complete_card(id, "Complete", "{}").unwrap();
+    }
+
+    #[test]
+    fn forge_requeued_split_child_cannot_close_with_an_old_handoff() {
+        use crate::forge::ForgeKind;
+        use crate::forge_feed::{Activity, EventKind, Item};
+        use crate::forge_store::ForgeLinkKind;
+
+        let (board, project, source) = setup();
+        let mut plan = split();
+        let Decision::Split { children, .. } = &mut plan else {
+            unreachable!();
+        };
+        children[1].depends_on.clear();
+        let claim = board.claim_auto_triage(&source).unwrap().unwrap();
+        let ApplyResult::Split { card_ids } = board.apply_auto_triage(&claim, &plan).unwrap()
+        else {
+            panic!("expected split");
+        };
+        let [first, second] = card_ids.as_slice() else {
+            panic!("expected two children");
+        };
+        let dependent = board
+            .create_triage_card(&project, "Wait for tracker", "", 0)
+            .unwrap();
+        board.add_dependency(&dependent.id, &source.id).unwrap();
+        board.specify_card(&dependent.id, "wait", "", "").unwrap();
+        board.promote_ready(&project).unwrap();
+        finish(&board, first);
+        let dependency = board
+            .create_card(&project, "Wait for rework", "", 0, &[])
+            .unwrap();
+        board.add_dependency(first, &dependency.id).unwrap();
+        let url = "https://github.com/example/repo/pull/1";
+        let feedback = Activity {
+            id: "changes-requested".into(),
+            item: Item {
+                forge: ForgeKind::GitHub,
+                host: "github.com".into(),
+                repo: "example/repo".into(),
+                kind: ForgeLinkKind::MergeRequest,
+                number: 1,
+            },
+            item_url: url.into(),
+            kind: EventKind::ChangesRequested,
+            label: "Changes requested".into(),
+            author: None,
+            url: url.into(),
+            text: "Please revise.".into(),
+            at: chrono::Utc::now(),
+            not_on_allowlist: false,
+            read: false,
+        };
+        assert!(board
+            .forge_rework(first, &feedback, "> Please revise.")
+            .unwrap());
+        let requeued = board.card(first).unwrap();
+        assert_eq!(requeued.status, CardStatus::Todo);
+        for result in [board.archive(first), board.cancel(first)] {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains(&source.id) && error.contains("handoff"),
+                "{error}"
+            );
+        }
+        finish(&board, second);
+        board.promote_ready(&project).unwrap();
+        assert_eq!(board.card(&source.id).unwrap().status, CardStatus::Triage);
+        assert_eq!(board.card(&dependent.id).unwrap().status, CardStatus::Todo);
+        finish(&board, &dependency.id);
+        // Completion keeps one handoff per card; drop the old one so the
+        // reworked child can hand off again.
+        board
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM card_handoffs WHERE card_id=?1", [first])
+            .unwrap();
+        finish(&board, first);
+        board.promote_ready(&project).unwrap();
+        assert_eq!(board.card(&source.id).unwrap().status, CardStatus::Done);
+        assert_eq!(board.card(&dependent.id).unwrap().status, CardStatus::Ready);
     }
 
     #[test]

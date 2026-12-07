@@ -64,14 +64,16 @@ impl CardStatus {
     pub(crate) fn move_targets(self) -> &'static [Self] {
         use CardStatus::*;
         match self {
-            Draft | Paused => &[Ready],
+            Draft => &[Ready, Canceled, Archived],
+            Paused => &[Ready],
             Ready => &[Running, Paused, Canceled],
             PlanReady => &[Canceled],
             Running => &[Blocked, Paused, Canceled, Review],
             Blocked => &[Ready, Archived],
             Review => &[Review],
             Done | Canceled => &[Archived],
-            Triage | Todo | Archived => &[],
+            Triage | Todo => &[Canceled, Archived],
+            Archived => &[],
         }
     }
 
@@ -246,7 +248,10 @@ mod move_hint_tests {
             Todo
         );
         let report = view(&waiting.id);
-        assert_eq!(report["allowed_actions"], json!(["unblock", "promote"]));
+        assert_eq!(
+            report["allowed_actions"],
+            json!(["cancel", "unblock", "promote", "archive"])
+        );
         assert!(board.unblock_card(&waiting.id).is_ok());
         fixture.insert("blocked_todo".into(), json!({
             "status": Todo, "allowed_moves": report["allowed_moves"], "allowed_actions": report["allowed_actions"],
@@ -351,7 +356,15 @@ impl fmt::Display for BoardError {
         match self {
             Self::NotFound(id) => write!(f, "not found: {id}"),
             Self::InvalidTransition { from, to } => {
-                write!(f, "invalid transition {from:?} -> {to:?}")
+                let actions = CardMoves::for_card(*from, false);
+                let moves = actions
+                    .allowed_moves
+                    .iter()
+                    .map(|status| status.as_str())
+                    .collect::<Vec<_>>();
+                write!(f, "invalid transition {from:?} -> {to:?}. Allowed moves: {}. Use the matching Workflow or card action: {}.",
+                    if moves.is_empty() { "none".into() } else { moves.join(", ") },
+                    if actions.allowed_actions.is_empty() { "none".into() } else { actions.allowed_actions.join(", ") })
             }
             Self::Cycle(id) => write!(f, "dependency cycle at {id}"),
             Self::AlreadyExists(id) => write!(f, "already exists: {id}"),
@@ -1146,7 +1159,7 @@ impl Board {
         if matches!(card.status, CardStatus::Triage | CardStatus::Done)
             && !matches!(
                 to,
-                CardStatus::Triage | CardStatus::Done | CardStatus::Archived
+                CardStatus::Triage | CardStatus::Done | CardStatus::Canceled | CardStatus::Archived
             )
             && auto_triage::is_tracker(conn, &card.id)?
         {
@@ -1236,6 +1249,20 @@ impl Board {
         let blocked_todo = card.status == CardStatus::Todo
             && Self::active_block_source(&conn, &card.id)?.is_some();
         let mut moves = CardMoves::for_card(card.status, blocked_todo);
+        if matches!(
+            card.status,
+            CardStatus::Draft | CardStatus::Triage | CardStatus::Todo
+        ) && Self::require_early_close_allowed(&conn, card).is_err()
+        {
+            moves.allowed_moves = if card.status == CardStatus::Draft {
+                &[CardStatus::Ready]
+            } else {
+                &[]
+            };
+            moves
+                .allowed_actions
+                .retain(|&action| !matches!(action, "cancel" | "archive"));
+        }
         if card.status == CardStatus::Triage && auto_triage::is_tracker(&conn, &card.id)? {
             moves.allowed_actions.retain(|action| *action != "specify");
         }
@@ -1304,6 +1331,11 @@ impl Board {
         Ok(card)
     }
 
+    fn require_early_close_allowed(conn: &Connection, card: &Card) -> Result<(), BoardError> {
+        auto_triage::require_early_close_allowed(conn, card)?;
+        delegation::require_early_close_allowed(conn, card)
+    }
+
     fn transition_in(
         conn: &Connection,
         card: &mut Card,
@@ -1323,6 +1355,15 @@ impl Board {
         }
         if require_idle && card.status == to {
             return Ok(());
+        }
+        // A blocked Todo can retain an attempt. The early-close transitions
+        // must not close a card while its worker still owns that attempt.
+        if matches!(
+            card.status,
+            CardStatus::Draft | CardStatus::Triage | CardStatus::Todo
+        ) && matches!(to, CardStatus::Canceled | CardStatus::Archived)
+        {
+            Self::require_early_close_allowed(conn, card)?;
         }
         publication::require_idle(conn, id)?;
         let manual_rework = card.status == CardStatus::Todo
@@ -1367,8 +1408,10 @@ impl Board {
             conn.execute("DELETE FROM review_manual_queue WHERE card_id = ?1", [id])
                 .map_err(board_io)?;
         }
-        if to == CardStatus::Archived {
+        if matches!(to, CardStatus::Archived | CardStatus::Canceled) {
             Self::clear_active_block(conn, id)?;
+        }
+        if to == CardStatus::Archived {
             Self::release_children_in(conn, id, actor)?;
         }
         Ok(())

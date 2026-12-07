@@ -691,7 +691,8 @@ impl Api {
                 match chosen {
                     None => ok(Value::Null),
                     Some(id) => match (sessions.get(&id), sessions.transcript(&id)) {
-                        (Ok(session), Ok(entries)) => {
+                        (Ok(session), Ok(mut entries)) => {
+                            self.transcript_approval_states(&id, &mut entries);
                             ok(json!({"session": session, "entries": entries, "runs": runs}))
                         }
                         (Err(err), _) | (_, Err(err)) => bad(&err.to_string()),
@@ -2022,6 +2023,46 @@ impl Api {
                         });
                         ok(json!(requests))
                     }
+                    Err(err) => bad(&err),
+                }
+            }
+            GetSessionsSessionApprovalReview => {
+                match self.approval_principal_role(token) {
+                    Ok(None) => {
+                        return (
+                            401,
+                            json!({"error":"Sign in to view the approval."}).to_string(),
+                        )
+                    }
+                    Ok(Some(role)) if role >= crate::auth::Role::Operator => {}
+                    Ok(Some(_)) => {
+                        return (
+                            403,
+                            json!({"error":"An Operator role is required."}).to_string(),
+                        )
+                    }
+                    Err(refusal) => return refusal,
+                }
+                let session = &parts[2];
+                let id = &parts[4];
+                let entries = match self.controller.sessions.recorded_transcript(session) {
+                    Ok(entries) => entries,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let found = entries.iter().find_map(|entry| {
+                    let info = Self::transcript_approval(entry)?;
+                    (info["request_id"].as_str() == Some(id)).then_some(info)
+                });
+                let Some(info) = found else {
+                    return not_found("No approval for this transcript.");
+                };
+                match self
+                    .controller
+                    .permissions
+                    .transcript_review(Self::approval_session(&info, session), id)
+                {
+                    Ok(Some(review)) => ok(json!(review)),
+                    Ok(None) => not_found("No decided proposal for this approval."),
                     Err(err) => bad(&err),
                 }
             }
@@ -3384,7 +3425,10 @@ impl Api {
             GetSessionsSessionTranscript => {
                 let session_id = &parts[2];
                 match self.controller.sessions.transcript(session_id) {
-                    Ok(entries) => ok(json!(entries)),
+                    Ok(mut entries) => {
+                        self.transcript_approval_states(session_id, &mut entries);
+                        ok(json!(entries))
+                    }
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -5092,6 +5136,49 @@ impl Api {
         }
     }
 
+    fn transcript_approval_states(
+        &self,
+        session: &str,
+        entries: &mut [crate::sessions::TranscriptEntry],
+    ) {
+        for entry in entries {
+            let Some(mut info) = Self::transcript_approval(entry) else {
+                continue;
+            };
+            let Some(id) = info["request_id"].as_str() else {
+                continue;
+            };
+            if let Ok(Some((state, remembered))) = self
+                .controller
+                .permissions
+                .transcript_decision(Self::approval_session(&info, session), id)
+            {
+                info["state"] = json!(state);
+                info["remembered"] = json!(remembered);
+            }
+            info["transcript_session"] = json!(session);
+            if let Some(obj) = info.as_object_mut() {
+                obj.remove("approval_session");
+                obj.remove("review");
+            }
+            entry.text = info.to_string();
+        }
+    }
+
+    fn transcript_approval(entry: &crate::sessions::TranscriptEntry) -> Option<Value> {
+        if entry.role != "tool_approval" {
+            return None;
+        }
+        serde_json::from_str::<Value>(&entry.text)
+            .ok()
+            .filter(Value::is_object)
+    }
+
+    fn approval_session<'a>(info: &'a Value, transcript: &'a str) -> Option<&'a str> {
+        info.get("approval_session")
+            .map_or(Some(transcript), Value::as_str)
+    }
+
     fn card_action(&self, card_id: &str, action: &str) -> (u16, String) {
         let result = match action {
             "ready" => self.controller.board.ready(card_id),
@@ -5579,11 +5666,22 @@ impl Api {
             return;
         }
         let mut response = json_response(status, text.clone());
+        if route.trim_matches('/') == "api/permissions/pending"
+            || matches!(
+                request_parts.as_slice(),
+                ["api", "sessions" | "cards", _, "transcript"]
+                    | ["api", "sessions", _, "approvals", _, "review"]
+            )
+        {
+            response = response
+                .with_header(http_header("Cache-Control", "no-store"))
+                .with_header(http_header("Vary", "Cookie, Authorization"))
+                .with_header(http_header("Referrer-Policy", "no-referrer"));
+        }
         if matches!(route.trim_matches('/'), "api/updates" | "api/updates/check") {
             response = response.with_header(http_header("Cache-Control", "no-store"));
         }
         if route == "/api/phone/git-credential"
-            || route.trim_matches('/') == "api/permissions/pending"
             || route.trim_matches('/') == "api/providers/oauth/callback"
             || route.starts_with("/api/providers/oauth/")
             || route.trim_matches('/').starts_with("api/messaging")
@@ -6244,6 +6342,63 @@ mod approval_preview_tests {
         })
     }
 
+    #[test]
+    fn exact_expiry_records_one_decision_and_preserves_an_operator_win() {
+        use crate::tool_permissions::ApprovalScope;
+        let dir = Controller::scratch("approval-expiry-events");
+        let c = Controller::open_event_memory_fixture(&dir, 1).unwrap();
+        let project = c.board.create_project("Approval events").unwrap();
+        let session = c.sessions.create("reviewer", &project.id, "Test").unwrap();
+        let proposal = preview("agent_edit");
+        let hash = crate::types::revision_of(proposal.to_string().as_bytes());
+        for (caller, state) in [("timer", "expired"), ("operator", "approved")] {
+            let request = c
+                .permissions
+                .request_with_proposal(
+                    "reviewer",
+                    "agent_edit",
+                    &hash,
+                    &ApprovalScope {
+                        project: Some(&project.id),
+                        session: Some(&session.id),
+                        profile: Some("general"),
+                        card: None,
+                        caller,
+                    },
+                    &[],
+                    &proposal,
+                )
+                .unwrap();
+            if state == "approved" {
+                c.permissions.approve(&request.id).unwrap();
+            }
+            assert_eq!(
+                c.permissions.expire_pending(&request.id).unwrap(),
+                state == "expired"
+            );
+            assert!(!c.permissions.expire_pending(&request.id).unwrap());
+            let events = c
+                .event_log
+                .view(&project.id, "general")
+                .recent(i64::MAX, 100)
+                .unwrap();
+            let matching: Vec<_> = events["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["body"]["id"] == request.id)
+                .collect();
+            assert_eq!(matching.len(), 2, "{events}");
+            assert_eq!(matching[1]["kind"], "approval.request");
+            assert_eq!(matching[0]["kind"], "approval.decision");
+            assert_eq!(matching[0]["session"], session.id);
+            assert_eq!(
+                matching[0]["body"],
+                json!({"id":request.id,"tool":"agent_edit","state":state})
+            );
+        }
+    }
+
     fn api() -> Api {
         let state = Controller::scratch("approval-preview-api");
         let mut api = Api::new(Arc::new(Controller::open_fixture(&state, 1).unwrap()));
@@ -6263,6 +6418,121 @@ mod approval_preview_tests {
             );
         }
         assert!(api.controller.permissions.pending(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_child_transcript_resolves_the_request_in_its_parent_approval_scope() {
+        let api = api();
+        let c = &api.controller;
+        let project = c.board.create_project("Test").unwrap();
+        let parent = c
+            .sessions
+            .create("orchestrator", &project.id, "Parent")
+            .unwrap();
+        let child = c.sessions.create("reviewer", &project.id, "Child").unwrap();
+        let context = crate::run_context::RunContext::chat(
+            crate::run_context::RunIdentity::new(
+                c.platform,
+                &project.id,
+                "orchestrator",
+                Some(&parent.id),
+                "test",
+            ),
+            Some(&c.permissions),
+            false,
+            &[],
+            &[],
+        );
+        let child_context = context.child("reviewer", &child.id, &parent.id, &[], &c.permissions);
+        let preview = preview("agent_edit");
+        let hash = crate::types::revision_of(preview.to_string().as_bytes());
+        let request = c
+            .permissions
+            .request_with_proposal(
+                "reviewer",
+                "agent_edit",
+                &hash,
+                &child_context.approval_scope(),
+                &[],
+                &preview,
+            )
+            .unwrap();
+        assert_eq!(request.session.as_deref(), Some(parent.id.as_str()));
+        let mut tracker = crate::approval_transcript::ToolApproval::default();
+        let (event, pending) = tracker
+            .pending(
+                "child",
+                &json!({"name":"reviewer","scope":"project"}),
+                &request,
+                Some((&c.sessions, child.id.as_str())),
+            )
+            .wire();
+        assert_eq!(event, "approval");
+        assert_eq!(pending["transcript_session"], child.id);
+        assert!(pending.get("approval_session").is_none() && pending.get("proposal").is_none());
+        c.permissions.approve(&request.id).unwrap();
+        let (event, resolved) = tracker.resolved(Some(&c.permissions)).unwrap().wire();
+        assert_eq!(event, "approval_resolved");
+        assert_eq!(resolved["state"], "approved");
+        assert_eq!(resolved["transcript_session"], child.id);
+        assert!(resolved.get("approval_session").is_none() && resolved.get("proposal").is_none());
+        let path = format!("/api/sessions/{}/transcript", child.id);
+        let (status, entries) = api.handle("GET", &path, "");
+        assert_eq!(status, 200, "{entries}");
+        let rows: Value = serde_json::from_str(&entries).unwrap();
+        let approval: Value = serde_json::from_str(rows[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(approval["state"], "approved");
+        assert!(approval.get("approval_session").is_none() && approval.get("review").is_none());
+        let owner = c
+            .auth
+            .setup_owner("owner", "fixture-password")
+            .unwrap()
+            .unwrap();
+        let path = format!("/api/sessions/{}/approvals/{}/review", child.id, request.id);
+        assert_eq!(
+            api.handle_with_auth("GET", &path, "", Some(&owner.token)).0,
+            200
+        );
+
+        let socket = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let root = format!("http://{}", socket.server_addr());
+        let paths = [
+            path,
+            format!("/api/sessions/{}/transcript", child.id),
+            "/api/cards/unused/transcript".into(),
+            "/api/permissions/pending".into(),
+        ];
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for _ in 0..4 {
+                    api.respond(
+                        socket
+                            .recv_timeout(std::time::Duration::from_secs(10))
+                            .unwrap()
+                            .unwrap(),
+                    );
+                }
+            });
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap();
+            for path in paths {
+                let response = client
+                    .get(format!("{root}{path}"))
+                    .header("Cookie", format!("entropy_session={}", owner.token))
+                    .send()
+                    .unwrap();
+                assert_eq!(response.headers()["cache-control"], "no-store", "{path}");
+                assert!(
+                    response.headers()["vary"]
+                        .to_str()
+                        .unwrap()
+                        .contains("Cookie"),
+                    "{path}"
+                );
+            }
+        });
     }
 
     #[test]

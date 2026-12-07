@@ -827,11 +827,21 @@ impl Builtin {
             }
             Self::Glob => {
                 let pattern = Self::arg_str(args, "pattern")?;
+                let glob = crate::glob_pattern::GlobPattern::new(pattern).map_err(|err| {
+                    ToolError::BadArguments(format!("{err} {}", crate::glob_pattern::SYNTAX))
+                })?;
                 let mut found = Vec::new();
-                collect_files(&ctx.root, &ctx.root, pattern, &mut found);
+                collect_files(&ctx.root, &glob, &mut found);
                 found.sort();
                 Ok(ToolResult {
-                    output: found.join("\n"),
+                    output: if found.is_empty() {
+                        format!(
+                            "No files match {pattern:?}. {}",
+                            crate::glob_pattern::SYNTAX
+                        )
+                    } else {
+                        found.join("\n")
+                    },
                     log_handle: None,
                     revision: None,
                 })
@@ -3366,30 +3376,21 @@ fn glob_matches(pattern: &str, path: &str) -> bool {
     path == pattern || path.ends_with(pattern) || path.split('/').any(|part| part == pattern)
 }
 
-fn collect_files(root: &PathBuf, dir: &PathBuf, pattern: &str, out: &mut Vec<String>) {
-    for entry in walk(dir) {
+fn collect_files(
+    root: &PathBuf,
+    pattern: &crate::glob_pattern::GlobPattern,
+    out: &mut Vec<String>,
+) {
+    for entry in walk(root) {
         let rel = entry
             .strip_prefix(root)
             .unwrap()
             .to_string_lossy()
             .to_string();
-        if glob_match(pattern, &rel) {
+        if pattern.matches(&rel) {
             out.push(rel);
         }
     }
-}
-
-fn glob_match(pattern: &str, value: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return value.starts_with(prefix);
-    }
-    if let Some(suffix) = pattern.strip_prefix('*') {
-        return value.ends_with(suffix);
-    }
-    pattern == value || value.ends_with(pattern)
 }
 
 #[derive(Debug, Clone)]
@@ -3769,8 +3770,8 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["path"]),
         ),
         "glob" => (
-            "List files matching a pattern. Supports * wildcards and suffix matching. Returns sorted relative paths.",
-            json!({"pattern": {"type": "string", "description": "Pattern like *.rs or src/*.rs"}}),
+            "Find files by checkout-relative path and return sorted paths. Use ** across directories, * and ? within a segment, {a,b} for alternatives, and [...] for a character class. A pattern without / matches file names at any depth.",
+            json!({"pattern": {"type": "string", "description": "Example: web/src/**/*.{svelte,js}, src/*.rs, or *.rs"}}),
             json!(["pattern"]),
         ),
         "grep" => (
@@ -3909,7 +3910,7 @@ pub fn schema(name: &str) -> Option<Value> {
         ),
         "board_inspect" => (
             "List the current project's cards (id, status, priority, title), or read one card with its details and allowed_moves when card_id is given.",
-            json!({"card_id": {"type": "string", "description": "Card id; omit to list every card in the project"}}),
+            json!({"card_id": {"type": "string", "description": "Full card ID or unique prefix in this project, e.g. card-986c2eec or 986c2eec. Omit to list cards."}}),
             json!([]),
         ),
         "runbook" => (

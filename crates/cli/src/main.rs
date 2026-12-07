@@ -212,6 +212,20 @@ enum Cmd {
         #[arg(long)]
         card: String,
     },
+    /// Cancel a card without dispatching it.
+    CancelCard {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        card: String,
+    },
+    /// Archive a card and release cards that wait for it.
+    ArchiveCard {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        card: String,
+    },
     /// Complete a card with a summary and metadata JSON.
     CompleteCard {
         #[arg(long)]
@@ -737,6 +751,27 @@ fn main() {
         Cmd::UnblockCard { dir, card } => {
             let controller = open(&dir, 1);
             match controller.board.unblock_card(&card) {
+                Ok(card) => println!("{}", serde_json::to_string(&card).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        command @ (Cmd::CancelCard { .. } | Cmd::ArchiveCard { .. }) => {
+            let (dir, card, cancel) = match &command {
+                Cmd::CancelCard { dir, card } => (dir, card, true),
+                Cmd::ArchiveCard { dir, card } => (dir, card, false),
+                _ => unreachable!(),
+            };
+            let result = harness::board::Board::open(&dir.join("board.db")).and_then(|board| {
+                if cancel {
+                    board.cancel(card)
+                } else {
+                    board.archive(card)
+                }
+            });
+            match result {
                 Ok(card) => println!("{}", serde_json::to_string(&card).unwrap_or_default()),
                 Err(err) => {
                     eprintln!("error: {err}");

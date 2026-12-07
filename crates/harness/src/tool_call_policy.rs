@@ -154,7 +154,7 @@ impl Question<'_> {
         if self.request.state == ApprovalState::Pending {
             on_pending(&self.request);
         }
-        let decision =
+        let mut decision =
             self.store
                 .take_decision(&self.request.id, Instant::now() + wait, &cancelled)?;
         if cancelled() {
@@ -163,8 +163,18 @@ impl Question<'_> {
         }
         if decision.is_none() && crate::agent_change_tool::exact_approval(&self.request.tool) {
             // Exact proposals cannot resume after the wait expires.
-            let _ = self.store.deny(&self.request.id);
-            return Err("The agent change approval expired.".into());
+            if self.store.expire_pending(&self.request.id)? {
+                let waited = if wait.subsec_nanos() > 0 {
+                    format!("{} milliseconds", wait.as_millis())
+                } else {
+                    format!("{} seconds", wait.as_secs())
+                };
+                return Err(format!("The agent change approval expired after {waited}. Nobody decided. Call {} again to create a new approval request.", self.request.tool));
+            } else {
+                decision =
+                    self.store
+                        .take_decision(&self.request.id, Instant::now(), &cancelled)?;
+            }
         }
         Ok(match decision {
             None => Err(self.request.id),
@@ -695,42 +705,43 @@ fn decide_inner<'a>(
         allowlist(run, tool, None)?;
     }
     preflight(run, tool, args)?;
-    let needs_effect = if let Some(write) = crate::board_tools::WriteTool::find(tool) {
-        if run.permissions().is_none() {
-            return Err(Denial::Rule(
-                "board writes require a permission-checked run".into(),
-            ));
-        }
-        let project = run
-            .project()
-            .ok_or_else(|| Denial::Early("board writes require a project scope".into()))?;
-        if ctx.services.project.as_deref() != Some(project) {
-            return Err(Denial::Early(
-                "board write project context does not match".into(),
-            ));
-        }
-        let board = ctx
-            .board
-            .as_ref()
-            .ok_or_else(|| Denial::Early("board writes require a controller board".into()))?;
-        let command = crate::board_tools::Command::parse(write, args).map_err(Denial::Early)?;
-        board
-            .agent_write_will_mutate(
-                &crate::board::agent_writes::Actor {
-                    project,
-                    agent: run.agent(),
-                    session: run.session().unwrap_or_default(),
-                    proposal: run.workspace_read_only(),
-                },
-                &command,
-                tool,
-                call.id,
-                args,
-            )
-            .map_err(|e| Denial::Early(e.to_string()))?
-    } else {
-        true
-    };
+    let (needs_effect, canonical_card) =
+        if let Some(write) = crate::board_tools::WriteTool::find(tool) {
+            if run.permissions().is_none() {
+                return Err(Denial::Rule(
+                    "board writes require a permission-checked run".into(),
+                ));
+            }
+            let project = run
+                .project()
+                .ok_or_else(|| Denial::Early("board writes require a project scope".into()))?;
+            if ctx.services.project.as_deref() != Some(project) {
+                return Err(Denial::Early(
+                    "board write project context does not match".into(),
+                ));
+            }
+            let board = ctx
+                .board
+                .as_ref()
+                .ok_or_else(|| Denial::Early("board writes require a controller board".into()))?;
+            let command = crate::board_tools::Command::parse(write, args).map_err(Denial::Early)?;
+            board
+                .agent_write_will_mutate(
+                    &crate::board::agent_writes::Actor {
+                        project,
+                        agent: run.agent(),
+                        session: run.session().unwrap_or_default(),
+                        proposal: run.workspace_read_only(),
+                    },
+                    &command,
+                    tool,
+                    call.id,
+                    args,
+                )
+                .map_err(|e| Denial::Early(e.to_string()))?
+        } else {
+            (true, None)
+        };
     let Some(store) = run.permissions() else {
         if answer.is_some() {
             return Err(changed());
@@ -740,7 +751,14 @@ fn decide_inner<'a>(
         }
         return allow(bound, false);
     };
-    let mut check = check_resources(run, ctx, store, tool, args)?;
+    // Match per-card rules against the full ID even when an agent uses the
+    // panel's short ID. Keep the original arguments for board replay keys.
+    let canonical = canonical_card.map(|id| {
+        let mut resolved = args.clone();
+        resolved["card_id"] = Value::String(id);
+        resolved
+    });
+    let mut check = check_resources(run, ctx, store, tool, canonical.as_ref().unwrap_or(args))?;
     if proposal.is_some() {
         check_agent_change_grant(run, store, tool, &check)?;
     }

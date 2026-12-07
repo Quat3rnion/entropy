@@ -3,7 +3,7 @@ use harness::chat_model::ChatEvent;
 use harness::controller::Controller;
 use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
 use harness::server::Api;
-use harness::tool_permissions::{PermissionSet, ToolPermission, ToolRule};
+use harness::tool_permissions::{PermissionSet, Remember, ToolPermission, ToolRule};
 use serde_json::{json, Value};
 use std::sync::{mpsc, Arc};
 use tiny_http::{Header, Request, Response, Server};
@@ -119,6 +119,50 @@ fn chat_plan_mode_hides_and_denies_workspace_writes() {
         .any(|t| t["function"]["name"] == "attributed_edit"));
 }
 
+#[test]
+fn unrecorded_inline_and_model_approvals_report_an_external_decision() {
+    for inline in [true, false] {
+        let (url, _) = model([call("read", "board_inspect", json!({})), answer()]);
+        let (controller, project) = fixture(&url);
+        controller
+            .permissions
+            .set("orchestrator", &PermissionSet::new(ToolPermission::Ask))
+            .unwrap();
+        let mut requested = None;
+        let mut resolved = None;
+        controller
+            .chat_streaming(
+                &project,
+                None,
+                if inline {
+                    "@board_inspect {}"
+                } else {
+                    "List cards"
+                },
+                None,
+                None,
+                &mut |event| match event {
+                    ChatEvent::AwaitingApproval { request_id, .. } => {
+                        controller.permissions.approve(&request_id).unwrap();
+                        requested = Some(request_id);
+                    }
+                    ChatEvent::ApprovalResolved {
+                        request_id, state, ..
+                    } if state == "approved" => {
+                        resolved = Some(request_id);
+                    }
+                    _ => {}
+                },
+            )
+            .unwrap();
+        assert!(
+            requested.is_some(),
+            "the call did not request approval; inline={inline}"
+        );
+        assert_eq!(requested, resolved, "inline={inline}");
+    }
+}
+
 fn chat(
     controller: &Controller,
     project: &str,
@@ -131,6 +175,160 @@ fn chat(
     assert!(response.error.is_none(), "{:?}", response.error);
     requests.recv().unwrap();
     serde_json::from_str(outcome(&requests.recv().unwrap())).unwrap()
+}
+
+#[test]
+fn short_card_ids_work_for_agent_reads_writes_and_links() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let (controller, project) = fixture(&format!("http://{}", server.server_addr()));
+    let make = |title| {
+        controller
+            .board
+            .create_card(&project, title, "", 0, &[])
+            .unwrap()
+    };
+    let parent = make("Earlier card");
+    let child = make("Recent card");
+    let short = &child.id[..13];
+    let parent_short = &parent.id[..13];
+    let tests = [
+        ("board_inspect", json!({"card_id":short}), child.id.clone()),
+        (
+            "board_comment",
+            json!({"card_id":&short[5..],"text":"Use the visible ID."}),
+            child.id.clone(),
+        ),
+        (
+            "board_link",
+            json!({"card_id":short,"dependency_id":parent_short,"action":"add"}),
+            child.id.clone(),
+        ),
+        (
+            "board_inspect",
+            json!({"card_id":"card-"}),
+            "ambiguous".into(),
+        ),
+        (
+            "board_inspect",
+            json!({"card_id":"card-missing"}),
+            "Recent card".into(),
+        ),
+    ];
+    let model = std::thread::spawn(move || {
+        for (i, (tool, args, expected)) in tests.into_iter().enumerate() {
+            next(&server)
+                .respond(Response::from_string(
+                    call(&i.to_string(), tool, args).to_string(),
+                ))
+                .unwrap();
+            let mut request = next(&server);
+            let body = serde_json::from_reader(request.as_reader()).unwrap();
+            request
+                .respond(Response::from_string(answer().to_string()))
+                .unwrap();
+            assert!(outcome(&body).contains(&expected), "{}", outcome(&body));
+        }
+    });
+    for _ in 0..5 {
+        controller
+            .chat(&project, None, "Check and update the board", None, None)
+            .unwrap();
+    }
+    model.join().unwrap();
+    assert_eq!(
+        controller.board.card(&child.id).unwrap().dependencies,
+        [parent.id]
+    );
+    assert!(controller
+        .board
+        .events(&child.id)
+        .unwrap()
+        .iter()
+        .any(|e| e.detail.contains("Use the visible ID.")));
+}
+
+#[test]
+fn idle_early_cards_can_be_closed_without_becoming_ready() {
+    let (controller, project) = fixture("http://127.0.0.1:18402");
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    for phase in [CardStatus::Draft, CardStatus::Triage, CardStatus::Todo] {
+        for (action, expected) in [("cancel", "canceled"), ("archive", "archived")] {
+            let card = if phase == CardStatus::Draft {
+                controller
+                    .board
+                    .create_card(&project, "Draft", "", 0, &[])
+                    .unwrap()
+            } else {
+                controller
+                    .board
+                    .create_triage_card(&project, "Triage", "", 0)
+                    .unwrap()
+            };
+            if phase == CardStatus::Todo {
+                controller
+                    .board
+                    .specify_card(&card.id, "Goal", "Approach", "Acceptance")
+                    .unwrap();
+            }
+            let (status, view) = api.handle("GET", &format!("/api/cards/{}", card.id), "");
+            assert_eq!(status, 200, "{view}");
+            let view: Value = serde_json::from_str(&view).unwrap();
+            assert!(
+                view["allowed_actions"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(action)),
+                "{view}"
+            );
+            let (status, result) =
+                api.handle("POST", &format!("/api/cards/{}/{action}", card.id), "{}");
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&result).unwrap()["status"],
+                expected
+            );
+            assert!(controller.board.attempts(&card.id).unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn duplicate_agent_draft_requires_an_explicit_override() {
+    let (url, requests) = model([
+        call(
+            "duplicate",
+            "board_create_card",
+            json!({"title":"Fix flaky test!"}),
+        ),
+        answer(),
+        call(
+            "confirmed",
+            "board_create_card",
+            json!({"title":"Fix flaky test!", "allow_duplicate":true}),
+        ),
+        answer(),
+    ]);
+    let (controller, project) = fixture(&url);
+    let original = controller
+        .board
+        .create_card(&project, "Fix flaky tests", "", 0, &[])
+        .unwrap();
+    controller
+        .chat(&project, None, "Check this proposal", None, None)
+        .unwrap();
+    requests.recv().unwrap();
+    let result = requests.recv().unwrap();
+    assert!(
+        outcome(&result).contains("allow_duplicate"),
+        "{}",
+        outcome(&result)
+    );
+    assert!(outcome(&result).contains(&original.id));
+    assert_eq!(controller.board.cards(&project).unwrap().len(), 1);
+    let saved = chat(&controller, &project, None, &requests);
+    assert_ne!(saved["id"], original.id);
+    assert_eq!(controller.board.cards(&project).unwrap().len(), 2);
 }
 
 #[test]
@@ -163,7 +361,10 @@ fn create_attributes_history_and_replays_the_original_result() {
         .session_id
         .expect("the board write records its chat");
     assert_eq!(created["status"], "draft");
-    assert_eq!(created["allowed_moves"], json!(["ready"]));
+    assert_eq!(
+        created["allowed_moves"],
+        json!(["ready", "canceled", "archived"])
+    );
     let id = created["id"].as_str().unwrap();
     controller.board.ready(id).unwrap();
 
@@ -309,8 +510,16 @@ fn board_writes_use_workflow_and_ask_before_ready_cancel_and_archive() {
                         name, request_id, ..
                     } = event
                     {
+                        let remember = if name == "board_archive_card" {
+                            Remember::Project
+                        } else {
+                            Remember::Once
+                        };
                         asked.push(name);
-                        controller.permissions.approve(&request_id).unwrap();
+                        controller
+                            .permissions
+                            .approve_with(&request_id, remember)
+                            .unwrap();
                     }
                 },
             )
@@ -362,6 +571,23 @@ fn board_writes_use_workflow_and_ask_before_ready_cancel_and_archive() {
         .iter()
         .any(|event| event.detail.contains("Keep current tests.")
             && event.detail.contains(&session.id)));
+    let api = Api::new(Arc::new(controller));
+    let (status, body) = api.handle(
+        "GET",
+        &format!("/api/sessions/{}/transcript", session.id),
+        "",
+    );
+    assert_eq!(status, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    assert!(rows
+        .iter()
+        .filter(|row| row["role"] == "tool_approval")
+        .any(|row| {
+            let payload: Value = serde_json::from_str(row["text"].as_str().unwrap()).unwrap();
+            payload["name"] == "board_archive_card"
+                && payload["state"] == "approved"
+                && payload["remembered"] == true
+        }));
 }
 
 #[test]

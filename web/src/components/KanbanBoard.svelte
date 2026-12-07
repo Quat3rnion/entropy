@@ -43,6 +43,10 @@
   async function drop(e, col) { e.preventDefault(); const card = drag; drag = null; over = ''; if (card) await place(card, col); }
   async function place(card, col) {
     if (card.status === col.section.status) { live = `"${card.title}" is already in ${col.section.status}.`; ui.notice = live; return; }
+    if (['canceled', 'archived'].includes(col.section.status) && !window.confirm(`Move "${card.title}" to ${col.section.status}?`)) {
+      live = 'Move canceled.';
+      return;
+    }
     const ok = await moveCard(card.id, col.section.status, card.title);
     live = ok ? ui.notice : ui.failure;
   }

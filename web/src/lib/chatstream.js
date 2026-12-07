@@ -95,7 +95,20 @@ export function applyEvent(turn, name, data, now = 0) {
     else parts.push({kind: 'tool', id: str(d.id), name: str(d.name) || 'tool', args: null, state: isErrorOutput(d.output) ? 'error' : 'done', output: str(d.output), truncated: d.truncated === true});
   } else if (name === 'approval') {
     closeThinking(turn, now); const d = data ?? {};
-    parts.push({kind: 'approval', id: str(d.id), name: str(d.name) || 'tool', requestId: str(d.request_id), args: d.arguments ?? {}, resources: Array.isArray(d.resources) ? d.resources : [], options: Array.isArray(d.remember_options) ? d.remember_options : [], decision: '', error: '', orphan: false});
+    const requestId = str(d.request_id);
+    const retry = requestId && parts.find(p => p.kind === 'approval' && p.requestId === requestId);
+    const details = {id: str(d.id), name: str(d.name) || 'tool', requestId, args: d.arguments ?? {}, resources: Array.isArray(d.resources) ? d.resources : [], options: Array.isArray(d.remember_options) ? d.remember_options : [], orphan: false};
+    if (retry) {
+      if (!retry.decision) Object.assign(retry, details);
+      if (d.transcript_session) retry.transcriptSession = d.transcript_session;
+    } else parts.push({kind: 'approval', ...details, transcriptSession: d.transcript_session, decision: '', error: ''});
+  } else if (name === 'approval_resolved') {
+    const p = parts.find(x => x.kind === 'approval' && x.requestId === data?.request_id);
+    if (p && ['approved', 'denied', 'expired'].includes(data?.state)) {
+      p.decision = data.state;
+      p.remembered = data.remembered === true;
+      if (data.transcript_session) p.transcriptSession = data.transcript_session;
+    }
   } else if (name === 'context') {
     // M7.27: one per model request; the latest is current. The meter reads it; nothing is added to the parts.
     if (data && typeof data === 'object') turn.context = {...(turn.context ?? {}), ...data, ...(turn.runModel ? {model: turn.runModel.model} : {}), live: true};

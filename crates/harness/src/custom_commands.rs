@@ -374,10 +374,12 @@ pub(crate) fn run_shell(
     shell: &str,
     sink: &mut Option<&mut dyn FnMut(ChatEvent)>,
     checkpoint: Option<crate::checkpoints::RunScope<'_>>,
+    sessions: &crate::sessions::SessionRegistry,
 ) -> Result<String, String> {
     const TOOL: &str = "managed_shell";
     let args = json!({ "command": shell });
     let call_id = uuid::Uuid::new_v4().to_string();
+    let mut approval = crate::approval_transcript::ToolApproval::default();
     let decision = crate::tools::authorize(
         context,
         ctx,
@@ -390,19 +392,24 @@ pub(crate) fn run_shell(
         Duration::from_secs(45),
         || false,
         |request| {
+            let event = approval.pending(
+                &call_id,
+                &args,
+                request,
+                context.session().map(|id| (sessions, id)),
+            );
             if let Some(sink) = sink {
-                sink(ChatEvent::AwaitingApproval {
-                    id: call_id.clone(),
-                    name: TOOL.into(),
-                    request_id: request.id.clone(),
-                    arguments: args.clone(),
-                    resources: request.resources.clone(),
-                    remember_options: request.remember_options.clone(),
-                });
+                sink(event);
             }
         },
-    )
-    .result()?;
+    );
+    if let (Some(sink), Some(event)) = (
+        sink.as_deref_mut(),
+        approval.resolved(context.permissions()),
+    ) {
+        sink(event);
+    }
+    let decision = decision.result()?;
     if let Some(id) = decision {
         return Err(format!("{TOOL} awaits operator approval ({id})"));
     }

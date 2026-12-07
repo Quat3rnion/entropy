@@ -27,7 +27,7 @@
   import {turnCheckpoints, restoreRows} from '../lib/checkpoints.js';
   import {isReviewerSession} from '../lib/sessions.js';
   import {chatScope, lastChat, rememberChat, readingPosition, bookmark} from '../lib/chatView.js';
-  import {zenParts, workStats, callStats} from '../lib/zen.js';
+  import {zenParts, runs as zenRuns, workStats, callStats} from '../lib/zen.js';
   import {ui, projectLabel, goTo, submit, cards, need} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
   import {api, post, put, enc, noteStatus} from '../lib/api.js';
@@ -38,12 +38,14 @@
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
   import {chatSkillRecords, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
-  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, argsJson, atBottom, approvalPath, recordingNote, controlText} from '../lib/chatstream.js';
+  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText} from '../lib/chatstream.js';
   import {deliveredRole} from '../lib/steering.js';
   import ApprovalChoices from './ApprovalChoices.svelte';
   import AgentChangeReview from './AgentChangeReview.svelte';
+  import ApprovalDisclosure from './ApprovalDisclosure.svelte';
+  import ApprovalDetails from './ApprovalDetails.svelte';
   import {approvalBody, isAgentChange} from '../lib/agentChangeReview.js';
-  import {chatHistory, toolSummary, summaryText} from '../lib/toolfmt.js';
+  import {chatHistory} from '../lib/toolfmt.js';
   import AttachmentList from './AttachmentList.svelte';
   import {rememberRecords} from '../lib/attachrecords.js';
   import {callImages} from '../lib/images.js';
@@ -62,6 +64,15 @@
   let listHeight = $state(0);
   // Streaming (M7.26): the turn being streamed, its AbortController, whether the list follows the stream, operator choices per thinking block and per approval.
   let streaming = $state(false), follow = $state(true), thinkOpen = $state({}), decisions = $state({}), rev = $state(0);
+  let approvalAuth;
+  $effect(() => {
+    const principal = ui.auth.principal;
+    const current = principal ? `${principal.id}:${principal.role}` : '';
+    if (current !== approvalAuth) {
+      approvalAuth = current;
+      untrack(() => { for (const decision of Object.values(decisions)) delete decision.reviewed; });
+    }
+  });
   const newChatDisabled = $derived(starting || sending || streaming);
   let abortCtl = null;
   // Stop with a recorded session asks the controller to stop the run and keeps reading, so the subagents' finished
@@ -158,7 +169,7 @@
   const target = $derived(pickerTarget(modelSel, routes, providers, chatRoute, normalize(ctx)?.model ?? ''));
   const targetLabel = $derived(pickerText(target));
   const targetTitle = $derived(`${target.via === 'default' ? 'Auto: the controller picks the model.' + (target.model ? ` The latest measured request used ${target.model}.` : '') : `${target.via === 'chat-route' ? `Chat route ${target.route}` : target.via === 'route' ? `Route ${target.route}` : 'Direct provider'}: ${[target.provider, target.model].filter(Boolean).join(' / ')}.`} ${target.via === 'default' ? '' : windowText(target.window) + '.'}`.trim());
-  const waiting = $derived(turns.some(t => t.streaming && allParts(t.parts).some(p => p.kind === 'approval' && !p.orphan && !['approved', 'denied'].includes(decisions[p.requestId]?.state))));
+  const waiting = $derived(turns.some(t => t.streaming && allParts(t.parts).some(p => p.kind === 'approval' && !p.orphan && !['approved', 'denied', 'expired'].includes(p.decision) && !['approved', 'denied'].includes(decisions[p.requestId]?.state))));
   const runState = $derived(waiting ? {label: 'waiting for approval', tone: 'warn', k: 'waiting'} : stopping ? {label: 'stopping', tone: 'warn', k: 'stopping'} : streaming ? {label: 'running', tone: 'info', k: 'running'} : null);
   async function loadContext() {
     const path = chatContextPath(ui.project, sid), k = key; ctx = null; ctxErr = ''; if (!path) return;
@@ -419,11 +430,12 @@
     return true;
   }
   // Approve or deny an Ask-gated tool call from its card. The outcome stays on the card; the controller's error text is shown there unchanged.
-  async function decide(p, verb, remember = 'once', reviewedHash) {
+  async function decide(p, verb, remember = 'once', reviewedHash, reviewed) {
     const rid = p.requestId; if (!rid || decisions[rid]?.state === 'sending' || decisions[rid]?.state === 'approved' || decisions[rid]?.state === 'denied') return;
+    const principal = ui.auth.principal;
     decisions[rid] = {state: 'sending', verb, error: ''};
     const ok = await submit(() => post(approvalPath(rid, verb), approvalBody(p.name, verb, p.options?.length && remember, reviewedHash)), `${verb === 'approve' ? 'Approved' : 'Denied'} ${p.name} in chat.`, p.name);
-    decisions[rid] = ok ? {state: verb === 'approve' ? 'approved' : 'denied', verb, error: ''} : {state: 'failed', verb, error: ui.failure || 'Another action is still running. Try again when it finishes.'};
+    decisions[rid] = ok ? {state: verb === 'approve' ? 'approved' : 'denied', verb, remembered: verb === 'approve' && !!p.options?.length && remember === 'project', reviewed: principal === ui.auth.principal ? reviewed : undefined} : {state: 'failed', verb, error: ui.failure || 'Another action is still running. Try again when it finishes.'};
   }
   // M773: Open session on a subagent block opens the child's read-only transcript here; its note links back to the parent.
   function openChild(id) { if (id) { selectSession(id); loadSessions(); } }
@@ -534,48 +546,43 @@
   {:else if p.kind === 'interaction'}
     <InteractionCard id={p.id} seed={{kind: p.ikind, payload: p.payload, state: p.state, rev: p.rev}} />
   {:else if p.kind === 'approval'}
-    {@const d = decisions[p.requestId]}{@const rk = 'appr:' + t.id + ':' + i}{@const cmd = typeof p.args?.command === 'string' ? p.args.command : ''}
+    {@render approval(p)}
+  {/if}
+{/snippet}
+{#snippet approval(p, readOnly = false)}
+    {@const d = decisions[p.requestId]}
+    {@const state = ['approved', 'denied', 'expired'].includes(p.decision) ? p.decision : d?.state}
     {@const creationSignIn = p.name === 'agent_create' && !['operator', 'admin', 'owner'].includes(ui.auth.principal?.role)}
     {@const change = isAgentChange(p.name)}
-    {@const decided = d?.state === 'approved' || d?.state === 'denied'}
-    {@const decisionDisabled = creationSignIn || !p.requestId || decided || d?.state === 'sending'}
-    <div class="appr" data-chat-approval={p.requestId} data-state={d?.state ?? (p.orphan ? 'orphan' : 'pending')}>
-      <div class="between"><span class="cluster"><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>approval</span><b>Allow <code>{p.name}</code>?</b></span>
-        <InfoNote topic="tool approvals">The tool policy says Ask for this tool, so the controller waits for your decision before it runs the call. The run waits about 45 seconds, then reports that the tool awaits approval.</InfoNote></div>
-      {#if !change}
-        <p class="tc-s" data-approval-summary>{summaryText(toolSummary(p.name, p.args, {cardTitle}))}</p>
-        {#if cmd}<pre class="tc-cmd" aria-label="Command">{redactText(cmd)}</pre>{/if}
-      {/if}
-      {#if p.name === 'agent_create'}
-        {#if typeof p.args?.system_prompt === 'string'}<p class="eyebrow">System prompt</p><pre class="tc-cmd" aria-label="System prompt">{redactText(p.args.system_prompt)}</pre>{/if}
-        {#if typeof p.args?.soul_md === 'string' && p.args.soul_md}<p class="eyebrow">SOUL.md</p><pre class="tc-cmd" aria-label="SOUL.md">{redactText(p.args.soul_md)}</pre>{/if}
-        <p class="hint">Approval saves this definition only. It does not start the agent or grant tool access.</p>
-        {#if creationSignIn}<p class="hint">Sign in as an Operator, Admin, or Owner in Control Center → Access, then request creation again.</p>{/if}
-      {/if}
-      {#if !change}
-        <div class="tc-raw-bar"><button type="button" class="btn small ghost" aria-pressed={!!rawOn[rk]} data-raw-toggle onclick={() => (rawOn[rk] = !rawOn[rk])}>Raw</button></div>
-        {#if rawOn[rk]}<pre aria-label="Arguments of {p.name}, exact" data-raw-args>{redactText(argsJson(p.args))}</pre>{/if}
-      {/if}
-      {#snippet actions(reviewedHash)}
+    {@const decided = ['approved', 'denied', 'expired'].includes(state)}
+    {@const decisionDisabled = readOnly || creationSignIn || !p.requestId || d?.state === 'sending'}
+    <div class:appr={!decided} data-chat-approval={p.requestId} data-state={state ?? (p.orphan ? 'orphan' : 'pending')}>
+      {#if decided}
+        <ApprovalDisclosure name={p.name} args={p.args} {state} remembered={p.remembered || d?.remembered} {cardTitle}>
+          <ApprovalDetails part={p} {cardTitle} reviewed={ui.auth.principal ? d?.reviewed : undefined} />
+        </ApprovalDisclosure>
+      {:else}
+      <ApprovalDetails part={p} {cardTitle} pending />
+      {#if creationSignIn}<p class="hint">Sign in as an Operator, Admin, or Owner in Control Center → Access, then request creation again.</p>{/if}
+      {#snippet actions(reviewedHash, reviewed)}
         <div class="cluster">
-          <ApprovalChoices resources={change ? [] : p.resources} options={change ? [] : p.options} disabled={decisionDisabled || (change && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash)} />
-          <button type="button" class="btn small danger" data-deny disabled={decisionDisabled} onclick={() => decide(p, 'deny')}>Deny</button>
+          <ApprovalChoices resources={change ? [] : p.resources} options={change ? [] : p.options} disabled={decisionDisabled || (change && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash, reviewed)} />
+          <button type="button" class="btn small danger" data-deny disabled={decisionDisabled} onclick={() => decide(p, 'deny', 'once', undefined, reviewed)}>Deny</button>
           {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
         </div>
       {/snippet}
       {#if change}
-        {#if !decided}<AgentChangeReview requestId={p.requestId} tool={p.name} {actions} />{/if}
+        <AgentChangeReview requestId={p.requestId} tool={p.name} {actions} />
       {:else}{@render actions()}{/if}
-      {#if decided}<p class="note slim {d.state === 'approved' ? 'ok' : 'warn'}" role="status" data-decision>{d.state === 'approved' ? 'Approved.' : 'Denied.'} The controller accepted the decision.</p>
-      {:else if d?.state === 'failed'}<p class="note bad slim" role="alert" data-decision-error>The decision was not recorded: {d.error}</p>{/if}
-      {#if p.orphan && !decided}<p class="note warn slim" role="status" data-orphan>The answer finished while this call waited, so the run continued without it. A decision now updates the approval request only.</p>{/if}
+      {#if d?.state === 'failed'}<p class="note bad slim" role="alert" data-decision-error>The decision was not recorded: {d.error}</p>{/if}
+      {#if p.orphan}<p class="note warn slim" role="status" data-orphan>The answer finished while this call waited, so the run continued without it. A decision now updates the approval request only.</p>{/if}
       {#if !p.requestId}<p class="hint xs">The controller sent no request id, so this call cannot be decided here. Use Control Center, Tool permissions.</p>{/if}
+      {/if}
     </div>
-  {/if}
 {/snippet}
 {#snippet zenAsks(asks)}{#each asks as a (a.part.id + ':' + a.index)}<p class="hint xs">From subagent <b>{a.agent || 'subagent'}</b>:</p>{@render part(a.owner, a.part, a.index)}{/each}{/snippet}
-{#snippet histCall(c)}
-  {#if c.kind === 'subagent'}<SubagentBlock part={c} onopen={openChild} {cardTitle} />{:else if c.kind === 'message'}<MessageRow msg={c} readBy={chatReads?.get(c.id)} />{:else if c.kind === 'child_card'}<ChildCardBlock child={c} />{:else if isMessagingLine(c)}<MessageCall call={c} reads={chatReads} />{:else}<ToolCallRow call={c} {cardTitle} />{/if}
+{#snippet histCall(c, readOnly)}
+  {#if c.kind === 'approval'}{@render approval(c, readOnly)}{:else if c.kind === 'subagent'}<SubagentBlock part={c} onopen={openChild} {cardTitle} />{:else if c.kind === 'message'}<MessageRow msg={c} readBy={chatReads?.get(c.id)} />{:else if c.kind === 'child_card'}<ChildCardBlock child={c} />{:else if isMessagingLine(c)}<MessageCall call={c} reads={chatReads} />{:else}<ToolCallRow call={c} {cardTitle} />{/if}
 {/snippet}
 {#snippet meter()}
   {#if ctxErr}<span class="cm cm-err xs" data-context-error title={ctxErr}><span class="truncate">Context: {ctxErr}</span></span>
@@ -640,7 +647,16 @@
           <div class="msg" data-role={m.role} data-source="transcript">
             {#if dense}<LineHead role={m.role} at={m.at} zen={ui.zen} extra={m.echo ? 'echo: the controller repeated the message, no model reply was generated' : ''} />{:else}
             <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>{/if}
-            <div class="m-body">{#if m.interrupted}<span class="badge" data-tone="warn">interrupted</span>{/if}{#if m.delivered}<span class="badge plain" data-delivered>delivered</span>{/if}{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}{@render histCall(c)}{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}{@render histCall(c)}{/each}{/if}{#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} answered={nextInput[i]} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>{#if restoreAt.has(i)}{@render restoreButton(m.turn)}{/if}</div>{' '}
+            <div class="m-body">{#if m.interrupted}<span class="badge" data-tone="warn">interrupted</span>{/if}{#if m.delivered}<span class="badge plain" data-delivered>delivered</span>{/if}
+              {#if ui.zen}
+                {#each zenRuns(m.tools, c => c.kind !== 'approval') as g (g.key)}
+                  {#if g.work}
+                    {@const tools = g.items.map(x => x.item)}
+                    <ZenWork stats={callStats(tools)} images={callImages(tools)}>{#each g.items as x (x.index)}{@render histCall(x.item, m.reverted)}{/each}</ZenWork>
+                  {:else}{@render histCall(g.item, m.reverted)}{/if}
+                {/each}
+              {:else}{#each m.tools as c, k (k)}{@render histCall(c, m.reverted)}{/each}{/if}
+              {#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} answered={nextInput[i]} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>{#if restoreAt.has(i)}{@render restoreButton(m.turn)}{/if}</div>{' '}
           {/if}
         </li>
       {/each}

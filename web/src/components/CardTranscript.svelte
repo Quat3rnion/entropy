@@ -6,6 +6,7 @@
   import HarnessNotice from './HarnessNotice.svelte';
   import InteractionCard from './InteractionCard.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
+  import CardToolApproval from './CardToolApproval.svelte';
   import InfoNote from './InfoNote.svelte';
   import ZenToggle from './ZenToggle.svelte';
   import ZenWork from './ZenWork.svelte';
@@ -105,6 +106,8 @@
     <HarnessNotice record={it.text} at={it.at} />
   {:else if it.role === 'run_model'}
     <span class="badge plain wrap" data-run-model={it.runModel?.phase}>{redactText(phaseLabel(it.runModel?.phase, it.runModel?.model))}</span>
+  {:else if it.role === 'tool_approval'}
+    <CardToolApproval part={it.approval} readOnly={it.reverted} {cardTitle} />
   {:else}
   <div class="ctr-msg" data-role={it.role}>
     {#if dense}<LineHead role={it.role} at={it.at} {zen} />{:else}

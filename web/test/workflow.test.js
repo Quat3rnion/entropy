@@ -28,14 +28,14 @@ test('archived cards are hidden by default and reachable by toggle or explicit s
 
 test('actions per status follow the controller transitions', () => {
   for (const card of Object.values(cards)) assert.deepEqual(statusActions(card), card.allowed_actions);
-  assert.deepEqual(statusActions(cards.triage), ['specify']);
-  assert.deepEqual(statusActions(cards.todo), ['block', 'promote']);
-  assert.deepEqual(statusActions(cards.blocked_todo), ['unblock', 'promote']);
+  assert.deepEqual(statusActions(cards.triage), ['specify', 'cancel', 'archive']);
+  assert.deepEqual(statusActions(cards.todo), ['block', 'cancel', 'promote', 'archive']);
+  assert.deepEqual(statusActions(cards.blocked_todo), ['cancel', 'unblock', 'promote', 'archive']);
   assert.ok(statusActions(cards.review).includes('changes') && statusActions(cards.review).includes('reopen') && statusActions(cards.review).includes('complete'));
   assert.ok(statusActions(cards.running).includes('complete') && !statusActions(cards.running).includes('archive'));
   assert.deepEqual(statusActions(cards.blocked), ['unblock', 'archive']);
   assert.deepEqual(statusActions(cards.done), ['archive']); assert.deepEqual(statusActions(cards.archived), []);
-  assert.ok(!statusActions(cards.triage).includes('archive') && !statusActions(cards.draft).includes('cancel'));
+  assert.deepEqual(statusActions(cards.draft), ['cancel', 'ready', 'archive']);
   assert.deepEqual(statusActions({status: 'nope'}), []);
 });
 

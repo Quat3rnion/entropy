@@ -39,8 +39,12 @@ impl WriteTool {
     }
 
     pub fn requires_ask_by_default(self, args: &Value) -> bool {
+        self.move_requires_ask(args["status"].as_str())
+    }
+
+    pub(crate) fn move_requires_ask(self, status: Option<&str>) -> bool {
         matches!(self, Self::Ready | Self::Archive)
-            || (self == Self::Move && args["status"] == "canceled")
+            || (self == Self::Move && status == Some("canceled"))
     }
 
     pub fn proposal(self) -> bool {
@@ -48,7 +52,7 @@ impl WriteTool {
     }
 
     pub fn schema(self) -> Value {
-        let id = json!({"type":"string","description":"Card ID from board_inspect or a board tool result"});
+        let id = json!({"type":"string","description":"Full card ID or unique prefix in this project, e.g. card-986c2eec or 986c2eec. Use board_inspect to find cards."});
         let mut fields = json!({
             "title":{"type":"string","maxLength":256},
             "goal":{"type":"string","maxLength":8192},
@@ -59,14 +63,15 @@ impl WriteTool {
         let (description, properties, required) = match self {
             Self::Create => {
                 fields["parent_id"] = id;
-                ("Create a draft card in this project. To file a child that waits on its parent, include parent_id. In plan mode omit parent_id: the draft is a proposal.", fields, json!(["title"]))
+                fields["allow_duplicate"] = json!({"type":"boolean","default":false,"description":"Set true only after confirming this is distinct work. Without it a matching or very similar open title returns the existing cards instead of creating a draft."});
+                ("Create a draft in this project. Check same or similar open cards before retrying with allow_duplicate. To file a child that waits on its parent, include parent_id. In plan mode omit parent_id: the draft is a proposal.", fields, json!(["title"]))
             }
             Self::Update => {
                 fields["card_id"] = id;
                 ("Edit fields of a card with no running attempt. Omit fields to keep their values. This does not move the card.", fields, json!(["card_id"]))
             }
             Self::Comment => ("Add a card history comment. In plan mode it is a proposal.", json!({"card_id":id,"text":{"type":"string","maxLength":8192}}), json!(["card_id","text"])),
-            Self::Move => ("Move an idle card to a status from its allowed_moves. Use board_ready_card for ready and board_archive_card for archived. Cancel needs approval by default. Never complete a card or start an attempt.", json!({"card_id":id,"status":{"type":"string","enum":["paused","canceled","blocked","review"]}}), json!(["card_id","status"])),
+            Self::Move => ("Move an idle card to a status from its allowed_moves. To discard a draft, triage, or todo card, use canceled here or use board_archive_card; do not ready it first. Cancel needs approval by default. For ready use board_ready_card. Never complete a card or start an attempt.", json!({"card_id":id,"status":{"type":"string","enum":["paused","canceled","blocked","review"]}}), json!(["card_id","status"])),
             Self::Ready => ("Move a card to ready if ready is in its allowed_moves. This can let the dispatcher start work. Needs approval by default.", json!({"card_id":id}), json!(["card_id"])),
             Self::Link => ("Add or remove a dependency of an idle card. The card waits for the dependency to close. Both cards must be in this project.", json!({"card_id":id,"dependency_id":id,"action":{"type":"string","enum":["add","remove"]}}), json!(["card_id","dependency_id","action"])),
             Self::Archive => ("Archive an idle card if archived is in its allowed_moves. Needs approval by default.", json!({"card_id":id}), json!(["card_id"])),
@@ -146,6 +151,7 @@ pub(crate) enum Command {
     Create {
         edit: Edit,
         parent: Option<String>,
+        allow_duplicate: bool,
     },
     Update {
         card: String,
@@ -158,6 +164,7 @@ pub(crate) enum Command {
     Move {
         card: String,
         to: CardStatus,
+        tool: WriteTool,
     },
     Link {
         card: String,
@@ -177,6 +184,7 @@ impl Command {
                 "acceptance_checks",
                 "labels",
                 "parent_id",
+                "allow_duplicate",
             ],
             Update => &[
                 "card_id",
@@ -223,6 +231,11 @@ impl Command {
                     .get("parent_id")
                     .map(|_| string("parent_id"))
                     .transpose()?,
+                allow_duplicate: args
+                    .get("allow_duplicate")
+                    .map(|value| value.as_bool().ok_or("allow_duplicate must be a boolean"))
+                    .transpose()?
+                    .unwrap_or_default(),
             },
             Update => Self::Update {
                 card: string("card_id")?,
@@ -235,28 +248,20 @@ impl Command {
             Ready => Self::Move {
                 card: string("card_id")?,
                 to: CardStatus::Ready,
+                tool,
             },
             Archive => Self::Move {
                 card: string("card_id")?,
                 to: CardStatus::Archived,
+                tool,
             },
             Move => {
                 let to = serde_json::from_value(args["status"].clone())
                     .map_err(|_| "expected a card status from allowed_moves")?;
-                match to {
-                    CardStatus::Ready => return Err("For ready, use board_ready_card.".into()),
-                    CardStatus::Archived => {
-                        return Err("For archived, use board_archive_card.".into())
-                    }
-                    CardStatus::Running => {
-                        return Err("Only the dispatcher can start a running attempt.".into())
-                    }
-                    CardStatus::Done => return Err("Only the operator can complete a card.".into()),
-                    _ => {}
-                }
                 Self::Move {
                     card: string("card_id")?,
                     to,
+                    tool,
                 }
             }
             Link => Self::Link {

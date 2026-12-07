@@ -190,7 +190,7 @@ pub trait ModelAdapter: Send {
     fn take_partial(&self) -> String {
         String::new()
     }
-    /// A parent waiting synchronously for task results is not using inference.
+    /// A run waiting synchronously for tasks or approvals is not using inference.
     fn yield_provider(&self) {}
     fn accepts_images(&self) -> bool {
         false
@@ -519,6 +519,43 @@ fn notify(
     if let Some(observer) = observer {
         observer(event);
     }
+}
+
+fn release_provider_for_approval(
+    kind: crate::run_context::RunKind,
+    exact: bool,
+    adapter: &dyn ModelAdapter,
+) {
+    use crate::run_context::RunKind;
+    if exact && matches!(kind, RunKind::Chat | RunKind::Child) {
+        adapter.yield_provider();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn exact_child_approval_releases_its_only_model_slot() {
+    use crate::concurrency::{ConcurrencyGate, Permit};
+    struct Adapter<'a>(std::sync::Mutex<Option<Permit<'a>>>);
+    impl ModelAdapter for Adapter<'_> {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Local
+        }
+        fn infer(&self, _: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            unreachable!()
+        }
+        fn yield_provider(&self) {
+            drop(self.0.lock().unwrap().take());
+        }
+    }
+    let gate = ConcurrencyGate::open_in_memory().unwrap();
+    gate.set_limit("local", Some(1)).unwrap();
+    let adapter = Adapter(std::sync::Mutex::new(Some(
+        gate.try_acquire("local").unwrap(),
+    )));
+    assert!(gate.try_acquire("local").is_err());
+    release_provider_for_approval(crate::run_context::RunKind::Child, true, &adapter);
+    assert!(gate.try_acquire("local").is_ok());
 }
 
 // Model text is a preview. Live observers need the exact text to parse and
@@ -909,6 +946,15 @@ impl AgentLoop {
                 notice(kind);
             }
         };
+        let interaction_wait = wiring.interaction_wait.unwrap_or_else(|| {
+            std::time::Duration::from_secs(
+                if wiring.interactions.is_some_and(|i| i.card_id.is_none()) {
+                    600
+                } else {
+                    45
+                },
+            )
+        });
         let tool_run = wiring
             .interactions
             .map(|interaction| crate::tools::ToolRun {
@@ -924,13 +970,7 @@ impl AgentLoop {
                 park_forge: interaction.card_id.is_some()
                     && wiring.run_id.is_some()
                     && options.subagent.is_none(),
-                wait: wiring.interaction_wait.unwrap_or_else(|| {
-                    std::time::Duration::from_secs(if interaction.card_id.is_some() {
-                        45
-                    } else {
-                        600
-                    })
-                }),
+                wait: interaction_wait,
                 observer: options.observer,
                 editor: options.editor.filter(|_| context.permissions().is_some()),
                 editor_turn: options.editor_turn,
@@ -2148,33 +2188,49 @@ impl AgentLoop {
                                 let approval_site = change_site
                                     .as_ref()
                                     .map(|site| format!("{site}:{}", uuid::Uuid::new_v4()));
-                                let proposal =
-                                    if agent_change && !batched && options.editor.is_none() {
-                                        crate::tool_call_policy::check_agent_proposal(
-                                            context,
-                                            ctx,
+                                let exact_approval =
+                                    crate::agent_change_tool::exact_approval(&call.name);
+                                let proposal = if agent_change
+                                    && !batched
+                                    && options.editor.is_none()
+                                {
+                                    crate::tool_call_policy::check_agent_proposal(
+                                        context,
+                                        ctx,
+                                        &call.name,
+                                        &call.arguments,
+                                    )
+                                    .map_err(|err| err.reason())
+                                    .and_then(|_| {
+                                        crate::agent_change_tool::prepare(
                                             &call.name,
                                             &call.arguments,
+                                            context,
+                                            wiring.interactions,
+                                            options.agent,
                                         )
-                                        .map_err(|err| err.reason())
-                                        .and_then(|_| {
-                                            crate::agent_change_tool::prepare(
-                                                &call.name,
-                                                &call.arguments,
-                                                context,
-                                                wiring.interactions,
-                                                options.agent,
-                                            )
-                                        })
-                                        .map(Some)
-                                    } else if agent_change {
-                                        Err("Send the agent change as a single model tool call."
-                                            .into())
-                                    } else {
-                                        Ok(None)
-                                    };
+                                    })
+                                    .map(Some)
+                                } else if agent_change && !batched {
+                                    Err("Agent changes require a native, permission-checked model run.".into())
+                                } else {
+                                    Ok(None)
+                                };
+                                let mut approval =
+                                    crate::approval_transcript::ToolApproval::default();
                                 let on_approval =
                                     |request: &crate::tool_permissions::ApprovalRequest| {
+                                        release_provider_for_approval(
+                                            context.kind(),
+                                            exact_approval,
+                                            adapter,
+                                        );
+                                        let event = approval.pending(
+                                            &call.id,
+                                            &call.arguments,
+                                            request,
+                                            wiring.sessions.zip(session_id.as_deref()),
+                                        );
                                         emit_trace(
                                             wiring.traces,
                                             &trace_id,
@@ -2184,24 +2240,13 @@ impl AgentLoop {
                                             &call.name,
                                             None,
                                         );
-                                        notify(
-                                            options.observer,
-                                            crate::chat_model::ChatEvent::AwaitingApproval {
-                                                id: call.id.clone(),
-                                                name: call.name.clone(),
-                                                request_id: request.id.clone(),
-                                                arguments: display_tool_arguments(
-                                                    &call.name,
-                                                    &call.arguments,
-                                                ),
-                                                resources: request.resources.clone(),
-                                                remember_options: request.remember_options.clone(),
-                                            },
-                                        );
+                                        notify(options.observer, event);
                                     };
-                                let authorization = if agent_create && batched {
+                                // Keep exact proposals isolated from sibling effects.
+                                // Report all sibling results to the model normally.
+                                let authorization = if exact_approval && batched {
                                     Authorization::Deny(Denial::Early(
-                                        crate::chat_agent_create::CHAT_ONLY.into(),
+                                        crate::chat_agent_create::BATCH_REFUSED.into(),
                                     ))
                                 } else if let Err(error) = &proposal {
                                     Authorization::Deny(Denial::Early(error.clone()))
@@ -2228,13 +2273,20 @@ impl AgentLoop {
                                                 .and_then(|v| v.as_ref())
                                                 .map(|p| &p.preview),
                                         },
-                                        wiring
-                                            .approval_wait
-                                            .unwrap_or(std::time::Duration::from_secs(45)),
+                                        if exact_approval {
+                                            wiring.approval_wait.unwrap_or(interaction_wait)
+                                        } else {
+                                            wiring
+                                                .approval_wait
+                                                .unwrap_or(std::time::Duration::from_secs(45))
+                                        },
                                         || interrupt().is_some() || cancelled(),
                                         on_approval,
                                     )
                                 };
+                                if let Some(event) = approval.resolved(context.permissions()) {
+                                    notify(options.observer, event);
+                                }
                                 let (bound_args, approved) = match authorization {
                                     Authorization::Allow(allow) => {
                                         if allow.approved {

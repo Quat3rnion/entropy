@@ -42,9 +42,9 @@ const proposalKeys = ['kind', 'scope', 'project_id', 'name', 'before_revision', 
 
 // Only the pending request contains an operator preview. A stream tool call or a
 // partially populated object is never a substitute, even if it includes a hash.
-export function exactAgentReview(row, id, tool) {
+export function exactAgentReview(row, id, tool, {decided = false} = {}) {
   const p = row?.proposal;
-  if (!isAgentChange(tool) || !id || row?.id !== id || row.tool !== tool || row.state !== 'pending' || !hash(row.arguments_hash)
+  if (!isAgentChange(tool) || !id || row?.id !== id || row.tool !== tool || !(decided ? ['approved', 'denied'].includes(row.state) : row.state === 'pending') || !hash(row.arguments_hash)
     || p?.kind !== tool || !nonempty(p.name) || !hash(p.before_revision)
     || !(p.scope === 'global' ? p.project_id === null : p.scope === 'project' && nonempty(p.project_id))) return null;
   const policy = Object.hasOwn(p, 'policy_scope');

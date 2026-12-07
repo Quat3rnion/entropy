@@ -773,6 +773,32 @@ pub struct ApprovalRequest {
     pub remember_options: Vec<Remember>,
 }
 
+pub(crate) fn display_resources(
+    request: &ApprovalRequest,
+    arguments: &Value,
+) -> Vec<PermissionResource> {
+    let mut resources = request.resources.clone();
+    for resource in &mut resources {
+        if let Some(command) = &mut resource.command {
+            #[cfg(target_os = "linux")]
+            {
+                *command =
+                    if request.tool == "managed_shell" && arguments.get("secret_env").is_some() {
+                        "[REDACTED command]".into()
+                    } else {
+                        crate::terminal::redact(command, &[])
+                    };
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = arguments;
+                *command = crate::traces::TraceStore::redact(command);
+            }
+        }
+    }
+    resources
+}
+
 pub(crate) struct ApprovalScope<'a> {
     pub project: Option<&'a str>,
     pub session: Option<&'a str>,
@@ -1243,17 +1269,29 @@ impl PermissionStore {
                         parts.into_iter().next().map(|(_, normalized)| normalized)
                     })
                 });
-                match set.evaluate_resource(
-                    request.project.as_deref(),
-                    &request.tool,
-                    resource,
-                    normalized.as_deref(),
-                ) {
+                let project = request.project.as_deref();
+                let tool = &request.tool;
+                // Some board moves Ask even under a default Allow. Save a
+                // matching rule in that case; a default is not an explicit
+                // grant and the live recheck would still Ask.
+                let board_asks = crate::board_tools::WriteTool::find(tool)
+                    .is_some_and(|tool| tool.move_requires_ask(resource.name.as_deref()));
+                match set.evaluate_resource(project, tool, resource, normalized.as_deref()) {
                     ToolPermission::Deny => {
                         return Err("the current policy denies this resource".into())
                     }
-                    ToolPermission::Allow => continue,
-                    ToolPermission::Ask => {}
+                    ToolPermission::Allow
+                        if !board_asks
+                            || set.matching_permission(
+                                project,
+                                tool,
+                                resource,
+                                normalized.as_deref(),
+                            ) == Some(ToolPermission::Allow) =>
+                    {
+                        continue
+                    }
+                    ToolPermission::Allow | ToolPermission::Ask => {}
                 }
                 match remember {
                     Remember::Session => {
@@ -1281,23 +1319,34 @@ impl PermissionStore {
             if remember == Remember::Project {
                 write_set(&tx, &request.agent, &set)?;
             }
+            // Nonzero remains a remembered decision for rechecks. The
+            // transcript distinguishes an Always rule from a session grant.
             tx.execute(
-                "UPDATE tool_approval_requests_v2 SET remembered = 1, consumed = 1 WHERE id = ?1",
-                [id],
+                "UPDATE tool_approval_requests_v2 SET remembered = ?2, consumed = 1 WHERE id = ?1",
+                params![id, if remember == Remember::Project { 2 } else { 1 }],
             )
             .map_err(db_error)?;
         }
         tx.commit().map_err(db_error)?;
+        self.record_decision(
+            &request.id,
+            &request.tool,
+            request.project.as_deref(),
+            state,
+        );
+        Ok(request)
+    }
+
+    fn record_decision(&self, id: &str, tool: &str, project: Option<&str>, state: &str) {
         if let Some(log) = &self.event_log {
             log.record_decision(
                 &format!("approval:{id}"),
-                request.project.as_deref(),
+                project,
                 None,
                 "approval.decision",
-                serde_json::json!({"id":id,"tool":request.tool,"state":request.state}),
+                serde_json::json!({"id":id,"tool":tool,"state":state}),
             );
         }
-        Ok(request)
     }
 
     pub(crate) fn session_allows(
@@ -1365,10 +1414,11 @@ impl PermissionStore {
                     return Ok(Some(ApprovalDecision::Denied));
                 }
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Ok(None);
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(remaining.min(Duration::from_millis(250)));
         }
     }
 
@@ -1385,6 +1435,65 @@ impl PermissionStore {
             .query_map([agent], read_approval)
             .map_err(db_error)?;
         rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+    }
+
+    /// A transcript can show the decision, not the approval grant or the
+    /// operator-only exact proposal. Bind it to its originating session.
+    pub(crate) fn transcript_decision(
+        &self,
+        session: Option<&str>,
+        id: &str,
+    ) -> Result<Option<(String, bool)>, String> {
+        self.lock()?
+            .query_row(
+                "SELECT CASE WHEN state = 'denied' AND consumed = 1 THEN 'expired' ELSE state END,
+                    remembered = 2 FROM tool_approval_requests_v2
+             WHERE id = ?1 AND session IS ?2",
+                params![id, session],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)
+    }
+
+    /// Close only an unanswered request. An operator decision that arrived
+    /// before this write must win over expiration.
+    pub(crate) fn expire_pending(&self, id: &str) -> Result<bool, String> {
+        let updated: Option<(String, Option<String>)> = self
+            .lock()?
+            .query_one(
+                "UPDATE tool_approval_requests_v2 SET state = 'denied', consumed = 1
+                 WHERE id = ?1 AND state = 'pending' RETURNING tool, project",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some((tool, project)) = updated else {
+            return Ok(false);
+        };
+        self.record_decision(id, &tool, project.as_deref(), "expired");
+        Ok(true)
+    }
+
+    /// Signed-in operators can re-read what was reviewed. Never attach this
+    /// to the durable transcript or send it in a live stream.
+    pub(crate) fn transcript_review(
+        &self,
+        session: Option<&str>,
+        id: &str,
+    ) -> Result<Option<ApprovalRequest>, String> {
+        self.lock()?
+            .query_row(
+                &format!(
+                    "SELECT {APPROVAL_COLUMNS} FROM tool_approval_requests_v2
+             WHERE id = ?1 AND session IS ?2 AND state != 'pending' AND proposal IS NOT NULL"
+                ),
+                params![id, session],
+                read_approval,
+            )
+            .optional()
+            .map_err(db_error)
     }
 
     pub fn wait_for_decision(

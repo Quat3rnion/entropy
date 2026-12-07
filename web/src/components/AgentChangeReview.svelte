@@ -11,8 +11,9 @@
   // do not copy the response into the transcript or browser storage.
   const pending = $derived.by(() => {
     attempt;
-    if (operator && ui.auth.principal?.id && requestId && row === undefined)
-      return api('/permissions/pending').then(rows => rows.find(r => r.id === requestId));
+    const principal = ui.auth.principal?.id;
+    if (operator && principal && requestId && row === undefined)
+      return api('/permissions/pending', {cache: 'no-store'}).then(rows => rows.find(r => r.id === requestId));
   });
 </script>
 
@@ -31,7 +32,7 @@
   {:else}
     <p class="note warn slim">Approval is unavailable. The controller did not provide a complete proposal and review hash.</p>
   {/if}
-  {#key review?.hash}{@render actions(review?.policy && !['admin', 'owner'].includes(role) ? undefined : review?.hash)}{/key}
+  {#key review?.hash}{@render actions(review?.policy && !['admin', 'owner'].includes(role) ? undefined : review?.hash, review)}{/key}
 {/snippet}
 {#if !operator}
   <p class="note warn slim">Sign in as an Operator, Admin, or Owner to review this agent change.</p>

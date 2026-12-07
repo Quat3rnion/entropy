@@ -802,6 +802,12 @@ impl Runtime<'_> {
             &node.recipe.tools,
         );
         let ctx = self.tool_context(&context)?;
+        let mut approval = crate::approval_transcript::ToolApproval::default();
+        let transcript = self
+            .c
+            .sessions
+            .card_sessions(&self.card.id)
+            .map_err(error)?;
         let allowed = crate::tools::authorize(
             &context,
             &ctx,
@@ -814,24 +820,34 @@ impl Runtime<'_> {
             WAIT,
             || false,
             |request| {
+                let event = approval.pending(
+                    id,
+                    &args,
+                    request,
+                    transcript
+                        .first()
+                        .map(|id| (self.c.sessions.as_ref(), id.as_str())),
+                );
                 if let Some(stream) = self.stream {
-                    stream.event(ChatEvent::AwaitingApproval {
-                        id: id.into(),
-                        name: TOOL.into(),
-                        request_id: request.id.clone(),
-                        arguments: args.clone(),
-                        resources: request.resources.clone(),
-                        remember_options: request.remember_options.clone(),
-                    });
+                    stream.event(event);
                 }
             },
         )
         .result();
+        if let (Some(stream), Some(event)) = (self.stream, approval.resolved(context.permissions()))
+        {
+            stream.event(event);
+        }
         match allowed {
             Ok(Some(request)) => {
                 let reason = format!("Check awaits tool approval ({request})");
                 // Do not automatically run a command after its worker exited.
                 let _ = self.c.permissions.deny(&request);
+                if let (Some(stream), Some(event)) =
+                    (self.stream, approval.resolved(context.permissions()))
+                {
+                    stream.event(event);
+                }
                 self.set(id, json!({"state":"not_run","reason":reason}))?;
                 return Err(reason.into());
             }

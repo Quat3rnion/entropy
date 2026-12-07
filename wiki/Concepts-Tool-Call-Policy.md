@@ -9,6 +9,8 @@ Tool call policy has two separate checks. First, the run context decides which t
 
 A tool name in a list is not permission to use it. An approval does not override a current denial. A child run can add restrictions, but it cannot remove limits from its parent.
 
+An agent sends a request to create, edit, or delete an agent alone in one model turn. The operator approves only that exact proposal. Chat normally waits up to 10 minutes. If nobody decides before the wait ends, the agent must call the tool again to create a new approval request.
+
 Use narrow rules for tools that can change files, run commands, access network services, or change board state. Review a saved permission after you change project policy. The controller owns the final decision.
 
 See [Agent and model settings](https://github.com/Quat3rnion/entropy/blob/main/docs/agents-and-models.md#tool-permissions) and [ADR 0002](https://github.com/Quat3rnion/entropy/blob/main/docs/adr/0002-one-tool-call-policy.md) for rule matching and approval details.

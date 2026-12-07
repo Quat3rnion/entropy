@@ -54,6 +54,18 @@ test('stopTurn and an early end: pending calls are stopped, undecided approvals 
   assert.equal(e.streamError, 'provider failed'); assert.equal(e.parts[0].state, 'no_result');
 });
 
+test('an approval retried with the same request ID collapses when decided elsewhere', () => {
+  const turn = streamTurn('check the files', 'now', 't');
+  const ask = {name: 'bash', request_id: 'same-approval', arguments: {command: 'ls'}};
+  applyEvent(turn, 'approval', {...ask, id: 'first'});
+  applyEvent(turn, 'approval', {...ask, id: 'retry'});
+  applyEvent(turn, 'approval_resolved', {request_id: ask.request_id, state: 'approved', remembered: true});
+  const rows = turn.parts.filter(part => part.kind === 'approval');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].decision, 'approved');
+  assert.equal(rows[0].remembered, true);
+});
+
 test('thinkLabel while thinking, and under a second', () => {
   assert.equal(thinkLabel({startedAt: 1, endedAt: null}), 'Thinking'); assert.equal(thinkLabel({startedAt: 1, endedAt: 400}), 'Thought for less than a second');
 });

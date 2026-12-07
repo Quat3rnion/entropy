@@ -364,7 +364,7 @@ impl SessionRegistry {
                 json!({"text":text}),
                 source.as_deref(),
             ),
-            "thinking" => {}
+            "thinking" | "tool_approval" => {}
             _ => log.record(
                 (&session).into(),
                 "message",

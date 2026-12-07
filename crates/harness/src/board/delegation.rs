@@ -5,6 +5,70 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 const WAIT_REASON: &str = "Waiting for child card deliverables";
 
+#[cfg(test)]
+#[test]
+fn premature_close_keeps_a_delegated_child_runnable_and_its_parent_assemblable() {
+    let board = Board::open_in_memory().unwrap();
+    let project = board.create_project("Parent assembly").unwrap();
+    let parent = board
+        .create_card(&project.id, "Parent", "", 0, &[])
+        .unwrap();
+    let spec = crate::delegation::AssignmentSpec {
+        title: "Child".into(),
+        goal: "Do the work".into(),
+        deliverable: "Result".into(),
+        owner: "worker".into(),
+        files: vec![],
+        tool_allow: None,
+        budget: None,
+    };
+    let ids = board
+        .delegate_batch(
+            "fixture",
+            &parent.id,
+            vec![AssignmentRecord {
+                parent_id: parent.id.clone(),
+                spec,
+                tools: vec![],
+                ceilings: vec![],
+                budget: Default::default(),
+            }],
+            false,
+        )
+        .unwrap();
+    let child = board.card(&ids[0]).unwrap();
+    let hints = board.card_moves(&child).unwrap();
+    assert!(!hints.allowed_moves.contains(&CardStatus::Canceled));
+    assert!(!hints.allowed_moves.contains(&CardStatus::Archived));
+    for error in [board.cancel(&child.id), board.archive(&child.id)] {
+        let error = error.unwrap_err().to_string();
+        assert!(
+            error.contains(&parent.id) && error.contains("deliverable"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        board.pending_children(&parent.id).unwrap(),
+        [child.id.clone()]
+    );
+    board.ready(&child.id).unwrap();
+    board.mark_running(&child.id).unwrap();
+    record_deliverable(
+        &*board.lock().unwrap(),
+        &child.id,
+        &Deliverable {
+            summary: "Finished".into(),
+            deltas: vec![],
+        },
+    )
+    .unwrap();
+    board.request_review(&child.id).unwrap();
+    assert!(board.pending_children(&parent.id).unwrap().is_empty());
+    assert_eq!(board.ready_for_assembly().unwrap(), [parent.id.clone()]);
+    assert!(board.activate_assembly(&parent.id).unwrap());
+    assert_eq!(board.card(&parent.id).unwrap().status, CardStatus::Ready);
+}
+
 pub(super) fn initialize(db: &Connection) -> Result<(), BoardError> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS delegated_assignments (
@@ -54,6 +118,23 @@ pub(super) fn record_deliverable(
     )
     .map_err(board_io)?;
     Ok(())
+}
+
+pub(super) fn require_early_close_allowed(db: &Connection, card: &Card) -> Result<(), BoardError> {
+    let parent: Option<String> = db
+        .query_row(
+            "SELECT parent_id FROM delegated_assignments WHERE card_id=?1",
+            [&card.id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(board_io)?;
+    if let Some(parent) = parent {
+        return Err(BoardError::PlanConflict(format!(
+            "Cannot close this delegated child in an early phase. The parent needs a deliverable from a finished child. Open parent card {parent} to manage the delegation."
+        )));
+    }
+    super::agent_writes::require_idle(db, card)
 }
 
 pub(super) fn save_paused_checkout(

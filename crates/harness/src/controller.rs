@@ -892,6 +892,7 @@ impl Controller {
                         shell,
                         &mut sink,
                         checkpoint,
+                        &self.sessions,
                     )
                 })
             })
@@ -3384,6 +3385,7 @@ impl Controller {
                     let wait = self
                         .interaction_wait
                         .unwrap_or(std::time::Duration::from_secs(45));
+                    let mut approval = crate::approval_transcript::ToolApproval::default();
                     let authorization = crate::tools::authorize(
                         &context,
                         &ctx,
@@ -3396,18 +3398,22 @@ impl Controller {
                         wait,
                         cancelled,
                         |request| {
+                            let event = approval.pending(
+                                &call_id,
+                                arguments,
+                                request,
+                                session_id.map(|id| (self.sessions.as_ref(), id)),
+                            );
                             if let Some(emit) = &mut sink {
-                                emit(chat_model::ChatEvent::AwaitingApproval {
-                                    id: call_id.clone(),
-                                    name: name.clone(),
-                                    request_id: request.id.clone(),
-                                    arguments: display.clone(),
-                                    resources: request.resources.clone(),
-                                    remember_options: request.remember_options.clone(),
-                                });
+                                emit(event);
                             }
                         },
                     );
+                    if let (Some(emit), Some(event)) =
+                        (&mut sink, approval.resolved(context.permissions()))
+                    {
+                        emit(event);
+                    }
                     let authorized_args = match &authorization {
                         Authorization::Allow(allow) => allow.bound.as_ref().unwrap_or(arguments),
                         _ => arguments,
@@ -3553,6 +3559,9 @@ impl Controller {
                         .ok()
                         .and_then(|s| s.as_ref().map(|s| s.id.clone()));
                     if let Some(id) = session_id.or(recorded.as_deref()) {
+                        if session_id.is_none() {
+                            approval.record(&self.sessions, id);
+                        }
                         let entry = json!({"name":name, "arguments":display, "output":output});
                         let _ = self.sessions.append(id, "tool", &entry.to_string());
                         if session_id.is_none() && response.session_id.is_none() {

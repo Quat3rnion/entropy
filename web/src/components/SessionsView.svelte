@@ -12,8 +12,9 @@
   import Markdown from './Markdown.svelte';
   import HarnessNotice from './HarnessNotice.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
+  import CardToolApproval from './CardToolApproval.svelte';
   import {toolRecord} from '../lib/tool-text.js';
-  import {parseToolEntry} from '../lib/toolfmt.js';
+  import {parseApproval, parseToolEntry} from '../lib/toolfmt.js';
   import SubagentBlock from './SubagentBlock.svelte';
   import {parseSubagentEntry} from '../lib/subagents.js';
   import InteractionCard from './InteractionCard.svelte';
@@ -201,6 +202,8 @@
 {#snippet entry(t, zen)}
   {#if t.role === 'harness_notice'}
     <li data-role={t.role}><HarnessNotice record={t.text} at={t.at} /></li>
+  {:else if t.role === 'tool_approval' && !trSource && parseApproval(t.text)}
+    <li data-role={t.role}><CardToolApproval part={parseApproval(t.text)} readOnly={t.reverted} /></li>
   {:else}
   {@const j = trSource ? null : entryJson(t.text)}{@const wide = !trSource && /^\s*[{[]/.test(t.text) && j === null && /(?<![\w.])-?\d{16,}(?![\w.])/.test(t.text)}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

@@ -57,6 +57,24 @@ async function make(t, title, to) {
 const uniq = p => `${p} ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
 
 module.exports = suite('workflow', [
+  {name: 'early card close actions ask for confirmation', needs: ['cards'], fn: async t => {
+    const c = find(t, T.triage);
+    const calls = [];
+    await fake(t.page).route(['POST /api/cards/{card}/cancel', 'POST /api/cards/{card}/archive'], r => {
+      calls.push(r.op.key);
+      return r.fulfill({status: 400, contentType: 'application/json', body: JSON.stringify({error: 'fixture refusal'})});
+    });
+    await t.open();
+    await pick(t, c.title);
+    const cancel = t.page.getByRole('button', {name: 'Cancel card', exact: true});
+    await cancel.click();
+    assert.deepEqual(calls, []);
+    assert.ok(await t.page.getByRole('button', {name: 'Confirm cancel', exact: true}).isVisible());
+    await tab(t, /^Workflow/).click();
+    await section(t, 'Archive').getByRole('button', {name: 'Archive card'}).click();
+    assert.deepEqual(calls, []);
+    assert.ok(await section(t, 'Archive').getByRole('button', {name: 'Confirm archive'}).isVisible());
+  }},
   // ---------- read-only: lanes, filters, queue ----------
   {name: 'board lanes list triage and todo first and archived last, each with its own mark', needs: ['cards'], fn: async t => {
     await t.open(); await t.page.getByRole('checkbox', {name: /Show archived/}).check(); await t.page.waitForTimeout(200);
@@ -97,12 +115,13 @@ module.exports = suite('workflow', [
     await g.getByRole('button', {name: 'Draft'}).click(); assert.equal(await t.combo('Depends on (cards in this project)').count(), 1);
   }},
   // ---------- read-only: inspector per state ----------
-  {name: 'triage card: specify form needs goal and acceptance; no block, archive or complete actions', needs: ['cards'], fn: async t => {
+  {name: 'triage card: specify form needs goal and acceptance; no block or complete actions', needs: ['cards'], fn: async t => {
     const c = find(t, T.triage); await t.open(); await workflowTab(t, c.title);
     assert.match(await section(t, 'Phase').innerText(), /Specify/); const f = section(t, 'Specify'); await f.waitFor();
     const go = f.getByRole('button', {name: /Specify and promote to todo/}); assert.ok(await go.isDisabled());
     await f.getByRole('textbox', {name: 'Goal'}).fill('g'); assert.ok(await go.isDisabled(), 'enabled without acceptance'); await f.getByRole('textbox', {name: 'Acceptance criteria'}).fill('a'); assert.ok(!(await go.isDisabled()));
-    for (const n of ['Block this card', 'Archive', 'Complete', 'Unblock']) assert.equal(await panel(t).locator(`[aria-label="${n}"]`).count(), 0, n + ' offered for a triage card');
+    for (const n of ['Block this card', 'Complete', 'Unblock']) assert.equal(await panel(t).locator(`[aria-label="${n}"]`).count(), 0, n + ' offered for a triage card');
+    assert.ok(await section(t, 'Archive').getByRole('button', {name: 'Archive card'}).isVisible());
     await explanation(f, 'About specifying', /cannot be shown again here/); await t.shot('wf-triage-specify.png');
   }},
   {name: 'todo card with an open parent: promotion note, block form and no manual promote button', needs: ['cards'], fn: async t => {

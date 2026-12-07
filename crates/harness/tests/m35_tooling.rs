@@ -46,6 +46,39 @@ fn call(tool: &str, args: Value, ctx: &ToolContext) -> String {
 }
 
 #[test]
+fn glob_supports_relative_paths_and_explains_empty_results() {
+    let repo = DisposableRepo::new("m35-glob");
+    for file in [
+        "web/src/Chat1.svelte",
+        "web/src/components/Chat2.svelte",
+        "web/src/components/Other3.svelte",
+        "web/src/data.js",
+        "src/lib.rs",
+        "nested/lib.rs",
+    ] {
+        let path = repo.root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+    let ctx = context(&repo);
+    let glob = |pattern| call("glob", json!({"pattern":pattern}), &ctx);
+    assert_eq!(
+        glob("web/src/**/{Chat,Other}?[12].svelte"),
+        "No files match \"web/src/**/{Chat,Other}?[12].svelte\". Use ** across directories, * and ? within a segment, {a,b} for alternatives, and [...] for a character class. Escape a metacharacter with a backslash."
+    );
+    assert_eq!(
+        glob("web/src/**/{Chat,Other}[12].{svelte,js}"),
+        "web/src/Chat1.svelte\nweb/src/components/Chat2.svelte"
+    );
+    assert_eq!(glob("web/src/Chat?.svelte"), "web/src/Chat1.svelte");
+    assert_eq!(glob("src/*.rs"), "src/lib.rs");
+    let rust = glob("*.rs");
+    assert!(rust.lines().any(|name| name == "nested/lib.rs"));
+    assert!(rust.lines().any(|name| name == "src/lib.rs"));
+    assert!(rust.lines().all(|name| name.ends_with(".rs")));
+}
+
+#[test]
 fn every_builtin_has_a_schema_with_description_and_bounds() {
     for name in ToolRegistry::builtins().names() {
         let schema = harness::tools::schema(name).unwrap_or_else(|| panic!("{name} has no schema"));

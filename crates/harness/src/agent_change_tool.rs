@@ -32,7 +32,7 @@ pub(crate) fn schema(tool: &str) -> Value {
     if tool == EDIT {
         fields["system_prompt"] = json!({"type":"string"});
         fields["soul_md"] = json!({"type":"string"});
-        fields["model"] = json!({"type":"string","description":"Use route:<key>, <provider-id>/<model-id>, or an empty string to clear the saved choice."});
+        fields["model"] = json!({"type":"string","description":"Use route:<key>, <provider>/<model-id>, or an empty string to clear. The provider can be its ID or case-insensitive display name, e.g. Anthropic/claude-opus-5-5. Use provider_models_list for valid choices."});
         let phase = json!({"anyOf":[
             {"type":"object","additionalProperties":false,"required":["route"],"properties":{"route":{"type":"string"}}},
             {"type":"object","additionalProperties":false,"required":["provider_id","model"],"properties":{"provider_id":{"type":"string"},"model":{"type":"string"}}},
@@ -64,9 +64,9 @@ pub(crate) fn schema(tool: &str) -> Value {
     json!({
         "name":tool,
         "description":if tool == EDIT {
-            "Propose changes to an existing named agent's prompts or model choices. Omitted fields keep their saved values. To replace the full Allow/Ask/Deny policy for the agent name across projects, send permissions in a separate call with only name and scope. A signed-in Admin or Owner must approve the exact policy once. This does not change capability allowlists or project policies."
+            "Propose changes to an existing named agent's prompts or model choices. This must be the only tool call in the model turn; an operator approves the exact proposal. Omitted fields keep their saved values. To replace the full Allow/Ask/Deny policy for the agent name across projects, send permissions in a separate call with only name and scope; a signed-in Admin or Owner must approve it. This does not change capability allowlists or project policies."
         } else {
-            "Propose deletion of an existing named agent. Agents that are in use cannot be deleted."
+            "Propose deletion of an existing named agent. This must be the only tool call in the model turn; an operator approves the exact deletion. Agents that are in use cannot be deleted."
         },
         "input_schema":{
             "type":"object","additionalProperties":false,

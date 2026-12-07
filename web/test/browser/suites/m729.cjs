@@ -135,6 +135,40 @@ module.exports = suite('m729', [
     assert.equal(await m.locator('[data-tool-call]').count(), 0); assert.equal(await label(m.locator('[data-zen-work]')), 'Worked · 2 tools · 1 error'); assert.equal(await m.locator('strong').innerText(), 'empty');
     await m.locator('.zen-t').click(); assert.deepEqual(await m.locator('[data-tool-call]').evaluateAll(es => es.map(e => e.dataset.toolCall)), ['board_inspect', 'read']);
   }},
+  {name: 'm729 a glob miss renders without errors in recorded Chat and card transcripts', viewports: ['desktop'], needs: ['cards'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const card = t.data.cards.find(c => c.status !== 'archived');
+    const session = 'ses-m729-glob', pattern = 'src/**/missing*.rs', at = '2026-12-01T10:00:00Z';
+    const output = `No files match "${pattern}". Use ** across directories, * and ? within a segment.`;
+    const recorded = H.SESS(session, 'Find a missing file', 'completed');
+    const entries = [{at, role: 'user', text: 'Find a file.'},
+      {at, role: 'tool', text: JSON.stringify({name: 'glob', arguments: {pattern}, output})},
+      {at, role: 'assistant', text: 'No results.'}];
+    const errors = [];
+    t.page.on('pageerror', error => errors.push(error.message));
+    t.page.on('console', msg => { if (msg.type() === 'error' && !msg.text().startsWith('Failed to load resource')) errors.push(msg.text()); });
+    H.fakeChat(t, {sessions: [recorded], transcript: {[session]: entries}});
+    fake(t.page).route(['GET /api/cards/{card}/transcript'], r => json(r, {
+      session: {...recorded, project: t.data.projectId}, runs: [session], entries,
+    }), {url: `**/api/cards/${card.id}/transcript`});
+    async function check(where) {
+      const row = where.locator('[data-tool-call="glob"]');
+      await row.locator('summary').waitFor({timeout: 4000}).catch(error => { throw new Error(`${error.message}\nBrowser errors: ${errors.join('; ')}`); });
+      assert.match(await row.locator('summary').innerText(), /No files match/);
+      assert.doesNotMatch(await row.locator('summary').innerText(), /\b1 file\b/);
+      await row.locator('summary').press('Enter');
+      await row.getByText(output, {exact: true}).waitFor();
+      assert.deepEqual(errors, []);
+    }
+    await H.chatOpen(t);
+    await H.pick(t, 'Record in session', /Find a missing file/);
+    await check(H.conv(t));
+    await t.go('board');
+    await t.openDrawer(card.title);
+    const transcript = t.page.locator('[data-card-transcript]');
+    await transcript.locator('[data-transcript-count]').waitFor();
+    if ((await transcript.getAttribute('open')) === null) await transcript.locator(':scope > summary').click();
+    await check(transcript);
+  }},
   {name: 'm729 card transcript and Sessions follow the same setting; each place can change it', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     await t.page.addInitScript(ZEN_ON);
     const p = t.data.projectId, at = '2026-12-01T10:00:00Z';
@@ -143,7 +177,9 @@ module.exports = suite('m729', [
     const entries = [{at, role: 'user', text: 'Fix the login form.'}, {at, role: 'assistant', text: 'I will read the **form** first.'},
       {at, role: 'tool', text: JSON.stringify({name: 'read', arguments: {path: 'web/login.svelte'}, output: '     1\t<form>\n'})},
       {at, role: 'tool', text: JSON.stringify({name: 'managed_shell', arguments: {command: 'npm test'}, output: 'error: exit 1'})},
-      {at, role: 'tool', text: 'legacy plain output'}, {at, role: 'assistant', text: 'Done.'}];
+      {at, role: 'tool', text: 'legacy plain output'},
+      {at, role: 'tool_approval', text: JSON.stringify({request_id: 'apr-history', name: 'bash', arguments: {command: 'check later'}, state: 'denied'})},
+      {at, role: 'assistant', text: 'Done.'}];
     fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}), {url: /\/api\/board\?/});
     fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, cards), {url: new RegExp(`/api/projects/${p}/cards(\\?.*)?$`)});
     fake(t.page).route(['GET /api/cards/{card}', 'GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/best-of', 'GET /api/cards/{card}/budget', 'GET /api/cards/{card}/children', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'GET /api/cards/{card}/workspace', 'GET /api/cards/{id}/spending'], r => { const empty = emptyCardRead(r); if (empty) return empty; const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m729-ran') ? cards[0] : u.endsWith('/best-of') ? null : {}); }, {url: /\/api\/cards\/card-m729-ran(\/[a-z-]+)?$/}); // a card with no best-of batch reads null, as the controller answers
@@ -151,7 +187,13 @@ module.exports = suite('m729', [
     fake(t.page).route(['GET /api/cards/{card}/transcript'], r => json(r, {session: S, runs: [S.id], entries}), {url: /\/api\/cards\/card-m729-ran\/transcript(\?.*)?$/});
     await t.open({view: 'board'}); await t.openDrawer('Card in zen');
     const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
-    if ((await tr.getAttribute('open')) === null) await tr.locator('summary').click();
+    if ((await tr.getAttribute('open')) === null) await tr.locator(':scope > summary').click();
+    const decided = tr.locator('[data-card-approval=apr-history]');
+    await decided.locator('summary').waitFor();
+    assert.match(await decided.locator('summary').innerText(), /bash[\s\S]*denied/);
+    assert.equal(await decided.getByLabel('Command', {exact: true}).isVisible(), false);
+    await decided.locator('summary').press('Space');
+    assert.equal(await decided.getByLabel('Command', {exact: true}).innerText(), 'check later');
     const zt = tr.locator('[data-zen-toggle]'); assert.equal(await zt.getAttribute('aria-pressed'), 'true');
     assert.equal(await tr.locator('[data-tool-call]').count(), 0); assert.equal(await tr.locator('[data-zen-work]').count(), 1); assert.equal(await label(tr.locator('[data-zen-work]')), 'Worked · 3 tools · 1 error');
     assert.equal(await tr.locator('[data-zen-work]').getAttribute('data-tone'), 'bad'); assert.equal(await tr.locator('.ctr-msg strong').innerText(), 'form'); assert.equal(await tr.locator('.ctr-msg').count(), 3);
@@ -162,13 +204,16 @@ module.exports = suite('m729', [
     await zt.click(); assert.equal(await stored(t), true);
     // Sessions view, same setting.
     H.fakeChat(t, {sessions: [H.SESS('ses-m729s', 'Session in zen', 'completed')], transcript: {'ses-m729s': [{at, role: 'user', text: 'status?'},
-      {at, role: 'tool', text: JSON.stringify({name: 'git_status', arguments: {}, output: ' M src/lib.rs\n'})}, {at, role: 'tool', text: 'old plain output'}, {at, role: 'assistant', text: 'One file changed.'}]}});
+      {at, role: 'tool', text: JSON.stringify({name: 'git_status', arguments: {}, output: ' M src/lib.rs\n'})}, {at, role: 'tool', text: 'old plain output'},
+      {at, role: 'tool_approval', text: JSON.stringify({request_id: 'apr-session', name: 'bash', arguments: {command: 'git status'}, state: 'approved', remembered: true})},
+      {at, role: 'assistant', text: 'One file changed.'}]}});
     fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, []), {url: /\/api\/sessions\/ses-m729s\/injections$/});
     if (t.vp.width <= 760) await t.page.getByRole('button', {name: 'Close inspector'}).click().catch(() => {});
     await t.go('sessions'); await t.page.getByRole('button', {name: /Session in zen/}).first().click();
     const list = t.page.locator('ol.transcript'); await list.locator('[data-zen-work]').waitFor();
     const st = t.page.locator('section[aria-labelledby=tr-h] [data-zen-toggle]'); assert.equal(await st.getAttribute('aria-pressed'), 'true');
     assert.equal(await label(list.locator('[data-zen-work]')), 'Worked · 2 tools'); assert.equal(await list.locator('[data-tool-call]').count(), 0); assert.match(await list.innerText(), /One file changed\./);
+    assert.match(await list.locator('[data-card-approval=apr-session] summary').innerText(), /approved.*remembered/);
     await list.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`m729-sessions-on-${t.vpName}.png`);
     await st.click(); assert.equal(await list.locator('[data-tool-call]').count(), 2); assert.equal(await stored(t), false); await t.shot(`m729-sessions-off-${t.vpName}.png`);
   }},

@@ -1,15 +1,13 @@
 <script>
   import {onMount} from 'svelte';
-  import {enc, noteStatus, post} from '../lib/api.js';
-  import {applyEvent, approvalPath, splitTurn, sseParser, streamTurn, thinkLabel} from '../lib/chatstream.js';
+  import {enc, noteStatus} from '../lib/api.js';
+  import {applyEvent, splitTurn, sseParser, streamTurn, thinkLabel} from '../lib/chatstream.js';
   import {zenParts} from '../lib/zen.js';
   import {callImages} from '../lib/images.js';
   import {redactText} from '../lib/format.js';
-  import {cards, need, refreshDetail, submit, ui, cardSpendingOf} from '../lib/store.svelte.js';
+  import {cards, refreshDetail, ui, cardSpendingOf} from '../lib/store.svelte.js';
   import AnswerText from './AnswerText.svelte';
-  import ApprovalChoices from './ApprovalChoices.svelte';
-  import AgentChangeReview from './AgentChangeReview.svelte';
-  import {approvalBody, isAgentChange} from '../lib/agentChangeReview.js';
+  import CardToolApproval from './CardToolApproval.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import SpendMark from './SpendMark.svelte';
   import GuidanceLine from './GuidanceLine.svelte';
@@ -29,17 +27,8 @@
 
   let {card} = $props();
   let live = $state(null), session = $state(''), status = $state('connecting'), error = $state(''), gap = $state(false);
-  let approvals = $state({}), changed = $state(0), ctl, retry, frame;
+  let changed = $state(0), ctl, retry, frame;
   const cardTitle = id => cards().find(c => c.id === id)?.title ?? '';
-  const canApprove = $derived(!need('POST', '/permissions/approvals/id/approve'));
-  async function decide(part, verb, remember, reviewedHash) {
-    const id = part.requestId;
-    if (!canApprove || !id || approvals[id]) return;
-    approvals[id] = 'sending';
-    const ok = await submit(() => post(approvalPath(id, verb), approvalBody(part.name, verb, remember, reviewedHash)), `Approval ${verb === 'approve' ? 'granted' : 'denied'}.`, card.title, {concurrent: true});
-    approvals[id] = ok ? verb : '';
-    if (!ok) error = ui.failure;
-  }
   async function watch(id, attempts = 0) {
     const signal = ctl.signal, path = `/cards/${enc(id)}/run-stream`;
     try {
@@ -126,22 +115,7 @@
   {:else if p.kind === 'interaction'}
     <InteractionCard id={p.id} where="card" seed={{kind: p.ikind, payload: p.payload, state: p.state, rev: p.rev}} />
   {:else if p.kind === 'approval'}
-    {@const change = isAgentChange(p.name)}
-    <div class="appr" data-card-approval={p.requestId}>
-      <b>Allow <code>{p.name}</code>?</b>
-      {#if p.orphan || approvals[p.requestId] === 'approve' || approvals[p.requestId] === 'deny'}
-        <span class="hint">{p.orphan ? 'The tool is no longer waiting here.' : approvals[p.requestId] === 'approve' ? 'Approved' : 'Denied'}</span>
-      {:else}
-        {#snippet actions(reviewedHash)}
-          <div class="cluster">
-            <ApprovalChoices resources={change ? [] : p.resources} options={change ? [] : p.options} disabled={!canApprove || !!approvals[p.requestId] || (change && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash)} />
-            <button type="button" class="btn small danger" disabled={!canApprove || !!approvals[p.requestId]} onclick={() => decide(p, 'deny')}>Deny</button>
-          </div>
-        {/snippet}
-        {#if change}<AgentChangeReview requestId={p.requestId} tool={p.name} {actions} />
-        {:else}{@render actions()}{/if}
-      {/if}
-    </div>
+    <CardToolApproval part={p} {cardTitle} live />
   {:else if p.kind === 'subagent'}
     <SubagentBlock part={p} renderPart={part} {cardTitle} depth={p.depth} />
   {/if}

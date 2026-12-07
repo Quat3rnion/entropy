@@ -363,6 +363,9 @@ operations! {
     GetSessionsSessionTranscript {
         ("GET", "/api/sessions/{session}/transcript", Viewer),
     }
+    GetSessionsSessionApprovalReview {
+        ("GET", "/api/sessions/{session}/approvals/{id}/review", Operator),
+    }
     PostSessionsSessionInject {
         ("POST", "/api/sessions/{session}/inject", Operator, Json("Inject"), "201", "Injection"),
     }

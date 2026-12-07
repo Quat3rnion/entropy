@@ -39,6 +39,14 @@ export function parseToolEntry(text) {
   return {name: '', args: null, output: raw, legacy: true, raw};
 }
 
+export function parseApproval(text) {
+  const a = jsonOf(text);
+  if (typeof a?.request_id !== 'string' || typeof a.name !== 'string') return null;
+  return {kind: 'approval', id: a.request_id, requestId: a.request_id, name: a.name,
+    args: parseArgs(a.arguments), decision: a.state, remembered: a.remembered === true, transcriptSession: a.transcript_session,
+    resources: Array.isArray(a.resources) ? a.resources : [], options: Array.isArray(a.remember_options) ? a.remember_options : []};
+}
+
 /** True when a tool's output reports an error (the controller starts those with "error:"). */
 export const isErrorOutput = s => /^\s*error:/i.test(String(s ?? ''));
 
@@ -127,6 +135,11 @@ export function toolSummary(name, args, opts = {}) {
       if (a.scope === 'project') return S('Create project agent', s('name'), 'this project only');
       return S('Create agent', s('name'), 'scope not reported');
     }
+    case 'agent_edit': return S('Edit agent', s('name'), s('scope'));
+    case 'agent_delete': return S('Delete agent', s('name'), s('scope'));
+    case 'board_move_card': return S('Move card', opts.cardTitle?.(s('card_id')) || s('card_id'), s('status'));
+    case 'board_ready_card': return S('Ready card', opts.cardTitle?.(s('card_id')) || s('card_id'));
+    case 'board_archive_card': return S('Archive card', opts.cardTitle?.(s('card_id')) || s('card_id'));
     case 'agent_message': return S('Message workers', '', a.tool && typeof a.tool === 'object' ? String(a.tool.action ?? a.tool.kind ?? '') : '');
     case 'memory': {
       const ops = Array.isArray(a.operations) ? a.operations : [];
@@ -659,7 +672,13 @@ export function formatOutput(name, args, output, {status = '', progress = null} 
 function familyView(name, a, out) {
   switch (name) {
     case 'forge_status': case 'forge_wait': return forgeView(jsonOf(out));
-    case 'glob': { const files = out.replace(/\n$/, '').split('\n').filter(Boolean).map(path => ({path})); return {kind: 'files', groups: groupByDir(files), total: files.length, unit: '', notes: []}; }
+    case 'glob': {
+      if (/^No files match ".*"\. Use \*\* across directories,/.test(out) && !out.trimEnd().includes('\n')) {
+        return textView(out, {globMiss: true});
+      }
+      const files = out.replace(/\n$/, '').split('\n').filter(Boolean).map(path => ({path}));
+      return {kind: 'files', groups: groupByDir(files), total: files.length, unit: '', notes: []};
+    }
     case 'grep': {
       if (/^no matches for /.test(out)) return {kind: 'empty', text: `No matches for '${a.pattern ?? ''}'.`};
       return matchView(out, {pattern: String(a.pattern ?? ''), caseSensitive: a.case_sensitive !== false, mode: String(a.mode ?? 'content')});
@@ -719,6 +738,7 @@ export function summaryChips(name, args, output, status) {
   const v = formatOutput(name, a, out, {status});
   const c = (key, text, tone = '', title = '') => chips.push({key, text, tone, title: title || text});
   switch (v.kind) {
+    case 'text': if (v.globMiss) c('no-matches', 'No files match', '', v.lines[0]); break;
     case 'repomap':
       if (v.map.status === 'available') {
         if (v.map.tokens !== null) c('tokens', plural(v.map.tokens, 'token'));
@@ -880,7 +900,7 @@ export function chatHistory(entries) {
     // M773: a "subagent" entry is a block among the tool calls. The controller records no task row for a task that started a child, so a
     // recorded task row is a refused task and stays as it is.
     // M775: message and child_card entries sit among the tool calls too; messages join their agent_message call (pairCalls).
-    const sub = role === 'subagent' ? parseSubagentEntry(text) : role === 'message' ? parseMessageEntry(text) : role === 'child_card' ? parseChildCard(text) : null;
+    const sub = role === 'subagent' ? parseSubagentEntry(text) : role === 'message' ? parseMessageEntry(text) : role === 'child_card' ? parseChildCard(text) : role === 'tool_approval' ? parseApproval(text) : null;
     if (role === 'tool' || sub) {
       if (!pending.length) { pendingAt = e?.at ?? null; pendingFlags = flags; }
       pending.push(sub ?? parseToolEntry(text)); continue;
@@ -908,6 +928,7 @@ export function transcriptItems(entries) {
   // M775: a "message" entry is {role: 'message', msg}; one next to the agent_message call that made it joins that call (call.messages) and
   // the call draws as the conversation line. A "child_card" entry is {role: 'child_card', child}.
   const items = foldAttachments(entries).map((e, i) => (e?.role === 'tool' ? {i, at: e.at, role: 'tool', call: parseToolEntry(e.text), step: step++}
+    : e?.role === 'tool_approval' && parseApproval(e.text) ? {i, at: e.at, role: 'tool_approval', approval: parseApproval(e.text), reverted: e.reverted}
     : e?.role === 'message' && parseMessageEntry(e.text) ? {i, at: e.at, role: 'message', msg: parseMessageEntry(e.text)}
     : e?.role === 'child_card' && parseChildCard(e.text) ? {i, at: e.at, role: 'child_card', child: parseChildCard(e.text)}
     : e?.role === 'subagent' && parseSubagentEntry(e.text) ? {i, at: e.at, role: 'subagent', sub: parseSubagentEntry(e.text)}

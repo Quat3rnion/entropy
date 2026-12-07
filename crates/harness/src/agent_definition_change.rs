@@ -66,8 +66,8 @@ impl Controller {
         if let Some(soul) = patch.soul_md {
             next.soul_md = soul;
         }
-        if let Some(model) = patch.model {
-            next.model = model;
+        if let Some(model) = patch.model.filter(|model| model != &next.model) {
+            next.model = self.resolve_agent_model(&model)?;
         }
         if let Some(planner) = patch.planner_model {
             next.planner_model = planner;
@@ -85,6 +85,33 @@ impl Controller {
             next: Some(next),
             changed_model,
         })
+    }
+
+    /// Resolve a display name only when preparing the proposal. The preview
+    /// and subsequent validation use a fixed provider ID, never a name lookup.
+    fn resolve_agent_model(&self, selection: &str) -> Result<String, String> {
+        if selection.trim() != selection {
+            return Err("The model selection cannot start or end with whitespace.".into());
+        }
+        if selection.is_empty() || selection.starts_with("route:") {
+            return Ok(selection.into());
+        }
+        let (provider, model) = selection.split_once('/').ok_or(
+            "Use route:<key> or <provider>/<model-id>. Call provider_models_list for valid choices.",
+        )?;
+        if self.providers.get(provider).map_err(error)?.is_some() {
+            return Ok(selection.into());
+        }
+        let providers = self.providers.list().map_err(error)?;
+        let name = provider.to_lowercase();
+        let mut matching = providers.iter().filter(|p| p.name.to_lowercase() == name);
+        let selected = matching.next().ok_or(
+            "The selected model provider does not exist. Call provider_models_list for valid <provider>/<model> choices.",
+        )?;
+        if matching.next().is_some() {
+            return Err("The provider display name is ambiguous. Call provider_models_list and use the provider ID.".into());
+        }
+        Ok(format!("{}/{model}", selected.id))
     }
 
     pub(crate) fn prepare_agent_definition_delete(
@@ -164,6 +191,13 @@ impl Controller {
             return Err("The model selection cannot start or end with whitespace.".into());
         }
         self.validate_phase_targets(scope_project(&next.scope), [&target])
+            .map_err(|err| {
+                if matches!(target, PhaseTarget::Direct { .. }) {
+                    format!("{err} Call provider_models_list for valid <provider>/<model> choices.")
+                } else {
+                    err
+                }
+            })
     }
 
     fn check_agent_unused(&self, agent: &AgentDefinition) -> Result<(), String> {
@@ -512,6 +546,34 @@ mod tests {
         assert_eq!(
             c.agents.resolve(&agent.name, &project).unwrap(),
             Some(agent)
+        );
+    }
+
+    #[test]
+    fn edit_accepts_an_unchanged_legacy_model_but_rejects_a_new_one() {
+        let c = Controller::open_fixture(&Controller::scratch("agent-legacy-model"), 1).unwrap();
+        let mut agent = AgentRegistry::built_in_orchestrator();
+        agent.name = "specialist".into();
+        agent.model = "reader-route".into();
+        c.create_named_agent(&agent).unwrap();
+        let patch = |model: &str| AgentDefinitionPatch {
+            system_prompt: Some("Review the tests.".into()),
+            model: Some(model.into()),
+            ..Default::default()
+        };
+        assert!(c
+            .prepare_agent_definition_update(&agent.name, &agent.scope, patch("another-route"))
+            .is_err());
+        let edit = c
+            .prepare_agent_definition_update(&agent.name, &agent.scope, patch("reader-route"))
+            .unwrap();
+        c.execute_agent_definition_change(&edit).unwrap();
+        agent.system_prompt = "Review the tests.".into();
+        assert_eq!(
+            c.stored_agent_for_change(&agent.name, &agent.scope)
+                .unwrap()
+                .definition,
+            agent
         );
     }
 

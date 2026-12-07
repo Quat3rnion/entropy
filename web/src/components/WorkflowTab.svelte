@@ -9,7 +9,7 @@
   import CardReview from './CardReview.svelte';
   import CardAutoReview from './CardAutoReview.svelte';
   import {publicationOwnsCard} from '../lib/publication.js';
-  import {ui, cardChoices, workflow, dispatchTick, moveCard, need} from '../lib/store.svelte.js';
+  import {ui, cardChoices, cardAction, workflow, dispatchTick, moveCard, need} from '../lib/store.svelte.js';
   import {checkState} from '../lib/checks.js';
   import {statusActions, activeBlock, blockHistory, nextBlock, unblockTarget, openParentsOf, BLOCK_KINDS, BLOCK_RECURRENCE_LIMIT,
     contractFrom, completionMetadata, buildColumns, sectionOptions, likelyMove, missingChecks, recipientOptions, relTime, shortId} from '../lib/format.js';
@@ -48,6 +48,7 @@
   const cols = $derived(buildColumns(ui.sections ?? [], [], {showArchived: true}).columns);
   const moveSection = $derived(cols.find(c => c.section.id === moveTo)?.section ?? null);
   const doMove = () => moveCard(card.id, moveSection.status, card.title);
+  const closeMove = $derived(['canceled', 'archived'].includes(moveSection?.status));
   const preview = $derived(nextBlock(kind, reason.trim(), history));
   const target = $derived(unblockTarget(block?.sourcePhase, openParents.length));
   const required = $derived(contract?.checks ?? []);
@@ -82,7 +83,9 @@
     <Combo label="Section" bind:value={moveTo} options={sectionOptions(cols)} empty="No section exists." placeholder="Search sections" />
     {#if moveSection}<p class="note" class:warn={!likelyMove(card, moveSection.status) && card.status !== moveSection.status}>
       {card.status === moveSection.status ? `Already in ${moveSection.status}.` : likelyMove(card, moveSection.status) ? `${card.status} to ${moveSection.status} is a transition the controller accepts.` : `${card.status} to ${moveSection.status} is probably refused. You may still try it; the controller's error is shown.`}</p>{/if}
-    <div><button class="btn small" disabled={ui.busy || !moveSection || moveSection.status === card.status} onclick={doMove}>Move card</button></div>
+    <div>{#if closeMove}
+      {#key moveSection.status}<ConfirmButton label="Move card" confirmLabel="Confirm move to {moveSection.status}" disabled={ui.busy || moveSection.status === card.status} onconfirm={doMove} small />{/key}
+    {:else}<button class="btn small" disabled={ui.busy || !moveSection || moveSection.status === card.status} onclick={doMove}>Move card</button>{/if}</div>
   </section>
 
   <section class="stack tight" aria-label="Block state">
@@ -187,6 +190,13 @@
         {#if required.length}<p class="note" class:warn={missing.length}>{#if missing.length}<b>Contract requires {missing.length} more: {missing.join(', ')}.</b> Those are not_run or not selected. The controller will refuse completion; you may still submit to see its answer.{:else}Every required check is listed.{/if}</p>{/if}
         <div><button class="btn primary" disabled={ui.busy || !summary.trim()}>Complete card</button></div>
       </form>
+    </section>
+  {/if}
+
+  {#if actions.includes('cancel')}
+    <section class="stack tight" aria-label="Cancel card">
+      <h3>Cancel</h3>
+      <div><ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} /></div>
     </section>
   {/if}
 

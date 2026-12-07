@@ -194,6 +194,43 @@ fn native_chat_can_edit_and_delete_only_after_signed_in_exact_approval() {
         assert!(seen, "no exact approval requested for {tool}");
         requests.recv().unwrap();
     }
+    let path = format!("/api/sessions/{session}/transcript");
+    let read = |token| {
+        let (status, body) = api.handle_with_auth("GET", &path, "", token);
+        assert_eq!(status, 200, "{body}");
+        let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+        rows.iter()
+            .filter(|entry| entry["role"] == "tool_approval")
+            .map(|entry| serde_json::from_str::<Value>(entry["text"].as_str().unwrap()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let unsigned = read(None);
+    assert_eq!(unsigned.len(), 2);
+    assert!(unsigned
+        .iter()
+        .all(|row| row["state"] == "approved" && row.get("review").is_none()));
+    let signed = read(Some(&owner.token));
+    assert_eq!(
+        signed, unsigned,
+        "never put a proposal into transcript text"
+    );
+    let id = signed[0]["request_id"].as_str().unwrap();
+    let path = format!("/api/sessions/{session}/approvals/{id}/review");
+    assert_eq!(api.handle("GET", &path, "").0, 401);
+    let (status, body) = api.handle_with_auth("GET", &path, "", Some(&owner.token));
+    assert_eq!(status, 200, "{body}");
+    let preview: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(preview["proposal"]["before"]["system_prompt"], "Old prompt");
+    let other = controller
+        .sessions
+        .create("orchestrator", &project, "Other")
+        .unwrap();
+    let unrelated = format!("/api/sessions/{}/approvals/{id}/review", other.id);
+    assert_eq!(
+        api.handle_with_auth("GET", &unrelated, "", Some(&owner.token))
+            .0,
+        404
+    );
     assert!(controller
         .agents
         .resolve("reviewer", &project)
@@ -594,8 +631,7 @@ fn approved_default_model_edit_is_used_by_the_next_specialist_chat() {
     configured.models = vec!["model".into(), "new-model".into()];
     controller.providers.upsert(&configured).unwrap();
     let (send, requests) = mpsc::channel();
-    let args =
-        json!({"scope":"project","name":"reviewer","model":format!("{}/new-model", provider.id)});
+    let args = json!({"scope":"project","name":"reviewer","model":"MOCK/new-model"});
     std::thread::spawn(move || {
         let reply = calls(vec![
             json!({"id":"edit","type":"function","function":{"name":"agent_edit","arguments":args.to_string()}}),
@@ -1107,7 +1143,11 @@ fn unrecorded_custom_batch_and_extra_authority_fields_cannot_create() {
         assert_eq!(create_visible(&requests.recv().unwrap()), i >= 2);
         let request = requests.recv().unwrap();
         let result = tool_results(&request)[0];
-        let expected = if i < 3 {
+        let expected = if i == 2 {
+            assert!(tool_results(&request)[1].contains("cards in project"));
+            assert!(result.contains("Other calls in this turn"), "{result}");
+            "next model turn"
+        } else if i < 2 {
             "native recorded"
         } else {
             "Invalid agent"
@@ -1115,4 +1155,42 @@ fn unrecorded_custom_batch_and_extra_authority_fields_cannot_create() {
         assert!(result.contains(expected), "{result}");
         assert!(controller.agents.get("reviewer").unwrap().is_none());
     }
+}
+
+#[test]
+fn expired_exact_approval_reports_elapsed_window_and_how_to_retry() {
+    let args = json!({"scope":"project","name":"reviewer","system_prompt":"Review tests."});
+    let (url, requests) = model([calls(vec![invocation("expire", &args)]), answer()]);
+    let (controller, project, session) = fixture(&url);
+    let controller = controller.with_interaction_wait(Duration::from_millis(25));
+    let mut pending = None;
+    let mut expired = None;
+    controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Propose a reviewer",
+            None,
+            None,
+            &mut |event| match event {
+                ChatEvent::AwaitingApproval { request_id, .. } => pending = Some(request_id),
+                ChatEvent::ApprovalResolved {
+                    request_id, state, ..
+                } if state == "expired" => expired = Some(request_id),
+                _ => {}
+            },
+        )
+        .unwrap();
+    assert!(pending.is_some());
+    assert_eq!(pending, expired);
+    requests.recv().unwrap();
+    let response = requests.recv().unwrap();
+    let result = tool_results(&response)[0];
+    assert!(
+        result.contains("25 milliseconds")
+            && result.contains("Nobody decided")
+            && result.contains("new approval request"),
+        "{result}"
+    );
+    assert!(controller.agents.get("reviewer").unwrap().is_none());
 }

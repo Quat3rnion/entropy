@@ -9,6 +9,8 @@ A card is Entropy's unit of work. The board stores the goal, acceptance checks, 
 
 The controller defines these card statuses: `draft`, `ready`, `running`, `plan_ready`, `paused`, `blocked`, `review`, `done`, `canceled`, `triage`, `todo`, and `archived`. Not every status can move to every other status. The controller checks each requested move.
 
+To discard an idle Draft, Triage, or Todo card, select **Cancel card** or **Archive card** in **Workflow**, then confirm. Do not move the card to Ready first. If the card is a delegated child with no deliverable, open its parent to manage the delegation instead. If automatic triage split the work, you cannot close an early-phase child while the tracker waits for the split to finish. A handoff from an earlier attempt does not close a requeued child. The split tracker must reach Done before it can be archived. The CLI has `cancel-card --dir <state-dir> --card <id>` and `archive-card --dir <state-dir> --card <id>`.
+
 A dependency can prevent a card from becoming eligible. A `done` or `archived` parent satisfies a dependency. The board history records changes and comments. A missing required check remains `not_run`; it does not count as passed.
 
 ## Automatic triage and review
