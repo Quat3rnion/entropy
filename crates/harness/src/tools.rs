@@ -366,6 +366,8 @@ pub enum Builtin {
     DocsList,
     DocsSearch,
     DocsRead,
+    DocsAdd,
+    DocsRefresh,
 }
 
 impl Builtin {
@@ -441,6 +443,8 @@ impl Builtin {
             Self::DocsList => "docs_list",
             Self::DocsSearch => "docs_search",
             Self::DocsRead => "docs_read",
+            Self::DocsAdd => "docs_add",
+            Self::DocsRefresh => "docs_refresh",
         }
     }
 
@@ -515,6 +519,8 @@ impl Builtin {
             Self::DocsList,
             Self::DocsSearch,
             Self::DocsRead,
+            Self::DocsAdd,
+            Self::DocsRefresh,
         ];
         tools.extend(
             crate::board_tools::WRITE_TOOLS
@@ -536,6 +542,8 @@ impl Builtin {
                 | Self::ForgeWait
                 | Self::Runbook
                 | Self::ProviderTest
+                | Self::DocsAdd
+                | Self::DocsRefresh
         )
     }
 
@@ -2069,6 +2077,10 @@ impl Builtin {
                 ctx.services.secrets.as_deref(),
                 registry.preview_limit(),
             ),
+            Self::DocsAdd => crate::docs_cache::tools::docs_add(args, ctx.services.docs.as_deref()),
+            Self::DocsRefresh => {
+                crate::docs_cache::tools::docs_refresh(args, ctx.services.docs.as_deref())
+            }
         }
     }
 }
@@ -4683,6 +4695,30 @@ pub fn schema(name: &str) -> Option<Value> {
                 "max_bytes": {"type": "integer", "minimum": 4, "maximum": 49152, "default": 16384}
             }),
             json!(["library", "version", "page"]),
+        ),
+        "docs_add" => (
+            "Register a documentation source and queue a fetch job on the controller. source.kind is website (with url) or local (with an absolute path). Returns the job id and library name as JSON. The fetch runs on the controller, not here. Requires network egress for website sources; denied under the Offline policy.",
+            json!({
+                "name": {"type": "string", "maxLength": 200, "description": "Stable library name; no two libraries may share one"},
+                "source": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["website", "local"]},
+                        "url": {"type": "string", "maxLength": 2048},
+                        "path": {"type": "string", "description": "Absolute folder path for local sources"}
+                    },
+                    "required": ["kind"]
+                }
+            }),
+            json!(["name", "source"]),
+        ),
+        "docs_refresh" => (
+            "Queue a refresh job that re-checks one cached documentation library with conditional requests. Unchanged pages keep their stored body and record an honest not-modified check. Returns the job id as JSON. Requires network egress; denied under the Offline policy.",
+            json!({
+                "library": {"type": "string"},
+                "version": {"type": "string", "description": "Refresh one version; omit to refresh the library"}
+            }),
+            json!(["library"]),
         ),
         _ => return None,
     };

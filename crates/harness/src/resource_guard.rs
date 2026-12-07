@@ -308,7 +308,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS runner_groups (
                  ticket TEXT PRIMARY KEY, identity TEXT NOT NULL
              );
-             INSERT OR IGNORE INTO resources VALUES ('build',4,0), ('gpu',1,0);",
+             INSERT OR IGNORE INTO resources VALUES ('build',4,0), ('gpu',1,0), ('docs',2,0);",
         ).map_err(error)?;
         // Several opens can race on an old database. Take the write lock
         // before the check, so that only one of them adds the column.
@@ -982,7 +982,7 @@ impl Drop for Store {
 }
 
 fn builtin(name: &str) -> bool {
-    matches!(name, "build" | "gpu")
+    matches!(name, "build" | "gpu" | "docs")
 }
 
 fn valid_name(name: &str) -> bool {
@@ -1086,6 +1086,15 @@ mod review_tests {
             session_id: Some(run.into()),
             card_id: Some("card".into()),
         }
+    }
+
+    /// Resources list by name; indexes shift when a resource is added.
+    fn resource<'a>(snapshot: &'a super::Snapshot, name: &str) -> &'a super::Resource {
+        snapshot
+            .resources
+            .iter()
+            .find(|resource| resource.name == name)
+            .unwrap_or_else(|| panic!("resource {name} is not listed"))
     }
 
     fn store() -> Store {
@@ -1291,7 +1300,10 @@ mod review_tests {
             .enqueue(&b, "gpu", false, None, None, None, false)
             .unwrap();
         s.release(&first.id, &a, "finished").unwrap();
-        assert_eq!(s.snapshot().unwrap().resources[1].holders[0].id, unseen.id);
+        assert_eq!(
+            resource(&s.snapshot().unwrap(), "gpu").holders[0].id,
+            unseen.id
+        );
         s.change(|tx, now| {
             tx.execute(
                 "UPDATE tickets SET polled=?2,granted=?2+1 WHERE id=?1",
@@ -1302,7 +1314,7 @@ mod review_tests {
         })
         .unwrap();
         assert!(
-            s.snapshot().unwrap().resources[1].holders.is_empty(),
+            resource(&s.snapshot().unwrap(), "gpu").holders.is_empty(),
             "unseen grant retained"
         );
     }
@@ -1315,7 +1327,7 @@ mod review_tests {
         s.start(&a, &t.id).unwrap();
         s.cancel(&t.id).unwrap();
         assert!(
-            s.snapshot().unwrap().resources[1].holders.is_empty(),
+            resource(&s.snapshot().unwrap(), "gpu").holders.is_empty(),
             "stopped ticket has no live runner"
         );
     }

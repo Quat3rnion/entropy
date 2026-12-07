@@ -4,6 +4,7 @@
 //! is untrusted data: every result carries the framing, and page text passes
 //! through secret masking before it reaches a model.
 
+use crate::docs_cache::jobs::JobKind;
 use crate::docs_cache::search;
 use crate::docs_cache::store::DocsStore;
 use crate::secret_store::SecretStore;
@@ -284,6 +285,124 @@ pub(crate) fn docs_read(
             ToolError::Workspace("the model context is too small for a docs page".into())
         })?;
     Ok(ok(fitted))
+}
+
+/// `docs_add`: register a source and queue a fetch job. Returns the job id.
+/// Needs network per the egress rules, so it is denied under Offline.
+pub(crate) fn docs_add(
+    args: &serde_json::Value,
+    docs: Option<&DocsStore>,
+) -> Result<ToolResult, ToolError> {
+    let Some(docs) = docs else {
+        return Ok(unavailable());
+    };
+    let name = arg_str(args, "name")?;
+    if name.len() > 200 {
+        return Err(ToolError::BadArguments(
+            "name must be at most 200 characters".into(),
+        ));
+    }
+    let source = args
+        .get("source")
+        .ok_or_else(|| ToolError::BadArguments("missing object 'source'".into()))?;
+    let kind = source
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ToolError::BadArguments("missing string 'source.kind'".into()))?;
+    let (kind, target) = match kind {
+        "website" => {
+            let url = source
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| ToolError::BadArguments("missing string 'source.url'".into()))?;
+            let parsed =
+                crate::browser_proxy::parse_web_url(url).map_err(ToolError::BadArguments)?;
+            (
+                crate::docs_cache::store::SourceKind::Website,
+                parsed.to_string(),
+            )
+        }
+        "local" => {
+            let path = source
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| ToolError::BadArguments("missing string 'source.path'".into()))?;
+            if !path.starts_with('/') {
+                return Err(ToolError::BadArguments(
+                    "source.path must be an absolute path".into(),
+                ));
+            }
+            (
+                crate::docs_cache::store::SourceKind::Local,
+                path.to_string(),
+            )
+        }
+        other => {
+            return Err(ToolError::BadArguments(format!(
+                "source.kind must be website or local in this milestone, got {other:?}"
+            )))
+        }
+    };
+    let library = docs
+        .add_library(name, kind, &target)
+        .map_err(ToolError::Workspace)?;
+    let job_kind = match kind {
+        crate::docs_cache::store::SourceKind::Website => JobKind::Fetch,
+        _ => JobKind::Index,
+    };
+    let job = docs
+        .create_job(job_kind, library.id, None)
+        .map_err(ToolError::Workspace)?;
+    let output = json!({
+        "job": job.id,
+        "library": library.name,
+        "state": job.state.key(),
+        "network": "required for website sources; the job runs on the controller",
+    });
+    Ok(ok(serde_json::to_string_pretty(&output).unwrap_or_default()))
+}
+
+/// `docs_refresh`: queue a refresh job for a library. Returns the job id.
+/// Needs network per the egress rules.
+pub(crate) fn docs_refresh(
+    args: &serde_json::Value,
+    docs: Option<&DocsStore>,
+) -> Result<ToolResult, ToolError> {
+    let Some(docs) = docs else {
+        return Ok(unavailable());
+    };
+    let library = arg_str(args, "library")?;
+    let version = optional_str(args, "version")?;
+    let Some(library_row) = docs.library_by_name(library) else {
+        return Err(ToolError::Workspace(format!(
+            "no documentation library named {library}"
+        )));
+    };
+    let version_id = match version {
+        Some(version) => {
+            let versions = docs
+                .versions(library_row.id)
+                .map_err(ToolError::Workspace)?;
+            let version = versions
+                .into_iter()
+                .find(|candidate| candidate.version == version)
+                .ok_or_else(|| {
+                    ToolError::Workspace(format!("library {library} has no version {version}"))
+                })?;
+            Some(version.id)
+        }
+        None => None,
+    };
+    let job = docs
+        .create_job(JobKind::Refresh, library_row.id, version_id)
+        .map_err(ToolError::Workspace)?;
+    let output = json!({
+        "job": job.id,
+        "library": library_row.name,
+        "state": job.state.key(),
+        "network": "required; the job runs on the controller",
+    });
+    Ok(ok(serde_json::to_string_pretty(&output).unwrap_or_default()))
 }
 
 /// Clip an excerpt to a byte bound on a character boundary, masked.

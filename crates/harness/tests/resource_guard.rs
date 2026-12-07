@@ -83,6 +83,7 @@ fn status_exposes_defaults_and_persists_operator_capacity() {
         status["resources"],
         json!([
             {"name":"build","capacity":4,"builtin":true,"capacity_source":"default","holders":[],"queue":[],"history":[]},
+            {"name":"docs","capacity":2,"builtin":true,"capacity_source":"default","holders":[],"queue":[],"history":[]},
             {"name":"gpu","capacity":1,"builtin":true,"capacity_source":"default","holders":[],"queue":[],"history":[]}
         ])
     );
@@ -107,8 +108,8 @@ fn status_exposes_defaults_and_persists_operator_capacity() {
     let api = Api::new(Arc::new(Controller::open_fixture(&state, 1).unwrap()));
     let (_, body) = api.handle("GET", "/api/resources", "");
     let status: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(status["resources"][2]["name"], "test-db");
-    assert_eq!(status["resources"][2]["capacity"], 2);
+    assert_eq!(status["resources"][3]["name"], "test-db");
+    assert_eq!(status["resources"][3]["capacity"], 2);
     assert_eq!(status["settings"]["quiet_enabled"], false);
     assert_eq!(status["settings"]["build_commands"], json!(["cargo test"]));
     assert_eq!(status["settings_source"]["build_commands"], "saved");

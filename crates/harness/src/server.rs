@@ -5423,6 +5423,16 @@ impl Api {
             }
             std::thread::sleep(std::time::Duration::from_secs(5));
         });
+        // Documentation cache jobs: recover dead workers, then run queued
+        // fetch, refresh and index jobs. One job at a time, like the
+        // schedule sweep.
+        let docs = self.controller.clone();
+        std::thread::spawn(move || loop {
+            if let Err(err) = docs.sweep_docs_jobs() {
+                eprintln!("docs job sweep failed: {err}");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        });
         if self.controller.event_log.enabled() {
             let event_memory = self.controller.clone();
             std::thread::spawn(move || loop {

@@ -4,15 +4,22 @@
 //!
 //! The store is a separate SQLite database at `<state>/docs/docs.db`. The
 //! chunker and indexer are pure code over text. Search is full-text in this
-//! milestone and gains vectors later. Nothing here touches the network.
+//! milestone and gains vectors later. Nothing here touches the network until
+//! the job model lands.
 
+pub mod jobs;
 pub mod store;
 pub(crate) mod tools;
 
 pub(crate) mod chunk;
+pub(crate) mod fetch;
 pub(crate) mod index;
 pub(crate) mod search;
 
+pub use jobs::{
+    hold_docs_slots, page_effect_key, FetchConfig, HeldDocsSlots, Job, JobContext, JobKind,
+    JobState,
+};
 pub use store::{
     CheckState, DocsStore, IndexReport, Library, PageRecord, SourceKind, SourceLimits, Version,
     VersionOrigin, VersionState,

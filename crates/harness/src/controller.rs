@@ -85,6 +85,7 @@ Entropy's own state and configuration: use these tools. Do not read Entropy's so
 - Memory: classic mode recalls with `memory_search` and saves with `memory`; `dream` previews consolidation. Event-log mode uses the read-only `event_memory_*` tools.
 - MCP and plugins: `mcp` lists and calls trusted MCP tools; `plugin_settings` reads plugin settings; plugin tools are named `plugin_*`.
 - Web: `web_fetch` reads one known URL. For discovery, `web_search` uses the web-search plugin; `web_lookup` and `provider_web_search` use a provider with native grounded search, the latter naming one provider. `browser` drives a headless page.
+- Docs: `docs_list`, `docs_read` and `docs_search` read the local documentation cache; `docs_add` and `docs_refresh` queue a fetch or refresh job on the controller. Cached docs stay available offline.
 "#;
 use uuid::Uuid;
 
@@ -827,6 +828,43 @@ impl Controller {
     /// thread. The firing claim keeps a schedule from firing twice.
     pub fn sweep_due_schedules(self: &Arc<Self>) -> Result<Vec<ScheduleRun>, String> {
         self.run_due_schedules_in(Some(self))
+    }
+
+    /// Recover dead docs workers, then run queued documentation jobs. The
+    /// server maintenance sweep calls this; tests call it directly.
+    pub fn sweep_docs_jobs(&self) -> Result<u32, String> {
+        self.docs.recover_stale_jobs()?;
+        // Documentation libraries are shared, so a job may fetch any
+        // library's source. The egress allowlist is the union of the
+        // projects' browser allowlists, the same source web_fetch reads;
+        // a host no project allows stays denied as non-public.
+        let mut allowlist: Vec<String> = Vec::new();
+        for project in self.board.projects().map_err(|err| err.to_string())? {
+            let settings = self
+                .board
+                .project_settings(&project.id)
+                .map_err(|err| err.to_string())?;
+            for entry in settings.sandbox.browser_allowlist {
+                if !allowlist
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&entry))
+                {
+                    allowlist.push(entry);
+                }
+            }
+        }
+        let config = crate::docs_cache::FetchConfig {
+            allowlist,
+            controller_address: self.browser.controller_address(),
+            politeness_ms: None,
+        };
+        let context = crate::docs_cache::JobContext {
+            store: &self.docs,
+            effects: &self.effects,
+            resources: self.resources.clone(),
+            config,
+        };
+        context.run_pending()
     }
 
     /// Run every enabled schedule whose next time has passed.

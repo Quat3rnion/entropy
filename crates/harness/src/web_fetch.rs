@@ -90,6 +90,207 @@ fn checked_url(input: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// A fetched documentation page: status and freshness headers plus the
+/// converted text. The docs cache uses this so every fetch stays behind the
+/// same destination checks, redirect handling and size caps as the
+/// web_fetch tool.
+pub(crate) struct DocPage {
+    pub url: Url,
+    pub status: u16,
+    /// True when the server answered 304: the stored body stays, and only
+    /// the check time moves.
+    pub not_modified: bool,
+    pub content_type: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub title: String,
+    pub body: String,
+}
+
+/// Fetch one documentation page. `conditional` carries the stored ETag and
+/// Last-Modified for a refresh check; it applies to the first URL only,
+/// because a redirect names a different resource.
+pub(crate) fn fetch_doc_page(
+    url: &str,
+    conditional: Option<(String, String)>,
+    destinations: Destinations,
+    redirect_policy: Option<&RedirectPolicy<'_>>,
+    cancellation: Option<&Cancellation>,
+) -> Result<DocPage, String> {
+    let mut url = checked_url(url)?;
+    let deadline = Instant::now() + TIMEOUT;
+    for hop in 0..=MAX_REDIRECTS {
+        let first_hop = hop == 0;
+        match doc_hop(
+            &url,
+            if first_hop { conditional.clone() } else { None },
+            destinations.clone(),
+            deadline,
+            cancellation,
+        )? {
+            DocHop::Page(page) => return Ok(page),
+            DocHop::Redirect(next) => {
+                if let Some(check) = redirect_policy {
+                    check(url.as_str(), next.as_str())?;
+                }
+                url = next;
+            }
+        }
+    }
+    Err("docs fetch reached the redirect limit".into())
+}
+
+enum DocHop {
+    Page(DocPage),
+    Redirect(Url),
+}
+
+fn doc_hop(
+    url: &Url,
+    conditional: Option<(String, String)>,
+    destinations: Destinations,
+    deadline: Instant,
+    cancellation: Option<&Cancellation>,
+) -> Result<DocHop, String> {
+    let url = url.clone();
+    let token = cancellation.map(Cancellation::for_operation);
+    bounded_read(deadline, cancellation, move || {
+        read_doc_hop(url, conditional, destinations, deadline, token.as_ref())
+    })
+}
+
+fn read_doc_hop(
+    url: Url,
+    conditional: Option<(String, String)>,
+    destinations: Destinations,
+    deadline: Instant,
+    cancellation: Option<&Cancellation>,
+) -> Result<DocHop, String> {
+    let client = destinations.async_client(&url, time_left(deadline)?)?;
+    Cancellation::block_on(cancellation, async {
+        let mut request = client
+            .get(url.clone())
+            .timeout(time_left(deadline)?)
+            .header(header::ACCEPT_ENCODING, "identity");
+        if let Some((etag, last_modified)) = &conditional {
+            if !etag.is_empty() {
+                request = request.header(header::IF_NONE_MATCH, etag.as_str());
+            }
+            if !last_modified.is_empty() {
+                request = request.header(header::IF_MODIFIED_SINCE, last_modified.as_str());
+            }
+        }
+        let mut response = request.send().await.map_err(|err| -> String {
+            if err.is_timeout() {
+                TIMED_OUT.into()
+            } else {
+                "docs fetch could not request the page".into()
+            }
+        })?;
+        let status = response.status();
+        if let Some(location) = response.headers().get(header::LOCATION).filter(|_| {
+            matches!(
+                status,
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            )
+        }) {
+            let next = url
+                .join(location.to_str().map_err(|_| "invalid redirect location")?)
+                .map_err(|_| "invalid redirect location")?;
+            return checked_url(next.as_str()).map(DocHop::Redirect);
+        }
+        let header_value = |name: header::HeaderName| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty() && value.len() <= 512)
+                .map(str::to_owned)
+        };
+        let etag = header_value(header::ETAG);
+        let last_modified = header_value(header::LAST_MODIFIED);
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok(DocHop::Page(DocPage {
+                url,
+                status: status.as_u16(),
+                not_modified: true,
+                content_type: String::new(),
+                etag,
+                last_modified,
+                title: String::new(),
+                body: String::new(),
+            }));
+        }
+        if !(200..300).contains(&status.as_u16()) {
+            return Err(format!("docs fetch got HTTP {}", status.as_u16()));
+        }
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() <= 256)
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_BYTES as u64)
+        {
+            return Err("docs fetch response exceeds 5 MB".into());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| -> String {
+            if err.is_timeout() {
+                TIMED_OUT.into()
+            } else {
+                "docs fetch could not read the response".into()
+            }
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
+                return Err("docs fetch response exceeds 5 MB".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let mime = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let (title, body) = match mime.as_str() {
+            "text/html" | "application/xhtml+xml" => {
+                html_to_markdown(&String::from_utf8_lossy(&bytes), &url)?
+            }
+            "text/plain" | "text/markdown" => {
+                (String::new(), String::from_utf8_lossy(&bytes).into_owned())
+            }
+            mime if mime == "application/json" || mime.ends_with("+json") => {
+                let value: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| "docs fetch received invalid JSON")?;
+                (String::new(), pretty_json(&value)?)
+            }
+            _ => {
+                return Err(format!(
+                    "docs fetch cannot index {mime}; only HTML and text pages are stored"
+                ))
+            }
+        };
+        Ok(DocHop::Page(DocPage {
+            url,
+            status: status.as_u16(),
+            not_modified: false,
+            content_type,
+            etag,
+            last_modified,
+            title,
+            body,
+        }))
+    })
+}
+
 enum Hop {
     Page(Page),
     Redirect(Url),

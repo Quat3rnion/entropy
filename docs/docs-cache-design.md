@@ -305,6 +305,9 @@ quiet-host and build resources are not touched.
   `docs_add` and `docs_refresh` need network and are denied under the Offline
   policy, like other network tools. Under LocalOnly, external fetches are
   denied; a local embedding provider still works.
+- The controller's docs sweep resolves destinations with the union of the
+  projects' browser allowlists, the same source `web_fetch` reads; a host no
+  project allows is denied as non-public.
 
 ## Agent tool surface
 

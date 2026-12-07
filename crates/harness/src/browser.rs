@@ -198,6 +198,12 @@ impl Browser {
         })
     }
 
+    /// The controller's own listen address, so fetches can refuse to call
+    /// themselves. None until the server binds.
+    pub(crate) fn controller_address(&self) -> Option<std::net::SocketAddr> {
+        *self.controller_address.lock().ok()?
+    }
+
     pub fn call(
         &self,
         project: &str,
