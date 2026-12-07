@@ -132,6 +132,9 @@ pub(crate) struct Sandbox {
     pub state_dir: Option<PathBuf>,
     pub read_only: bool,
     pub environment: Option<crate::environments::Runtime>,
+    pub resources: Option<crate::resource_guard::Scope>,
+    pub resource_permit: Option<std::sync::Arc<crate::resource_guard::Permit>>,
+    pub resource_prepared: bool,
 }
 
 pub(crate) struct WorkerOutput {
@@ -441,6 +444,17 @@ pub(crate) fn reserved_env(name: &str) -> bool {
 }
 
 impl Sandbox {
+    pub(crate) fn prepare_command(&self, program: &str, args: &[&str]) -> Result<Self, String> {
+        let mut sandbox = self.clone();
+        if !sandbox.resource_prepared {
+            if let Some(scope) = &sandbox.resources {
+                sandbox.resource_permit = scope.command(program, args)?.map(std::sync::Arc::new);
+            }
+            sandbox.resource_prepared = true;
+        }
+        Ok(sandbox)
+    }
+
     pub(crate) fn holds_profile_state(&self) -> bool {
         self.state_dir
             .as_ref()
@@ -624,6 +638,18 @@ impl Sandbox {
             return Err(reason.into());
         }
         let (root, protected) = self.mount_paths(root)?;
+        let cancellation =
+            cancellation.or_else(|| self.resources.as_ref().and_then(|scope| scope.token()));
+        let acquired = if !self.resource_prepared {
+            self.resources
+                .as_ref()
+                .map(|scope| scope.command(program, args))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let permit = self.resource_permit.as_deref().or(acquired.as_ref());
         if let Some(environment) = &self.environment {
             if !platform.docker_workers() {
                 return Err("Docker workers are unavailable on this platform.".into());
@@ -641,6 +667,7 @@ impl Sandbox {
                 target,
                 &settings,
                 cancellation,
+                permit,
             );
         }
         let check_mount = |path: &Path| check_mount(&protected, path);
@@ -665,7 +692,7 @@ impl Sandbox {
                     None,
                     &check_mount,
                 )?;
-                match invocation.output(cancellation) {
+                match invocation.output(cancellation, permit) {
                     Ok(output) => return Ok(output),
                     Err(error) => error,
                 }
@@ -678,9 +705,54 @@ impl Sandbox {
         let reason = self.fallback_reason(reason)?;
         // An explicit opt-out cannot promise filesystem or network isolation.
         // Do not pass ambient controller credentials even in this mode.
+        let mut command =
+            if permit.is_some() && cfg!(any(target_os = "linux", target_os = "android")) {
+                // The supervisor records this process group before letting the
+                // shell exec the command. If it dies earlier, PDEATHSIG kills
+                // the stopped shell, which has not spawned any descendants.
+                let mut launch = vec![
+                    OsStr::new("-c"),
+                    OsStr::new("kill -STOP \"$$\"; exec \"$@\""),
+                    OsStr::new("entropy-resource"),
+                    OsStr::new(program),
+                ];
+                if Path::new(program)
+                    .file_name()
+                    .is_some_and(|name| name == "timeout")
+                {
+                    launch.push(OsStr::new("--foreground"));
+                }
+                launch.extend(args.iter().map(AsRef::as_ref));
+                Self::unconfined_command(&root, "/bin/sh", &launch, target)
+            } else {
+                Self::unconfined_command(&root, program, args, target)
+            };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if permit.is_some() {
+            use std::os::unix::process::CommandExt;
+            let parent = std::process::id() as libc::pid_t;
+            // This stops the group leader if the controller dies. Commands
+            // run in a PID namespace on the normal confined path.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        return Err(std::io::Error::other("controller exited"));
+                    }
+                    Ok(())
+                });
+            }
+        }
         let (output, interrupted) = command_output(
-            Self::unconfined_command(&root, program, args, target).envs(secrets.iter().copied()),
+            command.envs(secrets.iter().copied()),
             cancellation,
+            permit,
+            true,
         )
         .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
         Ok(WorkerOutput {
@@ -780,7 +852,7 @@ impl Sandbox {
             workstation,
             &|path| check_mount(&protected, path),
         )?
-        .output(cancellation)
+        .output(cancellation, self.resource_permit.as_deref())
     }
 
     #[cfg(target_os = "linux")]
@@ -1170,10 +1242,11 @@ impl Invocation {
     fn output(
         mut self,
         cancellation: Option<&crate::subagents::Cancellation>,
+        permit: Option<&crate::resource_guard::Permit>,
     ) -> Result<WorkerOutput, String> {
         use std::io::Read;
         self.prepare();
-        let (output, interrupted) = command_output(&mut self.command, cancellation)
+        let (output, interrupted) = command_output(&mut self.command, cancellation, permit, false)
             .map_err(|err| format!("cannot start bwrap: {err}"))?;
         let out = WorkerOutput {
             output,
@@ -1181,7 +1254,7 @@ impl Invocation {
             interrupted,
             network_notice: self.network_notice,
         };
-        if interrupted.is_some() {
+        if interrupted.is_some() || (permit.is_some() && out.output.status.code() == Some(124)) {
             return Ok(out);
         }
         let _ = self.status_write.shutdown(std::net::Shutdown::Write);
@@ -1201,21 +1274,71 @@ impl Invocation {
 fn command_output(
     cmd: &mut Command,
     cancellation: Option<&crate::subagents::Cancellation>,
+    permit: Option<&crate::resource_guard::Permit>,
+    unconfined: bool,
 ) -> std::io::Result<(Output, Option<&'static str>)> {
-    let Some(cancellation) = cancellation else {
+    use crate::resource_guard::{HOLD_TIMEOUT, STOP_GRACE_SECONDS};
+    if cancellation.is_none() && permit.is_none() {
         return cmd.output().map(|output| (output, None));
-    };
-    #[cfg(target_os = "linux")]
+    }
+    #[cfg(unix)]
+    if let Some(reason) = cancellation
+        .and_then(crate::subagents::Cancellation::reason)
+        .or_else(|| permit.and_then(|permit| permit.before_spawn().err()))
+    {
+        use std::os::unix::process::ExitStatusExt;
+        return Ok((
+            Output {
+                status: std::process::ExitStatus::from_raw(
+                    (if reason == HOLD_TIMEOUT { 124 } else { 125 }) << 8,
+                ),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+            (reason != HOLD_TIMEOUT).then_some(reason),
+        ));
+    }
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        if permit.is_none() || !unconfined || !cfg!(any(target_os = "linux", target_os = "android"))
+        {
+            cmd.process_group(0);
+        }
     }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let group = if let Some(permit) = permit {
+        let prepare = || {
+            let group = crate::resource_guard::process::Group::observe(child.id())?;
+            if unconfined {
+                wait_stopped(&child)?;
+                permit.record_group(&group).map_err(std::io::Error::other)?;
+                if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGCONT) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok::<_, std::io::Error>(group)
+        };
+        match prepare() {
+            Ok(group) => Some(group),
+            Err(err) => {
+                signal_command(&child, true);
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = unconfined;
     let mut reason = None;
+    let mut timed_out = false;
     let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     use std::io::Read;
     std::thread::scope(|scope| {
@@ -1227,23 +1350,61 @@ fn command_output(
             let mut buf = Vec::new();
             stderr.read_to_end(&mut buf).map(|_| buf)
         });
+        let mut terminating = None;
+        let mut resource_checked = std::time::Instant::now();
         let status = loop {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if group.is_some() && terminating.is_none() && exited_unreaped(&child)? {
+                // Kill background descendants in this group before releasing
+                // the slot, even if they closed their inherited output pipes.
+                // The unreaped leader still owns the group ID.
+                group.as_ref().unwrap().stop()?;
+                break child.wait()?;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let (Some(group), Some(_)) = (&group, terminating) {
+                if group.is_empty()? {
+                    break child.wait()?;
+                }
+            }
             // A descendant can still hold the pipes after the shell exits.
             // Keep the child unreaped until both pipes close, so a steer can
             // still kill its process group while there is work left.
-            if output.is_finished() && errors.is_finished() {
+            if (permit.is_none() || !cfg!(any(target_os = "linux", target_os = "android")))
+                && output.is_finished()
+                && errors.is_finished()
+            {
                 if let Some(status) = child.try_wait()? {
                     break status;
                 }
             }
-            if let Some(message) = cancellation.reason() {
-                reason = Some(message);
-                #[cfg(target_os = "linux")]
-                {
-                    // The unreaped child still owns this process-group ID.
-                    unsafe {
-                        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            let now = std::time::Instant::now();
+            let canceled = cancellation.and_then(crate::subagents::Cancellation::reason);
+            if terminating.is_none() {
+                let resource_stop = if permit.is_some() && now >= resource_checked {
+                    resource_checked = now + std::time::Duration::from_millis(100);
+                    permit.and_then(|permit| permit.stop_reason())
+                } else {
+                    None
+                };
+                if let Some(message) = canceled.or(resource_stop) {
+                    timed_out = message == HOLD_TIMEOUT;
+                    reason = (!timed_out).then_some(message);
+                    if permit.is_some() && canceled.is_none() {
+                        signal_command(&child, false);
+                        terminating =
+                            Some(now + std::time::Duration::from_secs(STOP_GRACE_SECONDS));
+                    } else {
+                        terminating = Some(now);
                     }
+                }
+            }
+            if terminating.is_some_and(|until| now >= until) {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if let Some(group) = &group {
+                    group.stop()?;
+                } else {
+                    signal_command(&child, true);
                 }
                 let _ = child.kill();
                 break child.wait()?;
@@ -1252,11 +1413,83 @@ fn command_output(
         };
         Ok((
             Output {
-                status,
+                status: if timed_out {
+                    hold_timeout_status(status)
+                } else {
+                    status
+                },
                 stdout: output.join().unwrap()?,
                 stderr: errors.join().unwrap()?,
             },
             reason,
         ))
     })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn wait_stopped(child: &Child) -> std::io::Result<()> {
+    let mut status = 0;
+    loop {
+        let result =
+            unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) };
+        if result >= 0 && libc::WIFSTOPPED(status) {
+            return Ok(());
+        }
+        if result < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(std::io::Error::other(
+            "guarded command did not stop before launch",
+        ));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn exited_unreaped(child: &Child) -> std::io::Result<bool> {
+    // waitid(WNOWAIT) observes exit without reaping or recycling the PID.
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == 0 {
+        Ok(unsafe { info.si_pid() } != 0)
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn hold_timeout_status(status: std::process::ExitStatus) -> std::process::ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let _ = status;
+        std::process::ExitStatus::from_raw(124 << 8)
+    }
+    #[cfg(not(unix))]
+    {
+        status
+    }
+}
+
+fn signal_command(child: &Child, force: bool) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+        // The unreaped child still owns this process-group ID.
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), signal);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = (child, force);
 }

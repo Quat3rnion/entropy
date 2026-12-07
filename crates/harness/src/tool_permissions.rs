@@ -232,6 +232,17 @@ pub enum RuleOrder {
 }
 
 impl PermissionSet {
+    pub(crate) fn literal_command_grant(
+        &self,
+        project: Option<&str>,
+        tool: &str,
+        resource: &PermissionResource,
+    ) -> bool {
+        resource.name.is_some() && self.rules.iter().any(|rule| matches!(rule,
+            ToolRule::Ordered(rule) if rule.literal && rule.tool == tool && rule.project.as_deref() == project
+            && rule.permission == ToolPermission::Allow && rule.resource == *resource))
+    }
+
     /// A map reads the whole checkout. Do not bypass a path-scoped policy
     /// for reading files by asking for signatures instead of contents.
     pub(crate) fn repo_map_has_path_limits(&self, project: Option<&str>) -> bool {
@@ -451,9 +462,24 @@ impl ToolCheck {
                 .map(str::to_string)
         };
         let mut resource = PermissionResource::default();
+        if name == "resource_run" {
+            resource.name = args["resource"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map(|name| {
+                    format!(
+                        "{name}:{}",
+                        if args["exclusive"] == true {
+                            "exclusive"
+                        } else {
+                            "shared"
+                        }
+                    )
+                });
+        }
         let diagnostics_path = args["path"].as_str().filter(|s| !s.trim().is_empty());
         let commands = match name {
-            "managed_shell" => arg("command"),
+            "managed_shell" | "resource_run" => arg("command"),
             "tests" => arg("command").or_else(|| Some("cargo test --quiet".into())),
             "diagnostics" if diagnostics_path.is_none() => Some("cargo check --quiet".into()),
             _ => None,
@@ -467,7 +493,7 @@ impl ToolCheck {
                         normalized.push(canonical);
                         PermissionResource {
                             command: Some(command),
-                            ..Default::default()
+                            ..resource.clone()
                         }
                     })
                     .collect(),
@@ -1296,14 +1322,18 @@ impl PermissionStore {
                     ToolPermission::Deny => {
                         return Err("the current policy denies this resource".into())
                     }
+                    // resource_run also inherits managed_shell. An explicit
+                    // Ask there still needs a scoped receipt even if this
+                    // tool's own rule is Allow.
                     ToolPermission::Allow
-                        if !board_asks
-                            || set.matching_permission(
-                                project,
-                                tool,
-                                resource,
-                                normalized.as_deref(),
-                            ) == Some(ToolPermission::Allow) =>
+                        if request.tool != "resource_run"
+                            && (!board_asks
+                                || set.matching_permission(
+                                    project,
+                                    tool,
+                                    resource,
+                                    normalized.as_deref(),
+                                ) == Some(ToolPermission::Allow)) =>
                     {
                         continue
                     }
@@ -1661,6 +1691,38 @@ mod platform_tests {
         tools::{ToolContext, ToolServices},
         workspace::Workspace,
     };
+
+    #[test]
+    fn resource_guard_review_approval_binds_resource_and_exclusive() {
+        let root = crate::types::scratch_root();
+        let ctx = ToolContext {
+            workspace: std::sync::Arc::new(Workspace::new(root.clone())),
+            root,
+            card_id: "fixture".into(),
+            owner: "fixture".into(),
+            services: Default::default(),
+            board: None,
+            journal: None,
+        };
+        let ask = PermissionSet::new(ToolPermission::Ask);
+        let resources = |name, exclusive| {
+            ToolCheck::evaluate(
+                &ask,
+                "resource_run",
+                &serde_json::json!({"command":"true","resource":name,"exclusive":exclusive}),
+                &ctx,
+            )
+            .unwrap()
+            .resources
+        };
+        let first = resources("build", false);
+        for other in [resources("gpu", false), resources("build", true)] {
+            assert!(
+                !first[0].matches(&other[0], true, None),
+                "remembered scope must not match {other:?}"
+            );
+        }
+    }
 
     #[test]
     fn phone_capabilities_override_agent_and_plan_permissions() {

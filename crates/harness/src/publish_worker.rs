@@ -321,6 +321,13 @@ impl Controller {
                 settings,
                 state_dir: Some(self.dir.clone()),
                 read_only: false,
+                resources: Some(crate::resource_guard::Scope::new(
+                    self.resources.clone(),
+                    &row.attempt,
+                    None,
+                    Some(&card.id),
+                )),
+                ..Default::default()
             },
         ))
     }

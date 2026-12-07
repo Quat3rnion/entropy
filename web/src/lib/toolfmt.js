@@ -9,6 +9,7 @@ import {parseMessageEntry, parseChildCard, pairMessages} from './messages.js';
 import {repoMapOf} from './repo-map.js';
 import {toolJsonFragment, toolRecord} from './tool-text.js';
 import {redactText} from './format.js';
+import {toolView as resourceToolView, toolSummaryOf as resourceSummary} from './resources.js';
 
 const str = v => (typeof v === 'string' ? v : v === null || v === undefined ? '' : JSON.stringify(v));
 const oneLine = (s, max = 120) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '\u2026' : t; };
@@ -32,7 +33,8 @@ export function parseToolEntry(text) {
     try {
       const j = JSON.parse(s);
       if (j && typeof j === 'object' && !Array.isArray(j) && typeof j.name === 'string' && ('output' in j || 'arguments' in j)) {
-        return {name: j.name || '', args: parseArgs(j.arguments), output: str(j.output), legacy: false, raw};
+        const wait = j.resource_wait && typeof j.resource_wait === 'object' && !Array.isArray(j.resource_wait) ? {resourceWait: j.resource_wait} : {};
+        return {name: j.name || '', args: parseArgs(j.arguments), output: str(j.output), legacy: false, raw, ...wait};
       }
     } catch { /* not a structured entry */ }
   }
@@ -130,6 +132,9 @@ export function toolSummary(name, args, opts = {}) {
       return S('Inspect card', title || shortCard(id), '', {mono: !title});
     }
     case 'session_recover': return S('Check recovery');
+    case 'resource_acquire': case 'resource_wait': case 'resource_release': case 'resource_status': case 'resource_run': {
+      const [verb, target, extra] = resourceSummary(name, a); return S(verb, target, extra);
+    }
     case 'agent_create': {
       if (a.scope === 'global') return S('Create global agent', s('name'), 'available to every project');
       if (a.scope === 'project') return S('Create project agent', s('name'), 'this project only');
@@ -217,6 +222,7 @@ const FAMILY_OF = {
   read: 'files', glob: 'files', grep: 'files', symbol_navigation: 'files', repo_map: 'files', ast: 'files', diagnostics: 'files',
   attributed_edit: 'changes', edit: 'changes', multiedit: 'changes', write: 'changes',
   managed_shell: 'exec', shell: 'exec', bash: 'exec', tests: 'exec', run_tests: 'exec', terminal: 'exec',
+  resource_acquire: 'exec', resource_wait: 'exec', resource_release: 'exec', resource_status: 'exec', resource_run: 'exec',
   git_status: 'git', git_diff: 'git',
   forge_status: 'forge', forge_wait: 'forge',
   web_search: 'web', provider_web_search: 'web', web_lookup: 'web', web_fetch: 'web', fetch: 'web',
@@ -651,7 +657,8 @@ export function formatOutput(name, args, output, {status = '', progress = null} 
       if (!files.length) return textView(out);
       return {kind: 'diff', lines: files.flatMap(f => f.lines), notes: [`${plural(files.length, 'file')} changed`]};
     }
-    case 'managed_shell': case 'shell': case 'bash': case 'tests': case 'run_tests': return terminalView(out);
+    case 'managed_shell': case 'shell': case 'bash': case 'tests': case 'run_tests': case 'resource_run': return terminalView(out);
+    case 'resource_acquire': case 'resource_wait': case 'resource_release': case 'resource_status': { const v = resourceToolView(name, out); if (v) return v; break; }
     case 'board_inspect': {
       const ls = out.replace(/\n$/, '').split('\n');
       const row = l => { const m = /^(\S+) (\w+) priority (\S+)(?: (.*))?$/.exec(l); return m ? {id: m[1], status: m[2].replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase(), priority: m[3], title: m[4] ?? ''} : null; };
@@ -811,6 +818,7 @@ export function summaryChips(name, args, output, status) {
     case 'answer': if (v.tone === 'warn') c('answer', 'declined', 'warn'); else if (v.shown) c('answer', 'shown'); else if (name === 'secret_request') c('answer', 'stored', 'ok'); else if (name !== 'notify') c('answer', 'answered', 'ok'); break;
     case 'code': if (name === 'read' && v.lines.length) c('range', `${v.lines[0].n}\u2013${v.lines.at(-1).n}`, '', `Lines ${v.lines[0].n} to ${v.lines.at(-1).n}`); break;
     case 'terminals': c('count', plural(v.items.length, 'terminal')); break;
+    case 'kv': if (v.chip) c('resource', v.chip.text, v.chip.tone); break;
   }
   return chips;
 }

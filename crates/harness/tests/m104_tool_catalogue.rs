@@ -81,6 +81,19 @@ fn catalogue_lists_project_plugin_and_marked_capability_with_sources() {
     assert!(rows
         .iter()
         .any(|row| row["name"] == "read" && row["source"]["kind"] == "builtin"));
+    for tool in [
+        "resource_acquire",
+        "resource_wait",
+        "resource_release",
+        "resource_status",
+        "resource_run",
+    ] {
+        assert!(
+            rows.iter()
+                .any(|row| row["name"] == tool && row["source"]["kind"] == "builtin"),
+            "{tool}"
+        );
+    }
     assert!(rows.iter().any(|row| row["name"] == "plugin_10_m104-tools_check" && row["source"] == json!({"kind":"plugin","id":"m104-tools","label":"Catalogue test","runtime":"lua"})), "{rows:?}");
     assert!(
         rows.iter()

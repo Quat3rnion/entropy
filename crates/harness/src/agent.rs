@@ -594,12 +594,14 @@ fn tool_feedback(
     raw: &str,
     view: std::borrow::Cow<'_, str>,
     limit: usize,
+    resource_wait: Option<serde_json::Value>,
 ) -> String {
     if let Some(observer) = observer {
         observer(crate::chat_model::ChatEvent::ToolResult {
             id: call.id.clone(),
             name: call.name.clone(),
             output: raw.to_owned(),
+            resource_wait,
         });
     }
     crate::compaction::bound_tool_text(view, limit)
@@ -647,7 +649,7 @@ pub(crate) fn display_tool_arguments(
     }
     let mut arguments = arguments.clone();
     #[cfg(target_os = "linux")]
-    if name == "managed_shell" {
+    if matches!(name, "managed_shell" | "resource_run") {
         if let Some(object) = arguments.as_object_mut() {
             if let Some(command) = object.get("command").and_then(serde_json::Value::as_str) {
                 let command = if object.contains_key("secret_env") {
@@ -671,13 +673,17 @@ fn record_tool(
     name: &str,
     arguments: &serde_json::Value,
     output: &str,
+    resource_wait: Option<serde_json::Value>,
 ) {
     if name == "task" && output.contains("\n\nfull transcript: session ses-") {
         return;
     }
     if let (Some(sessions), Some(id)) = (sessions, session_id) {
         let arguments = display_tool_arguments(name, arguments);
-        let entry = serde_json::json!({"name": name, "arguments": arguments, "output": output});
+        let mut entry = serde_json::json!({"name": name, "arguments": arguments, "output": output});
+        if let Some(wait) = resource_wait {
+            entry["resource_wait"] = wait;
+        }
         let _ = sessions.append(id, "tool", &entry.to_string());
     }
 }
@@ -896,6 +902,7 @@ impl AgentLoop {
                     state_dir: Some(controller.dir.clone()),
                     read_only: false,
                     environment: None,
+                    ..Default::default()
                 };
                 let station_agent = ctx.services.profile.as_deref().map_or_else(
                     || std::borrow::Cow::Borrowed(agent_name.as_str()),
@@ -990,6 +997,10 @@ impl AgentLoop {
             .interactions
             .map(|interaction| crate::tools::ToolRun {
                 interaction,
+                worker_run_id: wiring.run_id,
+                resource_call: None,
+                resource_progress: None,
+                resource_checkpoint: None,
                 spending: None,
                 plan_read_only,
                 agent: &agent_name,
@@ -1341,6 +1352,7 @@ impl AgentLoop {
                                         read_only: true,
                                         state_dir: ctx.services.state_dir.clone(),
                                         environment: options.environment.cloned(),
+                                        ..Default::default()
                                     },
                                     focus.clone(),
                                     budget,
@@ -1439,6 +1451,17 @@ impl AgentLoop {
                             }
                         }
                         let next = if turn_complete {
+                            if let Some((scope, worker)) = wiring
+                                .interactions
+                                .zip(wiring.run_id)
+                                .filter(|(scope, _)| scope.card_id.is_some() && !plan_read_only)
+                            {
+                                scope
+                                    .controller
+                                    .resources
+                                    .end_manual_run(worker)
+                                    .map_err(AgentError::Tool)?;
+                            }
                             sessions.deliver_injection(id, None, true, !options.continue_run)
                         } else if steering {
                             sessions.deliver_injection(id, Some(InjectionKind::Steer), true, false)
@@ -2028,8 +2051,11 @@ impl AgentLoop {
                                             | "provider_image_generate"
                                             | "provider_image_edit"
                                     ) || crate::editor_chat::TOOLS.contains(&call.name.as_str())
-                                        || (call.name == "managed_shell"
-                                            && call.arguments.get("secret_env").is_some())
+                                        || crate::resource_guard::waited_tool(&call.name)
+                                        || matches!(
+                                            call.name.as_str(),
+                                            "resource_acquire" | "resource_release"
+                                        )
                                     {
                                         return false;
                                     }
@@ -2211,6 +2237,7 @@ impl AgentLoop {
                                             model_preview.as_deref().unwrap_or(&step.result.output),
                                         ),
                                         result_limit,
+                                        None,
                                     );
                                     if !paths.is_empty() {
                                         if let Some(instructions) = instructions.as_deref_mut() {
@@ -2229,6 +2256,7 @@ impl AgentLoop {
                                         &call.name,
                                         &call.arguments,
                                         &step.result.output,
+                                        None,
                                     );
                                     messages.push(ModelMessage::ToolResult {
                                         id: call.id.clone(),
@@ -2283,6 +2311,7 @@ impl AgentLoop {
                                         &output,
                                         crate::tool_text::prose(&output),
                                         result_limit,
+                                        None,
                                     );
                                     record_tool(
                                         wiring.sessions,
@@ -2290,6 +2319,7 @@ impl AgentLoop {
                                         &call.name,
                                         &call.arguments,
                                         &output,
+                                        None,
                                     );
                                     messages.push(ModelMessage::ToolResult {
                                         id: call.id,
@@ -2476,6 +2506,7 @@ impl AgentLoop {
                                             &result.output,
                                             crate::tool_text::model(&call.name, &result.output),
                                             result_limit,
+                                            None,
                                         );
                                         record_tool(
                                             wiring.sessions,
@@ -2483,6 +2514,7 @@ impl AgentLoop {
                                             &call.name,
                                             &call.arguments,
                                             &result.output,
+                                            None,
                                         );
                                         messages.push(ModelMessage::ToolResult {
                                             id: call.id,
@@ -2534,7 +2566,21 @@ impl AgentLoop {
                                 // Some providers reuse tool call IDs in each reply.
                                 // Key paid effects by the model request and position
                                 // within the attempt, not just by the provider's ID.
-                                let dispatch_id = if metered {
+                                // A tool that can write the workspace can also run a
+                                // formatter, whose resource ticket derives from this
+                                // key. Identical calls in one attempt must not share it.
+                                let guarded = matches!(
+                                    call.name.as_str(),
+                                    "managed_shell"
+                                        | "tests"
+                                        | "diagnostics"
+                                        | "resource_run"
+                                        | "resource_acquire"
+                                ) || self
+                                    .tools
+                                    .may_write_workspace(&call.name, &call.arguments);
+                                let keyed = metered || guarded;
+                                let dispatch_id = if keyed {
                                     let phase = wiring
                                         .phase
                                         .map_or("", crate::model_routing::RunPhase::as_str);
@@ -2550,7 +2596,7 @@ impl AgentLoop {
                                     &identity,
                                     dispatch_id.as_ref(),
                                 ];
-                                let key = effect_key(&fields[..if metered { 5 } else { 4 }]);
+                                let key = effect_key(&fields[..if keyed { 5 } else { 4 }]);
                                 // Board mutations own their atomic replay receipt.
                                 let ledger = wiring.effects.filter(|_| {
                                     crate::board_tools::WriteTool::find(&call.name).is_none()
@@ -2585,6 +2631,12 @@ impl AgentLoop {
                                         revision: None,
                                     }
                                 } else {
+                                    let checkpoint = checkpoint
+                                        .filter(|_| {
+                                            self.tools
+                                                .may_write_workspace(&call.name, authorized_args)
+                                        })
+                                        .map(|scope| (scope, steps.len()));
                                     let mut execute = || {
                                         if let Some(reason) = interrupt() {
                                             return Err(crate::tools::ToolError::Interrupted(
@@ -2650,26 +2702,33 @@ impl AgentLoop {
                                                 context, ctx, initial, target,
                                             )
                                         };
-                                        tools.call_in_run(
+                                        crate::resource_guard::with_progress(
                                             &call.name,
-                                            authorized_args,
-                                            ctx,
-                                            &egress,
-                                            tool_run.as_ref(),
-                                            instructions.is_some().then_some(&mut paths),
-                                            Some(&redirect_policy),
-                                            dispatch_id.as_ref(),
-                                            Some(&mut model_preview),
+                                            options.observer,
+                                            |progress| {
+                                                let tool_run = tool_run.as_ref().map(|run| {
+                                                    crate::tools::ToolRun {
+                                                        resource_call: Some((&call.id, &key)),
+                                                        resource_progress: progress,
+                                                        resource_checkpoint: checkpoint,
+                                                        ..*run
+                                                    }
+                                                });
+                                                tools.call_in_run(
+                                                    &call.name,
+                                                    authorized_args,
+                                                    ctx,
+                                                    &egress,
+                                                    tool_run.as_ref(),
+                                                    instructions.is_some().then_some(&mut paths),
+                                                    Some(&redirect_policy),
+                                                    dispatch_id.as_ref(),
+                                                    Some(&mut model_preview),
+                                                )
+                                            },
                                         )
                                     };
-                                    let outcome = if let Some(scope) = checkpoint.filter(|_| {
-                                        self.tools.may_write_workspace(&call.name, &call.arguments)
-                                    }) {
-                                        scope.store.capture_tool(scope, &ctx.root, steps.len(), &call.name, execute)
-                                            .unwrap_or_else(|error| Err(crate::tools::ToolError::Workspace(format!("Could not capture pre-tool checkpoint: {error}"))))
-                                    } else {
-                                        execute()
-                                    };
+                                    let outcome = execute();
                                     let executed = match outcome {
                                         Ok(executed) => executed,
                                         Err(crate::tools::ToolError::Interrupted(reason)) => {
@@ -2703,6 +2762,7 @@ impl AgentLoop {
                                                     id: call.id.clone(),
                                                     name: call.name.clone(),
                                                     output: result.clone(),
+                                                    resource_wait: None,
                                                 },
                                             );
                                             record_tool(
@@ -2711,6 +2771,7 @@ impl AgentLoop {
                                                 &call.name,
                                                 &call.arguments,
                                                 &result,
+                                                None,
                                             );
                                             return Err(AgentError::ForgePending(wait));
                                         }
@@ -2774,6 +2835,17 @@ impl AgentLoop {
                                         "agent": agent_name
                                     }),
                                 );
+                                let resource_wait = wiring.interactions.and_then(|scope| {
+                                    scope.controller.resources.tool_wait(
+                                        &call.name,
+                                        wiring
+                                            .run_id
+                                            .or(scope.session_id)
+                                            .unwrap_or_else(|| ctx.resource_owner()),
+                                        scope.session_id,
+                                        &key,
+                                    )
+                                });
                                 let output = tool_feedback(
                                     options.observer,
                                     &call,
@@ -2783,6 +2855,7 @@ impl AgentLoop {
                                         model_preview.as_deref().unwrap_or(&result.output),
                                     ),
                                     result_limit,
+                                    resource_wait.clone(),
                                 );
                                 if !paths.is_empty() {
                                     if let Some(instructions) = instructions.as_deref_mut() {
@@ -2801,6 +2874,7 @@ impl AgentLoop {
                                     &call.name,
                                     &call.arguments,
                                     &result.output,
+                                    resource_wait,
                                 );
                                 messages.push(ModelMessage::ToolResult {
                                     id: call.id,

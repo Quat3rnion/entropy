@@ -86,13 +86,18 @@ export function applyEvent(turn, name, data, now = 0) {
   } else if (name === 'forge_wait') {
     const call = parts.find(p => p.kind === 'tool' && p.name === 'forge_wait' && p.state === 'pending' && p.id === str(data?.id));
     if (call) call.progress = data;
+  } else if (name === 'resource_wait') {
+    // Resource guard: a pending call waits for a slot (queued, with position and estimate) or got it (granted, with the time waited).
+    const call = parts.find(p => p.kind === 'tool' && p.state === 'pending' && p.id === str(data?.id));
+    if (call && data && typeof data === 'object') call.resourceWait = data;
   } else if (name === 'tool_result') {
     const d = data ?? {};
     if (d.output === 'error: interrupted by the operator')
       for (const part of parts) if (part.kind === 'approval' && part.id === d.id) part.orphan = true;
     const p = parts.find(x => x.kind === 'tool' && x.state === 'pending' && d.id && x.id === d.id) ?? parts.find(x => x.kind === 'tool' && x.state === 'pending' && x.name === d.name);
-    if (p) { p.output = str(d.output); p.truncated = d.truncated === true; p.state = isErrorOutput(p.output) ? 'error' : 'done'; if (p.name === 'agent_message') confirmMessages(parts, p); }
-    else parts.push({kind: 'tool', id: str(d.id), name: str(d.name) || 'tool', args: null, state: isErrorOutput(d.output) ? 'error' : 'done', output: str(d.output), truncated: d.truncated === true});
+    const waited = d.resource_wait && typeof d.resource_wait === 'object' ? d.resource_wait : null;
+    if (p) { p.output = str(d.output); p.truncated = d.truncated === true; p.state = isErrorOutput(p.output) ? 'error' : 'done'; if (waited) p.resourceWait = waited; if (p.name === 'agent_message') confirmMessages(parts, p); }
+    else parts.push({kind: 'tool', id: str(d.id), name: str(d.name) || 'tool', args: null, state: isErrorOutput(d.output) ? 'error' : 'done', output: str(d.output), truncated: d.truncated === true, ...(waited ? {resourceWait: waited} : {})});
   } else if (name === 'approval') {
     closeThinking(turn, now); const d = data ?? {};
     const requestId = str(d.request_id);

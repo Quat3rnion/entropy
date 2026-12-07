@@ -453,32 +453,112 @@ fn waiting(
     stdin: Vec<u8>,
     cancel: Option<&Cancellation>,
     timeout: Duration,
+    guard: Option<(&crate::resource_guard::Permit, Option<&Container<'_>>)>,
     kill_backend: impl FnOnce() -> Result<()>,
 ) -> Result<(Output, Option<&'static str>)> {
+    use crate::resource_guard::{HOLD_TIMEOUT, STOP_GRACE_SECONDS};
+    if let Some((permit, _)) = guard {
+        permit.before_spawn()?;
+    }
+    // A standalone image build runs through the Buildx CLI plugin, which
+    // can outlive the `docker` process and keep the output pipes open. Run
+    // the whole build in its own process group, so that a stop kills all of it.
+    let grouped = guard.is_some_and(|(_, container)| container.is_none());
+    #[cfg(unix)]
+    if grouped {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(err)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let group = if let Some((permit, _)) = guard.filter(|_| grouped) {
+        match crate::resource_guard::process::Group::observe(child.id()).and_then(|group| {
+            permit.record_group(&group).map_err(std::io::Error::other)?;
+            Ok(group)
+        }) {
+            Ok(group) => Some(group),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err(error));
+            }
+        }
+    } else {
+        None
+    };
     let (mut input, stdout, stderr) = (
         child.stdin.take().unwrap(),
         child.stdout.take().unwrap(),
         child.stderr.take().unwrap(),
     );
     let start = Instant::now();
+    let mut timed_out = false;
     std::thread::scope(|scope| {
         let sent = scope.spawn(move || input.write_all(&stdin));
         let out = scope.spawn(move || limited(stdout));
         let errors = scope.spawn(move || limited(stderr));
         let (status, interrupted, cleanup) = loop {
+            let guarded = guard.and_then(|(permit, _)| permit.stop_reason());
             if let Some(reason) = cancel
                 .and_then(Cancellation::reason)
+                .or(guarded)
                 .or_else(|| (start.elapsed() >= timeout).then_some("Environment command timed out"))
             {
+                timed_out = reason == HOLD_TIMEOUT;
+                if let Some((_, container)) = guard.filter(|_| guarded == Some(reason)) {
+                    // Docker sends TERM to the container and KILL after the
+                    // grace interval. Remove it before releasing the ticket.
+                    if let Some(container) = container {
+                        let _ = cli(container.store)
+                            .args([
+                                "container",
+                                "stop",
+                                "--time",
+                                &STOP_GRACE_SECONDS.to_string(),
+                                &container.name,
+                            ])
+                            .output();
+                    }
+                }
                 let cleanup = kill_backend();
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if let Some(group) = &group {
+                    // Ask Buildx to cancel the daemon build, then kill what
+                    // is left. The ticket is released only after the group is gone.
+                    unsafe {
+                        libc::kill(-(child.id() as libc::pid_t), libc::SIGTERM);
+                    }
+                    let grace = Duration::from_secs(if guarded == Some(reason) {
+                        STOP_GRACE_SECONDS
+                    } else {
+                        3
+                    });
+                    let until = Instant::now() + grace;
+                    while Instant::now() < until && !group.is_empty().map_err(err)? {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    group.stop().map_err(err)?;
+                }
                 let _ = child.kill();
-                break (child.wait().map_err(err)?, Some(reason), cleanup);
+                break (
+                    child.wait().map_err(err)?,
+                    (!timed_out).then_some(reason),
+                    cleanup,
+                );
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(group) = &group {
+                if let Some(status) = child.try_wait().map_err(err)? {
+                    // Kill a plugin that outlived the CLI before reading
+                    // its inherited pipes to the end.
+                    group.stop().map_err(err)?;
+                    break (status, None, Ok(()));
+                }
             }
             if out.is_finished() && errors.is_finished() {
                 if let Some(status) = child.try_wait().map_err(err)? {
@@ -492,7 +572,11 @@ fn waiting(
         let output = Output {
             stdout: out.join().unwrap().map_err(err)?.unwrap_or_else(omitted),
             stderr: errors.join().unwrap().map_err(err)?.unwrap_or_else(omitted),
-            status,
+            status: if timed_out {
+                crate::sandbox::hold_timeout_status(status)
+            } else {
+                status
+            },
         };
         let written = sent.join().unwrap();
         if interrupted.is_none() && status.success() {
@@ -530,6 +614,7 @@ fn attached(
     secrets: &Env,
     cancel: Option<&Cancellation>,
     timeout: Duration,
+    permit: Option<&crate::resource_guard::Permit>,
 ) -> Result<(Output, Option<&'static str>)> {
     if let Some(reason) = cancel.and_then(Cancellation::reason) {
         return Err(reason.into());
@@ -549,6 +634,7 @@ fn attached(
         input,
         cancel,
         timeout,
+        permit.map(|permit| (permit, Some(container))),
         || container.remove(),
     )
 }
@@ -577,6 +663,7 @@ pub(super) fn execute<S: AsRef<OsStr>>(
     target: &str,
     settings: &ProjectSettings,
     cancel: Option<&Cancellation>,
+    permit: Option<&crate::resource_guard::Permit>,
 ) -> Result<WorkerOutput> {
     if let Some(reason) = cancel.and_then(Cancellation::reason) {
         return Err(reason.into());
@@ -602,8 +689,13 @@ pub(super) fn execute<S: AsRef<OsStr>>(
         &snapshot.image,
         &arguments,
     )?;
-    let (mut output, interrupted) =
-        attached(&container, secrets, cancel, Duration::from_secs(900))?;
+    let (mut output, interrupted) = attached(
+        &container,
+        secrets,
+        cancel,
+        Duration::from_secs(900),
+        permit,
+    )?;
     redact(&mut output.stdout, secrets);
     redact(&mut output.stderr, secrets);
     Ok(WorkerOutput {
@@ -689,6 +781,7 @@ fn seed(store: &Store, base: &Image, key: &str) -> Result<Image> {
         archive.stdout,
         None,
         Duration::from_secs(60),
+        None,
         || container.remove(),
     )?;
     if !out.status.success() {
@@ -714,6 +807,7 @@ pub(super) fn build(
     source: Option<&str>,
     settings: &ProjectSettings,
     cancel: Option<&Cancellation>,
+    resources: Option<&crate::resource_guard::Scope>,
     log: &mut String,
 ) -> Result<(String, i64)> {
     let reference = if let Some(reference) = &definition.image {
@@ -728,6 +822,7 @@ pub(super) fn build(
                 Vec::new(),
                 cancel,
                 Duration::from_secs(900),
+                None,
                 || Ok(()),
             )?;
             append_log(log, &out);
@@ -749,6 +844,10 @@ pub(super) fn build(
         }
         let tag = store.name(&format!("{key}-base"));
         let context = build_context(root, source.ok_or("No tracked Dockerfile build tree.")?)?;
+        let permit = resources
+            .map(|scope| scope.command("docker", &["build"]))
+            .transpose()?
+            .flatten();
         let (out, stopped) = waiting(
             cli(store).env("DOCKER_BUILDKIT", "1").args([
                 "build",
@@ -767,6 +866,7 @@ pub(super) fn build(
             context,
             cancel,
             Duration::from_secs(900),
+            permit.as_ref().map(|permit| (permit, None)),
             || Ok(()),
         )?;
         append_log(log, &out);
@@ -792,9 +892,25 @@ pub(super) fn build(
         &Path::new("/tmp").join("target"),
         true,
     );
+    let build_setup = format!("{key}:setup");
+    let permit = resources
+        .map(|scope| {
+            scope
+                .clone()
+                .call("", Some(&build_setup))
+                .command("/bin/sh", &["-ec", &definition.setup])
+        })
+        .transpose()?
+        .flatten();
     let args = launch_args("/bin/sh", ["-ec".into(), definition.setup.clone().into()]);
     let container = create(store, cmd, key, &seeded.id, &args)?;
-    let (out, stopped) = attached(&container, &Env::new(), cancel, Duration::from_secs(900))?;
+    let (out, stopped) = attached(
+        &container,
+        &Env::new(),
+        cancel,
+        Duration::from_secs(900),
+        permit.as_ref(),
+    )?;
     append_log(log, &out);
     if let Some(reason) = stopped {
         return Err(reason.into());

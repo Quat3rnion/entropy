@@ -41,7 +41,7 @@ use crate::sessions::SessionRegistry;
 use crate::tool_call_policy::{self, Call, Dispatch};
 use crate::tool_permissions::PermissionStore;
 use crate::tools::Authorization;
-use crate::tools::{ToolContext, ToolEgress, ToolRegistry};
+use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolServices};
 use crate::traces::TraceStore;
 use crate::types::{scratch_root, Revision};
 use crate::usage::{UsageKind, UsageLedger};
@@ -129,6 +129,8 @@ pub struct Controller {
     pub secrets: Arc<SecretStore>,
     pub(crate) environments: Arc<crate::environments::Store>,
     pub(crate) hosts: crate::hosts::Store,
+    #[doc(hidden)]
+    pub resources: Arc<crate::resource_guard::Store>,
     pub extensions: Arc<ExtensionManager>,
     pub auth: Arc<AuthStore>,
     pub(crate) releases: crate::releases::Checks,
@@ -313,10 +315,12 @@ impl Controller {
             secrets.clone(),
             providers.clone(),
         ));
+        let resources = Arc::new(crate::resource_guard::Store::open(dir)?);
         let sessions = Arc::new(
             SessionRegistry::open_selected(&dir.join("sessions.db"), &storage)
                 .map_err(|e| e.to_string())?
-                .with_event_log(event_log.clone()),
+                .with_event_log(event_log.clone())
+                .with_resources(resources.clone()),
         );
         let interactions = crate::interactions::InteractionStore::open_selected(
             &dir.join("interactions.db"),
@@ -360,7 +364,9 @@ impl Controller {
                 &storage,
             )?),
             lifecycle: Arc::new(
-                Lifecycle::open(&dir.join("lifecycle.db")).map_err(|e| e.to_string())?,
+                Lifecycle::open(&dir.join("lifecycle.db"))
+                    .map_err(|e| e.to_string())?
+                    .with_resources(resources.clone()),
             ),
             knowledge: Arc::new(
                 KnowledgeStore::open(&dir.join("knowledge.db")).map_err(|e| e.to_string())?,
@@ -384,6 +390,7 @@ impl Controller {
             secrets,
             environments: Arc::new(crate::environments::Store::open(dir)?),
             hosts,
+            resources,
             extensions: Arc::new(
                 ExtensionManager::open(&dir.join("extensions.db")).map_err(|e| e.to_string())?,
             ),
@@ -1001,7 +1008,10 @@ impl Controller {
             workspace: Arc::new(workspace),
             card_id: session_id.unwrap_or("chat").to_string(),
             owner: agent.name.clone(),
-            services: self.tool_services(&run_context)?,
+            services: ToolServices {
+                resource_owner: sessionless_resource_owner(session_id),
+                ..self.tool_services(&run_context)?
+            },
             board: Some(self.board.clone()),
             journal: Journal::open(&self.dir.join("journal.db"))
                 .ok()
@@ -3514,7 +3524,10 @@ impl Controller {
                         workspace: Arc::new(workspace),
                         card_id: session_id.unwrap_or("chat").to_string(),
                         owner: agent.name.clone(),
-                        services: self.tool_services(&context)?,
+                        services: ToolServices {
+                            resource_owner: sessionless_resource_owner(session_id),
+                            ..self.tool_services(&context)?
+                        },
                         board: Some(self.board.clone()),
                         journal: Some(Arc::new(
                             Journal::open(&self.dir.join("journal.db")).unwrap_or_else(|_| {
@@ -3592,6 +3605,10 @@ impl Controller {
                         },
                     };
                     let run = crate::tools::ToolRun {
+                        worker_run_id: None,
+                        resource_call: None,
+                        resource_progress: None,
+                        resource_checkpoint: None,
                         plan_read_only: context.workspace_read_only(),
                         spending: Some(&spending),
                         interaction: crate::tools::InteractionContext {
@@ -3622,28 +3639,18 @@ impl Controller {
                     let redirect_policy = |initial: &str, target: &str| {
                         tool_call_policy::check_redirect(&context, &ctx, initial, target)
                     };
-                    let execute = |run: &crate::tools::ToolRun<'_>| {
+                    let execute = |run: &crate::tools::ToolRun<'_>,
+                                   checkpoint: Option<crate::tools::DeferredCheckpoint<'_>>| {
+                        let run = crate::tools::ToolRun {
+                            resource_checkpoint: checkpoint,
+                            ..*run
+                        };
                         registry.call_in_run(
                             name,
                             authorized_args,
                             &ctx,
                             &egress,
-                            (crate::board_tools::WriteTool::find(name).is_some()
-                                || matches!(
-                                    name.as_str(),
-                                    "web_fetch"
-                                        | "web_lookup"
-                                        | "browser"
-                                        | "forge_status"
-                                        | "forge_wait"
-                                        | "delegate"
-                                        | "repo_map"
-                                        | "runbook"
-                                        | "provider_web_search"
-                                        | "provider_image_generate"
-                                        | "provider_image_edit"
-                                ))
-                            .then_some(run),
+                            crate::resource_guard::inline_uses_run(name).then_some(&run),
                             None,
                             Some(&redirect_policy),
                             &call_id,
@@ -3651,6 +3658,21 @@ impl Controller {
                         )
                     };
                     let denied = |error| Err(crate::tools::ToolError::Workspace(error));
+                    let execute_with_checkpoint = |run: &crate::tools::ToolRun<'_>| {
+                        if let Some(id) = session_id.filter(|_| {
+                            enrolled.is_some() && registry.may_write_workspace(name, arguments)
+                        }) {
+                            let scope = crate::checkpoints::RunScope {
+                                store: &self.checkpoints,
+                                session: Some(id),
+                                card: None,
+                                message_index: response.message_index,
+                            };
+                            execute(run, Some((scope, 0)))
+                        } else {
+                            execute(run, None)
+                        }
+                    };
                     let outcome = match &authorization {
                         Authorization::Deny(error) => denied(error.reason()),
                         Authorization::Pending(id) => {
@@ -3664,10 +3686,13 @@ impl Controller {
                                     let observer = move |event| {
                                         let _ = send.send(event);
                                     };
-                                    execute(&crate::tools::ToolRun {
-                                        observer: Some(&observer),
-                                        ..run
-                                    })
+                                    execute(
+                                        &crate::tools::ToolRun {
+                                            observer: Some(&observer),
+                                            ..run
+                                        },
+                                        None,
+                                    )
                                 });
                                 for event in receive {
                                     if let Some(emit) = &mut sink {
@@ -3679,36 +3704,43 @@ impl Controller {
                                     .unwrap_or_else(|_| denied("forge wait worker panicked".into()))
                             })
                         }
-                        _ => {
-                            if let Some(id) = session_id.filter(|_| {
-                                enrolled.is_some() && registry.may_write_workspace(name, arguments)
-                            }) {
-                                let scope = crate::checkpoints::RunScope {
-                                    store: &self.checkpoints,
-                                    session: Some(id),
-                                    card: None,
-                                    message_index: response.message_index,
-                                };
-                                scope
-                                    .store
-                                    .capture_tool(scope, &ctx.root, 0, name, || execute(&run))
-                                    .unwrap_or_else(|err| {
-                                        Err(crate::tools::ToolError::Workspace(err))
+                        _ if crate::resource_guard::waited_tool(name) && sink.is_some() => {
+                            std::thread::scope(|scope| {
+                                let (send, receive) = std::sync::mpsc::channel();
+                                let worker = scope.spawn(move || {
+                                    execute_with_checkpoint(&crate::tools::ToolRun {
+                                        resource_progress: Some(&send),
+                                        ..run
                                     })
-                            } else {
-                                execute(&run)
-                            }
+                                });
+                                for progress in receive {
+                                    if let Some(emit) = &mut sink {
+                                        emit(chat_model::ChatEvent::ResourceWait(progress));
+                                    }
+                                }
+                                worker
+                                    .join()
+                                    .unwrap_or_else(|_| denied("resource runner panicked".into()))
+                            })
                         }
+                        _ => execute_with_checkpoint(&run),
                     };
                     let output = outcome
                         .as_ref()
                         .map(|result| result.output.clone())
                         .unwrap_or_else(|err| format!("error: {err}"));
+                    let resource_wait = self.resources.tool_wait(
+                        name,
+                        session_id.unwrap_or_else(|| ctx.resource_owner()),
+                        session_id,
+                        &call_id,
+                    );
                     if let Some(emit) = &mut sink {
                         emit(chat_model::ChatEvent::ToolResult {
                             id: call_id,
                             name: name.clone(),
                             output: output.clone(),
+                            resource_wait: resource_wait.clone(),
                         });
                     }
                     let recorded = inline_session
@@ -3719,7 +3751,10 @@ impl Controller {
                         if session_id.is_none() {
                             approval.record(&self.sessions, id);
                         }
-                        let entry = json!({"name":name, "arguments":display, "output":output});
+                        let mut entry = json!({"name":name, "arguments":display, "output":output});
+                        if let Some(wait) = resource_wait {
+                            entry["resource_wait"] = wait;
+                        }
                         let _ = self.sessions.append(id, "tool", &entry.to_string());
                         if session_id.is_none() && response.session_id.is_none() {
                             response.session_id = Some(id.to_owned());
@@ -3838,6 +3873,10 @@ impl Controller {
                 .fail(&run.id, "heartbeat expired")
                 .map_err(|e| e.to_string())?;
             result.failed_runs += 1;
+            // A hung run must not keep its slots until the maximum hold.
+            if let Err(err) = self.resources.end_run(&run.id) {
+                eprintln!("{err}");
+            }
             if failed.failures >= failure_limit {
                 if self.board.block(&run.card_id).is_ok() {
                     result.blocked.insert(run.card_id);
@@ -3871,27 +3910,71 @@ impl Controller {
         Ok(())
     }
 
-    pub(crate) fn block_card(
-        &self,
-        card_id: &str,
-        kind: crate::board::BlockKind,
-        reason: &str,
-    ) -> Result<crate::board::Card, String> {
-        let card = self
-            .board
-            .block_card(card_id, kind, reason)
-            .map_err(|error| error.to_string())?;
-        self.stop_card_sessions(card_id)?;
-        Ok(card)
-    }
-
     /// Cancel a card so it releases capacity and cannot be dispatched again.
     pub fn cancel(&self, card_id: &str) -> Result<(), String> {
-        self.board.cancel(card_id).map_err(|e| e.to_string())?;
+        self.cancel_card(card_id).map_err(|e| e.to_string())?;
         self.stop_card_sessions(card_id)?;
         self.budgets.cancel(card_id).map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub(crate) fn cancel_card(
+        &self,
+        card_id: &str,
+    ) -> Result<crate::board::Card, crate::board::BoardError> {
+        let card = self.board.cancel(card_id)?;
+        self.resources
+            .end_card(card_id)
+            .map_err(crate::board::BoardError::Io)?;
+        Ok(card)
+    }
+
+    /// Block a card and stop any guarded work started for it.
+    pub fn block_card(
+        &self,
+        card_id: &str,
+        kind: crate::board::BlockKind,
+        reason: &str,
+    ) -> Result<crate::board::Card, crate::board::BoardError> {
+        let card = self
+            .board
+            .block_card(card_id, kind, reason)
+            .and_then(|card| self.end_moved_card(card))?;
+        self.stop_card_sessions(card_id)
+            .map_err(crate::board::BoardError::Io)?;
+        Ok(card)
+    }
+
+    /// Archive a card and stop any guarded work started for it.
+    pub(crate) fn archive_card(
+        &self,
+        card_id: &str,
+    ) -> Result<crate::board::Card, crate::board::BoardError> {
+        self.board
+            .archive(card_id)
+            .and_then(|card| self.end_moved_card(card))
+    }
+
+    pub(crate) fn end_moved_card(
+        &self,
+        card: crate::board::Card,
+    ) -> Result<crate::board::Card, crate::board::BoardError> {
+        if card.status != crate::board::CardStatus::Running {
+            self.resources
+                .end_card(&card.id)
+                .map_err(crate::board::BoardError::Io)?;
+        }
+        Ok(card)
+    }
+}
+
+/// Sessionless chat turns do not share one resource owner. Each turn
+/// gets its own ID, used only by the resource guard, so that unrelated
+/// chats cannot block one another.
+fn sessionless_resource_owner(session_id: Option<&str>) -> Option<String> {
+    session_id
+        .is_none()
+        .then(|| format!("chat-{}", uuid::Uuid::new_v4()))
 }
 
 #[derive(serde::Deserialize)]

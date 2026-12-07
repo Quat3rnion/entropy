@@ -360,6 +360,15 @@ impl Formatter<'_> {
             .and_then(|mut f| f.write_all(source.as_bytes()))
             .map_err(|err| err.to_string())?;
         let mut sandbox = self.sandbox.clone();
+        if sandbox.resource_permit.is_none() {
+            // A managed shell tool may have prepared a non-build command.
+            // Detect this formatter independently in that case.
+            sandbox.resource_prepared = false;
+        }
+        sandbox.resources = sandbox
+            .resources
+            .take()
+            .map(|scope| scope.for_command(&command.args));
         sandbox.settings.sandbox.mode = Mode::Required;
         sandbox.settings.sandbox.network = Network::None;
         let script = "mode=$1; file=$2; shift 2; \
@@ -385,9 +394,11 @@ impl Formatter<'_> {
         } else {
             &[]
         };
-        let out = sandbox
-            .run(root, "/bin/sh", &args, &[], Some(writable), "target")?
-            .output;
+        let observed = sandbox.run(root, "/bin/sh", &args, &[], Some(writable), "target")?;
+        if let Some(reason) = observed.interrupted {
+            return Err(reason.into());
+        }
+        let out = observed.output;
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.code() == Some(127) && stderr.trim() == "ENTROPY_FORMATTER_NOT_FOUND" {
             return Ok(None);

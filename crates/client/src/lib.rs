@@ -423,6 +423,51 @@ impl Client {
         self.get(&["auth", "state"]).await
     }
 
+    pub async fn resource_guard(&self) -> Result<Value, Error> {
+        self.get(&["resources"]).await
+    }
+
+    pub async fn set_resource_guard(&self, settings: &Value) -> Result<Value, Error> {
+        self.resource_write(Method::PUT, &["resources", "settings"], Some(settings))
+            .await
+    }
+
+    pub async fn set_resource_capacity(&self, name: &str, capacity: u16) -> Result<Value, Error> {
+        self.resource_write(
+            Method::PUT,
+            &["resources", name],
+            Some(&json!({ "capacity":capacity })),
+        )
+        .await
+    }
+
+    pub async fn remove_resource(&self, name: &str) -> Result<Value, Error> {
+        self.resource_write(Method::DELETE, &["resources", name], None)
+            .await
+    }
+
+    pub async fn cancel_resource_ticket(&self, ticket: &str) -> Result<Value, Error> {
+        self.resource_write(
+            Method::POST,
+            &["resources", "tickets", ticket, "cancel"],
+            None,
+        )
+        .await
+    }
+
+    async fn resource_write(
+        &self,
+        method: Method,
+        path: &[&str],
+        input: Option<&Value>,
+    ) -> Result<Value, Error> {
+        self.request(method, path, input)
+            .await?
+            .json()
+            .await
+            .map_err(|_| Error::Wire("expected resource guard status"))
+    }
+
     pub async fn new_project(&self, input: &NewProject<'_>) -> Result<Project, Error> {
         self.post(&["projects"], input).await
     }

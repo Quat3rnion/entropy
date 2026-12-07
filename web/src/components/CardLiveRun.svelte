@@ -107,7 +107,7 @@
   {:else if p.kind === 'tool' && isMessagingLine(p)}
     <MessageCall call={{name: p.name, args: p.args, output: p.output, messages: p.messages}} phase={p.state} />
   {:else if p.kind === 'tool'}
-    <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated, progress: p.progress}} phase={p.state} {cardTitle} />
+    <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated, progress: p.progress, resourceWait: p.resourceWait}} phase={p.state} {cardTitle} />
   {:else if p.kind === 'message'}
     <MessageRow msg={p} />
   {:else if p.kind === 'child_card'}

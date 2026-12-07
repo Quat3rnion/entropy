@@ -616,6 +616,12 @@ impl<'a> ManagedProcess<'a> {
         self.sandbox
             .assert_root(actual_root)
             .map_err(ClaimError::Io)?;
+        // Take the workspace snapshot only after the queue wait. An edit
+        // made while the command waits is not a change made by this command.
+        let sandbox = self
+            .sandbox
+            .prepare_command(program, args)
+            .map_err(ClaimError::Io)?;
         let before = Self::snapshot(actual_root)?;
         let writable_files = if self.isolation == Isolation::Bubblewrap {
             Some(self.writable_files(actual_root, &before)?)
@@ -628,7 +634,7 @@ impl<'a> ManagedProcess<'a> {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect::<Vec<_>>();
         let execute = || {
-            self.sandbox
+            sandbox
                 .run_interruptible(
                     actual_root,
                     program,
@@ -644,7 +650,7 @@ impl<'a> ManagedProcess<'a> {
         let (child, terminal_footer) =
             if let Some((terminal, command, timeout, workstation)) = self.terminal {
                 terminal.run(
-                    &self.sandbox,
+                    &sandbox,
                     actual_root,
                     command,
                     timeout,

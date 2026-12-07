@@ -344,6 +344,67 @@ fn transcript(controller: &Controller, card: &str) -> String {
 }
 
 #[test]
+fn resource_guard_docker_verifier_gets_fresh_slot_after_manual_hold() {
+    if !docker_ready() {
+        return;
+    }
+    let f = Fixture::new();
+    f.setup(
+        json!({"name":"Guard fixture","image":ALPINE}),
+        json!({
+            "offline":true,"verification_command":"grep -qx after answer.txt"
+        }),
+    );
+    let owner = f
+        .api()
+        .controller
+        .auth
+        .setup_owner("guard-owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let setup = |path, body: Value| {
+        let (status, text) =
+            f.api()
+                .handle_with_auth("PUT", path, &body.to_string(), Some(&owner.token));
+        assert_eq!(status, 200, "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let capacity = setup("/api/resources/build", json!({"capacity":1}));
+    let mut settings = capacity["settings"].clone();
+    settings["build_commands"] = json!(["grep"]);
+    setup("/api/resources/settings", settings);
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(|| {
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "hold".into(),
+                    name: "resource_acquire".into(),
+                    arguments: json!({"resource":"build","exclusive":true}),
+                }]),
+                ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "edit".into(),
+                    name: "attributed_edit".into(),
+                    arguments: json!({"path":"answer.txt","old_string":"before","new_string":"after"}),
+                }]),
+                ModelResponse::Text("Done.".into()),
+            ]))])
+        })),
+        ..Default::default()
+    };
+    let result = run_card(&f.api().controller, &f.card(), &policy).unwrap();
+    assert_eq!(result.checks["regression"], "passed", "{result:?}");
+    assert!(result.checks["environment"]["id"].is_string(), "{result:?}");
+    let resources = f.request("GET", "/api/resources", Value::Null, 200);
+    let rows = resources["resources"][0]["history"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|t| t["tool_call_id"] == "hold"
+            && t["exclusive"] == true
+            && t["reason"] == "The model handed off to verification."),
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn setup_image_runs_the_shell_and_verifier() {
     if !docker_ready() {
         return;
@@ -678,4 +739,106 @@ fn tracked_dockerfile_builds_only_when_network_policy_allows_it() {
     run_card(&f.api().controller, &card, &policy(command, false)).unwrap();
     let output = transcript(&f.api().controller, &card);
     assert!(output.contains("dockerfile-copy-worked"), "{output}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resource_guard_cancels_standalone_dockerfile_build_and_plugin() {
+    if !docker_ready() {
+        return;
+    }
+    let f = Fixture::new();
+    f.repo.write(
+        "Dockerfile",
+        &format!(
+            "FROM {ALPINE}\nRUN sleep 18 && echo {}\n",
+            uuid::Uuid::new_v4()
+        ),
+    );
+    f.repo.git_ok(&["add", "Dockerfile"]);
+    f.repo.git_ok(&["commit", "-qm", "add slow Dockerfile"]);
+    let (_, path) = f.setup(
+        json!({"name":"Slow build","dockerfile":"Dockerfile"}),
+        json!({"sandbox":{"network":"host"}}),
+    );
+    let controller = f.api().controller.clone();
+    let owner = controller
+        .auth
+        .setup_owner("docker-cancel", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let run = std::thread::spawn(move || {
+        Api::new(controller).handle("POST", &format!("{path}/rebuild"), "{}")
+    });
+    let get_build = || f.request("GET", "/api/resources", Value::Null, 200)["resources"][0].clone();
+    let until = Instant::now() + Duration::from_secs(30);
+    let ticket = loop {
+        if let Some(ticket) = get_build()["holders"].as_array().unwrap().first() {
+            break ticket["id"].as_str().unwrap().to_owned();
+        }
+        assert!(
+            Instant::now() < until && !run.is_finished(),
+            "Dockerfile did not start"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    let environment_dir = f.state.join("environments");
+    let plugin = loop {
+        if let Some(process) = std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                std::fs::read(path.join("cmdline")).is_ok_and(|bytes| {
+                    let mut argv = bytes.split(|byte| *byte == 0);
+                    argv.next()
+                        .is_some_and(|program| program.ends_with(b"/docker-buildx"))
+                        && argv.any(|arg| arg == environment_dir.as_os_str().as_encoded_bytes())
+                })
+            })
+        {
+            break process;
+        }
+        assert!(
+            Instant::now() < until && !run.is_finished(),
+            "Buildx plugin not found"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    let stat = std::fs::read_to_string(plugin.join("stat")).unwrap();
+    let group: u32 = stat
+        .rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(2)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (code, body) = f.api().handle_with_auth(
+        "POST",
+        &format!("/api/resources/tickets/{ticket}/cancel"),
+        "{}",
+        Some(&owner.token),
+    );
+    assert_eq!(code, 200, "{body}");
+    let until = Instant::now() + Duration::from_secs(25);
+    while !run.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(run.is_finished(), "canceled build did not exit");
+    let (code, body) = run.join().unwrap();
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("Resource ticket canceled"), "{body}");
+    assert!(
+        !std::fs::read_to_string(plugin.join("stat"))
+            .is_ok_and(|stat| { !stat.rsplit_once(") ").unwrap().1.starts_with("Z ") }),
+        "Buildx plugin still running after cancel"
+    );
+    assert_ne!(
+        group,
+        unsafe { libc::getpgrp() as u32 },
+        "build and plugin were not isolated in a dedicated process group"
+    );
+    assert!(get_build()["holders"].as_array().unwrap().is_empty());
 }

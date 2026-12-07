@@ -9,6 +9,7 @@ This page lists operator-facing environment variables and profile defaults. Set 
 | `ENTROPY_STATE_DIR` | `/var/lib/entropy` for the service; launchers use their own paths. |
 | `ENTROPY_LISTEN` | `127.0.0.1:8080`; container and app launchers set their own addresses. |
 | `ENTROPY_CAPACITY` | `2` worker slots. |
+| `ENTROPY_BUILD_COMMANDS` | Unset; the builtin build command list is used. A comma-separated list of command prefixes that take a build slot. It applies only until the settings are saved in Control Center. See [Resource Guard](Resource-Guard). |
 | `ENTROPY_WEB_DIR` | Unset; the controller serves the API only. Set a panel directory to serve the web UI. |
 | `ENTROPY_REQUIRE_AUTH` | Unset; sign-in is off on a new standalone controller. Set to `1` to require sign-in. |
 | `ENTROPY_SECRET_KEY` | Unset; the controller creates `secret.key`. A supplied key encodes 32 bytes in hex or Base64. |

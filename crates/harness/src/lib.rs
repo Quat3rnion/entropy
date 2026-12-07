@@ -101,6 +101,7 @@ pub mod registry_index;
 mod releases;
 #[doc(hidden)]
 pub mod repo_map;
+mod resource_guard;
 mod run_context;
 mod run_services;
 mod run_wiring;

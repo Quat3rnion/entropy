@@ -15,7 +15,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +124,7 @@ impl std::error::Error for LifecycleError {}
 #[derive(Debug)]
 pub struct Lifecycle {
     conn: Mutex<Connection>,
+    resources: Option<Arc<crate::resource_guard::Store>>,
     spawn_limit: u32,
     protocol_limit: u32,
 }
@@ -147,9 +148,15 @@ impl Lifecycle {
         tx.commit().map_err(|e| LifecycleError::Io(e.to_string()))?;
         Ok(Self {
             conn: Mutex::new(conn),
+            resources: None,
             spawn_limit: 2,
             protocol_limit: 3,
         })
+    }
+
+    pub(crate) fn with_resources(mut self, store: Arc<crate::resource_guard::Store>) -> Self {
+        self.resources = Some(store);
+        self
     }
 
     pub(crate) fn initialize(conn: &Connection) -> Result<(), LifecycleError> {
@@ -436,6 +443,12 @@ impl Lifecycle {
         .map_err(|e| LifecycleError::Io(e.to_string()))?;
         let run = Self::require_run(&tx, id)?;
         tx.commit().map_err(|e| LifecycleError::Io(e.to_string()))?;
+        drop(conn);
+        if let Some(store) = &self.resources {
+            if let Err(err) = store.end_run(id) {
+                eprintln!("{err}");
+            }
+        }
         Ok(run)
     }
 

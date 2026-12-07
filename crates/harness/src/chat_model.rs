@@ -25,6 +25,7 @@ mod tool_preview_tests {
             id: "call-fixture".into(),
             name: name.into(),
             output,
+            resource_wait: None,
         }
         .sse_frame();
         assert!(!frame.contains(['\u{202e}', '\u{200b}', '\u{001b}', '\u{200f}']));
@@ -730,11 +731,13 @@ pub enum ChatEvent {
         id: String,
         name: String,
         output: String,
+        resource_wait: Option<Value>,
     },
     ForgeWait {
         id: String,
         progress: Value,
     },
+    ResourceWait(Value),
     /// An agent sent or read a message through the messaging tool.
     Message(Value),
     ChildCard(Value),
@@ -832,7 +835,13 @@ impl ChatEvent {
                 progress["id"] = json!(id);
                 ("forge_wait", progress)
             }
-            Self::ToolResult { id, name, output } => {
+            Self::ResourceWait(progress) => ("resource_wait", progress),
+            Self::ToolResult {
+                id,
+                name,
+                output,
+                resource_wait,
+            } => {
                 let mut chars = output.chars();
                 let limit = match name.as_str() {
                     "web_fetch" => crate::web_fetch::STREAM_CHARS,
@@ -842,10 +851,11 @@ impl ChatEvent {
                 };
                 let shown: String = chars.by_ref().take(limit).collect();
                 let truncated = chars.next().is_some();
-                (
-                    "tool_result",
-                    json!({"id":id,"name":name,"output":shown,"truncated":truncated}),
-                )
+                let mut result = json!({"id":id,"name":name,"output":shown,"truncated":truncated});
+                if let Some(wait) = resource_wait {
+                    result["resource_wait"] = wait;
+                }
+                ("tool_result", result)
             }
             Self::Context {
                 tokens,

@@ -7,6 +7,7 @@
   import {toolSummary, summaryText, toolStatus, STATUS_LABEL, STATUS_TONE, formatOutput, argsDiff, argsContent, collapse, rawOf, rawCopyText, familyOf, summaryChips,
     safeHref, splitRows} from '../lib/toolfmt.js';
   import {redactText, shortId} from '../lib/format.js';
+  import {waitLine} from '../lib/resources.js';
   import {toolExact, toolProse, toolRecord} from '../lib/tool-text.js';
   // M7.32: generated images and screenshots show as images (ChatImage: skeleton, unavailable state, lightbox).
   import ChatImage from './ChatImage.svelte';
@@ -29,12 +30,14 @@
   const body = $derived(shellFoot?.footer ? shellFoot.body : call?.output);
   const chips = $derived(footerChips(shellFoot?.footer));
   const facts = $derived(call?.legacy ? [] : summaryChips(name, call?.args, body, status));
+  // Resource guard: the call waits, or waited, for a slot (live resource_wait event or the recorded resource_wait key).
+  const wait = $derived(waitLine(call?.resourceWait, status === 'running'));
   const label = $derived(`${call?.legacy ? 'Tool call (name not recorded)' : `Tool ${name || 'call'}`} (${fam.label}), ${STATUS_LABEL[status]}: ${summaryText(sum)}`);
-  const fullLabel = $derived([label, ...facts.map(c => c.title), chips.length ? chips.map(c => c.title).join(', ') : ''].filter(Boolean).join('; '));
+  const fullLabel = $derived([label, wait?.text ?? '', ...facts.map(c => c.title), chips.length ? chips.map(c => c.title).join(', ') : ''].filter(Boolean).join('; '));
   const view = $derived(formatOutput(name, call?.args, body, {status, progress: call?.progress}));
   const change = $derived(argsDiff(name, call?.args));
   const content = $derived(argsContent(name, call?.args));
-  const command = $derived(['managed_shell', 'shell', 'bash', 'tests', 'run_tests'].includes(name) && typeof call?.args?.command === 'string' ? call.args.command : '');
+  const command = $derived(['managed_shell', 'shell', 'bash', 'tests', 'run_tests', 'resource_run'].includes(name) && typeof call?.args?.command === 'string' ? call.args.command : '');
   const r = $derived(rawOf(call));
   const gen = $derived(IMAGE_TOOLS.includes(name) && status !== 'running' ? toolImage(name, call?.output, call?.args) : null);
   const R = s => toolExact(redactText(s));
@@ -104,6 +107,7 @@
     <span class="tc-fam" title={fam.label}><ToolIcon name={fam.icon} /></span>
     {#if status === 'running'}<span class="spin" aria-hidden="true"></span>{:else}<span class="badge" data-tone={STATUS_TONE[status]} data-tool-status-badge><span class="shape" aria-hidden="true"></span>{STATUS_LABEL[status]}</span>{/if}
     <span class="tc-s" data-tool-summary><span class="tc-v">{R(sum.verb)}</span>{#if sum.target}{' '}{#if sum.mono}<code class="tc-t">{sum.quote ? `'${R(sum.target)}'` : R(sum.target)}</code>{:else}<span class="tc-t">{sum.quote ? `'${R(sum.target)}'` : R(sum.target)}</span>{/if}{/if}{#if sum.extra}{' '}<span class="faint tc-x">{R(sum.extra)}</span>{/if}</span>
+    {#if wait}<span class="badge" data-tone={wait.tone} data-resource-wait={wait.waiting ? 'waiting' : 'waited'} title={wait.text}><span class="shape" aria-hidden="true"></span>{wait.text}</span>{/if}
     {#if facts.length}<span class="tc-chips" data-tool-chips>{#each facts as c (c.key)}<span class="badge {c.tone ? '' : 'plain'}" data-tone={c.tone || undefined} data-chip={c.key} title={R(c.title)}>{#if c.tone}<span class="shape" aria-hidden="true"></span>{/if}{R(c.text)}</span>{/each}</span>{/if}
     {#if chips.length}<span class="tc-foot" data-shell-footer>{#each chips as c (c.key)}<span class="badge {c.tone ? '' : 'plain'}" data-tone={c.tone} data-foot={c.key} title={R(c.title)}>{#if c.tone}<span class="shape" aria-hidden="true"></span>{/if}{#if c.key === 'cwd' || c.key === 'venv'}<code>{R(c.text)}</code>{:else}{R(c.text)}{/if}</span>{/each}</span>{/if}
     {#if gen && !prevErr}<img class="tc-prev" src={gen.src} alt="" aria-hidden="true" loading="lazy" decoding="async" data-tool-preview onerror={() => (prevErr = true)}>{/if}

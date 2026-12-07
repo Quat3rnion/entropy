@@ -121,6 +121,29 @@ impl Api {
             token,
         } = *call;
         match operation {
+            GetResources | PutResourceSettings | PutResourceCapacity | DeleteResource
+            | CancelResourceTicket => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Capacity {
+                    capacity: usize,
+                }
+
+                let store = &self.controller.resources;
+                let result = match operation {
+                    GetResources => store.snapshot(),
+                    PutResourceSettings => serde_json::from_str(body)
+                        .map_err(|err| err.to_string())
+                        .and_then(|settings| store.configure(settings)),
+                    PutResourceCapacity => serde_json::from_str::<Capacity>(body)
+                        .map_err(|err| err.to_string())
+                        .and_then(|capacity| store.capacity(parts[2], capacity.capacity)),
+                    DeleteResource => store.remove(parts[2]),
+                    CancelResourceTicket => store.cancel(parts[3]),
+                    _ => unreachable!(),
+                };
+                result.map_or_else(|err| bad(&err), |status| ok(json!(status)))
+            }
             GetProjectsProjectRunbooks => {
                 let project = &parts[2];
                 crate::recipes::runbook_catalog(&self.controller, project)
@@ -420,6 +443,7 @@ impl Api {
                     state_dir: Some(self.controller.dir.clone()),
                     read_only: true,
                     environment: None,
+                    ..Default::default()
                 };
                 let view = crate::repo_map::get(
                     std::path::Path::new(&directory),
@@ -2669,7 +2693,12 @@ impl Api {
                     Err(err) => return bad(&err.to_string()),
                 };
                 let status = parse_card_status(payload["status"].as_str().unwrap_or("ready"));
-                match self.controller.board.move_card_status(card_id, status) {
+                match self
+                    .controller
+                    .board
+                    .move_card_status(card_id, status)
+                    .and_then(|card| self.controller.end_moved_card(card))
+                {
                     Ok(card) => {
                         if matches!(
                             status,
@@ -3745,7 +3774,7 @@ impl Api {
             }
             PostCardsCardArchive => {
                 let card_id = &parts[2];
-                match self.controller.board.archive(card_id) {
+                match self.controller.archive_card(card_id) {
                     Ok(card) => {
                         if let Err(err) = self.controller.queue.remove_target("card", card_id) {
                             return bad(&err);
@@ -4762,6 +4791,7 @@ impl Api {
             state_dir: Some(self.controller.dir.clone()),
             read_only: false,
             environment: None,
+            ..Default::default()
         })
     }
 
@@ -4817,7 +4847,18 @@ impl Api {
                     .checked_root(std::path::Path::new(&directory))
                     .and_then(|root| {
                         store
-                            .rebuild(project, id, &root, &settings)
+                            .rebuild(
+                                project,
+                                id,
+                                &root,
+                                &settings,
+                                &crate::resource_guard::Scope::new(
+                                    controller.resources.clone(),
+                                    id,
+                                    None,
+                                    None,
+                                ),
+                            )
                             .map(|()| json!({"built":true}))
                     })
             }
@@ -5222,13 +5263,13 @@ impl Api {
         let result = match action {
             "ready" => self.controller.board.ready(card_id),
             "pause" => self.controller.board.pause(card_id),
-            "cancel" => self.controller.board.cancel(card_id),
+            "cancel" => self.controller.cancel_card(card_id),
             "resume" => self.controller.board.resume(card_id),
             "review" => self.controller.board.request_review(card_id),
             "done" => self.controller.board.mark_done(card_id),
             _ => return bad("unknown action"),
         };
-        match result {
+        match result.and_then(|card| self.controller.end_moved_card(card)) {
             Ok(card) => {
                 if matches!(action, "pause" | "cancel") {
                     if let Err(error) = self.controller.stop_card_sessions(card_id) {

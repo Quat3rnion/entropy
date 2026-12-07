@@ -903,6 +903,18 @@ impl Runtime<'_> {
             read_only: false,
             state_dir: Some(self.c.dir.clone()),
             environment: scope.environment.cloned(),
+            resources: Some(
+                crate::resource_guard::Scope::new(
+                    self.c.resources.clone(),
+                    &self.worker.id,
+                    None,
+                    Some(&self.card.id),
+                )
+                .worker(self.c.lifecycle.clone())
+                .card_board(self.c.board.clone())
+                .call(id, Some(id)),
+            ),
+            ..Default::default()
         };
         let mut process =
             crate::execution::ManagedProcess::new(&ctx.workspace, &ctx.card_id, &ctx.owner)

@@ -286,10 +286,10 @@ pub(crate) fn get(
             let spawn = std::thread::Builder::new()
                 .name("repo-map".into())
                 .spawn(move || {
-                    let result = std::panic::catch_unwind(|| {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let checked = sandbox.checked_root(&root)?;
                         refresh(&checked, &cache).map(Arc::new)
-                    })
+                    }))
                     .unwrap_or_else(|_| Err("Repository map indexing failed.".into()));
                     let mut flight = IN_FLIGHT
                         .lock()

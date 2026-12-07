@@ -15,6 +15,22 @@ macro_rules! operations {
 }
 
 operations! {
+    GetResources {
+        ("GET", "/api/resources", Viewer, NoBody, "200", "ResourceGuardStatus"),
+    }
+    PutResourceSettings {
+        ("PUT", "/api/resources/settings", Admin, Json("ResourceGuardSettings"), "200", "ResourceGuardStatus"; signed_in; max_body_bytes [36_864]),
+    }
+    PutResourceCapacity {
+        ("PUT", "/api/resources/{name}", Admin, Json("ResourceCapacity"), "200", "ResourceGuardStatus"; signed_in; max_body_bytes [1024]),
+    }
+    DeleteResource {
+        ("DELETE", "/api/resources/{name}", Admin, NoBody, "200", "ResourceGuardStatus"; signed_in),
+    }
+    CancelResourceTicket {
+        ("POST", "/api/resources/tickets/{ticket}/cancel", Admin, NoBody, "200", "ResourceGuardStatus"; signed_in),
+    }
+
     // commands
     GetCommandsCatalog {
         ("GET", "/api/commands/catalog", Viewer),

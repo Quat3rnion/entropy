@@ -26,6 +26,7 @@
   import CardPlan from './CardPlan.svelte';
   import CardRecipe from './CardRecipe.svelte';
   import CardLiveRun from './CardLiveRun.svelte';
+  import CardResourceWait from './CardResourceWait.svelte';
   import CardTranscript from './CardTranscript.svelte';
   import CardDelegation from './CardDelegation.svelte';
   import CardTriageResult from './CardTriageResult.svelte';
@@ -121,6 +122,7 @@
         {#if card.waiting_on_model}
           <p class="note warn" role="status" data-model-wait>{redactText(phaseLabel(card.waiting_on_model.phase, card.waiting_on_model.model))} is waiting for provider capacity. The run continues when a slot is available.</p>
         {/if}
+        {#if card.status === 'running'}{#key card.id}<CardResourceWait {card} />{/key}{/if}
         {#if card.publish && ui.tab !== 'publish'}<button class="btn small" onclick={() => (ui.tab = 'publish')}>{publicationLabel(card.publish)}</button>{/if}
         <CardInteractions {card} />
         {#if card.phone_workspace_notice}<p class="note info">{card.phone_workspace_notice}</p>{/if}

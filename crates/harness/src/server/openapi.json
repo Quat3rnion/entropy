@@ -2846,6 +2846,261 @@
         ],
         "type": "object"
       },
+      "ResourceCapacity": {
+        "additionalProperties": false,
+        "properties": {
+          "capacity": {
+            "maximum": 256,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "capacity"
+        ],
+        "type": "object"
+      },
+      "ResourceGuardResource": {
+        "properties": {
+          "builtin": {
+            "type": "boolean"
+          },
+          "capacity": {
+            "maximum": 256,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "capacity_source": {
+            "enum": [
+              "default",
+              "saved"
+            ],
+            "type": "string"
+          },
+          "history": {
+            "items": {
+              "$ref": "#/components/schemas/ResourceGuardTicket"
+            },
+            "type": "array"
+          },
+          "holders": {
+            "items": {
+              "$ref": "#/components/schemas/ResourceGuardTicket"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "queue": {
+            "items": {
+              "$ref": "#/components/schemas/ResourceGuardTicket"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "capacity",
+          "builtin",
+          "capacity_source",
+          "holders",
+          "queue",
+          "history"
+        ],
+        "type": "object"
+      },
+      "ResourceGuardSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "backfill_seconds": {
+            "maximum": 120,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "build_commands": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "default_hold_seconds": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_hold_seconds": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_wait_seconds": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "quiet_enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "quiet_enabled",
+          "build_commands",
+          "default_hold_seconds",
+          "max_hold_seconds",
+          "max_wait_seconds",
+          "backfill_seconds"
+        ],
+        "type": "object"
+      },
+      "ResourceGuardStatus": {
+        "properties": {
+          "resources": {
+            "items": {
+              "$ref": "#/components/schemas/ResourceGuardResource"
+            },
+            "type": "array"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/ResourceGuardSettings"
+          },
+          "settings_env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "settings_source": {
+            "additionalProperties": {
+              "enum": [
+                "default",
+                "env",
+                "saved"
+              ],
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "resources",
+          "settings",
+          "settings_source",
+          "settings_env"
+        ],
+        "type": "object"
+      },
+      "ResourceGuardTicket": {
+        "properties": {
+          "card_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "deadline": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ended_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exclusive": {
+            "type": "boolean"
+          },
+          "granted_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "position": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "enum": [
+              "waiting",
+              "held",
+              "stopping",
+              "released",
+              "canceled",
+              "expired"
+            ],
+            "type": "string"
+          },
+          "tool_call_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wait_seconds": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "resource",
+          "run_id",
+          "session_id",
+          "card_id",
+          "tool_call_id",
+          "exclusive",
+          "state",
+          "created_at",
+          "granted_at",
+          "ended_at",
+          "deadline",
+          "position",
+          "wait_seconds",
+          "reason"
+        ],
+        "type": "object"
+      },
       "RouteHint": {
         "properties": {
           "allowed": {
@@ -20202,6 +20457,346 @@
         "tags": [
           "registry"
         ]
+      }
+    },
+    "/api/resources": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceGuardStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET resources",
+        "tags": [
+          "resources"
+        ]
+      }
+    },
+    "/api/resources/settings": {
+      "put": {
+        "description": "Requires sign-in and the admin role.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResourceGuardSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceGuardStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 36864 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "PUT resources/settings",
+        "tags": [
+          "resources"
+        ],
+        "x-entropy-role": "admin"
+      }
+    },
+    "/api/resources/tickets/{ticket}/cancel": {
+      "post": {
+        "description": "Requires sign-in and the admin role.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ticket",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceGuardStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "POST resources/tickets/{ticket}/cancel",
+        "tags": [
+          "resources"
+        ],
+        "x-entropy-role": "admin"
+      }
+    },
+    "/api/resources/{name}": {
+      "delete": {
+        "description": "Requires sign-in and the admin role.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceGuardStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "DELETE resources/{name}",
+        "tags": [
+          "resources"
+        ],
+        "x-entropy-role": "admin"
+      },
+      "put": {
+        "description": "Requires sign-in and the admin role.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResourceCapacity"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceGuardStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 1024 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "PUT resources/{name}",
+        "tags": [
+          "resources"
+        ],
+        "x-entropy-role": "admin"
       }
     },
     "/api/runbooks/dry-run": {

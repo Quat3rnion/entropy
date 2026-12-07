@@ -268,6 +268,19 @@ pub(crate) fn visible_tools(
                 .profile()
                 .is_some_and(|profile| !profile.tool_available(name))
             || !run.allows(name)
+            || (name == "resource_run"
+                && (!run.allows("managed_shell")
+                    || run
+                        .profile()
+                        .is_some_and(|profile| !profile.tool_available("managed_shell"))
+                    || sets
+                        .iter()
+                        .any(|set| !set.advertises(project, "managed_shell"))
+                    || (advertise_ceilings
+                        && run
+                            .ceilings()
+                            .iter()
+                            .any(|set| !set.advertises(project, "managed_shell")))))
             || (EDITOR_TOOLS.contains(&name) && editor.is_none_or(|editor| !editor.supports(name)))
             || sets.iter().any(|set| !set.advertises(project, name))
             || (advertise_ceilings
@@ -340,6 +353,7 @@ fn preflight(run: &RunContext<'_>, tool: &str, args: &Value) -> Result<(), Denia
 
 fn allowlist(run: &RunContext<'_>, tool: &str, editor: Option<&Editor<'_>>) -> Result<(), Denial> {
     if !run.allows(tool)
+        || (tool == "resource_run" && !run.allows("managed_shell"))
         || (EDITOR_TOOLS.contains(&tool) && editor.is_none_or(|editor| !editor.supports(tool)))
     {
         return Err(Denial::Allowlist(format!(
@@ -357,17 +371,40 @@ fn check_resources(
     tool: &str,
     args: &Value,
 ) -> Result<ToolCheck, Denial> {
-    if run
-        .profile()
-        .is_some_and(|profile| !profile.tool_available(tool))
-    {
+    if run.profile().is_some_and(|profile| {
+        !profile.tool_available(tool)
+            || (tool == "resource_run" && !profile.tool_available("managed_shell"))
+    }) {
         return Err(Denial::Rule(format!(
             "tool {tool} is denied by the active profile"
         )));
     }
     let evaluate = |set: &crate::tool_permissions::PermissionSet| {
-        ToolCheck::evaluate(set, tool, args, ctx)
-            .map_err(|err| Denial::Rule(format!("invalid permission resource for {tool}: {err}")))
+        let check = |name| {
+            ToolCheck::evaluate(set, name, args, ctx).map_err(|err| {
+                Denial::Rule(format!("invalid permission resource for {name}: {err}"))
+            })
+        };
+        let mut effective = check(tool)?;
+        if tool == "resource_run" {
+            let shell = check("managed_shell")?;
+            effective.denied |= shell.denied;
+            for mut resource in shell.ask {
+                // A shell rule can add Ask, but not broaden the resource
+                // scope of a grant remembered under resource_run.
+                resource.name = effective.resources.first().and_then(|r| r.name.clone());
+                if set.matching_permission(run.project(), tool, &resource, None)
+                    == Some(crate::tool_permissions::ToolPermission::Allow)
+                    && set.literal_command_grant(run.project(), tool, &resource)
+                {
+                    continue;
+                }
+                if !effective.ask.contains(&resource) {
+                    effective.ask.push(resource);
+                }
+            }
+        }
+        Ok::<_, Denial>(effective)
     };
     let set = store.get(run.agent()).map_err(Denial::Rule)?;
     let mut effective = evaluate(&set)?;

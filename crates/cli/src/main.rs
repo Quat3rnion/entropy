@@ -106,6 +106,11 @@ enum Cmd {
     },
     /// List configured inference providers with auth status.
     Providers,
+    /// Inspect or configure the running controller's resource guard.
+    Resources {
+        #[command(subcommand)]
+        action: ResourceAction,
+    },
     /// Add a provider by environment or file credential reference.
     ProviderAdd {
         #[arg(long)]
@@ -327,6 +332,28 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum ResourceAction {
+    /// Show resources, tickets, and effective settings.
+    Status,
+    /// Replace resource guard settings with a JSON file.
+    Settings { file: PathBuf },
+    /// Add a resource or change its capacity.
+    Capacity { name: String, capacity: u16 },
+    /// Remove an idle custom resource.
+    Remove {
+        name: String,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
+    /// Cancel a queued or held ticket.
+    Cancel {
+        ticket: String,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ExportKind {
     /// Write redacted trajectories as JSONL, or a dry-run count as JSON.
     Trajectories {
@@ -388,6 +415,25 @@ fn run_client(task: impl std::future::Future<Output = Result<(), Box<dyn std::er
 fn main() {
     let cli = Cli::parse();
     match cli.command {
+        Cmd::Resources { action } => run_client(async move {
+            let client = controller_client()?;
+            let snapshot = match action {
+                ResourceAction::Status => client.resource_guard().await?,
+                ResourceAction::Settings { file } => {
+                    let settings = serde_json::from_reader(std::fs::File::open(file)?)?;
+                    client.set_resource_guard(&settings).await?
+                }
+                ResourceAction::Capacity { name, capacity } => {
+                    client.set_resource_capacity(&name, capacity).await?
+                }
+                ResourceAction::Remove { name, .. } => client.remove_resource(&name).await?,
+                ResourceAction::Cancel { ticket, .. } => {
+                    client.cancel_resource_ticket(&ticket).await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            Ok(())
+        }),
         Cmd::Tui(options) => {
             run_client(async move { tui::run(controller_client()?, options.load()?).await })
         }
@@ -740,7 +786,7 @@ fn main() {
                 "transient" => harness::board::BlockKind::Transient,
                 _ => harness::board::BlockKind::NeedsInput,
             };
-            match controller.board.block_card(&card, parsed, &reason) {
+            match controller.block_card(&card, parsed, &reason) {
                 Ok(card) => println!("{}", serde_json::to_string(&card).unwrap_or_default()),
                 Err(err) => {
                     eprintln!("error: {err}");

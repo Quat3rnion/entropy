@@ -211,6 +211,7 @@ impl Controller {
         if let Ok(Some(run)) = self.lifecycle.run_for_card(card_id) {
             let _ = self.lifecycle.fail(&run.id, "released by the operator");
         }
+        self.resources.end_card(card_id)?;
         self.board.card(card_id).map_err(|e| e.to_string())
     }
 

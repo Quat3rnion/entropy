@@ -15,7 +15,7 @@ const ALLOW_WRITES = process.env.ALLOW_WRITES === '1';
 const SHOT_DIR = process.env.SHOT_DIR || '';
 const VIEWPORTS = {
   desktop: {width: 1440, height: 900}, laptop: {width: 1181, height: 800}, tablet: {width: 1024, height: 768},
-  portrait: {width: 768, height: 1024}, mobile: {width: 360, height: 800}
+  portrait: {width: 768, height: 1024}, mobile: {width: 360, height: 800}, narrow: {width: 760, height: 900}, phone: {width: 390, height: 844}
 };
 const VIEWS = ['board', 'chat', 'queue', 'activity', 'projects', 'recipes', 'hosts', 'skills', 'git', 'gitlab', 'knowledge', 'memory', 'mcp', 'plugins', 'sessions', 'conversations', 'workstations', 'stats', 'settings'];
 

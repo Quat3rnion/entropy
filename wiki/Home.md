@@ -17,7 +17,7 @@ Treat `not_run` as missing evidence, not as a pass. The controller does not repl
 - Start with [Getting Started](Getting-Started).
 - Read [Cards and the Board](Concepts-Cards-and-the-Board), [Controller and Trust](Concepts-Controller-and-Trust), [Tool Call Policy](Concepts-Tool-Call-Policy), [Card Run Lifecycle](Concepts-Card-Run-Lifecycle), [Memory](Concepts-Memory), and [Context Options](Concepts-Context-Options).
 - Install and configure: [Install](Install), [Set Up a Provider](Set-Up-a-Provider), and [Set Up a Project and Forge](Set-Up-a-Project-and-Forge).
-- Run and review work: [Run a Card](Run-a-Card), [Review and Publish](Review-and-Publish), and [Hosts and Runbooks](Hosts-and-Runbooks).
+- Run and review work: [Run a Card](Run-a-Card), [Review and Publish](Review-and-Publish), [Hosts and Runbooks](Hosts-and-Runbooks), and [Resource Guard](Resource-Guard).
 - Manage extensions, clients, and recovery: [Plugins, Skills, and MCP](Plugins-Skills-and-MCP), [Desktop and Android](Desktop-and-Android), [Backup, Restore, and Upgrade](Backup-Restore-and-Upgrade), and [Verify a Release](Verify-a-Release).
 - Read the [Configuration Reference](Configuration-Reference) for environment variables, Control Center settings, and profile fields.
 - Use [Troubleshooting](Troubleshooting) and [FAQ](FAQ) for common questions and checks.

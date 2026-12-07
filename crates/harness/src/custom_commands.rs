@@ -413,24 +413,17 @@ pub(crate) fn run_shell(
     if let Some(id) = decision {
         return Err(format!("{TOOL} awaits operator approval ({id})"));
     }
-    let execute = || {
-        registry.call(
+    registry
+        .call_with_checkpoint(
             TOOL,
             &args,
             ctx,
             &ToolEgress {
                 policy: NetworkPolicy::Online,
             },
+            &call_id,
+            checkpoint.map(|scope| (scope, 0)),
         )
-    };
-    let result = if let Some(scope) = checkpoint {
-        scope
-            .store
-            .capture_tool(scope, &ctx.root, 0, TOOL, execute)?
-    } else {
-        execute()
-    };
-    result
         .map(|result| result.output)
         .map_err(|err| err.to_string())
 }

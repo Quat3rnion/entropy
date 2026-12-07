@@ -234,6 +234,7 @@ impl Runtime {
         target: &str,
         settings: &ProjectSettings,
         cancellation: Option<&Cancellation>,
+        permit: Option<&crate::resource_guard::Permit>,
     ) -> Result<crate::sandbox::WorkerOutput> {
         let mut values = self.secrets.clone();
         values.extend(
@@ -251,6 +252,7 @@ impl Runtime {
             target,
             settings,
             cancellation.or(self.cancellation.as_ref()),
+            permit,
         )
     }
 }
@@ -533,6 +535,7 @@ impl Store {
         settings: &ProjectSettings,
         rebuild: bool,
         cancel: Option<&Cancellation>,
+        resources: Option<&crate::resource_guard::Scope>,
     ) -> Result<Snapshot> {
         let source = definition
             .dockerfile
@@ -567,7 +570,8 @@ impl Store {
                     params![key,id,revision],
                 ).map_err(err)?;
                 let mut log = String::new();
-                let result = docker::build(self, id, &key, &definition, root, source.as_deref(), settings, cancel, &mut log);
+                let resources = resources.map(|scope| scope.clone().call("", Some(&key)));
+                let result = docker::build(self, id, &key, &definition, root, source.as_deref(), settings, cancel, resources.as_ref(), &mut log);
                 docker::remove_build_images(self, &key, result.is_err());
                 match result {
                     Ok((image, size)) => {
@@ -599,6 +603,7 @@ impl Store {
         id: &str,
         root: &Path,
         settings: &ProjectSettings,
+        resources: &crate::resource_guard::Scope,
     ) -> Result<()> {
         self.prepare(
             id,
@@ -607,6 +612,7 @@ impl Store {
             settings,
             true,
             None,
+            Some(resources),
         )
         .map(drop)
     }
@@ -789,6 +795,17 @@ impl Controller {
                     settings,
                     false,
                     cancellation,
+                    Some(
+                        &crate::resource_guard::Scope::new(
+                            self.resources.clone(),
+                            &worker.id,
+                            None,
+                            Some(&card.id),
+                        )
+                        .worker(self.lifecycle.clone())
+                        .card_board(self.board.clone())
+                        .cancellation(cancellation),
+                    ),
                 )
             })
             .transpose()?;

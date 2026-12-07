@@ -28,6 +28,7 @@ fn phone_projects_are_private_and_process_tools_are_absent() {
     }
     for name in [
         "managed_shell",
+        "resource_run",
         "terminal",
         "tests",
         "diagnostics",

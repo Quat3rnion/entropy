@@ -44,6 +44,7 @@ impl Controller {
         services.plugins = Some(self.plugins.clone());
         services.lsp = Some(self.lsp.clone());
         services.state_dir = Some(self.dir.clone());
+        services.resources = Some(self.resources.clone());
         if run.kind() != RunKind::RecipeStep {
             if services.event_memory.is_none() {
                 services.memory = Some(match (run.prepared_memory(), run.profile()) {

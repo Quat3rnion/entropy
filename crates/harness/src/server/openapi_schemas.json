@@ -1,4 +1,67 @@
 {
+  "ResourceGuardStatus": {
+    "type": "object",
+    "required": ["resources", "settings", "settings_source", "settings_env"],
+    "properties": {
+      "resources": {"type": "array", "items": {"$ref": "#/components/schemas/ResourceGuardResource"}},
+      "settings": {"$ref": "#/components/schemas/ResourceGuardSettings"},
+      "settings_source": {"type": "object", "additionalProperties": {"type": "string", "enum": ["default", "env", "saved"]}},
+      "settings_env": {"type": "object", "additionalProperties": {"type": "string"}}
+    }
+  },
+  "ResourceGuardResource": {
+    "type": "object",
+    "required": ["name", "capacity", "builtin", "capacity_source", "holders", "queue", "history"],
+    "properties": {
+      "name": {"type": "string"},
+      "capacity": {"type": "integer", "minimum": 1, "maximum": 256},
+      "builtin": {"type": "boolean"},
+      "capacity_source": {"type": "string", "enum": ["default", "saved"]},
+      "holders": {"type": "array", "items": {"$ref": "#/components/schemas/ResourceGuardTicket"}},
+      "queue": {"type": "array", "items": {"$ref": "#/components/schemas/ResourceGuardTicket"}},
+      "history": {"type": "array", "items": {"$ref": "#/components/schemas/ResourceGuardTicket"}}
+    }
+  },
+  "ResourceGuardTicket": {
+    "type": "object",
+    "required": ["id", "resource", "run_id", "session_id", "card_id", "tool_call_id", "exclusive", "state", "created_at", "granted_at", "ended_at", "deadline", "position", "wait_seconds", "reason"],
+    "properties": {
+      "id": {"type": "string"},
+      "resource": {"type": "string"},
+      "run_id": {"type": "string"},
+      "session_id": {"type": ["string", "null"]},
+      "card_id": {"type": ["string", "null"]},
+      "tool_call_id": {"type": ["string", "null"]},
+      "exclusive": {"type": "boolean"},
+      "state": {"type": "string", "enum": ["waiting", "held", "stopping", "released", "canceled", "expired"]},
+      "created_at": {"type": "string", "format": "date-time"},
+      "granted_at": {"type": ["string", "null"], "format": "date-time"},
+      "ended_at": {"type": ["string", "null"], "format": "date-time"},
+      "deadline": {"type": ["string", "null"], "format": "date-time"},
+      "position": {"type": ["integer", "null"], "minimum": 1},
+      "wait_seconds": {"type": ["integer", "null"], "minimum": 0},
+      "reason": {"type": ["string", "null"]}
+    }
+  },
+  "ResourceCapacity": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["capacity"],
+    "properties": {"capacity": {"type": "integer", "minimum": 1, "maximum": 256}}
+  },
+  "ResourceGuardSettings": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["quiet_enabled", "build_commands", "default_hold_seconds", "max_hold_seconds", "max_wait_seconds", "backfill_seconds"],
+    "properties": {
+      "quiet_enabled": {"type": "boolean"},
+      "build_commands": {"type": "array", "maxItems": 256, "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+      "default_hold_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+      "max_hold_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+      "max_wait_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+      "backfill_seconds": {"type": "integer", "minimum": 0, "maximum": 120}
+    }
+  },
   "WorkstationSnapshots": {
     "type": "object",
     "required": ["snapshots"],

@@ -3548,12 +3548,34 @@ fn run_card_inner(
         });
     }
     // Verify the deltas in clean checkouts.
+    controller.resources.end_manual_run(&worker.id)?;
     let repo = crate::fixture::DisposableRepo::wrap(directory.clone());
+    let verify_scope = crate::resource_guard::Scope::new(
+        controller.resources.clone(),
+        &worker.id,
+        Some(&session.id),
+        Some(&card.id),
+    )
+    .card_board(controller.board.clone())
+    .cancellation(Some(&cancellation));
+    let verify_scope = if controller
+        .lifecycle
+        .needs_terminal(&worker.id)
+        .map_err(|e| e.to_string())?
+    {
+        verify_scope.worker(controller.lifecycle.clone())
+    } else {
+        // Some existing adapters hand off the model before verification.
+        // The board still owns the attempt through the check.
+        verify_scope
+    };
     let sandbox = crate::sandbox::Sandbox {
         environment,
         settings,
         state_dir: Some(controller.dir.clone()),
         read_only: false,
+        resources: Some(verify_scope),
+        ..Default::default()
     };
     if docker_handoff || base.is_some() {
         controller
@@ -3898,17 +3920,11 @@ fn assemble_children(
         .map_err(|e| e.to_string())?;
     let profile = controller.active_profile(&card.project_id, &card.owner_profile)?;
     profile.restrict_sandbox(&mut settings);
-    let sandbox = crate::sandbox::Sandbox {
-        environment: match controller
-            .environment_for_run(card, worker, &directory, &settings, None, &profile)
-        {
+    let environment =
+        match controller.environment_for_run(card, worker, &directory, &settings, None, &profile) {
             Ok(environment) => environment,
             Err(error) => return before_model_failure(controller, card, worker, &error),
-        },
-        settings,
-        state_dir: Some(controller.dir.clone()),
-        read_only: false,
-    };
+        };
     controller
         .lifecycle
         .heartbeat(&worker.id, "Assembling child deliverables", None)
@@ -3938,6 +3954,26 @@ fn assemble_children(
         .map_err(|e| e.to_string())?;
     bind_run_session(controller, card, &session.id, stream)?;
     let cancellation = crate::subagents::Cancellation::new(&controller.sessions, &session.id);
+    // The bound session's token must stop a verifier that waits for, or holds,
+    // a resource slot, not only the verifier command.
+    let sandbox = crate::sandbox::Sandbox {
+        environment,
+        settings,
+        state_dir: Some(controller.dir.clone()),
+        read_only: false,
+        resources: Some(
+            crate::resource_guard::Scope::new(
+                controller.resources.clone(),
+                &worker.id,
+                None,
+                Some(&card.id),
+            )
+            .worker(controller.lifecycle.clone())
+            .card_board(controller.board.clone())
+            .cancellation(Some(&cancellation)),
+        ),
+        ..Default::default()
+    };
     controller
         .sessions
         .append(&session.id, "assistant", &summary)

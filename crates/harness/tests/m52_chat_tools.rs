@@ -157,6 +157,7 @@ fn a_denied_tool_is_not_offered_to_the_model() {
         .filter_map(|tool| tool["function"]["name"].as_str())
         .collect();
     assert!(!names.contains(&"managed_shell"), "{names:?}");
+    assert!(!names.contains(&"resource_run"), "{names:?}");
     assert!(names.contains(&"read"), "{names:?}");
 }
 

@@ -20,6 +20,7 @@
 - [Run a Card](Run-a-Card)
 - [Review and Publish](Review-and-Publish)
 - [Hosts and Runbooks](Hosts-and-Runbooks)
+- [Resource Guard](Resource-Guard)
 - [Plugins, Skills, and MCP](Plugins-Skills-and-MCP)
 - [Desktop and Android](Desktop-and-Android)
 - [Backup, Restore, and Upgrade](Backup-Restore-and-Upgrade)

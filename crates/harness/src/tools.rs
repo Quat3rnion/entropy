@@ -130,6 +130,12 @@ pub struct ToolServices<'a> {
     pub project: Option<String>,
     pub attachment_scope: Option<(Arc<AttachmentStore>, String)>,
     pub state_dir: Option<PathBuf>,
+    #[doc(hidden)]
+    pub resources: Option<Arc<crate::resource_guard::Store>>,
+    /// Resource-guard owner for work without a run or session. Only the
+    /// guard reads it; `ToolContext::card_id` keeps its usual meaning.
+    #[doc(hidden)]
+    pub resource_owner: Option<String>,
 }
 
 pub struct ToolContext<'a> {
@@ -143,6 +149,14 @@ pub struct ToolContext<'a> {
 }
 
 impl ToolContext<'_> {
+    /// Owner of resource-guard tickets for work without a run or session.
+    pub(crate) fn resource_owner(&self) -> &str {
+        self.services
+            .resource_owner
+            .as_deref()
+            .unwrap_or(&self.card_id)
+    }
+
     pub(crate) fn tool_images(
         &self,
         tool: &str,
@@ -211,6 +225,10 @@ pub struct InteractionContext<'a> {
 
 pub(crate) struct ToolRun<'a> {
     pub interaction: InteractionContext<'a>,
+    pub worker_run_id: Option<&'a str>,
+    pub resource_call: Option<(&'a str, &'a str)>,
+    pub resource_progress: Option<&'a std::sync::mpsc::Sender<Value>>,
+    pub resource_checkpoint: Option<DeferredCheckpoint<'a>>,
     pub spending: Option<&'a crate::spending::RunSpend<'a>>,
     pub plan_read_only: bool,
     pub agent: &'a str,
@@ -230,6 +248,26 @@ pub(crate) struct ToolRun<'a> {
     pub context_budget: Option<usize>,
     #[cfg(target_os = "linux")]
     pub workstation: Option<&'a crate::workstation::Run>,
+}
+
+pub(crate) type DeferredCheckpoint<'a> = (crate::checkpoints::RunScope<'a>, usize);
+
+fn capture_tool<T>(
+    checkpoint: Option<DeferredCheckpoint<'_>>,
+    root: &Path,
+    name: &str,
+    execute: impl FnOnce() -> Result<T, ToolError>,
+) -> Result<T, ToolError> {
+    if let Some((scope, step)) = checkpoint {
+        scope
+            .store
+            .capture_tool(scope, root, step, name, execute)
+            .map_err(|error| {
+                ToolError::Workspace(format!("Could not capture pre-tool checkpoint: {error}"))
+            })?
+    } else {
+        execute()
+    }
 }
 
 /// Network policy for tool egress, separate from model inference routing.
@@ -261,6 +299,11 @@ pub enum Builtin {
     Diagnostics,
     Edit,
     Shell,
+    ResourceAcquire,
+    ResourceWait,
+    ResourceRelease,
+    ResourceStatus,
+    ResourceRun,
     Terminal,
     Tests,
     GitStatus,
@@ -315,6 +358,11 @@ impl Builtin {
             Self::Diagnostics => "diagnostics",
             Self::Edit => "attributed_edit",
             Self::Shell => "managed_shell",
+            Self::ResourceAcquire => "resource_acquire",
+            Self::ResourceWait => "resource_wait",
+            Self::ResourceRelease => "resource_release",
+            Self::ResourceStatus => "resource_status",
+            Self::ResourceRun => "resource_run",
             Self::Terminal => "terminal",
             Self::Tests => "tests",
             Self::GitStatus => "git_status",
@@ -369,6 +417,11 @@ impl Builtin {
             Self::Diagnostics,
             Self::Edit,
             Self::Shell,
+            Self::ResourceAcquire,
+            Self::ResourceWait,
+            Self::ResourceRelease,
+            Self::ResourceStatus,
+            Self::ResourceRun,
             Self::Terminal,
             Self::Tests,
             Self::GitStatus,
@@ -438,6 +491,7 @@ impl Builtin {
             // inside the worker sandbox. MCP has no read-only guarantee here.
             Self::Edit
             | Self::Shell
+            | Self::ResourceRun
             | Self::Tests
             | Self::Diagnostics
             | Self::GitStatus
@@ -718,40 +772,51 @@ impl Builtin {
         make_result(item.output())
     }
 
-    fn git(sandbox: &Sandbox, ctx: &ToolContext, args: &[&str]) -> Result<ToolResult, ToolError> {
+    fn git(
+        self,
+        sandbox: &Sandbox,
+        ctx: &ToolContext,
+        args: &[&str],
+        checkpoint: Option<DeferredCheckpoint<'_>>,
+    ) -> Result<ToolResult, ToolError> {
         if ctx.services.platform.git() == crate::platform::Git::Bundled {
-            return crate::execution::controller_git()
-                .current_dir(&ctx.root)
-                .args(args)
-                .output()
-                .map(|output| ToolResult {
-                    output: String::from_utf8_lossy(if output.status.success() {
-                        &output.stdout
-                    } else {
-                        &output.stderr
+            return capture_tool(checkpoint, &ctx.root, self.name(), || {
+                crate::execution::controller_git()
+                    .current_dir(&ctx.root)
+                    .args(args)
+                    .output()
+                    .map(|output| ToolResult {
+                        output: String::from_utf8_lossy(if output.status.success() {
+                            &output.stdout
+                        } else {
+                            &output.stderr
+                        })
+                        .chars()
+                        .take(64 * 1024)
+                        .collect(),
+                        log_handle: None,
+                        revision: None,
                     })
-                    .chars()
-                    .take(64 * 1024)
-                    .collect(),
-                    log_handle: None,
-                    revision: None,
-                })
-                .map_err(|err| ToolError::Io(err.to_string()));
+                    .map_err(|err| ToolError::Io(err.to_string()))
+            });
         }
-        let out = sandbox
-            .output(
-                &ctx.root,
-                "git",
-                [
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "core.fsmonitor=false",
-                ]
-                .into_iter()
-                .chain(args.iter().copied()),
-            )
+        let args: Vec<_> = [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect();
+        let sandbox = sandbox
+            .prepare_command("git", &args)
             .map_err(ToolError::Workspace)?;
+        let out = capture_tool(checkpoint, &ctx.root, self.name(), || {
+            sandbox
+                .output(&ctx.root, "git", args)
+                .map_err(ToolError::Workspace)
+        })?;
         Ok(ToolResult {
             output: format!(
                 "{}{}",
@@ -775,6 +840,7 @@ impl Builtin {
         touched: Option<&mut std::collections::BTreeSet<PathBuf>>,
         sandbox: &Sandbox,
         formatter: Option<&crate::formatters::Formatter<'_>>,
+        checkpoint: Option<DeferredCheckpoint<'_>>,
         redirect_policy: Option<&crate::web_fetch::RedirectPolicy<'_>>,
         call_id: &str,
         registry: &ToolRegistry,
@@ -1106,16 +1172,25 @@ impl Builtin {
                     .map(|formatter| formatter.format(path, &edited))
                     .unwrap_or_default();
                 let edited = formatted.unwrap_or(edited);
-                let delta = ctx
-                    .workspace
-                    .edit_from(
-                        &ctx.card_id,
-                        path,
-                        &ctx.owner,
-                        &edited,
-                        Some(&crate::types::revision_of(current.as_bytes())),
-                    )
-                    .map_err(|e: AttributionError| ToolError::Workspace(e.to_string()))?;
+                if let Some(reason) = run
+                    .and_then(|run| run.cancellation)
+                    .and_then(|token| token.reason())
+                {
+                    return Err(ToolError::Interrupted(reason));
+                }
+                // Formatting uses a private copy. Snapshot only after it has
+                // finished, and keep the original revision guard on the write.
+                let delta = capture_tool(checkpoint, &ctx.root, self.name(), || {
+                    ctx.workspace
+                        .edit_from(
+                            &ctx.card_id,
+                            path,
+                            &ctx.owner,
+                            &edited,
+                            Some(&crate::types::revision_of(current.as_bytes())),
+                        )
+                        .map_err(|e: AttributionError| ToolError::Workspace(e.to_string()))
+                })?;
                 if let Some(paths) = touched {
                     paths.insert(ctx.root.join(path));
                 }
@@ -1158,7 +1233,49 @@ impl Builtin {
                     revision: Some(delta.result_revision),
                 })
             }
-            Self::Shell => {
+            Self::ResourceAcquire
+            | Self::ResourceWait
+            | Self::ResourceRelease
+            | Self::ResourceStatus => {
+                let scope = sandbox.resources.as_ref().ok_or_else(|| {
+                    ToolError::Workspace("Resource guard is not available.".into())
+                })?;
+                let raw = match self {
+                    Self::ResourceAcquire => {
+                        let request = crate::resource_guard::Request::parse(args)?;
+                        scope
+                            .acquire(
+                                &request.resource,
+                                request.exclusive,
+                                request.max_hold_seconds,
+                            )
+                            .map(|v| json!(v))
+                    }
+                    Self::ResourceWait => scope
+                        .wait_ticket(Self::arg_str(args, "ticket")?)
+                        .map(|v| json!(v)),
+                    Self::ResourceRelease => scope
+                        .release(Self::arg_str(args, "ticket")?)
+                        .map(|v| json!(v)),
+                    Self::ResourceStatus => scope.status().map(|v| json!(v)),
+                    _ => unreachable!(),
+                }
+                .map_err(|err| {
+                    match run
+                        .and_then(|run| run.cancellation)
+                        .and_then(|token| token.reason())
+                    {
+                        Some(reason) if reason == err => ToolError::Interrupted(reason),
+                        _ => ToolError::Workspace(err),
+                    }
+                })?;
+                Ok(ToolResult {
+                    output: raw.to_string(),
+                    log_handle: None,
+                    revision: None,
+                })
+            }
+            Self::Shell | Self::ResourceRun => {
                 let command = Self::arg_str(args, "command")?;
                 let allow: Vec<String> = args
                     .get("allowed")
@@ -1396,8 +1513,13 @@ impl Builtin {
                     revision: None,
                 })
             }
-            Self::GitStatus => Self::git(sandbox, ctx, &["status", "--porcelain"]),
-            Self::GitDiff => Self::git(sandbox, ctx, &["diff", "--no-ext-diff", "--no-textconv"]),
+            Self::GitStatus => self.git(sandbox, ctx, &["status", "--porcelain"], checkpoint),
+            Self::GitDiff => self.git(
+                sandbox,
+                ctx,
+                &["diff", "--no-ext-diff", "--no-textconv"],
+                checkpoint,
+            ),
             Self::WebFetch => {
                 let allowlist = &sandbox.settings.sandbox.browser_allowlist;
                 let destinations = match run {
@@ -1789,7 +1911,7 @@ impl Builtin {
             Self::SkillView => call_skill_view(args, ctx),
             Self::Schedule => call_schedule(args, ctx),
             Self::Mcp => call_mcp(args, ctx, sandbox),
-            Self::Ast => call_ast(args, ctx, sandbox),
+            Self::Ast => call_ast(args, ctx, sandbox, checkpoint),
             Self::WebSearch => call_web_search(args, ctx, run.and_then(|run| run.cancellation)),
             Self::PluginSettings => call_plugin_settings(args, ctx),
             Self::ProviderModelsList => call_provider_models_list(args, ctx),
@@ -3082,18 +3204,22 @@ fn run_ast(
     sandbox: &Sandbox,
     root: &Path,
     args: Vec<&str>,
+    checkpoint: Option<DeferredCheckpoint<'_>>,
 ) -> Result<crate::sandbox::WorkerOutput, ToolError> {
     // Check the worker's PATH, not the controller's. Pass all patterns and
     // paths as arguments; none become part of the script.
-    let worker = sandbox
-        .output(
-            root,
-            "/bin/sh",
-            ["-c", "exec ast-grep \"$@\"", "entropy-ast"]
-                .into_iter()
-                .chain(args),
-        )
+    let args: Vec<_> = ["-c", "exec ast-grep \"$@\"", "entropy-ast"]
+        .into_iter()
+        .chain(args)
+        .collect();
+    let sandbox = sandbox
+        .prepare_command("/bin/sh", &args)
         .map_err(ToolError::Workspace)?;
+    let worker = capture_tool(checkpoint, root, "ast", || {
+        sandbox
+            .output(root, "/bin/sh", args)
+            .map_err(ToolError::Workspace)
+    })?;
     if worker.output.status.code() == Some(127) {
         return Err(ToolError::Workspace(format!(
             "{}ast-grep is not installed or cannot be started in the worker",
@@ -3106,7 +3232,12 @@ fn run_ast(
 /// Structural code search and rewrite via ast-grep. Search is read-only;
 /// rewrite is two-phase (preview with a token, then apply) so a stale file
 /// cannot be rewritten blindly.
-fn call_ast(args: &Value, ctx: &ToolContext, sandbox: &Sandbox) -> Result<ToolResult, ToolError> {
+fn call_ast(
+    args: &Value,
+    ctx: &ToolContext,
+    sandbox: &Sandbox,
+    checkpoint: Option<DeferredCheckpoint<'_>>,
+) -> Result<ToolResult, ToolError> {
     let action = string_arg(args, "action")?;
     let pattern = string_arg(args, "pattern")?;
     if pattern.trim().is_empty() {
@@ -3146,7 +3277,7 @@ fn call_ast(args: &Value, ctx: &ToolContext, sandbox: &Sandbox) -> Result<ToolRe
                 command.extend(["--globs", glob]);
             }
             command.extend(paths.iter().map(String::as_str));
-            let worker = run_ast(sandbox, &ctx.root, command)?;
+            let worker = run_ast(sandbox, &ctx.root, command, None)?;
             let notice = worker.notice();
             let out = worker.output;
             if !out.status.success() {
@@ -3197,7 +3328,7 @@ fn call_ast(args: &Value, ctx: &ToolContext, sandbox: &Sandbox) -> Result<ToolRe
                 command.push("-U");
             }
             command.extend(paths.iter().map(String::as_str));
-            let worker = run_ast(sandbox, &ctx.root, command)?;
+            let worker = run_ast(sandbox, &ctx.root, command, checkpoint)?;
             let notice = worker.notice();
             let out = worker.output;
             if !out.status.success() && out.stdout.is_empty() {
@@ -3452,6 +3583,51 @@ impl ToolRegistry {
         call_id: &str,
         model_preview: Option<&mut Option<String>>,
     ) -> Result<ToolResult, ToolError> {
+        // The undo snapshot is deferred in the run, so the call keeps its
+        // other arguments (grep's model_preview is independent of it).
+        let checkpoint = run.and_then(|run| run.resource_checkpoint);
+        self.call_deferred(
+            name,
+            args,
+            ctx,
+            egress,
+            run,
+            touched,
+            redirect_policy,
+            call_id,
+            model_preview,
+            checkpoint,
+        )
+    }
+
+    /// A caller without a run (a custom command) defers its own undo snapshot.
+    pub(crate) fn call_with_checkpoint(
+        &self,
+        name: &str,
+        args: &Value,
+        ctx: &ToolContext<'_>,
+        egress: &ToolEgress,
+        call_id: &str,
+        checkpoint: Option<DeferredCheckpoint<'_>>,
+    ) -> Result<ToolResult, ToolError> {
+        self.call_deferred(
+            name, args, ctx, egress, None, None, None, call_id, None, checkpoint,
+        )
+    }
+
+    fn call_deferred(
+        &self,
+        name: &str,
+        args: &Value,
+        ctx: &ToolContext,
+        egress: &ToolEgress,
+        run: Option<&ToolRun<'_>>,
+        touched: Option<&mut std::collections::BTreeSet<PathBuf>>,
+        redirect_policy: Option<&crate::web_fetch::RedirectPolicy<'_>>,
+        call_id: &str,
+        model_preview: Option<&mut Option<String>>,
+        checkpoint: Option<DeferredCheckpoint<'_>>,
+    ) -> Result<ToolResult, ToolError> {
         use crate::tool_call_policy as policy;
         policy::registry_gate(name, args, ctx, run)?;
         if crate::editor_chat::TOOLS.contains(&name) {
@@ -3527,6 +3703,9 @@ impl ToolRegistry {
             return crate::delegation::call(ctx, run, args);
         }
         policy::check_assignment(run, name, args, builtin.may_write_workspace(args), false)?;
+        if builtin == Builtin::ResourceRun {
+            policy::check_assignment(run, "managed_shell", args, true, false)?;
+        }
         if let Builtin::BoardWrite(tool) = builtin {
             return crate::board_tools::call(tool, args, ctx, run, call_id);
         }
@@ -3557,6 +3736,56 @@ impl ToolRegistry {
             settings.sandbox.mode = crate::sandbox::Mode::Required;
             settings.sandbox.network = crate::sandbox::Network::None;
         }
+        let resources = if let Some(run) = run {
+            let controller = run.interaction.controller;
+            let session = run.interaction.session_id;
+            let owner = run
+                .worker_run_id
+                .or(session)
+                .unwrap_or_else(|| ctx.resource_owner());
+            let mut resources = crate::resource_guard::Scope::new(
+                controller.resources.clone(),
+                owner,
+                session,
+                run.interaction.card_id,
+            )
+            .cancellation(run.cancellation);
+            if run.worker_run_id.is_some() {
+                resources = resources.worker(controller.lifecycle.clone());
+            }
+            if run.interaction.card_id.is_some() {
+                resources = resources.card_board(controller.board.clone());
+            }
+            let (display, effect) = run.resource_call.unwrap_or((call_id, call_id));
+            if let Some(sender) = run.resource_progress {
+                resources = resources.progress(name, sender);
+            }
+            Some(resources.call(display, (!effect.is_empty()).then_some(effect)))
+        } else {
+            ctx.services.resources.as_ref().map(|store| {
+                crate::resource_guard::Scope::new(
+                    store.clone(),
+                    ctx.resource_owner(),
+                    checkpoint.and_then(|(scope, _)| scope.session),
+                    checkpoint.and_then(|(scope, _)| scope.card.map(|(card, _)| card)),
+                )
+                .call(call_id, (!call_id.is_empty()).then_some(call_id))
+            })
+        };
+        let resources = if builtin == Builtin::ResourceRun {
+            let request = crate::resource_guard::Request::parse(args)?;
+            Some(
+                resources
+                    .ok_or_else(|| ToolError::Workspace("Resource guard is not available.".into()))?
+                    .explicit(
+                        &request.resource,
+                        request.exclusive,
+                        request.max_hold_seconds,
+                    ),
+            )
+        } else {
+            resources
+        };
         let sandbox = Sandbox {
             settings,
             read_only: plan_read_only,
@@ -3564,150 +3793,212 @@ impl ToolRegistry {
             state_dir: run
                 .map(|run| run.interaction.controller.dir.clone())
                 .or_else(|| ctx.services.state_dir.clone()),
+            resources,
+            ..Default::default()
         };
-        if !ctx.services.platform.app_private()
-            && sandbox.holds_profile_state()
-            && matches!(
-                builtin,
-                Builtin::Read
-                    | Builtin::Glob
-                    | Builtin::Grep
-                    | Builtin::Edit
-                    | Builtin::Symbol
-                    | Builtin::RepoMap
-            )
-        {
-            sandbox
-                .assert_root(&ctx.root)
-                .map_err(ToolError::Workspace)?;
-        }
-        let attachment_session = ctx
-            .services
-            .attachment_scope
-            .as_ref()
-            .map(|(_, id)| id.as_str());
-        let formatter = fmt
-            .as_ref()
-            .filter(|_| {
-                ctx.services.platform.shell_family() == crate::platform::ShellFamily::Managed
-            })
-            .map(|(settings, notices)| crate::formatters::Formatter {
-                settings,
-                sandbox: &sandbox,
-                root: &ctx.root,
-                notices,
-                session: run
-                    .and_then(|run| run.interaction.session_id)
-                    .or(attachment_session)
-                    .unwrap_or(&ctx.card_id),
-            });
-        let shell = builtin == Builtin::Shell;
-        let deltas_before =
-            (shell && formatter.is_some()).then(|| ctx.workspace.deltas_for(&ctx.card_id).len());
-        let snapshot = formatter
-            .as_ref()
-            .filter(|_| {
-                !shell
-                    && builtin != Builtin::Edit
-                    && builtin != Builtin::SkillManage
-                    && builtin.may_write_workspace(args)
-            })
-            .map(|formatter| formatter.snapshot());
-        let mut outcome = builtin.call(
-            args,
-            ctx,
-            run,
-            touched,
-            &sandbox,
-            formatter.as_ref(),
-            redirect_policy,
-            call_id,
-            self,
-            model_preview,
-        );
-        if let Some(formatter) = formatter.as_ref() {
-            let mut notices = Vec::new();
-            let mut revision = None;
-            if let Some(before) = deltas_before {
-                for delta in ctx
-                    .workspace
-                    .deltas_for(&ctx.card_id)
-                    .into_iter()
-                    .skip(before)
+        let sandbox = if checkpoint.is_some() {
+            let command = match builtin {
+                Builtin::Shell | Builtin::ResourceRun => Some(Builtin::arg_str(args, "command")?),
+                Builtin::Tests => {
+                    Some(Builtin::arg_str(args, "command").unwrap_or("cargo test --quiet"))
+                }
+                Builtin::Diagnostics
+                    if args["path"].as_str().is_none_or(|p| p.trim().is_empty()) =>
                 {
-                    let path = &delta.path;
-                    let (formatted, notice) = formatter.format(path, &delta.after);
-                    if let Some(formatted) = formatted {
-                        match ctx.workspace.amend_format(&delta, &formatted) {
-                            Ok(result) => {
-                                notices.extend(notice);
-                                revision = Some(result);
-                                let _ = ctx.workspace.rebase(path, &ctx.owner);
+                    Some("cargo check --quiet")
+                }
+                _ => None,
+            };
+            if let Some(command) = command {
+                sandbox
+                    .prepare_command("sh", &["-c", command])
+                    .map_err(|err| {
+                        match run
+                            .and_then(|r| r.cancellation)
+                            .and_then(|token| token.reason())
+                        {
+                            Some(reason) if reason == err => ToolError::Interrupted(reason),
+                            _ => ToolError::Workspace(err),
+                        }
+                    })?
+            } else {
+                sandbox
+            }
+        } else {
+            sandbox
+        };
+        let checkpoints_own_writes = (builtin == Builtin::Edit
+            && !ctx.services.platform.app_private())
+            || matches!(
+                builtin,
+                Builtin::Ast | Builtin::GitStatus | Builtin::GitDiff
+            );
+        let execute = move || {
+            if !ctx.services.platform.app_private()
+                && sandbox.holds_profile_state()
+                && matches!(
+                    builtin,
+                    Builtin::Read
+                        | Builtin::Glob
+                        | Builtin::Grep
+                        | Builtin::Edit
+                        | Builtin::Symbol
+                        | Builtin::RepoMap
+                )
+            {
+                sandbox
+                    .assert_root(&ctx.root)
+                    .map_err(ToolError::Workspace)?;
+            }
+            let attachment_session = ctx
+                .services
+                .attachment_scope
+                .as_ref()
+                .map(|(_, id)| id.as_str());
+            let formatter = fmt
+                .as_ref()
+                .filter(|_| {
+                    ctx.services.platform.shell_family() == crate::platform::ShellFamily::Managed
+                })
+                .map(|(settings, notices)| crate::formatters::Formatter {
+                    settings,
+                    sandbox: &sandbox,
+                    root: &ctx.root,
+                    notices,
+                    session: run
+                        .and_then(|run| run.interaction.session_id)
+                        .or(attachment_session)
+                        .unwrap_or(&ctx.card_id),
+                });
+            let shell = matches!(builtin, Builtin::Shell | Builtin::ResourceRun);
+            let deltas_before = (shell && formatter.is_some())
+                .then(|| ctx.workspace.deltas_for(&ctx.card_id).len());
+            let snapshot = formatter
+                .as_ref()
+                .filter(|_| {
+                    !shell
+                        && builtin != Builtin::Edit
+                        && builtin != Builtin::SkillManage
+                        && builtin.may_write_workspace(args)
+                })
+                .map(|formatter| formatter.snapshot());
+            let mut outcome = capture_tool(
+                checkpoint.filter(|_| !checkpoints_own_writes),
+                &ctx.root,
+                name,
+                || {
+                    builtin.call(
+                        args,
+                        ctx,
+                        run,
+                        touched,
+                        &sandbox,
+                        formatter.as_ref(),
+                        checkpoint.filter(|_| checkpoints_own_writes),
+                        redirect_policy,
+                        call_id,
+                        self,
+                        model_preview,
+                    )
+                },
+            );
+            if let Some(formatter) = formatter.as_ref() {
+                let mut notices = Vec::new();
+                let mut revision = None;
+                if let Some(before) = deltas_before {
+                    for delta in ctx
+                        .workspace
+                        .deltas_for(&ctx.card_id)
+                        .into_iter()
+                        .skip(before)
+                    {
+                        let path = &delta.path;
+                        let (formatted, notice) = formatter.format(path, &delta.after);
+                        if let Some(formatted) = formatted {
+                            match capture_tool(checkpoint, &ctx.root, name, || {
+                                ctx.workspace
+                                    .amend_format(&delta, &formatted)
+                                    .map_err(|err| ToolError::Workspace(err.to_string()))
+                            }) {
+                                Ok(result) => {
+                                    notices.extend(notice);
+                                    revision = Some(result);
+                                    let _ = ctx.workspace.rebase(path, &ctx.owner);
+                                }
+                                Err(err) => {
+                                    notices.push(format!("formatter failed: {path}: {err}"))
+                                }
                             }
-                            Err(err) => notices.push(format!("formatter failed: {path}: {err}")),
+                        } else {
+                            notices.extend(notice);
                         }
-                    } else {
-                        notices.extend(notice);
                     }
                 }
-            }
-            if let Some(before) = snapshot {
-                let mut files: Vec<_> = formatter
-                    .snapshot()
-                    .into_iter()
-                    .filter(|(path, revision)| before.get(path) != Some(revision))
-                    .collect();
-                files.sort_unstable();
-                for (path, expected) in files {
-                    if ctx.workspace.is_protected(&path) {
-                        continue;
-                    }
-                    let Ok(file) = workspace_path(&ctx.root, &path) else {
-                        continue;
-                    };
-                    let Ok(source) = std::fs::read_to_string(file) else {
-                        continue;
-                    };
-                    if crate::types::revision_of(source.as_bytes()) != expected {
-                        continue;
-                    }
-                    let (formatted, notice) = formatter.format(&path, &source);
-                    if let Some(formatted) = formatted {
-                        match ctx.workspace.record_worker_edit(
-                            &ctx.card_id,
-                            &path,
-                            &ctx.owner,
-                            &formatted,
-                            &expected,
-                            before.get(&path),
-                        ) {
-                            Ok(delta) => {
-                                notices.extend(notice);
-                                revision = Some(delta.result_revision);
-                                let _ = ctx.workspace.rebase(&path, &ctx.owner);
+                if let Some(before) = snapshot {
+                    let mut files: Vec<_> = formatter
+                        .snapshot()
+                        .into_iter()
+                        .filter(|(path, revision)| before.get(path) != Some(revision))
+                        .collect();
+                    files.sort_unstable();
+                    for (path, expected) in files {
+                        if ctx.workspace.is_protected(&path) {
+                            continue;
+                        }
+                        let Ok(file) = workspace_path(&ctx.root, &path) else {
+                            continue;
+                        };
+                        let Ok(source) = std::fs::read_to_string(file) else {
+                            continue;
+                        };
+                        if crate::types::revision_of(source.as_bytes()) != expected {
+                            continue;
+                        }
+                        let (formatted, notice) = formatter.format(&path, &source);
+                        if let Some(formatted) = formatted {
+                            match capture_tool(checkpoint, &ctx.root, name, || {
+                                ctx.workspace
+                                    .record_worker_edit(
+                                        &ctx.card_id,
+                                        &path,
+                                        &ctx.owner,
+                                        &formatted,
+                                        &expected,
+                                        before.get(&path),
+                                    )
+                                    .map_err(|err| ToolError::Workspace(err.to_string()))
+                            }) {
+                                Ok(delta) => {
+                                    notices.extend(notice);
+                                    revision = Some(delta.result_revision);
+                                    let _ = ctx.workspace.rebase(&path, &ctx.owner);
+                                }
+                                Err(err) => {
+                                    notices.push(format!("formatter failed: {path}: {err}"))
+                                }
                             }
-                            Err(err) => notices.push(format!("formatter failed: {path}: {err}")),
+                        } else {
+                            notices.extend(notice);
                         }
-                    } else {
-                        notices.extend(notice);
+                    }
+                }
+                if !notices.is_empty() {
+                    let report = notices.join("\n");
+                    match &mut outcome {
+                        Ok(result) => {
+                            result.output.push('\n');
+                            result.output.push_str(&report);
+                            if revision.is_some() {
+                                result.revision = revision;
+                            }
+                        }
+                        Err(err) => *err = ToolError::Workspace(format!("{err}\n{report}")),
                     }
                 }
             }
-            if !notices.is_empty() {
-                let report = notices.join("\n");
-                match &mut outcome {
-                    Ok(result) => {
-                        result.output.push('\n');
-                        result.output.push_str(&report);
-                        if revision.is_some() {
-                            result.revision = revision;
-                        }
-                    }
-                    Err(err) => *err = ToolError::Workspace(format!("{err}\n{report}")),
-                }
-            }
-        }
-        outcome
+            outcome
+        };
+        execute()
     }
 }
 
@@ -3715,6 +4006,9 @@ impl ToolRegistry {
 /// bounded inputs, and expected output. Schemas are additive metadata; the
 /// dispatcher still validates the arguments it reads.
 pub fn schema(name: &str) -> Option<Value> {
+    if let Some(schema) = crate::resource_guard::schema(name) {
+        return Some(schema);
+    }
     if crate::working_context::is_tool(name) {
         return crate::working_context::schema(name);
     }

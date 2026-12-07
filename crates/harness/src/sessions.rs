@@ -151,6 +151,7 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     [in_memory open_in_memory;
     field child_cards: std::sync::OnceLock<Mutex<crate::delegation::ChildTranscripts>>;
     field event_log: Option<Arc<EventLog>>;
+    field resources: Option<Arc<crate::resource_guard::Store>>;
     field event_order: Mutex<()>;]
     @storage [
         fn switch_profile(&self, id: &str, agent: &str, profile: &str) -> Result<(), SessionError>;
@@ -198,6 +199,11 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
 }
 
 impl SessionRegistry {
+    pub(crate) fn with_resources(mut self, store: Arc<crate::resource_guard::Store>) -> Self {
+        self.resources = Some(store);
+        self
+    }
+
     pub(crate) fn with_event_log(mut self, log: Arc<EventLog>) -> Self {
         if log.enabled() {
             self.event_log = Some(log);
@@ -274,6 +280,27 @@ impl SessionRegistry {
         }
         let _order = self.event_guard();
         self.storage.stop_with_injection(id, project, injection)?;
+        if let Some(store) = &self.resources {
+            if let Ok(Some(session)) = self.get(id) {
+                let mut ids = vec![id.to_owned()];
+                // The store marks the running family stopped atomically.
+                let rows = self.list(Some(&session.project))?;
+                let mut index = 0;
+                while index < ids.len() {
+                    let parent = ids[index].clone();
+                    ids.extend(
+                        rows.iter()
+                            .filter(|child| {
+                                child.status == SessionStatus::Stopped
+                                    && child.parent_id.as_deref() == Some(&parent)
+                            })
+                            .map(|child| child.id.clone()),
+                    );
+                    index += 1;
+                }
+                store.stop_sessions(&ids).map_err(SessionError::Io)?;
+            }
+        }
         self.record_terminal(id);
         Ok(())
     }
@@ -380,7 +407,9 @@ impl SessionRegistry {
         if is_auto_review_id(id) {
             return;
         }
-        let Some(log) = &self.event_log else { return };
+        if self.event_log.is_none() && self.resources.is_none() {
+            return;
+        }
         let Ok(Some(session)) = self.get(id) else {
             return;
         };
@@ -388,6 +417,12 @@ impl SessionRegistry {
             session.status,
             SessionStatus::Running | SessionStatus::Waiting
         ) {
+            if let Some(store) = &self.resources {
+                if let Err(err) = store.end_session(id) {
+                    eprintln!("{err}");
+                }
+            }
+            let Some(log) = &self.event_log else { return };
             let kind = if session.card_id.is_some() {
                 "card_run.ended"
             } else {
