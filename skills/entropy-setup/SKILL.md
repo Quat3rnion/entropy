@@ -7,6 +7,8 @@ description: "Use for Entropy installation, release or source selection, desktop
 
 Use this skill to guide installation and first use. Read version-matched documentation before you recommend commands.
 
+Prefer Entropy tools for controller work: native tools first, then trusted MCP tools. Use the HTTP API only as a fallback for outside clients without tools.
+
 ## Sources
 
 Open `INSTALL.md` at the installed release tag. Use `docs/install.md` from that tag for source installs and advanced Linux setup. For a source install, use the same checkout. Do not assume `main` matches the installed version.

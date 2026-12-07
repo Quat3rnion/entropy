@@ -42,6 +42,10 @@ the Entropy version you are working on.
 | [`entropy-develop`](../skills/entropy-develop/SKILL.md) | Change Entropy source, API contracts, or the panel. |
 | [`entropy-extensions`](../skills/entropy-extensions/SKILL.md) | Develop plugins, write skills, or integrate MCP servers. |
 
+These skills prefer Entropy tools for controller work: native tools first,
+then trusted MCP tools. The HTTP API is the fallback for outside clients
+that have no tools.
+
 An external coding agent can read the relevant `SKILL.md` directly, or load
 its directory through the agent's skill loader. Entropy does not load these
 files automatically. To use them in Entropy, sign in as an Operator or higher

@@ -7,6 +7,8 @@ description: "Use when writing Entropy skills, integrating MCP servers, or build
 
 Use this workflow for extension work. Read current source and release metadata first. Shipped features can differ from `docs/plan.md` and upstream material.
 
+For controller work, prefer Entropy tools: native tools first, then trusted MCP tools. Use the HTTP API only as a fallback for outside clients without tools.
+
 ## 1. Select the extension type
 
 Read `docs/skills-and-mcp.md` first. Keep skills, MCP servers, and plugins separate.

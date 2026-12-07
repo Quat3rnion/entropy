@@ -7,6 +7,8 @@ description: "Use for Entropy controller health checks, release verification, up
 
 Use this skill for controller operations. Read version-matched docs before you recommend or perform a change.
 
+Prefer Entropy tools for controller work: native tools first, then trusted MCP tools. Use the HTTP API only as a fallback for outside clients without tools.
+
 ## Sources
 
 Open `INSTALL.md` at the installed or target release tag. Use `docs/install.md` from that tag for source installs, storage details, backup, and restore. For a source install, use the same checkout. Do not assume `main` matches the installed version.

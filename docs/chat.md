@@ -67,10 +67,12 @@ their subagents, recipe steps and scheduled prompts, not to chat.
 
 ## Edit or delete an agent
 
-In recorded General Chat, ask the orchestrator to edit or delete a named
-agent. A project agent in a recorded run can also propose a change in its
-own project if its tool policy explicitly allows `agent_edit` or
-`agent_delete`. A default Allow policy is not enough for a project agent.
+General Chat shows `agent_edit` and `agent_delete` to the orchestrator by
+default; every proposal still needs its exact approval. Ask the orchestrator
+to edit or delete a named agent. A specialist profile or a project agent in a
+recorded run can propose a change in its own project only if its tool policy
+explicitly allows `agent_edit` or `agent_delete`; a default Allow policy is
+not enough there.
 
 Sign in as an Operator, Admin, or Owner. Review the exact before and after
 values in Chat, the card run, or **Control Center → Permissions**. Approval
@@ -84,6 +86,22 @@ Ask the agent to list providers and models before you choose a model.
 `provider_models_list` reads all configured provider names and IDs, their
 enabled status, and their saved models. It does not show credentials or
 endpoints, refresh the list, or verify that a model can answer.
+
+## Inspect Entropy itself
+
+Chat agents answer questions about Entropy's own state with read-only tools:
+`agents_list`, `agent_show`, `tool_catalog`, `settings_show`, `profiles_list`,
+`profile_show`, `permissions_show`, `usage_show`, `recipes_list`,
+`providers_list`, `provider_test`, `card_transcript_read` and `memory_search`.
+They report recorded state and never return secret values; `provider_test` is
+the one network call and reuses the controller's provider probe.
+
+The chat prompt carries a built-in guide that maps Entropy concepts to these
+tools and states the rule: Entropy's own state and configuration changes
+through these tools, not through the source tree, the HTTP API or
+entropy-cli. A task no tool covers is reported and stopped. Card workers get a
+shorter form of the same rule. The guide is added by the controller, so it
+also applies when a saved orchestrator definition overrides the repo prompt.
 
 ## Custom slash commands
 

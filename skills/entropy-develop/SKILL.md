@@ -7,6 +7,8 @@ description: "Use when changing Entropy core Rust services, CLI, Svelte panel, T
 
 Use this workflow for core source changes. Use `entropy-extensions` for skill, MCP, or plugin work.
 
+For controller work, prefer Entropy tools: native tools first, then trusted MCP tools. Use the HTTP API only as a fallback for outside clients without tools.
+
 ## 1. Confirm scope
 
 - Read `AGENTS.md` and applicable nested instructions. Read current release metadata and affected source. Treat `docs/plan.md` as a plan, not proof that a feature shipped.

@@ -7,6 +7,8 @@ description: "Use when you need to plan, schedule, delegate, run, verify, review
 
 Use this skill for authorized Entropy work. The card is the work record.
 
+Prefer Entropy tools for controller work: native tools first, then trusted MCP tools. Use the HTTP API only as a fallback for outside clients without tools.
+
 ## Before you act
 
 1. Confirm the installed controller version with its operator or install record. Use the matching source tag. `GET /api/health` does not identify the binary version.

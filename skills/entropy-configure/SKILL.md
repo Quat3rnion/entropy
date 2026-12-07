@@ -5,6 +5,8 @@ description: "Use when you need to configure Entropy agents, profiles, providers
 
 # Entropy configuration
 
+Prefer Entropy tools for controller work: native tools first, then trusted MCP tools. Use the HTTP API only as a fallback for outside clients without tools.
+
 ## Before you change settings
 
 1. Confirm the controller version from the operator or install record. Use the matching tag or checkout.
