@@ -217,6 +217,30 @@ fn settings_show_is_read_only() {
 }
 
 #[test]
+fn settings_show_reports_the_run_budget_fields() {
+    let (controller, project) = fixture("state-settings-budget");
+    let ctx = context(&controller, &project, "orchestrator");
+    // Auto-dispatch and the turn limit are always present; unset minute
+    // and cost limits read as null instead of vanishing.
+    let out = parsed(state_tools::settings_show(&json!({}), &ctx).unwrap());
+    assert!(out["settings"]["auto_dispatch"].is_boolean());
+    assert!(out["settings"]["max_turns"].is_number());
+    assert!(out["settings"]["max_minutes"].is_null());
+    assert!(out["settings"]["max_cost_usd"].is_null());
+    // A saved limit is reported as saved.
+    let mut settings = controller.board.project_settings(&project).unwrap();
+    settings.max_minutes = Some(30);
+    settings.max_cost_usd = Some(2.5);
+    controller
+        .board
+        .set_project_settings(&project, &settings)
+        .unwrap();
+    let out = parsed(state_tools::settings_show(&json!({}), &ctx).unwrap());
+    assert_eq!(out["settings"]["max_minutes"], 30);
+    assert_eq!(out["settings"]["max_cost_usd"], 2.5);
+}
+
+#[test]
 fn profiles_list_and_show_never_return_secret_values() {
     let (controller, project) = fixture("state-profiles");
     let ctx = context(&controller, &project, "orchestrator");

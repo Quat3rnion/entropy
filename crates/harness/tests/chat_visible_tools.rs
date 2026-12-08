@@ -303,8 +303,8 @@ fn chat_prompt_contains_the_entropy_guide() {
     ] {
         assert!(prompt.contains(tool), "guide does not map {tool}");
     }
-    // The guide appears exactly once: the built-in prompt carries it and the
-    // controller does not duplicate it.
+    // The guide appears exactly once: the controller injects it, and a
+    // prompt that already carries the heading is not given a second copy.
     assert_eq!(prompt.matches("## Entropy map").count(), 1);
 }
 

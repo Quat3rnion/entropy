@@ -321,7 +321,17 @@ pub fn settings_show(args: &Value, ctx: &ToolContext<'_>) -> Result<ToolResult, 
     let settings = board
         .project_settings(project_id)
         .map_err(|err| ToolError::Workspace(err.to_string()))?;
-    ok(json!({"settings": settings}))
+    let mut value =
+        serde_json::to_value(&settings).map_err(|err| ToolError::Workspace(err.to_string()))?;
+    // The run-budget limits are recorded project state. Unset minute and
+    // cost limits serialize away, and an absent field would read as
+    // "unknown" rather than "no limit", so report them as null.
+    for field in ["max_minutes", "max_cost_usd"] {
+        if value.get(field).is_none() {
+            value[field] = Value::Null;
+        }
+    }
+    ok(json!({"settings": value}))
 }
 
 fn profile_row(profile: &crate::profiles::Profile) -> Value {
