@@ -9,13 +9,10 @@
   const role = $derived(need('PATCH', path));
   const reported = $derived(settings && Number.isInteger(settings.max_turns));
   let turns = $state(), minutes = $state(), cost = $state(), error = $state('');
-  $effect(() => {
-    ui.project;
-    turns = settings?.max_turns ?? undefined;
-    minutes = settings?.max_minutes ?? undefined;
-    cost = settings?.max_cost_usd ?? undefined;
-    error = '';
-  });
+  // Copy the saved values only when they change, like RepoMapSettings. A poll
+  // replaces ui.settings with an equal object and must not drop unsaved edits.
+  const savedTurns = $derived(settings?.max_turns), savedMinutes = $derived(settings?.max_minutes ?? undefined), savedCost = $derived(settings?.max_cost_usd ?? undefined);
+  $effect(() => { ui.project; savedTurns; savedMinutes; savedCost; turns = savedTurns; minutes = savedMinutes; cost = savedCost; error = ''; });
   // Blank means "not used". The controller also treats 0 as "not used".
   const blank = v => v === undefined || v === null || v === '';
   const badTurns = $derived(!Number.isInteger(turns) || turns < 1 || turns > 10000);
@@ -36,7 +33,7 @@
 </script>
 
 <section class="panel" aria-labelledby="run-budget-settings">
-  <header><div class="cluster"><h2 id="run-budget-settings">Run budget</h2><InfoNote topic="the run budget">A card run stops when it reaches the first limit you set. Model turns default to 200. Leave minutes or cost blank to not use them. A time limit also stops a long tool call or model wait. A cost limit uses the recorded spend of the run; a model without a price stops the run, because its cost is unknown. Chat has no limit. The spending limits are a separate control.</InfoNote></div></header>
+  <header><div class="cluster"><h2 id="run-budget-settings">Run budget</h2><InfoNote topic="the run budget">A card run stops when it reaches the first limit you set. Model turns default to 200. Leave minutes or cost blank to not use them. A time limit also stops a long tool call or model wait. A cost limit uses the recorded spend of the run; a model without a price stops the run, because its cost is unknown. The budget applies to card runs, their subagents, recipe steps and scheduled prompts. Chat has no limit. The spending limits are a separate control.</InfoNote></div></header>
   <div class="body">
     {#if !ui.project}<p class="hint">Open a project to set its run budget.</p>
     {:else if ui.settings === null && !ui.boardErrors.some(e => e.startsWith('settings:'))}<p class="hint" role="status">Loading project settings…</p>

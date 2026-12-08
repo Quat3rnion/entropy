@@ -8,8 +8,9 @@ async function openSettings(t, {role = 'admin', settings = {}} = {}) {
     required: true, env_forced: false, has_users: true, principal: {id: role, name: role, role},
   }));
   const state = {auto_triage: true, auto_review_profile: null, max_turns: 200, max_minutes: null, max_cost_usd: null, ...settings};
-  const writes = [];
+  const writes = [], reads = {count: 0};
   await fake.route(['GET /api/projects/{project}/settings', 'PATCH /api/projects/{project}/settings'], async r => {
+    if (r.request().method() === 'GET') reads.count++;
     if (r.request().method() === 'PATCH') {
       const body = r.request().postDataJSON();
       writes.push(body);
@@ -21,7 +22,7 @@ async function openSettings(t, {role = 'admin', settings = {}} = {}) {
   await t.page.getByRole('button', {name: 'Project workflow', exact: true}).click();
   const region = t.page.getByRole('region', {name: 'Run budget', exact: true});
   return {
-    region, writes,
+    region, writes, reads,
     turns: region.getByRole('spinbutton', {name: 'Model turns'}),
     minutes: region.getByRole('spinbutton', {name: 'Minutes'}),
     cost: region.getByRole('spinbutton', {name: 'Cost (USD)'}),
@@ -54,6 +55,20 @@ module.exports = suite('run-budget', [
     await save.click();
     await t.page.getByText(/Run budget saved\./).first().waitFor();
     assert.deepEqual(writes[1], {max_turns: 40, max_minutes: null, max_cost_usd: null});
+  }},
+  {name: 'run budget keeps unsaved edits when the board polls again', needs: ['project'], fn: async t => {
+    const {turns, minutes, reads} = await openSettings(t);
+    await turns.waitFor({timeout: 3000});
+    await turns.fill('77');
+    await minutes.fill('12');
+    const seen = reads.count;
+    await t.page.waitForFunction(() => true);
+    const deadline = Date.now() + 12000;
+    while (reads.count <= seen && Date.now() < deadline) await t.page.waitForTimeout(250);
+    assert.ok(reads.count > seen, 'the board did not poll the settings again');
+    await t.page.waitForTimeout(300);
+    assert.equal(await turns.inputValue(), '77');
+    assert.equal(await minutes.inputValue(), '12');
   }},
   ...['viewer', 'operator'].map(role => ({
     name: `run budget is read-only for ${role}`, needs: ['project'], fn: async t => {

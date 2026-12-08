@@ -102,6 +102,17 @@ have been reviewed (unless the operator asked for changes after the review),
 cards with a pending question, and cards at their retry limit
 (`auto_max_attempts` of the execution override, 3 by default, counted as
 consecutive failed runs). Blocked cards are not Ready, so it does not see them.
+The sweep starts Ready cards only. It does not move a Todo card to Ready (a manual
+tick still does). It skips a project that is offline or local-only and has no
+enabled local provider. An error on one card or one project is logged, shown
+once as a notification, and the pass continues with the next card or project.
+
+A card that you released (**Release**) or whose plan you approved with
+"Approve plan only" is on hold: the sweep skips it and the card shows "On hold:
+start it with Run". Run, Dispatch, a schedule start, a move to Ready or a
+resume ends the hold. The hold is the pair of card events `dispatch.hold` and
+`dispatch.hold_cleared`; the card API reports `auto_dispatch_hold`.
+
 A card that waits for a free checkout or model slot stays Ready; this is not
 a failure. Another card's unpublished edits in the shared checkout hold it
 until the operator publishes or reconciles them.
@@ -131,14 +142,23 @@ reaches, and the block reason names the limit and its value:
 
 The turn count covers the planner and editor phases of one run. The time limit
 uses the run's cancellation token, so it also ends a long tool call or model
-wait. The cost limit sums the priced spend that the usage ledger recorded for
-the attempt before each model request. A model call without a price has an
-unknown cost, and the controller does not count it as zero: a run with a cost
-limit stops and reports the unpriced calls. Subagents of a card run and recipe
-steps use the same budget.
+wait. The cost limit sums the priced spend that the usage ledger recorded for the
+attempt (read by the indexed attempt ID) before each model request. It counts
+completed model requests and completed capability calls (web search, image).
+A request that is still in flight, for example for a parallel subagent, or that
+failed with no usage, for example a retried 503, adds nothing and is not
+unpriced. A completed call whose model or capability has no price has an unknown
+cost, and the controller does not count it as zero: a run with a cost limit
+stops and names the model. Subagents of a card run share the turn count and the
+deadline of their parent run. Recipe steps use the same budget.
 
-Chat has no turn, time or cost limit and ends only through Stop. Subagents
-started from chat follow chat. Goals keep their own heartbeat limit. The
+Scheduled prompts are unattended runs, so they use the same budget. They get a
+cancellation token for the time limit, and the schedule sweep runs each prompt
+on its own thread, so a long prompt does not stall the card sweep, the forge
+waits or the pruning.
+
+Interactive chat has no turn, time or cost limit and ends only through Stop.
+Subagents started from chat follow chat. Goals keep their own heartbeat limit. The
 project spending limits (total and daily caps) are a separate control and
 apply as before.
 

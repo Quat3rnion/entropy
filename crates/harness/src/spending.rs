@@ -638,35 +638,84 @@ pub(crate) fn assess(
 pub(crate) use crate::card_run_lifecycle::permit;
 
 /// Stop a card run whose recorded spend has reached the project's per-run
-/// cost limit. The spend is the rows of this attempt, priced like Stats.
-/// A model call without a price has an unknown cost. It is not counted as
-/// zero: the limit cannot be checked, so the run stops and says why.
+/// cost limit. The spend is the rows of this attempt (its subagents share the
+/// attempt ID), priced like Stats, read through the indexed attempt ID.
+///
+/// - A completed model request or capability call counts at its price.
+/// - A row without a result (still in flight, for example for a parallel
+///   subagent, or failed with no usage, such as a retried 503) adds nothing
+///   known and is not "unpriced": its model has a price.
+/// - A completed row whose model or capability has no price is an unknown
+///   cost. It is not counted as zero: the limit cannot be checked, so the run
+///   stops and names the model.
 pub(crate) fn check_run_cost(spend: &RunSpend<'_>, limit: f64) -> Result<(), String> {
     let c = spend.controller;
-    let mut total = Spend::default();
-    for (row, cost) in priced_rows(c, spend.project, Utc::now())? {
-        if row.usage.attempt_id == spend.attempt && row.details.requests > 0 {
-            total.add(cost, row.details.requests);
+    let rows = c.usage.attempt_records(spend.attempt)?;
+    let overrides = c.pricing.overrides()?;
+    let providers: BTreeMap<_, _> = c
+        .providers
+        .list()
+        .map_err(error)?
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
+    let mut known = 0.0_f64;
+    let mut unpriced = BTreeSet::new();
+    let mut prices = BTreeMap::new();
+    for row in rows {
+        let provider_id = row.details.provider_id.clone().unwrap_or_default();
+        let model_id = row
+            .details
+            .model_id
+            .clone()
+            .unwrap_or_else(|| row.usage.model.clone());
+        let provider = providers.get(&provider_id);
+        let price = prices
+            .entry((provider_id.clone(), model_id.clone()))
+            .or_insert_with(|| {
+                c.pricing
+                    .lookup(&overrides, &provider_id, provider, &model_id)
+            });
+        let sample = &row.usage.sample;
+        let capability = is_capability_request(&row.usage.id);
+        let no_result = sample.cost.is_none()
+            && sample.input_tokens == 0
+            && sample.output_tokens == 0
+            && sample.cache_read_tokens == 0
+            && sample.cache_write_tokens == 0;
+        if (row.details.requests == 0 && !capability) || (no_result && row.details.errors > 0) {
+            // Unfinished or failed: no measured spend. Its price only
+            // matters if the model has none.
+            if price.price.is_none() && !capability {
+                unpriced.insert(model_id);
+            }
+            continue;
+        }
+        match crate::stats::spending_cost(&row, price, provider) {
+            Some(cost) => known = (known + cost).min(f64::MAX),
+            None => {
+                unpriced.insert(model_id);
+            }
         }
     }
     let reason = crate::run_budget::RunBudget::cost_reason(limit);
-    if total.unpriced_calls > 0 {
+    if !unpriced.is_empty() {
         return Err(format!(
-            "{reason}: {} model calls in this run have no price, so the cost cannot be checked. Add a price for the model or remove the cost limit.",
-            total.unpriced_calls
+            "{reason}: no price for {}, so the cost of this run cannot be checked. Add a price or remove the cost limit.",
+            unpriced.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
     let check = Check {
         key: String::new(),
         label: "Run cost limit",
         limit,
-        spend: total,
+        spend: Spend {
+            known_usd: known,
+            ..Default::default()
+        },
     };
     if check.reached(1.0) {
-        return Err(format!(
-            "{reason}: recorded spend is ${:.2}.",
-            total.known_usd
-        ));
+        return Err(format!("{reason}: recorded spend is ${known:.2}."));
     }
     Ok(())
 }
@@ -930,5 +979,211 @@ mod retry_tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].usage.recorded_at >= now);
         assert_eq!(rows[0].usage.sample.cost, None);
+    }
+}
+
+#[cfg(test)]
+mod run_cost_tests {
+    use super::*;
+    use crate::pricing::{PriceOverride, Rates};
+    use crate::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+
+    struct Fixture {
+        c: Controller,
+        project: String,
+        provider: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = Controller::scratch("run-cost");
+            let c = Controller::open_fixture(&dir, 1).unwrap();
+            let project = c.board.create_project("run cost").unwrap().id;
+            let provider = c
+                .providers
+                .create_with_protocol(
+                    "Priced",
+                    ProviderKind::Local,
+                    "priced-model",
+                    Some("http://127.0.0.1:9"),
+                    AuthSource::None,
+                    ProviderProtocol::OpenAI,
+                )
+                .unwrap()
+                .id;
+            c.pricing
+                .set_override(&PriceOverride {
+                    provider_id: provider.clone(),
+                    model_id: "priced-model".into(),
+                    rates: Rates {
+                        input: 1_000_000.0,
+                        ..Default::default()
+                    },
+                    free: false,
+                })
+                .unwrap();
+            Self {
+                c,
+                project,
+                provider,
+            }
+        }
+
+        fn spend(&self) -> RunSpend<'_> {
+            RunSpend {
+                controller: &self.c,
+                project: &self.project,
+                card: None,
+                session: "session-a",
+                attempt: "attempt-a",
+                agent: "agent",
+                call_budget: None,
+                details: UsageDetails {
+                    project_id: Some(self.project.clone()),
+                    requests: 1,
+                    errors: 1,
+                    ..Default::default()
+                },
+            }
+        }
+
+        fn row(&self, id: &str, model: &str, tokens: u64, finished: bool) {
+            let spend = self.spend();
+            self.c
+                .usage
+                .record_with_details(
+                    &UsageRecord {
+                        id: id.into(),
+                        session_id: "session-a".into(),
+                        attempt_id: "attempt-a".into(),
+                        agent: "agent".into(),
+                        model: format!("Priced:{model}"),
+                        sample: UsageSample::default(),
+                        recorded_at: Utc::now(),
+                    },
+                    &UsageDetails {
+                        provider_id: Some(self.provider.clone()),
+                        model_id: Some(model.into()),
+                        ..spend.details.clone()
+                    },
+                )
+                .unwrap();
+            if finished {
+                self.c
+                    .usage
+                    .finish_request(
+                        id,
+                        &UsageSample {
+                            input_tokens: tokens,
+                            output_tokens: 0,
+                            ..Default::default()
+                        },
+                        InferenceMeasurements {
+                            requests: 1,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn rows_that_are_still_in_flight_do_not_count_as_unpriced() {
+        let f = Fixture::new();
+        f.row("request-done", "priced-model", 2, true);
+        // Parallel subagents of the same attempt have requests in flight.
+        f.row("request-sibling-1", "priced-model", 0, false);
+        f.row("request-sibling-2", "priced-model", 0, false);
+        check_run_cost(&f.spend(), 5.0).unwrap();
+        let error = check_run_cost(&f.spend(), 2.0).unwrap_err();
+        assert!(
+            error.contains("stopped at $2.00 (project cost limit)"),
+            "{error}"
+        );
+        assert!(!error.contains("no price"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_request_on_a_priced_model_is_not_unpriced() {
+        let f = Fixture::new();
+        f.row("request-ok", "priced-model", 1, true);
+        // A transient failure: the row was finished with an error and no usage.
+        f.row("request-503", "priced-model", 0, false);
+        f.c.usage
+            .finish_request(
+                "request-503",
+                &UsageSample::default(),
+                InferenceMeasurements {
+                    requests: 1,
+                    errors: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        check_run_cost(&f.spend(), 5.0).unwrap();
+    }
+
+    #[test]
+    fn a_model_without_a_price_stops_the_run_and_is_named() {
+        let f = Fixture::new();
+        f.row("request-free-for-all", "unpriced-model", 3, true);
+        let error = check_run_cost(&f.spend(), 5.0).unwrap_err();
+        assert!(
+            error.contains("project cost limit") && error.contains("unpriced-model"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_completed_capability_call_counts_toward_the_limit() {
+        let f = Fixture::new();
+        f.c.pricing
+            .set_override(&PriceOverride {
+                provider_id: f.provider.clone(),
+                model_id: "capability:web_search".into(),
+                rates: Rates {
+                    per_call: Some(3.0),
+                    ..Default::default()
+                },
+                free: false,
+            })
+            .unwrap();
+        let spend = f.spend();
+        let id = format!("{CAPABILITY_REQUEST}one");
+        f.c.usage
+            .record_with_details(
+                &UsageRecord {
+                    id: id.clone(),
+                    session_id: "session-a".into(),
+                    attempt_id: "attempt-a".into(),
+                    agent: "agent".into(),
+                    model: "Priced:capability:web_search".into(),
+                    sample: UsageSample::default(),
+                    recorded_at: Utc::now(),
+                },
+                &UsageDetails {
+                    provider_id: Some(f.provider.clone()),
+                    model_id: Some("capability:web_search".into()),
+                    requests: 0,
+                    errors: 1,
+                    ..spend.details.clone()
+                },
+            )
+            .unwrap();
+        f.c.usage
+            .finish_request(
+                &id,
+                &UsageSample::default(),
+                InferenceMeasurements::default(),
+            )
+            .unwrap();
+        // One priced model row and one completed capability unit.
+        f.row("request-model", "priced-model", 1, true);
+        let rows = f.c.usage.attempt_records("attempt-a").unwrap();
+        assert_eq!(rows.len(), 2);
+        // The capability unit alone is $3, the model turn $1.
+        assert!(check_run_cost(&f.spend(), 4.0).is_err());
+        check_run_cost(&f.spend(), 4.5).unwrap();
     }
 }

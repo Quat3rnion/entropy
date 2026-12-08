@@ -58,6 +58,34 @@ impl From<crate::board::BoardError> for AdmissionRefusal {
     }
 }
 
+enum SweepStep {
+    Skip,
+    /// The project has no free slot.
+    Full,
+    Ran {
+        outcome: Option<CardRunOutcome>,
+        taken: bool,
+    },
+}
+
+/// True when the operator holds the card back from automatic dispatch.
+fn on_hold(events: &[crate::board::Event]) -> bool {
+    events
+        .iter()
+        .rev()
+        .find(|event| {
+            matches!(
+                event.kind.as_str(),
+                "dispatch.hold" | "dispatch.hold_cleared"
+            )
+        })
+        .is_some_and(|event| event.kind == "dispatch.hold")
+}
+
+/// Test seam: the sweep of this project fails with an error.
+#[cfg(test)]
+pub(crate) static FAIL_PROJECT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// True when the operator asked for changes after the latest review.
 fn human_asked_for_changes(events: &[crate::board::Event]) -> bool {
     events
@@ -224,6 +252,11 @@ impl Controller {
             let _ = self.lifecycle.fail(&run.id, "released by the operator");
         }
         self.resources.end_card(card_id)?;
+        // The operator took the card back. The sweep must not start it again
+        // until the operator runs it.
+        self.board
+            .hold_auto_dispatch(card_id)
+            .map_err(|e| e.to_string())?;
         self.board.card(card_id).map_err(|e| e.to_string())
     }
 
@@ -263,6 +296,10 @@ impl Controller {
                     || self
                         .board
                         .awaits_autonomous_dispatch(&project.id, &card.id)
+                        .map_err(|e| e.to_string())?
+                    || self
+                        .board
+                        .auto_dispatch_held(&card.id)
                         .map_err(|e| e.to_string())?
                 {
                     continue;
@@ -314,13 +351,18 @@ impl Controller {
     /// its result. With `auto_dispatch` on, every other Ready card, manual or
     /// triaged, starts through the dispatcher like a manual Run and a finished
     /// card goes to Review for a human. Cards are visited by priority, then
-    /// age, while capacity allows.
+    /// age, while capacity allows. The sweep never moves a Todo card to Ready.
+    /// An error on one card is recorded on that card and the pass continues.
     pub(crate) fn auto_sweep_project_report(
         &self,
         project_id: &str,
         settings: &ProjectSettings,
         policy: &CardRunPolicy,
     ) -> Result<AutoSweepProjectReport, String> {
+        #[cfg(test)]
+        if FAIL_PROJECT.lock().unwrap().as_deref() == Some(project_id) {
+            return Err("injected sweep failure".into());
+        }
         if self
             .board
             .project_settings(project_id)
@@ -338,145 +380,200 @@ impl Controller {
         if !autonomous && !settings.auto_dispatch {
             return Ok(AutoSweepProjectReport::default());
         }
+        // An offline or local-only project can run only on a local provider.
+        // Do not reserve a card that cannot start.
+        if settings.network_forbidden()
+            && !self
+                .providers
+                .list()
+                .map_err(|e| e.to_string())?
+                .iter()
+                .any(|provider| {
+                    provider.enabled && provider.kind == crate::provider_config::ProviderKind::Local
+                })
+        {
+            return Ok(AutoSweepProjectReport::default());
+        }
         super::reconcile(self)?;
         let mut outcomes = Vec::new();
         let mut claimed = false;
         for card in self.board.cards(project_id).map_err(|e| e.to_string())? {
-            if !matches!(card.status, CardStatus::Todo | CardStatus::Ready)
-                || card.recipe.is_some()
-                || self
-                    .board
-                    .best_of_active(&card.id)
-                    .map_err(|e| e.to_string())?
-            {
-                continue;
-            }
-            let events = self.board.events(&card.id).map_err(|e| e.to_string())?;
-            let reviewed = events.iter().any(|event| event.kind == "card.review");
-            let triaged = matches!(
-                self.board
-                    .auto_triage_provenance(project_id, &card.id)
-                    .map_err(|e| e.to_string())?,
-                Some(Provenance::Single | Provenance::Child { .. })
-            );
-            let on_reviewer_path = autonomous && triaged && !reviewed;
-            // A human who asked for changes after a review chose another run.
-            let after_review = !reviewed || human_asked_for_changes(&events);
-            if !on_reviewer_path
-                && !(settings.auto_dispatch && card.status == CardStatus::Ready && after_review)
-            {
-                continue;
-            }
-            let max_attempts = self
-                .overrides
-                .get(&card.id)
-                .map_err(|e| e.to_string())?
-                .map(|override_| override_.auto_max_attempts)
-                .filter(|bound| *bound > 0)
-                .unwrap_or(3);
-            if consecutive_failures(&self.board, &card.id)? >= max_attempts {
-                continue;
-            }
-            if self
-                .board
-                .active_dispatch_slots(project_id)
-                .map_err(|e| e.to_string())?
-                >= self.dispatcher.capacity
-            {
-                break;
-            }
-            if !on_reviewer_path {
-                // A question that waits for the operator holds the card.
-                if !self
-                    .interactions
-                    .list(crate::interactions::Filter {
-                        project: Some(project_id),
-                        card: Some(&card.id),
-                        state: Some(crate::interactions::State::Pending),
-                        ..Default::default()
-                    })?
-                    .is_empty()
-                {
-                    continue;
-                }
-                // The operator can move the card while this pass runs. Start
-                // it only if it is still Ready.
-                if self.board.card(&card.id).map_err(|e| e.to_string())?.status != CardStatus::Ready
-                {
-                    continue;
-                }
-                match self.dispatch_target(project_id, &card.id, None, None, false) {
-                    Ok(()) => {}
-                    Err(refusal) if refusal.temporary => {}
-                    Err(refusal) => {
-                        let reason = crate::traces::TraceStore::redact(&refusal.reason);
-                        if self
-                            .board
-                            .record_auto_dispatch_failure(&card.id, false, &reason)
-                            .map_err(|e| e.to_string())?
-                        {
-                            let _ = self.notifications.append(
-                                NotificationKind::Warning,
-                                "Automatic dispatch needs attention",
-                                &reason,
-                                Some(&card.id),
-                                None,
-                            );
-                        }
+            match self.sweep_card(project_id, &card, settings, policy, autonomous) {
+                Ok(SweepStep::Skip) => {}
+                Ok(SweepStep::Full) => break,
+                Ok(SweepStep::Ran { outcome, taken }) => {
+                    outcomes.extend(outcome);
+                    if taken {
+                        claimed = true;
+                        break;
                     }
                 }
-                continue;
+                Err(error) => self.record_sweep_error(&card.id, &error),
             }
-            let taken = Cell::new(false);
-            let result =
-                super::execute::run_card_autonomous(self, &card.id, policy, settings, &taken);
-            claimed = taken.get();
-            match result {
-                Ok(outcome) => {
-                    outcomes.push(self.apply_retry_limit(&card.id, max_attempts, outcome)?)
-                }
-                Err(_) => {
-                    let reason = if claimed {
-                        "The automatic worker stopped after reservation. Inspect the attempt before retrying it."
-                    } else {
-                        "The automatic worker could not start. Check the project checkout and worker profile."
-                    };
+        }
+        Ok(AutoSweepProjectReport { claimed, outcomes })
+    }
+
+    /// Say once per failure that the sweep could not handle this card.
+    fn record_sweep_error(&self, card: &str, error: &str) {
+        eprintln!("Automatic dispatch could not handle card {card}: {error}");
+        let reason = format!(
+            "Automatic dispatch could not handle this card: {}",
+            crate::traces::TraceStore::redact(error)
+        );
+        if self
+            .board
+            .record_auto_dispatch_failure(card, false, &reason)
+            .unwrap_or(false)
+        {
+            let _ = self.notifications.append(
+                NotificationKind::Warning,
+                "Automatic dispatch needs attention",
+                &reason,
+                Some(card),
+                None,
+            );
+        }
+    }
+
+    fn sweep_card(
+        &self,
+        project_id: &str,
+        card: &crate::board::Card,
+        settings: &ProjectSettings,
+        policy: &CardRunPolicy,
+        autonomous: bool,
+    ) -> Result<SweepStep, String> {
+        let err = |e: crate::board::BoardError| e.to_string();
+        if !matches!(card.status, CardStatus::Todo | CardStatus::Ready)
+            || card.recipe.is_some()
+            || self.board.best_of_active(&card.id).map_err(err)?
+        {
+            return Ok(SweepStep::Skip);
+        }
+        let events = self.board.events(&card.id).map_err(err)?;
+        // The operator took this card back and has not started it again.
+        if on_hold(&events) {
+            return Ok(SweepStep::Skip);
+        }
+        let reviewed = events.iter().any(|event| event.kind == "card.review");
+        let triaged = matches!(
+            self.board
+                .auto_triage_provenance(project_id, &card.id)
+                .map_err(err)?,
+            Some(Provenance::Single | Provenance::Child { .. })
+        );
+        let on_reviewer_path = autonomous && triaged && !reviewed;
+        // A human who asked for changes after a review chose another run.
+        let after_review = !reviewed || human_asked_for_changes(&events);
+        if !on_reviewer_path
+            && !(settings.auto_dispatch && card.status == CardStatus::Ready && after_review)
+        {
+            return Ok(SweepStep::Skip);
+        }
+        let max_attempts = self
+            .overrides
+            .get(&card.id)
+            .map_err(|e| e.to_string())?
+            .map(|override_| override_.auto_max_attempts)
+            .filter(|bound| *bound > 0)
+            .unwrap_or(3);
+        if consecutive_failures(&self.board, &card.id)? >= max_attempts {
+            return Ok(SweepStep::Skip);
+        }
+        if self.board.active_dispatch_slots(project_id).map_err(err)? >= self.dispatcher.capacity {
+            return Ok(SweepStep::Full);
+        }
+        if !on_reviewer_path {
+            // A question that waits for the operator holds the card.
+            if !self
+                .interactions
+                .list(crate::interactions::Filter {
+                    project: Some(project_id),
+                    card: Some(&card.id),
+                    state: Some(crate::interactions::State::Pending),
+                    ..Default::default()
+                })?
+                .is_empty()
+            {
+                return Ok(SweepStep::Skip);
+            }
+            // The operator can move the card while this pass runs. Start it
+            // only if it is still Ready.
+            if self.board.card(&card.id).map_err(err)?.status != CardStatus::Ready {
+                return Ok(SweepStep::Skip);
+            }
+            match self.dispatch_target(project_id, &card.id, None, None, false, false) {
+                Ok(()) => {}
+                Err(refusal) if refusal.temporary => {}
+                Err(refusal) => {
+                    let reason = crate::traces::TraceStore::redact(&refusal.reason);
                     if self
                         .board
-                        .record_auto_dispatch_failure(&card.id, claimed, reason)
-                        .map_err(|e| e.to_string())?
+                        .record_auto_dispatch_failure(&card.id, false, &reason)
+                        .map_err(err)?
                     {
                         let _ = self.notifications.append(
                             NotificationKind::Warning,
                             "Automatic dispatch needs attention",
-                            reason,
+                            &reason,
                             Some(&card.id),
                             None,
                         );
                     }
-                    let status = self.board.card(&card.id).map_err(|e| e.to_string())?.status;
-                    outcomes.push(CardRunOutcome {
-                        card_id: card.id,
-                        status: if claimed {
-                            "worker_interrupted"
-                        } else {
-                            "preflight_failed"
-                        }
-                        .into(),
-                        card_state: status,
-                        steps: 0,
-                        checks: json!({"regression":"not_run", "base":"not_run"}),
-                        error: Some(reason.into()),
-                        steps_summary: Vec::new(),
-                        instructions: Vec::new(),
-                    });
                 }
             }
-            if claimed {
-                break;
-            }
+            return Ok(SweepStep::Ran {
+                outcome: None,
+                taken: false,
+            });
         }
-        Ok(AutoSweepProjectReport { claimed, outcomes })
+        let taken = Cell::new(false);
+        let result = super::execute::run_card_autonomous(self, &card.id, policy, settings, &taken);
+        let claimed = taken.get();
+        let outcome = match result {
+            Ok(outcome) => self.apply_retry_limit(&card.id, max_attempts, outcome)?,
+            Err(_) => {
+                let reason = if claimed {
+                    "The automatic worker stopped after reservation. Inspect the attempt before retrying it."
+                } else {
+                    "The automatic worker could not start. Check the project checkout and worker profile."
+                };
+                if self
+                    .board
+                    .record_auto_dispatch_failure(&card.id, claimed, reason)
+                    .map_err(err)?
+                {
+                    let _ = self.notifications.append(
+                        NotificationKind::Warning,
+                        "Automatic dispatch needs attention",
+                        reason,
+                        Some(&card.id),
+                        None,
+                    );
+                }
+                let status = self.board.card(&card.id).map_err(err)?.status;
+                CardRunOutcome {
+                    card_id: card.id.clone(),
+                    status: if claimed {
+                        "worker_interrupted"
+                    } else {
+                        "preflight_failed"
+                    }
+                    .into(),
+                    card_state: status,
+                    steps: 0,
+                    checks: json!({"regression":"not_run", "base":"not_run"}),
+                    error: Some(reason.into()),
+                    steps_summary: Vec::new(),
+                    instructions: Vec::new(),
+                }
+            }
+        };
+        Ok(SweepStep::Ran {
+            outcome: Some(outcome),
+            taken: claimed,
+        })
     }
 
     pub(crate) fn resume_delegated_parent(
@@ -787,7 +884,7 @@ impl Controller {
     /// Start controller runs for eligible cards. A served controller waits
     /// for admission, not for inference or the terminal handoff.
     pub fn tick(&self, project_id: &str) -> Result<TickReport, String> {
-        self.tick_controller(project_id, None, None, None, true)
+        self.tick_controller(project_id, None, None, None, true, true)
             .map(|(report, _)| report)
     }
 
@@ -807,7 +904,7 @@ impl Controller {
         expected_profile: Option<&str>,
         queue_head: Option<&str>,
     ) -> Result<(), AdmissionRefusal> {
-        self.dispatch_target(project_id, card, expected_profile, queue_head, true)
+        self.dispatch_target(project_id, card, expected_profile, queue_head, true, true)
     }
 
     /// Reserve and start one card with the dispatcher's own admission and
@@ -820,6 +917,7 @@ impl Controller {
         expected_profile: Option<&str>,
         queue_head: Option<&str>,
         unattended: bool,
+        promote: bool,
     ) -> Result<(), AdmissionRefusal> {
         let (report, refusal) = self.tick_controller(
             project_id,
@@ -827,6 +925,7 @@ impl Controller {
             expected_profile,
             queue_head,
             unattended,
+            promote,
         )?;
         if report.reserved.iter().any(|id| id == card) {
             Ok(())
@@ -842,8 +941,9 @@ impl Controller {
         expected_profile: Option<&str>,
         queue_head: Option<&str>,
         unattended: bool,
+        promote: bool,
     ) -> Result<(TickReport, Option<AdmissionRefusal>), String> {
-        self.tick_with(project_id, target, unattended, |card, attempt| {
+        self.tick_with(project_id, target, unattended, promote, |card, attempt| {
             if let Some(owner) = self.dispatch_owner.get().and_then(std::sync::Weak::upgrade) {
                 let (send, receive) = std::sync::mpsc::channel();
                 let card = card.to_owned();
@@ -858,6 +958,7 @@ impl Controller {
                             &attempt,
                             expected_profile,
                             queue_head.as_deref(),
+                            unattended,
                             &|| {
                                 started.set(true);
                                 let _ = send.send(Ok(()));
@@ -883,6 +984,7 @@ impl Controller {
                     attempt,
                     expected_profile.map(str::to_owned),
                     queue_head,
+                    unattended,
                     &|| {},
                 )
             }
@@ -891,7 +993,7 @@ impl Controller {
 
     /// Reserve work for a caller that implements the external-worker protocol.
     pub fn tick_external(&self, project_id: &str) -> Result<TickReport, String> {
-        self.tick_with(project_id, None, true, |card, attempt| {
+        self.tick_with(project_id, None, true, true, |card, attempt| {
             self.reserve_card(project_id, card, attempt)?
                 .then_some(())
                 .ok_or_else(|| AdmissionRefusal::waiting("no longer eligible"))
@@ -906,14 +1008,19 @@ impl Controller {
         unattended: bool,
     ) -> Result<(TickReport, Option<String>), String> {
         let mut claimed = None;
-        let (report, _) =
-            self.tick_with(project_id, Some(tracked), unattended, |card, attempt| {
+        let (report, _) = self.tick_with(
+            project_id,
+            Some(tracked),
+            unattended,
+            true,
+            |card, attempt| {
                 if !self.reserve_agent_card(project_id, card, attempt, None, unattended)? {
                     return Err(AdmissionRefusal::waiting("no longer eligible"));
                 }
                 claimed = Some(attempt.to_owned());
                 Ok(())
-            })?;
+            },
+        )?;
         Ok((report, claimed))
     }
 
@@ -922,13 +1029,14 @@ impl Controller {
         project_id: &str,
         target: Option<&str>,
         unattended: bool,
+        promote: bool,
         mut start: impl FnMut(&str, &str) -> Result<(), AdmissionRefusal>,
     ) -> Result<(TickReport, Option<AdmissionRefusal>), String> {
         let reconciled = self.reconcile_before_dispatch(|_| ("unchanged".to_string(), false))?;
         crate::spending::refresh_pauses(self, project_id)?;
         let decisions = self
             .dispatcher
-            .plan_for(project_id, target, !unattended)
+            .plan_with(project_id, target, !unattended, promote)
             .map_err(|e| e.to_string())?;
         let mut reserved = Vec::new();
         let mut waiting = HashMap::new();
@@ -1001,6 +1109,7 @@ impl Controller {
         attempt: &str,
         expected_profile: Option<String>,
         queue_head: Option<&str>,
+        unattended: bool,
         reserved: &dyn Fn(),
     ) -> Result<(), AdmissionRefusal> {
         let max_attempts = self
@@ -1022,6 +1131,7 @@ impl Controller {
             attempt,
             expected_profile,
             queue_head,
+            unattended,
             &|| {
                 started.set(true);
                 reserved();
@@ -1181,6 +1291,11 @@ impl Controller {
     ) -> Result<(), String> {
         self.journal
             .begin_intent(card, &attempt.id, "run", "", "unchanged")
+            .map_err(|e| e.to_string())?;
+        // Any start ends a hold: the sweep skips held cards, so this is the
+        // operator's own Run, Dispatch or schedule.
+        self.board
+            .release_auto_dispatch_hold(card)
             .map_err(|e| e.to_string())?;
         let _ = self.notifications.append(
             NotificationKind::Dispatched,

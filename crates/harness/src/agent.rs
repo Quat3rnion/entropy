@@ -447,6 +447,9 @@ pub struct RunOptions<'a> {
     pub card_budget: Option<(&'a crate::budget::BudgetLedger, &'a str)>,
     #[doc(hidden)]
     pub deadline: Option<crate::subagents::Deadline>,
+    /// The turn count of a card run or scheduled prompt. Its subagents share it.
+    #[doc(hidden)]
+    pub run_meter: Option<crate::run_budget::RunMeter>,
     #[doc(hidden)]
     pub defer_terminal_handoff: bool,
     #[doc(hidden)]
@@ -499,6 +502,7 @@ impl Default for RunOptions<'_> {
             permission_ceilings: &[],
             card_budget: None,
             deadline: None,
+            run_meter: None,
             defer_terminal_handoff: false,
             environment: None,
         }

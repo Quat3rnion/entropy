@@ -119,6 +119,61 @@ impl Fixture {
         count
     }
 
+    /// A provider whose reply to request `n` comes from `reply(n, body)`.
+    fn scripted_provider(
+        &mut self,
+        gate: Arc<Gate>,
+        reply: impl Fn(usize, &str) -> Value + Send + 'static,
+    ) -> Arc<AtomicUsize> {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let provider = self
+            .api
+            .controller
+            .providers
+            .create_with_protocol(
+                "Scripted fixture",
+                ProviderKind::Local,
+                "test-model",
+                Some(&format!("http://{}", server.server_addr())),
+                AuthSource::None,
+                ProviderProtocol::OpenAI,
+            )
+            .unwrap();
+        self.provider = provider.id;
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(60)) {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                gate.wait();
+                let _ = request.respond(tiny_http::Response::from_string(
+                    reply(n, &body).to_string(),
+                ));
+            }
+        });
+        count
+    }
+
+    /// Request 0 returns the plan. After that the card edits and answers.
+    fn provider_for_plan(&mut self) -> Arc<AtomicUsize> {
+        self.scripted_provider(Gate::open(), |n, body| {
+            if n == 0 {
+                plan_json()
+            } else if body.contains("\"role\":\"tool\"") {
+                answer("Updated the fixture.")
+            } else {
+                edit()
+            }
+        })
+    }
+
+    fn call(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let (status, text) = self.api.handle(method, path, &body.to_string());
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
     fn route(&self, card: &str) {
         self.api
             .controller
@@ -306,6 +361,21 @@ fn the_retry_limit_stops_a_card_that_keeps_failing() {
         .unwrap();
     f.sweep();
     f.wait_for(&card, CardStatus::Blocked);
+    // The circuit breaker blocks the card again after the run ends. Wait for
+    // it, so the unblock below is not undone by it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f
+        .api
+        .controller
+        .board
+        .blocks(&card)
+        .unwrap()
+        .iter()
+        .any(|block| block.reason.contains("circuit breaker"))
+    {
+        assert!(Instant::now() < deadline, "no circuit breaker block");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(f.api.controller.board.attempts(&card).unwrap().len(), 1);
     // The operator returns it to Ready. One failed run reached the limit of 1.
     f.api.controller.board.unblock_card(&card).unwrap();
@@ -339,6 +409,10 @@ fn two_ready_cards_on_one_checkout_run_one_at_a_time_in_priority_order() {
     let later = f.ready_card("Lower priority", 1);
     let first = f.ready_card("Higher priority", 5);
     f.sweep();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     f.settle();
     // The higher priority card holds the checkout while its model waits.
     assert_eq!(f.status(&first), CardStatus::Running);
@@ -379,4 +453,78 @@ fn a_card_that_waits_for_another_cards_unpublished_edits_is_not_failed() {
         "{events:?}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+fn plan_json() -> Value {
+    answer(
+        &json!({"steps":["Change the sum"],"files":["app.rs"],"checks":["test -f app.rs"]})
+            .to_string(),
+    )
+}
+
+#[test]
+fn approving_a_plan_without_running_holds_the_card_until_the_operator_runs_it() {
+    let mut f = Fixture::new(1);
+    f.settings("PATCH", json!({"plan_mode": true}), 200);
+    // Request 0 plans. Later requests edit, then answer.
+    let calls = f.provider_for_plan();
+    let card = f.ready_card("Planned change", 1);
+    let (status, outcome) = f.call("POST", &format!("/api/cards/{card}/auto-run"), json!({}));
+    assert_eq!(status, 200, "{outcome}");
+    assert_eq!(outcome["card_state"], "plan_ready", "{outcome}");
+    let revision =
+        f.call("GET", &format!("/api/cards/{card}"), Value::Null).1["plan"]["revision"].clone();
+    let (status, body) = f.call(
+        "POST",
+        &format!("/api/cards/{card}/plan/approve"),
+        json!({"revision": revision, "run": false}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(f.status(&card), CardStatus::Ready);
+    let shown = f.call("GET", &format!("/api/cards/{card}"), Value::Null).1;
+    assert_eq!(shown["auto_dispatch_hold"], true, "{shown}");
+    let before = calls.load(Ordering::SeqCst);
+    f.sweep();
+    f.settle();
+    assert_eq!(f.status(&card), CardStatus::Ready);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "the sweep started a held card"
+    );
+    // The operator runs it. The hold ends.
+    let (status, outcome) = f.call("POST", &format!("/api/cards/{card}/auto-run"), json!({}));
+    assert_eq!(status, 200, "{outcome}");
+    f.wait_until(&card, |status| status == CardStatus::Review);
+    let shown = f.call("GET", &format!("/api/cards/{card}"), Value::Null).1;
+    assert!(
+        shown.get("auto_dispatch_hold").is_none_or(|v| v == false),
+        "{shown}"
+    );
+}
+
+#[test]
+fn releasing_a_running_card_holds_it_and_the_sweep_does_not_start_it_again() {
+    let mut f = Fixture::new(1);
+    let gate = Gate::closed();
+    let calls = f.provider(gate.clone(), true);
+    let card = f.ready_card("Released change", 1);
+    f.sweep();
+    f.wait_until(&card, |status| status == CardStatus::Running);
+    let (status, body) = f.call("POST", &format!("/api/cards/{card}/release"), json!({}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(f.status(&card), CardStatus::Ready);
+    assert_eq!(body["auto_dispatch_hold"], true, "{body}");
+    gate.release();
+    f.settle();
+    let attempts = f.api.controller.board.attempts(&card).unwrap().len();
+    let before = calls.load(Ordering::SeqCst);
+    f.sweep();
+    f.settle();
+    assert_eq!(
+        f.api.controller.board.attempts(&card).unwrap().len(),
+        attempts
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), before);
+    assert_eq!(f.status(&card), CardStatus::Ready);
 }

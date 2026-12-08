@@ -45,6 +45,10 @@ impl Fixture {
 
     /// A provider that answers with the given replies, then plain text.
     fn provider(&mut self, replies: Vec<Value>) -> Arc<AtomicUsize> {
+        self.provider_with_status(replies.into_iter().map(|reply| (200, reply)).collect())
+    }
+
+    fn provider_with_status(&mut self, replies: Vec<(u16, Value)>) -> Arc<AtomicUsize> {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let provider = self
             .api
@@ -80,8 +84,11 @@ impl Fixture {
             while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(10)) {
                 std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
                 seen.fetch_add(1, Ordering::SeqCst);
-                let reply = replies.next().unwrap_or_else(|| answer("Finished"));
-                let _ = request.respond(tiny_http::Response::from_string(reply.to_string()));
+                let (status, reply) = replies.next().unwrap_or((200, answer("Finished")));
+                let _ = request.respond(
+                    tiny_http::Response::from_string(reply.to_string())
+                        .with_status_code(tiny_http::StatusCode(status)),
+                );
             }
         });
         count
@@ -253,4 +260,101 @@ fn unknown_cost_is_not_counted_as_zero() {
         "{error}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_retried_transient_failure_does_not_stop_a_priced_cost_limited_run() {
+    let mut f = Fixture::new();
+    // A 503, then two priced turns, then the answer.
+    let calls = f.provider_with_status(vec![
+        (503, json!({"error":{"message":"overloaded"}})),
+        (200, tool(1, "call-0")),
+        (200, tool(1, "call-1")),
+        (200, answer("Finished")),
+    ]);
+    f.prices();
+    f.settings("PATCH", json!({"max_cost_usd": 100}), 200);
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_ne!(out.status, "failed", "{out:?}");
+    assert!(calls.load(Ordering::SeqCst) >= 4, "the 503 was not retried");
+}
+
+#[test]
+fn a_scheduled_prompt_uses_the_project_run_budget() {
+    use harness::scheduler::ScheduleKind;
+    let mut f = Fixture::new();
+    let calls = f.provider(tools(30, 1));
+    f.settings("PATCH", json!({"max_turns": 3}), 200);
+    let schedule = f
+        .api
+        .controller
+        .schedules
+        .create_prompt(
+            &f.project,
+            "Read the project again and again.",
+            ScheduleKind::Interval { seconds: 3600 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let run = f.api.controller.run_schedule(&schedule.id).unwrap();
+    assert!(!run.ok, "{run:?}");
+    assert!(
+        run.detail
+            .contains("stopped after 3 model turns (project limit)"),
+        "{run:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_long_scheduled_prompt_does_not_stall_the_schedule_sweep() {
+    use harness::scheduler::ScheduleKind;
+    let f = Fixture::new();
+    // The model never answers until the gate opens.
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    f.api
+        .controller
+        .providers
+        .create_with_protocol(
+            "Slow",
+            ProviderKind::Local,
+            "test-model",
+            Some(&format!("http://{}", server.server_addr())),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let waiting = gate.clone();
+    std::thread::spawn(move || {
+        while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(60)) {
+            std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+            let (open, signal) = &*waiting;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = signal.wait(open).unwrap();
+            }
+            let _ = request.respond(tiny_http::Response::from_string(answer("Done").to_string()));
+        }
+    });
+    f.api
+        .controller
+        .schedules
+        .create_prompt(
+            &f.project,
+            "Summarize the project.",
+            ScheduleKind::Interval { seconds: 3600 },
+            chrono::Utc::now() - chrono::Duration::hours(2),
+        )
+        .unwrap();
+    let controller = f.api.controller.clone();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(controller.sweep_due_schedules());
+    });
+    let swept = finished.recv_timeout(Duration::from_secs(10));
+    // Let the prompt end whatever happened, so the test never hangs.
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    assert!(swept.is_ok(), "the sweep waited for a running prompt");
 }

@@ -1067,6 +1067,9 @@ enum StartSignal<'a> {
         reserved: &'a dyn Fn(),
         session: &'a std::cell::OnceCell<String>,
         queue_head: Option<&'a str>,
+        /// False when the sweep already decided that this card may start,
+        /// as for an auto-triaged card that waits for no reviewer.
+        unattended: bool,
     },
 }
 
@@ -1082,6 +1085,7 @@ pub(super) fn run_dispatched_card(
     attempt: &str,
     expected_profile: Option<String>,
     queue_head: Option<&str>,
+    unattended: bool,
     reserved: &dyn Fn(),
 ) -> Result<CardRunOutcome, String> {
     let session = std::cell::OnceCell::new();
@@ -1101,6 +1105,7 @@ pub(super) fn run_dispatched_card(
             reserved,
             session: &session,
             queue_head,
+            unattended,
         }),
     )
 }
@@ -2115,6 +2120,7 @@ fn run_card_inner(
         attempt,
         reserved,
         queue_head,
+        unattended: dispatch_unattended,
         ..
     }) = signal
     {
@@ -2143,7 +2149,13 @@ fn run_card_inner(
         let claimed = if assembling {
             controller.reserve_assembly_card(&card.project_id, card_id, attempt)
         } else {
-            controller.reserve_agent_card(&card.project_id, card_id, attempt, None, true)
+            controller.reserve_agent_card(
+                &card.project_id,
+                card_id,
+                attempt,
+                None,
+                dispatch_unattended,
+            )
         };
         let claimed = match claimed {
             Ok(true) => true,
@@ -3040,6 +3052,7 @@ fn run_card_inner(
         observer: Some(&observer),
         card_budget: assignment.as_ref().map(|_| (&controller.budgets, card_id)),
         deadline,
+        run_meter: Some(run_meter.clone()),
         environment: environment.as_ref(),
         ..RunOptions::default()
     };
@@ -4098,6 +4111,7 @@ mod restart_tests {
             "attempt-canceled-queue",
             None,
             Some(&item.id),
+            true,
             &|| {},
         );
         assert!(result.is_err(), "{result:?}");
@@ -4114,10 +4128,11 @@ mod restart_tests {
         crate::git_projects::locate(&c.board, &project.id, repo.root.to_str().unwrap()).unwrap();
         let card = c.board.create_card(&project.id, "run", "", 0, &[]).unwrap();
         c.board.ready(&card.id).unwrap();
-        let outcome = run_dispatched_card(&c, &card.id, "attempt-panicked", None, None, &|| {
-            panic!("fixture worker panic after claim");
-        })
-        .unwrap();
+        let outcome =
+            run_dispatched_card(&c, &card.id, "attempt-panicked", None, None, true, &|| {
+                panic!("fixture worker panic after claim");
+            })
+            .unwrap();
         assert_eq!(outcome.status, "failed", "{outcome:?}");
         assert!(c.board.attempts(&card.id).unwrap()[0].finished_at.is_some());
         assert_eq!(
@@ -4180,6 +4195,7 @@ mod restart_tests {
                 "attempt-provider-snapshot",
                 None,
                 None,
+                true,
                 &|| {
                     let mut edited = provider.clone();
                     edited.enabled = false;

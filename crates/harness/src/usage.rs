@@ -225,6 +225,8 @@ UsageLedger(UsageStorage, SqliteUsageLedger) -> String;
     pub(crate) fn rearm_request(&self, id: &str, at: DateTime<Utc>) -> Result<(), String>;
     fn finish_tools(&self, attempt: &str, session: &str, phase: Option<crate::model_routing::RunPhase>, rows: &mut dyn Iterator<Item = (String, String, BTreeMap<String, ToolCount>)>) -> Result<(), String>;
     pub(crate) fn backfill(&self, sessions: &crate::sessions::SessionRegistry, providers: &[crate::provider_config::ProviderConfig]) -> Result<(), String>;
+    /// The rows of one attempt, oldest first. The attempt ID is indexed.
+    pub(crate) fn attempt_records(&self, attempt: &str) -> Result<Vec<StatsRecord>, String>;
     pub(crate) fn stats_records(&self, project: Option<&str>, provider: Option<&str>, model: Option<&str>, kind: Option<&str>, phase: Option<crate::model_routing::RunPhase>, from: Option<DateTime<Utc>>, to: DateTime<Utc>, with_tools: bool) -> Result<Vec<StatsRecord>, String>;
     /// Store the latest context snapshot for its scope, replacing the last.
     pub fn record_context(&self, snapshot: &ContextSnapshot) -> Result<(), String>;
@@ -642,41 +644,7 @@ impl SqliteUsageLedger {
                     next_day,
                     phase.map(crate::model_routing::RunPhase::as_str)
                 ],
-                |row| {
-                    Ok(StatsRecord {
-                        usage: read_record(row)?,
-                        details: UsageDetails {
-                            project_id: row.get(12)?,
-                            provider_id: row.get(13)?,
-                            model_id: row.get(14)?,
-                            phase: match row.get::<_, Option<String>>(25)?.as_deref() {
-                                Some("planner") => Some(crate::model_routing::RunPhase::Planner),
-                                Some("editor") => Some(crate::model_routing::RunPhase::Editor),
-                                _ => None,
-                            },
-                            kind: match row.get::<_, String>(15)?.as_str() {
-                                "chat" => UsageKind::Chat,
-                                "card" => UsageKind::Card,
-                                "schedule" => UsageKind::Schedule,
-                                "subagent" => UsageKind::Subagent,
-                                _ => UsageKind::Other,
-                            },
-                            card_id: row.get(16)?,
-                            parent_session_id: row.get(23)?,
-                            estimated: row.get(24)?,
-                            reasoning_tokens: unsigned(row, 17)?,
-                            tool_calls: unsigned(row, 18)?,
-                            tool_errors: unsigned(row, 19)?,
-                            requests: unsigned(row, 20)?,
-                            errors: unsigned(row, 21)?,
-                            ttft_ms: match row.get::<_, Option<i64>>(22)? {
-                                Some(_) => Some(unsigned(row, 22)?),
-                                None => None,
-                            },
-                            tools: BTreeMap::new(),
-                        },
-                    })
-                },
+                read_stats_row,
             )
             .map_err(ledger_error)?;
         let mut tools_stmt = conn
@@ -706,6 +674,25 @@ impl SqliteUsageLedger {
             records.push(row);
         }
         Ok(records)
+    }
+
+    fn attempt_records(&self, attempt: &str) -> Result<Vec<StatsRecord>, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, attempt_id, agent, model, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at,
+                    project_id, provider_id, model_id, kind, card_id, reasoning_tokens,
+                    tool_calls, tool_errors, requests, errors, ttft_ms, parent_session_id, estimated, phase
+             FROM usage_records WHERE attempt_id = ?1 ORDER BY recorded_at, id",
+            )
+            .map_err(ledger_error)?;
+        let rows = stmt
+            .query_map([attempt], read_stats_row)
+            .map_err(ledger_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ledger_error)?;
+        Ok(rows)
     }
 
     fn record_context(&self, snapshot: &ContextSnapshot) -> Result<(), String> {
@@ -916,6 +903,42 @@ fn backfill_provider_names(
         .collect();
     names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     names
+}
+
+fn read_stats_row(row: &Row<'_>) -> rusqlite::Result<StatsRecord> {
+    Ok(StatsRecord {
+        usage: read_record(row)?,
+        details: UsageDetails {
+            project_id: row.get(12)?,
+            provider_id: row.get(13)?,
+            model_id: row.get(14)?,
+            phase: match row.get::<_, Option<String>>(25)?.as_deref() {
+                Some("planner") => Some(crate::model_routing::RunPhase::Planner),
+                Some("editor") => Some(crate::model_routing::RunPhase::Editor),
+                _ => None,
+            },
+            kind: match row.get::<_, String>(15)?.as_str() {
+                "chat" => UsageKind::Chat,
+                "card" => UsageKind::Card,
+                "schedule" => UsageKind::Schedule,
+                "subagent" => UsageKind::Subagent,
+                _ => UsageKind::Other,
+            },
+            card_id: row.get(16)?,
+            parent_session_id: row.get(23)?,
+            estimated: row.get(24)?,
+            reasoning_tokens: unsigned(row, 17)?,
+            tool_calls: unsigned(row, 18)?,
+            tool_errors: unsigned(row, 19)?,
+            requests: unsigned(row, 20)?,
+            errors: unsigned(row, 21)?,
+            ttft_ms: match row.get::<_, Option<i64>>(22)? {
+                Some(_) => Some(unsigned(row, 22)?),
+                None => None,
+            },
+            tools: BTreeMap::new(),
+        },
+    })
 }
 
 fn read_record(row: &Row<'_>) -> rusqlite::Result<UsageRecord> {

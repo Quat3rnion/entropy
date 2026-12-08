@@ -62,8 +62,8 @@ in plan mode.
 Chat has no turn, time or cost limit of its own. A chat turn that calls tools
 many times continues until the model gives a final answer or you select
 **Stop**. Subagents that a chat starts follow the same rule. The project
-spending limits still apply. The per-project run budget applies to card runs
-only.
+spending limits still apply. The per-project run budget applies to card runs,
+their subagents, recipe steps and scheduled prompts, not to chat.
 
 ## Edit or delete an agent
 

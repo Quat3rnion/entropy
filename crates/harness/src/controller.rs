@@ -791,8 +791,20 @@ impl Controller {
         })
     }
 
+    /// The server's schedule sweep. A scheduled prompt can run for a long
+    /// time, so it runs on its own thread: a long prompt must not stall the
+    /// forge waits, the card sweep and the pruning that follow on the sweep
+    /// thread. The firing claim keeps a schedule from firing twice.
+    pub fn sweep_due_schedules(self: &Arc<Self>) -> Result<Vec<ScheduleRun>, String> {
+        self.run_due_schedules_in(Some(self))
+    }
+
     /// Run every enabled schedule whose next time has passed.
     pub fn run_due_schedules(&self) -> Result<Vec<ScheduleRun>, String> {
+        self.run_due_schedules_in(None)
+    }
+
+    fn run_due_schedules_in(&self, detach: Option<&Arc<Self>>) -> Result<Vec<ScheduleRun>, String> {
         let due = self.schedules.due(chrono::Utc::now())?;
         let mut runs = Vec::new();
         for schedule in due {
@@ -816,6 +828,18 @@ impl Controller {
                 }
                 ScheduleTarget::HostProbe { .. } => {
                     runs.push(crate::hosts::fire_probe(self, &schedule, true)?)
+                }
+                ScheduleTarget::Prompt { .. } if detach.is_some() => {
+                    let controller = Arc::clone(detach.expect("checked"));
+                    let id = schedule.id.clone();
+                    std::thread::Builder::new()
+                        .name("scheduled-prompt".into())
+                        .spawn(move || {
+                            if let Err(error) = controller.run_schedule_with(&id, None, true) {
+                                eprintln!("scheduled prompt {id} failed: {error}");
+                            }
+                        })
+                        .map_err(|error| error.to_string())?;
                 }
                 _ => runs.push(self.run_schedule_with(&schedule.id, None, true)?),
             }
@@ -922,6 +946,13 @@ impl Controller {
             local_only: project_settings.local_only,
             offline: project_settings.offline,
         };
+        // A scheduled prompt is an unattended run: it uses the project's run
+        // budget (turns, minutes, cost). Interactive chat has no limit.
+        let scheduled_budget = (kind == UsageKind::Schedule)
+            .then(|| crate::run_budget::RunBudget::from_settings(&project_settings));
+        let run_meter = scheduled_budget.map(crate::run_budget::RunMeter::new);
+        let run_deadline =
+            scheduled_budget.and_then(|budget| budget.deadline(std::time::Instant::now()));
         let mut adapter = adapter
             .with_failover(
                 permit,
@@ -934,6 +965,9 @@ impl Controller {
                 remaining,
             )
             .with_inline_queue_provider(inline_queue_provider);
+        if let Some(meter) = run_meter.clone() {
+            adapter = adapter.with_run_meter(meter);
+        }
         let board = self.board.clone();
         let project = project_id.to_owned();
         adapter = adapter.with_send_validation(move || {
@@ -942,6 +976,12 @@ impl Controller {
         if let Some(id) = session_id {
             adapter =
                 adapter.with_cancellation(crate::subagents::Cancellation::new(&self.sessions, id));
+        } else if scheduled_budget.is_some() {
+            // A sessionless scheduled prompt still gets a token, so the time
+            // limit ends a long model wait.
+            adapter = adapter.with_cancellation(
+                crate::subagents::Cancellation::detached().with_deadline(run_deadline),
+            );
         }
         let vision = provider.accepts_images(&provider.model);
         let mut earlier = Vec::new();
@@ -1079,6 +1119,8 @@ impl Controller {
                     task_parent: Some(task_parent),
                     task_attachments: &task_attachments,
                     first_task,
+                    deadline: run_deadline,
+                    run_meter: run_meter.clone(),
                     ..crate::agent::RunOptions::default()
                 };
                 let outcome = loop_.run_with_instructions(

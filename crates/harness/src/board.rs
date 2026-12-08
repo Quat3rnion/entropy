@@ -828,6 +828,56 @@ impl Board {
         Self::event(&*self.lock()?, card_id, "schedule.card_failed", detail)
     }
 
+    /// Keep the background sweep from starting this card until the operator
+    /// starts it. Set by "Approve plan only" and by releasing a run.
+    pub(crate) fn hold_auto_dispatch(&self, card_id: &str) -> Result<(), BoardError> {
+        let conn = self.lock()?;
+        if Self::auto_dispatch_held_in(&conn, card_id)? {
+            return Ok(());
+        }
+        Self::event(
+            &conn,
+            card_id,
+            "dispatch.hold",
+            "On hold: start it with Run.",
+        )
+    }
+
+    /// End the hold. A manual start, a move to Ready and a resume do this.
+    pub(crate) fn release_auto_dispatch_hold(&self, card_id: &str) -> Result<(), BoardError> {
+        Self::release_hold_in(&*self.lock()?, card_id)
+    }
+
+    pub fn auto_dispatch_held(&self, card_id: &str) -> Result<bool, BoardError> {
+        Self::auto_dispatch_held_in(&*self.lock()?, card_id)
+    }
+
+    fn auto_dispatch_held_in(conn: &Connection, card_id: &str) -> Result<bool, BoardError> {
+        let last = conn
+            .query_row(
+                "SELECT kind FROM events WHERE card_id = ?1
+                 AND kind IN ('dispatch.hold', 'dispatch.hold_cleared')
+                 ORDER BY seq DESC LIMIT 1",
+                params![card_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(board_io)?;
+        Ok(last.as_deref() == Some("dispatch.hold"))
+    }
+
+    fn release_hold_in(conn: &Connection, card_id: &str) -> Result<(), BoardError> {
+        if Self::auto_dispatch_held_in(conn, card_id)? {
+            Self::event(
+                conn,
+                card_id,
+                "dispatch.hold_cleared",
+                "The operator started it.",
+            )?;
+        }
+        Ok(())
+    }
+
     /// Remove a project that was created but never enrolled successfully.
     /// Used to roll back a failed clone; only empty projects are eligible.
     pub fn delete_project(&self, id: &str) -> Result<(), BoardError> {
@@ -1386,6 +1436,9 @@ impl Board {
                 from: card.status,
                 to,
             });
+        }
+        if to == CardStatus::Ready {
+            Self::release_hold_in(conn, id)?;
         }
         let source = if card.status == CardStatus::Blocked && to == CardStatus::Ready {
             Self::reject_spending_unblock(conn, id)?;

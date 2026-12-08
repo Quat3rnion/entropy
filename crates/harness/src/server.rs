@@ -4598,6 +4598,13 @@ impl Api {
                 eprintln!("Could not record plan decision in card {card}'s transcript: {err}");
             }
         }
+        if action == "approve" && input.run == Some(false) {
+            // The operator chose to approve without starting. The sweep must
+            // not start the card until the operator runs it.
+            if let Err(err) = self.controller.board.hold_auto_dispatch(card) {
+                return bad(&err.to_string());
+            }
+        }
         if action == "edit"
             || (action == "approve" && input.run == Some(false))
             || (action == "reject" && plan.recipe_gate().is_some())
@@ -5346,6 +5353,14 @@ impl Api {
             view["allowed_moves"] = json!(moves.allowed_moves);
             view["allowed_actions"] = json!(moves.allowed_actions);
         }
+        if self
+            .controller
+            .board
+            .auto_dispatch_held(&card.id)
+            .unwrap_or(false)
+        {
+            view["auto_dispatch_hold"] = json!(true);
+        }
         view
     }
 
@@ -5429,7 +5444,7 @@ impl Api {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 continue;
             }
-            if let Err(err) = controller.run_due_schedules() {
+            if let Err(err) = controller.sweep_due_schedules() {
                 eprintln!("schedule sweep failed: {err}");
             }
             // Automatic card runs opted in by execution overrides.

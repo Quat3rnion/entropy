@@ -687,3 +687,52 @@ fn card_run_shows_nested_child_without_replacing_the_main_transcript() {
     assert_eq!(child.card_id.as_deref(), Some(card.id.as_str()));
     assert!(f.controller.sessions.is_card_run(&child.id).unwrap());
 }
+
+#[test]
+fn card_subagents_share_the_turn_budget_of_their_parent_run() {
+    use harness::card_run::{run_card, CardRunPolicy};
+    use harness::fixture::DisposableRepo;
+    let parent_requests = Arc::new(AtomicUsize::new(0));
+    let counter = parent_requests.clone();
+    let f = Fixture::new(move |body| {
+        if body["model"] == "child" {
+            answer("child answer")
+        } else if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+            tasks(&["first child goal"])
+        } else {
+            answer("parent answer")
+        }
+    });
+    let repo = DisposableRepo::new("m73-budget");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"m73_budget\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    std::fs::create_dir_all(repo.root.join("src")).unwrap();
+    repo.write("src/lib.rs", "#[test]\nfn card_fixture() {}\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-qm", "fixture"]);
+    harness::git_projects::locate(&f.controller.board, &f.project, repo.root.to_str().unwrap())
+        .unwrap();
+    let (status, body) = f.api.handle(
+        "PATCH",
+        &format!("/api/projects/{}/settings", f.project),
+        &json!({"max_turns": 3}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let card = f
+        .controller
+        .board
+        .create_card(&f.project, "Run tasks", "", 3, &[])
+        .unwrap();
+    let outcome = run_card(&f.controller, &card.id, &CardRunPolicy::default()).unwrap();
+    // Parent turn 1 and 2 plus the first child's turn use the 3 turns of the
+    // run. The second child and the parent's third turn are over the limit.
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("stopped after 3 model turns (project limit)")),
+        "{outcome:?}"
+    );
+}

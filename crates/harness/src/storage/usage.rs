@@ -320,6 +320,17 @@ impl UsageStorage for SurrealStorage {
         Ok(rows)
     }
 
+    fn attempt_records(&self, attempt: &str) -> Result<Vec<StatsRecord>, String> {
+        let mut rows: Vec<StatsRecord> = self.0.read().value(
+            "SELECT VALUE data FROM entropy_usage WHERE data.usage.attempt_id=$attempt ORDER BY at, id",
+            json!({"attempt":attempt}),
+        )?;
+        for row in &mut rows {
+            row.details.tools.clear();
+        }
+        Ok(rows)
+    }
+
     fn record_context(&self, snapshot: &ContextSnapshot) -> Result<(), String> {
         self.0.read().upsert(
             "entropy_context",

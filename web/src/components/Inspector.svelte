@@ -125,6 +125,7 @@
         {#if card.status === 'running'}{#key card.id}<CardResourceWait {card} />{/key}{/if}
         {#if card.publish && ui.tab !== 'publish'}<button class="btn small" onclick={() => (ui.tab = 'publish')}>{publicationLabel(card.publish)}</button>{/if}
         <CardInteractions {card} />
+        {#if card.auto_dispatch_hold && card.status === 'ready'}<p class="note info" role="status" data-dispatch-hold>On hold: start it with Run. Automatic dispatch skips this card until you do.</p>{/if}
         {#if card.phone_workspace_notice}<p class="note info">{card.phone_workspace_notice}</p>{/if}
         {#if card.plan}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
         {#if !card.recipe && !card.phone_workspace_notice}{#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}{/if}

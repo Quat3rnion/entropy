@@ -1,6 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
-const {json} = require('./_shared.cjs');
+const {json, NO_SPEND} = require('./_shared.cjs');
 
 async function openSettings(t, {role = 'admin', settings = {}, patch} = {}) {
   const fake = controller(t.page, 'auto-dispatch');
@@ -83,4 +83,28 @@ module.exports = suite('auto-dispatch', [
     assert.deepEqual(writes, [{auto_dispatch: false}]);
     assert.equal(await region.getByText('Auto-dispatch saved.').count(), 0);
   }},
+  ...[[true, 'ready', true], [false, 'ready', false], [true, 'blocked', false]].map(([hold, status, shown]) => ({
+    name: `a card ${hold ? 'on hold' : 'not on hold'} in ${status} ${shown ? 'says to start it with Run' : 'shows no hold note'}`, needs: ['cards'], fn: async t => {
+      const fake = controller(t.page, 'auto-dispatch');
+      const card = {...t.data.cards[0], status, title: 'Released card', ...(hold ? {auto_dispatch_hold: true} : {})};
+      await fake.json('GET /api/board', {cards: [card], decisions: []});
+      await fake.route('GET /api/projects/{project}/cards', r => json(r, [card]));
+      await fake.route('GET /api/cards/{card}', r => json(r, card));
+      await fake.route('GET /api/cards/{card}/events', r => json(r, []));
+      for (const [path, body] of Object.entries({
+        children: [], attempts: [], patch: [], workspace: {card_id: card.id, file_owner: null, mode: 'shared_tree'},
+        budget: {card_id: card.id, status: 'unavailable'}, spending: NO_SPEND, 'best-of': null, transcript: null,
+      })) await fake.json(`GET /api/cards/${card.id}/${path}`, body);
+      await fake.json(`GET /api/checks/${card.id}`, []);
+      await t.open(); await t.openDrawer(card.title);
+      const note = t.page.locator('[data-dispatch-hold]');
+      if (shown) {
+        await note.waitFor({timeout: 3000});
+        assert.match(await note.innerText(), /On hold: start it with Run/);
+      } else {
+        await t.page.getByRole('heading', {name: card.title, exact: true}).waitFor();
+        assert.equal(await note.count(), 0);
+      }
+    },
+  })),
 ]);

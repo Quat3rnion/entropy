@@ -438,3 +438,131 @@ fn assembles_deliberately_delegated_autonomous_parent() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn auto_dispatch_starts_triaged_single_and_child_cards_without_a_reviewer() {
+    use crate::board::auto_triage::ApplyResult;
+    let f = Fixture::new();
+    let settings = ProjectSettings {
+        auto_review_profile: None,
+        auto_review_binding: None,
+        ..f.settings.clone()
+    };
+    assert!(settings.auto_triage && settings.auto_dispatch);
+    f.c.board
+        .set_project_settings(&f.project, &settings)
+        .unwrap();
+    let single = f.triaged("Single", 3);
+    let source =
+        f.c.board
+            .create_triage_card(&f.project, "Split", "", 1)
+            .unwrap();
+    let claim = f.c.board.claim_auto_triage(&source).unwrap().unwrap();
+    let decision = Decision::parse(r#"{"kind":"split","specification":{"goal":"Update","approach":"One part","acceptance_checks":["app.rs exists"]},"children":[{"title":"Child edit","goal":"Update add","acceptance_checks":["New value"]},{"title":"Second edit","goal":"Update parser","acceptance_checks":["Parser value"]}]}"#).unwrap();
+    let ApplyResult::Split { card_ids } = f.c.board.apply_auto_triage(&claim, &decision).unwrap()
+    else {
+        panic!("split not applied")
+    };
+    let child = card_ids[0].clone();
+    // The sweep starts Ready cards only: make both eligible first.
+    f.c.board.promote_ready(&f.project).unwrap();
+    for id in [&single.id, &child] {
+        assert_eq!(f.c.board.card(id).unwrap().status, CardStatus::Ready);
+    }
+    for _ in 0..2 {
+        f.c.auto_sweep_project_report(&f.project, &settings, &CardRunPolicy::default())
+            .unwrap();
+    }
+    for id in [&single.id, &child] {
+        assert!(
+            !f.c.board.attempts(id).unwrap().is_empty(),
+            "the sweep did not start {id}: {:?}",
+            f.c.board.events(id).unwrap()
+        );
+    }
+}
+
+#[test]
+fn the_sweep_does_not_promote_todo_cards() {
+    let f = Fixture::new();
+    let settings = ProjectSettings {
+        auto_review_profile: None,
+        auto_review_binding: None,
+        ..f.settings.clone()
+    };
+    f.c.board
+        .set_project_settings(&f.project, &settings)
+        .unwrap();
+    let ready =
+        f.c.board
+            .create_card(&f.project, "Ready", "", 2, &[])
+            .unwrap();
+    f.c.board.ready(&ready.id).unwrap();
+    let todo =
+        f.c.board
+            .create_triage_card(&f.project, "Todo", "", 1)
+            .unwrap();
+    f.c.board
+        .specify_card(&todo.id, "Goal", "Approach", "Check")
+        .unwrap();
+    assert_eq!(f.c.board.card(&todo.id).unwrap().status, CardStatus::Todo);
+    f.c.auto_sweep_project_report(&f.project, &settings, &CardRunPolicy::default())
+        .unwrap();
+    assert!(!f.c.board.attempts(&ready.id).unwrap().is_empty());
+    // The existing manual tick promotes Todo cards. The sweep does not.
+    assert_eq!(f.c.board.card(&todo.id).unwrap().status, CardStatus::Todo);
+    assert!(f.c.board.attempts(&todo.id).unwrap().is_empty());
+}
+
+#[test]
+fn the_sweep_skips_an_offline_project_with_no_local_provider() {
+    let f = Fixture::new();
+    let settings = ProjectSettings {
+        auto_review_profile: None,
+        auto_review_binding: None,
+        offline: true,
+        ..f.settings.clone()
+    };
+    f.c.board
+        .set_project_settings(&f.project, &settings)
+        .unwrap();
+    let card =
+        f.c.board
+            .create_card(&f.project, "Offline", "", 1, &[])
+            .unwrap();
+    f.c.board.ready(&card.id).unwrap();
+    f.c.auto_sweep_project_report(&f.project, &settings, &CardRunPolicy::default())
+        .unwrap();
+    assert!(f.c.board.attempts(&card.id).unwrap().is_empty());
+    assert_eq!(f.c.board.card(&card.id).unwrap().status, CardStatus::Ready);
+}
+
+#[test]
+fn one_failing_project_does_not_stop_the_sweep_of_the_next_project() {
+    let f = Fixture::new();
+    let settings = ProjectSettings {
+        auto_review_profile: None,
+        auto_review_binding: None,
+        ..f.settings.clone()
+    };
+    f.c.board
+        .set_project_settings(&f.project, &settings)
+        .unwrap();
+    // The sweep of the first project fails.
+    let card =
+        f.c.board
+            .create_card(&f.project, "Fine", "", 1, &[])
+            .unwrap();
+    f.c.board.ready(&card.id).unwrap();
+    let other = f.c.board.create_project("Second").unwrap().id;
+    let repo = DisposableRepo::new("dispatch-second");
+    crate::git_projects::locate(&f.c.board, &other, repo.root.to_str().unwrap()).unwrap();
+    let second = f.c.board.create_card(&other, "Second", "", 1, &[]).unwrap();
+    f.c.board.ready(&second.id).unwrap();
+    *FAIL_PROJECT.lock().unwrap() = Some(f.project.clone());
+    f.c.sweep_auto_work().unwrap();
+    assert!(
+        !f.c.board.attempts(&second.id).unwrap().is_empty(),
+        "an earlier project's error stopped the sweep"
+    );
+}

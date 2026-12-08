@@ -19,17 +19,57 @@ impl Controller {
         }
         let policy = crate::card_run::CardRunPolicy::default();
         for project in self.board.projects().map_err(display)? {
-            let settings = self.board.project_settings(&project.id).map_err(display)?;
-            // Triaged work needs an approved reviewer. Auto-dispatch starts
-            // every Ready card, with or without one.
-            let reviewed = settings.auto_triage && settings.auto_review_profile.is_some();
-            if !reviewed && !settings.auto_dispatch {
-                continue;
+            // One project's error does not stop the others.
+            match self.sweep_project_work(&project.id, &policy) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => self.report_project_sweep_error(&project.id, &error),
             }
-            // A pending rejection reserves directly from Review. Do not
-            // let newly planned work take this project's only slot first.
-            for card in self.board.cards(&project.id).map_err(display)? {
-                if !reviewed || card.status != CardStatus::Review {
+        }
+        Ok(())
+    }
+
+    /// Log the error and tell the operator once per distinct error.
+    fn report_project_sweep_error(&self, project: &str, error: &str) {
+        static SEEN: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, String>>,
+        > = std::sync::OnceLock::new();
+        eprintln!("Automatic work in project {project} failed: {error}");
+        let mut seen = SEEN
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if seen.get(project).map(String::as_str) == Some(error) {
+            return;
+        }
+        seen.insert(project.to_owned(), error.to_owned());
+        let _ = self.notifications.append(
+            crate::notifications::NotificationKind::Warning,
+            "Automatic dispatch needs attention",
+            &format!("Automatic work in this project failed: {error}"),
+            None,
+            None,
+        );
+    }
+
+    /// Returns true when a worker claimed a slot, so the pass should end.
+    fn sweep_project_work(
+        &self,
+        project_id: &str,
+        policy: &crate::card_run::CardRunPolicy,
+    ) -> Result<bool, String> {
+        let settings = self.board.project_settings(project_id).map_err(display)?;
+        // Triaged work needs an approved reviewer. Auto-dispatch starts
+        // every Ready card, with or without one.
+        let reviewed = settings.auto_triage && settings.auto_review_profile.is_some();
+        if !reviewed && !settings.auto_dispatch {
+            return Ok(false);
+        }
+        // A pending rejection reserves directly from Review. Do not let
+        // newly planned work take this project's only slot first.
+        if reviewed {
+            for card in self.board.cards(project_id).map_err(display)? {
+                if card.status != CardStatus::Review {
                     continue;
                 }
                 let Some(admission) = self
@@ -40,17 +80,13 @@ impl Controller {
                     continue;
                 };
                 if self.run_autonomous_review_rework(&admission)?.is_some() {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
-            if self
-                .auto_sweep_project_report(&project.id, &settings, &policy)?
-                .claimed
-            {
-                return Ok(());
-            }
         }
-        Ok(())
+        Ok(self
+            .auto_sweep_project_report(project_id, &settings, policy)?
+            .claimed)
     }
 
     pub(crate) fn sweep_auto_review(&self) -> Result<(), String> {

@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct RunBudget {
-    pub max_turns: usize,
-    pub max_minutes: Option<u32>,
-    pub max_cost_usd: Option<f64>,
+pub struct RunBudget {
+    pub(crate) max_turns: usize,
+    pub(crate) max_minutes: Option<u32>,
+    pub(crate) max_cost_usd: Option<f64>,
 }
 
 impl RunBudget {
@@ -70,8 +70,8 @@ fn time_reason(minutes: u32) -> &'static str {
 
 /// The turn count of one card run. The planner and editor phases share it.
 #[derive(Clone)]
-pub(crate) struct RunMeter {
-    pub budget: RunBudget,
+pub struct RunMeter {
+    pub(crate) budget: RunBudget,
     turns: Arc<AtomicUsize>,
 }
 

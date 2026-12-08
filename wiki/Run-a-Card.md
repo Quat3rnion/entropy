@@ -21,6 +21,8 @@ You do not need an approved reviewer. Without one, a finished card goes to Revie
 
 To start cards only by hand, open **Settings**, then **Project workflow**, then **Auto-dispatch**. Clear **Start Ready cards automatically** and save. When sign-in is on, you need the Admin or Owner role. A card with the older per-card **auto run** override still starts when auto-dispatch is off.
 
+Only Ready cards start. A Todo card stays Todo until you move it. If you release a running card, or approve a plan with **Approve plan only**, the card is on hold. The card shows "On hold: start it with Run", and auto-dispatch does not start it until you run it.
+
 ## Set a run budget
 
 Each project has a run budget for card runs. Open **Settings**, then **Project workflow**, then **Run budget**. When sign-in is on, you need the Admin or Owner role to change it.
@@ -33,7 +35,7 @@ A card run stops when it reaches the first limit that you set. The block reason 
 
 The cost limit uses the recorded spend of the attempt. If a model has no price, its cost is unknown. The controller does not count that cost as zero. It stops a run that has a cost limit and says that the model has no price. Add a price for the model, or remove the cost limit.
 
-The run budget applies to card runs only. Chat has no turn, time, or cost limit; use **Stop** to end a chat turn. Subagents that a chat starts have no limit. Subagents of a card run, and recipe steps, use the run budget. Goals keep their own heartbeat limit. The project spending limits are a separate control and still apply to chat and card runs.
+The run budget applies to card runs, scheduled prompts, and recipe steps. Subagents of a card run share the turn count and the deadline of the run. Chat has no turn, time, or cost limit; use **Stop** to end a chat turn. Subagents that a chat starts have no limit. Goals keep their own heartbeat limit. The project spending limits are a separate control and still apply to chat and card runs.
 
 ## Restore a workstation
 

@@ -326,6 +326,10 @@
             },
             "type": "array"
           },
+          "auto_dispatch_hold": {
+            "description": "True when the operator holds the card back from automatic dispatch (after Approve plan only or Release). Run, Dispatch or a move to Ready ends the hold.",
+            "type": "boolean"
+          },
           "body": {
             "type": "string"
           },

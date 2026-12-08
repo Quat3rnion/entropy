@@ -65,6 +65,20 @@ impl Cancellation {
         Self(registry.cancellation(id), None, None)
     }
 
+    /// A token that is not tied to a recorded session, for a run that has
+    /// none (a scheduled prompt). It starts not stopped.
+    pub(crate) fn detached() -> Self {
+        Self(
+            Arc::new(crate::sessions::SessionSignals {
+                stopped: std::sync::atomic::AtomicBool::new(false),
+                steering: std::sync::atomic::AtomicBool::new(false),
+                generation: std::sync::atomic::AtomicU64::new(0),
+            }),
+            None,
+            None,
+        )
+    }
+
     pub(crate) fn with_deadline(mut self, deadline: Option<Deadline>) -> Self {
         self.2 = deadline;
         self
@@ -455,10 +469,11 @@ impl Tasks<'_> {
                         .child(self.controller, card, &child.id),
                 );
             let schemas = schemas(self.controller, &run_context, None, false, false)?;
-            // A subagent of a card run is part of that run and uses the
-            // project's run budget. A subagent started from chat has no limit.
-            let budget = card.map(|_| crate::run_budget::RunBudget::from_settings(&settings));
-            let deadline = budget.and_then(|budget| budget.deadline(Instant::now()));
+            // A subagent of a card run (or of a scheduled prompt) is part of
+            // that run: it ends at the parent's deadline and shares its turn
+            // count. A subagent started from chat has no limit, like chat.
+            let meter = self.options.run_meter.clone();
+            let deadline = self.options.deadline;
             let cancellation =
                 Cancellation::new(&self.controller.sessions, &child.id).with_deadline(deadline);
             let (sender, receiver) = mpsc::channel();
@@ -492,8 +507,8 @@ impl Tasks<'_> {
                         scope: "session".into(),
                         scope_id: child.id.clone(),
                     });
-            let adapter = match budget {
-                Some(budget) => adapter.with_run_meter(crate::run_budget::RunMeter::new(budget)),
+            let adapter = match meter.clone() {
+                Some(meter) => adapter.with_run_meter(meter),
                 None => adapter,
             };
             let record = adapter.record();
@@ -553,6 +568,7 @@ impl Tasks<'_> {
                         environment: self.options.environment,
                         observer: Some(&observer),
                         deadline,
+                        run_meter: meter,
                         tool_errors_to_model: self.options.tool_errors_to_model,
                         checkpoint: project.directory.is_some().then_some(
                             crate::checkpoints::RunScope {

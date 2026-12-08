@@ -21845,6 +21845,8 @@ export interface components {
             acceptance_checks?: string[];
             allowed_actions?: string[];
             allowed_moves?: ("draft" | "ready" | "running" | "plan_ready" | "paused" | "blocked" | "review" | "done" | "canceled" | "triage" | "todo" | "archived")[];
+            /** @description True when the operator holds the card back from automatic dispatch (after Approve plan only or Release). Run, Dispatch or a move to Ready ends the hold. */
+            auto_dispatch_hold?: boolean;
             body: string;
             /** Format: date-time */
             created_at: string;
