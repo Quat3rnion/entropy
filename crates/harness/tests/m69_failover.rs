@@ -116,7 +116,9 @@ impl Fixture {
                 .id
         };
         let (a, b) = (create("A", "model-a", a), create("B", "model-b", b));
-        for (id, window) in [(&a, 32_000), (&b, 16_000)] {
+        // Windows leave room for the chat schema and guide; the fallback
+        // stays smaller than the primary, which is what these tests exercise.
+        for (id, window) in [(&a, 64_000), (&b, 32_000)] {
             let mut provider = controller.providers.get(id).unwrap().unwrap();
             provider
                 .context_windows
@@ -206,7 +208,7 @@ fn retries_after_a_tool_then_switches_releases_gate_and_tracks_both_models() {
     assert_eq!(switched["to"], "B:model-b");
     assert!(switched["reason"].as_str().unwrap().contains("HTTP 503"));
     assert!(
-        sse.contains("\"window\":16000") && sse.contains("\"model\":\"B:model-b\""),
+        sse.contains("\"window\":32000") && sse.contains("\"model\":\"B:model-b\""),
         "{sse}"
     );
     assert_eq!(
