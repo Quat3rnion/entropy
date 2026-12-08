@@ -393,9 +393,14 @@ pub(crate) fn prepare(
     };
     check_actor(run, interaction, actor, &scope)?;
     let c = interaction.controller;
+    // Prompt text enters the preview for display only: redact credential-like
+    // values so the approval never carries a secret, the promise agent_show
+    // makes.
     let fields = |def: &AgentDefinition| {
         json!({
-            "system_prompt":def.system_prompt, "soul_md":def.soul_md, "model":def.model,
+            "system_prompt":crate::traces::TraceStore::redact(&def.system_prompt),
+            "soul_md":crate::traces::TraceStore::redact(&def.soul_md),
+            "model":def.model,
             "planner_model":def.planner_model, "editor_model":def.editor_model
         })
     };
@@ -445,8 +450,14 @@ pub(crate) fn prepare(
         "The exact approval preview contains text recognized as a secret. Use the operator's agent settings instead.".to_string()
     };
     if !all_strings(&preview, &|text| {
-        !text.to_ascii_lowercase().contains("[redacted")
-            && (is_policy || crate::traces::TraceStore::redact(text) == text)
+        if is_policy {
+            !text.to_ascii_lowercase().contains("[redacted")
+        } else {
+            // The definition preview redacts prompt fields for display, and
+            // redacted text is a fixed point of redact(), so idempotence is
+            // the check that applies there.
+            crate::traces::TraceStore::redact(text) == text
+        }
     }) || (is_policy
         && c.event_log
             .preview_has_credentials(&preview)

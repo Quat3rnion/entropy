@@ -218,8 +218,16 @@ pub fn agent_show(
             "sessions": sessions,
             "session_count": session_count,
         },
-        "system_prompt": cap(&agent.system_prompt, PROMPT_CAP),
-        "soul_md": cap(&agent.soul_md, PROMPT_CAP),
+        // Redact before capping: a cut inside a credential would otherwise
+        // leak a fragment of it.
+        "system_prompt": cap(
+            &crate::traces::TraceStore::redact(&agent.system_prompt),
+            PROMPT_CAP,
+        ),
+        "soul_md": cap(
+            &crate::traces::TraceStore::redact(&agent.soul_md),
+            PROMPT_CAP,
+        ),
     }))
 }
 

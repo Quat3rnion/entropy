@@ -138,6 +138,45 @@ fn agent_show_returns_definition_and_caps_long_prompts() {
 }
 
 #[test]
+fn agent_show_redacts_secret_looking_prompt_values() {
+    let (controller, project) = fixture("state-agent-show-redact");
+    let ctx = context(&controller, &project, "orchestrator");
+    let mut definition = agent("helper", AgentScope::Project(project.clone()));
+    definition.system_prompt =
+        "Check the deploy token Bearer sk-fixture-secret-value-123456 before shipping.".into();
+    definition.soul_md = "api_key: fixture-soul-secret-789 stays out of chat".into();
+    controller.create_named_agent(&definition).unwrap();
+    let out =
+        parsed(state_tools::agent_show(&controller, &json!({"name": "helper"}), &ctx).unwrap());
+    // The module promises no output carries a secret value: credential-like
+    // text inside stored prompts is redacted, not shown.
+    let prompt = out["system_prompt"].as_str().unwrap();
+    assert!(
+        !prompt.contains("sk-fixture-secret-value-123456"),
+        "secret leaked into system_prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("[redacted]"),
+        "secret not redacted: {prompt}"
+    );
+    let soul = out["soul_md"].as_str().unwrap();
+    assert!(
+        !soul.contains("fixture-soul-secret-789"),
+        "secret leaked into soul_md: {soul}"
+    );
+    assert!(soul.contains("[redacted]"), "secret not redacted: {soul}");
+    // The stored definition keeps its real text.
+    let stored = controller
+        .agents
+        .resolve("helper", &project)
+        .unwrap()
+        .unwrap();
+    assert!(stored
+        .system_prompt
+        .contains("sk-fixture-secret-value-123456"));
+}
+
+#[test]
 fn agent_show_reports_profiles_using_it() {
     let controller =
         Arc::new(Controller::open_fixture(&Controller::scratch("state-agent-in-use"), 1).unwrap());
