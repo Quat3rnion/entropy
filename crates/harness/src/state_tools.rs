@@ -525,8 +525,21 @@ pub fn provider_test(controller: &Controller, args: &Value) -> Result<ToolResult
 pub fn card_transcript_read(
     controller: &Controller,
     args: &Value,
+    ctx: &ToolContext<'_>,
 ) -> Result<ToolResult, ToolError> {
+    // Fail closed without a project scope, like the other state tools, and
+    // only read runs recorded for a card in the caller's own project.
+    let project = project(ctx)?;
     let card_id = string_arg(args, "card_id")?;
+    let card = controller
+        .board
+        .card(card_id)
+        .map_err(|err| ToolError::Workspace(err.to_string()))?;
+    if card.project_id != project {
+        return Err(ToolError::Workspace(format!(
+            "Card '{card_id}' does not belong to this project."
+        )));
+    }
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
     let limit = args
         .get("limit")

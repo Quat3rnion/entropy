@@ -384,6 +384,7 @@ fn provider_test_reuses_the_probe_and_never_returns_credentials() {
 #[test]
 fn card_transcript_read_pages_and_caps() {
     let (controller, project) = fixture("state-transcript");
+    let ctx = context(&controller, &project, "orchestrator");
     let card = controller
         .board
         .create_card(&project, "Card", "Body", 2, &[])
@@ -407,8 +408,12 @@ fn card_transcript_read_pages_and_caps() {
         .append(&session.id, "assistant", &"y".repeat(9_000))
         .unwrap();
     let out = parsed(
-        state_tools::card_transcript_read(&controller, &json!({"card_id": card.id, "limit": 3}))
-            .unwrap(),
+        state_tools::card_transcript_read(
+            &controller,
+            &json!({"card_id": card.id, "limit": 3}),
+            &ctx,
+        )
+        .unwrap(),
     );
     assert_eq!(out["total_entries"], 6);
     assert_eq!(out["entries"].as_array().unwrap().len(), 3);
@@ -417,6 +422,7 @@ fn card_transcript_read_pages_and_caps() {
         state_tools::card_transcript_read(
             &controller,
             &json!({"card_id": card.id, "offset": 5, "limit": 3}),
+            &ctx,
         )
         .unwrap(),
     );
@@ -431,6 +437,7 @@ fn card_transcript_read_pages_and_caps() {
     let refused = state_tools::card_transcript_read(
         &controller,
         &json!({"card_id": card.id, "session_id": other.id}),
+        &ctx,
     );
     assert!(refused.is_err());
     // A card without runs says so.
@@ -438,7 +445,46 @@ fn card_transcript_read_pages_and_caps() {
         .board
         .create_card(&project, "Empty", "Body", 2, &[])
         .unwrap();
-    assert!(state_tools::card_transcript_read(&controller, &json!({"card_id": empty.id})).is_err());
+    assert!(
+        state_tools::card_transcript_read(&controller, &json!({"card_id": empty.id}), &ctx)
+            .is_err()
+    );
+}
+
+#[test]
+fn card_transcript_read_refuses_a_card_from_another_project() {
+    let (controller, project) = fixture("state-transcript-scope");
+    let other_project = controller.board.create_project("Other").unwrap().id;
+    let foreign = controller
+        .board
+        .create_card(&other_project, "Foreign", "Body", 2, &[])
+        .unwrap();
+    let session = controller
+        .sessions
+        .create("worker", &other_project, "Do the work")
+        .unwrap();
+    controller
+        .sessions
+        .link_card(&foreign.id, &session.id)
+        .unwrap();
+    controller
+        .sessions
+        .append(&session.id, "user", "recorded in another project")
+        .unwrap();
+    // A chat scoped to `project` must not read another project's recorded
+    // run, even when the card id exists and has entries.
+    let ctx = context(&controller, &project, "orchestrator");
+    let refused =
+        state_tools::card_transcript_read(&controller, &json!({"card_id": foreign.id}), &ctx);
+    assert!(refused.is_err(), "cross-project read must be refused");
+    // Without a project scope the tool fails closed like the other state
+    // tools.
+    let mut bare = context(&controller, &project, "orchestrator");
+    bare.services.project = None;
+    assert!(
+        state_tools::card_transcript_read(&controller, &json!({"card_id": foreign.id}), &bare)
+            .is_err()
+    );
 }
 
 fn memory_entry(title: &str, body: &str, scope: MemoryScope) -> MemoryEntry {

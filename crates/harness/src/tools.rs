@@ -2034,7 +2034,7 @@ impl Builtin {
             Self::ProvidersList => crate::state_tools::providers_list(args, ctx),
             Self::ProviderTest => crate::state_tools::provider_test(state_controller(run)?, args),
             Self::CardTranscriptRead => {
-                crate::state_tools::card_transcript_read(state_controller(run)?, args)
+                crate::state_tools::card_transcript_read(state_controller(run)?, args, ctx)
             }
             Self::MemorySearch => crate::state_tools::memory_search(args, ctx),
         }
