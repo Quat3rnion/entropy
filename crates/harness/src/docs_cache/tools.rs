@@ -112,7 +112,9 @@ pub(crate) fn docs_list(
     Ok(ok(out))
 }
 
-/// `docs_search`: ranked full-text hits with an honest mode.
+/// `docs_search`: ranked hits with an honest mode. Full text is the floor
+/// and always works; vectors join only when a provider is configured, and
+/// the mode, reason, and coverage gap are always stated.
 pub(crate) fn docs_search(
     args: &serde_json::Value,
     docs: Option<&DocsStore>,
@@ -142,7 +144,33 @@ pub(crate) fn docs_search(
             limit as usize
         }
     };
-    let outcome = search::search(docs, query, library, version).map_err(ToolError::Workspace)?;
+    let settings = docs.embed_settings().map_err(ToolError::Workspace)?;
+    let outcome = match settings {
+        None => search::search(docs, query, library, version).map_err(ToolError::Workspace)?,
+        Some(settings) => {
+            // The key comes from the secret store; a secret that cannot be
+            // read degrades to the honest full-text floor instead of
+            // failing the search.
+            match crate::docs_cache::embed::resolve_key(&settings, secrets) {
+                Err(err) => {
+                    let mut outcome = search::search(docs, query, library, version)
+                        .map_err(ToolError::Workspace)?;
+                    outcome.reason = Some(format!("{err}; results are full-text only"));
+                    outcome
+                }
+                Ok(key) => search::search_hybrid(
+                    docs,
+                    query,
+                    library,
+                    version,
+                    &settings,
+                    key.as_deref(),
+                    limit,
+                )
+                .map_err(ToolError::Workspace)?,
+            }
+        }
+    };
     let mut out = String::from(SEARCH_MODE_LINE);
     out.push('\n');
     out.push_str(&format!(
@@ -150,6 +178,9 @@ pub(crate) fn docs_search(
         outcome.mode.key(),
         outcome.reason.unwrap_or_else(|| "full ranking".into())
     ));
+    if let Some(coverage) = &outcome.coverage {
+        out.push_str(&format!("coverage: {coverage}\n"));
+    }
     let filters = match (library, version) {
         (Some(library), Some(version)) => format!(", library {library}, version {version}"),
         (Some(library), None) => format!(", library {library}"),

@@ -230,8 +230,45 @@ pub struct RawHit {
     pub score: f64,
 }
 
+/// The saved embedding provider settings. The API key is not stored here:
+/// it is a named secret in the secret store, and `secret_name` points at
+/// it. `dim` is the vector dimension the probe on save recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbedSettings {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub secret_name: Option<String>,
+    pub dim: u32,
+    pub probed_at: DateTime<Utc>,
+}
+
+impl EmbedSettings {
+    /// The stable identity of this embedding model. The same string
+    /// identifies vector rows and usage rows, and a vector from one model
+    /// never mixes with another.
+    pub fn model_label(&self) -> String {
+        format!("capability:embed:{}/{}", self.provider, self.model)
+    }
+}
+
 fn error(err: impl std::fmt::Display) -> String {
     format!("docs store: {err}")
+}
+
+/// Decode a little-endian f32 blob stored in the vectors table.
+fn decode_f32_blob(bytes: &[u8]) -> Result<Vec<f32>, rusqlite::Error> {
+    if bytes.len() % 4 != 0 {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Blob,
+            "vector blob is not a whole number of f32 values".into(),
+        ));
+    }
+    Ok(bytes
+        .chunks(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect())
 }
 
 fn now() -> DateTime<Utc> {
@@ -368,6 +405,15 @@ impl DocsStore {
                  last_modified TEXT,
                  checked_at TEXT NOT NULL,
                  PRIMARY KEY (host, path)
+             );
+             CREATE TABLE IF NOT EXISTS embed_settings (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 provider TEXT NOT NULL,
+                 base_url TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 secret_name TEXT,
+                 dim INTEGER NOT NULL,
+                 probed_at TEXT NOT NULL
              );",
         )
         .map_err(error)?;
@@ -666,6 +712,11 @@ impl DocsStore {
         for chunk_id in &stale {
             tx.execute("DELETE FROM chunk_fts WHERE rowid = ?1", params![chunk_id])
                 .map_err(error)?;
+            // Replaced chunks lose their vectors: a vector from one model
+            // never mixes with another, and an orphan vector matches
+            // nothing.
+            tx.execute("DELETE FROM vectors WHERE chunk_id = ?1", params![chunk_id])
+                .map_err(error)?;
         }
         tx.execute("DELETE FROM chunks WHERE page_id = ?1", params![page_id])
             .map_err(error)?;
@@ -954,6 +1005,298 @@ impl DocsStore {
         )
         .map_err(error)?;
         Ok(())
+    }
+
+    // ---------- embeddings and vectors (DC3) ----------
+
+    /// The saved embedding provider settings, if any.
+    pub fn embed_settings(&self) -> Result<Option<EmbedSettings>, String> {
+        let conn = self.lock()?;
+        let settings: Option<EmbedSettings> = conn
+            .query_row(
+                "SELECT provider, base_url, model, secret_name, dim, probed_at
+                 FROM embed_settings WHERE id = 1",
+                [],
+                |row| {
+                    let probed: String = row.get(5)?;
+                    Ok(EmbedSettings {
+                        provider: row.get(0)?,
+                        base_url: row.get(1)?,
+                        model: row.get(2)?,
+                        secret_name: row.get(3)?,
+                        dim: row.get::<_, i64>(4)?.max(0) as u32,
+                        probed_at: Self::parse_timestamp(&probed).unwrap_or_else(|_| now()),
+                    })
+                },
+            )
+            .optional()
+            .map_err(error)?;
+        Ok(settings)
+    }
+
+    pub fn save_embed_settings(&self, settings: &EmbedSettings) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO embed_settings (id, provider, base_url, model, secret_name, dim, probed_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 provider = excluded.provider,
+                 base_url = excluded.base_url,
+                 model = excluded.model,
+                 secret_name = excluded.secret_name,
+                 dim = excluded.dim,
+                 probed_at = excluded.probed_at",
+            params![
+                settings.provider,
+                settings.base_url,
+                settings.model,
+                settings.secret_name,
+                settings.dim as i64,
+                Self::timestamp(settings.probed_at)
+            ],
+        )
+        .map_err(error)?;
+        Ok(())
+    }
+
+    /// Store one chunk vector. A model's vectors all share one dimension,
+    /// so (chunk_id, model_id) identifies the row; re-storing replaces it,
+    /// and a replay cannot double-insert.
+    pub fn store_vector(
+        &self,
+        chunk_id: i64,
+        model_id: &str,
+        dim: u32,
+        vector: &[f32],
+    ) -> Result<(), String> {
+        let mut bytes = Vec::with_capacity(vector.len() * 4);
+        for value in vector {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO vectors (chunk_id, model_id, dim, vector)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (chunk_id, model_id) DO UPDATE SET
+                 dim = excluded.dim,
+                 vector = excluded.vector",
+            params![chunk_id, model_id, dim as i64, bytes],
+        )
+        .map_err(error)?;
+        Ok(())
+    }
+
+    /// Vectors for one model inside the optional library and version
+    /// filters, joined to existing chunks so orphans never match.
+    pub fn vectors_for_model(
+        &self,
+        model_id: &str,
+        library: Option<&str>,
+        version: Option<&str>,
+    ) -> Result<Vec<(i64, Vec<f32>)>, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT v.chunk_id, v.vector
+                 FROM vectors v
+                 JOIN chunks c ON c.id = v.chunk_id
+                 JOIN pages p ON p.id = c.page_id
+                 JOIN versions ver ON ver.id = p.version_id
+                 JOIN libraries l ON l.id = ver.library_id
+                 WHERE v.model_id = ?1
+                   AND (?2 IS NULL OR l.name = ?2)
+                   AND (?3 IS NULL OR ver.version = ?3)",
+            )
+            .map_err(error)?;
+        let rows = stmt
+            .query_map(params![model_id, library, version], |row| {
+                let bytes: Vec<u8> = row.get(1)?;
+                let vector = decode_f32_blob(&bytes)?;
+                Ok((row.get(0)?, vector))
+            })
+            .map_err(error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(error)?;
+        Ok(rows)
+    }
+
+    /// Honest vector coverage for one model: how many chunks inside the
+    /// filters have a vector, out of all chunks inside the filters.
+    pub fn vector_coverage(
+        &self,
+        model_id: &str,
+        library: Option<&str>,
+        version: Option<&str>,
+    ) -> Result<(u64, u64), String> {
+        let conn = self.lock()?;
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM chunks c
+                 JOIN pages p ON p.id = c.page_id
+                 JOIN versions ver ON ver.id = p.version_id
+                 JOIN libraries l ON l.id = ver.library_id
+                 WHERE (?1 IS NULL OR l.name = ?1)
+                   AND (?2 IS NULL OR ver.version = ?2)",
+                params![library, version],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        let covered: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT v.chunk_id)
+                 FROM vectors v
+                 JOIN chunks c ON c.id = v.chunk_id
+                 JOIN pages p ON p.id = c.page_id
+                 JOIN versions ver ON ver.id = p.version_id
+                 JOIN libraries l ON l.id = ver.library_id
+                 WHERE v.model_id = ?3
+                   AND (?1 IS NULL OR l.name = ?1)
+                   AND (?2 IS NULL OR ver.version = ?2)",
+                params![library, version, model_id],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        Ok((covered.max(0) as u64, total.max(0) as u64))
+    }
+
+    /// Chunks that have no vector for `model_id`, in page and ordinal
+    /// order, at most `limit`. The embeddings phase embeds exactly these.
+    pub fn chunks_needing_vectors(
+        &self,
+        model_id: &str,
+        library_id: i64,
+        version_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<(i64, String, String)>, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.id, c.content_hash, c.text
+                 FROM chunks c
+                 JOIN pages p ON p.id = c.page_id
+                 LEFT JOIN vectors v ON v.chunk_id = c.id AND v.model_id = ?1
+                 WHERE v.chunk_id IS NULL
+                   AND p.version_id IN (
+                       SELECT id FROM versions
+                       WHERE library_id = ?2
+                         AND (?3 IS NULL OR id = ?3)
+                   )
+                 ORDER BY c.page_id, c.ordinal
+                 LIMIT ?4",
+            )
+            .map_err(error)?;
+        let rows = stmt
+            .query_map(params![model_id, library_id, version_id, limit], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(error)?;
+        Ok(rows)
+    }
+
+    /// Delete every vector of one model. Returns how many rows went.
+    pub fn delete_vectors_for_model(&self, model_id: &str) -> Result<u64, String> {
+        let conn = self.lock()?;
+        let removed = conn
+            .execute("DELETE FROM vectors WHERE model_id = ?1", params![model_id])
+            .map_err(error)?;
+        Ok(removed as u64)
+    }
+
+    /// Libraries that hold at least one chunk, for queueing re-embed jobs.
+    pub fn libraries_with_chunks(&self) -> Result<Vec<i64>, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT ver.library_id
+                 FROM chunks c
+                 JOIN pages p ON p.id = c.page_id
+                 JOIN versions ver ON ver.id = p.version_id
+                 ORDER BY ver.library_id",
+            )
+            .map_err(error)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(error)?;
+        Ok(rows)
+    }
+
+    /// Mark every version of one library stale without touching fetch
+    /// times. Returns how many versions changed.
+    pub fn mark_library_versions_stale(&self, library_id: i64) -> Result<u64, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE versions SET state = 'stale'
+                 WHERE library_id = ?1 AND state <> 'stale'",
+                params![library_id],
+            )
+            .map_err(error)?;
+        Ok(changed as u64)
+    }
+
+    /// Restore stale versions of one library to indexed after a completed
+    /// re-embed. Returns how many versions changed.
+    pub fn restore_library_versions_indexed(&self, library_id: i64) -> Result<u64, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE versions SET state = 'indexed'
+                 WHERE library_id = ?1 AND state = 'stale'",
+                params![library_id],
+            )
+            .map_err(error)?;
+        Ok(changed as u64)
+    }
+
+    /// Restore one stale version to indexed after its embeddings completed.
+    /// Returns whether a version changed.
+    pub fn restore_version_indexed(&self, version_id: i64) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE versions SET state = 'indexed' WHERE id = ?1 AND state = 'stale'",
+                params![version_id],
+            )
+            .map_err(error)?;
+        Ok(changed > 0)
+    }
+
+    /// Display data for one chunk, for vector hits full text missed.
+    pub fn hit_for_chunk(&self, chunk_id: i64) -> Result<Option<RawHit>, String> {
+        let conn = self.lock()?;
+        let hit: Option<RawHit> = conn
+            .query_row(
+                "SELECT c.id, l.name, ver.version, p.uri, c.heading_path,
+                        c.text, c.byte_start, c.byte_end
+                 FROM chunks c
+                 JOIN pages p ON p.id = c.page_id
+                 JOIN versions ver ON ver.id = p.version_id
+                 JOIN libraries l ON l.id = ver.library_id
+                 WHERE c.id = ?1",
+                params![chunk_id],
+                |row| {
+                    let heading: String = row.get(4)?;
+                    Ok(RawHit {
+                        chunk_id: row.get(0)?,
+                        library: row.get(1)?,
+                        version: row.get(2)?,
+                        page_uri: row.get(3)?,
+                        heading_path: serde_json::from_str(&heading).unwrap_or_default(),
+                        excerpt: row.get(5)?,
+                        score: 0.0,
+                        byte_start: row.get::<_, i64>(6)?.max(0) as u64,
+                        byte_end: row.get::<_, i64>(7)?.max(0) as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(error)?;
+        Ok(hit)
     }
 
     // ---------- settings and misc ----------

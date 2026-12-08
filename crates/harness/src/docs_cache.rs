@@ -3,10 +3,11 @@
 //! from it. Design: `docs/docs-cache-design.md` (card t_133241ca).
 //!
 //! The store is a separate SQLite database at `<state>/docs/docs.db`. The
-//! chunker and indexer are pure code over text. Search is full-text in this
-//! milestone and gains vectors later. Nothing here touches the network until
-//! the job model lands.
+//! chunker and indexer are pure code over text. Search is full-text unless
+//! an embedding provider is configured, and then it fuses both retrievals.
+//! The job model owns every network effect.
 
+pub mod embed;
 pub mod jobs;
 pub mod store;
 pub(crate) mod tools;
@@ -21,8 +22,8 @@ pub use jobs::{
     JobState,
 };
 pub use store::{
-    CheckState, DocsStore, IndexReport, Library, PageRecord, SourceKind, SourceLimits, Version,
-    VersionOrigin, VersionState,
+    CheckState, DocsStore, EmbedSettings, IndexReport, Library, PageRecord, SourceKind,
+    SourceLimits, Version, VersionOrigin, VersionState,
 };
 
 /// Mask credential patterns and known stored secret values from text that is

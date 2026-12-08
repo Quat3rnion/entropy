@@ -8,6 +8,8 @@
 use crate::docs_cache::store::{DocsStore, VersionOrigin, VersionState};
 use crate::effect::EffectLedger;
 use crate::resource_guard::Scope;
+use crate::secret_store::SecretStore;
+use crate::usage::UsageLedger;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -437,6 +439,12 @@ pub struct JobContext<'a> {
     pub effects: &'a EffectLedger,
     pub resources: Arc<crate::resource_guard::Store>,
     pub config: FetchConfig,
+    /// The usage ledger, when the runner is attached to a controller.
+    /// Embedding batches record their charge through it.
+    pub usage: Option<&'a UsageLedger>,
+    /// The secret store, when the runner is attached to a controller.
+    /// Embedding keys are named secrets in it.
+    pub secrets: Option<&'a SecretStore>,
 }
 
 /// The outcome of running one job, for honest reporting.
@@ -504,7 +512,7 @@ impl<'a> JobContext<'a> {
         let outcome = match job.kind {
             JobKind::Fetch | JobKind::Refresh => self.run_website_job(job, ticket, hook),
             JobKind::Index => self.run_index_job(job, ticket),
-            JobKind::Embed => Err("embedding is not configured yet".to_string()),
+            JobKind::Embed => self.run_embed_job(job, ticket),
             JobKind::Remove => Err("library removal is not wired yet".to_string()),
         };
         match outcome {
@@ -536,6 +544,17 @@ impl<'a> JobContext<'a> {
             scope,
             id: ticket.id,
         })
+    }
+
+    /// Whether a job carries a cancellation request. Checked between units
+    /// of work, never inside one.
+    fn cancellation_requested(&self, job_id: &str) -> Result<bool, String> {
+        Ok(self
+            .store
+            .job(job_id)
+            .map_err(|err| error(err))?
+            .map(|job| job.cancel_requested)
+            .unwrap_or(false))
     }
 
     fn run_website_job(
@@ -594,14 +613,23 @@ impl<'a> JobContext<'a> {
         if crawl.canceled {
             self.store
                 .set_job_state(&job.id, JobState::Canceled, None)?;
-        } else if let Some(stopped) = crawl.stopped.as_deref() {
-            // Done, but honest about the limit that ended the crawl.
-            self.store
-                .set_job_state(&job.id, JobState::Done, Some(stopped))?;
         } else {
-            self.store
-                .set_version_state(version_id, VersionState::Indexed, Utc::now())?;
-            self.store.set_job_state(&job.id, JobState::Done, None)?;
+            // Embed what was fetched, when a provider is configured. A
+            // failure fails the job with the provider's reason; the pages
+            // stay stored and the next run re-checks them.
+            crate::docs_cache::embed::embed_library(self, &job.id, library.id, Some(version_id))?;
+            if self.cancellation_requested(&job.id)? {
+                self.store
+                    .set_job_state(&job.id, JobState::Canceled, None)?;
+            } else if let Some(stopped) = crawl.stopped.as_deref() {
+                // Done, but honest about the limit that ended the crawl.
+                self.store
+                    .set_job_state(&job.id, JobState::Done, Some(stopped))?;
+            } else {
+                self.store
+                    .set_version_state(version_id, VersionState::Indexed, Utc::now())?;
+                self.store.set_job_state(&job.id, JobState::Done, None)?;
+            }
         }
         Ok(JobOutcome {
             job: self
@@ -623,7 +651,14 @@ impl<'a> JobContext<'a> {
         let _ = self.store.job_heartbeat(&job.id);
         let explorer = crate::fs::FileExplorer::new(crate::fs::FileExplorer::default_roots());
         let report = self.store.index_local(library.id, &explorer)?;
-        self.store.set_job_state(&job.id, JobState::Done, None)?;
+        // Embed the indexed chunks, when a provider is configured.
+        crate::docs_cache::embed::embed_library(self, &job.id, library.id, None)?;
+        if self.cancellation_requested(&job.id)? {
+            self.store
+                .set_job_state(&job.id, JobState::Canceled, None)?;
+        } else {
+            self.store.set_job_state(&job.id, JobState::Done, None)?;
+        }
         Ok(JobOutcome {
             job: self
                 .store
@@ -633,6 +668,32 @@ impl<'a> JobContext<'a> {
             pages_fetched: report.pages as u64,
             pages_skipped_completed: 0,
             bytes_fetched: report.bytes as u64,
+        })
+    }
+
+    fn run_embed_job(&self, job: &Job, _ticket: DocsTicket) -> Result<JobOutcome, String> {
+        let library = self
+            .store
+            .library(job.library_id)
+            .ok_or_else(|| error("the library no longer exists"))?;
+        let _ = self.store.job_heartbeat(&job.id);
+        let report =
+            crate::docs_cache::embed::embed_library(self, &job.id, library.id, job.version_id)?;
+        if self.cancellation_requested(&job.id)? {
+            self.store
+                .set_job_state(&job.id, JobState::Canceled, None)?;
+        } else {
+            self.store.set_job_state(&job.id, JobState::Done, None)?;
+        }
+        Ok(JobOutcome {
+            job: self
+                .store
+                .job(&job.id)
+                .map_err(|err| error(err))?
+                .ok_or_else(|| error("job vanished"))?,
+            pages_fetched: report.chunks,
+            pages_skipped_completed: 0,
+            bytes_fetched: 0,
         })
     }
 }

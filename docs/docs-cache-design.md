@@ -205,9 +205,15 @@ An embedding provider is configured in the Docs settings (Admin only):
 
 - The indexer embeds chunks in batches (64 chunks per request by default) as
   part of the fetch or index job, when a provider is configured.
-- Embedding batches go through the spending gate: they count against the USD
-  limits, and each batch has a stable effect key, like other capability calls.
-  Usage rows use the model label `capability:embed:<provider>/<model>`.
+- Embedding batches go through the usage ledger like other capability calls:
+  each batch has a stable effect key; its usage row carries the
+  `capability-request-` prefix, uses the model label
+  `capability:embed:<provider>/<model>`, records the usage the provider
+  reports (cost stays unknown when a provider does not report it), and is
+  settled when the batch completes or fails, so a retry never leaves a row
+  pending. The USD cap check for these batches needs a project context the
+  controller sweep does not have yet; it is deferred to the settings and
+  provider-record milestone.
 - If the provider or model changes, existing vectors do not match. The
   controller marks them stale, queues a re-embed job, and search uses only
   vectors whose model_id matches the configured one.

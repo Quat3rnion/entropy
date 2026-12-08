@@ -863,6 +863,8 @@ impl Controller {
             effects: &self.effects,
             resources: self.resources.clone(),
             config,
+            usage: Some(self.usage.as_ref()),
+            secrets: Some(self.secrets.as_ref()),
         };
         context.run_pending()
     }

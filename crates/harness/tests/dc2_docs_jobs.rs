@@ -206,6 +206,10 @@ fn run_jobs(controller: &Controller, config: &FetchConfig) -> Result<(), String>
         effects: &controller.effects,
         resources: controller.resources.clone(),
         config: config.clone(),
+        // DC2 tests never configure a provider, so the embeddings phase
+        // never needs the usage or secret stores.
+        usage: None,
+        secrets: None,
     };
     context.run_pending()?;
     Ok(())
@@ -296,6 +300,8 @@ fn the_crawl_stops_at_the_depth_limit() {
         effects: &controller.effects,
         resources: controller.resources.clone(),
         config: config(&site),
+        usage: None,
+        secrets: None,
     };
     context.run_pending().unwrap();
     let job = controller.docs.job(&job.id).unwrap().unwrap();
@@ -511,6 +517,8 @@ fn a_crashed_job_resumes_without_replaying_a_completed_fetch() {
         effects: &controller.effects,
         resources: controller.resources.clone(),
         config: config(&site),
+        usage: None,
+        secrets: None,
     };
     let recovered = context.recover_stale().unwrap();
     assert_eq!(recovered, 1);
@@ -558,6 +566,8 @@ fn a_canceled_job_stops_between_pages() {
         effects: &controller.effects,
         resources: controller.resources.clone(),
         config: config(&site),
+        usage: None,
+        secrets: None,
     };
     // Cancel once the first stored page is done: the worker finishes the
     // current page, then stops between pages.
@@ -601,6 +611,8 @@ fn a_redirect_that_leaves_the_source_scope_ends_the_page() {
         effects: &controller.effects,
         resources: controller.resources.clone(),
         config: config(&site),
+        usage: None,
+        secrets: None,
     };
     context.run_pending().unwrap();
     let job = controller.docs.job(&job.id).unwrap().unwrap();
@@ -664,6 +676,8 @@ fn a_non_public_destination_is_denied() {
         effects: &controller.effects,
         resources: controller.resources.clone(),
         config: config(&site),
+        usage: None,
+        secrets: None,
     };
     context.run_pending().unwrap();
     let job = controller.docs.job(&job.id).unwrap().unwrap();
@@ -702,6 +716,8 @@ fn an_oversized_response_is_denied() {
         effects: &controller.effects,
         resources: controller.resources.clone(),
         config: config(&site),
+        usage: None,
+        secrets: None,
     };
     context.run_pending().unwrap();
     let job = controller.docs.job(&job.id).unwrap().unwrap();
@@ -745,6 +761,8 @@ fn politeness_spaces_requests_to_one_host() {
             // Use the source row's politeness, as production does.
             politeness_ms: None,
         },
+        usage: None,
+        secrets: None,
     };
     let started = Instant::now();
     context.run_pending().unwrap();
@@ -782,6 +800,8 @@ fn the_docs_resource_ticket_limits_docs_work() {
         effects: &controller.effects,
         resources: controller.resources.clone(),
         config: config(&site),
+        usage: None,
+        secrets: None,
     };
     context.run_pending().unwrap();
     let job = controller.docs.job(&job.id).unwrap().unwrap();
