@@ -483,7 +483,7 @@ fn auto_dispatch_starts_triaged_single_and_child_cards_without_a_reviewer() {
 }
 
 #[test]
-fn the_sweep_does_not_promote_todo_cards() {
+fn the_sweep_promotes_a_todo_whose_dependencies_are_done_without_a_board_read() {
     let f = Fixture::new();
     let settings = ProjectSettings {
         auto_review_profile: None,
@@ -493,11 +493,6 @@ fn the_sweep_does_not_promote_todo_cards() {
     f.c.board
         .set_project_settings(&f.project, &settings)
         .unwrap();
-    let ready =
-        f.c.board
-            .create_card(&f.project, "Ready", "", 2, &[])
-            .unwrap();
-    f.c.board.ready(&ready.id).unwrap();
     let todo =
         f.c.board
             .create_triage_card(&f.project, "Todo", "", 1)
@@ -505,18 +500,47 @@ fn the_sweep_does_not_promote_todo_cards() {
     f.c.board
         .specify_card(&todo.id, "Goal", "Approach", "Check")
         .unwrap();
+    let parent =
+        f.c.board
+            .create_card(&f.project, "Parent", "", 0, &[])
+            .unwrap();
+    let blocked =
+        f.c.board
+            .create_triage_card(&f.project, "Blocked", "", 1)
+            .unwrap();
+    f.c.board
+        .specify_card(&blocked.id, "Goal", "Approach", "Check")
+        .unwrap();
+    f.c.board.link(&parent.id, &blocked.id).unwrap();
     assert_eq!(f.c.board.card(&todo.id).unwrap().status, CardStatus::Todo);
+    assert_eq!(
+        f.c.board.card(&blocked.id).unwrap().status,
+        CardStatus::Todo
+    );
+    // No GET /api/board and no manual tick: only the sweep.
     f.c.auto_sweep_project_report(&f.project, &settings, &CardRunPolicy::default())
         .unwrap();
-    assert!(!f.c.board.attempts(&ready.id).unwrap().is_empty());
-    // The existing manual tick promotes Todo cards. The sweep does not.
-    assert_eq!(f.c.board.card(&todo.id).unwrap().status, CardStatus::Todo);
-    assert!(f.c.board.attempts(&todo.id).unwrap().is_empty());
+    assert_ne!(f.c.board.card(&todo.id).unwrap().status, CardStatus::Todo);
+    // An open dependency keeps a Todo card waiting.
+    assert_eq!(
+        f.c.board.card(&blocked.id).unwrap().status,
+        CardStatus::Todo
+    );
 }
 
 #[test]
-fn the_sweep_skips_an_offline_project_with_no_local_provider() {
+fn the_sweep_skips_an_offline_project_and_says_so_once() {
     let f = Fixture::new();
+    // A local provider exists, but an offline project builds no model adapter.
+    f.c.providers
+        .create(
+            "Local fixture",
+            crate::provider_config::ProviderKind::Local,
+            "local-model",
+            Some("http://127.0.0.1:9"),
+            crate::provider_config::AuthSource::None,
+        )
+        .unwrap();
     let settings = ProjectSettings {
         auto_review_profile: None,
         auto_review_binding: None,
@@ -531,10 +555,50 @@ fn the_sweep_skips_an_offline_project_with_no_local_provider() {
             .create_card(&f.project, "Offline", "", 1, &[])
             .unwrap();
     f.c.board.ready(&card.id).unwrap();
+    for _ in 0..3 {
+        f.c.auto_sweep_project_report(&f.project, &settings, &CardRunPolicy::default())
+            .unwrap();
+    }
+    assert!(f.c.board.attempts(&card.id).unwrap().is_empty());
+    assert_eq!(f.c.board.card(&card.id).unwrap().status, CardStatus::Ready);
+    let notes: Vec<_> =
+        f.c.notifications
+            .list(false)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.body.contains("it is offline"))
+            .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].body.contains("not even a local one"));
+}
+
+#[test]
+fn the_sweep_skips_a_local_only_project_without_a_local_provider_and_says_so() {
+    let f = Fixture::new();
+    let settings = ProjectSettings {
+        auto_review_profile: None,
+        auto_review_binding: None,
+        local_only: true,
+        ..f.settings.clone()
+    };
+    f.c.board
+        .set_project_settings(&f.project, &settings)
+        .unwrap();
+    let card =
+        f.c.board
+            .create_card(&f.project, "Local only", "", 1, &[])
+            .unwrap();
+    f.c.board.ready(&card.id).unwrap();
     f.c.auto_sweep_project_report(&f.project, &settings, &CardRunPolicy::default())
         .unwrap();
     assert!(f.c.board.attempts(&card.id).unwrap().is_empty());
-    assert_eq!(f.c.board.card(&card.id).unwrap().status, CardStatus::Ready);
+    assert!(f
+        .c
+        .notifications
+        .list(false)
+        .unwrap()
+        .iter()
+        .any(|n| n.body.contains("no enabled local provider")));
 }
 
 #[test]

@@ -84,7 +84,7 @@ module.exports = suite('auto-dispatch', [
     assert.equal(await region.getByText('Auto-dispatch saved.').count(), 0);
   }},
   ...[[true, 'ready', true], [false, 'ready', false], [true, 'blocked', false]].map(([hold, status, shown]) => ({
-    name: `a card ${hold ? 'on hold' : 'not on hold'} in ${status} ${shown ? 'says to start it with Run' : 'shows no hold note'}`, needs: ['cards'], fn: async t => {
+    name: `a card ${hold ? 'on hold' : 'not on hold'} in ${status} ${shown ? 'says to start it with Run' : 'shows no hold note'}`, needs: ['cards'], boardMode: 'kanban', fn: async t => {
       const fake = controller(t.page, 'auto-dispatch');
       const card = {...t.data.cards[0], status, title: 'Released card', ...(hold ? {auto_dispatch_hold: true} : {})};
       await fake.json('GET /api/board', {cards: [card], decisions: []});
@@ -96,14 +96,20 @@ module.exports = suite('auto-dispatch', [
         budget: {card_id: card.id, status: 'unavailable'}, spending: NO_SPEND, 'best-of': null, transcript: null,
       })) await fake.json(`GET /api/cards/${card.id}/${path}`, body);
       await fake.json(`GET /api/checks/${card.id}`, []);
-      await t.open(); await t.openDrawer(card.title);
+      await t.open();
+      await t.page.locator(`.k-card[data-card="${card.id}"]`).click();
+      await t.page.getByRole('complementary', {name: 'Card inspector'}).waitFor();
+      const badge = t.page.locator('[data-hold-badge]');
       const note = t.page.locator('[data-dispatch-hold]');
       if (shown) {
         await note.waitFor({timeout: 3000});
         assert.match(await note.innerText(), /On hold: start it with Run/);
+        assert.equal(await badge.count(), 1);
+        assert.match(await badge.innerText(), /On hold/);
       } else {
         await t.page.getByRole('heading', {name: card.title, exact: true}).waitFor();
         assert.equal(await note.count(), 0);
+        assert.equal(await badge.count(), 0);
       }
     },
   })),

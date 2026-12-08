@@ -21,7 +21,7 @@ You do not need an approved reviewer. Without one, a finished card goes to Revie
 
 To start cards only by hand, open **Settings**, then **Project workflow**, then **Auto-dispatch**. Clear **Start Ready cards automatically** and save. When sign-in is on, you need the Admin or Owner role. A card with the older per-card **auto run** override still starts when auto-dispatch is off.
 
-Only Ready cards start. A Todo card stays Todo until you move it. If you release a running card, or approve a plan with **Approve plan only**, the card is on hold. The card shows "On hold: start it with Run", and auto-dispatch does not start it until you run it.
+A Todo card becomes Ready when its dependencies are done, and auto-dispatch then starts it. Auto-dispatch skips an offline project, because an offline project does not run models, and a local-only project that has no enabled local provider; it shows a notification that says why. If you release a running card, or approve a plan with **Approve plan only**, the card is on hold. The card shows "On hold: start it with Run", and auto-dispatch does not start it until you run it.
 
 ## Set a run budget
 

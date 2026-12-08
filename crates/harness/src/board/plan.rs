@@ -226,6 +226,7 @@ impl Board {
         id: &str,
         revision: u64,
         change: Change,
+        hold: bool,
     ) -> Result<CardPlan, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -291,6 +292,11 @@ impl Board {
         }
         Self::save(&tx, &card)?;
         record(&tx, id, kind, &plan)?;
+        // "Approve plan only": hold the card in the same transaction, so the
+        // sweep cannot see it Ready and unheld.
+        if hold && kind == "plan.approved" {
+            Self::hold_in(&tx, id)?;
+        }
         tx.commit().map_err(board_io)?;
         Ok(plan)
     }

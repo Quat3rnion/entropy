@@ -16,6 +16,8 @@ const stamp = '2026-11-29T08:00:00Z';
   const existing = await call('GET', '/projects'); if (existing.length && process.env.SEED_FORCE !== '1') { console.log(`controller already has ${existing.length} project(s); not seeding (SEED_FORCE=1 to add anyway)`); return; }
   const P = (await call('POST', '/projects', {name: 'Scheduler hardening'})).id;
   if (process.env.SEED_DIRECTORY) await call('POST', `/projects/${P}/location`, {directory: process.env.SEED_DIRECTORY}); // enroll a checkout so the Files view has data
+  // The seeded cards are fixtures. Without a model they would fail if auto-dispatch started them.
+  await call('PATCH', `/projects/${P}/settings`, {auto_dispatch: false});
   const card = async (title, body, priority, deps = []) => (await call('POST', `/projects/${P}/cards`, {title, body, priority, dependencies: deps})).id;
   // Hold deterministic workflow fixtures; the normal tick starts a controller agent.
   const tick = () => call('POST', '/tick', {project_id: P, external_worker: true});

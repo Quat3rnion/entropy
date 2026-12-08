@@ -831,12 +831,15 @@ impl Board {
     /// Keep the background sweep from starting this card until the operator
     /// starts it. Set by "Approve plan only" and by releasing a run.
     pub(crate) fn hold_auto_dispatch(&self, card_id: &str) -> Result<(), BoardError> {
-        let conn = self.lock()?;
-        if Self::auto_dispatch_held_in(&conn, card_id)? {
+        Self::hold_in(&*self.lock()?, card_id)
+    }
+
+    pub(crate) fn hold_in(conn: &Connection, card_id: &str) -> Result<(), BoardError> {
+        if Self::auto_dispatch_held_in(conn, card_id)? {
             return Ok(());
         }
         Self::event(
-            &conn,
+            conn,
             card_id,
             "dispatch.hold",
             "On hold: start it with Run.",
@@ -2693,7 +2696,14 @@ impl Board {
         attempt_id: &str,
         reason: Option<(BlockKind, &str)>,
     ) -> Result<bool, BoardError> {
-        self.release_attempt_with_checkout(attempt_id, reason, None)
+        self.release_attempt_with_checkout(attempt_id, reason, None, false)
+    }
+
+    /// An operator release: requeue the card and hold it back from automatic
+    /// dispatch in the same transaction, so the sweep cannot start it between
+    /// the two writes.
+    pub(crate) fn release_attempt_and_hold(&self, attempt_id: &str) -> Result<bool, BoardError> {
+        self.release_attempt_with_checkout(attempt_id, None, None, true)
     }
 
     fn release_attempt_with_checkout(
@@ -2701,6 +2711,7 @@ impl Board {
         attempt_id: &str,
         reason: Option<(BlockKind, &str)>,
         checkout: Option<&crate::delegation::PausedCheckout>,
+        hold: bool,
     ) -> Result<bool, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(board_io)?;
@@ -2766,6 +2777,9 @@ impl Board {
             };
             Self::save(&tx, &card)?;
             Self::event(&tx, &card.id, "card.requeued", card.status.as_str())?;
+            if hold {
+                Self::hold_in(&tx, &card.id)?;
+            }
         }
         use crate::card_run_lifecycle::Exit;
         let exit = match reason.map(|(kind, _)| kind) {

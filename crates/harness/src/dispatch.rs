@@ -82,22 +82,7 @@ impl Dispatcher {
         target: Option<&str>,
         manual: bool,
     ) -> Result<Vec<Decision>, BoardError> {
-        self.plan_with(project_id, target, manual, true)
-    }
-
-    /// `promote` moves Todo cards with no open prerequisite to Ready first,
-    /// as a manual tick does. The background sweep plans without it: it
-    /// starts Ready cards only.
-    pub(crate) fn plan_with(
-        &self,
-        project_id: &str,
-        target: Option<&str>,
-        manual: bool,
-        promote: bool,
-    ) -> Result<Vec<Decision>, BoardError> {
-        if promote {
-            self.board.promote_ready(project_id)?;
-        }
+        self.board.promote_ready(project_id)?;
         let cards = self.board.cards(project_id)?;
         let active = self.board.active_dispatch_slots(project_id)?;
         let by_id: std::collections::HashMap<&str, &Card> =

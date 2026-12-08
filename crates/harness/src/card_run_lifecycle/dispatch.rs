@@ -244,19 +244,16 @@ impl Controller {
         }
         let attempts = self.board.attempts(card_id).map_err(|e| e.to_string())?;
         for attempt in attempts.iter().filter(|a| a.finished_at.is_none()) {
+            // Requeue and hold in one transaction: the sweep must not start
+            // the card between the two writes.
             self.board
-                .retry_attempt(&attempt.id)
+                .release_attempt_and_hold(&attempt.id)
                 .map_err(|e| e.to_string())?;
         }
         if let Ok(Some(run)) = self.lifecycle.run_for_card(card_id) {
             let _ = self.lifecycle.fail(&run.id, "released by the operator");
         }
         self.resources.end_card(card_id)?;
-        // The operator took the card back. The sweep must not start it again
-        // until the operator runs it.
-        self.board
-            .hold_auto_dispatch(card_id)
-            .map_err(|e| e.to_string())?;
         self.board.card(card_id).map_err(|e| e.to_string())
     }
 
@@ -380,9 +377,25 @@ impl Controller {
         if !autonomous && !settings.auto_dispatch {
             return Ok(AutoSweepProjectReport::default());
         }
-        // An offline or local-only project can run only on a local provider.
-        // Do not reserve a card that cannot start.
-        if settings.network_forbidden()
+        // A Todo card whose dependencies are done becomes Ready, as on the
+        // board page, so this works with no browser open.
+        if settings.auto_dispatch {
+            self.board
+                .promote_ready(project_id)
+                .map_err(|e| e.to_string())?;
+        }
+        // Do not reserve a card that cannot start, and say why once.
+        // An offline project builds no model adapter, even with a local
+        // provider, so none of its cards can run. A local-only project needs
+        // an enabled local provider.
+        if settings.offline {
+            self.notify_project_once(
+                project_id,
+                "Automatic dispatch skipped this project: it is offline, and an offline project does not run models, not even a local one. Turn offline off to run its cards.",
+            );
+            return Ok(AutoSweepProjectReport::default());
+        }
+        if settings.local_only
             && !self
                 .providers
                 .list()
@@ -392,6 +405,10 @@ impl Controller {
                     provider.enabled && provider.kind == crate::provider_config::ProviderKind::Local
                 })
         {
+            self.notify_project_once(
+                project_id,
+                "Automatic dispatch skipped this project: it is local-only, and no enabled local provider exists. Enable a local provider to run its cards.",
+            );
             return Ok(AutoSweepProjectReport::default());
         }
         super::reconcile(self)?;
@@ -503,7 +520,12 @@ impl Controller {
             if self.board.card(&card.id).map_err(err)?.status != CardStatus::Ready {
                 return Ok(SweepStep::Skip);
             }
-            match self.dispatch_target(project_id, &card.id, None, None, false, false) {
+            // The operator can also release the card or approve its plan
+            // only after the events were read. Check the hold again.
+            if self.board.auto_dispatch_held(&card.id).map_err(err)? {
+                return Ok(SweepStep::Skip);
+            }
+            match self.dispatch_target(project_id, &card.id, None, None, false) {
                 Ok(()) => {}
                 Err(refusal) if refusal.temporary => {}
                 Err(refusal) => {
@@ -884,7 +906,7 @@ impl Controller {
     /// Start controller runs for eligible cards. A served controller waits
     /// for admission, not for inference or the terminal handoff.
     pub fn tick(&self, project_id: &str) -> Result<TickReport, String> {
-        self.tick_controller(project_id, None, None, None, true, true)
+        self.tick_controller(project_id, None, None, None, true)
             .map(|(report, _)| report)
     }
 
@@ -904,7 +926,7 @@ impl Controller {
         expected_profile: Option<&str>,
         queue_head: Option<&str>,
     ) -> Result<(), AdmissionRefusal> {
-        self.dispatch_target(project_id, card, expected_profile, queue_head, true, true)
+        self.dispatch_target(project_id, card, expected_profile, queue_head, true)
     }
 
     /// Reserve and start one card with the dispatcher's own admission and
@@ -917,7 +939,6 @@ impl Controller {
         expected_profile: Option<&str>,
         queue_head: Option<&str>,
         unattended: bool,
-        promote: bool,
     ) -> Result<(), AdmissionRefusal> {
         let (report, refusal) = self.tick_controller(
             project_id,
@@ -925,7 +946,6 @@ impl Controller {
             expected_profile,
             queue_head,
             unattended,
-            promote,
         )?;
         if report.reserved.iter().any(|id| id == card) {
             Ok(())
@@ -941,9 +961,8 @@ impl Controller {
         expected_profile: Option<&str>,
         queue_head: Option<&str>,
         unattended: bool,
-        promote: bool,
     ) -> Result<(TickReport, Option<AdmissionRefusal>), String> {
-        self.tick_with(project_id, target, unattended, promote, |card, attempt| {
+        self.tick_with(project_id, target, unattended, |card, attempt| {
             if let Some(owner) = self.dispatch_owner.get().and_then(std::sync::Weak::upgrade) {
                 let (send, receive) = std::sync::mpsc::channel();
                 let card = card.to_owned();
@@ -993,7 +1012,7 @@ impl Controller {
 
     /// Reserve work for a caller that implements the external-worker protocol.
     pub fn tick_external(&self, project_id: &str) -> Result<TickReport, String> {
-        self.tick_with(project_id, None, true, true, |card, attempt| {
+        self.tick_with(project_id, None, true, |card, attempt| {
             self.reserve_card(project_id, card, attempt)?
                 .then_some(())
                 .ok_or_else(|| AdmissionRefusal::waiting("no longer eligible"))
@@ -1008,19 +1027,14 @@ impl Controller {
         unattended: bool,
     ) -> Result<(TickReport, Option<String>), String> {
         let mut claimed = None;
-        let (report, _) = self.tick_with(
-            project_id,
-            Some(tracked),
-            unattended,
-            true,
-            |card, attempt| {
+        let (report, _) =
+            self.tick_with(project_id, Some(tracked), unattended, |card, attempt| {
                 if !self.reserve_agent_card(project_id, card, attempt, None, unattended)? {
                     return Err(AdmissionRefusal::waiting("no longer eligible"));
                 }
                 claimed = Some(attempt.to_owned());
                 Ok(())
-            },
-        )?;
+            })?;
         Ok((report, claimed))
     }
 
@@ -1029,14 +1043,13 @@ impl Controller {
         project_id: &str,
         target: Option<&str>,
         unattended: bool,
-        promote: bool,
         mut start: impl FnMut(&str, &str) -> Result<(), AdmissionRefusal>,
     ) -> Result<(TickReport, Option<AdmissionRefusal>), String> {
         let reconciled = self.reconcile_before_dispatch(|_| ("unchanged".to_string(), false))?;
         crate::spending::refresh_pauses(self, project_id)?;
         let decisions = self
             .dispatcher
-            .plan_with(project_id, target, !unattended, promote)
+            .plan_for(project_id, target, !unattended)
             .map_err(|e| e.to_string())?;
         let mut reserved = Vec::new();
         let mut waiting = HashMap::new();

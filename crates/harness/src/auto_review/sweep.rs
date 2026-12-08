@@ -31,22 +31,30 @@ impl Controller {
 
     /// Log the error and tell the operator once per distinct error.
     fn report_project_sweep_error(&self, project: &str, error: &str) {
+        eprintln!("Automatic work in project {project} failed: {error}");
+        self.notify_project_once(
+            project,
+            &format!("Automatic work in this project failed: {error}"),
+        );
+    }
+
+    /// Tell the operator once per distinct message and project.
+    pub(crate) fn notify_project_once(&self, project: &str, message: &str) {
         static SEEN: std::sync::OnceLock<
             std::sync::Mutex<std::collections::HashMap<String, String>>,
         > = std::sync::OnceLock::new();
-        eprintln!("Automatic work in project {project} failed: {error}");
         let mut seen = SEEN
             .get_or_init(Default::default)
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if seen.get(project).map(String::as_str) == Some(error) {
+        if seen.get(project).map(String::as_str) == Some(message) {
             return;
         }
-        seen.insert(project.to_owned(), error.to_owned());
+        seen.insert(project.to_owned(), message.to_owned());
         let _ = self.notifications.append(
             crate::notifications::NotificationKind::Warning,
             "Automatic dispatch needs attention",
-            &format!("Automatic work in this project failed: {error}"),
+            message,
             None,
             None,
         );

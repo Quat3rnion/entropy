@@ -4572,11 +4572,12 @@ impl Api {
             "reject" => Change::Reject(input.comment.unwrap_or_default()),
             _ => return not_found("not found"),
         };
-        let plan = match self
-            .controller
-            .board
-            .change_plan(card, input.revision, change)
-        {
+        let plan = match self.controller.board.change_plan(
+            card,
+            input.revision,
+            change,
+            action == "approve" && input.run == Some(false),
+        ) {
             Ok(plan) => plan,
             Err(BoardError::NotFound(err)) => return not_found(&err),
             Err(BoardError::PlanConflict(err)) => return (409, json!({"error":err}).to_string()),
@@ -4596,13 +4597,6 @@ impl Api {
             );
             if let Err(err) = self.controller.sessions.append(session, "system", &text) {
                 eprintln!("Could not record plan decision in card {card}'s transcript: {err}");
-            }
-        }
-        if action == "approve" && input.run == Some(false) {
-            // The operator chose to approve without starting. The sweep must
-            // not start the card until the operator runs it.
-            if let Err(err) = self.controller.board.hold_auto_dispatch(card) {
-                return bad(&err.to_string());
             }
         }
         if action == "edit"

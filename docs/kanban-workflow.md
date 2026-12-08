@@ -102,9 +102,14 @@ have been reviewed (unless the operator asked for changes after the review),
 cards with a pending question, and cards at their retry limit
 (`auto_max_attempts` of the execution override, 3 by default, counted as
 consecutive failed runs). Blocked cards are not Ready, so it does not see them.
-The sweep starts Ready cards only. It does not move a Todo card to Ready (a manual
-tick still does). It skips a project that is offline or local-only and has no
-enabled local provider. An error on one card or one project is logged, shown
+A Todo card means "waiting on dependencies". It becomes Ready when its
+dependencies are done, and auto-dispatch then starts it. The board page
+(`GET /api/board`) and a targeted tick already do this promotion. The sweep
+does it too (`promote_ready` at the start of each pass), so it works with no
+browser open. The sweep skips an offline project, because an offline project
+builds no model adapter, even with a local provider; Offline is not changed. It
+also skips a local-only project that has no enabled local provider. Each skip
+shows one notification that says why. An error on one card or one project is logged, shown
 once as a notification, and the pass continues with the next card or project.
 
 A card that you released (**Release**) or whose plan you approved with
