@@ -252,6 +252,17 @@ fn edit() -> Value {
     })
 }
 
+/// An attributed_edit whose `old_string` does not exist: the workspace layer
+/// rejects it with a recoverable tool error the worker can correct next turn.
+fn edit_with(id: &str, old_string: &str, new_string: &str) -> Value {
+    json!({
+        "choices":[{"message":{"tool_calls":[{"id":id,"type":"function",
+            "function":{"name":"attributed_edit","arguments":json!({
+                "path":"app.rs","old_string":old_string,"new_string":new_string}).to_string()}}]}}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1}
+    })
+}
+
 fn answer(text: &str) -> Value {
     json!({"choices":[{"message":{"content":text}}],
         "usage":{"prompt_tokens":1,"completion_tokens":1}})
@@ -527,4 +538,43 @@ fn releasing_a_running_card_holds_it_and_the_sweep_does_not_start_it_again() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), before);
     assert_eq!(f.status(&card), CardStatus::Ready);
+}
+
+/// A worker whose edit names an `old_string` that is not in the file gets a
+/// recoverable workspace error (wrong edit target, not a dead endpoint). The
+/// run must return that error to the model so it can re-target and finish,
+/// bounded by the turn limit, instead of ending the whole run on one miss.
+#[test]
+fn a_worker_recovers_from_a_mistargeted_edit_instead_of_failing_the_run() {
+    let mut f = Fixture::new(1);
+    // Request 0: an edit whose old_string is absent. Once the error returns as
+    // a tool result (the next request carries a "tool" role), a correct edit;
+    // then the answer. If the miss ended the run, the card would block and the
+    // good edit and answer would never be requested.
+    let calls = f.scripted_provider(Gate::open(), |n, body| {
+        if n == 0 {
+            edit_with("miss-1", "no such text", "x")
+        } else if n == 1 {
+            // The retry request must carry the miss back to the model as a tool
+            // result; only then does the worker re-target. This asserts the
+            // model saw the error, so the recovery is real, not a skipped edit.
+            assert!(
+                body.contains("\"role\":\"tool\"") && body.contains("old_string was not found"),
+                "the second request did not carry the edit error back to the model: {body}"
+            );
+            edit()
+        } else {
+            answer("Recovered and updated the fixture.")
+        }
+    });
+    let card = f.ready_card("Mistargeted edit", 1);
+    f.sweep();
+    f.wait_for(&card, CardStatus::Review);
+    // Exactly three requests: the missed edit, the corrected edit, the answer.
+    // A run that ended on the miss would stop at one.
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "the worker did not retry the edit miss exactly once before answering"
+    );
 }

@@ -425,7 +425,9 @@ pub struct RunOptions<'a> {
     pub observer: Option<&'a (dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
     /// Return a failing tool's error to the model as its result instead of
     /// ending the run, so an interactive model can correct its arguments.
-    /// Workers keep the default (a tool error ends the run).
+    /// Workers keep the default (false), but a recoverable error
+    /// (`ToolError::recoverable`: a mis-targeted edit or bad arguments) still
+    /// returns to the worker so it can retry within the turn limit.
     pub tool_errors_to_model: bool,
     /// A planning turn cannot execute anything beyond read queries.
     pub plan_read_only: bool,
@@ -2322,11 +2324,16 @@ impl AgentLoop {
                                                 revision: None,
                                             }
                                         }
-                                        Err(error) if options.tool_errors_to_model => ToolResult {
-                                            output: format!("error: {error}"),
-                                            log_handle: None,
-                                            revision: None,
-                                        },
+                                        Err(error)
+                                            if options.tool_errors_to_model
+                                                || error.recoverable() =>
+                                        {
+                                            ToolResult {
+                                                output: format!("error: {error}"),
+                                                log_handle: None,
+                                                revision: None,
+                                            }
+                                        }
                                         Err(error) => {
                                             return Err(AgentError::Tool(error.to_string()))
                                         }
@@ -2884,6 +2891,7 @@ impl AgentLoop {
                                         }
                                         Err(error)
                                             if options.tool_errors_to_model
+                                                || error.recoverable()
                                                 || crate::working_context::is_tool(&call.name)
                                                 || crate::board_tools::WriteTool::find(
                                                     &call.name,

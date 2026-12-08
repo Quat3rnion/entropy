@@ -62,6 +62,18 @@ impl fmt::Display for ToolError {
 }
 impl std::error::Error for ToolError {}
 
+impl ToolError {
+    /// A tool error a worker can correct on the next turn, so returning it to
+    /// the model is better than ending the run. A mis-targeted edit
+    /// (`old_string` absent) or bad arguments are the model's mistake: it can
+    /// re-read and retry within the turn limit. Dead endpoints, missing tools,
+    /// denied egress, interrupts and pending waits are not the model's to fix
+    /// and stay terminal.
+    pub(crate) fn recoverable(&self) -> bool {
+        matches!(self, Self::Workspace(_) | Self::BadArguments(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResult {
     pub output: String,
