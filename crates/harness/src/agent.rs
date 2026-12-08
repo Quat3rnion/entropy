@@ -21,7 +21,7 @@ use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord,
 
 /// The short form of the Entropy guide for card workers and subagents. Chat
 /// carries the full guide through its own prompt sections instead.
-const WORKER_ENTROPY_RULE: &str = "\n\nEntropy's own state and configuration: use the Entropy tools in your schemas (board_inspect, agents_list, settings_show, schedule, resource_status and the like). Do not read Entropy's source, curl the controller API, or run entropy-cli to learn about or change Entropy. If no tool covers a task, say so and stop.";
+const WORKER_ENTROPY_RULE: &str = "\n\nEntropy's own state and configuration: use the Entropy tools in your schemas (board_inspect, schedule, resource_status and the like). Do not read Entropy's source, curl the controller API, or run entropy-cli to learn about or change Entropy. If no tool covers a task, say so and stop.";
 use chrono::Utc;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};

@@ -3,7 +3,7 @@
 use crate::board::Board;
 use crate::editor_chat::{Editor, TOOLS as EDITOR_TOOLS};
 use crate::harness_notice::{HarnessNoticeKind, PluginHook};
-use crate::run_context::RunContext;
+use crate::run_context::{RunContext, RunKind};
 use crate::tool_permissions::{
     ApprovalDecision, ApprovalRequest, ApprovalState, PermissionStore, ToolCheck,
 };
@@ -188,6 +188,24 @@ impl Question<'_> {
     }
 }
 
+/// Controller-state read tools exist for chat runs. Card, child, recipe and
+/// other runs keep their schemas small; the chat guide carries the rule.
+const CHAT_ONLY_TOOLS: &[&str] = &[
+    "agents_list",
+    "agent_show",
+    "tool_catalog",
+    "settings_show",
+    "profiles_list",
+    "profile_show",
+    "permissions_show",
+    "usage_show",
+    "recipes_list",
+    "providers_list",
+    "provider_test",
+    "card_transcript_read",
+    "memory_search",
+];
+
 fn planning_tool(name: &str) -> bool {
     crate::event_memory::is_tool(name)
         || crate::working_context::is_tool(name)
@@ -272,6 +290,7 @@ pub(crate) fn visible_tools(
         };
         let project = run.project().unwrap_or_default();
         if !run.platform().allows_tool(name)
+            || (CHAT_ONLY_TOOLS.contains(&name) && run.kind() != RunKind::Chat)
             || (crate::board_tools::WriteTool::find(name).is_some()
                 && (run.permissions().is_none() || run.project().is_none()))
             || !crate::profiles::memory_tool_available(run.profile(), name)
@@ -1524,6 +1543,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn chat_only_state_tools_stay_out_of_non_chat_runs() {
+        let (ctx, store) = setup();
+        let state_tools = [
+            "agents_list",
+            "agent_show",
+            "tool_catalog",
+            "settings_show",
+            "profiles_list",
+            "profile_show",
+            "permissions_show",
+            "usage_show",
+            "recipes_list",
+            "providers_list",
+            "provider_test",
+            "card_transcript_read",
+            "memory_search",
+        ];
+        let schemas = || {
+            state_tools
+                .iter()
+                .chain(["read"].iter())
+                .map(|name| crate::tools::schema(name).unwrap())
+                .collect::<Vec<_>>()
+        };
+        store
+            .set("worker", &PermissionSet::new(ToolPermission::Allow))
+            .unwrap();
+        let visible_names = |run: &RunContext<'_>| {
+            visible_tools(run, schemas(), None, true, true)
+                .unwrap()
+                .iter()
+                .map(|schema| schema["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // A card run keeps its schema small: the state-read tools are chat
+        // only, and a planning read-only card keeps plain read.
+        let card = RunContext::card(
+            RunIdentity {
+                platform: PlatformCapabilities::linux_for_test(),
+                ..RunIdentity::of(&ctx, "worker", None)
+            },
+            Some(&store),
+            false,
+            &[],
+            &[],
+        );
+        assert_eq!(visible_names(&card), vec!["read".to_string()]);
+
+        // Chat keeps the state-read tools when the policy allows them.
+        let chat = RunContext::chat(
+            RunIdentity {
+                platform: PlatformCapabilities::linux_for_test(),
+                ..RunIdentity::of(&ctx, "worker", Some("session"))
+            },
+            Some(&store),
+            false,
+            &[],
+            &[],
+        );
+        let visible = visible_names(&chat);
+        assert!(state_tools
+            .iter()
+            .all(|name| visible.contains(&name.to_string())));
     }
 
     #[test]
