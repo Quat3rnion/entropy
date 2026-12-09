@@ -482,8 +482,9 @@
     .console .c-head > .c-proj { order: 1; flex: 1 1 0; min-width: 0; overflow: hidden; }
     .console .c-head > .c-modes { order: 2; }
     .console .c-head > .c-break { order: 3; display: block; flex-basis: 100%; height: 0; }
-    /* The two buttons share the second row; the run state wraps below, so a value (the active profile) never shrinks to nothing. */
-    .console .c-head > :global(.cpop) { order: 4; flex: 1 1 calc(50% - var(--s-2)); min-width: 0; }
+    /* The two buttons share the second row: each keeps its content width (shrinking only when both cannot fit) and sits next to the
+       other, never stretched to a half row; the run state wraps below, so a value (the active profile) never shrinks to nothing. */
+    .console .c-head > :global(.cpop) { order: 4; flex: 0 1 auto; min-width: 0; }
     .console .c-head > :global(.cpop > .cpop-btn) { width: 100%; }
     .console .c-head :global(.cpop-v) { flex: 1 1 auto; text-align: start; }
     .console .c-head > .badge { order: 5; }
@@ -618,8 +619,8 @@
         </ChatPop>
       {/if}
       {#if runState || eff}<span class="badge" data-tone={runState ? runState.tone : sel && liveSession(sel) ? 'ok' : 'info'} data-context="session" data-run-state={runState?.k}><span class="shape" aria-hidden="true"></span>{runState ? runState.label : sid ? `session ${sel?.status ?? 'selected'}` : 'recorded'}</span>{/if}
-      <span class="c-modes"><ChatDensityToggle /><ZenToggle /></span>
       <span class="c-break" aria-hidden="true"></span>
+      <span class="c-modes"><ChatDensityToggle /><ZenToggle /></span>
     </header>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

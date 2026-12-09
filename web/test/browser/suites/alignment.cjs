@@ -163,5 +163,58 @@ module.exports = suite('alignment', [
     const m = await t.page.evaluate(() => { const chat = document.querySelector('.chat'), comp = document.querySelector('.composer'), cs = getComputedStyle(comp), sp = document.querySelector('[data-speed]').getBoundingClientRect(), ta = document.querySelector('.composer textarea').getBoundingClientRect(); return {h: chat.getBoundingClientRect().height, vh: innerHeight, pt: parseFloat(cs.paddingTop), pb: parseFloat(cs.paddingBottom), pl: parseFloat(cs.paddingLeft), clear: ta.top - sp.bottom, float: cs.getPropertyValue('--float-clear').trim()}; });
     assert.ok(m.h >= 200 && m.h >= m.vh * 0.35, `chat height ${m.h} of ${m.vh}`); if (t.vp.width <= 760) { assert.equal(m.pt, 8); assert.equal(m.pl, 8); assert.equal(m.pb, 8); } else { assert.equal(m.pt, 12); assert.equal(m.pl, 12); assert.equal(m.pb, 8); }
     assert.ok(m.clear >= -6, 'the speed indicator overlaps the text area: ' + m.clear); await t.shot(`al-chat-${t.vpName}.png`); await noOverflow(t);
+  }},
+  // A regression for the chat toolbar (t_4143008e): the session and profile selectors used to be pushed to the far right of the header
+  // (the run-state badge and the view toggles each claimed a `margin-left: auto` spacer). They now sit directly after the project label,
+  // in DOM order, and the run state is the only item kept at the right edge on desktop.
+  {name: 'chat toolbar: the session and profile selectors sit next to the other header controls, not pushed to the far right; the row never overflows', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const at = new Date().toISOString();
+    const sess = (id, goal) => ({id, agent: 'orchestrator', project: 'P', profile_id: 'general', goal, status: 'completed', created_at: at, updated_at: at});
+    const base = {archived: false, description: '', avatar: '', agent: null, skill_ids: [], secret_refs: [], schedules: []};
+    const profiles = [
+      {...base, id: 'general', name: 'general'},
+      ...Array.from({length: 8}, (_, i) => ({...base, id: 'prof-' + i, name: 'Profile ' + String(i + 1).padStart(2, '0')}))
+    ];
+    H.fakeChat(t, {sessions: Array.from({length: 12}, (_, i) => sess('ses-' + String(i).padStart(2, '0'), 'Session ' + String(i + 1).padStart(2, '0')))});
+    await fake(t.page).route(['GET /api/projects/{project}/profiles'], r => json(r, {profiles}), {url: `**/api/projects/${t.data.projectId}/profiles`});
+    await chatOpen(t); await t.page.waitForTimeout(300);
+    const m = await t.page.evaluate(() => {
+      const head = document.querySelector('.console > .c-head');
+      const hs = getComputedStyle(head);
+      const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+      const rect = sel => { const e = [...head.children].find(e => vis(e) && e.matches(sel)); return e ? e.getBoundingClientRect() : null; };
+      const pop = name => head.querySelector(`[data-${name}-pop]`)?.closest('.cpop');
+      const hr = head.getBoundingClientRect();
+      return {
+        proj: rect('.c-proj'), session: pop('session')?.getBoundingClientRect() ?? null, profile: pop('profile')?.getBoundingClientRect() ?? null,
+        contentLeft: hr.left + parseFloat(hs.paddingLeft), headLeft: hr.left, headRight: hr.right, gap: hs.columnGap,
+        overflow: document.documentElement.scrollWidth - innerWidth
+      };
+    });
+    assert.ok(m.session && m.profile, 'the session and profile selectors are not in the header');
+    const gap = parseFloat(m.gap) || 0;
+    // Each selector follows the control before it: on the same row it starts one gap after that control, or (when the row is too narrow)
+    // it wraps to the start of the next line. Either way it must not drift to the right edge.
+    const nextTo = (left, prevRight, what) => {
+      const ok = Math.abs(left - (prevRight + gap)) <= 1.5 || Math.abs(left - m.contentLeft) <= 1.5;
+      assert.ok(ok, `${what} is not next to the control before it: ${left} vs previous right edge ${prevRight}`);
+    };
+    nextTo(m.session.left, m.proj.right, 'the session selector');
+    nextTo(m.profile.left, m.session.right, 'the profile selector');
+    // Not the far right: the selector row starts left of the middle of the header on desktop, where there is room for it.
+    if (t.vp.width > 760) assert.ok(m.session.left < (m.headLeft + m.headRight) / 2, 'the session selector is pushed to the far right');
+    assert.ok(m.overflow <= 0, `the header overflows sideways: ${m.overflow}`);
+    await t.shot(`al-chat-toolbar-${t.vpName}.png`); await noOverflow(t);
+    // The panels still open under the header and stay inside the viewport, so the search field and actions stay reachable.
+    await t.page.getByRole('button', {name: /^Session: /}).click(); await t.page.locator('[data-session-pop]').waitFor();
+    const sr = await t.page.locator('[data-session-pop]').boundingBox();
+    assert.ok(sr && sr.width > 0 && sr.x >= -1 && sr.x + sr.width <= t.vp.width + 1, 'the session panel leaves the viewport');
+    await t.page.keyboard.press('Escape'); await t.page.keyboard.press('Escape'); await t.page.locator('[data-session-pop]').waitFor({state: 'hidden'});
+    if (await t.page.getByRole('button', {name: /^Profile: /}).isVisible().catch(() => false)) {
+      await t.page.getByRole('button', {name: /^Profile: /}).click(); await t.page.locator('[data-profile-pop]').waitFor();
+      const pr = await t.page.locator('[data-profile-pop]').boundingBox();
+      assert.ok(pr && pr.width > 0 && pr.x >= -1 && pr.x + pr.width <= t.vp.width + 1, 'the profile panel leaves the viewport');
+    }
+    await noOverflow(t);
   }}
 ]);

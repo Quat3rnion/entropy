@@ -1235,8 +1235,6 @@ code.tc-t { white-space: normal; }
 /* Zen mode (M7.29): answers only. One muted line per run of thinking and tool calls; it expands to the usual rows. A tool error tints the
    line. The toggle is one setting (ui.zen) shown in the chat header, the card Transcript and the Sessions transcript header. */
 .zen-ctl { display: inline-flex; align-items: center; gap: var(--s-1); flex: none; }
-.console .c-head > .zen-ctl { margin-left: auto; }
-.console .c-head > .badge + .zen-ctl { margin-left: 0; }
 .zen-btn[aria-pressed='true'] { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
 .zen-work { min-width: 0; }
 .zen-t { display: inline-flex; align-items: center; gap: var(--s-2); max-width: 100%; min-height: var(--ctl-sm); padding: 0 var(--s-2) 0 0; border: 0; background: none; color: var(--muted); font: inherit; font-size: var(--fs-sm); text-align: left; cursor: pointer; }
@@ -1732,8 +1730,8 @@ button.badge.pj-chip:hover { border-color: var(--line-strong); }
    and the title keep it) and the nick column narrows. */
 .dens-btn { flex: none; }
 .c-modes { display: inline-flex; flex: none; align-items: center; gap: var(--s-1); }
+/* The header controls sit together after the project label; only the view toggles keep the right edge. */
 .console .c-head > .c-modes { margin-left: auto; }
-.console .c-head > .badge + .c-modes { margin-left: 0; }
 [data-chat-density='compact'] { --cl-time: 2.75rem; --cl-nick: 7rem; --cl-head: calc(var(--cl-time) + var(--cl-nick) + var(--s-2)); line-height: 1.4; }
 .cl-h { display: flex; align-items: baseline; justify-content: flex-end; gap: var(--s-2); width: var(--cl-head); min-width: 0; font: var(--fs-sm)/1.4 var(--font-mono); white-space: nowrap; }
 .cl-time { flex: 0 0 var(--cl-time); color: var(--muted); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
