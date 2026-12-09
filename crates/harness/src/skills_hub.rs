@@ -149,12 +149,15 @@ fn collect(
         if kind.is_dir() && !child.file_name().to_string_lossy().starts_with('.') {
             collect(root, &path, depth - 1, remaining, out)?;
         } else if kind.is_file() && child.file_name() == "SKILL.md" {
-            use std::os::unix::fs::OpenOptionsExt;
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-                .map_err(error)?;
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                // Never block on a FIFO and never follow a symlink swap.
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let file = options.open(&path).map_err(error)?;
             if !file.metadata().map_err(error)?.is_file() {
                 continue;
             }

@@ -2,9 +2,14 @@
 //! Keep the state directory writable only by the controller and trusted operators.
 //! Anyone who can read both the key and the records can decrypt the credentials.
 
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+#[cfg(target_os = "android")]
+use std::os::unix::fs::FileExt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, Generate, Nonce, Tag};
@@ -16,6 +21,7 @@ use uuid::Uuid;
 
 const ALGORITHM: &str = "AES-256-GCM";
 const KEY_LEN: usize = 32;
+#[cfg(unix)]
 const KEY_MODE: u32 = 0o600;
 pub(crate) const MAX_NAMED_SECRET_BYTES: usize = 32_768;
 
@@ -240,13 +246,11 @@ fn open_key_file(dir: &Path) -> io::Result<Key<Aes256Gcm>> {
     let _lock = {
         // Android SELinux can prohibit hard links, even inside writable
         // storage. Serialize all opens so staging can be published by rename.
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(KEY_MODE)
-            .open(dir.join("secret.lock"))?;
+        crate::owner_only::create_dir(dir, true)?;
+        let lock_path = dir.join("secret.lock");
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        let lock = crate::owner_only::open_private(&lock_path, &mut options)?;
         lock.lock()?;
         lock
     };
@@ -254,7 +258,7 @@ fn open_key_file(dir: &Path) -> io::Result<Key<Aes256Gcm>> {
     let key = match read_key_file(&path) {
         Ok(key) => key,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            crate::owner_only::create_dir(dir, true)?;
             create_key_file(dir, &path)?;
             read_key_file(&path)?
         }
@@ -267,7 +271,11 @@ fn open_key_file(dir: &Path) -> io::Result<Key<Aes256Gcm>> {
 
 fn read_key_file(path: &Path) -> io::Result<Key<Aes256Gcm>> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o777 != KEY_MODE {
+    #[cfg(unix)]
+    let private = metadata.permissions().mode() & 0o777 == KEY_MODE;
+    #[cfg(windows)]
+    let private = crate::owner_only::is_owner_only(path).unwrap_or(false);
+    if !metadata.is_file() || !private {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "secret.key must be a regular file with mode 0600",
@@ -285,12 +293,11 @@ fn create_key_file(dir: &Path, path: &Path) -> io::Result<()> {
     let key = Key::<Aes256Gcm>::try_generate()
         .map_err(|_| io::Error::other("Cannot generate a random encryption key"))?;
     let staging = dir.join(format!(".secret.key.{}", Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(KEY_MODE)
-        .open(&staging)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = crate::owner_only::create_private(&staging, &mut options)?;
     let result = (|| {
+        #[cfg(unix)]
         file.set_permissions(Permissions::from_mode(KEY_MODE))?;
         file.write_all(&key)?;
         file.sync_all()?;

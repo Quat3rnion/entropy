@@ -375,15 +375,12 @@ fn read<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<Option
 }
 
 fn write(dir: &Path, name: &str, value: &impl Serialize) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
     let content = toml::to_string(value).map_err(|e| e.to_string())?;
     let temp = dir.join(format!(".storage-{}", Uuid::new_v4()));
     let result = (|| {
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut options = std::fs::File::options();
+        options.write(true).create_new(true);
+        let mut file = crate::owner_only::create_private(&temp, &mut options)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         fs::rename(&temp, dir.join(name))?;

@@ -12,11 +12,24 @@ use crate::workspace::Workspace;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use uuid::Uuid;
+
+/// Whether metadata describes a regular file with no hardlink aliases.
+/// The link count is a Unix-only check; Windows std cannot report it.
+#[cfg(unix)]
+fn regular_unaliased(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.nlink() == 1
+}
+
+/// Whether metadata describes a regular file (Windows has no link count).
+#[cfg(not(unix))]
+fn regular_unaliased(meta: &std::fs::Metadata) -> bool {
+    meta.is_file()
+}
 
 /// How a workspace is laid out for a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -499,9 +512,7 @@ impl<'a> ManagedProcess<'a> {
             .canonicalize()
             .map_err(|err| ClaimError::Io(err.to_string()))?;
         if file.canonicalize().ok() != Some(canonical_root.join(path))
-            || !file
-                .metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.nlink() == 1)
+            || !file.metadata().is_ok_and(|meta| regular_unaliased(&meta))
         {
             return Err(ClaimError::Io(format!(
                 "cannot restore {path}: unsafe file"
@@ -562,10 +573,7 @@ impl<'a> ManagedProcess<'a> {
             let metadata = canonical
                 .metadata()
                 .map_err(|e| ClaimError::Io(format!("inspect {path}: {e}")))?;
-            if file.as_os_str() != canonical.as_os_str()
-                || !metadata.is_file()
-                || metadata.nlink() != 1
-            {
+            if file.as_os_str() != canonical.as_os_str() || !regular_unaliased(&metadata) {
                 return Err(ClaimError::Io(format!(
                     "bubblewrap: {path} must be a regular file without symlink or hardlink aliases"
                 )));

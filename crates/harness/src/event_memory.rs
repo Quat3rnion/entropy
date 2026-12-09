@@ -134,14 +134,9 @@ impl EventLog {
     }
 
     fn open_writer(&self, board: &Board) -> Result<Connection, String> {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&self.path)
-            .map_err(error)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        crate::owner_only::open_private(&self.path, &mut options).map_err(error)?;
         let db = Connection::open(&self.path).map_err(error)?;
         db.busy_timeout(Duration::from_secs(1)).map_err(error)?;
         db.execute_batch(SCHEMA).map_err(error)?;

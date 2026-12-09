@@ -82,6 +82,16 @@ pub mod notifications;
 pub mod orchestrator;
 pub mod otlp;
 pub mod overrides;
+pub(crate) mod owner_only;
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_owner_only.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod owner_only_seam {
+    pub use crate::owner_only::{
+        create_dir, create_private, current_user_sid, is_owner_only, open_private,
+    };
+}
 pub mod platform;
 pub mod plugin_api;
 mod plugin_package;

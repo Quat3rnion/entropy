@@ -6,7 +6,6 @@ use crate::chat_attachments::{AttachmentKind, AttachmentStore};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -121,8 +120,26 @@ pub(crate) fn repage_read(output: &str, limit: usize) -> Option<String> {
 }
 
 fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return path
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows runs only program files; the real Chromium start is W6.
+        path.metadata().is_ok_and(|meta| {
+            meta.is_file()
+                && path.extension().is_some_and(|ext| {
+                    matches!(
+                        ext.to_string_lossy().to_ascii_lowercase().as_str(),
+                        "exe" | "bat" | "cmd"
+                    )
+                })
+        })
+    }
 }
 
 pub fn find_chromium() -> Option<PathBuf> {
@@ -472,14 +489,11 @@ impl Page {
             return Err("Chromium scratch directory /arboretum is unavailable".into());
         }
         let profile = scratch.join(format!("entropy-cdp-{}", uuid::Uuid::new_v4()));
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&profile)
-            .map_err(|err| err.to_string())?;
+        crate::owner_only::create_dir(&profile, false).map_err(|err| err.to_string())?;
         // Chromium expects read/write descriptors 3 and 4. Remap the child
         // pipes with a fixed script; the executable and flags are argv, not code.
-        let child = Command::new("/bin/bash")
+        let mut command = Command::new("/bin/bash");
+        command
             .args([
                 "-c",
                 "exec \"$@\" 3<&0 4>&1 </dev/null >/dev/null",
@@ -514,9 +528,14 @@ impl Page {
             .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn();
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        let child = {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0).spawn()
+        };
+        #[cfg(not(unix))]
+        let child = command.spawn();
         let mut child = match child {
             Ok(child) => child,
             Err(error) => {

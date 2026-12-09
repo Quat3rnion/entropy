@@ -8,13 +8,13 @@ use crate::forge_instances::InstanceKind;
 use crate::secret_store::{EncryptedSecret, SecretStore};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const FILE: &str = "forge-credentials.db";
+#[cfg(unix)]
 const FILE_MODE: u32 = 0o600;
 const MAX_TOKEN_BYTES: usize = 4096;
 
@@ -50,22 +50,31 @@ impl ForgeCredentials {
             .canonicalize()
             .map_err(|_| CredentialError::Storage)?
             .join(FILE);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(FILE_MODE)
-            .open(&path)
-        {
-            Ok(file) => {
-                // Apply the private mode even if the process umask is stricter.
-                file.set_permissions(fs::Permissions::from_mode(FILE_MODE))
-                    .map_err(|_| CredentialError::Storage)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        match crate::owner_only::create_private(&path, &mut options) {
+            Ok(_file) => {
+                #[cfg(unix)]
+                {
+                    // Apply the private mode even if the process umask is stricter.
+                    use std::os::unix::fs::PermissionsExt;
+                    _file
+                        .set_permissions(fs::Permissions::from_mode(FILE_MODE))
+                        .map_err(|_| CredentialError::Storage)?;
+                }
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(_) => return Err(CredentialError::Storage),
         }
         let metadata = fs::symlink_metadata(&path).map_err(|_| CredentialError::Storage)?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o777 != FILE_MODE {
+        #[cfg(unix)]
+        let private = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o777 == FILE_MODE
+        };
+        #[cfg(windows)]
+        let private = crate::owner_only::is_owner_only(&path).unwrap_or(false);
+        if !metadata.is_file() || !private {
             return Err(CredentialError::Storage);
         }
         let db = Connection::open_with_flags(
