@@ -66,3 +66,4 @@
 - UI subagents use model `anthropic/claude-sonnet-5-5`.
 - Controller enforces trust and policy; the browser is a management surface only. SSH credentials stay on the host; clone URLs are validated and Git runs without a shell.
 - Persist intent before effects, use stable effect keys, require worker heartbeats and a terminal handoff, and never replay an unknown effect automatically.
+- Agent prompts and prompt caching: build the system prompt one time per run. It names the agent and the run-start model, and it does not change after the first request. Never edit older messages; only compaction and checkpoint cuts can remove them. Send changing context (event-memory facts, skills, the turn meter, guidance loaded during the run) as user messages, never as `ModelMessage::System`, because the Anthropic, Codex and Gemini adapters merge all system messages into the provider system field. `crates/harness/tests/stable_system_prompt.rs` checks these rules.
