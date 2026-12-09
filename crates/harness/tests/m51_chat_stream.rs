@@ -309,11 +309,23 @@ fn recorded_chat_can_select_an_exact_catalogue_model_without_a_default() {
     let endpoint = format!("http://{}", upstream.server_addr());
     let models_sent = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = models_sent.clone();
+    // The mock binds before the controller and database setup below, so a
+    // loaded host can hold the first model request past the short deadline.
+    // Give only that first request an explicit setup allowance; later
+    // requests keep the short deadline.
+    let setup_allowance = std::time::Duration::from_secs(90);
+    let steady_deadline = std::time::Duration::from_secs(15);
     std::thread::spawn(move || {
+        let mut first = true;
         while let Some(mut request) = upstream
-            .recv_timeout(std::time::Duration::from_secs(15))
+            .recv_timeout(if first {
+                setup_allowance
+            } else {
+                steady_deadline
+            })
             .unwrap()
         {
+            first = false;
             let payload: Value = serde_json::from_reader(request.as_reader()).unwrap();
             recorded.lock().unwrap().push(payload);
             request
