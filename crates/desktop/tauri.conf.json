@@ -1,6 +1,6 @@
 {
   "productName": "Entropy",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "identifier": "software.lumina.entropy",
   "build": { "frontendDist": "empty" },
   "app": {

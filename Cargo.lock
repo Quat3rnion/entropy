@@ -2231,7 +2231,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "entropy-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "agent-client-protocol",
  "clap",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "entropy-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "reqwest",
  "semver",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "entropy-desktop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "entropy-client",
  "gtk",
@@ -2285,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "entropy-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "harness",
  "signal-hook 0.4.6",
@@ -3144,7 +3144,7 @@ dependencies = [
 
 [[package]]
 name = "harness"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-gcm",
  "argon2 0.6.0",
