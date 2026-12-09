@@ -140,8 +140,8 @@ use the separate Cosign steps. Check the tag first.
    Expected: GitHub CLI verifies the attestation for the image digest.
    Stop if verification fails.
 
-3. Start the image with a persistent named volume. The internal HTTP port
-   is `8080`. Publish it on loopback only.
+3. Start the image with a persistent named volume for controller state. The
+   internal HTTP port is `8080`. Publish it on loopback only.
 
    ```sh
    docker volume create entropy-state
@@ -151,7 +151,11 @@ use the separate Cosign steps. Check the tag first.
    export ENTROPY_URL=http://127.0.0.1:8080
    ```
 
-   Expected: Docker prints the volume name and the container ID.
+   Expected: Docker prints the volume name and the container ID. The named
+   volume holds controller state only; it is not a project checkout. If the
+   controller must work on a host checkout, bind-mount that checkout and set
+   `ENTROPY_FS_ROOTS`. See
+   [bind-mounted state and project checkouts](docs/install.md#bind-mounted-state-and-project-checkouts).
    Do [the health and sign-in checks](#health-and-first-sign-in). Use
    [the sandbox guide](docs/install.md#permit-worker-sandboxes) before
    you start agent runs. A healthy container can still refuse a worker run.

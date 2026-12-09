@@ -134,9 +134,11 @@ Open `http://127.0.0.1:8080`. The example requires sign-in and the first
 user is the owner. Do first setup on an isolated port before you expose
 the panel through an HTTPS reverse proxy. The image runs as UID and GID
 10001; keep `/var/lib/entropy` on a named volume. Restart or replace the
-container without removing that volume. If you use a bind mount instead,
-give only its mapped service user access to write to it. Mount project
-checkouts separately if the controller needs to work on them.
+container without removing that volume. If you use a bind mount for state
+instead, give only its mapped service user access to write to it. A project
+checkout is separate storage. Mount it only if the controller must work on
+it. See
+[Bind-mounted state and project checkouts](#bind-mounted-state-and-project-checkouts).
 
 With rootless Podman:
 
@@ -150,7 +152,48 @@ podman run -d --name entropy-controller \
 The image health check calls `/api/health`. To check both HTTP surfaces,
 the non-root user and persistent state, run
 `bash scripts/test-release-image.sh entropy-controller:local`. Set
-`ENTROPY_CONTAINER_RUNTIME=podman` to run the same check under Podman.
+`ENTROPY_CONTAINER_RUNTIME=podman` to run the same check under Podman. Set
+`ENTROPY_SMOKE_BIND_PROJECT=1` to also verify a bind-mounted project
+checkout.
+
+### Bind-mounted state and project checkouts
+
+The named volume holds controller state only. You can replace it with a
+host directory that you bind-mount at `/var/lib/entropy`. One service user
+must own that directory. Mode `0700` is enough.
+
+A project checkout is separate storage. The controller starts without it.
+To work on a host checkout:
+
+1. Bind-mount the checkout at an in-container path, for example
+   `/projects`.
+2. Set `ENTROPY_FS_ROOTS` to that in-container path. The file picker then
+   offers only those roots. Keep controller state outside the roots.
+3. Enroll the checkout from the Entropy panel after the mount works.
+
+The image runs as UID and GID `10001`. Match the host identity to the
+engine:
+
+- Docker on a host without user-namespace remapping: run the container with
+  `--user <host-uid>:<host-gid>`, and let those IDs own the state and
+  checkout directories.
+- Rootless Podman: add `--userns=keep-id:uid=10001,gid=10001`. The
+  container runs as the image user, and host files keep the host owner.
+
+Example with a project bind under rootless Podman:
+
+```sh
+podman run -d --name entropy-controller \
+  -p 127.0.0.1:8080:8080 -e ENTROPY_REQUIRE_AUTH=1 \
+  -e ENTROPY_FS_ROOTS=/projects \
+  --userns=keep-id:uid=10001,gid=10001 \
+  -v entropy-state:/var/lib/entropy \
+  -v "$HOME/Projects/example:/projects" \
+  entropy-controller:local
+```
+
+If the host enforces SELinux, add `:Z` to each bind mount option. The
+release smoke does not test SELinux.
 
 ### Permit worker sandboxes
 
