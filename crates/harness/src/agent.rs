@@ -750,6 +750,25 @@ fn refresh_instructions(
     }
 }
 
+/// Guidance files loaded mid-run reach the model as appended history, never
+/// as a rewrite of the system message: the system prompt must stay
+/// byte-identical for the whole run (provider prompt caching). Returns the
+/// newly loaded text for the caller to append after the batch's tool
+/// results, so tool results stay next to their calls on the wire.
+fn load_touched_guidance(
+    instructions: &mut crate::instructions::Instructions,
+    observer: Option<&(dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
+) -> String {
+    let (paths, text) = instructions.take_new();
+    if !paths.is_empty() {
+        notify(
+            observer,
+            crate::chat_model::ChatEvent::Instructions { paths },
+        );
+    }
+    text
+}
+
 /// Persist one tool call with its result as a structured transcript entry:
 /// role "tool", text JSON {name, arguments, output}. Readers format it;
 /// the raw JSON stays available.
@@ -877,6 +896,27 @@ impl AgentLoop {
         ctx: &ToolContext,
         options: RunOptions<'a>,
     ) -> Result<Vec<Step>, AgentError> {
+        let context = Self::standalone_context(ctx, &options);
+        self.run_with_instructions(goal, policy, ctx, &context, options, None)
+    }
+
+    /// Standalone run that also tracks repository guidance. A seam for the
+    /// prompt-cache regression: guidance loaded mid-run must never rewrite
+    /// the system message.
+    #[doc(hidden)]
+    pub fn run_with_guidance<'a>(
+        &self,
+        goal: &str,
+        policy: ProjectPolicy,
+        ctx: &ToolContext,
+        options: RunOptions<'a>,
+        instructions: Option<&'a mut crate::instructions::Instructions>,
+    ) -> Result<Vec<Step>, AgentError> {
+        let context = Self::standalone_context(ctx, &options);
+        self.run_with_instructions(goal, policy, ctx, &context, options, instructions)
+    }
+
+    fn standalone_context<'a>(ctx: &ToolContext<'_>, options: &RunOptions<'a>) -> RunContext<'a> {
         // Keep the standalone loop's public options as an adapter. Controller
         // runs supply authority through their run-kind constructor instead.
         let agent = options
@@ -904,8 +944,7 @@ impl AgentLoop {
             Some(tools) => context.restrict_to(tools),
             None => context,
         };
-        let context = context.with_wiring(RunWiring::standalone(&options));
-        self.run_with_instructions(goal, policy, ctx, &context, options, None)
+        context.with_wiring(RunWiring::standalone(options))
     }
 
     pub(crate) fn run_with_instructions(
@@ -1208,9 +1247,30 @@ impl AgentLoop {
                 })?
                 .call(call, options.audit_goal.unwrap_or(goal), inline_head)
         };
+        // One stable identity line, built once at run start: the system
+        // prompt is immutable for the whole session (prompt caching), so it
+        // names the running agent and the selected model and nothing that
+        // varies per turn. The model is the run-start selection: after a
+        // mid-run failover (ModelSwitched) this line still names it, and the
+        // per-request RunModel events report the model actually used.
+        let model = selected_model
+            .as_ref()
+            .map(|target| format!("{}/{}", target.provider_id, target.model))
+            .or_else(|| {
+                selected_provider
+                    .as_ref()
+                    .map(|provider| format!("{}/{}", provider.name, provider.model))
+            })
+            .or_else(|| adapter.phase_model().map(|(model, _, _)| model));
+        let identity = match model {
+            Some(model) => format!("Agent: {agent_name}. Model: {model}."),
+            None => format!("Agent: {agent_name}."),
+        };
         let mut system = match options.agent {
-            Some(agent) => format!("{}\n\n{}", agent.soul_md, agent.system_prompt),
-            None => "You are a harness worker. Use tools, then finish with text.".to_string(),
+            Some(agent) => format!("{identity}\n\n{}\n\n{}", agent.soul_md, agent.system_prompt),
+            None => {
+                format!("{identity}\n\nYou are a harness worker. Use tools, then finish with text.")
+            }
         };
         if plan_read_only {
             system.push_str("\n\nPlan mode: the workspace is read only. On the board, you can only create an unlinked proposal or add a proposal comment.");
@@ -1435,6 +1495,7 @@ impl AgentLoop {
                     system.push_str(extra);
                 }
                 let mut repo_map = None;
+                let mut repo_map_notice: Option<String> = None;
                 if let Some(focus) = options.repo_map.as_ref() {
                     let permitted = ["repo_map", "read"].into_iter().all(|tool| {
                         matches!(
@@ -1497,7 +1558,10 @@ impl AgentLoop {
                                     if let Some((sessions, id)) = session_scope {
                                         let _ = sessions.append(id, "system", &text);
                                     }
-                                    system.push_str(&format!("\n\n{text}"));
+                                    // Map timing varies between runs, so the
+                                    // notice rides in the first user message,
+                                    // never in the system prompt.
+                                    repo_map_notice = Some(text);
                                 }
                             }
                         }
@@ -1524,6 +1588,10 @@ impl AgentLoop {
                     goal_text.push_str(&map);
                     messages.len()
                 });
+                if let Some(notice) = repo_map_notice {
+                    goal_text.push_str("\n\n");
+                    goal_text.push_str(&notice);
+                }
                 messages.push(if options.user_images.is_empty() {
                     ModelMessage::User(goal_text)
                 } else {
@@ -1626,9 +1694,6 @@ impl AgentLoop {
                             if let Some(working) = &mut working {
                                 working.user_added(messages.len());
                             }
-                            if let Some(meter) = &mut meter {
-                                meter.user_turn();
-                            }
                             messages.push(ModelMessage::User(injection.text.clone()));
                             if let Some(scope) =
                                 checkpoint.as_mut().filter(|scope| scope.card.is_none())
@@ -1710,7 +1775,10 @@ impl AgentLoop {
                     }
                     // Reload on every inference, never persist operator facts to
                     // history or summaries, and give this optional block the
-                    // lowest priority if the prompt needs to shrink.
+                    // lowest priority if the prompt needs to shrink. Facts and
+                    // skills travel as one trailing user message in this
+                    // request only, so the system prompt and the cached
+                    // history prefix stay identical across turns.
                     let fact_block = match &ctx.services.event_memory {
                         Some(view) => view.fact_context().ok(),
                         None => upkeep_scope.and_then(|(scope, profile)| {
@@ -1718,7 +1786,7 @@ impl AgentLoop {
                         }),
                     }
                     .filter(|block| !block.is_empty());
-                    let mut facts = fact_block.map(ModelMessage::System);
+                    let mut facts = fact_block;
                     let (skills, skill_versions) =
                         upkeep_scope.map_or_else(Default::default, |(scope, profile)| {
                             crate::skills_hub::context(&crate::skills_hub::requested_skills(
@@ -1727,10 +1795,12 @@ impl AgentLoop {
                                 options.audit_goal.unwrap_or(goal),
                             ))
                         });
-                    let skill_block = (!skills.is_empty()).then_some(ModelMessage::System(skills));
-                    let skill_tokens = skill_block
-                        .as_ref()
-                        .map_or(0, crate::chat_tools::message_tokens);
+                    let text_tokens = |text: &str| {
+                        crate::chat_tools::message_tokens(&ModelMessage::User(text.to_owned()))
+                    };
+                    let skill_tokens = (!skills.is_empty())
+                        .then(|| text_tokens(&skills))
+                        .unwrap_or(0);
                     let tool_tokens = model.as_ref().map_or(0, |(_, _, size)| *size);
                     let framing = if model.is_some() { 8 } else { 0 };
                     let message_tokens = |messages: &[ModelMessage]| -> usize {
@@ -1748,14 +1818,15 @@ impl AgentLoop {
                         .map_or(0, |line| crate::compaction::estimate_tokens(line) + 12);
                     if let Some(working) = &mut working {
                         working.sync(&messages, messages.len());
-                        working.injected(facts.as_ref(), skill_block.as_ref());
+                        working.injected(
+                            facts.as_deref().map(|text| text_tokens(text)),
+                            (!skills.is_empty()).then(|| text_tokens(&skills)),
+                        );
                         if let Some(budget) = if retry_context { Some(0) } else { page_budget } {
                             let extra = tool_tokens
                                 + skill_tokens
-                                + 8 * usize::from(skill_block.is_some())
-                                + facts.as_ref().map_or(0, |block| {
-                                    crate::chat_tools::message_tokens(block) + 8
-                                })
+                                + 8 * usize::from(!skills.is_empty())
+                                + facts.as_ref().map_or(0, |block| text_tokens(block) + 8)
                                 + footer_tokens;
                             if let Some((before, after)) =
                                 working.compact_to(&messages, budget.saturating_sub(extra))
@@ -1779,13 +1850,14 @@ impl AgentLoop {
                         let budget = budget.min(adapter_budget.unwrap_or(budget)).saturating_sub(
                             tool_tokens
                                 + skill_tokens
-                                + framing * usize::from(skill_block.is_some())
+                                + framing * usize::from(!skills.is_empty())
                                 + footer_tokens,
                         );
                         let mut tokens = message_tokens(&messages);
-                        if facts.as_ref().is_some_and(|block| {
-                            tokens + crate::chat_tools::message_tokens(block) + framing > budget
-                        }) {
+                        if facts
+                            .as_ref()
+                            .is_some_and(|block| tokens + text_tokens(block) + framing > budget)
+                        {
                             facts = None;
                         }
                         if tokens > budget {
@@ -1919,7 +1991,7 @@ impl AgentLoop {
                                     && with_summary
                                         + tool_tokens
                                         + skill_tokens
-                                        + framing * usize::from(skill_block.is_some())
+                                        + framing * usize::from(!skills.is_empty())
                                         + footer_tokens
                                         <= hard_budget.unwrap_or(usize::MAX)
                                 {
@@ -1957,26 +2029,48 @@ impl AgentLoop {
                         }
                     }
 
+                    // The request-only trailing note: facts, skills and the
+                    // meter footer in one user message. It is the only part
+                    // of the request that changes between turns; everything
+                    // before it stays byte-identical. Facts already lost
+                    // their place above when the prompt needed to shrink.
+                    let mut context_note: Option<ModelMessage> = None;
+                    {
+                        let mut text = String::new();
+                        if let Some(facts) = facts.as_deref() {
+                            text.push_str(facts);
+                            text.push('\n');
+                        }
+                        text.push_str(&skills);
+                        if let Some(footer) = &footer {
+                            if !text.is_empty() && !text.ends_with('\n') {
+                                text.push('\n');
+                            }
+                            text.push_str(footer);
+                        }
+                        if !text.is_empty() {
+                            context_note = Some(ModelMessage::User(text));
+                        }
+                    }
+
                     let direct = first_task.is_some();
                     started = true;
                     let response = if let Some(call) = first_task.take() {
                         ModelResponse::ToolCalls(vec![call])
                     } else {
-                        let extras =
-                            usize::from(skill_block.is_some()) + usize::from(facts.is_some());
-                        let mut projected = if let Some(working) = &working {
-                            Some(working.project(&messages))
-                        } else if footer.is_some() {
-                            Some(messages.clone())
+                        // The request copy: the working projection when
+                        // present, otherwise the history. The trailing
+                        // context note is the only addition; the persisted
+                        // messages never change between turns.
+                        let mut input = if let Some(working) = &working {
+                            working.project(&messages)
                         } else {
-                            None
+                            messages.clone()
                         };
-                        let input = projected.as_mut().unwrap_or(&mut messages);
-                        if let (Some(meter), Some(footer)) = (&meter, &footer) {
-                            meter.append(input, footer);
+                        if let Some(note) = context_note {
+                            input.push(note);
                         }
-                        input.splice(1..1, facts.into_iter().chain(skill_block));
-                        let estimated_input = message_tokens(input) + tool_tokens;
+                        let estimated_input = message_tokens(&input) + tool_tokens;
                         if let Some(limit) = hard_budget.filter(|limit| estimated_input > *limit) {
                             return Err(AgentError::Tool(format!(
                                 "The input and tools do not fit the model context window: estimated {estimated_input} prompt tokens, limit {limit}. Shorten the input or narrow the tool requests."
@@ -2010,11 +2104,10 @@ impl AgentLoop {
                             notify(options.observer, event);
                         }
                         let result = adapter
-                            .infer_with_spending(input, spending.as_ref())
+                            .infer_with_spending(&input, spending.as_ref())
                             .inspect_err(|_| {
                                 inference_errors += 1;
                             });
-                        input.drain(1..1 + extras);
                         if cancelled() {
                             return Ok(steps);
                         }
@@ -2033,10 +2126,7 @@ impl AgentLoop {
                     };
                     if !direct && !matches!(response, ModelResponse::ModelSwitched { .. }) {
                         if let Some(meter) = &mut meter {
-                            meter.observe(
-                                adapter.meter_reading(),
-                                matches!(response, ModelResponse::ToolCalls(_)),
-                            );
+                            meter.observe(adapter.meter_reading());
                         }
                     }
                     match response {
@@ -2332,6 +2422,9 @@ impl AgentLoop {
                                             1;
                                     }
                                 }
+                                // Guidance loaded by this batch joins the
+                                // history after the batch's tool results.
+                                let mut guidance = String::new();
                                 let mut spending_pause = None;
                                 for (call, (outcome, paths, notices, model_preview)) in
                                     calls.iter().zip(outcomes)
@@ -2389,12 +2482,10 @@ impl AgentLoop {
                                     if !paths.is_empty() {
                                         if let Some(instructions) = instructions.as_deref_mut() {
                                             instructions.load_touched(paths);
-                                            refresh_instructions(
-                                                &mut messages[0],
-                                                &system,
+                                            guidance.push_str(&load_touched_guidance(
                                                 instructions,
                                                 options.observer,
-                                            );
+                                            ));
                                         }
                                     }
                                     record_tool(
@@ -2444,8 +2535,16 @@ impl AgentLoop {
                                 if let Some(working) = &mut working {
                                     working.complete_tools(messages.len());
                                 }
+                                if !guidance.is_empty() {
+                                    messages.push(ModelMessage::User(format!(
+                                        "Repository guidance loaded after the run started:\n{guidance}"
+                                    )));
+                                }
                                 continue;
                             }
+                            // Guidance loaded by this batch joins the
+                            // history after the batch's tool results.
+                            let mut guidance = String::new();
                             for (ordinal, call) in calls.into_iter().enumerate() {
                                 if cancelled() {
                                     return Ok(steps);
@@ -3048,12 +3147,10 @@ impl AgentLoop {
                                 if !paths.is_empty() {
                                     if let Some(instructions) = instructions.as_deref_mut() {
                                         instructions.load_touched(paths);
-                                        refresh_instructions(
-                                            &mut messages[0],
-                                            &system,
+                                        guidance.push_str(&load_touched_guidance(
                                             instructions,
                                             options.observer,
-                                        );
+                                        ));
                                     }
                                 }
                                 record_tool(
@@ -3103,6 +3200,11 @@ impl AgentLoop {
                             append_tool_images(&mut messages, &mut tool_image_positions, feedback);
                             if let Some(working) = &mut working {
                                 working.complete_tools(messages.len());
+                            }
+                            if !guidance.is_empty() {
+                                messages.push(ModelMessage::User(format!(
+                                    "Repository guidance loaded after the run started:\n{guidance}"
+                                )));
                             }
                         }
                     }

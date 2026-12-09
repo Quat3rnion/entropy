@@ -25,13 +25,17 @@ pub(crate) const MAINTENANCE: &str = "\n\nProject guidance maintenance: Apply th
     Never switch tools to bypass a denial.";
 
 #[derive(Default, Serialize, Deserialize)]
-pub(crate) struct Instructions {
+pub struct Instructions {
     root: Option<PathBuf>,
     files: Vec<Instruction>,
     total_truncated: bool,
     initialized: bool,
     #[serde(skip)]
     announced: usize,
+    /// The 48 KiB total notice has reached the model: in the run-start system
+    /// prompt, or with the mid-run guidance that hit the limit.
+    #[serde(skip)]
+    notice_sent: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -42,7 +46,9 @@ struct Instruction {
 }
 
 impl Instructions {
-    pub(crate) fn new(root: Option<&Path>, saved: Option<Self>) -> Self {
+    /// Guidance for one enrolled checkout. `saved` restores the guidance a
+    /// recorded session already loaded.
+    pub fn new(root: Option<&Path>, saved: Option<Self>) -> Self {
         let root = root
             .and_then(|path| std::path::absolute(path).ok())
             .filter(|path| {
@@ -77,7 +83,8 @@ impl Instructions {
         text
     }
 
-    pub(crate) fn load_initial(&mut self, state_dir: &Path, patterns: &[String]) {
+    /// Load the state and root guidance plus the configured patterns, once.
+    pub fn load_initial(&mut self, state_dir: &Path, patterns: &[String]) {
         if self.initialized {
             return;
         }
@@ -150,7 +157,26 @@ impl Instructions {
             .map(|file| file.path.clone())
             .collect();
         self.announced = self.files.len();
+        // The run-start system prompt is built from text(), which carries the
+        // total notice when the limit was already reached.
+        self.notice_sent |= self.total_truncated;
         paths
+    }
+
+    /// Paths and text of the guidance files loaded since the previous call.
+    /// Mid-run guidance travels in the history, never in the system prompt.
+    pub(crate) fn take_new(&mut self) -> (Vec<String>, String) {
+        let new = &self.files[self.announced..];
+        let paths = new.iter().map(|file| file.path.clone()).collect();
+        let mut text: String = new.iter().map(|file| file.text.as_str()).collect();
+        self.announced = self.files.len();
+        // A file loaded mid-run can reach the total limit; say so once, as the
+        // old system-prompt rewrite did through text().
+        if self.total_truncated && !self.notice_sent {
+            text.push_str(TOTAL_NOTICE);
+            self.notice_sent = true;
+        }
+        (paths, text)
     }
 
     fn load(&mut self, root: &Path, relative: &str, label: &str) {
@@ -333,4 +359,67 @@ fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<File> {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn open_beneath(_: &Path, _: &Path) -> std::io::Result<File> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("instructions-notice-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("state")).unwrap();
+        dir
+    }
+
+    /// Guidance loaded mid-run that reaches the total limit carries the
+    /// notice once; the run-start text did not have it.
+    #[test]
+    fn a_mid_run_load_that_hits_the_total_limit_carries_the_notice_once() {
+        let dir = scratch();
+        let root = dir.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("AGENTS.md"), "root guidance").unwrap();
+        let mut touched = BTreeSet::new();
+        for name in ["a", "b", "c", "d"] {
+            let sub = root.join(name);
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("AGENTS.md"), name.repeat(16 * 1024)).unwrap();
+            fs::write(sub.join("file.rs"), "x").unwrap();
+            touched.insert(sub.join("file.rs"));
+        }
+        let mut guidance = Instructions::new(Some(&root), None);
+        guidance.load_initial(&dir.join("state"), &[]);
+        assert!(!guidance.text().contains(TOTAL_NOTICE));
+        guidance.take_new_paths();
+        guidance.load_touched(touched);
+        assert!(guidance.total_truncated);
+        let (_, text) = guidance.take_new();
+        assert_eq!(text.matches(TOTAL_NOTICE).count(), 1, "{}", text.len());
+        let (_, again) = guidance.take_new();
+        assert!(!again.contains(TOTAL_NOTICE));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// When the run-start system prompt already carries the notice, mid-run
+    /// text does not repeat it.
+    #[test]
+    fn a_limit_reached_at_run_start_is_not_repeated_mid_run() {
+        let dir = scratch();
+        let root = dir.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("AGENTS.md"), "r".repeat(16 * 1024)).unwrap();
+        let mut patterns = Vec::new();
+        for name in ["one", "two", "three"] {
+            fs::write(root.join(format!("{name}.md")), name.repeat(16 * 1024)).unwrap();
+            patterns.push(format!("{name}.md"));
+        }
+        let mut guidance = Instructions::new(Some(&root), None);
+        guidance.load_initial(&dir.join("state"), &patterns);
+        assert!(guidance.text().contains(TOTAL_NOTICE));
+        guidance.take_new_paths();
+        let (_, text) = guidance.take_new();
+        assert!(!text.contains(TOTAL_NOTICE));
+        fs::remove_dir_all(dir).ok();
+    }
 }

@@ -200,10 +200,12 @@ fn chat_loads_global_and_root_guidance_and_streams_nested_after_read() {
     for request in &requests[1..] {
         let system = contents(request, "system");
         assert!(
-            system.contains("Instructions from dev/AGENTS.md:"),
-            "{system}"
+            !system.contains("Instructions from dev/AGENTS.md:"),
+            "mid-run guidance must not rewrite the system prompt: {system}"
         );
-        assert_eq!(system.matches("nested instruction marker").count(), 1);
+        let user = contents(request, "user");
+        assert!(user.contains("Instructions from dev/AGENTS.md:"), "{user}");
+        assert_eq!(user.matches("nested instruction marker").count(), 1);
     }
     let instructions: Vec<_> = frames
         .iter()
@@ -534,10 +536,18 @@ fn batched_grep_and_edit_load_only_guidance_for_successful_touches() {
     assert_eq!(response.error, None);
     let requests = seen.lock().unwrap();
     let first = contents(&requests[0], "system");
-    let second = contents(&requests[1], "system");
+    let second_system = contents(&requests[1], "system");
+    let second_user = contents(&requests[1], "user");
     for marker in ["grep instruction", "edit instruction"] {
         assert!(!first.contains(marker), "{first}");
-        assert!(second.contains(marker), "{second}");
+        assert!(
+            !second_system.contains(marker),
+            "mid-run guidance must not rewrite the system prompt: {second_system}"
+        );
+        assert!(second_user.contains(marker), "{second_user}");
     }
-    assert!(!second.contains("failed tool instruction"), "{second}");
+    assert!(
+        !second_user.contains("failed tool instruction"),
+        "{second_user}"
+    );
 }

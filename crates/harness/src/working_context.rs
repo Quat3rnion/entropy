@@ -174,8 +174,10 @@ impl WorkingContext {
         self.next = end;
     }
 
-    pub(crate) fn injected(&mut self, facts: Option<&ModelMessage>, skills: Option<&ModelMessage>) {
-        self.injected = [facts.map(message_tokens), skills.map(message_tokens)];
+    /// Record the estimated size of the request-only facts and skills blocks
+    /// for the context view. They are never entries of the writable history.
+    pub(crate) fn injected(&mut self, facts: Option<usize>, skills: Option<usize>) {
+        self.injected = [facts, skills];
     }
 
     fn protected(inherited_end: usize, latest_user: usize, entry: &Entry) -> bool {

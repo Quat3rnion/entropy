@@ -237,7 +237,10 @@ fn meter_is_only_for_the_next_model_request() {
     assert!(!body["messages"].to_string().contains("[meter]"));
     call(turn, "board_inspect", json!({}));
     let (body, turn) = f.next();
-    let line = latest_tool(&body).lines().last().unwrap();
+    // The footer rides in a trailing user note, never inside a tool result.
+    let last = body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user", "the footer closes the request");
+    let line = last["content"].as_str().unwrap().lines().last().unwrap();
     assert!(line.starts_with("[meter] turn 1 "), "{line}");
     assert!(
         line.contains("255/unknown") && line.contains("cached 10") && line.contains("cost unknown"),
@@ -247,7 +250,19 @@ fn meter_is_only_for_the_next_model_request() {
     call(turn, "board_inspect", json!({}));
     let (body, turn) = f.next();
     assert_eq!(body["messages"].to_string().matches("[meter]").count(), 1);
-    assert!(latest_tool(&body).contains("[meter] turn 2 "));
+    let messages = body["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user", "the footer closes the request");
+    assert!(last["content"]
+        .as_str()
+        .unwrap()
+        .contains("[meter] turn 2 "));
+    for row in &messages[..messages.len() - 1] {
+        assert!(
+            !row["content"].to_string().contains("[meter]"),
+            "an older message carries the meter: {row}"
+        );
+    }
     finish(turn);
     assert_eq!(chat.join().unwrap().text, "Fixture done");
     assert!(!f.transcript().contains("[meter]"));
@@ -337,11 +352,9 @@ fn self_managed_context_edits_only_its_own_completed_entries() {
     let wire = body["messages"].to_string();
     assert_eq!(wire.matches("private-replacement").count(), 1, "{wire}");
     assert!(!wire.contains("Check bearings") && wire.contains("Keep this latest input"));
-    assert!(latest_tool(&body)
-        .lines()
-        .last()
-        .unwrap()
-        .contains("cache reset"));
+    let last = body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user", "the footer closes the request");
+    assert!(last["content"].as_str().unwrap().contains("cache reset"));
     call(turn, "context_edit", json!({"action": "drop", "id": id}));
     let (body, turn) = f.next();
     let wire = body["messages"].to_string();
@@ -473,7 +486,9 @@ fn meter_does_not_invent_missing_provider_counters() {
     let (_, turn) = f.next();
     respond(turn, tool_message("board_inspect", json!({})), Value::Null);
     let (body, turn) = f.next();
-    let line = latest_tool(&body).lines().last().unwrap();
+    let last = body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user", "the footer closes the request");
+    let line = last["content"].as_str().unwrap().lines().last().unwrap();
     assert!(
         line.contains("ctx ~")
             && line.contains("in unknown cached unknown out unknown cost unknown"),

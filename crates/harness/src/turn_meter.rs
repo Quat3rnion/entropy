@@ -1,6 +1,6 @@
-//! Run-local feedback. No footer is part of a tool result in the durable record.
+//! Run-local feedback. The footer rides in the request's trailing note and
+//! is never part of the durable record.
 
-use crate::agent::ModelMessage;
 use std::time::Instant;
 
 #[doc(hidden)]
@@ -19,7 +19,6 @@ pub(crate) struct Meter {
     started: Instant,
     turn: u64,
     reading: Reading,
-    tool_turn: bool,
     cache_reset: bool,
 }
 
@@ -29,24 +28,18 @@ impl Meter {
             started: Instant::now(),
             turn: 0,
             reading: Reading::default(),
-            tool_turn: false,
             cache_reset: false,
         }
     }
 
-    pub(crate) fn observe(&mut self, reading: Reading, tool_turn: bool) {
+    pub(crate) fn observe(&mut self, reading: Reading) {
         self.turn += 1;
         self.reading = reading;
-        self.tool_turn = tool_turn;
         self.cache_reset = false;
     }
 
     pub(crate) fn reset_cache(&mut self) {
         self.cache_reset = true;
-    }
-
-    pub(crate) fn user_turn(&mut self) {
-        self.tool_turn = false;
     }
 
     pub(crate) fn footer(&self) -> Option<String> {
@@ -119,24 +112,6 @@ impl Meter {
                 cost.trim_start_matches('$'),
                 brief(&time),
             ))
-        }
-    }
-
-    /// Apply to an ephemeral request only. The latest real user turn wins
-    /// over an earlier result if the operator added input between turns.
-    pub(crate) fn append(&self, messages: &mut Vec<ModelMessage>, footer: &str) {
-        let target = messages.iter_mut().rev().find_map(|message| match message {
-            ModelMessage::ToolResult { output, .. } if self.tool_turn => Some(output),
-            ModelMessage::User(text) | ModelMessage::UserImages { text, .. } if !self.tool_turn => {
-                Some(text)
-            }
-            _ => None,
-        });
-        if let Some(text) = target {
-            text.push('\n');
-            text.push_str(footer);
-        } else {
-            messages.push(ModelMessage::User(footer.into()));
         }
     }
 }

@@ -66,7 +66,7 @@ mod goals;
 mod grep;
 mod harness_notice;
 mod hosts;
-mod instructions;
+pub mod instructions;
 pub mod interactions;
 pub mod journal;
 pub mod knowledge;
