@@ -1110,11 +1110,18 @@ dialog.dialog::backdrop { background: var(--scrim); }
 .console { min-height: calc(100dvh - var(--chrome-h) - var(--foot-h) - 2 * var(--s-4)); }
 .console > .chat-wrap { flex: 1 1 0; min-height: clamp(5rem, 16dvh, 200px); display: flex; flex-direction: column; }
 .console .chat { flex: 1 1 0; height: auto; min-height: 0; }
-.console .c-head { flex-wrap: nowrap; justify-content: flex-start; position: relative; z-index: var(--z-sticky); }
+/* The header wraps whole controls to the next line when the row is too
+   narrow, instead of shrinking them: the project id never breaks one
+   character per line and a picker value never collapses to nothing. */
+.console .c-head { flex-wrap: wrap; justify-content: flex-start; position: relative; z-index: var(--z-sticky); }
 .console .c-head h2 { flex: none; }
 .console .c-head .c-proj { flex: 0 1 auto; min-width: 0; }
 .console .c-head .c-proj .truncate { max-width: 20ch; }
-.console .c-head > .badge { flex: none; margin-left: auto; }
+.console .c-head > .cpop { flex: 0 1 auto; min-width: max-content; }
+/* The run state sits next to the pickers, not pushed to the far right; the
+   view toggles take the trailing space instead. */
+.console .c-head > .badge { flex: none; }
+.console .c-head > .c-modes { flex: none; margin-left: auto; }
 .chat-empty { display: grid; gap: var(--s-3); }
 .c-model-err { margin: 0; border-radius: 0; border-left: 0; border-right: 0; }
 
