@@ -472,7 +472,8 @@ impl Board {
         let [target, reference] = command.cards();
         let mut canonical = None;
         // A create may name a parent, but the new child is the only card
-        // it changes. Other operations require an idle target.
+        // it changes. Other operations require an idle target, except a
+        // comment: it only appends history, so run state never gates it.
         if let Some(id) = target {
             let card = scoped(&conn, actor.project, id)?;
             if !matches!(command, Command::Create { .. }) {
@@ -481,7 +482,7 @@ impl Board {
                         return Err(move_error(&conn, &card, *to, &err.to_string()));
                     }
                     check_move(&conn, &card, *to, *tool)?;
-                } else {
+                } else if !matches!(command, Command::Comment { .. }) {
                     require_idle(&conn, &card)?;
                 }
                 canonical = Some(card.id);
@@ -546,7 +547,9 @@ impl Board {
             } => create(&tx, actor, edit, parent, allow_duplicate)?,
             Command::Update { card: id, edit } => update(&tx, actor, card(&id)?, edit)?,
             Command::Comment { card: id, text } => {
-                let card = card(&id)?;
+                // A history comment never depends on run state: resolve the
+                // card project-scoped, without the idle gate a mutation needs.
+                let card = scoped(&tx, actor.project, &id)?;
                 Self::event(&tx, &card.id, "card.commented", &actor.detail(&text))?;
                 card
             }
@@ -602,4 +605,46 @@ impl Board {
         tx.commit().map_err(board_io)?;
         Ok(output)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn agent_write_records_a_comment_on_a_running_card() {
+    // Direct assertion on the agent_write gate: a history comment must be
+    // recorded even while the card has a running attempt. This bypasses the
+    // policy pre-check (agent_write_will_mutate) and covers the second gate.
+    let board = Board::open_in_memory().unwrap();
+    let project = board.create_project("Demo").unwrap();
+    let card = board
+        .create_card(&project.id, "Running note target", "", 0, &[])
+        .unwrap();
+    board.ready(&card.id).unwrap();
+    board.mark_running(&card.id).unwrap();
+    let actor = Actor {
+        project: &project.id,
+        agent: "worker",
+        session: "session-1",
+        proposal: false,
+    };
+    let text = "Progress while running.";
+    let output = board
+        .agent_write(
+            &actor,
+            Command::Comment {
+                card: card.id.clone(),
+                text: text.to_string(),
+            },
+            "board_comment",
+            "call-1",
+            &json!({"card_id": card.id.clone(), "text": text.to_string()}),
+        )
+        .expect("a comment on a running card must be accepted at the agent_write layer");
+    assert!(output.contains(card.id.as_str()), "{output}");
+    let events = board.events(&card.id).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "card.commented" && e.detail.contains(text)),
+        "{events:?}"
+    );
 }

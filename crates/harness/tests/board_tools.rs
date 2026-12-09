@@ -644,6 +644,14 @@ fn policy_refuses_non_moves_running_attempts_and_cross_project_targets() {
             "running attempt",
         ),
         (
+            // A comment appends history and changes no card state, so it is
+            // allowed even while the card runs. An empty expected-error marks
+            // a trial that must succeed rather than be refused.
+            "board_comment",
+            json!({"card_id":running,"text":"Note while running."}),
+            "",
+        ),
+        (
             "board_update_card",
             json!({"card_id":reserved,"title":"No"}),
             "running attempt",
@@ -691,17 +699,24 @@ fn policy_refuses_non_moves_running_attempts_and_cross_project_targets() {
         }
         outcomes
     });
-    for _ in 0..11 {
+    for _ in 0..12 {
         let response = controller
             .chat(&project, None, "Try the operation", None, None)
             .unwrap();
         assert!(response.error.is_none(), "{:?}", response.error);
     }
     for (name, error, output) in model.join().unwrap() {
-        assert!(
-            output.starts_with("error:") && output.contains(error),
-            "{name}: {output:?} must contain {error}"
-        );
+        if error.is_empty() {
+            assert!(
+                !output.starts_with("error:"),
+                "{name}: {output:?} should be allowed on a running card"
+            );
+        } else {
+            assert!(
+                output.starts_with("error:") && output.contains(error),
+                "{name}: {output:?} must contain {error}"
+            );
+        }
     }
     assert_eq!(
         controller.board.card(&running).unwrap().status,
@@ -709,6 +724,59 @@ fn policy_refuses_non_moves_running_attempts_and_cross_project_targets() {
     );
     assert_eq!(controller.board.card(&foreign).unwrap().title, "Foreign");
     assert_eq!(controller.board.cards(&project).unwrap().len(), 3);
+}
+
+#[test]
+fn board_comment_is_recorded_on_a_running_card() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let (controller, project) = fixture(&format!("http://{}", server.server_addr()));
+    let card = controller
+        .board
+        .create_card(&project, "Running note target", "", 0, &[])
+        .unwrap()
+        .id;
+    controller.board.ready(&card).unwrap();
+    controller.board.mark_running(&card).unwrap();
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        CardStatus::Running
+    );
+    let note_target = card.clone();
+    let model = std::thread::spawn(move || {
+        next(&server)
+            .respond(Response::from_string(
+                call(
+                    "note",
+                    "board_comment",
+                    json!({"card_id": &note_target, "text": "Progress while running."}),
+                )
+                .to_string(),
+            ))
+            .unwrap();
+        let mut request = next(&server);
+        let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+        let result = outcome(&body).to_owned();
+        request
+            .respond(Response::from_string(answer().to_string()))
+            .unwrap();
+        result
+    });
+    let response = controller
+        .chat(&project, None, "Add a note to the running card", None, None)
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let output = model.join().unwrap();
+    assert!(
+        !output.starts_with("error:"),
+        "a history comment on a running card must be accepted, not refused: {output}"
+    );
+    let events = controller.board.events(&card).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "card.commented" && e.detail.contains("Progress while running.")),
+        "the comment must be recorded as card.commented: {events:?}"
+    );
 }
 
 #[test]
