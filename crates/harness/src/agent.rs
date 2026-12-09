@@ -22,6 +22,16 @@ use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord,
 /// The short form of the Entropy guide for card workers and subagents. Chat
 /// carries the full guide through its own prompt sections instead.
 const WORKER_ENTROPY_RULE: &str = "\n\nEntropy's own state and configuration: use the Entropy tools in your schemas (board_inspect, schedule, resource_status and the like). Do not read Entropy's source, curl the controller API, or run entropy-cli to learn about or change Entropy. If no tool covers a task, say so and stop.";
+/// Sibling of WORKER_ENTROPY_RULE: an applied edit does not need a
+/// confirmation read. Chat carries the full guide instead.
+const WORKER_EDIT_TRUST_RULE: &str = "\n\nTrust an applied edit: attributed_edit reports the exact change and a new revision, so the edit is applied. Do not re-read the file or hash the loaded module to confirm that an edit landed. Every tool call loads fresh file state.";
+/// The loop guard fires after this many consecutive identical worker tool
+/// calls with no workspace change in between. Three is conservative: a real
+/// worker may legitimately retry a transient failure twice.
+const REPEAT_NUDGE_AT: usize = 3;
+/// The one-time nudge a repeated identical call receives in its tool result.
+/// It guides the worker; it never stops the run.
+const REPEAT_NUDGE: &str = "This call repeated with the same arguments and no file changed since the last one; the result will be the same. Change the code, try a different check, or stop.";
 use chrono::Utc;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -684,12 +694,20 @@ fn worker_prompts_carry_the_entropy_rule_and_chat_prompts_do_not_duplicate_it() 
         card.contains("say so and stop"),
         "card worker prompt lacks the stop rule"
     );
+    assert!(
+        card.contains("Trust an applied edit"),
+        "card worker prompt lacks the edit-trust rule: {card}"
+    );
     // Chat prompts carry the full guide through their own prompt sections,
     // not the worker rule, so the rule is not duplicated there.
     let chat = run_with(crate::run_context::RunKind::Chat);
     assert!(
         !chat.contains("use the Entropy tools in your schemas"),
         "chat prompt duplicates the worker rule"
+    );
+    assert!(
+        !chat.contains("Trust an applied edit"),
+        "chat prompt duplicates the edit-trust rule"
     );
 }
 
@@ -1218,6 +1236,7 @@ impl AgentLoop {
             // full guide through its own prompt sections.
             if context.kind() != RunKind::Chat {
                 system.push_str(WORKER_ENTROPY_RULE);
+                system.push_str(WORKER_EDIT_TRUST_RULE);
             }
             if ctx.services.schedules.is_some() {
                 system.push_str(
@@ -1525,6 +1544,15 @@ impl AgentLoop {
                 let mut started = false;
                 let mut checkpoint = options.checkpoint;
                 let mut retry_context = false;
+                // Loop guard state: the signature of the previous tool call and
+                // how many consecutive identical calls followed it. A successful
+                // workspace write breaks the run, because the next identical
+                // call sees different file state. Worker runs only: chat opts
+                // out by setting tool_errors_to_model.
+                let guard_repeats = !options.tool_errors_to_model;
+                let mut repeat_run: Option<(String, String)> = None;
+                let mut repeat_streak = 0usize;
+                let mut repeat_nudged = false;
                 loop {
                     if let Some(deadline) = options.deadline.filter(|d| d.reached()) {
                         return Err(AgentError::Tool(deadline.reason.into()));
@@ -2180,6 +2208,11 @@ impl AgentLoop {
                                     )
                                 });
                             if parallel {
+                                // A batch runs at once; the one-call-at-a-time
+                                // streak the loop guard counts does not apply.
+                                repeat_run = None;
+                                repeat_streak = 0;
+                                repeat_nudged = false;
                                 if options.editor.is_some() {
                                     for call in &calls {
                                         notify(
@@ -2926,6 +2959,39 @@ impl AgentLoop {
                                 if result.output.starts_with("error:") {
                                     count.errors += 1;
                                 }
+                                // Loop guard: a worker that repeats the same
+                                // call with the same arguments and no workspace
+                                // change gets one nudge in the tool result.
+                                // Known poll tools are exempt: repeating them is
+                                // how a run waits for a shared slot or a build.
+                                // A successful workspace write resets the streak.
+                                let mut repeat_nudge = None;
+                                if guard_repeats
+                                    && !matches!(
+                                        call.name.as_str(),
+                                        "resource_wait" | "forge_status"
+                                    )
+                                {
+                                    let key = (call.name.clone(), call.arguments.to_string());
+                                    if repeat_run.as_ref() == Some(&key) {
+                                        repeat_streak += 1;
+                                        if repeat_streak == REPEAT_NUDGE_AT && !repeat_nudged {
+                                            repeat_nudged = true;
+                                            repeat_nudge = Some(REPEAT_NUDGE);
+                                        }
+                                    } else {
+                                        repeat_run = Some(key);
+                                        repeat_streak = 1;
+                                        repeat_nudged = false;
+                                    }
+                                    if self.tools.may_write_workspace(&call.name, &call.arguments)
+                                        && !result.output.starts_with("error:")
+                                    {
+                                        repeat_run = None;
+                                        repeat_streak = 0;
+                                        repeat_nudged = false;
+                                    }
+                                }
                                 if call.name == "skill_view" {
                                     if let Some((scope, p)) = upkeep_scope {
                                         let data = serde_json::from_str::<serde_json::Value>(
@@ -2961,7 +3027,7 @@ impl AgentLoop {
                                         &key,
                                     )
                                 });
-                                let output = tool_feedback(
+                                let mut output = tool_feedback(
                                     options.observer,
                                     &call,
                                     &result.output,
@@ -2972,6 +3038,13 @@ impl AgentLoop {
                                     result_limit,
                                     resource_wait.clone(),
                                 );
+                                // The loop-guard nudge is guidance for the model
+                                // only: the recorded transcript keeps the exact
+                                // tool output.
+                                if let Some(nudge) = repeat_nudge {
+                                    output.push_str("\n\n");
+                                    output.push_str(nudge);
+                                }
                                 if !paths.is_empty() {
                                     if let Some(instructions) = instructions.as_deref_mut() {
                                         instructions.load_touched(paths);
