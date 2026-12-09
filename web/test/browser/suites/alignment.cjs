@@ -185,8 +185,11 @@ module.exports = suite('alignment', [
       const rect = sel => { const e = [...head.children].find(e => vis(e) && e.matches(sel)); return e ? e.getBoundingClientRect() : null; };
       const pop = name => head.querySelector(`[data-${name}-pop]`)?.closest('.cpop');
       const hr = head.getBoundingClientRect();
+      // Plain left/top/right/bottom objects, for a wrapped-vs-adjacent decision (a DOMRect does not cross the evaluate boundary).
+      const plain = x => x ? {left: x.left, top: x.top, right: x.right, bottom: x.bottom} : null;
+      const popRect = name => { const el = pop(name); return el ? el.getBoundingClientRect() : null; };
       return {
-        proj: rect('.c-proj'), session: pop('session')?.getBoundingClientRect() ?? null, profile: pop('profile')?.getBoundingClientRect() ?? null,
+        proj: plain(rect('.c-proj')), session: plain(popRect('session')), profile: plain(popRect('profile')),
         contentLeft: hr.left + parseFloat(hs.paddingLeft), headLeft: hr.left, headRight: hr.right, gap: hs.columnGap,
         overflow: document.documentElement.scrollWidth - innerWidth
       };
@@ -194,13 +197,16 @@ module.exports = suite('alignment', [
     assert.ok(m.session && m.profile, 'the session and profile selectors are not in the header');
     const gap = parseFloat(m.gap) || 0;
     // Each selector follows the control before it: on the same row it starts one gap after that control, or (when the row is too narrow)
-    // it wraps to the start of the next line. Either way it must not drift to the right edge.
-    const nextTo = (left, prevRight, what) => {
-      const ok = Math.abs(left - (prevRight + gap)) <= 1.5 || Math.abs(left - m.contentLeft) <= 1.5;
-      assert.ok(ok, `${what} is not next to the control before it: ${left} vs previous right edge ${prevRight}`);
+    // it wraps to the start of the next line, in DOM order, below the control it follows. Either way it must not drift right.
+    const nextTo = (prev, cur, what) => {
+      // Adjacent on one row: cur starts exactly one gap after prev's right edge.
+      const adjacent = Math.abs(cur.left - (prev.right + gap)) <= 1.5;
+      // Wrapped: cur starts at the content left edge, on a line below prev (not pushed right; the row before it holds prev alone).
+      const wrapped = Math.abs(cur.left - m.contentLeft) <= 1.5 && cur.top >= prev.bottom - 1.5;
+      assert.ok(adjacent || wrapped, `${what} is not next to the control before it: left ${cur.left}, top ${cur.top} vs previous right edge ${prev.right}, bottom ${prev.bottom}`);
     };
-    nextTo(m.session.left, m.proj.right, 'the session selector');
-    nextTo(m.profile.left, m.session.right, 'the profile selector');
+    nextTo(m.proj, m.session, 'the session selector');
+    nextTo(m.session, m.profile, 'the profile selector');
     // Not the far right: the selector row starts left of the middle of the header on desktop, where there is room for it.
     if (t.vp.width > 760) assert.ok(m.session.left < (m.headLeft + m.headRight) / 2, 'the session selector is pushed to the far right');
     assert.ok(m.overflow <= 0, `the header overflows sideways: ${m.overflow}`);

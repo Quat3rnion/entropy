@@ -1110,7 +1110,7 @@ dialog.dialog::backdrop { background: var(--scrim); }
 .console { min-height: calc(100dvh - var(--chrome-h) - var(--foot-h) - 2 * var(--s-4)); }
 .console > .chat-wrap { flex: 1 1 0; min-height: clamp(5rem, 16dvh, 200px); display: flex; flex-direction: column; }
 .console .chat { flex: 1 1 0; height: auto; min-height: 0; }
-.console .c-head { flex-wrap: nowrap; position: relative; z-index: var(--z-sticky); }
+.console .c-head { flex-wrap: nowrap; justify-content: flex-start; position: relative; z-index: var(--z-sticky); }
 .console .c-head h2 { flex: none; }
 .console .c-head .c-proj { flex: 0 1 auto; min-width: 0; }
 .console .c-head .c-proj .truncate { max-width: 20ch; }
