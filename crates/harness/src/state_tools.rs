@@ -173,7 +173,7 @@ pub fn agent_show(
             controller.agents.global().map_err(ToolError::Workspace)?
         }
         None => {
-            return Err(ToolError::Workspace(format!(
+            return Err(ToolError::Denied(format!(
                 "No agent named '{name}' in this project."
             )))
         }
@@ -544,7 +544,7 @@ pub fn card_transcript_read(
         .card(card_id)
         .map_err(|err| ToolError::Workspace(err.to_string()))?;
     if card.project_id != project {
-        return Err(ToolError::Workspace(format!(
+        return Err(ToolError::Denied(format!(
             "Card '{card_id}' does not belong to this project."
         )));
     }
@@ -565,7 +565,7 @@ pub fn card_transcript_read(
                 .card_for_session(requested)
                 .map_err(|err| ToolError::Workspace(err.to_string()))?;
             if card.as_deref() != Some(card_id) {
-                return Err(ToolError::Workspace(format!(
+                return Err(ToolError::Denied(format!(
                     "Session '{requested}' does not belong to card '{card_id}'."
                 )));
             }

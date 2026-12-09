@@ -118,6 +118,33 @@ fn messaging_identity_and_channel_are_bound_to_the_caller() {
     );
 }
 
+/// An impersonation attempt is an authorization refusal: it ends the run
+/// with a denied message instead of returning the error to the model.
+#[test]
+fn impersonation_refusal_ends_the_run_with_a_denied_message() {
+    let repo = DisposableRepo::new("m67-denied");
+    let mut ctx = context(&repo);
+    let mail = Arc::new(Messaging::open_in_memory().unwrap());
+    ctx.services.messaging = Some(mail.clone());
+    mail.worker("other-project", "carol").unwrap();
+    let call = |args| run(&ctx, RunOptions::default(), &[("agent_message", args)]);
+    // Setting the sender or project impersonates another identity.
+    let err = call(json!({"project": "other-project", "worker": "bob",
+        "tool": {"tool": "unread", "limit": 10}}))
+    .unwrap_err();
+    assert!(
+        err.contains("denied:"),
+        "expected a denied refusal, got: {err}"
+    );
+    // A recipient outside the caller's project is a scope refusal.
+    let err = call(json!({"tool": {"tool": "ask", "recipient": "carol", "body": "wrong project"}}))
+        .unwrap_err();
+    assert!(
+        err.contains("denied:"),
+        "expected a denied refusal, got: {err}"
+    );
+}
+
 fn set(store: &PermissionStore, policy: Value) {
     let policy: PermissionSet = serde_json::from_value(policy).unwrap();
     store.set("worker", &policy).unwrap();
@@ -439,4 +466,34 @@ fn once_is_consumed_after_one_matching_call() {
     assert!(!call("one").contains("awaits"));
     assert!(call("one").contains("awaits"));
     assert_eq!(store.pending(None).unwrap().len(), 2);
+}
+
+/// Acking the caller's own mail out of order is an ordering mistake, not a
+/// scope refusal: the error goes back to the model and the run continues.
+/// Acking mail that was never delivered to the caller ends the run.
+#[test]
+fn an_out_of_order_ack_of_own_mail_is_recoverable_but_foreign_mail_is_denied() {
+    let repo = DisposableRepo::new("m67-ack-order");
+    let mut ctx = context(&repo);
+    let mail = Arc::new(Messaging::open_in_memory().unwrap());
+    ctx.services.messaging = Some(mail.clone());
+    for worker in ["alice", "bob", "carol"] {
+        mail.worker("own-project", worker).unwrap();
+    }
+    let bob = mail.worker("own-project", "bob").unwrap();
+    bob.ask("alice", "first").unwrap();
+    let second = bob.ask("alice", "second").unwrap();
+    let for_carol = bob.ask("carol", "not for alice").unwrap();
+    let call = |args| run(&ctx, RunOptions::default(), &[("agent_message", args)]);
+    let outputs = call(json!({"tool":{"tool":"process","id":second,"delivery":"ack"}}))
+        .expect("an out-of-order ack of own mail must not end the run");
+    assert!(
+        outputs
+            .iter()
+            .any(|output| output.contains("not the next unread delivery")),
+        "{outputs:?}"
+    );
+    let ended = call(json!({"tool":{"tool":"process","id":for_carol,"delivery":"ack"}}))
+        .expect_err("acking another worker's mail must end the run");
+    assert!(ended.contains("denied"), "{ended}");
 }

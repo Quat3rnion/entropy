@@ -860,7 +860,7 @@ impl Worker<'_> {
             )
             .map_err(db)?;
         if !exists || recipient == self.name {
-            return Err("question requires another registered worker in this project".into());
+            return Err(OUTSIDE_PROJECT.into());
         }
         let id = self.insert(
             &tx,
@@ -939,9 +939,23 @@ impl Worker<'_> {
             )
             .optional()
             .map_err(db)?;
-        let (_, payload) = next
-            .filter(|(next_id, _)| *next_id == id)
-            .ok_or("message is not the next unread delivery")?;
+        let Some((_, payload)) = next.filter(|(next_id, _)| *next_id == id) else {
+            // A message that was never delivered to this worker is another
+            // worker's mail: a scope refusal. One that is in this inbox but not
+            // next is an ordering mistake the caller can correct.
+            let own: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM m4_inbox WHERE project = ?1 AND worker = ?2 AND id = ?3)",
+                    params![self.project, self.name, id],
+                    |row| row.get(0),
+                )
+                .map_err(db)?;
+            return Err(if own {
+                "message is not the next unread delivery".into()
+            } else {
+                NOT_DELIVERED_HERE.into()
+            });
+        };
         let reply = match delivery {
             Delivery::Ack => None,
             Delivery::Reply(body) => {
@@ -1099,6 +1113,22 @@ fn message_route(channel: Option<String>, kind: &MessageKind) -> (Option<String>
 
 fn db(error: rusqlite::Error) -> String {
     error.to_string()
+}
+
+/// A question to a worker outside the caller's project. This is a scope
+/// refusal, not a mistake the caller can correct, so the tool layer ends the
+/// run on it (ToolError::Denied).
+const OUTSIDE_PROJECT: &str = "question requires another registered worker in this project";
+
+/// Processing a message that was never delivered to the caller.
+const NOT_DELIVERED_HERE: &str = "message was not delivered to this worker";
+
+/// True for mailbox refusals that follow from WHICH scope the caller may
+/// touch. Sequencing and addressing mistakes (join before post, mention
+/// non-members, ack out of order, reply to a non-question) stay recoverable,
+/// like any other argument mistake.
+pub(crate) fn is_denial(error: &str) -> bool {
+    error == OUTSIDE_PROJECT || error == NOT_DELIVERED_HERE
 }
 
 fn decode(id: i64, payload: &str) -> Result<Message, String> {

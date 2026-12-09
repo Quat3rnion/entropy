@@ -2357,7 +2357,7 @@ impl AgentLoop {
                                                             None,
                                                         )
                                                     {
-                                                        Err(crate::tools::ToolError::Workspace(
+                                                        Err(crate::tools::ToolError::Denied(
                                                             denial.reason(),
                                                         ))
                                                     } else if call.name == "task" {

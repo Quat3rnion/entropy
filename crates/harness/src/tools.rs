@@ -37,6 +37,10 @@ pub enum ToolError {
     Interrupted(&'static str),
     Missing(String),
     EgressDenied(String),
+    /// Authorization or scope refusal: the caller's identity or its allowed
+    /// scope forbids the call (wrong sender, another card, another project,
+    /// plugin or policy Deny). Terminal: the model cannot correct it.
+    Denied(String),
     BadArguments(String),
     Workspace(String),
     Io(String),
@@ -51,6 +55,7 @@ impl fmt::Display for ToolError {
             Self::Interrupted(reason) => f.write_str(reason),
             Self::Missing(name) => write!(f, "missing tool: {name}"),
             Self::EgressDenied(name) => write!(f, "egress denied for tool: {name}"),
+            Self::Denied(msg) => write!(f, "denied: {msg}"),
             Self::BadArguments(msg) => write!(f, "bad arguments: {msg}"),
             Self::Workspace(msg) => write!(f, "workspace error: {msg}"),
             Self::Io(msg) => write!(f, "tool error: {msg}"),
@@ -67,8 +72,8 @@ impl ToolError {
     /// the model is better than ending the run. A mis-targeted edit
     /// (`old_string` absent) or bad arguments are the model's mistake: it can
     /// re-read and retry within the turn limit. Dead endpoints, missing tools,
-    /// denied egress, interrupts and pending waits are not the model's to fix
-    /// and stay terminal.
+    /// denied egress, authorization and scope refusals (`Denied`), interrupts
+    /// and pending waits are not the model's to fix and stay terminal.
     pub(crate) fn recoverable(&self) -> bool {
         matches!(self, Self::Workspace(_) | Self::BadArguments(_))
     }
@@ -1777,7 +1782,7 @@ impl Builtin {
             }
             Self::AgentMessage => {
                 if args.get("project").is_some() || args.get("worker").is_some() {
-                    return Err(ToolError::BadArguments(
+                    return Err(ToolError::Denied(
                         "messaging project and sender are set by the controller".into(),
                     ));
                 }
@@ -1805,7 +1810,7 @@ impl Builtin {
                         let card_id =
                             run.map_or(Some(ctx.card_id.as_str()), |run| run.interaction.card_id);
                         if card_id != Some(card.as_str()) {
-                            return Err(ToolError::BadArguments(
+                            return Err(ToolError::Denied(
                                 "feature channel must be the caller's card".into(),
                             ));
                         }
@@ -1823,7 +1828,7 @@ impl Builtin {
                 });
                 let identity = messaging
                     .worker(project, &ctx.owner)
-                    .map_err(ToolError::Workspace)?
+                    .map_err(messaging_error)?
                     .scoped(card, session);
                 let event = |id, direction, paths: Option<&Value>| {
                     let Some(run) = run else { return };
@@ -1889,7 +1894,7 @@ impl Builtin {
                                     false
                                 };
                             if !known || *recipient == ctx.owner {
-                                return Err(ToolError::BadArguments(
+                                return Err(ToolError::Denied(
                                     "send requires another agent in the caller's project or the operator".into(),
                                 ));
                             }
@@ -1973,13 +1978,13 @@ impl Builtin {
                     send @ (MessagingTool::Ask { .. }
                     | MessagingTool::Post { .. }
                     | MessagingTool::Process { .. }) => {
-                        let result = identity.call(send).map_err(ToolError::Workspace)?;
+                        let result = identity.call(send).map_err(messaging_error)?;
                         if let Some(id) = result.as_i64() {
                             event(id, "sent", None);
                         }
                         result
                     }
-                    other => identity.call(other).map_err(ToolError::Workspace)?,
+                    other => identity.call(other).map_err(messaging_error)?,
                 };
                 Ok(ToolResult {
                     output: result.to_string(),
@@ -2106,6 +2111,16 @@ fn state_controller<'a, 'b>(
         None => Err(ToolError::EgressDenied(
             "Controller state read tools require a permission-checked run".into(),
         )),
+    }
+}
+
+/// A mailbox failure is terminal only when it is a refusal of the caller's
+/// identity or scope; database and decode errors stay retryable.
+fn messaging_error(error: String) -> ToolError {
+    if crate::messaging::is_denial(&error) {
+        ToolError::Denied(error)
+    } else {
+        ToolError::Workspace(error)
     }
 }
 
@@ -2588,7 +2603,7 @@ fn call_skill_manage(args: &Value, ctx: &ToolContext) -> Result<ToolResult, Tool
         .as_deref()
         .is_some_and(crate::profiles::Profile::specialist)
     {
-        return Err(ToolError::Workspace(
+        return Err(ToolError::Denied(
             "Only General can propose changes to the project skill catalog.".into(),
         ));
     }
@@ -2734,7 +2749,7 @@ fn call_skill_view(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolEr
                 record.name == name && record.scope == scope && profile.can_use_skill(record)
             })
             .ok_or_else(|| {
-                ToolError::Workspace("That skill is not granted to the active profile.".into())
+                ToolError::Denied("That skill is not granted to the active profile.".into())
             })?
     } else {
         find_skill(manager, name, &scope)?
@@ -2746,7 +2761,7 @@ fn call_skill_view(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolEr
             .as_deref()
             .is_none_or(|p| !crate::skills_hub::permits_content(p, &record))
     {
-        return Err(ToolError::Workspace(
+        return Err(ToolError::Denied(
             "That skill is not granted to the active profile.".into(),
         ));
     }
@@ -2964,7 +2979,7 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
     // An agent may only act inside its own project.
     let project = match (ctx.services.project.as_deref(), args["project_id"].as_str()) {
         (Some(owned), Some(requested)) if owned != requested => {
-            return Err(ToolError::BadArguments(
+            return Err(ToolError::Denied(
                 "project_id does not match the agent's project".to_string(),
             ))
         }
@@ -3002,7 +3017,7 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
                 ScheduleTarget::Goal { .. }
                 | ScheduleTarget::Recipe { .. }
                 | ScheduleTarget::HostProbe { .. } => {
-                    return Err(ToolError::BadArguments(
+                    return Err(ToolError::Denied(
                         "Only the operator can manage goal, recipe, or host probe schedules."
                             .into(),
                     ));
@@ -3016,7 +3031,7 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
                         .card(id)
                         .map_err(|err| ToolError::Workspace(err.to_string()))?;
                     if card.project_id != project || card.owner_profile != profile {
-                        return Err(ToolError::BadArguments(
+                        return Err(ToolError::Denied(
                             "Choose a card owned by the active profile.".into(),
                         ));
                     }
@@ -3051,7 +3066,7 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
                     | ScheduleTarget::Recipe { .. }
                     | ScheduleTarget::HostProbe { .. }
             ) {
-                return Err(ToolError::BadArguments(
+                return Err(ToolError::Denied(
                     "Only the operator can manage goal, recipe, or host probe schedules.".into(),
                 ));
             }

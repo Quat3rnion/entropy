@@ -3789,7 +3789,11 @@ impl Controller {
                         }
                     };
                     let outcome = match &authorization {
-                        Authorization::Deny(error) => denied(error.reason()),
+                        // A plugin or policy refusal is a scope decision, not
+                        // a retryable workspace failure.
+                        Authorization::Deny(error) => {
+                            Err(crate::tools::ToolError::Denied(error.reason()))
+                        }
                         Authorization::Pending(id) => {
                             denied(format!("tool {name} awaits operator approval ({id})"))
                         }
