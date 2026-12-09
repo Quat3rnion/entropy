@@ -408,7 +408,21 @@ fn probe_bwrap(path: PathBuf) -> (PathBuf, Runtime) {
             for dir in ["/usr", "/bin", "/lib", "/lib64"] {
                 cmd.args(["--ro-bind-try", dir, dir]);
             }
-            cmd.args(["--dev", "/dev", "--tmpfs", "/tmp", "--"]);
+            // Mount a fresh procfs exactly as the worker command does. A
+            // non-privileged container with a masked, read-only /proc refuses
+            // this ("Mount too revealing"), so the probe must exercise it or
+            // warmup reports ready while every worker command fails (issue #4).
+            cmd.args([
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--remount-ro",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+                "--",
+            ]);
             cmd
         };
         match probe().arg("/usr/bin/true").output() {
@@ -467,6 +481,34 @@ fn platform_eligibility_does_not_make_a_failed_probe_available() {
     assert_eq!(status.mechanism, "none");
     assert_eq!(status.version.as_deref(), Some("bwrap fixture"));
     assert!(status.reason.unwrap().starts_with("bwrap cannot start:"));
+}
+
+/// A container with a masked, read-only /proc lets bwrap start but refuses a
+/// fresh procfs mount (issue #4). The probe must mount /proc the way the
+/// worker does, so a host that cannot do it reports the sandbox unavailable
+/// instead of a false "ready".
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_probe_that_cannot_mount_proc_is_not_available() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = crate::fixture::DisposableRepo::new("platform-proc");
+    // Succeeds for --version and a plain probe, but fails whenever --proc is
+    // requested, like a non-privileged container with a revealing /proc.
+    repo.write(
+        "bwrap",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'bwrap fixture'; exit 0; fi\nfor a in \"$@\"; do if [ \"$a\" = --proc ]; then echo \"bwrap: Can't mount proc on /proc: Operation not permitted\" >&2; exit 1; fi; done\nexit 0\n",
+    );
+    let path = repo.path("bwrap");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let platform = PlatformCapabilities::linux_for_test();
+    let (_, status) = detect_for(platform, path);
+    assert!(
+        !status.available,
+        "a host that cannot mount proc is not ready"
+    );
+    assert_eq!(status.mechanism, "none");
+    assert!(status.reason.unwrap().contains("mount proc"));
 }
 
 /// Do not let a secret mapping replace sandbox control variables or the
