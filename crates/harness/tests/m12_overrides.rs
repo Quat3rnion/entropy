@@ -43,6 +43,7 @@ fn overrides_pin_model_narrow_tools_and_reject_widening() {
             planner_model: None,
             editor_model: None,
             auto_max_attempts: 3,
+            max_turns: Some(400),
             base_branch: None,
             revision: 0,
         };
@@ -67,10 +68,9 @@ fn overrides_pin_model_narrow_tools_and_reject_widening() {
     }
     {
         let reopened = OverrideStore::open(&path).unwrap();
-        assert_eq!(
-            reopened.get("card-1").unwrap().unwrap().credential_scope,
-            Some("publisher-narrow".to_string())
-        );
+        let row = reopened.get("card-1").unwrap().unwrap();
+        assert_eq!(row.credential_scope, Some("publisher-narrow".to_string()));
+        assert_eq!(row.max_turns, Some(400));
     }
     std::fs::remove_file(&path).ok();
 }

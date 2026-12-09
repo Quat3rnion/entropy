@@ -363,6 +363,7 @@ fn the_retry_limit_stops_a_card_that_keeps_failing() {
                 planner_model: None,
                 editor_model: None,
                 auto_max_attempts: 1,
+                max_turns: None,
                 base_branch: None,
                 revision: 0,
             },

@@ -27,6 +27,13 @@
 - TypeScript client: from `clients/ts/`, run `npm ci --ignore-scripts`, `npm test`, and `npm run build`. The tests and build use Bun.
 - Dependency policy: run `bash scripts/check-github-workflows.sh`, `python3 scripts/test-dependency-cooldown.py`, and `cargo deny --locked --config packaging/deny.toml --features entropy-desktop/native,entropy-desktop/mobile check advisories licenses`.
 - Browser suites run only locally, never on GitHub runners.
+
+### Verifying a web change in a card run
+
+- Build `web/dist` one time, then reuse it. Do not delete `web/dist/assets` and rebuild for each check. `npm run build` is slow and a card run has a turn limit.
+- To check the UI, run the browser suite (`test/browser/scratch.sh` builds, seeds and runs against one scratch controller; or `BASE_URL=... npm run test:browser` against a controller that is already running). Do not write one-off Playwright probe scripts; add or change a suite in `web/test/browser/`.
+- Keep one scratch controller for the whole check. Do not stop and start a controller between checks.
+- The `attributed_edit` tool reports what each edit changed. Do not run `git status` or `git diff` after every edit to confirm it.
 - Browser suite is read-only by default: non-GET `/api` requests fail the test. `BASE_URL` selects the target; `test/browser/scratch.sh` builds, seeds and runs against a scratch controller. See `web/test/browser/README.md`.
 - Release install/backup/restore: `scripts/install.sh`, `scripts/backup.sh`, `scripts/restore.sh`. `ENTROPY_SKIP_SYSTEM=1` skips useradd/systemd when testing locally.
 

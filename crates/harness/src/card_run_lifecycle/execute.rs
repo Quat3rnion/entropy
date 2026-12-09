@@ -2411,8 +2411,11 @@ fn run_card_inner(
         Err(err) => return before_model_failure(controller, &card, &worker, &err),
     };
     // The project's run budget. The planner and editor phases share its turns.
-    let run_meter =
-        crate::run_budget::RunMeter::new(crate::run_budget::RunBudget::from_settings(&settings));
+    // A per-card override raises only this card's turn limit.
+    let run_meter = crate::run_budget::RunMeter::new(
+        crate::run_budget::RunBudget::from_settings(&settings)
+            .with_card_turns(override_.as_ref().and_then(|row| row.max_turns)),
+    );
     let workspace = Arc::new(crate::workspace::Workspace::new(directory.clone()));
     if let Some(fence) = checkout
         .as_ref()

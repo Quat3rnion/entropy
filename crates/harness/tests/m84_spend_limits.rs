@@ -360,6 +360,7 @@ fn in_flight_intent_is_unpriced_even_with_a_tariff() {
                 planner_model: None,
                 editor_model: None,
                 auto_max_attempts: 3,
+                max_turns: None,
                 base_branch: None,
                 revision: 0,
             },

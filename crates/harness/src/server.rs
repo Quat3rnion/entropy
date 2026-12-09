@@ -3940,6 +3940,7 @@ impl Api {
                     planner_model,
                     editor_model,
                     auto_max_attempts: payload["auto_max_attempts"].as_u64().unwrap_or(3) as u32,
+                    max_turns: payload["max_turns"].as_u64().map(|turns| turns as u32),
                     base_branch: payload["base_branch"].as_str().map(str::to_string),
                     revision: 0,
                 };

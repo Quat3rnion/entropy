@@ -19,6 +19,9 @@ pub struct RunBudget {
     pub(crate) max_turns: usize,
     pub(crate) max_minutes: Option<u32>,
     pub(crate) max_cost_usd: Option<f64>,
+    /// The turn limit came from a per-card override, not the project setting.
+    /// Only the stop-reason wording depends on it.
+    pub(crate) card_turn_limit: bool,
 }
 
 impl RunBudget {
@@ -29,14 +32,27 @@ impl RunBudget {
             max_cost_usd: settings
                 .max_cost_usd
                 .filter(|cost| cost.is_finite() && *cost > 0.0),
+            card_turn_limit: false,
         }
     }
 
+    /// Replace the turn limit with a per-card override. None leaves the
+    /// project limit in place.
+    pub(crate) fn with_card_turns(mut self, turns: Option<u32>) -> Self {
+        if let Some(turns) = turns {
+            self.max_turns = (turns.max(1)) as usize;
+            self.card_turn_limit = true;
+        }
+        self
+    }
+
     pub(crate) fn turn_reason(&self) -> String {
-        format!(
-            "stopped after {} model turns (project limit)",
-            self.max_turns
-        )
+        let source = if self.card_turn_limit {
+            "card limit"
+        } else {
+            "project limit"
+        };
+        format!("stopped after {} model turns ({source})", self.max_turns)
     }
 
     /// The wall-clock limit of a run that started at `started`.
@@ -119,6 +135,7 @@ mod tests {
             max_turns: 10,
             max_minutes: Some(45),
             max_cost_usd: None,
+            card_turn_limit: false,
         };
         let started = Instant::now();
         let deadline = budget.deadline(started).unwrap();
@@ -144,6 +161,7 @@ mod tests {
             max_turns: 2,
             max_minutes: None,
             max_cost_usd: None,
+            card_turn_limit: false,
         });
         assert!(meter.check_turns().is_ok());
         meter.count_turn();
@@ -151,6 +169,25 @@ mod tests {
         assert_eq!(
             meter.check_turns().unwrap_err(),
             "stopped after 2 model turns (project limit)"
+        );
+    }
+
+    #[test]
+    fn a_per_card_turn_override_replaces_the_limit_and_names_the_card() {
+        let settings = ProjectSettings::default();
+        // No override leaves the project limit and its wording.
+        let project = RunBudget::from_settings(&settings).with_card_turns(None);
+        assert_eq!(project.max_turns, 200);
+        assert!(!project.card_turn_limit);
+        // An override replaces the limit and the stop reason says "card".
+        let carded = RunBudget::from_settings(&settings).with_card_turns(Some(2));
+        assert_eq!(carded.max_turns, 2);
+        let meter = RunMeter::new(carded);
+        meter.count_turn();
+        meter.clone().count_turn();
+        assert_eq!(
+            meter.check_turns().unwrap_err(),
+            "stopped after 2 model turns (card limit)"
         );
     }
 
@@ -172,6 +209,7 @@ mod tests {
             max_turns: 10,
             max_minutes: Some(30),
             max_cost_usd: None,
+            card_turn_limit: false,
         };
         let started = Instant::now();
         let deadline = budget.deadline(started).unwrap();
