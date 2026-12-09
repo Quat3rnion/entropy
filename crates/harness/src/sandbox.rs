@@ -801,6 +801,28 @@ impl Sandbox {
         let reason = self.fallback_reason(reason)?;
         // An explicit opt-out cannot promise filesystem or network isolation.
         // Do not pass ambient controller credentials even in this mode.
+        //
+        // Windows (milestone W2): only an explicit `Mode::Off` runs here. A
+        // POSIX shell invocation becomes a PowerShell script fed on stdin and
+        // confined to a Job object, so stop, timeout and cancel kill the whole
+        // tree. Required and BestEffort keep refusing exactly as before.
+        #[cfg(windows)]
+        let script = if self.mode() == Mode::Off {
+            crate::windows_exec::shell_invocation(program, args)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let mut command = match &script {
+            Some(_) => Self::unconfined_command(
+                &root,
+                crate::windows_exec::powershell_program(),
+                &["-NoProfile", "-NonInteractive", "-Command", "-"],
+                target,
+            ),
+            None => Self::unconfined_command(&root, program, args, target),
+        };
+        #[cfg(unix)]
         let mut command =
             if permit.is_some() && cfg!(any(target_os = "linux", target_os = "android")) {
                 // The supervisor records this process group before letting the
@@ -849,6 +871,8 @@ impl Sandbox {
             cancellation,
             permit,
             true,
+            #[cfg(windows)]
+            script,
         )
         .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
         Ok(WorkerOutput {
@@ -1372,9 +1396,15 @@ fn command_output(
     cancellation: Option<&crate::subagents::Cancellation>,
     permit: Option<&crate::resource_guard::Permit>,
     unconfined: bool,
+    #[cfg(windows)] script: Option<crate::windows_exec::Script>,
 ) -> std::io::Result<(Output, Option<&'static str>)> {
     use crate::resource_guard::{HOLD_TIMEOUT, STOP_GRACE_SECONDS};
-    if cancellation.is_none() && permit.is_none() {
+    // The PowerShell script path needs the full spawn-and-poll machinery:
+    // the script is fed on stdin and the tree is confined to a Job object.
+    let idle = cancellation.is_none() && permit.is_none();
+    #[cfg(windows)]
+    let idle = idle && script.is_none();
+    if idle {
         return cmd.output().map(|output| (output, None));
     }
     #[cfg(unix)]
@@ -1402,11 +1432,38 @@ fn command_output(
             cmd.process_group(0);
         }
     }
+    #[cfg(windows)]
+    let deadline = script.as_ref().and_then(|script| script.deadline);
+    #[cfg(windows)]
+    let mut job = match &script {
+        Some(_) => Some(crate::windows_exec::Job::create()?),
+        None => None,
+    };
+    #[cfg(windows)]
+    let stdin = if script.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    #[cfg(not(windows))]
+    let stdin = Stdio::null();
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    #[cfg(windows)]
+    if let (Some(job), Some(script)) = (&job, &script) {
+        use std::os::windows::io::AsRawHandle;
+        if let Err(err) = job.assign(AsRawHandle::as_raw_handle(&child)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        // The script only runs once PowerShell reads it, so the Job already
+        // owns the whole tree before any command can start.
+        crate::windows_exec::write_script(&mut child, &script.text);
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let group = if let Some(permit) = permit {
         let prepare = || {
@@ -1475,6 +1532,19 @@ fn command_output(
                 }
             }
             let now = std::time::Instant::now();
+            #[cfg(windows)]
+            if let Some(deadline) = deadline {
+                if terminating.is_none() && now >= deadline {
+                    // The `timeout` wrapper's wall-clock limit. Ending the job
+                    // kills the whole tree with this exit code, matching the
+                    // coreutils convention the Unix wrapper already produces.
+                    if let Some(job) = &job {
+                        job.terminate(crate::windows_exec::TIMEOUT_EXIT_CODE);
+                    }
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+            }
             let canceled = cancellation.and_then(crate::subagents::Cancellation::reason);
             if terminating.is_none() {
                 let resource_stop = if permit.is_some() && now >= resource_checked {
@@ -1502,11 +1572,24 @@ fn command_output(
                 } else {
                     signal_command(&child, true);
                 }
+                #[cfg(windows)]
+                if let Some(job) = &job {
+                    // Stop and cancel end the whole tree here, not just the
+                    // shell process. The exit code is irrelevant; the caller
+                    // reports the cancellation reason.
+                    job.terminate(1);
+                }
                 let _ = child.kill();
                 break child.wait()?;
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         };
+        #[cfg(windows)]
+        if let Some(job) = &mut job {
+            // Closing the last job handle ends any descendant still alive, so
+            // the reader threads below see their pipes close.
+            job.close();
+        }
         Ok((
             Output {
                 status: if timed_out {

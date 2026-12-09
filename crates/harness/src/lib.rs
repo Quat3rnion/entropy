@@ -93,6 +93,15 @@ pub mod owner_only_seam {
     };
 }
 pub mod platform;
+#[cfg(windows)]
+pub(crate) mod windows_exec;
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_exec.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_exec_seam {
+    pub use crate::windows_exec::{run_unconfined, spawn_script, Job};
+}
 pub mod plugin_api;
 mod plugin_package;
 mod plugin_runtime;

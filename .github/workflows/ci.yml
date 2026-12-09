@@ -247,3 +247,5 @@ jobs:
           cargo build --locked -p entropy-desktop --features native
       - name: Test the Windows owner-only helper
         run: cargo test --locked -p harness --test windows_owner_only
+      - name: Test the Windows worker execution path
+        run: cargo test --locked -p harness --test windows_exec
