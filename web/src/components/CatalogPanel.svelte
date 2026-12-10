@@ -9,6 +9,7 @@
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import ConfigEditor from './ConfigEditor.svelte';
+  import McpCredential from './McpCredential.svelte';
   import Markdown from './Markdown.svelte';
   import {ui, submit, need, projectRows, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
@@ -162,6 +163,7 @@
                     </ul>
                   </div>
                 {:else if !cn?.res?.ok}<p class="hint xs" data-no-tools>No tools are known yet. Press Connect and test to ask the server for its tools.</p>{/if}
+                <McpCredential rec={r} />
               {/if}
 
               {#if openId === r.id && isTrusted(r)}<ConfigEditor rec={r} onsaved={load} />{/if}
