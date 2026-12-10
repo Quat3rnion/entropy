@@ -384,28 +384,42 @@ fn check_config(record: &ExtensionRecord) -> Result<(), &'static str> {
             }
         }
         ExtensionKind::Mcp => {
-            let command = record.config.get("command");
-            let url = record.config.get("url");
-            if command.is_none() && url.is_none() {
-                return Err("MCP configuration requires a command or url.");
-            }
-            if let Some(command) = command {
-                let command = command
-                    .as_str()
-                    .filter(|command| !command.trim().is_empty())
-                    .ok_or("MCP command must be nonblank text.")?;
-                if command.chars().any(|ch| {
-                    ch.is_whitespace() || ch.is_control() || "|&;<>()$`\\\"'*!?[]{}~#".contains(ch)
-                }) {
-                    return Err(
-                        "MCP command must not contain shell metacharacters, whitespace, or control characters.",
-                    );
-                }
-            }
-            if url.is_some_and(|url| !text(url)) {
-                return Err("MCP url must be nonblank text.");
-            }
+            check_mcp_config(&record.config)?;
         }
+    }
+    Ok(())
+}
+
+/// Validate one MCP configuration shape: a command or a url, the command
+/// carrying no shell metacharacters. This does not execute code or connect
+/// to a server.
+pub(crate) fn check_mcp_config(config: &Value) -> Result<(), &'static str> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .is_some()
+    };
+    let command = config.get("command");
+    let url = config.get("url");
+    if command.is_none() && url.is_none() {
+        return Err("MCP configuration requires a command or url.");
+    }
+    if let Some(command) = command {
+        let command = command
+            .as_str()
+            .filter(|command| !command.trim().is_empty())
+            .ok_or("MCP command must be nonblank text.")?;
+        if command.chars().any(|ch| {
+            ch.is_whitespace() || ch.is_control() || "|&;<>()$`\\\"'*!?[]{}~#".contains(ch)
+        }) {
+            return Err(
+                "MCP command must not contain shell metacharacters, whitespace, or control characters.",
+            );
+        }
+    }
+    if url.is_some_and(|url| !text(url)) {
+        return Err("MCP url must be nonblank text.");
     }
     Ok(())
 }

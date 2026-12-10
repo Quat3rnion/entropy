@@ -126,7 +126,62 @@ pub(crate) fn install(
         (None, Some(url)) => clone_package(url, &scratch.0)?,
         _ => return Err(invalid("provide one absolute local path or Git URL")),
     };
-    let manifest_bytes = read(&root, "manifest.json", TEXT_LIMIT)?;
+    let ReviewedManifest {
+        manifest,
+        runtime,
+        entry,
+        panels,
+    } = review_manifest(&root)?;
+    let bytes = if runtime.is_ts() {
+        let _ = entry_path(&root, &entry)?;
+        let output = scratch.0.join("output");
+        fs::create_dir(&output).map_err(io_error)?;
+        build_ts(&root, &entry, &output, runtime)?
+    } else {
+        read(&root, &entry, ARTIFACT_LIMIT)?
+    };
+    if bytes.is_empty() {
+        return Err(invalid("empty plugin entry"));
+    }
+    if runtime == PluginRuntime::RustProcess && !bytes.starts_with(b"\x7fELF") {
+        return Err(invalid("rust-process entry must be a Linux ELF executable"));
+    }
+    let artifact_sha256 = crate::types::revision_of(&bytes);
+    if matches!(runtime, PluginRuntime::RustWasm | PluginRuntime::TsWasm) {
+        crate::plugin_runtime::validate_wasm(&artifact_sha256, &bytes)?;
+    }
+    let source = if runtime == PluginRuntime::Lua {
+        utf8(bytes)?
+    } else {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    // A random revision also invalidates approval on an identical reinstall.
+    let package = PackageInfo {
+        runtime,
+        revision: uuid::Uuid::new_v4().to_string(),
+        artifact_sha256,
+        requested_capabilities: manifest.capabilities.clone(),
+        panels,
+        registrations: Vec::new(),
+    };
+    store.propose(&manifest, &source, &json!({}), Some(package))
+}
+
+/// A package manifest and its declared files, reviewed without running or
+/// building anything. Shared by the install path and the agent-proposed
+/// staging path so both apply the same rules.
+struct ReviewedManifest {
+    manifest: PluginManifest,
+    runtime: PluginRuntime,
+    entry: String,
+    panels: Vec<PluginPanel>,
+}
+
+/// Read and validate one package manifest exactly as the install path does:
+/// id, name and version rules, known capabilities, the panel rules and the
+/// panel files. No entry byte is read and no code runs.
+fn review_manifest(root: &Path) -> Result<ReviewedManifest, PluginError> {
+    let manifest_bytes = read(root, "manifest.json", TEXT_LIMIT)?;
     let Manifest {
         manifest,
         runtime,
@@ -167,14 +222,48 @@ pub(crate) fn install(
             })
         })
         .collect::<Result<Vec<_>, PluginError>>()?;
-    let bytes = if runtime.is_ts() {
-        let _ = entry_path(&root, &entry)?;
-        let output = scratch.0.join("output");
-        fs::create_dir(&output).map_err(io_error)?;
-        build_ts(&root, &entry, &output, runtime)?
-    } else {
-        read(&root, &entry, ARTIFACT_LIMIT)?
-    };
+    Ok(ReviewedManifest {
+        manifest,
+        runtime,
+        entry,
+        panels,
+    })
+}
+
+/// One reviewed package snapshot: the validated manifest and its artifact
+/// bytes, read without building or running anything.
+pub(crate) struct PackageReview {
+    pub manifest: PluginManifest,
+    pub runtime: PluginRuntime,
+    /// The encoded artifact exactly as an installed package stores it.
+    pub source: String,
+    pub artifact_sha256: String,
+    pub requested_capabilities: Vec<String>,
+    pub panels: Vec<PluginPanel>,
+}
+
+/// Review one package directory without a build stage: the manifest rules
+/// and the panel files exactly as the install path validates them, and the
+/// entry bytes read as-is. A TypeScript package is refused — its artifact
+/// exists only after a build, and a staged record must stay enable-able
+/// through the existing operator lifecycle.
+pub(crate) fn review_package(root: &Path) -> Result<PackageReview, PluginError> {
+    let ReviewedManifest {
+        manifest,
+        runtime,
+        entry,
+        panels,
+    } = review_manifest(root)?;
+    if manifest.name.trim().is_empty() || manifest.version.trim().is_empty() {
+        return Err(invalid("plugin id and name are required"));
+    }
+    if runtime.is_ts() {
+        return Err(invalid(
+            "a TypeScript package needs a build that a proposal never runs; \
+             an operator installs it through the plugin install route",
+        ));
+    }
+    let bytes = read(root, &entry, ARTIFACT_LIMIT)?;
     if bytes.is_empty() {
         return Err(invalid("empty plugin entry"));
     }
@@ -182,7 +271,7 @@ pub(crate) fn install(
         return Err(invalid("rust-process entry must be a Linux ELF executable"));
     }
     let artifact_sha256 = crate::types::revision_of(&bytes);
-    if matches!(runtime, PluginRuntime::RustWasm | PluginRuntime::TsWasm) {
+    if runtime == PluginRuntime::RustWasm {
         crate::plugin_runtime::validate_wasm(&artifact_sha256, &bytes)?;
     }
     let source = if runtime == PluginRuntime::Lua {
@@ -190,16 +279,23 @@ pub(crate) fn install(
     } else {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     };
-    // A random revision also invalidates approval on an identical reinstall.
-    let package = PackageInfo {
+    let requested_capabilities = manifest.capabilities.clone();
+    Ok(PackageReview {
+        manifest,
         runtime,
-        revision: uuid::Uuid::new_v4().to_string(),
+        source,
         artifact_sha256,
-        requested_capabilities: manifest.capabilities.clone(),
+        requested_capabilities,
         panels,
-        registrations: Vec::new(),
-    };
-    store.propose(&manifest, &source, &json!({}), Some(package))
+    })
+}
+
+/// A plugin error as a plain message: the invalid-package text stays intact.
+pub(crate) fn error_message(err: PluginError) -> String {
+    match err {
+        PluginError::Invalid(message) => message,
+        other => other.to_string(),
+    }
 }
 
 pub(crate) fn validate_git_url(url: &str) -> Result<(), PluginError> {

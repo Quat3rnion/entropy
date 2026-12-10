@@ -2630,8 +2630,9 @@ impl AgentLoop {
                                     let phase = wiring
                                         .phase
                                         .map_or("", crate::model_routing::RunPhase::as_str);
+                                    let domain = crate::extension_change_tool::domain(&call.name);
                                     format!(
-                                        "extension-skill:{attempt_id}:{phase}:{requests}:{ordinal}"
+                                        "extension-{domain}:{attempt_id}:{phase}:{requests}:{ordinal}"
                                     )
                                 });
                                 let approval_site = change_site
@@ -2719,7 +2720,7 @@ impl AgentLoop {
                                 let authorization = if exact_approval && batched {
                                     Authorization::Deny(Denial::Early(
                                         if extension_change {
-                                            crate::extension_change_tool::BATCH_REFUSED
+                                            crate::extension_change_tool::batch_refused(&call.name)
                                         } else {
                                             crate::chat_agent_create::BATCH_REFUSED
                                         }

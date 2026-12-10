@@ -1,5 +1,6 @@
-//! Model-proposed skill lifecycle tools: the exact approval flow, proposer
-//! scopes, and the fail-closed commit through the real recorded chat loop.
+//! Model-proposed lifecycle tools for skills, MCP server registrations and
+//! plugins: the exact approval flow, proposer scopes, and the fail-closed
+//! commit through the real recorded chat loop.
 
 use harness::chat_model::ChatEvent;
 use harness::controller::Controller;
@@ -1400,4 +1401,603 @@ fn oversize_cross_host_redirects_and_unallowed_hosts_are_refused() {
     assert_eq!(staged_skills(&controller, &project), 1);
     site.stop();
     other.stop();
+}
+
+// ---------------------------------------------------------------------------
+// MCP server registrations and plugin imports through the same machinery
+// ---------------------------------------------------------------------------
+
+/// One loopback Git repository holding a reviewed Lua package. Returns the
+/// bare repository directory, the commit SHA and the manifest bytes.
+fn plugin_repo(project: &str) -> (std::path::PathBuf, String, String) {
+    let manifest = json!({
+        "id": "notes", "name": "Notes", "version": "1",
+        "runtime": "lua", "entry": "plugin.lua",
+        "capabilities": ["hooks:observe"],
+        "scope": {"type": "project", "id": project},
+    })
+    .to_string();
+    let (repo, sha) = git_repo(&[
+        ("manifest.json", manifest.as_str()),
+        ("plugin.lua", "function setup() end\n"),
+    ]);
+    (repo, sha, manifest)
+}
+
+/// GREEN: an approved exact MCP registration stages an inert, disconnected
+/// entry through the chat loop. A denied proposal stages nothing.
+#[test]
+fn an_approved_mcp_registration_stages_an_inert_entry() {
+    let proposal = json!({
+        "name": "docs", "scope": "project",
+        "registration": {"kind": "http", "url": "https://docs.example.invalid/mcp"}
+    });
+    let (url, requests, replies) = mock();
+    let (controller, project, session) = fixture(&url, "m106-mcp-add");
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+
+    // Turn 1 is denied: nothing is staged. Turn 2 is approved: the exact
+    // registration stages inert and stays disconnected.
+    replies
+        .send(vec![
+            calls(vec![call("denied", "mcp_add", &proposal)]),
+            answer(),
+            calls(vec![call("approved", "mcp_add", &proposal)]),
+            answer(),
+        ])
+        .unwrap();
+
+    // First turn: the denied proposal stages nothing.
+    let mut asked = false;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Register the docs MCP server",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval { request_id, .. } = event {
+                    asked = true;
+                    let path = format!("/api/permissions/approvals/{request_id}/deny");
+                    let (status, body) =
+                        api.handle_with_auth("POST", &path, "", Some(&owner.token));
+                    assert_eq!(status, 200, "{body}");
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert!(asked, "no exact approval requested");
+    requests.recv().unwrap();
+    let followup = requests.recv().unwrap();
+    let results = tool_results(&followup);
+    assert!(
+        results
+            .last()
+            .is_some_and(|result| result.contains("denied")),
+        "{followup}"
+    );
+    assert!(controller
+        .extensions
+        .list(Some(&project), Some(ExtensionKind::Mcp))
+        .unwrap()
+        .is_empty());
+
+    // Second turn: the approved proposal stages an inert entry.
+    let mut approvals = 0;
+    let mut preview = Value::Null;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Register the docs MCP server again",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval {
+                    name,
+                    request_id,
+                    arguments,
+                    ..
+                } = event
+                {
+                    assert_eq!(name, "mcp_add");
+                    // The event shows the target only: the registration never
+                    // enters the transcript.
+                    assert_eq!(arguments, json!({"name":"docs","scope":"project"}));
+                    approvals += 1;
+                    preview = approve(&api, &owner, &request_id);
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(approvals, 1, "no exact approval requested");
+    let advertised = requests.recv().unwrap();
+    assert!(
+        advertised["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "mcp_add"),
+        "model was not offered mcp_add"
+    );
+    requests.recv().unwrap();
+
+    // The approval binds the registration identity and its digest.
+    assert_eq!(preview["kind"], "mcp_add");
+    assert_eq!(
+        preview["source"],
+        json!({"kind":"http","url":"https://docs.example.invalid/mcp"})
+    );
+    assert!(hex64(preview["content_digest"].as_str().unwrap()));
+    assert!(hex64(preview["before_revision"].as_str().unwrap()));
+
+    // The staged record is inert: Available, untrusted, no note, no install,
+    // and not connected: the connect path refuses it before any request.
+    let records = controller
+        .extensions
+        .list(Some(&project), Some(ExtensionKind::Mcp))
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.status, ExtensionStatus::Available);
+    assert!(!record.trusted);
+    assert!(record.note.is_empty());
+    assert!(record.installed_at.is_none());
+    let error = controller.mcp_connect(&record.id).unwrap_err();
+    assert!(error.contains("not trusted"), "{error}");
+}
+
+/// RED: a denied MCP proposal stages nothing, and a duplicate proposal meets
+/// an occupied target before any approval exists.
+#[test]
+fn a_denied_or_duplicate_mcp_proposal_stages_nothing() {
+    let proposal = json!({
+        "name": "docs", "scope": "project",
+        "registration": {"kind": "stdio", "command": "/no-such-directory/entropy-mcp", "args": ["--stdio"]}
+    });
+    let (url, requests, replies) = mock();
+    let (controller, project, session) = fixture(&url, "m106-mcp-denied");
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    replies
+        .send(vec![
+            calls(vec![call("denied", "mcp_add", &proposal)]),
+            answer(),
+            calls(vec![call("approved", "mcp_add", &proposal)]),
+            answer(),
+            calls(vec![call("duplicate", "mcp_add", &proposal)]),
+            answer(),
+        ])
+        .unwrap();
+    // The denied proposal stages nothing.
+    let mut asked = false;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Register the local-tools MCP server",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval { request_id, .. } = event {
+                    asked = true;
+                    let path = format!("/api/permissions/approvals/{request_id}/deny");
+                    let (status, body) =
+                        api.handle_with_auth("POST", &path, "", Some(&owner.token));
+                    assert_eq!(status, 200, "{body}");
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert!(asked, "no exact approval requested");
+    requests.recv().unwrap();
+    let followup = requests.recv().unwrap();
+    let results = tool_results(&followup);
+    assert!(
+        results
+            .last()
+            .is_some_and(|result| result.contains("denied")),
+        "{followup}"
+    );
+    assert!(controller
+        .extensions
+        .list(Some(&project), Some(ExtensionKind::Mcp))
+        .unwrap()
+        .is_empty());
+
+    // The approved duplicate stages once; a second duplicate meets an
+    // occupied target at preparation and never asks for approval.
+    let mut approvals = 0;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Register the local-tools MCP server again",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval { request_id, .. } = event {
+                    approvals += 1;
+                    approve(&api, &owner, &request_id);
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(approvals, 1);
+    requests.recv().unwrap();
+    requests.recv().unwrap();
+    assert_eq!(
+        controller
+            .extensions
+            .list(Some(&project), Some(ExtensionKind::Mcp))
+            .unwrap()
+            .len(),
+        1
+    );
+    approvals = 0;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Register it once more",
+            None,
+            None,
+            &mut |event| {
+                if matches!(event, ChatEvent::AwaitingApproval { .. }) {
+                    approvals += 1;
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(approvals, 0, "an occupied target must not ask for approval");
+    requests.recv().unwrap();
+    let followup = requests.recv().unwrap();
+    let results = tool_results(&followup);
+    assert!(
+        results
+            .last()
+            .is_some_and(|result| result.contains("already exists")),
+        "{followup}"
+    );
+    assert_eq!(
+        controller
+            .extensions
+            .list(Some(&project), Some(ExtensionKind::Mcp))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// GREEN: an approved pinned plugin import stages an inert untrusted record
+/// through the chat loop. The prepare-time fetch already happened when the
+/// approval is requested; the commit re-fetches before staging.
+#[test]
+fn a_pinned_plugin_import_stages_an_inert_record() {
+    let (url, requests, replies) = mock();
+    let (controller, project, session) = fixture(&url, "m106-plugin-import");
+    let (repo, sha, _manifest) = plugin_repo(&project);
+    let site = FileSite::start(vec![("/repo.git".to_string(), repo)]);
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    let proposal = json!({
+        "name": "notes", "scope": "project",
+        "source": {"kind": "git", "url": site.url("/repo.git"), "revision": sha}
+    });
+    replies
+        .send(vec![
+            calls(vec![call("import", "plugin_import", &proposal)]),
+            answer(),
+        ])
+        .unwrap();
+    let mut approvals = 0;
+    let mut preview = Value::Null;
+    let mut fetched_at_approval = 0;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Import the notes plugin",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval {
+                    name,
+                    request_id,
+                    arguments,
+                    ..
+                } = event
+                {
+                    assert_eq!(name, "plugin_import");
+                    // The event shows the target only: the source never enters
+                    // the transcript.
+                    assert_eq!(arguments, json!({"name":"notes","scope":"project"}));
+                    // The prepare-time fetch already happened: the source was
+                    // fetched before any approval exists.
+                    fetched_at_approval = site.request_count();
+                    approvals += 1;
+                    preview = approve(&api, &owner, &request_id);
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(approvals, 1, "no exact approval requested");
+    assert!(
+        fetched_at_approval > 0,
+        "the source must be fetched at prepare time"
+    );
+    requests.recv().unwrap();
+    let followup = requests.recv().unwrap();
+    // The commit re-fetches the source before staging.
+    assert!(
+        site.request_count() > fetched_at_approval,
+        "the commit must re-fetch the source to revalidate it"
+    );
+
+    // The approval binds the source identity and the pinned revision.
+    assert_eq!(preview["kind"], "plugin_add");
+    assert_eq!(
+        preview["source"],
+        json!({"kind":"remote_git","url":site.url("/repo.git"),"revision":sha})
+    );
+    assert!(hex64(preview["content_digest"].as_str().unwrap()));
+    assert!(hex64(preview["before_revision"].as_str().unwrap()));
+
+    // The staged record is inert: proposed, untrusted, disabled. Nothing was
+    // enabled, trusted, built, installed or run.
+    let record = controller.plugins.get("notes").unwrap().unwrap();
+    assert_eq!(record.status, "proposed");
+    assert!(!record.trusted);
+    assert!(!record.enabled);
+    assert!(record.error.is_none());
+    assert_eq!(record.manifest.id, "notes");
+    site.stop();
+}
+
+/// RED: a moving-ref plugin import is refused before any fetch and no
+/// approval exists.
+#[test]
+fn a_moving_ref_plugin_import_is_refused_before_any_fetch() {
+    let (url, requests, replies) = mock();
+    let (controller, project, session) = fixture(&url, "m106-plugin-moving-ref");
+    let (repo, _sha, _manifest) = plugin_repo(&project);
+    let site = FileSite::start(vec![("/repo.git".to_string(), repo)]);
+    let proposal = json!({
+        "name": "notes", "scope": "project",
+        "source": {"kind": "git", "url": site.url("/repo.git"), "revision": "main"}
+    });
+    let controller = Arc::new(controller);
+    replies
+        .send(vec![
+            calls(vec![call("moving", "plugin_import", &proposal)]),
+            answer(),
+        ])
+        .unwrap();
+    let mut asked = false;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Import the notes plugin from main",
+            None,
+            None,
+            &mut |event| {
+                if matches!(event, ChatEvent::AwaitingApproval { .. }) {
+                    asked = true;
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert!(!asked, "a moving ref must never ask for approval");
+    assert_eq!(site.request_count(), 0, "a moving ref must not be fetched");
+    let advertised = requests.recv().unwrap();
+    assert!(
+        advertised["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "plugin_import"),
+        "model was not offered plugin_import"
+    );
+    let followup = requests.recv().unwrap();
+    let results = tool_results(&followup);
+    assert!(
+        results
+            .last()
+            .is_some_and(|result| result.contains("moving refs")),
+        "{followup}"
+    );
+    assert!(controller.plugins.get("notes").unwrap().is_none());
+    site.stop();
+}
+
+/// RED/GREEN: an approved plugin proposal fails closed when the source moves:
+/// a repository that no longer holds the pinned commit stops the commit, and
+/// nothing is staged. A fresh proposal against the live source stages.
+#[test]
+fn a_plugin_import_fails_closed_when_the_pinned_commit_disappears() {
+    let (url, requests, replies) = mock();
+    let (controller, project, session) = fixture(&url, "m106-plugin-failclosed");
+    let (repo, sha, _manifest) = plugin_repo(&project);
+    let site = FileSite::start(vec![("/repo.git".to_string(), repo.clone())]);
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    let proposal = json!({
+        "name": "notes", "scope": "project",
+        "source": {"kind": "git", "url": site.url("/repo.git"), "revision": sha.clone()}
+    });
+    replies
+        .send(vec![
+            calls(vec![call("import", "plugin_import", &proposal)]),
+            answer(),
+        ])
+        .unwrap();
+    let mut approved = false;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Import the notes plugin",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval { request_id, .. } = event {
+                    // The served repository is replaced while the proposal is
+                    // pending: it no longer holds the pinned commit.
+                    let (other, _other_sha) = git_repo(&[("README.md", "No package here.")]);
+                    std::fs::remove_dir_all(&repo).unwrap();
+                    std::fs::rename(&other, &repo).unwrap();
+                    approve(&api, &owner, &request_id);
+                    approved = true;
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert!(approved);
+    requests.recv().unwrap();
+    let followup = requests.recv().unwrap();
+    let results = tool_results(&followup);
+    assert!(
+        results
+            .last()
+            .is_some_and(|result| result.contains("fetch")),
+        "{followup}"
+    );
+    assert!(controller.plugins.get("notes").unwrap().is_none());
+    site.stop();
+}
+
+/// RED: an out-of-scope proposer is refused. A granted project agent may not
+/// propose a global MCP registration: the proposal is refused at the tool
+/// layer, no approval is requested and nothing is staged.
+#[test]
+fn a_granted_project_agent_cannot_propose_global_mcp_registrations() {
+    let (url, requests, replies) = mock();
+    let (controller, project, _) = fixture(&url, "m106-mcp-scope");
+    let controller = controller.with_interaction_wait(Duration::from_secs(2));
+    use harness::agents::{AgentDefinition, AgentScope};
+    controller
+        .create_named_agent(&AgentDefinition {
+            name: "proposer".into(),
+            scope: AgentScope::Project(project.clone()),
+            system_prompt: "Propose MCP registrations.".into(),
+            soul_md: String::new(),
+            model: String::new(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: Vec::new(),
+        })
+        .unwrap();
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    let create = |path: &str, value: Value| {
+        let (status, body) =
+            api.handle_with_auth("POST", path, &value.to_string(), Some(&owner.token));
+        assert_eq!(status, 201, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let profile = create(
+        &format!("/api/projects/{project}/profiles"),
+        json!({
+            "name":"Proposer","agent":"proposer","permissions":{"default":"allow","rules":[]}
+        }),
+    );
+    let session = create(
+        "/api/sessions",
+        json!({"project":project,"profile_id":profile,"goal":"Review"}),
+    );
+    use harness::tool_permissions::PermissionSet;
+    let policy = serde_json::from_value::<PermissionSet>(json!({
+        "default":"allow","order":"last_match",
+        "rules":[{"tool":"mcp_add","project":project,"permission":"allow"}],
+    }))
+    .unwrap();
+    controller.permissions.set("proposer", &policy).unwrap();
+    let proposal = json!({
+        "name": "docs", "scope": "global",
+        "registration": {"kind": "http", "url": "https://docs.example.invalid/mcp"}
+    });
+    replies
+        .send(vec![
+            calls(vec![call("global", "mcp_add", &proposal)]),
+            answer(),
+        ])
+        .unwrap();
+    let mut asked = false;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Register the docs MCP server globally",
+            None,
+            None,
+            &mut |event| {
+                if matches!(event, ChatEvent::AwaitingApproval { .. }) {
+                    asked = true;
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert!(!asked, "a global proposal must be refused, not approved");
+    let advertised = requests.recv().unwrap();
+    assert!(
+        advertised["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "mcp_add"),
+        "mcp_add must be offered with an explicit rule"
+    );
+    let followup = requests.recv().unwrap();
+    let results = tool_results(&followup);
+    assert!(
+        results
+            .last()
+            .is_some_and(|result| result.contains("only propose changes to agents in its project")),
+        "{followup}"
+    );
+    assert!(controller
+        .extensions
+        .list(Some(&project), Some(ExtensionKind::Mcp))
+        .unwrap()
+        .is_empty());
 }

@@ -533,6 +533,79 @@ impl PluginStore {
             .map_err(|e| PluginError::Io(e.to_string()))
     }
 
+    /// Insert an exact prebuilt record only while its id is free. The
+    /// agent-proposed lifecycle stages inert records (proposed, untrusted,
+    /// disabled) this way; it fails closed when the id is already taken.
+    pub(crate) fn insert_staged(&self, record: &PluginRecord) -> Result<(), PluginError> {
+        let _change = self.change()?;
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "INSERT INTO plugins (id, manifest, source, config, enabled, trusted, status, error, installed_at, package)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO NOTHING",
+            params![
+                record.manifest.id,
+                serde_json::to_string(&record.manifest).map_err(|e| PluginError::Io(e.to_string()))?,
+                record.source,
+                serde_json::to_string(&record.config).map_err(|e| PluginError::Io(e.to_string()))?,
+                record.enabled as i64,
+                record.trusted as i64,
+                record.status,
+                record.error,
+                record.installed_at.to_rfc3339(),
+                serde_json::to_string(&record.package).map_err(|e| PluginError::Io(e.to_string()))?,
+            ],
+        );
+        match changed {
+            Ok(0) => Err(PluginError::Invalid(
+                "A plugin with this id already exists.".to_string(),
+            )),
+            Ok(_) => Ok(()),
+            Err(e) => Err(PluginError::Io(e.to_string())),
+        }
+    }
+
+    /// Remove one exact record inside one immediate transaction. The check
+    /// runs against the freshly loaded record, so a record that changed or
+    /// came into use after approval fails the removal closed.
+    pub(crate) fn remove_reviewed(
+        &self,
+        id: &str,
+        check: impl FnOnce(&PluginRecord) -> Result<(), PluginError>,
+    ) -> Result<(), PluginError> {
+        let _change = self.change()?;
+        let conn = self.lock()?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| PluginError::Io(e.to_string()))?;
+        let record = Self::load_in(&tx, id)?;
+        check(&record)?;
+        tx.execute(
+            "DELETE FROM plugin_storage WHERE plugin_id = ?1",
+            params![id],
+        )
+        .map_err(|e| PluginError::Io(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM plugin_receipts WHERE plugin_id = ?1",
+            params![id],
+        )
+        .map_err(|e| PluginError::Io(e.to_string()))?;
+        tx.execute("DELETE FROM plugins WHERE id = ?1", params![id])
+            .map_err(|e| PluginError::Io(e.to_string()))?;
+        tx.commit().map_err(|e| PluginError::Io(e.to_string()))
+    }
+
+    fn load_in(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<PluginRecord, PluginError> {
+        tx.query_row(
+            "SELECT manifest, source, config, enabled, trusted, status, error, installed_at, package FROM plugins WHERE id = ?1",
+            params![id],
+            Self::parse,
+        )
+        .optional()
+        .map_err(|e| PluginError::Io(e.to_string()))?
+        .ok_or_else(|| PluginError::NotFound(id.to_string()))
+    }
+
     fn save(&self, record: &PluginRecord) -> Result<(), PluginError> {
         let conn = self.lock()?;
         conn.execute(

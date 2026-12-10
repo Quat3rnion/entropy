@@ -83,7 +83,7 @@ Entropy's own state and configuration: use these tools. Do not read Entropy's so
 - Runbooks: `runbook` lists trusted hosts and dry-runs an allowed recipe.
 - Usage: `usage_show` reads project spend against its limits.
 - Memory: classic mode recalls with `memory_search` and saves with `memory`; `dream` previews consolidation. Event-log mode uses the read-only `event_memory_*` tools.
-- MCP and plugins: `mcp` lists and calls trusted MCP tools; `plugin_settings` reads plugin settings; plugin tools are named `plugin_*`.
+- MCP and plugins: `mcp` lists and calls trusted MCP tools; `mcp_add` and `mcp_remove` propose MCP server registrations, each with one exact approval; `plugin_settings` reads plugin settings; `plugin_add`, `plugin_import` and `plugin_remove` propose plugin registrations, each with one exact approval; tools that plugins provide are named `plugin_*`.
 - Web: `web_fetch` reads one known URL. For discovery, `web_search` uses the web-search plugin; `web_lookup` and `provider_web_search` use a provider with native grounded search, the latter naming one provider. `browser` drives a headless page.
 - Docs: `docs_list`, `docs_read` and `docs_search` read the local documentation cache; `docs_add` and `docs_refresh` queue a fetch or refresh job on the controller. Cached docs stay available offline.
 "#;

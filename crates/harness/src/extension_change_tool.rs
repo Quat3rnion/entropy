@@ -1,4 +1,5 @@
-//! Model proposals for the skill extension catalog.
+//! Model proposals for the extension catalog: skills, MCP server
+//! registrations and plugins.
 //!
 //! Mirrors the agent-definition path in `agent_change_tool`: a proposal is
 //! prepared against the exact current state, the approval binds to a digest
@@ -6,14 +7,16 @@
 //! commit revalidates the binding and fails closed. Proposer scopes follow
 //! agent management: the recorded General orchestrator may propose global or
 //! project scope; an explicitly granted project agent only within its own
-//! project; everything else is refused. Staged skills stay inert — nothing
-//! is enabled, connected, trusted or granted.
+//! project; everything else is refused. Staged extensions stay inert —
+//! nothing is enabled, connected, trusted, granted or run.
 
 use crate::agents::{AgentDefinition, AgentScope};
 use crate::auth::Role;
 use crate::effect::effect_key;
 use crate::extension_catalog::ExtensionScope;
-use crate::extension_lifecycle::{PreparedSkillChange, SkillChangeResult, SkillSource};
+use crate::extension_lifecycle::{
+    McpChangeResult, PluginChangeResult, PreparedExtensionChange, SkillChangeResult, SkillSource,
+};
 use crate::run_context::RunContext;
 use crate::tools::{InteractionContext, ToolError, ToolResult};
 use serde::Deserialize;
@@ -23,14 +26,50 @@ pub(crate) const ADD: &str = "skill_add";
 pub(crate) const CREATE: &str = "skill_create";
 pub(crate) const IMPORT: &str = "skill_import";
 pub(crate) const REMOVE: &str = "skill_remove";
-pub(crate) const TOOLS: [&str; 4] = [ADD, CREATE, IMPORT, REMOVE];
+pub(crate) const MCP_ADD: &str = "mcp_add";
+pub(crate) const MCP_REMOVE: &str = "mcp_remove";
+pub(crate) const PLUGIN_ADD: &str = "plugin_add";
+pub(crate) const PLUGIN_IMPORT: &str = "plugin_import";
+pub(crate) const PLUGIN_REMOVE: &str = "plugin_remove";
+pub(crate) const TOOLS: [&str; 9] = [
+    ADD,
+    CREATE,
+    IMPORT,
+    REMOVE,
+    MCP_ADD,
+    MCP_REMOVE,
+    PLUGIN_ADD,
+    PLUGIN_IMPORT,
+    PLUGIN_REMOVE,
+];
 
 /// The batch rule for exact proposals, in this domain's words: the agent
 /// loop refuses a batched exact call so the operator reviews one proposal.
 pub(crate) const BATCH_REFUSED: &str = "Other calls in this turn were handled normally; this skill proposal did not run. Send just one skill_add, skill_create, skill_import, or skill_remove call with no other tool calls in your next model turn so the operator can review that exact proposal.";
 
+/// The batch rule for the tool's domain. Skill tools keep the original
+/// message byte-for-byte.
+pub(crate) fn batch_refused(tool: &str) -> &'static str {
+    match tool {
+        MCP_ADD | MCP_REMOVE => "Other calls in this turn were handled normally; this MCP proposal did not run. Send just one mcp_add or mcp_remove call with no other tool calls in your next model turn so the operator can review that exact proposal.",
+        PLUGIN_ADD | PLUGIN_IMPORT | PLUGIN_REMOVE => "Other calls in this turn were handled normally; this plugin proposal did not run. Send just one plugin_add, plugin_import, or plugin_remove call with no other tool calls in your next model turn so the operator can review that exact proposal.",
+        _ => BATCH_REFUSED,
+    }
+}
+
 pub(crate) fn is_tool(tool: &str) -> bool {
     TOOLS.contains(&tool)
+}
+
+/// The lifecycle domain a tool belongs to: the call-site label and the effect
+/// key family. Skill tools keep their original labels.
+pub(crate) fn domain(tool: &str) -> &'static str {
+    match tool {
+        ADD | CREATE | IMPORT | REMOVE => "skill",
+        MCP_ADD | MCP_REMOVE => "mcp",
+        PLUGIN_ADD | PLUGIN_IMPORT | PLUGIN_REMOVE => "plugin",
+        _ => "",
+    }
 }
 
 /// The lifecycle kind an approved preview of this tool carries. Add, create
@@ -40,6 +79,10 @@ pub(crate) fn preview_kind(tool: &str) -> Option<&'static str> {
     match tool {
         ADD | CREATE | IMPORT => Some("skill_add"),
         REMOVE => Some("skill_remove"),
+        MCP_ADD => Some("mcp_add"),
+        MCP_REMOVE => Some("mcp_remove"),
+        PLUGIN_ADD | PLUGIN_IMPORT => Some("plugin_add"),
+        PLUGIN_REMOVE => Some("plugin_remove"),
         _ => None,
     }
 }
@@ -103,6 +146,83 @@ pub(crate) fn schema(tool: &str) -> Value {
         REMOVE => {
             "Propose removal of one existing catalog skill. This must be the only tool call in the model turn; an operator approves the exact removal. A skill that is enabled, granted to profiles, pinned by a saved profile, or held by a running use cannot be removed."
         }
+        MCP_ADD => {
+            fields["name"] = json!({"type":"string","description":"MCP server name."});
+            fields["scope"] = json!({
+                "type":"string","enum":["project","global"],
+                "description":"project stages the registration in the current project; global stages it for every project."
+            });
+            fields["registration"] = json!({
+                "type":"object",
+                "oneOf":[
+                    {
+                        "type":"object","additionalProperties":false,
+                        "required":["kind","url"],
+                        "properties":{
+                            "kind":{"type":"string","enum":["http"]},
+                            "url":{"type":"string","description":"An http or https MCP endpoint."}
+                        }
+                    },
+                    {
+                        "type":"object","additionalProperties":false,
+                        "required":["kind","command"],
+                        "properties":{
+                            "kind":{"type":"string","enum":["stdio"]},
+                            "command":{"type":"string","description":"The server command. It must not contain shell metacharacters or whitespace."},
+                            "args":{"type":"array","items":{"type":"string"},"description":"Optional command arguments."},
+                            "env_names":{"type":"array","items":{"type":"string"},"description":"Optional environment variable names. Names only, never values."}
+                        }
+                    }
+                ]
+            });
+            "Propose staging an MCP server registration in the extension catalog. The registration is one http endpoint or one stdio command. This must be the only tool call in the model turn; an operator approves the exact proposal. A staged registration stays inert: nothing connects, no process starts and no secret binds until the operator trusts and enables it."
+        }
+        MCP_REMOVE => {
+            fields["name"] = json!({"type":"string","description":"MCP server name."});
+            fields["scope"] = json!({
+                "type":"string","enum":["project","global"],
+                "description":"project removes the registration from the current project; global removes it from every project."
+            });
+            "Propose removal of one existing MCP server registration. This must be the only tool call in the model turn; an operator approves the exact removal. A server that is enabled or that holds an active credential binding cannot be removed."
+        }
+        PLUGIN_ADD => {
+            fields["name"] = json!({"type":"string","description":"Plugin id. The package manifest must carry exactly this id."});
+            fields["scope"] = json!({
+                "type":"string","enum":["project","global"],
+                "description":"project stages the plugin for the current project; global stages it for every project."
+            });
+            fields["path"] = json!({
+                "type":"string",
+                "description":"Absolute path of the reviewed local package directory."
+            });
+            "Propose staging a plugin from a reviewed local package snapshot. The package is reviewed without a build and none of its code runs. This must be the only tool call in the model turn; an operator approves the exact proposal. A staged plugin stays inert: an operator must review and enable it before any code runs."
+        }
+        PLUGIN_IMPORT => {
+            fields["name"] = json!({"type":"string","description":"Plugin id. The package manifest must carry exactly this id."});
+            fields["scope"] = json!({
+                "type":"string","enum":["project","global"],
+                "description":"project stages the plugin for the current project; global stages it for every project."
+            });
+            fields["source"] = json!({
+                "type":"object",
+                "additionalProperties":false,
+                "required":["kind","url","revision"],
+                "properties":{
+                    "kind":{"type":"string","enum":["git"]},
+                    "url":{"type":"string","description":"Git repository URL: https, ssh, or the http of a server you trust."},
+                    "revision":{"type":"string","description":"One full commit SHA: 40 or 64 lowercase hex characters. Branches, tags and other moving refs are refused."}
+                }
+            });
+            "Propose importing a plugin from a pinned remote Git source. The source names a repository URL and one full commit SHA; moving refs are refused. The controller fetches the source at proposal time without running any of its code, and the exact approval binds the source identity, the pinned revision and the reviewed package digest; the commit re-fetches and fails closed on any change. This must be the only tool call in the model turn; an operator approves the exact proposal. A staged plugin stays inert: an operator must review and enable it before any code runs."
+        }
+        PLUGIN_REMOVE => {
+            fields["name"] = json!({"type":"string","description":"Plugin id."});
+            fields["scope"] = json!({
+                "type":"string","enum":["project","global"],
+                "description":"project removes the plugin from the current project; global removes it from every project."
+            });
+            "Propose removal of one existing plugin. This must be the only tool call in the model turn; an operator approves the exact removal. A plugin that is enabled cannot be removed."
+        }
         _ => return json!({"name":tool,"description":"Unknown extension change.","input_schema":{"type":"object"}}),
     };
     let mut required = vec!["name", "scope"];
@@ -110,6 +230,9 @@ pub(crate) fn schema(tool: &str) -> Value {
         ADD => required.extend(["source_id", "entry_id"]),
         CREATE => required.push("content"),
         IMPORT => required.push("source"),
+        MCP_ADD => required.push("registration"),
+        PLUGIN_ADD => required.push("path"),
+        PLUGIN_IMPORT => required.push("source"),
         _ => {}
     }
     json!({
@@ -161,11 +284,54 @@ struct Remove {
     scope: Scope,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpAdd {
+    name: String,
+    scope: Scope,
+    registration: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpRemove {
+    name: String,
+    scope: Scope,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginAdd {
+    name: String,
+    scope: Scope,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginImport {
+    name: String,
+    scope: Scope,
+    source: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginRemove {
+    name: String,
+    scope: Scope,
+}
+
 enum Request {
     Add(Add),
     Create(Create),
     Import(Import),
     Remove(Remove),
+    McpAdd(McpAdd),
+    McpRemove(McpRemove),
+    PluginAdd(PluginAdd),
+    PluginImport(PluginImport),
+    PluginRemove(PluginRemove),
 }
 
 fn agent_scope(scope: &ExtensionScope) -> AgentScope {
@@ -175,10 +341,11 @@ fn agent_scope(scope: &ExtensionScope) -> AgentScope {
     }
 }
 
-/// A prepared skill lifecycle change with its exact operator-review preview.
+/// A prepared extension lifecycle change with its exact operator-review
+/// preview.
 #[derive(Debug)]
 pub(crate) struct Proposal {
-    change: PreparedSkillChange,
+    change: PreparedExtensionChange,
     pub preview: Value,
 }
 
@@ -210,6 +377,26 @@ pub(crate) fn prepare(
             serde_json::from_value(args.clone())
                 .map_err(|_| "Invalid skill removal. Send name and scope.")?,
         ),
+        MCP_ADD => Request::McpAdd(
+            serde_json::from_value(args.clone())
+                .map_err(|_| "Invalid MCP add. Send name, scope and registration.")?,
+        ),
+        MCP_REMOVE => Request::McpRemove(
+            serde_json::from_value(args.clone())
+                .map_err(|_| "Invalid MCP removal. Send name and scope.")?,
+        ),
+        PLUGIN_ADD => Request::PluginAdd(
+            serde_json::from_value(args.clone())
+                .map_err(|_| "Invalid plugin add. Send name, scope and path.")?,
+        ),
+        PLUGIN_IMPORT => Request::PluginImport(
+            serde_json::from_value(args.clone())
+                .map_err(|_| "Invalid plugin import. Send name, scope and source.")?,
+        ),
+        PLUGIN_REMOVE => Request::PluginRemove(
+            serde_json::from_value(args.clone())
+                .map_err(|_| "Invalid plugin removal. Send name and scope.")?,
+        ),
         _ => return Err("Unknown extension change.".into()),
     };
     let scope = match &request {
@@ -217,11 +404,16 @@ pub(crate) fn prepare(
         Request::Create(input) => resolve_scope(run, input.scope)?,
         Request::Import(input) => resolve_scope(run, input.scope)?,
         Request::Remove(input) => resolve_scope(run, input.scope)?,
+        Request::McpAdd(input) => resolve_scope(run, input.scope)?,
+        Request::McpRemove(input) => resolve_scope(run, input.scope)?,
+        Request::PluginAdd(input) => resolve_scope(run, input.scope)?,
+        Request::PluginImport(input) => resolve_scope(run, input.scope)?,
+        Request::PluginRemove(input) => resolve_scope(run, input.scope)?,
     };
     crate::agent_change_tool::check_actor(run, interaction, actor, &agent_scope(&scope))?;
     let controller = interaction.controller;
     let change = match request {
-        Request::Add(input) => controller.prepare_skill_add(
+        Request::Add(input) => PreparedExtensionChange::Skill(controller.prepare_skill_add(
             &input.name,
             &scope,
             SkillSource::Hub {
@@ -229,14 +421,14 @@ pub(crate) fn prepare(
                 source_id: input.source_id,
                 entry_id: input.entry_id,
             },
-        )?,
-        Request::Create(input) => controller.prepare_skill_add(
+        )?),
+        Request::Create(input) => PreparedExtensionChange::Skill(controller.prepare_skill_add(
             &input.name,
             &scope,
             SkillSource::Created {
                 content: input.content,
             },
-        )?,
+        )?),
         Request::Import(input) => {
             // The source is parsed strictly before any fetch: a moving ref,
             // an unpinned archive or an extra key fails before the controller
@@ -250,13 +442,62 @@ pub(crate) fn prepare(
                 .map_err(|err| err.to_string())?
                 .sandbox
                 .browser_allowlist;
-            controller.prepare_skill_import(&input.name, &scope, source, &allowlist)?
+            PreparedExtensionChange::Skill(controller.prepare_skill_import(
+                &input.name,
+                &scope,
+                source,
+                &allowlist,
+            )?)
         }
-        Request::Remove(input) => controller.prepare_skill_remove(&input.name, &scope)?,
+        Request::Remove(input) => {
+            PreparedExtensionChange::Skill(controller.prepare_skill_remove(&input.name, &scope)?)
+        }
+        Request::McpAdd(input) => {
+            // The registration is parsed strictly before the proposal exists:
+            // an unknown transport, a bad endpoint or an extra key fails
+            // before any approval is requested.
+            let registration =
+                crate::extension_lifecycle::parse_mcp_registration(&input.registration)?;
+            PreparedExtensionChange::Mcp(controller.prepare_mcp_add(
+                &input.name,
+                &scope,
+                registration,
+            )?)
+        }
+        Request::McpRemove(input) => {
+            PreparedExtensionChange::Mcp(controller.prepare_mcp_remove(&input.name, &scope)?)
+        }
+        Request::PluginAdd(input) => PreparedExtensionChange::Plugin(
+            controller.prepare_plugin_add(&input.name, &scope, &input.path)?,
+        ),
+        Request::PluginImport(input) => {
+            // The source is parsed strictly before any fetch. A plugin package
+            // is a directory tree, so only the Git transport can hold one.
+            let source = crate::extension_source::parse_remote_source(&input.source)?;
+            let (url, revision) = match source {
+                crate::extension_source::RemoteSource::Git { url, revision } => (url, revision),
+                crate::extension_source::RemoteSource::Archive { .. } => {
+                    return Err(
+                        "A plugin package is a directory; an archive source cannot hold one."
+                            .into(),
+                    )
+                }
+            };
+            PreparedExtensionChange::Plugin(controller.prepare_plugin_import(
+                &input.name,
+                &scope,
+                &url,
+                &revision,
+            )?)
+        }
+        Request::PluginRemove(input) => {
+            PreparedExtensionChange::Plugin(controller.prepare_plugin_remove(&input.name, &scope)?)
+        }
     };
     // Skill content enters the preview for display only: redact credential-like
     // values the same way the agent path redacts prompts, so the approval never
-    // carries a secret.
+    // carries a secret. The other kinds carry no instruction content; the
+    // fixed-point check below still applies to every string in their preview.
     let preview = redacted_preview(&change);
     fn all_strings(value: &Value, check: &impl Fn(&str) -> bool) -> bool {
         match value {
@@ -289,7 +530,7 @@ fn resolve_scope(run: &RunContext<'_>, scope: Scope) -> Result<ExtensionScope, S
     })
 }
 
-fn redacted_preview(change: &PreparedSkillChange) -> Value {
+fn redacted_preview(change: &PreparedExtensionChange) -> Value {
     let mut preview = change.preview();
     for field in ["before", "after"] {
         if let Some(instructions) = preview[field]["config"]["instructions"].as_str() {
@@ -301,7 +542,7 @@ fn redacted_preview(change: &PreparedSkillChange) -> Value {
 }
 
 /// Decide the role at the store from the stored preview alone: a missing or
-/// malformed preview cannot be approved. Skill lifecycle changes need a
+/// malformed preview cannot be approved. Extension lifecycle changes need a
 /// signed-in Operator, the same as agent-definition changes.
 pub(crate) fn approval_role(tool: &str, preview: Option<&Value>) -> Result<Role, String> {
     let invalid = || "The approval does not have a valid exact preview.".to_string();
@@ -321,6 +562,14 @@ pub(crate) fn approval_role(tool: &str, preview: Option<&Value>) -> Result<Role,
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
     };
+    let nonblank = |value: Option<&Value>| {
+        value.is_some_and(|value| value.as_str().is_some_and(|text| !text.trim().is_empty()))
+    };
+    let string_list = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().all(|item| nonblank(Some(item))))
+    };
     let valid_scope = match field("scope").as_str() {
         Some("global") => preview.get("project_id").is_some_and(Value::is_null),
         Some("project") => field("project_id")
@@ -338,12 +587,31 @@ pub(crate) fn approval_role(tool: &str, preview: Option<&Value>) -> Result<Role,
     {
         return Err(invalid());
     }
-    let record = |value: &Value| {
-        value.as_object().is_some_and(|record| {
-            record.get("kind").and_then(Value::as_str) == Some("skill")
-                && record.get("config").is_some()
-                && record.get("name").and_then(Value::as_str) == field("name").as_str()
-        })
+    // A catalog record of one kind: the exact shape the lifecycle stages.
+    let record = |kind: &'static str| {
+        move |value: &Value| {
+            value.as_object().is_some_and(|record| {
+                record.get("kind").and_then(Value::as_str) == Some(kind)
+                    && record.get("config").is_some()
+                    && record.get("name").and_then(Value::as_str) == field("name").as_str()
+            })
+        }
+    };
+    // A plugin record view: the manifest id is the plugin's name; an add view
+    // must stage forward (proposed, untrusted, disabled).
+    let plugin_view = |staged: bool| {
+        move |value: &Value| {
+            value.as_object().is_some_and(|view| {
+                view.get("manifest")
+                    .and_then(|manifest| manifest.get("id"))
+                    .and_then(Value::as_str)
+                    == field("name").as_str()
+                    && (!staged
+                        || (view.get("enabled").and_then(Value::as_bool) == Some(false)
+                            && view.get("trusted").and_then(Value::as_bool) == Some(false)
+                            && view.get("status").and_then(Value::as_str) == Some("proposed")))
+            })
+        }
     };
     // The source shape is checked per tool: an add preview only approves
     // hub or created sources, an import preview only approves pinned remote
@@ -368,7 +636,7 @@ pub(crate) fn approval_role(tool: &str, preview: Option<&Value>) -> Result<Role,
             if source
                 && hex64(field("content_digest"))
                 && field("before").is_null()
-                && record(field("after"))
+                && record("skill")(field("after"))
             {
                 Ok(Role::Operator)
             } else {
@@ -378,10 +646,7 @@ pub(crate) fn approval_role(tool: &str, preview: Option<&Value>) -> Result<Role,
         IMPORT => {
             let source = match field("source") {
                 Value::Object(source) if source.len() == 3 => {
-                    let url_ok = source
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| !value.trim().is_empty());
+                    let url_ok = nonblank(source.get("url"));
                     match source.get("kind").and_then(Value::as_str) {
                         Some("remote_git") => {
                             url_ok
@@ -405,7 +670,7 @@ pub(crate) fn approval_role(tool: &str, preview: Option<&Value>) -> Result<Role,
             if source
                 && hex64(field("content_digest"))
                 && field("before").is_null()
-                && record(field("after"))
+                && record("skill")(field("after"))
             {
                 Ok(Role::Operator)
             } else {
@@ -415,7 +680,97 @@ pub(crate) fn approval_role(tool: &str, preview: Option<&Value>) -> Result<Role,
         REMOVE => {
             if field("source").is_null()
                 && field("content_digest").is_null()
-                && record(field("before"))
+                && record("skill")(field("before"))
+                && field("after").is_null()
+            {
+                Ok(Role::Operator)
+            } else {
+                Err(invalid())
+            }
+        }
+        MCP_ADD => {
+            // An http registration is exactly kind + url; a stdio
+            // registration is exactly kind, command, args and env_names.
+            let source = match field("source") {
+                Value::Object(source) if source.len() == 2 => {
+                    source.get("kind").and_then(Value::as_str) == Some("http")
+                        && nonblank(source.get("url"))
+                }
+                Value::Object(source) if source.len() == 4 => {
+                    source.get("kind").and_then(Value::as_str) == Some("stdio")
+                        && nonblank(source.get("command"))
+                        && string_list(source.get("args"))
+                        && string_list(source.get("env_names"))
+                }
+                _ => false,
+            };
+            if source
+                && hex64(field("content_digest"))
+                && field("before").is_null()
+                && record("mcp")(field("after"))
+            {
+                Ok(Role::Operator)
+            } else {
+                Err(invalid())
+            }
+        }
+        MCP_REMOVE => {
+            if field("source").is_null()
+                && field("content_digest").is_null()
+                && record("mcp")(field("before"))
+                && field("after").is_null()
+            {
+                Ok(Role::Operator)
+            } else {
+                Err(invalid())
+            }
+        }
+        PLUGIN_ADD => {
+            // A local package is exactly kind + path.
+            let source = match field("source") {
+                Value::Object(source) if source.len() == 2 => {
+                    source.get("kind").and_then(Value::as_str) == Some("local")
+                        && nonblank(source.get("path"))
+                }
+                _ => false,
+            };
+            if source
+                && hex64(field("content_digest"))
+                && field("before").is_null()
+                && plugin_view(true)(field("after"))
+            {
+                Ok(Role::Operator)
+            } else {
+                Err(invalid())
+            }
+        }
+        PLUGIN_IMPORT => {
+            // An imported package is exactly kind + url + full commit SHA.
+            let source = match field("source") {
+                Value::Object(source) if source.len() == 3 => {
+                    source.get("kind").and_then(Value::as_str) == Some("remote_git")
+                        && nonblank(source.get("url"))
+                        && source
+                            .get("revision")
+                            .and_then(Value::as_str)
+                            .is_some_and(full_sha)
+                }
+                _ => false,
+            };
+            if source
+                && hex64(field("content_digest"))
+                && field("before").is_null()
+                && plugin_view(true)(field("after"))
+            {
+                Ok(Role::Operator)
+            } else {
+                Err(invalid())
+            }
+        }
+        PLUGIN_REMOVE => {
+            if field("source").is_null()
+                && field("content_digest").is_null()
+                && plugin_view(false)(field("before"))
                 && field("after").is_null()
             {
                 Ok(Role::Operator)
@@ -440,7 +795,20 @@ pub(crate) fn execute(
             "The exact extension proposal was not approved.".into(),
         ));
     }
-    let (name, scope) = proposal.change.target();
+    let (name, scope, receipt_word) = match &proposal.change {
+        PreparedExtensionChange::Skill(change) => {
+            let (name, scope) = change.target();
+            (name, scope, "skill")
+        }
+        PreparedExtensionChange::Mcp(change) => {
+            let (name, scope) = change.target();
+            (name, scope, "MCP")
+        }
+        PreparedExtensionChange::Plugin(change) => {
+            let (name, scope) = change.target();
+            (name, scope, "plugin")
+        }
+    };
     let scope_label = match scope {
         ExtensionScope::User => "global",
         ExtensionScope::Project(_) => "project",
@@ -450,7 +818,11 @@ pub(crate) fn execute(
         .map_err(ToolError::EgressDenied)?;
     let controller = interaction.controller;
     let key = effect_key(&[
-        "extension.skill.change",
+        match &proposal.change {
+            PreparedExtensionChange::Skill(_) => "extension.skill.change",
+            PreparedExtensionChange::Mcp(_) => "extension.mcp.change",
+            PreparedExtensionChange::Plugin(_) => "extension.plugin.change",
+        },
         run.project().unwrap(),
         run.session().unwrap(),
         call_site,
@@ -469,22 +841,56 @@ pub(crate) fn execute(
             "The extension proposal was not replayed.".into(),
         ));
     }
-    let result = controller
-        .execute_skill_change(&proposal.change, true)
-        .map_err(ToolError::Workspace)?;
-    let output = match result {
-        SkillChangeResult::Staged(record) => json!({
-            "name":record.name, "scope":scope_label, "operation":"skill_add",
-            "status":record.status, "trusted":record.trusted,
-            "note":"The skill is staged only. An operator must trust and enable it before agents can use it."
-        }),
-        SkillChangeResult::Removed { name } => json!({
-            "name":name, "scope":scope_label, "operation":"skill_remove", "removed":true
-        }),
+    let output = match &proposal.change {
+        PreparedExtensionChange::Skill(change) => {
+            let result = controller
+                .execute_skill_change(change, true)
+                .map_err(ToolError::Workspace)?;
+            match result {
+                SkillChangeResult::Staged(record) => json!({
+                    "name":record.name, "scope":scope_label, "operation":"skill_add",
+                    "status":record.status, "trusted":record.trusted,
+                    "note":"The skill is staged only. An operator must trust and enable it before agents can use it."
+                }),
+                SkillChangeResult::Removed { name } => json!({
+                    "name":name, "scope":scope_label, "operation":"skill_remove", "removed":true
+                }),
+            }
+        }
+        PreparedExtensionChange::Mcp(change) => {
+            let result = controller
+                .execute_mcp_change(change, true)
+                .map_err(ToolError::Workspace)?;
+            match result {
+                McpChangeResult::Staged(record) => json!({
+                    "name":record.name, "scope":scope_label, "operation":"mcp_add",
+                    "status":record.status, "trusted":record.trusted,
+                    "note":"The MCP server is staged only. An operator must trust and enable it before agents can use it; nothing connects or starts until then."
+                }),
+                McpChangeResult::Removed { name } => json!({
+                    "name":name, "scope":scope_label, "operation":"mcp_remove", "removed":true
+                }),
+            }
+        }
+        PreparedExtensionChange::Plugin(change) => {
+            let result = controller
+                .execute_plugin_change(change, true)
+                .map_err(ToolError::Workspace)?;
+            match result {
+                PluginChangeResult::Staged(record) => json!({
+                    "name":record.manifest.id, "scope":scope_label, "operation":"plugin_add",
+                    "status":record.status, "trusted":record.trusted,
+                    "note":"The plugin is staged only. An operator must review and enable it before any code runs."
+                }),
+                PluginChangeResult::Removed { name } => json!({
+                    "name":name, "scope":scope_label, "operation":"plugin_remove", "removed":true
+                }),
+            }
+        }
     };
     controller.effects.complete(&key, name).map_err(|err| {
         ToolError::Workspace(format!(
-            "The skill change committed, but the effect receipt could not be saved: {err}"
+            "The {receipt_word} change committed, but the effect receipt could not be saved: {err}"
         ))
     })?;
     Ok(ToolResult {
@@ -662,5 +1068,216 @@ mod tests {
         assert_eq!(preview_kind("agent_edit"), None);
         assert!(is_tool(ADD) && is_tool(CREATE) && is_tool(IMPORT) && is_tool(REMOVE));
         assert!(!is_tool("skill_manage"));
+    }
+
+    #[test]
+    fn the_new_kinds_have_their_own_preview_kinds_and_domains() {
+        assert_eq!(preview_kind(MCP_ADD), Some("mcp_add"));
+        assert_eq!(preview_kind(MCP_REMOVE), Some("mcp_remove"));
+        assert_eq!(preview_kind(PLUGIN_ADD), Some("plugin_add"));
+        assert_eq!(preview_kind(PLUGIN_IMPORT), Some("plugin_add"));
+        assert_eq!(preview_kind(PLUGIN_REMOVE), Some("plugin_remove"));
+        assert_eq!(domain(ADD), "skill");
+        assert_eq!(domain(CREATE), "skill");
+        assert_eq!(domain(MCP_ADD), "mcp");
+        assert_eq!(domain(MCP_REMOVE), "mcp");
+        assert_eq!(domain(PLUGIN_ADD), "plugin");
+        assert_eq!(domain(PLUGIN_IMPORT), "plugin");
+        assert_eq!(domain(PLUGIN_REMOVE), "plugin");
+        assert_eq!(domain("agent_edit"), "");
+        // The batch rule names the tools of the domain only; the skill rule
+        // is unchanged.
+        assert!(batch_refused(MCP_ADD).contains("mcp_add"));
+        assert!(batch_refused(MCP_REMOVE).contains("mcp_remove"));
+        assert!(batch_refused(PLUGIN_ADD).contains("plugin_import"));
+        assert_eq!(batch_refused(ADD), BATCH_REFUSED);
+        assert!(is_tool(MCP_ADD) && is_tool(PLUGIN_IMPORT));
+        assert!(!is_tool("mcp_manage"));
+    }
+
+    /// The preview shapes the lifecycle emits for the MCP and plugin kinds.
+    fn mcp_add_preview(source: Value) -> Value {
+        json!({
+            "kind":"mcp_add","name":"docs","scope":"project","project_id":"p1",
+            "before_revision":"0".repeat(64),"source":source,
+            "content_digest":"cd".repeat(32),"before":null,
+            "after":{"id":"rec-1","kind":"mcp","name":"docs","source":"proposal:mcp@digest",
+                     "scope":"project","status":"available","trusted":false,
+                     "config":{"url":"https://docs.example.invalid/mcp"},"note":"","installed_at":null}
+        })
+    }
+
+    fn mcp_remove_preview(record: Value) -> Value {
+        json!({
+            "kind":"mcp_remove","name":"docs","scope":"project","project_id":"p1",
+            "before_revision":"0".repeat(64),"source":null,
+            "content_digest":null,"before":record,"after":null
+        })
+    }
+
+    fn plugin_add_preview(source: Value) -> Value {
+        json!({
+            "kind":"plugin_add","name":"notes","scope":"project","project_id":"p1",
+            "before_revision":"0".repeat(64),"source":source,
+            "content_digest":"cd".repeat(32),"before":null,
+            "after":{
+                "manifest":{"id":"notes","name":"Notes","version":"1"},
+                "config":{},
+                "enabled":false,
+                "trusted":false,
+                "status":"proposed",
+                "package":{"runtime":"lua","revision":"rev","artifact_sha256":"cd".repeat(32),
+                           "requested_capabilities":[],"panels":[]}
+            }
+        })
+    }
+
+    fn plugin_remove_preview(view: Value) -> Value {
+        json!({
+            "kind":"plugin_remove","name":"notes","scope":"project","project_id":"p1",
+            "before_revision":"0".repeat(64),"source":null,
+            "content_digest":null,"before":view,"after":null
+        })
+    }
+
+    #[test]
+    fn mcp_previews_need_their_exact_shape() {
+        let http = mcp_add_preview(json!({"kind":"http","url":"https://docs.example.invalid/mcp"}));
+        assert_eq!(approval_role(MCP_ADD, Some(&http)).unwrap(), Role::Operator);
+        let stdio = mcp_add_preview(json!({
+            "kind":"stdio","command":"server","args":["--stdio"],"env_names":[]
+        }));
+        assert_eq!(
+            approval_role(MCP_ADD, Some(&stdio)).unwrap(),
+            Role::Operator
+        );
+        // A foreign transport, an extra key, a blank endpoint or command, a
+        // list holding a blank item, a non-hex digest, a backwards add and a
+        // foreign record never approve an MCP add.
+        for preview in [
+            mcp_add_preview(json!({"kind":"websocket","url":"wss://x.invalid"})),
+            mcp_add_preview(json!({"kind":"http","url":"https://x.invalid/mcp","extra":true})),
+            mcp_add_preview(json!({"kind":"http","url":" "})),
+            mcp_add_preview(json!({"kind":"stdio","command":"server","args":["a",""] })),
+            {
+                let mut preview = http.as_object().cloned().unwrap();
+                preview.insert("content_digest".into(), json!("not-a-digest"));
+                Value::Object(preview)
+            },
+            {
+                let mut preview = http.as_object().cloned().unwrap();
+                preview.insert("before".into(), preview["after"].clone());
+                preview.insert("after".into(), Value::Null);
+                Value::Object(preview)
+            },
+            {
+                let mut preview = http.as_object().cloned().unwrap();
+                preview["after"]["kind"] = json!("skill");
+                Value::Object(preview)
+            },
+            {
+                let mut preview = http.as_object().cloned().unwrap();
+                preview["after"]["name"] = json!("other");
+                Value::Object(preview)
+            },
+        ] {
+            assert!(approval_role(MCP_ADD, Some(&preview)).is_err(), "{preview}");
+        }
+        // The remove preview removes: source and digest null, before the exact
+        // record, after null.
+        let record = http["after"].clone();
+        let remove = mcp_remove_preview(record);
+        assert_eq!(
+            approval_role(MCP_REMOVE, Some(&remove)).unwrap(),
+            Role::Operator
+        );
+        let mut backwards = remove.as_object().cloned().unwrap();
+        backwards.insert("after".into(), backwards["before"].clone());
+        assert!(approval_role(MCP_REMOVE, Some(&Value::Object(backwards))).is_err());
+        // A skill preview never approves an MCP tool, and an MCP preview never
+        // approves a skill tool.
+        assert!(approval_role(ADD, Some(&http)).is_err());
+        assert!(approval_role(REMOVE, Some(&remove)).is_err());
+        // A missing preview can never be approved.
+        assert!(approval_role(MCP_ADD, None).is_err());
+    }
+
+    #[test]
+    fn plugin_previews_need_their_exact_shape() {
+        let local = plugin_add_preview(json!({"kind":"local","path":"/srv/packages/notes"}));
+        assert_eq!(
+            approval_role(PLUGIN_ADD, Some(&local)).unwrap(),
+            Role::Operator
+        );
+        let git = plugin_add_preview(json!({
+            "kind":"remote_git","url":"https://git.example.test/plugin.git","revision":"ab".repeat(20)
+        }));
+        assert_eq!(
+            approval_role(PLUGIN_IMPORT, Some(&git)).unwrap(),
+            Role::Operator
+        );
+        // A local source never approves an import, a moving ref never approves
+        // a plugin, and a blank path never approves an add.
+        assert!(approval_role(PLUGIN_IMPORT, Some(&local)).is_err());
+        for source in [
+            json!({"kind":"remote_git","url":"https://git.example.test/plugin.git","revision":"main"}),
+            json!({"kind":"remote_git","url":"https://git.example.test/plugin.git","revision":"AB".repeat(20)}),
+            json!({"kind":"remote_git","url":" ","revision":"ab".repeat(20)}),
+            json!({"kind":"local","path":" "}),
+            json!({"kind":"local","path":"/srv","extra":true}),
+            json!({"kind":"archive","url":"https://x.invalid/p.tar","sha256":"cd".repeat(32)}),
+        ] {
+            let tool = if source["kind"] == "local" {
+                PLUGIN_ADD
+            } else {
+                PLUGIN_IMPORT
+            };
+            assert!(
+                approval_role(tool, Some(&plugin_add_preview(source.clone()))).is_err(),
+                "{source}"
+            );
+        }
+        // The add view must stage forward: proposed, untrusted, disabled, and
+        // the manifest id is the proposed name.
+        for tamper in [
+            json!({"enabled":true}),
+            json!({"trusted":true}),
+            json!({"status":"enabled"}),
+        ] {
+            let mut preview = local.as_object().cloned().unwrap();
+            for (key, value) in tamper.as_object().unwrap() {
+                preview["after"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(key.clone(), value.clone());
+            }
+            assert!(
+                approval_role(PLUGIN_ADD, Some(&Value::Object(preview))).is_err(),
+                "{tamper}"
+            );
+        }
+        let mut preview = local.as_object().cloned().unwrap();
+        preview["after"]["manifest"]["id"] = json!("other");
+        assert!(approval_role(PLUGIN_ADD, Some(&Value::Object(preview))).is_err());
+        // The digest must be a 64-hex digest.
+        let mut preview = local.as_object().cloned().unwrap();
+        preview.insert("content_digest".into(), json!("not-a-digest"));
+        assert!(approval_role(PLUGIN_ADD, Some(&Value::Object(preview))).is_err());
+        // The remove view carries the stored record; after stays null.
+        let view = local["after"].clone();
+        let remove = plugin_remove_preview(view);
+        assert_eq!(
+            approval_role(PLUGIN_REMOVE, Some(&remove)).unwrap(),
+            Role::Operator
+        );
+        let mut backwards = remove.as_object().cloned().unwrap();
+        backwards.insert("after".into(), backwards["before"].clone());
+        assert!(approval_role(PLUGIN_REMOVE, Some(&Value::Object(backwards))).is_err());
+        let mut mismatched = remove.as_object().cloned().unwrap();
+        mismatched["before"]["manifest"]["id"] = json!("other");
+        assert!(approval_role(PLUGIN_REMOVE, Some(&Value::Object(mismatched))).is_err());
+        // A skill preview never approves a plugin tool.
+        assert!(approval_role(ADD, Some(&local)).is_err());
+        assert!(approval_role(REMOVE, Some(&remove)).is_err());
     }
 }

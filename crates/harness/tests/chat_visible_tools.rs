@@ -167,7 +167,8 @@ fn golden_tool_names() -> Vec<String> {
 
 /// The default chat's visible tool set: the 56 tools of the 2026-12-07
 /// audit, the 13 controller-state read tools of t_ae5abd2c, the 5 local
-/// documentation cache tools of t_133241ca, and the 3 skill lifecycle
+/// documentation cache tools of t_133241ca, the 4 skill lifecycle
+/// proposal tools of t_e937ee6a, and the 5 MCP/plugin registration
 /// proposal tools of t_e937ee6a. Extend only with an explicit decision
 /// recorded on the card.
 const GOLDEN: &[&str] = &[
@@ -206,10 +207,15 @@ const GOLDEN: &[&str] = &[
     "grep",
     "managed_shell",
     "mcp",
+    "mcp_add",
+    "mcp_remove",
     "memory",
     "memory_search",
     "notify",
     "permissions_show",
+    "plugin_add",
+    "plugin_import",
+    "plugin_remove",
     "plugin_settings",
     "profile_show",
     "profiles_list",

@@ -88,7 +88,7 @@ pub(crate) fn parse_remote_source(source: &Value) -> Result<RemoteSource, String
 /// A full commit SHA: 40 or 64 lowercase hex characters, the only forms a
 /// pinned revision may take. Names, short SHAs and mixed case are moving
 /// refs and are refused.
-fn is_full_sha(revision: &str) -> bool {
+pub(crate) fn is_full_sha(revision: &str) -> bool {
     (revision.len() == 40 || revision.len() == 64)
         && revision
             .bytes()
@@ -106,7 +106,7 @@ fn is_sha256(value: &str) -> bool {
 /// https and ssh forms go through `plugin_package::validate_git_url`
 /// unchanged; the plain http form a local or test Git server serves gets
 /// the same structural rules the https branch applies.
-fn validate_git_import_url(url: &str) -> Result<(), String> {
+pub(crate) fn validate_git_import_url(url: &str) -> Result<(), String> {
     if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Invalid Git URL.".into());
     }
