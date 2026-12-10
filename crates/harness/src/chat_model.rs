@@ -5,7 +5,7 @@
 //! this module. Unsupported wire protocols and HTTP failures are reported
 //! honestly instead of fabricating an answer.
 
-use crate::provider_config::{ProviderConfig, ProviderProtocol};
+use crate::provider_config::{ProviderConfig, ProviderKind, ProviderProtocol};
 use crate::provider_oauth::{inference as oauth, Vendor};
 use crate::traces::TraceStore;
 use crate::usage::UsageSample;
@@ -1217,36 +1217,53 @@ fn probe_inner(
         }
         _ => join_url(endpoint, models_path(endpoint)),
     };
-    let mut request = if let Some(transport) = transport {
-        match transport.request(reqwest::Method::GET, &target) {
+    let response = if let Some(transport) = transport {
+        let mut request = match transport.request(reqwest::Method::GET, &target) {
             Ok(request) => request,
             Err(err) => return probe_failure(0, err.to_string()),
+        };
+        if provider.protocol == ProviderProtocol::Anthropic {
+            request = request.header("anthropic-version", "2023-06-01");
+        }
+        if vendor == Some(Vendor::Claude) {
+            request = request.query(&[("limit", 1000)]);
+        }
+        request = apply_provider_headers(request, provider);
+        if let Some(secret) = secret {
+            request = oauth::authenticate(request, provider, secret);
+        }
+        match request.send() {
+            Ok(response) => response,
+            Err(_) if vendor.is_some() => {
+                return probe_failure(0, "Could not reach the model service.")
+            }
+            Err(err) => return probe_failure(0, TraceStore::redact(&err.to_string())),
         }
     } else {
-        match reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        {
-            Ok(client) => client.get(target),
+        let client = match provider_blocking_client(provider, std::time::Duration::from_secs(10)) {
+            Ok(client) => client,
             Err(err) => return probe_failure(0, err.to_string()),
+        };
+        match send_with_provider_retry(provider, || {
+            let mut request = client.get(target.as_str());
+            if provider.protocol == ProviderProtocol::Anthropic {
+                request = request.header("anthropic-version", "2023-06-01");
+            }
+            if vendor == Some(Vendor::Claude) {
+                request = request.query(&[("limit", 1000)]);
+            }
+            request = apply_provider_headers(request, provider);
+            if let Some(secret) = secret {
+                request = oauth::authenticate(request, provider, secret);
+            }
+            request.send()
+        }) {
+            Ok(response) => response,
+            Err(_) if vendor.is_some() => {
+                return probe_failure(0, "Could not reach the model service.")
+            }
+            Err(err) => return probe_failure(0, TraceStore::redact(&err.to_string())),
         }
-    };
-    if provider.protocol == ProviderProtocol::Anthropic {
-        request = request.header("anthropic-version", "2023-06-01");
-    }
-    if vendor == Some(Vendor::Claude) {
-        request = request.query(&[("limit", 1000)]);
-    }
-    if let Some(secret) = secret {
-        request = oauth::authenticate(request, provider, secret);
-    }
-    let response = match request.send() {
-        Ok(response) => response,
-        Err(_) if vendor.is_some() => {
-            return probe_failure(0, "Could not reach the model service.")
-        }
-        Err(err) => return probe_failure(0, TraceStore::redact(&err.to_string())),
     };
     let status = response.status().as_u16();
     let parsed: Value = if vendor.is_some() {
@@ -1439,14 +1456,97 @@ pub fn complete(
     }
 }
 
-fn completion_client() -> Result<reqwest::blocking::Client, ChatModelError> {
-    reqwest::blocking::Client::builder()
+/// The whole-request timeout a provider's HTTP client uses. An operator-set
+/// `request_timeout_secs` wins; otherwise the previous hard-coded default is
+/// kept, so a provider that sets nothing is unchanged.
+fn provider_timeout(
+    provider: &ProviderConfig,
+    default: std::time::Duration,
+) -> std::time::Duration {
+    match provider.request_timeout_secs {
+        Some(secs) if secs > 0 => std::time::Duration::from_secs(secs),
+        _ => default,
+    }
+}
+
+/// A local provider may opt out of certificate verification for a self-signed
+/// LAN server. Hosted providers always verify.
+fn provider_skips_tls(provider: &ProviderConfig) -> bool {
+    provider.tls_skip_verify && provider.kind == ProviderKind::Local
+}
+
+/// Backoff before retry attempt `attempt` (1-based): the configured base,
+/// doubling each step, capped at 30 s so a long policy cannot stall a run.
+fn retry_backoff(base: std::time::Duration, attempt: u32) -> std::time::Duration {
+    base.saturating_mul(2u32.saturating_pow(attempt.saturating_sub(1)))
+        .min(std::time::Duration::from_secs(30))
+}
+
+/// Send one blocking request honouring the provider's retry policy: transport
+/// failures and HTTP 429/5xx responses are retried with backoff up to
+/// `max_retries`. An unset policy means one attempt, the previous behaviour.
+fn send_with_provider_retry(
+    provider: &ProviderConfig,
+    mut send: impl FnMut() -> Result<reqwest::blocking::Response, reqwest::Error>,
+) -> Result<reqwest::blocking::Response, reqwest::Error> {
+    let max = provider.max_retries.unwrap_or(0);
+    let base = std::time::Duration::from_millis(provider.retry_base_delay_ms.unwrap_or(500));
+    let mut attempt = 0;
+    loop {
+        match send() {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                if attempt < max && (status == 429 || status >= 500) {
+                    attempt += 1;
+                    std::thread::sleep(retry_backoff(base, attempt));
+                    continue;
+                }
+                return Ok(response);
+            }
+            Err(err) => {
+                if attempt < max && (err.is_timeout() || err.is_connect()) {
+                    attempt += 1;
+                    std::thread::sleep(retry_backoff(base, attempt));
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Apply the provider's custom request headers to a blocking request. The
+/// store refuses names the controller owns (authorization, content-type, ...),
+/// so this can never drop auth or the JSON content type. Values are never
+/// logged or traced.
+pub(crate) fn apply_provider_headers(
+    request: reqwest::blocking::RequestBuilder,
+    provider: &ProviderConfig,
+) -> reqwest::blocking::RequestBuilder {
+    provider
+        .headers
+        .iter()
+        .fold(request, |request, (name, value)| {
+            request.header(name.as_str(), value.as_str())
+        })
+}
+
+/// The blocking HTTP client for one provider's inference or discovery.
+/// `default` is the timeout kept when the provider sets none (10 s discovery,
+/// 120 s completion, as before).
+fn provider_blocking_client(
+    provider: &ProviderConfig,
+    default: std::time::Duration,
+) -> Result<reqwest::blocking::Client, ChatModelError> {
+    let mut builder = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(provider_timeout(provider, default))
         .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(crate::chat_tools::transport_error)
+        .retry(reqwest::retry::never());
+    if provider_skips_tls(provider) {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder.build().map_err(crate::chat_tools::transport_error)
 }
 
 fn complete_openai(
@@ -1467,16 +1567,18 @@ fn complete_openai(
         "max_tokens": 2048,
         "stream": false,
     });
-    let client = completion_client()?;
+    let client = provider_blocking_client(provider, std::time::Duration::from_secs(120))?;
     let started = Instant::now();
-    let mut request = client.post(join_url(endpoint, "chat/completions"));
-    if let Some(secret) = secret {
-        request = oauth::authenticate(request, provider, secret);
-    }
-    let response = request
-        .json(&body)
-        .send()
-        .map_err(crate::chat_tools::transport_error)?;
+    let url = join_url(endpoint, "chat/completions");
+    let response = send_with_provider_retry(provider, || {
+        let mut request = client.post(url.as_str()).json(&body);
+        request = apply_provider_headers(request, provider);
+        if let Some(secret) = secret {
+            request = oauth::authenticate(request, provider, secret);
+        }
+        request.send()
+    })
+    .map_err(crate::chat_tools::transport_error)?;
     let status = response.status().as_u16();
     let raw = response
         .text()
@@ -1536,18 +1638,19 @@ fn complete_anthropic(
         "max_tokens": 2048,
         "stream": false,
     });
-    let client = completion_client()?;
+    let client = provider_blocking_client(provider, std::time::Duration::from_secs(120))?;
     let started = Instant::now();
-    let mut request = client
-        .post(join_url(endpoint, "v1/messages"))
-        .header("anthropic-version", "2023-06-01");
-    if let Some(secret) = secret {
-        request = oauth::authenticate(request, provider, secret);
-    }
-    let response = request
-        .json(&body)
-        .send()
-        .map_err(crate::chat_tools::transport_error)?;
+    let url = join_url(endpoint, "v1/messages");
+    let response = send_with_provider_retry(provider, || {
+        let mut request = client.post(url.as_str()).json(&body);
+        request = apply_provider_headers(request, provider);
+        request = request.header("anthropic-version", "2023-06-01");
+        if let Some(secret) = secret {
+            request = oauth::authenticate(request, provider, secret);
+        }
+        request.send()
+    })
+    .map_err(crate::chat_tools::transport_error)?;
     let status = response.status().as_u16();
     let raw = response
         .text()
@@ -1615,14 +1718,15 @@ fn complete_gemini_chat(
         "generationConfig": {"maxOutputTokens": 2048},
     });
     let (url, body) = oauth::gemini_request(provider, endpoint, model, body);
-    let client = completion_client()?;
+    let client = provider_blocking_client(provider, std::time::Duration::from_secs(120))?;
     let started = Instant::now();
-    let mut request = client.post(url);
-    request = oauth::authenticate(request, provider, secret);
-    let response = request
-        .json(&body)
-        .send()
-        .map_err(crate::chat_tools::transport_error)?;
+    let response = send_with_provider_retry(provider, || {
+        let mut request = client.post(url.as_str());
+        request = apply_provider_headers(request, provider);
+        request = oauth::authenticate(request, provider, secret);
+        request.json(&body).send()
+    })
+    .map_err(crate::chat_tools::transport_error)?;
     let status = response.status().as_u16();
     let raw = response
         .text()

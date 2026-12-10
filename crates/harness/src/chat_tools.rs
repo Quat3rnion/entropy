@@ -316,11 +316,27 @@ impl<'a> RequestIo<'a> {
     }
 
     fn provider_client() -> reqwest::ClientBuilder {
-        reqwest::Client::builder()
+        Self::provider_client_for(None)
+    }
+
+    /// The shared inference client. When a provider is given, its request
+    /// timeout and local-endpoint TLS opt-in are applied; unset settings keep
+    /// the previous defaults, so no provider changes behaviour until configured.
+    fn provider_client_for(provider: Option<&ProviderConfig>) -> reqwest::ClientBuilder {
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(900))
             .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
+            .retry(reqwest::retry::never());
+        if let Some(provider) = provider {
+            if let Some(secs) = provider.request_timeout_secs.filter(|secs| *secs > 0) {
+                builder = builder.timeout(Duration::from_secs(secs));
+            }
+            if provider.tls_skip_verify && provider.kind == ProviderKind::Local {
+                builder = builder.danger_accept_invalid_certs(true);
+            }
+        }
+        builder
     }
 
     fn build(
@@ -976,7 +992,7 @@ pub fn converse(
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Turn, ChatModelError> {
-    let io = RequestIo::new(None)?;
+    let io = RequestIo::build(None, RequestIo::provider_client_for(Some(provider)), None)?;
     converse_with(&io, provider, secret, messages, tools, sink)
 }
 
@@ -1085,6 +1101,22 @@ fn openai_messages(messages: &[ModelMessage]) -> Vec<Value> {
         .collect()
 }
 
+/// Apply the provider's custom request headers to an async (streaming)
+/// request. The store refuses names the controller owns (authorization,
+/// content-type, ...), so this can never drop auth or the JSON content type.
+/// Values are never logged or traced.
+fn apply_provider_headers(
+    request: reqwest::RequestBuilder,
+    provider: &ProviderConfig,
+) -> reqwest::RequestBuilder {
+    provider
+        .headers
+        .iter()
+        .fold(request, |request, (name, value)| {
+            request.header(name.as_str(), value.as_str())
+        })
+}
+
 fn openai(
     io: &RequestIo<'_>,
     provider: &ProviderConfig,
@@ -1116,6 +1148,7 @@ fn openai(
     }
     let started = Instant::now();
     let mut request = io.client.post(join_url(endpoint, "chat/completions"));
+    request = apply_provider_headers(request, provider);
     if let Some(secret) = secret {
         request = oauth::authenticate_async(request, provider, secret);
     }
@@ -1349,6 +1382,7 @@ fn codex(
     }
     let start = Instant::now();
     let mut request = io.client.post(join_url(endpoint, "responses"));
+    request = apply_provider_headers(request, provider);
     if let Some(secret) = secret {
         request = oauth::authenticate_async(request, provider, secret);
     }
@@ -1516,6 +1550,7 @@ fn anthropic(
         .client
         .post(join_url(endpoint, "v1/messages"))
         .header("anthropic-version", "2023-06-01");
+    request = apply_provider_headers(request, provider);
     if let Some(secret) = secret {
         request = oauth::authenticate_async(request, provider, secret);
     }
@@ -1776,6 +1811,7 @@ fn gemini(
     let started = Instant::now();
     let (url, body) = oauth::gemini_request(provider, endpoint, model, body);
     let mut request = io.client.post(url);
+    request = apply_provider_headers(request, provider);
     if let Some(secret) = secret {
         request = oauth::authenticate_async(request, provider, secret);
     }

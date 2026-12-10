@@ -100,6 +100,27 @@ impl Api {
                     if payload.get("models_dev_provider").is_none() {
                         payload["models_dev_provider"] = json!(existing.models_dev_provider);
                     }
+                    // Operator request settings: an omitted field keeps the stored
+                    // value, so a partial PUT cannot silently reset them. Send an
+                    // explicit null/empty object to clear one.
+                    if payload.get("headers").is_none() {
+                        payload["headers"] = json!(existing.headers);
+                    }
+                    if payload.get("request_timeout_secs").is_none() {
+                        payload["request_timeout_secs"] = json!(existing.request_timeout_secs);
+                    }
+                    if payload.get("max_retries").is_none() {
+                        payload["max_retries"] = json!(existing.max_retries);
+                    }
+                    if payload.get("retry_base_delay_ms").is_none() {
+                        payload["retry_base_delay_ms"] = json!(existing.retry_base_delay_ms);
+                    }
+                    if payload.get("reasoning_effort").is_none() {
+                        payload["reasoning_effort"] = json!(existing.reasoning_effort);
+                    }
+                    if payload.get("tls_skip_verify").is_none() {
+                        payload["tls_skip_verify"] = json!(existing.tls_skip_verify);
+                    }
                 }
                 let requested_auth = payload["auth"]["type"].as_str().unwrap_or("");
                 if let Some(existing) = existing.filter(|p| p.auth.oauth_preset().is_some()) {

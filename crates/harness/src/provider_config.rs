@@ -107,10 +107,6 @@ pub struct ProviderConfig {
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_source: Option<ModelSource>,
-    /// Operator-set limit on concurrent inference requests to this provider.
-    /// None means unlimited. Enforced by the controller's concurrency gates.
-    #[serde(default)]
-    pub max_concurrency: Option<u64>,
     /// Context window per model id. Discovery fills it from the models
     /// listing; the operator may set or correct entries. Absent means unknown.
     #[serde(default)]
@@ -122,6 +118,146 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub models_dev_provider: Option<String>,
     pub enabled: bool,
+    /// Extra request headers sent to this provider with every inference and
+    /// discovery request. The controller refuses names it owns (authorization,
+    /// content-type, content-length, host) and never logs a value.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Whole-request timeout in seconds for this provider's HTTP client.
+    /// Unset keeps the previous per-path default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
+    /// Extra attempts after the first for transport failures and HTTP 429/5xx
+    /// responses. Unset or 0 means one attempt, the previous behaviour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    /// First backoff step in milliseconds for retries; each further attempt
+    /// doubles it, capped at 30 s. Unset means 500 ms when retries are on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_base_delay_ms: Option<u64>,
+    /// Reasoning effort level per model id, in the shape of `context_windows`.
+    /// Accepted levels: none, minimal, low, medium, high. Sending a level to
+    /// a provider that does not support it is t_83963401's request-adapter work.
+    #[serde(default)]
+    pub reasoning_effort: std::collections::BTreeMap<String, String>,
+    /// Opt-in skip of TLS certificate verification, honoured for local
+    /// providers only (self-signed LAN servers). Hosted providers always
+    /// verify.
+    #[serde(default)]
+    pub tls_skip_verify: bool,
+}
+
+/// Header names the controller sets itself; a custom header may not replace one.
+const RESERVED_HEADER_NAMES: [&str; 4] =
+    ["authorization", "content-type", "content-length", "host"];
+
+/// Reasoning effort levels this store accepts. The set is deliberately the
+/// union the current vendors name; t_83963401 maps a level per provider and
+/// reports an honest unsupported state instead of guessing.
+pub const REASONING_EFFORT_LEVELS: [&str; 5] = ["none", "minimal", "low", "medium", "high"];
+
+/// Largest whole-request timeout, in seconds (one day).
+pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 86_400;
+/// Largest retry count an operator may configure.
+pub const MAX_PROVIDER_RETRIES: u32 = 10;
+/// Largest retry base delay, in milliseconds (one minute).
+pub const MAX_RETRY_BASE_DELAY_MS: u64 = 60_000;
+
+/// RFC 9110 token character set. A header name built only from these can never
+/// make the HTTP client panic when the header is applied.
+fn is_http_token_char(character: char) -> bool {
+    character.is_ascii_alphanumeric()
+        || matches!(
+            character,
+            '!' | '#'
+                | '$'
+                | '%'
+                | '&'
+                | '\''
+                | '*'
+                | '+'
+                | '-'
+                | '.'
+                | '^'
+                | '_'
+                | '`'
+                | '|'
+                | '~'
+        )
+}
+
+impl ProviderConfig {
+    /// Validate the per-provider request settings. Called by the store on every
+    /// write so a bad value is refused with an invalid-provider error (HTTP 400
+    /// through the API) instead of failing at request time.
+    pub fn validate_request_settings(&self) -> Result<(), ProviderError> {
+        let invalid = |message: String| ProviderError::Invalid(message);
+        let mut seen_names = std::collections::BTreeSet::new();
+        for (name, value) in &self.headers {
+            if name.is_empty() || name.len() > 128 {
+                return Err(invalid(
+                    "request header names must be 1 to 128 characters".into(),
+                ));
+            }
+            if !name.chars().all(is_http_token_char) {
+                return Err(invalid(format!(
+                    "request header name '{name}' has characters outside the HTTP token set"
+                )));
+            }
+            if RESERVED_HEADER_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+                return Err(invalid(format!(
+                    "the controller sets the {name} header; it cannot be overridden"
+                )));
+            }
+            if !seen_names.insert(name.to_ascii_lowercase()) {
+                return Err(invalid(format!(
+                    "request header '{name}' differs only in case from another header"
+                )));
+            }
+            if value.chars().any(char::is_control) || value.len() > 8192 {
+                return Err(invalid(format!("request header '{name}' has a value with control characters or over 8192 bytes")));
+            }
+        }
+        if let Some(secs) = self.request_timeout_secs {
+            if secs == 0 || secs > MAX_REQUEST_TIMEOUT_SECS {
+                return Err(invalid(format!(
+                    "request_timeout_secs must be between 1 and {MAX_REQUEST_TIMEOUT_SECS}"
+                )));
+            }
+        }
+        if let Some(retries) = self.max_retries {
+            if retries > MAX_PROVIDER_RETRIES {
+                return Err(invalid(format!(
+                    "max_retries must be between 0 and {MAX_PROVIDER_RETRIES}"
+                )));
+            }
+        }
+        if let Some(delay) = self.retry_base_delay_ms {
+            if delay > MAX_RETRY_BASE_DELAY_MS {
+                return Err(invalid(format!(
+                    "retry_base_delay_ms must be between 0 and {MAX_RETRY_BASE_DELAY_MS}"
+                )));
+            }
+        }
+        for (model, level) in &self.reasoning_effort {
+            if model.trim().is_empty() {
+                return Err(invalid("reasoning effort model ids cannot be empty".into()));
+            }
+            if !REASONING_EFFORT_LEVELS.contains(&level.as_str()) {
+                return Err(invalid(format!(
+                    "unknown reasoning effort '{level}' for model '{model}'; accepted levels: {}",
+                    REASONING_EFFORT_LEVELS.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The reasoning effort level configured for `model`, when the operator
+    /// set one.
+    pub fn reasoning_effort_for(&self, model: &str) -> Option<&str> {
+        self.reasoning_effort.get(model).map(String::as_str)
+    }
 }
 
 impl ProviderConfig {
@@ -227,10 +363,9 @@ impl ProviderStore {
             "ALTER TABLE providers ADD COLUMN models TEXT NOT NULL DEFAULT '[]'",
             [],
         );
-        let _ = conn.execute(
-            "ALTER TABLE providers ADD COLUMN max_concurrency INTEGER",
-            [],
-        );
+        // The max_concurrency column remains in existing databases but is no
+        // longer read or written: the /concurrency gate (concurrency.db) is
+        // the single source of truth for provider concurrency limits.
         let _ = conn.execute(
             "ALTER TABLE providers ADD COLUMN context_windows TEXT NOT NULL DEFAULT '{}'",
             [],
@@ -244,6 +379,27 @@ impl ProviderStore {
             [],
         );
         let _ = conn.execute("ALTER TABLE providers ADD COLUMN model_source TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE providers ADD COLUMN headers TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE providers ADD COLUMN request_timeout_secs INTEGER",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE providers ADD COLUMN max_retries INTEGER", []);
+        let _ = conn.execute(
+            "ALTER TABLE providers ADD COLUMN retry_base_delay_ms INTEGER",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE providers ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE providers ADD COLUMN tls_skip_verify INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         let _ = conn.execute(
             "ALTER TABLE oauth_credentials ADD COLUMN sign_in TEXT NOT NULL DEFAULT ''",
             [],
@@ -302,6 +458,7 @@ impl ProviderStore {
                 ))
             }
         }
+        config.validate_request_settings()?;
         Ok(())
     }
 
@@ -315,14 +472,18 @@ impl ProviderStore {
     fn save_config(conn: &Connection, config: &ProviderConfig) -> Result<(), ProviderError> {
         let auth =
             serde_json::to_string(&config.auth).map_err(|e| ProviderError::Io(e.to_string()))?;
+        let encode = |value: serde_json::Value| value.to_string();
         conn.execute(
-            "INSERT INTO providers (id, name, kind, model, endpoint, auth, protocol, models, enabled, context_windows, modalities, models_dev_provider, model_source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            "INSERT INTO providers (id, name, kind, model, endpoint, auth, protocol, models, enabled, context_windows, modalities, models_dev_provider, model_source, headers, request_timeout_secs, max_retries, retry_base_delay_ms, reasoning_effort, tls_skip_verify)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
                model=excluded.model, endpoint=excluded.endpoint, auth=excluded.auth,
                protocol=excluded.protocol, models=excluded.models, enabled=excluded.enabled,
                context_windows=excluded.context_windows, modalities=excluded.modalities,
-               models_dev_provider=excluded.models_dev_provider, model_source=excluded.model_source",
+               models_dev_provider=excluded.models_dev_provider, model_source=excluded.model_source,
+               headers=excluded.headers, request_timeout_secs=excluded.request_timeout_secs,
+               max_retries=excluded.max_retries, retry_base_delay_ms=excluded.retry_base_delay_ms,
+               reasoning_effort=excluded.reasoning_effort, tls_skip_verify=excluded.tls_skip_verify",
             params![
                 config.id,
                 config.name,
@@ -347,6 +508,12 @@ impl ProviderStore {
                     .map_err(|e| ProviderError::Io(e.to_string()))?,
                 config.models_dev_provider,
                 config.model_source.map(ModelSource::key),
+                encode(serde_json::json!(config.headers)),
+                config.request_timeout_secs.map(|value| value as i64),
+                config.max_retries.map(|value| value as i64),
+                config.retry_base_delay_ms.map(|value| value as i64),
+                encode(serde_json::json!(config.reasoning_effort)),
+                config.tls_skip_verify as i64,
             ],
         )
         .map_err(|e| ProviderError::Io(e.to_string()))?;
@@ -383,18 +550,23 @@ impl ProviderStore {
             protocol,
             models: Vec::new(),
             model_source: None,
-            max_concurrency: None,
             context_windows: Default::default(),
             modalities: Default::default(),
             models_dev_provider: None,
             enabled: true,
+            headers: Default::default(),
+            request_timeout_secs: None,
+            max_retries: None,
+            retry_base_delay_ms: None,
+            reasoning_effort: Default::default(),
+            tls_skip_verify: false,
         })
     }
 
     pub fn list(&self) -> Result<Vec<ProviderConfig>, ProviderError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, max_concurrency, enabled, context_windows, modalities, models_dev_provider, model_source FROM providers ORDER BY name")
+            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, enabled, context_windows, modalities, models_dev_provider, model_source, headers, request_timeout_secs, max_retries, retry_base_delay_ms, reasoning_effort, tls_skip_verify FROM providers ORDER BY name")
             .map_err(|e| ProviderError::Io(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
@@ -402,10 +574,12 @@ impl ProviderStore {
                 let auth: String = row.get(5)?;
                 let protocol: String = row.get(6)?;
                 let models: String = row.get(7)?;
-                let max_concurrency: Option<i64> = row.get(8)?;
-                let enabled: i64 = row.get(9)?;
-                let windows: String = row.get(10)?;
-                let modalities: String = row.get(11)?;
+                let enabled: i64 = row.get(8)?;
+                let windows: String = row.get(9)?;
+                let modalities: String = row.get(10)?;
+                let headers: String = row.get(13)?;
+                let reasoning_effort: String = row.get(17)?;
+                let tls_skip_verify: i64 = row.get(18)?;
                 Ok(ProviderConfig {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -423,18 +597,30 @@ impl ProviderStore {
                         _ => ProviderProtocol::OpenAI,
                     },
                     models: serde_json::from_str(&models).unwrap_or_default(),
-                    model_source: match row.get::<_, Option<String>>(13)?.as_deref() {
+                    model_source: match row.get::<_, Option<String>>(12)?.as_deref() {
                         Some("provider") => Some(ModelSource::Provider),
                         Some("models.dev") => Some(ModelSource::ModelsDev),
                         _ => None,
                     },
-                    max_concurrency: max_concurrency
-                        .filter(|value| *value > 0)
-                        .map(|value| value as u64),
                     context_windows: serde_json::from_str(&windows).unwrap_or_default(),
                     modalities: serde_json::from_str(&modalities).unwrap_or_default(),
-                    models_dev_provider: row.get(12)?,
+                    models_dev_provider: row.get(11)?,
                     enabled: enabled != 0,
+                    headers: serde_json::from_str(&headers).unwrap_or_default(),
+                    request_timeout_secs: row
+                        .get::<_, Option<i64>>(14)?
+                        .filter(|value| *value > 0)
+                        .map(|value| value as u64),
+                    max_retries: row
+                        .get::<_, Option<i64>>(15)?
+                        .filter(|value| *value >= 0)
+                        .map(|value| value as u32),
+                    retry_base_delay_ms: row
+                        .get::<_, Option<i64>>(16)?
+                        .filter(|value| *value >= 0)
+                        .map(|value| value as u64),
+                    reasoning_effort: serde_json::from_str(&reasoning_effort).unwrap_or_default(),
+                    tls_skip_verify: tls_skip_verify != 0,
                 })
             })
             .map_err(|e| ProviderError::Io(e.to_string()))?;

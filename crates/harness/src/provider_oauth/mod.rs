@@ -400,11 +400,16 @@ impl Target {
             protocol: spec.protocol,
             models: Vec::new(),
             model_source: None,
-            max_concurrency: None,
             context_windows: Default::default(),
             modalities: Default::default(),
             models_dev_provider: None,
             enabled: true,
+            headers: Default::default(),
+            request_timeout_secs: None,
+            max_retries: None,
+            retry_base_delay_ms: None,
+            reasoning_effort: Default::default(),
+            tls_skip_verify: false,
         };
         let probe = crate::chat_model::probe_oauth(store, &provider, tokens);
         if !probe.models.is_empty() {

@@ -301,11 +301,16 @@ fn profiles_list_and_show_never_return_secret_values() {
         protocol: ProviderProtocol::OpenAI,
         models: vec!["m1".into(), "capability:image_generate".into()],
         model_source: None,
-        max_concurrency: Some(2),
         context_windows: Default::default(),
         modalities: Default::default(),
         models_dev_provider: None,
         enabled: true,
+        headers: Default::default(),
+        request_timeout_secs: None,
+        max_retries: None,
+        retry_base_delay_ms: None,
+        reasoning_effort: Default::default(),
+        tls_skip_verify: false,
     };
     controller.providers.upsert(&provider).unwrap();
     let out = parsed(state_tools::profiles_list(&controller, &json!({}), &ctx).unwrap());
@@ -331,8 +336,6 @@ fn profiles_list_and_show_never_return_secret_values() {
         .unwrap();
     assert_eq!(provider["auth"]["type"], "inline");
     assert_eq!(provider["kind"], "local");
-    // The concurrency field is reported; upsert does not persist it.
-    assert!(provider.get("max_concurrency").is_some());
     assert_eq!(provider["models"], json!(["m1"]));
     assert!(state_tools::providers_list(&json!({"all": true}), &ctx).is_err());
 }
@@ -412,11 +415,16 @@ fn provider_test_reuses_the_probe_and_never_returns_credentials() {
         protocol: ProviderProtocol::OpenAI,
         models: Vec::new(),
         model_source: None,
-        max_concurrency: None,
         context_windows: Default::default(),
         modalities: Default::default(),
         models_dev_provider: None,
         enabled: true,
+        headers: Default::default(),
+        request_timeout_secs: None,
+        max_retries: None,
+        retry_base_delay_ms: None,
+        reasoning_effort: Default::default(),
+        tls_skip_verify: false,
     };
     controller.providers.upsert(&provider).unwrap();
     let out = parsed(

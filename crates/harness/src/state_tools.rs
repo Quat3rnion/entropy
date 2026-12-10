@@ -530,7 +530,6 @@ pub fn providers_list(args: &Value, ctx: &ToolContext<'_>) -> Result<ToolResult,
                 "models": models,
                 "enabled": provider.enabled,
                 "default_model": Some(provider.model).filter(|model| !model.trim().is_empty()),
-                "max_concurrency": provider.max_concurrency,
                 "auth": auth_summary(&provider.auth),
             })
         })
