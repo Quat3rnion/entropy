@@ -43,9 +43,11 @@
   import {deliveredRole} from '../lib/steering.js';
   import ApprovalChoices from './ApprovalChoices.svelte';
   import AgentChangeReview from './AgentChangeReview.svelte';
+  import ExtensionChangeReview from './ExtensionChangeReview.svelte';
   import ApprovalDisclosure from './ApprovalDisclosure.svelte';
   import ApprovalDetails from './ApprovalDetails.svelte';
   import {approvalBody, isAgentChange} from '../lib/agentChangeReview.js';
+  import {isExtensionChange} from '../lib/extensionChangeReview.js';
   import {chatHistory} from '../lib/toolfmt.js';
   import AttachmentList from './AttachmentList.svelte';
   import {rememberRecords} from '../lib/attachrecords.js';
@@ -575,6 +577,8 @@
     {@const state = ['approved', 'denied', 'expired'].includes(p.decision) ? p.decision : d?.state}
     {@const creationSignIn = p.name === 'agent_create' && !['operator', 'admin', 'owner'].includes(ui.auth.principal?.role)}
     {@const change = isAgentChange(p.name)}
+    {@const extension = isExtensionChange(p.name)}
+    {@const exact = change || extension}
     {@const decided = ['approved', 'denied', 'expired'].includes(state)}
     {@const decisionDisabled = readOnly || creationSignIn || !p.requestId || d?.state === 'sending'}
     <div class:appr={!decided} data-chat-approval={p.requestId} data-state={state ?? (p.orphan ? 'orphan' : 'pending')}>
@@ -587,13 +591,15 @@
       {#if creationSignIn}<p class="hint">Sign in as an Operator, Admin, or Owner in Control Center → Access, then request creation again.</p>{/if}
       {#snippet actions(reviewedHash, reviewed)}
         <div class="cluster">
-          <ApprovalChoices resources={change ? [] : p.resources} options={change ? [] : p.options} disabled={decisionDisabled || (change && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash, reviewed)} />
+          <ApprovalChoices resources={exact ? [] : p.resources} options={exact ? [] : p.options} disabled={decisionDisabled || (exact && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash, reviewed)} />
           <button type="button" class="btn small danger" data-deny disabled={decisionDisabled} onclick={() => decide(p, 'deny', 'once', undefined, reviewed)}>Deny</button>
           {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
         </div>
       {/snippet}
       {#if change}
         <AgentChangeReview requestId={p.requestId} tool={p.name} {actions} />
+      {:else if extension}
+        <ExtensionChangeReview requestId={p.requestId} tool={p.name} {actions} />
       {:else}{@render actions()}{/if}
       {#if d?.state === 'failed'}<p class="note bad slim" role="alert" data-decision-error>The decision was not recorded: {d.error}</p>{/if}
       {#if p.orphan}<p class="note warn slim" role="status" data-orphan>The answer finished while this call waited, so the run continued without it. A decision now updates the approval request only.</p>{/if}

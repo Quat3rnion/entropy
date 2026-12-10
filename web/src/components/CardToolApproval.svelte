@@ -2,8 +2,10 @@
   import {post} from '../lib/api.js';
   import {approvalPath} from '../lib/chatstream.js';
   import {approvalBody, isAgentChange} from '../lib/agentChangeReview.js';
+  import {isExtensionChange} from '../lib/extensionChangeReview.js';
   import {need, submit, ui} from '../lib/store.svelte.js';
   import AgentChangeReview from './AgentChangeReview.svelte';
+  import ExtensionChangeReview from './ExtensionChangeReview.svelte';
   import ApprovalChoices from './ApprovalChoices.svelte';
   import ApprovalDetails from './ApprovalDetails.svelte';
   import ApprovalDisclosure from './ApprovalDisclosure.svelte';
@@ -20,6 +22,8 @@
     }
   });
   const change = $derived(isAgentChange(part.name));
+  const extension = $derived(isExtensionChange(part.name));
+  const exact = $derived(change || extension);
   const creation = $derived(part.name === 'agent_create');
   const state = $derived(['approved', 'denied', 'expired'].includes(part.decision) ? part.decision : local?.state);
   const disabled = $derived(readOnly || !part.requestId || sending || !!need('POST', '/permissions/approvals/id/approve')
@@ -48,11 +52,12 @@
     {:else}
       {#snippet actions(hash, reviewed)}
         <div class="cluster">
-          <ApprovalChoices resources={change ? [] : part.resources} options={change ? [] : part.options} disabled={disabled || (change && !hash)} onapprove={remember => decide('approve', remember, hash, reviewed)} />
+          <ApprovalChoices resources={exact ? [] : part.resources} options={exact ? [] : part.options} disabled={disabled || (exact && !hash)} onapprove={remember => decide('approve', remember, hash, reviewed)} />
           <button type="button" class="btn small danger" {disabled} onclick={() => decide('deny', undefined, undefined, reviewed)}>Deny</button>
         </div>
       {/snippet}
       {#if change}<AgentChangeReview requestId={part.requestId} tool={part.name} {actions} />
+      {:else if extension}<ExtensionChangeReview requestId={part.requestId} tool={part.name} {actions} />
       {:else}{@render actions()}{/if}
       {#if error}<p class="note bad slim" role="alert">{error}</p>{/if}
     {/if}

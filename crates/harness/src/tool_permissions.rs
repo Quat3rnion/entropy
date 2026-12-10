@@ -1822,4 +1822,76 @@ mod platform_tests {
         )
         .is_ok());
     }
+
+    /// The crash window between an operator approval and the commit: the request
+    /// store is the only durable record, so a restart must revoke an
+    /// approved-but-unconsumed exact extension approval instead of letting the
+    /// next run redeem it. The agent family shares this cleanup; this is the
+    /// extension-family proof that the cleanup covers it.
+    #[test]
+    fn reopening_the_store_revokes_an_unconsumed_extension_approval() {
+        let path =
+            crate::types::scratch_root().join(format!("ext-restart-{}.db", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(crate::types::scratch_root()).unwrap();
+        // The exact preview the validator accepts for skill_create.
+        let proposal = serde_json::json!({
+            "kind": "skill_add", "name": "summaries", "scope": "project", "project_id": "p",
+            "before_revision": "0".repeat(64), "source": {"kind": "created"},
+            "content_digest": "a".repeat(64), "before": null,
+            "after": {"kind": "skill", "name": "summaries", "config": {"instructions": "Review the diff.", "files": {}}}
+        });
+        let hash = crate::types::revision_of(proposal.to_string().as_bytes());
+        let scope = ApprovalScope {
+            project: Some("p"),
+            session: Some("s"),
+            profile: None,
+            card: None,
+            caller: "chat",
+        };
+        let id;
+        {
+            let store = PermissionStore::open(&path).unwrap();
+            let request = store
+                .request_with_proposal(
+                    "orchestrator",
+                    "skill_create",
+                    &hash,
+                    &scope,
+                    &[],
+                    &proposal,
+                )
+                .unwrap();
+            id = request.id.clone();
+            // The operator approves; the row is approved but unconsumed when the
+            // controller crashes before the run claims the decision.
+            store
+                .resolve_external(&id, true, Remember::Once, Some(Role::Operator), Some(&hash))
+                .unwrap();
+        }
+        let store = PermissionStore::open(&path).unwrap();
+        assert!(
+            store.pending(None).unwrap().is_empty(),
+            "a restart revokes the approved-but-unconsumed approval"
+        );
+        assert!(
+            matches!(
+                store.take_decision(&id, Instant::now(), || false).unwrap(),
+                Some(ApprovalDecision::Denied)
+            ),
+            "the revoked approval can never be redeemed"
+        );
+        // A fresh proposal still works: the restart did not brick the store.
+        let fresh = store
+            .request_with_proposal(
+                "orchestrator",
+                "skill_create",
+                &hash,
+                &scope,
+                &[],
+                &proposal,
+            )
+            .unwrap();
+        assert_eq!(fresh.state, ApprovalState::Pending);
+        std::fs::remove_file(&path).ok();
+    }
 }

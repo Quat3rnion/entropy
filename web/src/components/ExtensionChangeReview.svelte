@@ -67,7 +67,7 @@
   {:else}
     <p class="note warn slim">Approval is unavailable. The controller did not provide a complete extension proposal and review hash.</p>
   {/if}
-  {#key review?.hash}{@render actions(review?.hash)}{/key}
+  {#key review?.hash}{@render actions(review?.hash, review)}{/key}
 {/snippet}
 
 {#if !operator}

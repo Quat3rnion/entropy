@@ -2,12 +2,17 @@
   import {redactText} from '../lib/format.js';
   import {summaryText, toolSummary} from '../lib/toolfmt.js';
   import {isAgentChange} from '../lib/agentChangeReview.js';
+  import {isExtensionChange} from '../lib/extensionChangeReview.js';
 
   let {name, args, state: decision, remembered = false, cardTitle, children} = $props();
   let open = $state(false);
+  // Exact-approval tools keep a fixed honest line: the streamed arguments are
+  // display-only, and the reviewed proposal is what the details show.
   const summary = $derived(isAgentChange(name)
     ? (name === 'agent_edit' ? 'Edit agent definition or policy' : 'Delete agent definition')
-    : redactText(summaryText(toolSummary(name, args, {cardTitle}))));
+    : isExtensionChange(name)
+      ? 'Propose an extension change'
+      : redactText(summaryText(toolSummary(name, args, {cardTitle}))));
 </script>
 
 <details class="approval-line" data-approval-disclosure bind:open>

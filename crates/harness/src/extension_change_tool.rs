@@ -1280,4 +1280,286 @@ mod tests {
         assert!(approval_role(ADD, Some(&local)).is_err());
         assert!(approval_role(REMOVE, Some(&remove)).is_err());
     }
+
+    /// The crash and restart guarantees of the call-site receipt: a reservation
+    /// made before a commit survives a controller restart, blocks a retry at the
+    /// same call slot instead of replaying it, and a committed effect keeps its
+    /// recorded outcome. The runs are recorded orchestrator chat contexts, the
+    /// same shape the dispatcher passes to [`prepare`] and [`execute`].
+    mod replay {
+        use super::*;
+        use crate::effect::{effect_key, EffectStatus};
+        use crate::extension_catalog::{ExtensionKind, ExtensionStatus};
+        use crate::platform::PlatformCapabilities;
+        use crate::run_context::{RunContext, RunIdentity};
+        use crate::tool_permissions::PermissionStore;
+
+        const CALL_SITE: &str = "extension-skill:attempt-restart::1:0";
+        const MCP_SITE: &str = "extension-mcp:attempt-restart::1:0";
+
+        fn skill_md(name: &str) -> String {
+            format!(
+                "---\nname: {name}\ndescription: Guidelines for {name}\n---\nReview the diff.\n"
+            )
+        }
+
+        fn create_args() -> Value {
+            json!({"name": "summaries", "scope": "project", "content": skill_md("summaries")})
+        }
+
+        fn mcp_args() -> Value {
+            json!({
+                "name": "docs", "scope": "project",
+                "registration": {"kind": "http", "url": "https://docs.example.invalid/mcp"}
+            })
+        }
+
+        /// One controller lifetime over a persistent state directory, with the
+        /// recorded chat context the real dispatcher builds for an orchestrator
+        /// session. Dropping the lifetime is the crash; [`Lifetime::restart`]
+        /// reopens the same directory.
+        struct Lifetime {
+            controller: Controller,
+            dir: std::path::PathBuf,
+            project: String,
+            session: String,
+            store: PermissionStore,
+        }
+
+        impl Lifetime {
+            fn open(label: &str) -> Self {
+                let dir = Controller::scratch(label);
+                let controller = Controller::open_fixture(&dir, 1).unwrap();
+                let project = controller.board.create_project("Restart").unwrap().id;
+                let session = controller
+                    .sessions
+                    .create("orchestrator", &project, "Crash replay")
+                    .unwrap()
+                    .id;
+                Self {
+                    controller,
+                    dir,
+                    project,
+                    session,
+                    store: PermissionStore::open_in_memory().unwrap(),
+                }
+            }
+            /// The crash and the restart: the state directory survives, the
+            /// controller process does not.
+            fn restart(self) -> Self {
+                drop(self.controller);
+                let controller = Controller::open_fixture(&self.dir, 1).unwrap();
+                Self { controller, ..self }
+            }
+            fn run(&self) -> RunContext<'_> {
+                RunContext::chat(
+                    RunIdentity::new(
+                        PlatformCapabilities::linux_for_test(),
+                        &self.project,
+                        "orchestrator",
+                        Some(&self.session),
+                        "chat",
+                    ),
+                    Some(&self.store),
+                    false,
+                    &[],
+                    &[],
+                )
+            }
+            fn interaction(&self) -> InteractionContext<'_> {
+                InteractionContext {
+                    controller: &self.controller,
+                    card_id: None,
+                    session_id: Some(&self.session),
+                }
+            }
+            fn prepare(&self, tool: &str, args: &Value) -> Proposal {
+                prepare(tool, args, &self.run(), Some(self.interaction()), None).unwrap()
+            }
+            fn execute(
+                &self,
+                proposal: &Proposal,
+                call_site: &str,
+            ) -> Result<ToolResult, ToolError> {
+                execute(
+                    &self.run(),
+                    self.interaction(),
+                    None,
+                    proposal,
+                    call_site,
+                    true,
+                )
+            }
+            fn staged(&self, kind: ExtensionKind) -> usize {
+                self.controller
+                    .extensions
+                    .list(Some(&self.project), Some(kind))
+                    .unwrap()
+                    .len()
+            }
+        }
+
+        /// The clean path: an approved change commits once, the tool result
+        /// reports the inert staging, and the receipt records the outcome, so
+        /// the result is never lost on the way out.
+        #[test]
+        fn an_approved_extension_change_commits_once_and_records_its_receipt() {
+            let life = Lifetime::open("extension-clean-receipt");
+            let proposal = life.prepare(CREATE, &create_args());
+            let key = effect_key(&[
+                "extension.skill.change",
+                &life.project,
+                &life.session,
+                CALL_SITE,
+            ]);
+            let result = life.execute(&proposal, CALL_SITE).unwrap();
+            assert!(result.output.contains("staged only"), "{}", result.output);
+            let record = life
+                .controller
+                .effects
+                .get(&key)
+                .unwrap()
+                .expect("the receipt");
+            assert_eq!(record.status, EffectStatus::Completed);
+            assert_eq!(record.result_ref.as_deref(), Some("summaries"));
+            assert_eq!(life.staged(ExtensionKind::Skill), 1);
+        }
+
+        /// A crash between the claim and the commit: after a restart the unknown
+        /// effect is still pending — surfaced, never auto-replayed or auto-closed
+        /// — and a retry at the same call slot fails closed instead of staging.
+        #[test]
+        fn a_crashed_skill_claim_surfaces_instead_of_replaying_after_a_restart() {
+            let mut life = Lifetime::open("extension-crash-claim");
+            let key = {
+                let proposal = life.prepare(CREATE, &create_args());
+                let key = effect_key(&[
+                    "extension.skill.change",
+                    &life.project,
+                    &life.session,
+                    CALL_SITE,
+                ]);
+                // The run claims its call slot, then crashes before committing.
+                life.controller
+                    .effects
+                    .begin(&key, &format!("{CALL_SITE}:crashed"))
+                    .unwrap();
+                drop(proposal);
+                key
+            };
+            life = life.restart();
+            let pending = life.controller.effects.get(&key).unwrap();
+            assert!(pending.is_some(), "the crashed claim survived the restart");
+            assert_eq!(pending.unwrap().status, EffectStatus::Pending);
+            assert_eq!(
+                life.staged(ExtensionKind::Skill),
+                0,
+                "nothing committed before the crash"
+            );
+            // A resumed run may prepare a fresh proposal for the still-free
+            // target, but the claimed call slot refuses to run again.
+            let proposal = life.prepare(CREATE, &create_args());
+            let error = life.execute(&proposal, CALL_SITE).unwrap_err();
+            assert!(error.to_string().contains("was not replayed"), "{error}");
+            assert_eq!(
+                life.staged(ExtensionKind::Skill),
+                0,
+                "the claimed slot never re-stages"
+            );
+        }
+
+        /// A crash between the commit and the receipt: after a restart the
+        /// recorded outcome (the staged inert record) survives, the receipt stays
+        /// an honest unknown effect, and a retry at the same call slot surfaces
+        /// instead of re-staging.
+        #[test]
+        fn a_restart_after_a_committed_change_keeps_the_recorded_outcome() {
+            let mut life = Lifetime::open("extension-crash-commit");
+            let proposal = life.prepare(CREATE, &create_args());
+            let key = effect_key(&[
+                "extension.skill.change",
+                &life.project,
+                &life.session,
+                CALL_SITE,
+            ]);
+            // The run claims its call slot and commits, then crashes before the
+            // receipt is saved.
+            life.controller
+                .effects
+                .begin(&key, &format!("{CALL_SITE}:crashed"))
+                .unwrap();
+            let PreparedExtensionChange::Skill(change) = &proposal.change else {
+                panic!("a skill proposal stages a skill change")
+            };
+            life.controller.execute_skill_change(change, true).unwrap();
+            life = life.restart();
+            // The recorded outcome survived: one staged record, still inert.
+            assert_eq!(life.staged(ExtensionKind::Skill), 1);
+            let records = life
+                .controller
+                .extensions
+                .list(Some(&life.project), Some(ExtensionKind::Skill))
+                .unwrap();
+            assert_eq!(records[0].status, ExtensionStatus::Available);
+            assert!(!records[0].trusted);
+            // The receipt is still an unknown effect: pending, not auto-closed.
+            let pending = life
+                .controller
+                .effects
+                .get(&key)
+                .unwrap()
+                .expect("the receipt");
+            assert_eq!(pending.status, EffectStatus::Pending);
+            // A retry at the same call slot surfaces instead of re-staging.
+            let error = life.execute(&proposal, CALL_SITE).unwrap_err();
+            assert!(error.to_string().contains("was not replayed"), "{error}");
+            assert_eq!(
+                life.staged(ExtensionKind::Skill),
+                1,
+                "the retry never re-stages"
+            );
+        }
+
+        /// The MCP domain keeps its own effect-key family: a crashed MCP claim
+        /// also surfaces after a restart and stages nothing.
+        #[test]
+        fn a_crashed_mcp_claim_surfaces_after_a_restart() {
+            let mut life = Lifetime::open("extension-crash-mcp");
+            let key = {
+                let proposal = life.prepare(MCP_ADD, &mcp_args());
+                let key = effect_key(&[
+                    "extension.mcp.change",
+                    &life.project,
+                    &life.session,
+                    MCP_SITE,
+                ]);
+                life.controller
+                    .effects
+                    .begin(&key, &format!("{MCP_SITE}:crashed"))
+                    .unwrap();
+                drop(proposal);
+                key
+            };
+            life = life.restart();
+            let pending = life.controller.effects.get(&key).unwrap();
+            assert!(
+                pending.is_some(),
+                "the crashed MCP claim survived the restart"
+            );
+            assert_eq!(pending.unwrap().status, EffectStatus::Pending);
+            assert_eq!(
+                life.staged(ExtensionKind::Mcp),
+                0,
+                "nothing committed before the crash"
+            );
+            let proposal = life.prepare(MCP_ADD, &mcp_args());
+            let error = life.execute(&proposal, MCP_SITE).unwrap_err();
+            assert!(error.to_string().contains("was not replayed"), "{error}");
+            assert_eq!(
+                life.staged(ExtensionKind::Mcp),
+                0,
+                "the claimed MCP slot never re-stages"
+            );
+        }
+    }
 }
