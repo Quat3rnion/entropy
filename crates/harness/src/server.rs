@@ -1297,6 +1297,49 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            GetMcpIdSecret => {
+                let id = &parts[2];
+                match self.controller.mcp_secret_status(id) {
+                    Ok(status) => ok(json!(status)),
+                    Err(err) => bad(&err),
+                }
+            }
+            PutMcpIdSecret => {
+                let id = &parts[2];
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.mcp_secret_set(
+                    id,
+                    payload["header"].as_str().unwrap_or(""),
+                    payload["value"].as_str().unwrap_or(""),
+                ) {
+                    Ok(status) => ok(json!(status)),
+                    Err(err) => bad(&err),
+                }
+            }
+            PostMcpIdSecretRotate => {
+                let id = &parts[2];
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self
+                    .controller
+                    .mcp_secret_rotate(id, payload["value"].as_str().unwrap_or(""))
+                {
+                    Ok(status) => ok(json!(status)),
+                    Err(err) => bad(&err),
+                }
+            }
+            DeleteMcpIdSecret => {
+                let id = &parts[2];
+                match self.controller.mcp_secret_remove(id) {
+                    Ok(status) => ok(json!(status)),
+                    Err(err) => bad(&err),
+                }
+            }
             GetRegistryStats => match self.controller.registry.stats() {
                 Ok(stats) => ok(json!(stats)),
                 Err(err) => bad(&err),

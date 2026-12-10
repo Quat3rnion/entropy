@@ -311,6 +311,7 @@ fn stdio_mcp_requires_trust_then_connects_and_agents_call_only_read_only_tools()
         services: ToolServices {
             extensions: Some(controller.extensions.clone()),
             project: Some("demo".to_string()),
+            secrets: Some(controller.secrets.clone()),
             ..ToolServices::default()
         },
         board: None,
@@ -385,13 +386,15 @@ fn http_mcp_transport_negotiates_and_lists_tools() {
             );
         }
     });
-    let probe = mcp_runtime::probe(&json!({"url": url, "env_names": []}));
+    let probe = mcp_runtime::probe(&json!({"url": url, "env_names": []}), None);
     assert!(probe.ok, "{:?}", probe.error);
     assert_eq!(probe.server_name.as_deref(), Some("remote-fake"));
     assert_eq!(probe.tools[0]["name"], "ping");
 
-    let missing =
-        mcp_runtime::probe(&json!({"command": "definitely-not-a-real-binary", "args": []}));
+    let missing = mcp_runtime::probe(
+        &json!({"command": "definitely-not-a-real-binary", "args": []}),
+        None,
+    );
     assert!(!missing.ok && missing.error.is_some());
 }
 

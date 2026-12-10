@@ -34,6 +34,7 @@ fn context(controller: &Controller) -> ToolContext<'_> {
         services: ToolServices {
             extensions: Some(controller.extensions.clone()),
             agent: Some("m76-agent".into()),
+            secrets: Some(controller.secrets.clone()),
             ..Default::default()
         },
         board: Some(controller.board.clone()),

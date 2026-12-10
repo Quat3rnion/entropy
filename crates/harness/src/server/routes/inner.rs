@@ -502,6 +502,18 @@ operations! {
     PutMcpIdAccess {
         ("PUT", "/api/mcp/{id}/access", Admin),
     }
+    GetMcpIdSecret {
+        ("GET", "/api/mcp/{id}/secret", Viewer, NoBody, "200", "McpSecretStatus"),
+    }
+    PutMcpIdSecret {
+        ("PUT", "/api/mcp/{id}/secret", Admin, Json("McpSecretPut"), "200", "McpSecretStatus"; max_body_bytes [crate::mcp_secrets::MAX_MCP_SECRET_BODY_BYTES]),
+    }
+    PostMcpIdSecretRotate {
+        ("POST", "/api/mcp/{id}/secret/rotate", Admin, Json("McpSecretRotate"), "200", "McpSecretStatus"; max_body_bytes [crate::mcp_secrets::MAX_MCP_SECRET_BODY_BYTES]),
+    }
+    DeleteMcpIdSecret {
+        ("DELETE", "/api/mcp/{id}/secret", Admin, NoBody, "200", "McpSecretStatus"),
+    }
 
     // registry
     GetRegistryStats {

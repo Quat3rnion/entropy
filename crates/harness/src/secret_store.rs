@@ -11,6 +11,7 @@ use aes_gcm::aead::{Aead, Generate, Nonce, Tag};
 use aes_gcm::{Aes256Gcm, Key, KeyInit};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -24,6 +25,20 @@ pub struct EncryptedSecret {
     pub algorithm: String,
     pub nonce: String,
     pub ciphertext: String,
+}
+
+/// One stored MCP credential binding row. The secret stays encrypted until
+/// the delivery path decrypts it explicitly; status views never read it.
+#[derive(Clone, Debug)]
+pub struct McpBindingRow {
+    pub server_id: String,
+    pub scope: String,
+    pub endpoint: String,
+    pub header: String,
+    pub encrypted: EncryptedSecret,
+    pub state: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 pub struct SecretStore {
@@ -50,10 +65,22 @@ impl SecretStore {
 
     fn named_connection(&self) -> Result<rusqlite::Connection, String> {
         let conn = rusqlite::Connection::open(&self.named).map_err(|e| e.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS secrets (
                 project TEXT NOT NULL, name TEXT NOT NULL, encrypted TEXT NOT NULL,
                 PRIMARY KEY(project, name)
+            );
+            CREATE TABLE IF NOT EXISTS mcp_bindings (
+                server_id TEXT PRIMARY KEY NOT NULL,
+                scope TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                header TEXT NOT NULL,
+                encrypted TEXT NOT NULL,
+                state TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );",
         )
         .map_err(|e| e.to_string())?;
@@ -111,11 +138,28 @@ impl SecretStore {
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
-        rows.map(|row| {
-            let encrypted = row.map_err(|e| e.to_string())?;
-            self.decrypt(&serde_json::from_str(&encrypted).map_err(|e| e.to_string())?)
-        })
-        .collect()
+        let mut values = rows
+            .map(|row| {
+                let encrypted = row.map_err(|e| e.to_string())?;
+                self.decrypt(&serde_json::from_str(&encrypted).map_err(|e| e.to_string())?)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        // Active MCP credential bindings redact like named secrets; removed
+        // tombstones deliver nothing and stay out of the snapshot.
+        let mut stmt = db
+            .prepare("SELECT encrypted FROM mcp_bindings WHERE state='active'")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let bound = rows
+            .map(|row| {
+                let encrypted = row.map_err(|e| e.to_string())?;
+                self.decrypt(&serde_json::from_str(&encrypted).map_err(|e| e.to_string())?)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        values.extend(bound);
+        Ok(values)
     }
 
     /// Inspect known project credentials without exposing them to inference.
@@ -180,6 +224,100 @@ impl SecretStore {
             .map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<_>>()
             .map_err(|e| e.to_string())
+    }
+
+    /// Read one stored MCP binding row without decrypting its secret.
+    pub(crate) fn mcp_binding(&self, server_id: &str) -> Result<Option<McpBindingRow>, String> {
+        let db = self.named_connection()?;
+        let found = db
+            .query_row(
+                "SELECT server_id, scope, endpoint, header, encrypted, state, created_at, \
+                 updated_at
+                 FROM mcp_bindings WHERE server_id=?1",
+                [server_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((server_id, scope, endpoint, header, encrypted, state, created_at, updated_at)) =
+            found
+        else {
+            return Ok(None);
+        };
+        let encrypted: EncryptedSecret =
+            serde_json::from_str(&encrypted).map_err(|e| e.to_string())?;
+        Ok(Some(McpBindingRow {
+            server_id,
+            scope,
+            endpoint,
+            header,
+            encrypted,
+            state,
+            created_at,
+            updated_at,
+        }))
+    }
+
+    /// Write the binding row for one MCP server and encrypt the value with
+    /// the same rules as named secrets. This is the only write path: set and
+    /// rotate share it, so a rotation can never change the trust identity.
+    pub(crate) fn mcp_binding_write(
+        &self,
+        server_id: &str,
+        scope: &str,
+        endpoint: &str,
+        header: &str,
+        state: &str,
+        value: &str,
+        created_at: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        if value.is_empty() || value.contains('\0') || value.len() > MAX_NAMED_SECRET_BYTES {
+            return Err("secret must be nonempty, at most 32768 bytes, and contain no NUL".into());
+        }
+        let encrypted = serde_json::to_string(&self.encrypt(value)?).map_err(|e| e.to_string())?;
+        self.named_connection()?
+            .execute(
+                "INSERT INTO mcp_bindings
+                    (server_id, scope, endpoint, header, encrypted, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(server_id) DO UPDATE SET scope=excluded.scope,
+                    endpoint=excluded.endpoint, header=excluded.header,
+                    encrypted=excluded.encrypted, state=excluded.state,
+                    created_at=excluded.created_at, updated_at=excluded.updated_at",
+                rusqlite::params![
+                    server_id, scope, endpoint, header, encrypted, state, created_at, updated_at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Mark a binding row with a new state (a removal leaves a tombstone).
+    pub(crate) fn mcp_binding_set_state(
+        &self,
+        server_id: &str,
+        state: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        self.named_connection()?
+            .execute(
+                "UPDATE mcp_bindings SET state=?2, updated_at=?3 WHERE server_id=?1",
+                rusqlite::params![server_id, state, updated_at],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn encrypt(&self, plaintext: &str) -> Result<EncryptedSecret, String> {

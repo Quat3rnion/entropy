@@ -2269,6 +2269,8 @@ impl Controller {
 
     /// Connect to a trusted MCP server, negotiate, list tools and cache them.
     /// An untrusted server is refused before any process or request starts.
+    /// A stored credential binding is delivered to the exact approved endpoint;
+    /// a binding that no longer matches fails closed instead of connecting.
     pub fn mcp_connect(&self, id: &str) -> Result<crate::mcp_runtime::McpProbe, String> {
         let record = self.mcp_record(id)?;
         if !record.trusted || record.installed_at.is_none() {
@@ -2277,7 +2279,9 @@ impl Controller {
                     .to_string(),
             );
         }
-        let probe = crate::mcp_runtime::probe(&record.config);
+        let credential =
+            crate::mcp_secrets::resolve_delivery(&self.secrets, &record)?.into_credential();
+        let probe = crate::mcp_runtime::probe(&record.config, credential.as_ref());
         if probe.ok {
             let mut config = record.config.clone();
             config["tools"] = serde_json::json!(probe.tools);
@@ -2314,6 +2318,50 @@ impl Controller {
         }
         config["access"][tool] = serde_json::json!(access);
         self.extensions.set_config(id, config)
+    }
+
+    /// Presence and identity of the stored credential binding for one MCP
+    /// server. Never reads the secret back.
+    pub fn mcp_secret_status(
+        &self,
+        id: &str,
+    ) -> Result<crate::mcp_secrets::McpBindingStatus, String> {
+        let record = self.mcp_record(id)?;
+        crate::mcp_secrets::binding_status(&self.secrets, &record)
+    }
+
+    /// Store an encrypted credential binding for a trusted MCP server. No
+    /// connection and no HTTP happen here; the binding is delivered only by
+    /// a later call or connect to the exact approved endpoint.
+    pub fn mcp_secret_set(
+        &self,
+        id: &str,
+        header: &str,
+        value: &str,
+    ) -> Result<crate::mcp_secrets::McpBindingStatus, String> {
+        let record = self.mcp_record(id)?;
+        crate::mcp_secrets::set_binding(&self.secrets, &record, header, value)
+    }
+
+    /// Replace the stored value of an active binding. The trust identity is
+    /// immutable; a retargeted record keeps its old binding out of service.
+    pub fn mcp_secret_rotate(
+        &self,
+        id: &str,
+        value: &str,
+    ) -> Result<crate::mcp_secrets::McpBindingStatus, String> {
+        let record = self.mcp_record(id)?;
+        crate::mcp_secrets::rotate_binding(&self.secrets, &record, value)
+    }
+
+    /// Remove a binding as a tombstone: delivery and host-environment fallback
+    /// both stop until a new binding is set.
+    pub fn mcp_secret_remove(
+        &self,
+        id: &str,
+    ) -> Result<crate::mcp_secrets::McpBindingStatus, String> {
+        let record = self.mcp_record(id)?;
+        crate::mcp_secrets::remove_binding(&self.secrets, &record)
     }
 
     /// Enabled, trusted skills visible to a project, project scope last so a

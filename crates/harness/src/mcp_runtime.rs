@@ -3,8 +3,13 @@
 //! Two transports implement `plugins::McpTransport`: a child process speaking
 //! newline-delimited JSON-RPC on stdio, and Streamable HTTP. The controller
 //! only connects for a server an operator has trusted, and only calls tools an
-//! operator classified as read-only. Environment values are read from the
-//! controller's own environment by declared name; they are never stored.
+//! operator classified as read-only. Without a stored credential binding,
+//! environment values are read from the controller's own environment by
+//! declared name; they are never stored. A managed binding (see
+//! `crate::mcp_secrets`) replaces that path for HTTP servers: the stored
+//! secret is delivered as its declared header to the exact approved endpoint,
+//! without redirects and without host-environment fallback. Stdio delivery is
+//! unchanged.
 
 use crate::plugins::McpTransport;
 use serde::{Deserialize, Serialize};
@@ -85,6 +90,16 @@ struct HttpTransport {
     client: reqwest::blocking::Client,
 }
 
+/// A controller-approved credential for one trusted MCP server: the exact
+/// header and value delivered to the exact approved endpoint. Managed
+/// delivery never follows redirects and never falls back to host
+/// environment values.
+#[derive(Clone, Debug)]
+pub struct McpCredential {
+    pub header: String,
+    pub value: String,
+}
+
 impl McpTransport for HttpTransport {
     fn exchange(&mut self, message: Value) -> Result<Option<Value>, String> {
         let wanted = message.get("id").cloned();
@@ -142,28 +157,38 @@ impl McpTransport for HttpTransport {
 fn open_transport(
     config: &Value,
     worker: Option<(&crate::sandbox::Sandbox, &std::path::Path)>,
+    credential: Option<&McpCredential>,
 ) -> Result<(Box<dyn McpTransport>, Option<String>), String> {
     if let Some(url) = config["url"].as_str().filter(|value| !value.is_empty()) {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err("MCP url must start with http:// or https://".to_string());
         }
-        let mut headers = Vec::new();
-        for name in config["env_names"].as_array().cloned().unwrap_or_default() {
-            if let Some(name) = name.as_str() {
-                if let Ok(value) = std::env::var(name) {
-                    headers.push((header_for(name), value));
-                }
+        let mut builder = reqwest::blocking::Client::builder().timeout(TIMEOUT);
+        let headers = match credential {
+            // Managed delivery: exactly the approved header, no redirect,
+            // and no host-environment value for any declared name.
+            Some(cred) => {
+                builder = builder.redirect(reqwest::redirect::Policy::none());
+                vec![(cred.header.clone(), cred.value.clone())]
             }
-        }
+            None => {
+                let mut headers = Vec::new();
+                for name in config["env_names"].as_array().cloned().unwrap_or_default() {
+                    if let Some(name) = name.as_str() {
+                        if let Ok(value) = std::env::var(name) {
+                            headers.push((header_for(name), value));
+                        }
+                    }
+                }
+                headers
+            }
+        };
         return Ok((
             Box::new(HttpTransport {
                 url: url.to_string(),
                 headers,
                 session: None,
-                client: reqwest::blocking::Client::builder()
-                    .timeout(TIMEOUT)
-                    .build()
-                    .map_err(|e| e.to_string())?,
+                client: builder.build().map_err(|e| e.to_string())?,
             }),
             None,
         ));
@@ -296,8 +321,8 @@ fn list_tools(transport: &mut dyn McpTransport) -> Result<Vec<Value>, String> {
 }
 
 /// Connect, negotiate and list tools. Never calls a tool.
-pub fn probe(config: &Value) -> McpProbe {
-    let mut transport = match open_transport(config, None) {
+pub fn probe(config: &Value, credential: Option<&McpCredential>) -> McpProbe {
+    let mut transport = match open_transport(config, None, credential) {
         Ok((transport, _)) => transport,
         Err(err) => return McpProbe::failure(err),
     };
@@ -319,8 +344,13 @@ pub fn probe(config: &Value) -> McpProbe {
 
 /// Call one tool. The caller must already have checked trust and that an
 /// operator classified the tool as read-only.
-pub fn call_tool(config: &Value, tool: &str, arguments: &Value) -> Result<Value, String> {
-    call_tool_in(config, tool, arguments, None).map(|(result, _)| result)
+pub fn call_tool(
+    config: &Value,
+    tool: &str,
+    arguments: &Value,
+    credential: Option<&McpCredential>,
+) -> Result<Value, String> {
+    call_tool_in(config, tool, arguments, None, credential).map(|(result, _)| result)
 }
 
 pub(crate) fn call_tool_in(
@@ -328,11 +358,12 @@ pub(crate) fn call_tool_in(
     tool: &str,
     arguments: &Value,
     worker: Option<(&crate::sandbox::Sandbox, &std::path::Path)>,
+    credential: Option<&McpCredential>,
 ) -> Result<(Value, Option<String>), String> {
     if !arguments.is_object() {
         return Err("tool arguments must be an object".to_string());
     }
-    let (mut transport, notice) = open_transport(config, worker)?;
+    let (mut transport, notice) = open_transport(config, worker, credential)?;
     let result = handshake(transport.as_mut()).and_then(|_| {
         rpc(
             transport.as_mut(),

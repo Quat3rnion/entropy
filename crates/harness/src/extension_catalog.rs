@@ -42,7 +42,7 @@ pub enum ExtensionScope {
 }
 
 impl ExtensionScope {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         match self {
             Self::User => "user".into(),
             Self::Project(id) => format!("project:{id}"),

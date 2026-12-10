@@ -2847,11 +2847,23 @@ fn call_mcp(args: &Value, ctx: &ToolContext, sandbox: &Sandbox) -> Result<ToolRe
                 )));
             }
             let arguments = args.get("arguments").cloned().unwrap_or(json!({}));
+            // A stored credential binding replaces host-environment delivery
+            // and fails closed when it no longer matches the record. Without
+            // the secret store the binding cannot be verified: never guess.
+            let secrets = ctx.services.secrets.as_ref().ok_or_else(|| {
+                ToolError::Workspace(
+                    "no secret store; MCP credential bindings cannot be verified".to_string(),
+                )
+            })?;
+            let credential = crate::mcp_secrets::resolve_delivery(secrets, record)
+                .map_err(ToolError::Workspace)?
+                .into_credential();
             let (mut result, notice) = crate::mcp_runtime::call_tool_in(
                 &record.config,
                 tool,
                 &arguments,
                 Some((sandbox, &ctx.root)),
+                credential.as_ref(),
             )
             .map_err(ToolError::Workspace)?;
             prepare_mcp_images(&mut result, ctx.services.attachment_scope.as_ref())?;
