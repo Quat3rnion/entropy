@@ -59,6 +59,17 @@ per-agent and per-project rules and directory mounts. A run that carries a
 policy it cannot enforce is refused; it never runs unconfined.
 _Avoid_: sandbox mode (that setting chooses the isolation mechanism)
 
+**Eligible host roots**:
+The list of host directories that the owner sets for the managed workspace
+mode. A host grant can only mount a directory under one of these roots.
+Only an admin can change the list.
+
+**Host grant**:
+A per-agent managed workspace rule that mounts one host directory into a
+sandboxed worker command. A grant is read-only by default; a live write to
+the host needs an explicit opt-in and never happens in plan mode. Mounted
+content is never part of the Git patch.
+
 **Workstation**:
 The persistent, isolated computer an agent sees: its own root filesystem layer, its home, and its terminals. There is one workstation per agent per project, and it lasts across sessions and card runs.
 _Avoid_: container, VM, box, sandbox (the sandbox is how the controller confines a command, not what the agent sees)

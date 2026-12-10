@@ -135,6 +135,36 @@ fn workspace_setting_round_trips_and_validates() {
     // A full replacement that omits the setting also restores legacy behaviour.
     let replaced = put(&api, &project, json!({"sandbox": {"mode": "off"}}));
     assert!(replaced["sandbox"].get("workspace").is_none());
+    // Workspace rules are validated where they are stored: an invalid glob
+    // or a relative grant path is rejected instead of stored.
+    assert_eq!(
+        patch_status(
+            &api,
+            &project,
+            json!({"sandbox": {"workspace_rules": {"read": ["src**x"]}}})
+        ),
+        400
+    );
+    assert_eq!(
+        patch_status(
+            &api,
+            &project,
+            json!({"sandbox": {"workspace_rules": {"agents": {"scout": {"grants": [
+                {"source": "data", "target": "/mnt/data", "write": false}
+            ]}}}}})
+        ),
+        400
+    );
+    let stored = patch(
+        &api,
+        &project,
+        json!({"sandbox": {"workspace": "managed", "workspace_rules": {"read": ["src/**"], "write": ["src/kept.rs"]}}}),
+    );
+    assert_eq!(stored["sandbox"]["workspace_rules"]["read"][0], "src/**");
+    assert_eq!(
+        stored["sandbox"]["workspace_rules"]["write"][0],
+        "src/kept.rs"
+    );
 }
 
 /// Folder refuses a configured run on a surface that cannot enforce it,
@@ -157,16 +187,6 @@ fn folder_refuses_a_worker_surface_that_cannot_enforce_it() {
     let err = shell(&ctx, "echo command-ran").unwrap_err();
     assert!(
         err.contains("folder workspace policy requires worker sandbox enforcement"),
-        "{err}"
-    );
-
-    // Managed is not enforced yet: every managed run is refused.
-    let managed_repo = DisposableRepo::new("workspace-policy-managed-repo");
-    let (project, ctx) = project_context(&managed_repo, &controller, "managed refusal");
-    patch(&api, &project, json!({"sandbox": {"workspace": "managed"}}));
-    let err = shell(&ctx, "echo command-ran").unwrap_err();
-    assert!(
-        err.contains("managed workspace policy is not enforced"),
         "{err}"
     );
 
@@ -316,4 +336,209 @@ fn folder_file_tools_stay_inside_the_root() {
     // In-root reads still work.
     let output = tool(&ctx, "read", json!({"path": "inside.txt"})).unwrap();
     assert!(output.contains("fixture"), "{output}");
+}
+
+/// Managed narrows the worker subprocess and the file tools to the
+/// configured read and write allowlists. Deny wins: a readable path is
+/// not writable unless the write allowlist also matches it.
+#[test]
+fn managed_allowlists_narrow_worker_and_file_tools() {
+    let repo = DisposableRepo::new("workspace-policy-managed-narrow-repo");
+    repo.write("src/kept.rs", "kept\n");
+    repo.write("src/hidden.rs", "hidden\n");
+    repo.write("outside.txt", "needle outside\n");
+    repo.write("src/code.rs", "struct Widget;\n");
+    repo.write("outside-code.rs", "struct OutsideWidget;\n");
+    let host = DisposableRepo::new("workspace-policy-managed-narrow-host");
+    let controller = Arc::new(Controller::open_fixture(&host.root.join("state"), 1).unwrap());
+    let api = Api::new(controller.clone());
+    let (project, mut ctx) = project_context(&repo, &controller, "managed narrowing");
+    ctx.services.agent = Some("scout".into());
+    patch(
+        &api,
+        &project,
+        json!({
+            "sandbox": {
+                "workspace": "managed",
+                "workspace_rules": {
+                    "read": ["src/**"],
+                    "write": ["src/kept.rs"]
+                }
+            }
+        }),
+    );
+
+    // Worker seam: allowed reads and the allowed write work; everything
+    // else is unreadable or unwritable inside the sandbox. The shell tool
+    // rewinds unclaimed writes after the run, so the allowed write is
+    // verified inside the sandbox itself.
+    let command = "if cat src/kept.rs >/dev/null 2>&1; then echo read-kept; fi; \
+        if cat src/hidden.rs >/dev/null 2>&1; then echo read-hidden; fi; \
+        if cat outside.txt >/dev/null 2>&1; then echo read-outside; fi; \
+        if (printf x > src/kept.rs && [ \"$(cat src/kept.rs)\" = x ]) 2>/dev/null; then echo write-kept; fi; \
+        if (printf x > src/hidden.rs) 2>/dev/null; then echo write-hidden; fi; \
+        if (printf x > src/new.rs) 2>/dev/null; then echo write-new; fi; \
+        echo ran";
+    let output = shell(&ctx, command).unwrap();
+    assert!(
+        output.contains("ran") && output.contains("read-kept") && output.contains("write-kept"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("read-outside") && !output.contains("write-new"),
+        "{output}"
+    );
+    // src/hidden.rs is inside the read allowlist but the write allowlist
+    // denies it: deny wins, the write never lands.
+    assert!(!output.contains("write-hidden"), "{output}");
+    assert!(std::fs::read_to_string(repo.path("src/hidden.rs"))
+        .unwrap()
+        .contains("hidden"));
+    assert!(!repo.path("src/new.rs").exists());
+
+    // File-tool seam: the same allowlist governs reads, edits, glob, grep
+    // and symbol results.
+    let err = tool(&ctx, "read", json!({"path": "outside.txt"})).unwrap_err();
+    assert!(err.contains("workspace policy"), "{err}");
+    let output = tool(&ctx, "read", json!({"path": "src/kept.rs"})).unwrap();
+    assert!(output.contains("kept"), "{output}");
+    let err = tool(
+        &ctx,
+        "attributed_edit",
+        json!({"path": "src/hidden.rs", "old_string": "hidden", "new_string": "shown"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("workspace policy"), "{err}");
+    let glob = tool(&ctx, "glob", json!({"pattern": "**/*"})).unwrap();
+    assert!(glob.contains("src/kept.rs"), "{glob}");
+    assert!(!glob.contains("outside.txt"), "{glob}");
+    let grep = tool(
+        &ctx,
+        "grep",
+        json!({"pattern": "needle", "mode": "files_with_matches"}),
+    )
+    .unwrap();
+    assert!(!grep.contains("outside.txt"), "{grep}");
+    let symbol = tool(&ctx, "symbol_navigation", json!({"pattern": "struct"})).unwrap();
+    assert!(symbol.contains("src/code.rs"), "{symbol}");
+    assert!(!symbol.contains("outside-code.rs"), "{symbol}");
+}
+
+/// Managed host grants: a grant must fall under an owner-eligible host
+/// root, defaults to read-only, and a write grant needs explicit opt-in
+/// and runs outside plan mode. Mounted content never joins the Git patch.
+#[test]
+fn managed_grants_mount_host_roots_with_explicit_writes() {
+    let repo = DisposableRepo::new("workspace-policy-grants-repo");
+    repo.write("inside.txt", "fixture\n");
+    let host = DisposableRepo::new("workspace-policy-grants-host");
+    let roots = host.root.join("roots");
+    std::fs::create_dir_all(&roots).unwrap();
+    let read_source = roots.join("read-data");
+    std::fs::create_dir_all(&read_source).unwrap();
+    std::fs::write(read_source.join("seed.txt"), "seed data\n").unwrap();
+    let write_source = roots.join("write-data");
+    std::fs::create_dir_all(&write_source).unwrap();
+    let unrooted = host.root.join("unrooted");
+    std::fs::create_dir_all(&unrooted).unwrap();
+
+    let controller = Arc::new(Controller::open_fixture(&host.root.join("state"), 1).unwrap());
+    let api = Api::new(controller.clone());
+    let (project, mut ctx) = project_context(&repo, &controller, "managed grants");
+    ctx.services.agent = Some("scout".into());
+
+    // The owner sets the eligible host roots (Admin route).
+    let (status, body) = api.handle(
+        "PUT",
+        "/api/workspace/roots",
+        &json!({"roots": [roots.display().to_string()]}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = api.handle("GET", "/api/workspace/roots", "");
+    assert_eq!(status, 200, "{body}");
+    let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(listed["roots"].as_array().unwrap().len(), 1);
+
+    let grants = json!({"agents": {"scout": {"grants": [
+        {"source": read_source.display().to_string(), "target": "/mnt/grant-read", "write": false},
+        {"source": write_source.display().to_string(), "target": "/mnt/grant-write", "write": true}
+    ]}}});
+    patch(
+        &api,
+        &project,
+        json!({"sandbox": {"workspace": "managed", "workspace_rules": grants}}),
+    );
+
+    let output = shell(
+        &ctx,
+        "if cat /mnt/grant-read/seed.txt >/dev/null 2>&1; then echo read-grant; fi; \
+         if (printf x > /mnt/grant-read/new.txt) 2>/dev/null; then echo write-readonly-grant; fi; \
+         if (printf x > /mnt/grant-write/new.txt) 2>/dev/null; then echo write-grant; fi; \
+         echo ran",
+    )
+    .unwrap();
+    assert!(
+        output.contains("read-grant") && output.contains("write-grant"),
+        "{output}"
+    );
+    // The default read-only grant cannot be written even though the path
+    // exists in the sandbox.
+    assert!(!output.contains("write-readonly-grant"), "{output}");
+    // The opt-in write reached the host source and stayed out of the repo.
+    assert!(write_source.join("new.txt").exists());
+    assert!(!repo.path("mnt").exists());
+
+    // Plan mode makes even an opt-in write grant read-only.
+    patch(&api, &project, json!({"plan_mode": true}));
+    let output = shell(
+        &ctx,
+        "if (printf y > /mnt/grant-write/plan.txt) 2>/dev/null; then echo wrote; else echo refused; fi; \
+         echo ran",
+    )
+    .unwrap();
+    assert!(output.contains("refused"), "{output}");
+    assert!(!write_source.join("plan.txt").exists());
+    patch(&api, &project, json!({"plan_mode": false}));
+
+    // A grant target inside the workspace would join the Git patch: refuse.
+    let rules = json!({"agents": {"scout": {"grants": [
+        {"source": read_source.display().to_string(), "target": repo.root.display().to_string(), "write": false}
+    ]}}});
+    patch(
+        &api,
+        &project,
+        json!({"sandbox": {"workspace": "managed", "workspace_rules": rules}}),
+    );
+    let err = shell(&ctx, "echo ran").unwrap_err();
+    assert!(err.contains("inside the workspace"), "{err}");
+
+    // A grant outside every eligible host root is refused.
+    let rules = json!({"agents": {"scout": {"grants": [
+        {"source": unrooted.display().to_string(), "target": "/mnt/unrooted", "write": false}
+    ]}}});
+    patch(
+        &api,
+        &project,
+        json!({"sandbox": {"workspace": "managed", "workspace_rules": rules}}),
+    );
+    let err = shell(&ctx, "echo ran").unwrap_err();
+    assert!(err.contains("eligible host roots"), "{err}");
+}
+
+/// Managed refuses a configured run on a surface that cannot enforce it,
+/// exactly like Folder: never an unconfined fallback.
+#[test]
+fn managed_refuses_a_worker_surface_that_cannot_enforce_it() {
+    let host = DisposableRepo::new("workspace-policy-managed-refusal-host");
+    let controller = Arc::new(Controller::open_fixture(&host.root.join("state"), 1).unwrap());
+    let api = Api::new(controller.clone());
+    let repo = DisposableRepo::new("workspace-policy-managed-refusal-repo");
+    let (project, ctx) = project_context(&repo, &controller, "managed off refusal");
+    patch(
+        &api,
+        &project,
+        json!({"sandbox": {"mode": "off", "workspace": "managed"}}),
+    );
+    let err = shell(&ctx, "echo command-ran").unwrap_err();
+    assert!(err.contains("managed workspace policy"), "{err}");
 }

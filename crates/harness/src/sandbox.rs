@@ -5,6 +5,7 @@
 use crate::platform::WorkerSandbox;
 use crate::platform::{PlatformCapabilities, ShellFamily, PHONE_REFUSAL};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -59,6 +60,419 @@ impl WorkspaceMode {
     }
 }
 
+/// Per-project rules for the Managed workspace mode: read and write
+/// allowlists plus per-agent narrowing and host grants.
+///
+/// A nonempty allowlist narrows the existing workspace access; an empty
+/// allowlist leaves it unrestricted. Rules never broaden sandbox
+/// authority: a path is writable only when both the read and the write
+/// allowlist admit it (deny wins), and a read-only host grant never
+/// becomes writable through a write rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceRules {
+    /// Project-wide read allowlist of workspace-relative globs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
+    /// Project-wide write allowlist of workspace-relative globs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub write: Vec<String>,
+    /// Per-agent narrowing and host grants, keyed by agent name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, AgentWorkspaceRules>,
+}
+
+impl WorkspaceRules {
+    pub(crate) fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Compile every glob and reject invalid grant shapes before the rules
+    /// are stored.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        for (scope, patterns) in [
+            ("workspace read", &self.read),
+            ("workspace write", &self.write),
+        ] {
+            for pattern in patterns {
+                compile_pattern(pattern)
+                    .map_err(|err| format!("{scope} glob {pattern:?}: {err}"))?;
+            }
+        }
+        let mut agents: Vec<_> = self.agents.iter().collect();
+        agents.sort_by_key(|(name, _)| *name);
+        for (name, agent) in agents {
+            for (scope, patterns) in [("read", &agent.read), ("write", &agent.write)] {
+                for pattern in patterns {
+                    compile_pattern(pattern)
+                        .map_err(|err| format!("agent {name} {scope} glob {pattern:?}: {err}"))?;
+                }
+            }
+            let mut targets = BTreeSet::new();
+            for grant in &agent.grants {
+                grant
+                    .validate()
+                    .map_err(|err| format!("agent {name} host grant: {err}"))?;
+                if !targets.insert(&grant.target) {
+                    return Err(format!(
+                        "agent {name} host grant target {} is duplicated",
+                        grant.target.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn compile_pattern(pattern: &str) -> Result<crate::glob_pattern::GlobPattern, String> {
+    crate::glob_pattern::GlobPattern::new(pattern)
+        .map_err(|err| format!("{err} {}", crate::glob_pattern::SYNTAX))
+}
+
+/// Per-agent narrowing and host grants inside a project's rules. Every
+/// list narrows the project-level rules; it never broadens them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentWorkspaceRules {
+    /// Agent read allowlist. Empty inherits the project rule.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
+    /// Agent write allowlist. Empty inherits the project rule.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub write: Vec<String>,
+    /// Host directory mounts for this agent. They default to read-only;
+    /// a live host write needs an explicit `write` opt-in.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<HostGrant>,
+}
+
+/// One host directory mounted into a sandboxed worker command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostGrant {
+    /// Host directory to mount. It must fall under an eligible host root.
+    pub source: PathBuf,
+    /// Absolute mount point inside the sandbox, outside the workspace so
+    /// mounted content never joins the Git patch.
+    pub target: PathBuf,
+    /// Explicit opt-in for live host writes. The default is read-only.
+    #[serde(default)]
+    pub write: bool,
+}
+
+impl HostGrant {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !self.source.is_absolute() {
+            return Err("source must be an absolute path".into());
+        }
+        if !self.target.is_absolute() {
+            return Err("target must be an absolute path".into());
+        }
+        // The workspace-overlap check compares path components, so a target
+        // such as /elsewhere/../workspace/x must not slip past it.
+        for path in [&self.source, &self.target] {
+            if path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            }) {
+                return Err("grant paths must not contain . or .. components".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The effective read/write narrowing for one agent under a Managed
+/// workspace. Project and agent allowlists intersect: every nonempty list
+/// narrows, and a write requires the read permission too (deny wins).
+pub(crate) struct WorkspaceAccess {
+    project_read: Vec<crate::glob_pattern::GlobPattern>,
+    project_write: Vec<crate::glob_pattern::GlobPattern>,
+    agent_read: Vec<crate::glob_pattern::GlobPattern>,
+    agent_write: Vec<crate::glob_pattern::GlobPattern>,
+}
+
+impl WorkspaceAccess {
+    pub(crate) fn can_read(&self, relative: &str) -> bool {
+        allowed(&self.project_read, &self.agent_read, relative)
+    }
+
+    pub(crate) fn can_write(&self, relative: &str) -> bool {
+        self.can_read(relative) && allowed(&self.project_write, &self.agent_write, relative)
+    }
+}
+
+fn allowed(
+    allow: &[crate::glob_pattern::GlobPattern],
+    narrow: &[crate::glob_pattern::GlobPattern],
+    relative: &str,
+) -> bool {
+    (allow.is_empty() || allow.iter().any(|glob| glob.matches(relative)))
+        && (narrow.is_empty() || narrow.iter().any(|glob| glob.matches(relative)))
+}
+
+/// The narrowing that applies to one agent, or `None` when the workspace
+/// policy is not Managed or no allowlist narrows access. Callers treat
+/// `None` as the unchanged Folder-style baseline.
+pub(crate) fn workspace_access(
+    settings: &ProjectSettings,
+    agent: Option<&str>,
+) -> Result<Option<WorkspaceAccess>, String> {
+    if settings.sandbox.workspace != WorkspaceMode::Managed {
+        return Ok(None);
+    }
+    let rules = &settings.sandbox.workspace_rules;
+    let agent_rules = agent.and_then(|name| rules.agents.get(name));
+    let compile = |patterns: &[String]| -> Result<Vec<_>, String> {
+        patterns
+            .iter()
+            .map(|pattern| compile_pattern(pattern))
+            .collect()
+    };
+    let project_read = compile(&rules.read)?;
+    let project_write = compile(&rules.write)?;
+    let agent_read = compile(agent_rules.map_or(&[][..], |agent| agent.read.as_slice()))?;
+    let agent_write = compile(agent_rules.map_or(&[][..], |agent| agent.write.as_slice()))?;
+    if project_read.is_empty()
+        && project_write.is_empty()
+        && agent_read.is_empty()
+        && agent_write.is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(WorkspaceAccess {
+        project_read,
+        project_write,
+        agent_read,
+        agent_write,
+    }))
+}
+
+/// The host grants configured for one agent. They exist only under the
+/// Managed mode and only inside the running agent's own section.
+pub(crate) fn workspace_grants(settings: &ProjectSettings, agent: Option<&str>) -> Vec<HostGrant> {
+    if settings.sandbox.workspace != WorkspaceMode::Managed {
+        return Vec::new();
+    }
+    agent
+        .and_then(|name| settings.sandbox.workspace_rules.agents.get(name))
+        .map_or_else(Vec::new, |agent| agent.grants.clone())
+}
+
+/// One mount decision of a narrowed Managed workspace, in the order the
+/// sandbox applies it. A `Mask` hides a path with a tmpfs and wipes any
+/// earlier bind inside it, so the re-binds of allowed paths always follow
+/// the mask of their parent.
+#[derive(Debug)]
+pub(crate) enum NarrowOp {
+    /// Hide this path from the worker (tmpfs).
+    Mask(PathBuf),
+    /// Bind this path into the sandbox, read-write only with the write
+    /// allowlist's explicit permission.
+    Bind { path: PathBuf, write: bool },
+}
+
+/// The concrete sandbox path decisions a narrowed Managed workspace needs.
+#[derive(Debug, Default)]
+pub(crate) struct NarrowedPaths {
+    pub ops: Vec<NarrowOp>,
+}
+
+impl NarrowedPaths {
+    /// The read-write paths for the Landlock write boundary.
+    pub(crate) fn writable(&self) -> Vec<&Path> {
+        self.ops
+            .iter()
+            .filter_map(|op| match op {
+                NarrowOp::Bind { path, write: true } => Some(path.as_path()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// One resolved host directory mount for a worker command.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceMount {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    /// True only with an explicit write opt-in, outside plan mode.
+    pub write: bool,
+}
+
+/// The resolved Managed workspace enforcement for one worker command.
+/// `narrowing` present means the workspace root is read-only and the
+/// listed operations carve out the allowed reads and writes.
+#[derive(Debug, Default)]
+pub(crate) struct WorkerPolicy {
+    pub narrowing: Option<NarrowedPaths>,
+    pub mounts: Vec<WorkspaceMount>,
+}
+
+/// Walk the workspace and resolve the allowlists into mount decisions.
+/// `.git` is always re-bound read-only so the worker can still commit; a
+/// directory without a single readable file is masked away entirely.
+pub(crate) fn narrow_workspace(
+    root: &Path,
+    access: &WorkspaceAccess,
+) -> Result<NarrowedPaths, String> {
+    let mut plan = NarrowedPaths::default();
+    enforce_directory(root, access, "", &mut plan.ops)?;
+    Ok(plan)
+}
+
+/// Enforce the policy inside `dir`, which is currently fully visible. When
+/// any entry is denied, `dir` is masked and only the allowed entries are
+/// re-bound; a directory with denials below recurses after its bind.
+/// `prefix` is `dir`'s workspace-relative path with a trailing slash.
+fn enforce_directory(
+    dir: &Path,
+    access: &WorkspaceAccess,
+    prefix: &str,
+    ops: &mut Vec<NarrowOp>,
+) -> Result<(), String> {
+    let (allowed, denied) = classify_entries(dir, access, prefix)?;
+    if !denied {
+        return Ok(());
+    }
+    ops.push(NarrowOp::Mask(dir.to_path_buf()));
+    rebind_allowed(access, prefix, &allowed, ops)
+}
+
+/// `dir` was just masked: re-bind its allowed entries and recurse into
+/// the dirty ones. A dirty directory is materialized with a bind, then
+/// masked again so only its allowed entries remain visible.
+fn rebind_allowed(
+    access: &WorkspaceAccess,
+    prefix: &str,
+    allowed: &[(PathBuf, bool, bool)],
+    ops: &mut Vec<NarrowOp>,
+) -> Result<(), String> {
+    for (path, write, dirty) in allowed {
+        ops.push(NarrowOp::Bind {
+            path: path.clone(),
+            write: *write,
+        });
+        if *dirty {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            let child_prefix = format!("{prefix}{name}/");
+            ops.push(NarrowOp::Mask(path.clone()));
+            let (allowed, _denied) = classify_entries(path, access, &child_prefix)?;
+            rebind_allowed(access, &child_prefix, &allowed, ops)?;
+        }
+    }
+    Ok(())
+}
+
+/// Classify one directory level. Returns the allowed entries as
+/// `(path, write, dirty)`; `dirty` marks a directory whose subtree still
+/// contains denials and needs recursion after its bind. The bool says
+/// whether any entry at this level is denied.
+fn classify_entries(
+    dir: &Path,
+    access: &WorkspaceAccess,
+    prefix: &str,
+) -> Result<(Vec<(PathBuf, bool, bool)>, bool), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|err| format!("read workspace for the managed policy: {err}"))?;
+    let mut allowed = Vec::new();
+    let mut denied = false;
+    for entry in entries {
+        let entry = entry.map_err(|err| err.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        // Git metadata is controller-owned; it stays visible so the worker
+        // can still commit its deltas.
+        if name == ".git" {
+            allowed.push((path, false, false));
+            continue;
+        }
+        let relative = format!("{prefix}{name}");
+        let kind = entry
+            .file_type()
+            .map_err(|err| format!("inspect {}: {err}", path.display()))?;
+        if kind.is_dir() {
+            if !readable_subtree(&path, &format!("{relative}/"), access) {
+                // No readable file below: the whole directory is denied.
+                denied = true;
+                continue;
+            }
+            let dirty = !clean_subtree(&path, &format!("{relative}/"), access);
+            allowed.push((path, false, dirty));
+            continue;
+        }
+        if access.can_read(&relative) {
+            allowed.push((path, access.can_write(&relative), false));
+        } else {
+            denied = true;
+        }
+    }
+    Ok((allowed, denied))
+}
+
+/// True when at least one file below `dir` is readable. `prefix` is
+/// `dir`'s workspace-relative path with a trailing slash.
+fn readable_subtree(dir: &Path, prefix: &str, access: &WorkspaceAccess) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if readable_subtree(&entry.path(), &format!("{prefix}{name}/"), access) {
+                return true;
+            }
+            continue;
+        }
+        if access.can_read(&format!("{prefix}{name}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when no entry below `dir` needs an inner operation: no denied
+/// file and no write-allowlisted file (those need an explicit rw re-bind
+/// inside the masked directory). `prefix` is `dir`'s workspace-relative
+/// path with a trailing slash.
+fn clean_subtree(dir: &Path, prefix: &str, access: &WorkspaceAccess) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if !clean_subtree(&entry.path(), &format!("{prefix}{name}/"), access) {
+                return false;
+            }
+            continue;
+        }
+        let relative = format!("{prefix}{name}");
+        if !access.can_read(&relative) || access.can_write(&relative) {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
@@ -69,6 +483,11 @@ pub struct Policy {
     /// the behaviour of projects saved before this setting existed.
     #[serde(default, skip_serializing_if = "WorkspaceMode::is_trusted_local")]
     pub workspace: WorkspaceMode,
+    /// Read/write rules and host grants for the Managed mode. Meaningless
+    /// without `workspace: managed`; stored settings of older projects are
+    /// unaffected.
+    #[serde(default, skip_serializing_if = "WorkspaceRules::is_empty")]
+    pub workspace_rules: WorkspaceRules,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -226,6 +645,10 @@ pub(crate) struct Sandbox {
     pub resources: Option<crate::resource_guard::Scope>,
     pub resource_permit: Option<std::sync::Arc<crate::resource_guard::Permit>>,
     pub resource_prepared: bool,
+    /// The agent identity of the run, when the caller knows it. Managed
+    /// per-agent rules and grants key on this name; `None` applies only
+    /// the project-level rules and no grants.
+    pub agent: Option<String>,
 }
 
 pub(crate) struct WorkerOutput {
@@ -658,8 +1081,10 @@ impl Sandbox {
                 "folder workspace policy requires worker sandbox enforcement; sandbox.mode is off"
                     .into(),
             ),
+            WorkspaceMode::Managed if self.mode() != Mode::Off => Ok(()),
             WorkspaceMode::Managed => Err(
-                "managed workspace policy is not enforced on this controller yet; refusing an unconfined run".into(),
+                "managed workspace policy requires worker sandbox enforcement; sandbox.mode is off"
+                    .into(),
             ),
         }
     }
@@ -676,6 +1101,73 @@ impl Sandbox {
                 "managed workspace policy cannot run unconfined: {reason}"
             )),
         }
+    }
+
+    /// Resolve the Managed workspace enforcement for one worker command:
+    /// the concrete narrowing plan (when an allowlist narrows access) and
+    /// the agent's host grants. Non-Managed modes never produce either.
+    fn worker_policy(
+        &self,
+        root: &Path,
+        check_mount: &impl Fn(&Path) -> Result<(), String>,
+    ) -> Result<WorkerPolicy, String> {
+        let mut policy = WorkerPolicy::default();
+        if self.settings.sandbox.workspace != WorkspaceMode::Managed {
+            return Ok(policy);
+        }
+        if let Some(access) = workspace_access(&self.settings, self.agent.as_deref())? {
+            policy.narrowing = Some(narrow_workspace(root, &access)?);
+        }
+        let grants = workspace_grants(&self.settings, self.agent.as_deref());
+        if grants.is_empty() {
+            return Ok(policy);
+        }
+        let state = self
+            .state_dir
+            .as_deref()
+            .ok_or("managed workspace grants require the controller state directory")?;
+        let store = crate::workspace_roots::Store::open(state)?;
+        let roots = store.list()?;
+        let mut targets = BTreeSet::new();
+        for grant in &grants {
+            let source = grant
+                .source
+                .canonicalize()
+                .map_err(|err| format!("host grant {}: {err}", grant.source.display()))?;
+            if !source.is_dir() {
+                return Err(format!(
+                    "host grant source {} is not a directory",
+                    source.display()
+                ));
+            }
+            if !roots.iter().any(|root| source.starts_with(root)) {
+                return Err(format!(
+                    "host grant {} is outside the eligible host roots",
+                    source.display()
+                ));
+            }
+            check_mount(&source)?;
+            if grant.target.starts_with(root) {
+                return Err(format!(
+                    "host grant target {} is inside the workspace; mounted content would join the Git patch",
+                    grant.target.display()
+                ));
+            }
+            if !targets.insert(grant.target.clone()) {
+                return Err(format!(
+                    "host grant target {} is duplicated",
+                    grant.target.display()
+                ));
+            }
+            policy.mounts.push(WorkspaceMount {
+                source,
+                target: grant.target.clone(),
+                // A live host write needs the explicit opt-in and never
+                // happens in plan mode.
+                write: grant.write && !self.settings.plan_mode && !self.read_only,
+            });
+        }
+        Ok(policy)
     }
 
     fn unconfined_command<S: AsRef<OsStr>>(
@@ -826,6 +1318,7 @@ impl Sandbox {
             if self.holds_profile_state() {
                 settings.sandbox.network = Network::None;
             }
+            let policy = self.worker_policy(&root, &|path| check_mount(&protected, path))?;
             return environment.run(
                 &root,
                 program,
@@ -836,6 +1329,7 @@ impl Sandbox {
                 &settings,
                 cancellation,
                 permit,
+                &policy,
             );
         }
         let check_mount = |path: &Path| check_mount(&protected, path);
@@ -1012,10 +1506,18 @@ impl Sandbox {
             return Err("terminal state requires a confined worker".into());
         }
         if self.settings.sandbox.workspace.requires_enforcement() && workstation.is_some() {
-            // Folder forbids extra host mounts; the workstation home and
-            // overlay are such a mount. Callers skip the workstation under a
-            // policy, so a workstation here is a programming error to refuse.
-            return Err("folder workspace policy does not mount the workstation home".into());
+            // A policy forbids extra host mounts; the workstation home and
+            // overlay are such a mount. Callers skip the workstation under
+            // a policy, so a workstation here is a programming error to
+            // refuse.
+            let mode = match self.settings.sandbox.workspace {
+                WorkspaceMode::Folder => "folder",
+                WorkspaceMode::Managed => "managed",
+                WorkspaceMode::TrustedLocal => unreachable!("a policy was required above"),
+            };
+            return Err(format!(
+                "{mode} workspace policy does not mount the workstation home"
+            ));
         }
         self.command(
             &bwrap,
@@ -1056,6 +1558,9 @@ impl Sandbox {
         let network = !holds_profile_state
             && !self.settings.network_forbidden()
             && self.settings.sandbox.network == Network::Host;
+        // Managed workspace enforcement resolves before any mount: the
+        // narrowing plan and the host grants are part of the bind layout.
+        let policy = self.worker_policy(root, check_mount)?;
         let mut command = base_command(bwrap, network);
         if workstation.is_some_and(crate::workstation::Run::overlay) {
             // Wait on the namespace's init directly. Otherwise bwrap's reaper
@@ -1173,13 +1678,40 @@ impl Sandbox {
             .map(|suffix| Path::new(CARGO_HOME).join("bin").join(suffix))
             .unwrap_or_else(|| program_path.to_owned());
         command
-            .arg(if writable_files.is_none() {
+            .arg(if writable_files.is_none() && policy.narrowing.is_none() {
                 "--bind"
             } else {
                 "--ro-bind"
             })
             .arg(root)
             .arg(root);
+        let mut sealed_masks: Vec<PathBuf> = Vec::new();
+        if let Some(plan) = &policy.narrowing {
+            // The narrowed root is read-only. Apply the resolved decisions
+            // in order: masks hide denied paths, binds re-materialize the
+            // allowed ones. The masks stay writable until every mount point
+            // exists; they are sealed read-only just before the chdir.
+            for op in &plan.ops {
+                match op {
+                    NarrowOp::Mask(path) => {
+                        command.arg("--tmpfs").arg(path);
+                        sealed_masks.push(path.clone());
+                    }
+                    NarrowOp::Bind { path, write } => {
+                        command
+                            .arg(if *write { "--bind" } else { "--ro-bind" })
+                            .arg(path)
+                            .arg(path);
+                    }
+                }
+            }
+            // The build target directory is a worker artifact area, not
+            // workspace content; it stays writable under any narrowing.
+            let target_dir = root.join(target);
+            if target_dir.exists() {
+                command.arg("--bind").arg(&target_dir).arg(&target_dir);
+            }
+        }
         // Git metadata is controller-owned; worker commands may not plant a
         // future hook or change repository configuration.
         let git = root.join(".git");
@@ -1198,6 +1730,12 @@ impl Sandbox {
         }
         for file in writable_files.into_iter().flatten() {
             command.arg("--bind").arg(file).arg(file);
+        }
+        for mount in &policy.mounts {
+            command
+                .arg(if mount.write { "--bind" } else { "--ro-bind" })
+                .arg(&mount.source)
+                .arg(&mount.target);
         }
         command
             .args([
@@ -1243,6 +1781,12 @@ impl Sandbox {
                 command.arg("--setenv").arg(name).arg(value);
             }
         }
+        // Every mount point now exists. Seal the masking tmpfs read-only so
+        // denied paths can be neither read nor created inside them; the
+        // allowed re-binds are separate mount points and stay usable.
+        for path in sealed_masks.iter().rev() {
+            command.arg("--remount-ro").arg(path);
+        }
         command.arg("--chdir").arg(root);
         let mut secret_fd = None;
         if !secrets.is_empty() {
@@ -1274,7 +1818,38 @@ impl Sandbox {
         if status.mechanism == "bwrap+landlock" {
             // For the legacy file-only layout, the read-only worktree mount
             // and writable file mounts enforce the narrower write boundary.
-            let mut writable = vec![root, Path::new("/tmp")];
+            // A narrowed Managed workspace replaces the whole-root write
+            // permission with the concrete allowlisted paths.
+            let build_dir = root.join(target);
+            let mut writable: Vec<&Path> = vec![Path::new("/tmp")];
+            match &policy.narrowing {
+                Some(plan) => {
+                    for path in plan.writable() {
+                        // Landlock path-beneath rules only take directory
+                        // paths on this kernel. A writable file's parent
+                        // directory covers it; the read-only mounts still
+                        // enforce the narrower boundary.
+                        if path.is_dir() {
+                            writable.push(path);
+                        } else if let Some(parent) = path.parent() {
+                            writable.push(parent);
+                        }
+                    }
+                    if build_dir.exists() {
+                        writable.push(build_dir.as_path());
+                    }
+                }
+                None => writable.push(root),
+            }
+            // Opt-in write grants are writable outside the workspace root
+            // too; the Landlock rules must cover them in every case.
+            writable.extend(
+                policy
+                    .mounts
+                    .iter()
+                    .filter(|mount| mount.write)
+                    .map(|mount| mount.target.as_path()),
+            );
             if let Some(workstation) = workstation {
                 writable.push(workstation.home_mount());
                 if workstation.overlay() {
@@ -1674,7 +2249,10 @@ fn signal_command(child: &Child, force: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, Policy, Sandbox, WorkspaceMode};
+    use super::{
+        AgentWorkspaceRules, HostGrant, Mode, Policy, ProjectSettings, Sandbox, WorkspaceMode,
+        WorkspaceRules,
+    };
 
     fn sandbox_with(workspace: WorkspaceMode, mode: Mode) -> Sandbox {
         let mut sandbox = Sandbox::default();
@@ -1750,13 +2328,18 @@ mod tests {
         assert!(sandbox_with(WorkspaceMode::Folder, Mode::BestEffort)
             .workspace_admission()
             .is_ok());
-        // Managed is not enforced yet; every managed run is refused.
-        for mode in [Mode::Required, Mode::BestEffort, Mode::Off] {
-            let error = sandbox_with(WorkspaceMode::Managed, mode)
-                .workspace_admission()
-                .unwrap_err();
-            assert!(error.contains("managed workspace policy"), "{error}");
-        }
+        // Managed needs a confined worker too: sandbox.mode off cannot
+        // enforce it, while an enforcing surface admits the run.
+        let error = sandbox_with(WorkspaceMode::Managed, Mode::Off)
+            .workspace_admission()
+            .unwrap_err();
+        assert!(error.contains("managed workspace policy"), "{error}");
+        assert!(sandbox_with(WorkspaceMode::Managed, Mode::Required)
+            .workspace_admission()
+            .is_ok());
+        assert!(sandbox_with(WorkspaceMode::Managed, Mode::BestEffort)
+            .workspace_admission()
+            .is_ok());
     }
 
     #[test]
@@ -1773,5 +2356,267 @@ mod tests {
             .workspace_unconfined_refusal("bwrap unavailable")
             .unwrap();
         assert!(error.contains("managed workspace policy"), "{error}");
+    }
+
+    fn managed_settings(rules: WorkspaceRules) -> ProjectSettings {
+        let mut settings = ProjectSettings::default();
+        settings.sandbox.workspace = WorkspaceMode::Managed;
+        settings.sandbox.workspace_rules = rules;
+        settings
+    }
+
+    #[test]
+    fn workspace_rules_round_trip_and_reject_unknown_and_invalid_shapes() {
+        let text = r#"{
+            "read": ["src/**"],
+            "write": [],
+            "agents": {
+                "scout": {
+                    "read": [],
+                    "write": ["src/kept.rs"],
+                    "grants": [
+                        {"source": "/srv/data", "target": "/mnt/data", "write": true}
+                    ]
+                }
+            }
+        }"#;
+        let rules: WorkspaceRules = serde_json::from_str(text).unwrap();
+        assert!(rules.validate().is_ok());
+        let encoded = serde_json::to_string(&rules).unwrap();
+        let decoded: WorkspaceRules = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(rules, decoded);
+        // Unknown keys are rejected instead of silently ignored.
+        assert!(serde_json::from_str::<WorkspaceRules>(r#"{"nope": []}"#).is_err());
+        assert!(serde_json::from_str::<AgentWorkspaceRules>(r#"{"read": [], "nope": 1}"#).is_err());
+        // A relative grant source is invalid.
+        assert!(HostGrant {
+            source: std::path::PathBuf::from("data"),
+            target: std::path::PathBuf::from("/mnt/data"),
+            write: false,
+        }
+        .validate()
+        .is_err());
+        assert!(HostGrant {
+            source: std::path::PathBuf::from("/srv/data"),
+            target: std::path::PathBuf::from("mnt/data"),
+            write: false,
+        }
+        .validate()
+        .is_err());
+        // A .. component could hide a target inside the workspace.
+        assert!(HostGrant {
+            source: std::path::PathBuf::from("/srv/data"),
+            target: std::path::PathBuf::from("/mnt/../workspace/data"),
+            write: false,
+        }
+        .validate()
+        .is_err());
+        // An empty rules object is the default and never serialized into
+        // stored settings.
+        let empty = WorkspaceRules::default();
+        assert!(empty.is_empty());
+        let policy = Policy::default();
+        assert!(!serde_json::to_string(&policy)
+            .unwrap()
+            .contains("workspace_rules"));
+        let managed = Policy {
+            workspace: WorkspaceMode::Managed,
+            workspace_rules: rules,
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&managed).unwrap();
+        assert!(text.contains("workspace_rules"), "{text}");
+    }
+
+    #[test]
+    fn managed_without_allowlists_keeps_the_unnarrowed_baseline() {
+        // Managed with no rules is the Folder baseline: whole workspace,
+        // no narrowing. There is no access object to enforce.
+        assert!(
+            super::workspace_access(&managed_settings(WorkspaceRules::default()), None)
+                .unwrap()
+                .is_none()
+        );
+        // An agent section without allowlists does not narrow either.
+        let rules = WorkspaceRules {
+            agents: [(
+                "scout".to_owned(),
+                AgentWorkspaceRules {
+                    grants: vec![HostGrant {
+                        source: "/srv/data".into(),
+                        target: "/mnt/data".into(),
+                        write: false,
+                    }],
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        assert!(
+            super::workspace_access(&managed_settings(rules), Some("scout"))
+                .unwrap()
+                .is_none()
+        );
+        // Folder and trusted local never produce a narrowing object.
+        let mut settings = managed_settings(WorkspaceRules {
+            read: vec!["src/**".to_owned()],
+            ..Default::default()
+        });
+        settings.sandbox.workspace = WorkspaceMode::Folder;
+        assert!(super::workspace_access(&settings, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn managed_access_narrows_and_deny_wins_over_write_grants() {
+        let rules = WorkspaceRules {
+            read: vec!["src/**".to_owned()],
+            write: vec!["src/kept.rs".to_owned()],
+            ..Default::default()
+        };
+        let access = super::workspace_access(&managed_settings(rules), None)
+            .unwrap()
+            .expect("allowlists must produce an access object");
+        assert!(access.can_read("src/kept.rs"));
+        assert!(access.can_read("src/nested/deep.rs"));
+        assert!(!access.can_read("outside.txt"));
+        // The write allowlist narrows further: a readable path is not
+        // writable unless the write allowlist matches too (deny wins).
+        assert!(access.can_write("src/kept.rs"));
+        assert!(!access.can_write("src/other.rs"));
+        assert!(!access.can_write("outside.txt"));
+        // A per-agent section narrows further and never broadens.
+        let rules = WorkspaceRules {
+            read: vec!["src/**".to_owned()],
+            agents: [(
+                "scout".to_owned(),
+                AgentWorkspaceRules {
+                    read: vec!["src/kept.rs".to_owned()],
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let access = super::workspace_access(&managed_settings(rules), Some("scout"))
+            .unwrap()
+            .expect("agent allowlists must produce an access object");
+        assert!(access.can_read("src/kept.rs"));
+        assert!(!access.can_read("src/other.rs"));
+        // Without the agent identity the agent section does not apply.
+        let access = super::workspace_access(
+            &managed_settings(WorkspaceRules {
+                read: vec!["src/**".to_owned()],
+                agents: [(
+                    "scout".to_owned(),
+                    AgentWorkspaceRules {
+                        read: vec!["src/kept.rs".to_owned()],
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap()
+        .expect("project allowlists still narrow");
+        assert!(access.can_read("src/other.rs"));
+    }
+
+    #[test]
+    fn managed_grants_come_only_from_the_running_agents_section() {
+        let rules = WorkspaceRules {
+            agents: [(
+                "scout".to_owned(),
+                AgentWorkspaceRules {
+                    grants: vec![HostGrant {
+                        source: "/srv/data".into(),
+                        target: "/mnt/data".into(),
+                        write: false,
+                    }],
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let settings = managed_settings(rules);
+        assert_eq!(super::workspace_grants(&settings, Some("scout")).len(), 1);
+        assert!(super::workspace_grants(&settings, Some("other")).is_empty());
+        assert!(super::workspace_grants(&settings, None).is_empty());
+    }
+
+    #[test]
+    fn the_narrowing_plan_masks_denied_paths_and_keeps_allowed_writes() {
+        let repo = crate::fixture::DisposableRepo::new("sandbox-narrow-plan");
+        repo.write("src/kept.rs", "kept\n");
+        repo.write("src/hidden.rs", "hidden\n");
+        repo.write("outside.txt", "outside\n");
+        std::fs::create_dir_all(repo.path("empty-dir")).unwrap();
+        let rules = WorkspaceRules {
+            read: vec!["src/**".to_owned()],
+            write: vec!["src/kept.rs".to_owned()],
+            ..Default::default()
+        };
+        let access = super::workspace_access(&managed_settings(rules), None)
+            .unwrap()
+            .expect("allowlists must produce an access object");
+        let root = repo.root.canonicalize().unwrap();
+        let plan = super::narrow_workspace(&root, &access).unwrap();
+        let relative = |path: &std::path::Path| {
+            let rel = path.strip_prefix(&root).unwrap();
+            if rel.as_os_str().is_empty() {
+                std::path::PathBuf::from(".")
+            } else {
+                rel.to_path_buf()
+            }
+        };
+        let describe = |op: &super::NarrowOp| match op {
+            super::NarrowOp::Mask(path) => (format!("mask:{}", relative(path).display()), false),
+            super::NarrowOp::Bind { path, write } => {
+                (format!("bind:{}", relative(path).display()), *write)
+            }
+        };
+        let ops: Vec<_> = plan.ops.iter().map(|op| describe(op)).collect();
+        let names: Vec<_> = ops.iter().map(|(name, _)| name.clone()).collect();
+        // The whole workspace is masked first; only the allowed entries are
+        // re-bound inside it.
+        assert_eq!(ops.first().unwrap().0, "mask:.", "ops: {names:?}");
+        // Git metadata stays visible so the worker can commit.
+        assert!(names.contains(&"bind:.git".to_owned()), "{names:?}");
+        // The allowed directory is materialized, then masked again so only
+        // its allowed entries survive.
+        let src_bind = names.iter().position(|n| n == "bind:src").unwrap();
+        let src_mask = names.iter().position(|n| n == "mask:src").unwrap();
+        assert!(src_bind < src_mask, "{names:?}");
+        // The denied files are never re-bound; the empty directory with no
+        // readable file stays masked away.
+        assert!(!names.contains(&"bind:outside.txt".to_owned()), "{names:?}");
+        assert!(!names.contains(&"bind:empty-dir".to_owned()), "{names:?}");
+        // The readable-but-write-denied file is re-bound read-only inside
+        // the masked directory.
+        assert!(
+            names.contains(&"bind:src/hidden.rs".to_owned()),
+            "{names:?}"
+        );
+        assert!(ops
+            .iter()
+            .all(|(name, write)| !write || name == "bind:src/kept.rs"));
+        // Only the write-allowlisted file is bound read-write, and it is
+        // the last decision for that directory.
+        let writable = plan.writable();
+        assert_eq!(
+            writable.iter().map(|p| relative(p)).collect::<Vec<_>>(),
+            vec![std::path::PathBuf::from("src/kept.rs")]
+        );
+        // A workspace with no narrowing produces no plan.
+        let settings = managed_settings(WorkspaceRules::default());
+        let access = super::workspace_access(&settings, None).unwrap();
+        assert!(access.is_none());
     }
 }

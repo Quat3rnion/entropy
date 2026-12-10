@@ -935,6 +935,14 @@ impl Builtin {
                     .map_err(ToolError::Workspace)?;
             }
         }
+        // Under a Managed workspace policy the read/write allowlists narrow
+        // every file tool. None means the unchanged baseline: the whole
+        // workspace stays readable and writable.
+        let access = crate::sandbox::workspace_access(
+            &sandbox.settings,
+            run.map(|run| run.agent).or(ctx.services.agent.as_deref()),
+        )
+        .map_err(ToolError::Workspace)?;
         match self {
             Self::ForgeStatus
             | Self::ForgeWait
@@ -957,15 +965,20 @@ impl Builtin {
                     );
                 }
                 if args.get("byte_offset").is_some() || args.get("max_bytes").is_some() {
-                    let file = File::open(workspace_path(&ctx.root, path)?)
+                    let file = File::open(workspace_path(&ctx.root, path, access.as_ref(), false)?)
                         .map_err(|e| ToolError::Io(format!("read {path}: {e}")))?;
                     if let Some(paths) = touched {
                         paths.insert(ctx.root.join(path));
                     }
                     return byte_page(file, path, args, registry.preview_limit());
                 }
-                let full = std::fs::read_to_string(workspace_path(&ctx.root, path)?)
-                    .map_err(|e| ToolError::Io(format!("read {path}: {e}")))?;
+                let full = std::fs::read_to_string(workspace_path(
+                    &ctx.root,
+                    path,
+                    access.as_ref(),
+                    false,
+                )?)
+                .map_err(|e| ToolError::Io(format!("read {path}: {e}")))?;
                 if let Some(paths) = touched {
                     paths.insert(ctx.root.join(path));
                 }
@@ -1021,6 +1034,10 @@ impl Builtin {
                 })?;
                 let mut found = Vec::new();
                 collect_files(&ctx.root, &glob, &mut found);
+                // A Managed allowlist narrows the visible set.
+                if let Some(access) = access.as_ref() {
+                    found.retain(|path| access.can_read(path));
+                }
                 found.sort();
                 Ok(ToolResult {
                     output: if found.is_empty() {
@@ -1044,6 +1061,13 @@ impl Builtin {
                 touched,
                 || {
                     let mut files = walk(&ctx.root);
+                    // A Managed allowlist narrows the searchable set.
+                    if let Some(access) = access.as_ref() {
+                        files.retain(|file| {
+                            file.strip_prefix(&ctx.root)
+                                .is_ok_and(|relative| access.can_read(&relative.to_string_lossy()))
+                        });
+                    }
                     files.sort_unstable();
                     files
                 },
@@ -1101,10 +1125,17 @@ impl Builtin {
                 let mut output = String::new();
                 let mut count = 0usize;
                 for entry in walk(&ctx.root) {
+                    let relative = entry.strip_prefix(&ctx.root).unwrap().display().to_string();
+                    // A Managed allowlist narrows the scanned set.
+                    if access
+                        .as_ref()
+                        .is_some_and(|access| !access.can_read(&relative))
+                    {
+                        continue;
+                    }
                     let Ok(text) = std::fs::read_to_string(&entry) else {
                         continue;
                     };
-                    let relative = entry.strip_prefix(&ctx.root).unwrap().display().to_string();
                     for (index, line) in text.lines().enumerate() {
                         let trimmed = line.trim_start();
                         let is_def = trimmed.starts_with("fn ")
@@ -1198,7 +1229,7 @@ impl Builtin {
                 {
                     prepare_phone_file(&ctx.root, path)?;
                 }
-                let file = workspace_path(&ctx.root, path)?;
+                let file = workspace_path(&ctx.root, path, access.as_ref(), true)?;
                 let current = std::fs::read_to_string(file).unwrap_or_default();
                 // Two edit styles: whole-file write (after) or exact snippet
                 // replacement (old_string/new_string, [CC] semantics).
@@ -2035,6 +2066,7 @@ impl Builtin {
                 crate::provider_capabilities::Capability::Search,
                 run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
                 sandbox.settings.sandbox.workspace,
+                access.as_ref(),
             ),
             Self::ProviderImageGenerate => call_provider_capability(
                 args,
@@ -2042,6 +2074,7 @@ impl Builtin {
                 crate::provider_capabilities::Capability::ImageGenerate,
                 run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
                 sandbox.settings.sandbox.workspace,
+                access.as_ref(),
             ),
             Self::ProviderImageEdit => call_provider_capability(
                 args,
@@ -2049,6 +2082,7 @@ impl Builtin {
                 crate::provider_capabilities::Capability::ImageEdit,
                 run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
                 sandbox.settings.sandbox.workspace,
+                access.as_ref(),
             ),
             Self::AgentsList => crate::state_tools::agents_list(state_controller(run)?, args, ctx),
             Self::AgentShow => crate::state_tools::agent_show(state_controller(run)?, args, ctx),
@@ -3288,6 +3322,7 @@ fn call_provider_capability(
     capability: crate::provider_capabilities::Capability,
     meter: crate::provider_capabilities::Meter<'_>,
     workspace: crate::sandbox::WorkspaceMode,
+    access: Option<&crate::sandbox::WorkspaceAccess>,
 ) -> Result<ToolResult, ToolError> {
     let Some(store) = ctx.services.providers else {
         return Err(ToolError::Workspace(
@@ -3314,9 +3349,10 @@ fn call_provider_capability(
             let prompt = string_arg(args, "prompt")?;
             let image_path = string_arg(args, "image_path")?;
             // A workspace policy confines every file tool to the selected
-            // root; the legacy path keeps its lenient join.
+            // root; the legacy path keeps its lenient join. A Managed
+            // allowlist narrows the root further.
             let source = if workspace.requires_enforcement() {
-                workspace_path(&ctx.root, &image_path)?
+                workspace_path(&ctx.root, &image_path, access, false)?
             } else {
                 ctx.root.join(image_path.trim_start_matches('/'))
             };
@@ -3608,7 +3644,12 @@ fn walk(root: &PathBuf) -> Vec<PathBuf> {
     out
 }
 
-fn workspace_path(root: &Path, relative: &str) -> Result<PathBuf, ToolError> {
+fn workspace_path(
+    root: &Path,
+    relative: &str,
+    access: Option<&crate::sandbox::WorkspaceAccess>,
+    write: bool,
+) -> Result<PathBuf, ToolError> {
     let path = Path::new(relative);
     if !crate::policy::canonical_path(relative) {
         return Err(ToolError::BadArguments(
@@ -3624,6 +3665,20 @@ fn workspace_path(root: &Path, relative: &str) -> Result<PathBuf, ToolError> {
         .map_err(|err| ToolError::Io(format!("read {relative}: {err}")))?;
     if file != root.join(path) || !file.is_file() {
         return Err(ToolError::BadArguments("path escapes the workspace".into()));
+    }
+    // Under a Managed workspace policy the allowlists narrow this root:
+    // a denied path stays denied even though it is inside the root.
+    if let Some(access) = access {
+        let permitted = if write {
+            access.can_write(relative)
+        } else {
+            access.can_read(relative)
+        };
+        if !permitted {
+            return Err(ToolError::Workspace(format!(
+                "path '{relative}' is denied by the workspace policy"
+            )));
+        }
     }
     Ok(file)
 }
@@ -4013,6 +4068,12 @@ impl ToolRegistry {
                 .map(|run| run.interaction.controller.dir.clone())
                 .or_else(|| ctx.services.state_dir.clone()),
             resources,
+            // The Managed workspace policy keys per-agent rules and grants
+            // on the running agent's identity. Without it, only the
+            // project-level rules apply and no grants mount.
+            agent: run
+                .map(|run| run.agent.to_owned())
+                .or_else(|| ctx.services.agent.clone()),
             ..Default::default()
         };
         let sandbox = if checkpoint.is_some() {
@@ -4164,7 +4225,10 @@ impl ToolRegistry {
                         if ctx.workspace.is_protected(&path) {
                             continue;
                         }
-                        let Ok(file) = workspace_path(&ctx.root, &path) else {
+                        // The recorded delta already passed the tool's own
+                        // policy gate; the formatter only rewrites that same
+                        // path, so root confinement is the whole check here.
+                        let Ok(file) = workspace_path(&ctx.root, &path, None, false) else {
                             continue;
                         };
                         let Ok(source) = std::fs::read_to_string(file) else {

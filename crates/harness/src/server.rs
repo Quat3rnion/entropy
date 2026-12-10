@@ -227,6 +227,27 @@ impl Api {
                 }
             }
             GetSandbox => ok(json!(crate::sandbox::runtime_for(self.controller.platform))),
+            GetWorkspaceRoots => {
+                if method == "PUT" {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct RootsRequest {
+                        roots: Vec<std::path::PathBuf>,
+                    }
+                    let request: RootsRequest = match serde_json::from_str(body) {
+                        Ok(request) => request,
+                        Err(err) => return bad(&format!("Invalid workspace roots request: {err}")),
+                    };
+                    return match self.controller.workspace_roots.replace(&request.roots) {
+                        Ok(roots) => ok(json!({"roots": roots})),
+                        Err(err) => bad(&err),
+                    };
+                }
+                match self.controller.workspace_roots.list() {
+                    Ok(roots) => ok(json!({"roots": roots})),
+                    Err(err) => bad(&err),
+                }
+            }
             #[cfg(target_os = "linux")]
             GetWorkstations => {
                 let Some(project) = query_param_text(path, "project") else {
@@ -5615,6 +5636,14 @@ fn apply_project_settings(
     let mut updated: crate::sandbox::ProjectSettings =
         serde_json::from_value(worker).map_err(|err| BoardError::Io(err.to_string()))?;
     updated.normalize_run_budget().map_err(BoardError::Io)?;
+    // Workspace rules are validated where they are stored: every glob must
+    // compile and every grant shape must be sound before a run depends on
+    // it. Invalid rules are rejected instead of silently ignored.
+    updated
+        .sandbox
+        .workspace_rules
+        .validate()
+        .map_err(BoardError::Io)?;
     if updated
         .repo_map_budget
         .is_some_and(|budget| budget > crate::repo_map::MAX_BUDGET)

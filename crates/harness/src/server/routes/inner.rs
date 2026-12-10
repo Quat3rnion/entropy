@@ -293,6 +293,12 @@ operations! {
         ("GET", "/api/sandbox", Viewer),
     }
 
+    // workspace owner roots for Managed mode grants
+    GetWorkspaceRoots {
+        ("GET", "/api/workspace/roots", Admin, NoBody, "200", ""),
+        ("PUT", "/api/workspace/roots", Admin, Json("*"), "200", ""),
+    }
+
     // workstations
     GetWorkstations {
         ("GET", "/api/workstations", Viewer),

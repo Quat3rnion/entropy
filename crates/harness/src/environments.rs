@@ -235,6 +235,7 @@ impl Runtime {
         settings: &ProjectSettings,
         cancellation: Option<&Cancellation>,
         permit: Option<&crate::resource_guard::Permit>,
+        policy: &crate::sandbox::WorkerPolicy,
     ) -> Result<crate::sandbox::WorkerOutput> {
         let mut values = self.secrets.clone();
         values.extend(
@@ -253,6 +254,7 @@ impl Runtime {
             settings,
             cancellation.or(self.cancellation.as_ref()),
             permit,
+            policy,
         )
     }
 }

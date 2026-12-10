@@ -159,6 +159,8 @@ pub struct Controller {
     pub docs: Arc<crate::docs_cache::DocsStore>,
     pub(crate) environments: Arc<crate::environments::Store>,
     pub(crate) hosts: crate::hosts::Store,
+    /// Owner-eligible host roots for Managed workspace grants (Admin only).
+    pub workspace_roots: crate::workspace_roots::Store,
     #[doc(hidden)]
     pub resources: Arc<crate::resource_guard::Store>,
     pub extensions: Arc<ExtensionManager>,
@@ -358,6 +360,7 @@ impl Controller {
         )?
         .with_event_log(event_log.clone(), &sessions);
         let hosts = crate::hosts::Store::open(dir)?;
+        let workspace_roots = crate::workspace_roots::Store::open(dir)?;
         // Built-in plugin pack: registered as untrusted proposals so the
         // operator grants capabilities deliberately.
         let plugin_store = PluginStore::open(&dir.join("plugins.db"))
@@ -421,6 +424,7 @@ impl Controller {
             docs: Arc::new(crate::docs_cache::DocsStore::open(dir).map_err(|e| e.to_string())?),
             environments: Arc::new(crate::environments::Store::open(dir)?),
             hosts,
+            workspace_roots,
             resources,
             extensions: Arc::new(
                 ExtensionManager::open(&dir.join("extensions.db")).map_err(|e| e.to_string())?,

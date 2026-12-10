@@ -147,5 +147,6 @@ mod web_fetch;
 pub mod web_search;
 mod working_context;
 pub mod workspace;
+pub mod workspace_roots;
 #[cfg(target_os = "linux")]
 mod workstation;

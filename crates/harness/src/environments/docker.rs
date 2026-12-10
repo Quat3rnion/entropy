@@ -205,16 +205,25 @@ fn inspect_image(store: &Store, reference: &str) -> Result<Option<Image>> {
     Ok(Some(image))
 }
 
-fn bind(cmd: &mut Command, source: &Path, read_only: bool) -> Result<()> {
+fn bind_as(cmd: &mut Command, source: &Path, target: &Path, read_only: bool) -> Result<()> {
     let path = source.to_str().ok_or("Docker mount path is not UTF-8.")?;
-    if !source.is_absolute() || path.contains([',', '"', '\n', '\r']) {
+    let dest = target.to_str().ok_or("Docker mount path is not UTF-8.")?;
+    if !source.is_absolute()
+        || !target.is_absolute()
+        || path.contains([',', '"', '\n', '\r'])
+        || dest.contains([',', '"', '\n', '\r'])
+    {
         return Err("Docker mount path contains an unsupported character.".into());
     }
     let flags = if read_only { ",readonly" } else { "" };
     cmd.arg("--mount").arg(format!(
-        "type=bind,src={path},dst={path},bind-recursive=disabled{flags}"
+        "type=bind,src={path},dst={dest},bind-recursive=disabled{flags}"
     ));
     Ok(())
+}
+
+fn bind(cmd: &mut Command, source: &Path, read_only: bool) -> Result<()> {
+    bind_as(cmd, source, source, read_only)
 }
 
 fn mounts(
@@ -222,11 +231,36 @@ fn mounts(
     store: &Store,
     root: &Path,
     writable: Option<&[PathBuf]>,
+    target: &str,
+    policy: &crate::sandbox::WorkerPolicy,
 ) -> Result<()> {
     // Do not bind a host system directory containing the Docker or other
     // runtime sockets, even if it was enrolled as a project directory.
     check_host_mount(store, root)?;
-    bind(cmd, root, writable.is_some())?;
+    bind(cmd, root, writable.is_some() || policy.narrowing.is_some())?;
+    if let Some(plan) = &policy.narrowing {
+        // The narrowed root is read-only. Apply the resolved decisions in
+        // order: masks hide denied paths, binds re-materialize the allowed
+        // ones. This runs before the Git and writable-file binds so those
+        // explicit controller decisions still win. The build target
+        // directory stays writable, like the bwrap seam.
+        for op in &plan.ops {
+            match op {
+                crate::sandbox::NarrowOp::Mask(path) => {
+                    // A fresh tmpfs is writable; the ro option keeps denied
+                    // paths from being created inside it.
+                    cmd.arg("--tmpfs").arg(format!("{}:ro", path.display()));
+                }
+                crate::sandbox::NarrowOp::Bind { path, write } => {
+                    bind_as(cmd, path, path, !*write)?;
+                }
+            }
+        }
+        let build_dir = root.join(target);
+        if build_dir.exists() {
+            bind(cmd, &build_dir, false)?;
+        }
+    }
     let git = root.join(".git");
     if git
         .symlink_metadata()
@@ -238,6 +272,7 @@ fn mounts(
             bind(cmd, &common, true)?;
         }
     }
+
     for file in writable.into_iter().flatten() {
         if file == &git
             || file.starts_with(&git)
@@ -247,6 +282,9 @@ fn mounts(
             return Err("Invalid writable environment path.".into());
         }
         bind(cmd, file, false)?;
+    }
+    for mount in &policy.mounts {
+        bind_as(cmd, &mount.source, &mount.target, !mount.write)?;
     }
     cmd.arg("--workdir").arg(root);
     Ok(())
@@ -664,6 +702,7 @@ pub(super) fn execute<S: AsRef<OsStr>>(
     settings: &ProjectSettings,
     cancel: Option<&Cancellation>,
     permit: Option<&crate::resource_guard::Permit>,
+    policy: &crate::sandbox::WorkerPolicy,
 ) -> Result<WorkerOutput> {
     if let Some(reason) = cancel.and_then(Cancellation::reason) {
         return Err(reason.into());
@@ -671,7 +710,7 @@ pub(super) fn execute<S: AsRef<OsStr>>(
     let store = &runtime.store;
     let snapshot = &runtime.snapshot;
     let mut create_cmd = create_command(store, settings, false);
-    mounts(&mut create_cmd, store, root, writable)?;
+    mounts(&mut create_cmd, store, root, writable, target, policy)?;
     env_args(
         &mut create_cmd,
         store,
@@ -882,7 +921,14 @@ pub(super) fn build(
         .ok_or_else(|| format!("Base image {reference} is missing."))?;
     let seeded = seed(store, &image, key)?;
     let mut cmd = create_command(store, settings, true);
-    mounts(&mut cmd, store, root, Some(&[]))?;
+    mounts(
+        &mut cmd,
+        store,
+        root,
+        Some(&[]),
+        "target",
+        &Default::default(),
+    )?;
     env_args(
         &mut cmd,
         store,
