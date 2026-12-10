@@ -242,9 +242,10 @@ pub(crate) fn validate_git_url(url: &str) -> Result<(), PluginError> {
     Ok(())
 }
 
-pub(crate) fn clone_package(url: &str, work: &Path) -> Result<PathBuf, PluginError> {
-    validate_git_url(url)?;
-    let root = work.join("checkout");
+/// The hardened Git environment every controller fetch and clone runs in:
+/// no ambient configuration, no prompts, and no protocol beyond `allow`.
+/// Git runs without a shell.
+fn hardened_git(allow: &str) -> Command {
     let mut command = Command::new("/usr/bin/git");
     command
         .env_clear()
@@ -252,13 +253,20 @@ pub(crate) fn clone_package(url: &str, work: &Path) -> Result<PathBuf, PluginErr
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ALLOW_PROTOCOL", "https:ssh")
+        .env("GIT_ALLOW_PROTOCOL", allow)
         .env("GIT_SSH", "/usr/bin/ssh")
         .env("GIT_SSH_VARIANT", "ssh")
         .env("SSH_ASKPASS_REQUIRE", "never");
     if let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") {
         command.env("SSH_AUTH_SOCK", sock);
     }
+    command
+}
+
+pub(crate) fn clone_package(url: &str, work: &Path) -> Result<PathBuf, PluginError> {
+    validate_git_url(url)?;
+    let root = work.join("checkout");
+    let mut command = hardened_git("https:ssh");
     command
         .args([
             "-c",
@@ -275,6 +283,44 @@ pub(crate) fn clone_package(url: &str, work: &Path) -> Result<PathBuf, PluginErr
         .arg(&root);
     run_build(command, "Git clone")?;
     Ok(root)
+}
+
+/// Fetch one pinned revision of an already validated Git URL into `work`
+/// without running any package code: init an empty checkout, fetch the
+/// exact commit, and detach onto it. No hooks, no filters, no submodules
+/// and no redirect following run here. Returns the checkout root.
+pub(crate) fn fetch_pinned(url: &str, revision: &str, work: &Path) -> Result<PathBuf, PluginError> {
+    fs::create_dir_all(work).map_err(io_error)?;
+    // The import URL validation accepts the http form a local or test Git
+    // server serves, so the transport allow list covers it as well.
+    let mut init = hardened_git("https:ssh:http");
+    init.current_dir(work)
+        .args(["-c", "core.hooksPath=/dev/null", "init", "-q"]);
+    run_build(init, "Git init")?;
+    let mut fetch = hardened_git("https:ssh:http");
+    fetch.current_dir(work).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "http.followRedirects=false",
+        "fetch",
+        "--no-recurse-submodules",
+        "--",
+        url,
+        revision,
+    ]);
+    run_build(fetch, "Git fetch")?;
+    let mut checkout = hardened_git("https:ssh:http");
+    checkout.current_dir(work).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "checkout",
+        "-q",
+        "--detach",
+        "FETCH_HEAD",
+    ]);
+    run_build(checkout, "Git checkout")?;
+    Ok(work.to_path_buf())
 }
 
 fn build_ts(

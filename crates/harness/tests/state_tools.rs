@@ -221,6 +221,7 @@ fn tool_catalog_inventories_and_marks_visibility() {
         "agent_delete",
         "skill_add",
         "skill_create",
+        "skill_import",
         "skill_remove",
     ] {
         assert!(

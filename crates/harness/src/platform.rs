@@ -168,6 +168,7 @@ impl PlatformCapabilities {
                     | "agent_delete"
                     | "skill_add"
                     | "skill_create"
+                    | "skill_import"
                     | "skill_remove"
                     | "session_recover"
                     | "goal_update"

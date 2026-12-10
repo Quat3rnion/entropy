@@ -49,6 +49,7 @@ pub mod execution;
 pub mod extension_catalog;
 mod extension_change_tool;
 pub mod extension_lifecycle;
+pub mod extension_source;
 pub mod fixture;
 pub mod forge;
 pub mod forge_cli;

@@ -236,6 +236,7 @@ const GOLDEN: &[&str] = &[
     "settings_show",
     "skill_add",
     "skill_create",
+    "skill_import",
     "skill_manage",
     "skill_remove",
     "skill_view",

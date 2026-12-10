@@ -11,6 +11,7 @@
 
 use crate::controller::Controller;
 use crate::extension_catalog::{ExtensionRecord, ExtensionScope, ExtensionStatus};
+use crate::extension_source::RemoteSource;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -29,6 +30,10 @@ pub enum SkillSource {
     },
     /// Content the proposer authored, bound by its own digest.
     Created { content: String },
+    /// A pinned remote source: a Git repository at one full commit SHA, or
+    /// an archive URL bound by its sha256. Moving refs are refused, and the
+    /// commit re-fetches the source and fails closed on any digest change.
+    Remote(RemoteSource),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +60,10 @@ pub struct PreparedSkillChange {
     staged: Option<ExtensionRecord>,
     /// The exact record the store must still hold (remove only).
     expected: Option<ExtensionRecord>,
+    /// The egress allowlist captured at prepare time for a remote source.
+    /// The commit re-fetches the source under the same policy; other source
+    /// kinds never fetch and keep this empty.
+    egress: Option<Vec<String>>,
 }
 
 impl PreparedSkillChange {
@@ -101,6 +110,16 @@ impl PreparedSkillChange {
                         "kind": "hub",
                         "source_id": source_id,
                         "entry_id": entry_id,
+                    }),
+                    Some(SkillSource::Remote(RemoteSource::Git { url, revision })) => json!({
+                        "kind": "remote_git",
+                        "url": url,
+                        "revision": revision,
+                    }),
+                    Some(SkillSource::Remote(RemoteSource::Archive { url, sha256 })) => json!({
+                        "kind": "remote_archive",
+                        "url": url,
+                        "sha256": sha256,
                     }),
                     _ => json!({"kind": "created"}),
                 };
@@ -165,6 +184,11 @@ impl Controller {
                     format!("proposal:authored@{digest}"),
                 )
             }
+            // A remote source fetches under an egress policy, so it goes
+            // through prepare_skill_import, never through this local path.
+            SkillSource::Remote(_) => {
+                return Err("A remote source needs prepare_skill_import.".into())
+            }
         };
         if self.find_skill(name, scope)?.is_some() {
             return Err("An extension with this name, scope, and kind already exists.".into());
@@ -180,6 +204,11 @@ impl Controller {
                 ..
             } => json!({"kind": "hub", "source_id": source_id, "entry_id": entry_id}),
             SkillSource::Created { .. } => json!({"kind": "created"}),
+            // Unreachable: the content match above already refused remote
+            // sources for this local path.
+            SkillSource::Remote(_) => {
+                return Err("A remote source needs prepare_skill_import.".into())
+            }
         };
         let before = crate::types::revision_of(
             json!({
@@ -214,6 +243,82 @@ impl Controller {
             digest: Some(digest),
             staged: Some(record),
             expected: None,
+            egress: None,
+        })
+    }
+
+    /// Prepare a proposal to stage a skill from a pinned remote source. The
+    /// controller fetches the source at prepare time into a scratch area
+    /// under the state directory, runs none of its code, validates the
+    /// SKILL.md, and binds the approval to the source identity, the pinned
+    /// revision and the content digest. Nothing is written until an
+    /// approved commit re-fetches and revalidates.
+    pub fn prepare_skill_import(
+        &self,
+        name: &str,
+        scope: &ExtensionScope,
+        source: RemoteSource,
+        allowlist: &[String],
+    ) -> Result<PreparedSkillChange, String> {
+        if name.trim().is_empty() {
+            return Err("Extension name is required.".into());
+        }
+        self.check_skill_scope(scope)?;
+        // An archive must hold exactly the digest the proposal declared; the
+        // fetch verifies that pin before the content reaches the gate below.
+        let content = self.fetch_imported_skill(&source, allowlist)?;
+        let digest = crate::skills_hub::check_reviewed(&content, name)?;
+        if self.find_skill(name, scope)?.is_some() {
+            return Err("An extension with this name, scope, and kind already exists.".into());
+        }
+        let scope_key = match scope {
+            ExtensionScope::User => "user".to_string(),
+            ExtensionScope::Project(id) => format!("project:{id}"),
+        };
+        let (source_identity, binding) = match &source {
+            RemoteSource::Git { url, revision } => (
+                json!({"kind": "remote_git", "url": url, "revision": revision}),
+                format!("proposal:remote:git:{url}@{revision}@{digest}"),
+            ),
+            RemoteSource::Archive { url, sha256 } => (
+                json!({"kind": "remote_archive", "url": url, "sha256": sha256}),
+                format!("proposal:remote:archive:{url}@{sha256}@{digest}"),
+            ),
+        };
+        let before = crate::types::revision_of(
+            json!({
+                "expected": "absent",
+                "kind": "skill",
+                "name": name,
+                "scope": scope_key,
+                "source": source_identity,
+                "content_digest": digest,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let record = ExtensionRecord {
+            id: Uuid::new_v4().to_string(),
+            kind: crate::extension_catalog::ExtensionKind::Skill,
+            name: name.into(),
+            source: binding,
+            scope: scope.clone(),
+            status: ExtensionStatus::Available,
+            trusted: false,
+            config: json!({"instructions": content, "files": {}}),
+            note: String::new(),
+            installed_at: None,
+        };
+        Ok(PreparedSkillChange {
+            kind: Kind::Add,
+            name: name.into(),
+            scope: scope.clone(),
+            before_revision: before,
+            source: Some(SkillSource::Remote(source)),
+            digest: Some(digest),
+            staged: Some(record),
+            expected: None,
+            egress: Some(allowlist.to_vec()),
         })
     }
 
@@ -243,6 +348,7 @@ impl Controller {
             digest: None,
             staged: None,
             expected: Some(expected),
+            egress: None,
         })
     }
 
@@ -288,6 +394,16 @@ impl Controller {
                 body
             }
             SkillSource::Created { content } => content.clone(),
+            SkillSource::Remote(source) => {
+                // Re-fetch the pinned source under the egress policy captured
+                // at prepare time. A moved source or a missing pin fails the
+                // proposal closed before anything is written.
+                let allowlist = change
+                    .egress
+                    .as_deref()
+                    .ok_or("The remote import lost its egress policy.")?;
+                self.fetch_imported_skill(source, allowlist)?
+            }
         };
         // Re-validate the reviewed bytes and require the approved digest. A
         // refreshed snapshot or changed content fails the proposal closed.
@@ -378,6 +494,24 @@ impl Controller {
             return Err("Catalogue skill not found in the named source.".into());
         }
         Ok((source, body))
+    }
+
+    /// Fetch a pinned remote source into a scratch area under the state
+    /// directory and return the reviewed SKILL.md text. No code from the
+    /// source runs: a Git repository is fetched and detached onto without
+    /// hooks, filters or submodules, and an archive URL is read as bounded
+    /// raw bytes. The scratch area is removed again once the text is read.
+    fn fetch_imported_skill(
+        &self,
+        source: &RemoteSource,
+        allowlist: &[String],
+    ) -> Result<String, String> {
+        let root = crate::platform::private_dir(&self.dir, "skill-imports", true)?;
+        let work = root.join(format!("import-{}", Uuid::new_v4()));
+        let destinations = self.browser.destinations(allowlist)?;
+        let result = crate::extension_source::fetch_skill_md(source, &work, destinations);
+        let _ = std::fs::remove_dir_all(&work);
+        result
     }
 
     /// Removal is blocked while the extension is in use: enabled, granted to
