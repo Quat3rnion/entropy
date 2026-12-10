@@ -171,10 +171,29 @@ const TOOLS = ['agent_message', 'ask_operator', 'bash_like', 'glob', 'grep', 're
 function fakeChat(t, {sessions = [], transcript = {}, skills = [], respond = {}, chatError = '', skillsStatus = 200, tools = TOOLS, toolsStatus = 200, usage = null} = {}) {
   const st = {calls: [], gets: []};
   const P = t.data.projectId;
+  const drafts = new Map();
+  // The draft routes mirror the controller: a PUT carries the version the client last saw and is
+  // refused with 409 when a different draft is stored; a DELETE compares against the text it names.
+  fake(t.page).route(['GET /api/sessions/{session}/draft', 'PUT /api/sessions/{session}/draft', 'DELETE /api/sessions/{session}/draft'], r => {
+    const req = r.request(), id = r.params.session, url = new URL(req.url());
+    if (url.searchParams.get('project') !== P) return json(r, {error: 'wrong project'}, 404);
+    const body = req.postData() ? req.postDataJSON() : undefined;
+    if (req.method() === 'PUT') {
+      const current = drafts.get(id) ?? null;
+      if ('expected' in body && current !== null && current !== (body.expected ?? null)) return json(r, {text: null}, 409);
+      drafts.set(id, body.text);
+    }
+    if (req.method() === 'DELETE') {
+      if (drafts.has(id) && body && drafts.get(id) !== body.text) return json(r, {text: null}, 409);
+      drafts.delete(id);
+    }
+    return json(r, {text: drafts.get(id) ?? null});
+  });
   // st.reply answers one chat body as {status, body}. POST /api/chat uses it directly; POST /api/chat/stream (M7.26) sends the same answer as
   // one SSE done event, or the error status as JSON, so the suites written for the non-streamed endpoint see the same turns.
   st.reply = body => {
     if (chatError && body.input !== '/help') return {status: 400, body: {error: chatError}};
+    if (drafts.get(body.session_id) === body.input) drafts.delete(body.session_id);
     if (body.input === '/help') return {status: 200, body: {text: HELP, commands: ['/help'], skills: [], tool_calls: [], actions: [{type: 'none'}]}};
     const hit = respond[body.input]; if (hit) return {status: 200, body: typeof hit === 'function' ? hit(body) : hit};
     return {status: 200, body: {text: body.input, commands: [], skills: [], tool_calls: [], actions: []}};

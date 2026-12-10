@@ -376,6 +376,11 @@ operations! {
     GetSessionsSession {
         ("GET", "/api/sessions/{session}", Viewer, NoBody, "200", "Session"),
     }
+    SessionsSessionDraft {
+        ("GET", "/api/sessions/{session}/draft", Viewer, NoBody, "200", "ChatDraft" ; query ["project"]),
+        ("PUT", "/api/sessions/{session}/draft", Operator, Json("ChatDraftUpdate"), "200", "ChatDraft" ; query ["project"]),
+        ("DELETE", "/api/sessions/{session}/draft", Operator, Json("ChatDraftUpdate"), "200", "ChatDraft" ; query ["project"]),
+    }
     GetSessionsSessionTranscript {
         ("GET", "/api/sessions/{session}/transcript", Viewer),
     }

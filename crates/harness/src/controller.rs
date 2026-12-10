@@ -3079,6 +3079,9 @@ impl Controller {
                     .append(id, "user", input)
                     .map_err(|e| e.to_string())?;
                 self.sessions
+                    .set_chat_draft(id, project_id, None, Some(Some(input)))
+                    .map_err(|_| "could not consume chat draft")?;
+                self.sessions
                     .append(id, "assistant", &response.text)
                     .map_err(|e| e.to_string())?;
             }
@@ -3165,6 +3168,11 @@ impl Controller {
                 .and_then(|id| self.rewind_session(id, redo, false));
             match outcome {
                 Ok(report) => {
+                    if let Some(id) = session_id {
+                        self.sessions
+                            .set_chat_draft(id, project_id, None, Some(Some(input)))
+                            .map_err(|_| "could not consume chat draft")?;
+                    }
                     response.text = format!(
                         "{}. Restored {} file(s).{}",
                         if redo { "Redone" } else { "Undone" },
@@ -3231,13 +3239,14 @@ impl Controller {
         if let Some(id) = session_id {
             response.message_index = Some(
                 self.sessions
-                    .append_chat_user(
+                    .append_chat_turn(
                         id,
                         input,
                         &attachments
                             .iter()
                             .map(|record| record.id.as_str())
                             .collect::<Vec<_>>(),
+                        native_input.is_some(),
                     )
                     .map_err(|err| err.to_string())?,
             );

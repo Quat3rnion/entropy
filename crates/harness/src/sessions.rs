@@ -159,7 +159,7 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
         fn fail_running(&self, id: &str) -> Result<(), SessionError>;
         fn stop_with_injection(&self, id: &str, project: Option<&str>, injection: Option<&Injection>) -> Result<(), SessionError>;
         fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError>;
-        fn append_chat_user(&self, id: &str, text: &str, ids: &[&str]) -> Result<i64, SessionError>;
+        fn append_chat_user(&self, id: &str, text: &str, ids: &[&str], consume_draft: bool) -> Result<i64, SessionError>;
         fn deliver_injection(&self, id: &str, kind: Option<InjectionKind>, transcript: bool, close_if_empty: bool) -> Result<Option<Injection>, SessionError>;
         fn finish_subagent(&self, parent: &str, index: i64, text: &str, child: &Session, thinking: &str, instructions: Option<&crate::instructions::Instructions>, failed: bool) -> Result<(), SessionError>;
         fn operator_evidence(&self, project: &str, profile: &str, id: &str) -> Result<Vec<(i64, String)>, String>;
@@ -170,6 +170,12 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     ]
     fn create_session(&self, agent: &str, project: &str, goal: &str, profile: &str, kind: NewSession<'_>) -> Result<(Session, Option<i64>), SessionError>;
     pub fn get(&self, id: &str) -> Result<Option<Session>, SessionError>;
+    pub(crate) fn chat_draft(&self, id: &str, project: &str) -> Result<Option<String>, SessionError>;
+    /// Writes `text` only under its guard: `None` is unconditional, `Some(None)`
+    /// requires no draft to be present and `Some(Some(t))` requires the stored
+    /// draft to be absent or exactly `t`. A guard that does not hold returns
+    /// `false` and leaves the stored draft untouched.
+    pub(crate) fn set_chat_draft(&self, id: &str, project: &str, text: Option<&str>, expected: Option<Option<&str>>) -> Result<bool, SessionError>;
     pub fn list(&self, project: Option<&str>) -> Result<Vec<Session>, SessionError>;
     pub(crate) fn cancellation(&self, id: &str) -> Arc<SessionSignals>;
     pub(crate) fn record_verification(&self, id: &str, payload: &serde_json::Value) -> Result<(), SessionError>;
@@ -243,8 +249,20 @@ impl SessionRegistry {
         ids: &[&str],
     ) -> Result<i64, SessionError> {
         require_operator_session(id)?;
+        self.append_chat_turn(id, text, ids, false)
+    }
+
+    pub(crate) fn append_chat_turn(
+        &self,
+        id: &str,
+        text: &str,
+        ids: &[&str],
+        consume_draft: bool,
+    ) -> Result<i64, SessionError> {
         let _order = self.event_guard();
-        let seq = self.storage.append_chat_user(id, text, ids)?;
+        let seq = self
+            .storage
+            .append_chat_user(id, text, ids, consume_draft)?;
         self.record_message(id, "user", text, Some(seq));
         if !ids.is_empty() {
             self.record_message(id, "attachments", &json!({"ids":ids}).to_string(), None);
@@ -718,7 +736,7 @@ impl SqliteSessionRegistry {
                  id TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL,
                  goal TEXT NOT NULL, status TEXT NOT NULL,
                  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, parent_id TEXT,
-                 profile_id TEXT NOT NULL DEFAULT 'general'
+                 profile_id TEXT NOT NULL DEFAULT 'general', chat_draft TEXT
              );
              CREATE TABLE IF NOT EXISTS transcript (
                  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
@@ -771,6 +789,19 @@ impl SqliteSessionRegistry {
                  SELECT session_id,max(id) FROM transcript GROUP BY session_id;",
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
+        }
+        if tx
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('sessions') WHERE name='chat_draft'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?
+            == 0
+        {
+            // Keep the draft on the session row so deletion cannot orphan it.
+            tx.execute("ALTER TABLE sessions ADD COLUMN chat_draft TEXT", [])
+                .map_err(|e| SessionError::Io(e.to_string()))?;
         }
         tx.commit().map_err(|e| SessionError::Io(e.to_string()))?;
         if conn
@@ -1043,6 +1074,48 @@ impl SqliteSessionRegistry {
             .optional()
             .map_err(|e| SessionError::Io(e.to_string()))?;
         Ok(found)
+    }
+
+    fn chat_draft(&self, id: &str, project: &str) -> Result<Option<String>, SessionError> {
+        self.lock()?
+            .query_row(
+                "SELECT chat_draft FROM sessions WHERE id=?1 AND project=?2 AND parent_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM card_sessions WHERE session_id=?1)",
+                params![id, project],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| SessionError::Io(e.to_string()))?
+            .ok_or_else(|| SessionError::NotFound(id.into()))
+    }
+
+    fn set_chat_draft(
+        &self,
+        id: &str,
+        project: &str,
+        text: Option<&str>,
+        expected: Option<Option<&str>>,
+    ) -> Result<bool, SessionError> {
+        let (expected, unconditional) = match expected {
+            None => (None, true),
+            Some(inner) => (inner, false),
+        };
+        self.lock()?
+            .query_row(
+                "UPDATE sessions
+                 SET chat_draft=CASE WHEN ?5 THEN ?3
+                                     WHEN chat_draft IS NULL THEN ?3
+                                     WHEN ?4 IS NOT NULL AND chat_draft=?4 THEN ?3
+                                     ELSE chat_draft END
+                 WHERE id=?1 AND project=?2 AND parent_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM card_sessions WHERE session_id=?1)
+                 RETURNING chat_draft IS ?3",
+                params![id, project, text, expected, unconditional],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| SessionError::Io(e.to_string()))?
+            .ok_or_else(|| SessionError::NotFound(id.into()))
     }
 
     fn list(&self, project: Option<&str>) -> Result<Vec<Session>, SessionError> {
@@ -1350,7 +1423,13 @@ impl SqliteSessionRegistry {
         Ok(())
     }
 
-    fn append_chat_user(&self, id: &str, text: &str, ids: &[&str]) -> Result<i64, SessionError> {
+    fn append_chat_user(
+        &self,
+        id: &str,
+        text: &str,
+        ids: &[&str],
+        consume_draft: bool,
+    ) -> Result<i64, SessionError> {
         let mut conn = self.lock()?;
         (|| -> rusqlite::Result<i64> {
             let tx = conn.transaction()?;
@@ -1366,6 +1445,12 @@ impl SqliteSessionRegistry {
             }
             tx.execute("DELETE FROM session_rewinds WHERE session_id=?1", [id])?;
             tx.execute("UPDATE sessions SET updated_at = ?1 WHERE id = ?2", params![at, id])?;
+            if consume_draft {
+                tx.execute(
+                    "UPDATE sessions SET chat_draft=NULL WHERE id=?1 AND chat_draft=?2",
+                    params![id, text],
+                )?;
+            }
             tx.commit()?;
             Ok(index)
         })().map_err(|err| SessionError::Io(format!("append: {err}")))

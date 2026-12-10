@@ -27,6 +27,7 @@
   import {turnCheckpoints, restoreRows} from '../lib/checkpoints.js';
   import {isReviewerSession} from '../lib/sessions.js';
   import {chatScope, lastChat, rememberChat, readingPosition, bookmark} from '../lib/chatView.js';
+  import {chatDrafts} from '../lib/chatDraft.js';
   import {zenParts, runs as zenRuns, workStats, callStats} from '../lib/zen.js';
   import {ui, projectLabel, goTo, submit, cards, need} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
@@ -60,7 +61,7 @@
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
   let commands = $state(null), cmdErr = $state(''), cmdLoading = $state(false), skills = $state(null), skillErr = $state(''), tools = $state(null), toolErr = $state('');
   let usage = $state(null), usageErr = $state(''), routes = $state(null), providers = $state(null), modelErr = $state(''), noRoutes = $state(false), routesErr = $state('');
-  let text = $state(''), sending = $state(false), listEl = $state(), starting = $state(false);
+  let text = $state(''), composer = $state(), sending = $state(false), listEl = $state(), starting = $state(false);
   let listHeight = $state(0);
   // Streaming (M7.26): the turn being streamed, its AbortController, whether the list follows the stream, operator choices per thinking block and per approval.
   let streaming = $state(false), follow = $state(true), thinkOpen = $state({}), decisions = $state({}), rev = $state(0);
@@ -152,6 +153,11 @@
   // A subagent's own session is read-only for chat: the controller refuses POST /api/chat for it.
   const parentOf = $derived(sel?.parent_id || '');
   const cardRun = $derived(sel?.card_id || '');
+  function sessionDraft(id, project = ui.project) {
+    return chatDrafts.forSession(scope, project, id,
+      () => chatScope(ui.auth, project) === scope && !need('PUT', '/sessions/id/draft'));
+  }
+  const promptDraft = $derived(!parentOf && !cardRun && (sel || recorded) ? sessionDraft(eff) : null);
   // @agent completion: GET /api/agents?project=ID lists the effective definitions of this project; the global list is the fallback.
   let projAgents = $state(null);
   const agentSugg = $derived([
@@ -184,6 +190,7 @@
   }
   function newChat() {
     if (newChatDisabled) return;
+    composer?.discardDraft();
     selectSession('');
     recorded = ''; text = ''; draftProfile = ''; sessOpen = false;
     delete ui.chat[draftKey];
@@ -309,8 +316,9 @@
   const store = (k, turn) => { if (!mounted && k === draftKey && recorded) return; const list = ui.chat[k] ?? []; ui.chat[k] = list.some(x => x.id === turn.id) ? list.map(x => (x.id === turn.id ? structuredClone(turn) : x)) : [...list, structuredClone(turn)]; rev++; };
   const refusal = (k, at, input, message, attachments = []) => { ui.chat[k] = [...(ui.chat[k] ?? []), {id: at + 'e', at, input, error: message, actions: [], tools: [], text: '', parts: [], attachments}]; };
   const now = () => performance.now();
-  function bindRecorded(k, made, turn) {
+  function bindRecorded(k, made, turn, submitted) {
     if (!mounted || k !== key || k !== draftKey || eff || typeof made !== 'string' || !made) return;
+    if (text && text !== submitted && !need('PUT', '/sessions/id/draft')) sessionDraft(made)?.edit(text);
     recorded = made; turn.recordingStarted = made;
     sessionProfiles[made] = draftProfile || 'general';
     if (ui.reopenChat) rememberChat(scope, made);
@@ -321,8 +329,9 @@
   // composer clears then; the rest arrives in the background. POST /api/chat is used only when the stream endpoint is absent (404/405) or cannot be opened.
   // M7.32: att = {ids, records} of the files sent with the message (from the composer chips). Their IDs go out as attachment_ids, and the turn
   // keeps the records for the thumbnails under the message.
-  async function send(input, att = null) {
+  async function send(input, att = null, cleanup = null) {
     if (reviewerSession) return false;
+    const submitted = att ? text : '';
     if (!specialist && (input.trim() === '/undo' || input.trim() === '/redo')) return rewind(input.trim().slice(1));
     // The records come from the composer's state; a plain copy, because the turn is stored with structuredClone.
     const ids = Array.isArray(att?.ids) ? [...att.ids] : [], recs = ids.length ? $state.snapshot(att.records ?? []) : [];
@@ -344,7 +353,9 @@
     if (!res || res.status === 404 || res.status === 405 || !res.body) {
       try {
         const r = await post('/chat', body, 120000), turn = finishTurn(withAtt(streamTurn(input, at, id)), r, now());
-        bindRecorded(k, r?.session_id, turn); store(k, turn);
+        bindRecorded(k, r?.session_id, turn, submitted); store(k, turn);
+        // A completed response is a terminal acceptance: the draft may be cleaned up.
+        cleanup?.();
         if (r?.context && k === key) ctx = r.context; if (sid) loadSessions(); return true;
       }
       catch (e) { refusal(k, at, input, e.message, recs); return false; }
@@ -356,10 +367,12 @@
       sending = false; await scroll(); return false;
     }
     const turn = withAtt(streamTurn(input, at, id)); store(k, turn); abortCtl = ctl; streaming = true; sending = false; streamSid = eff; streamKey = k; stopErr = ''; injectErr = '';
-    streamTurnRef = turn; read(res, turn, k, ctl);
+    streamTurnRef = turn; read(res, turn, k, ctl, submitted, cleanup);
     return true;
   }
-  async function read(res, turn, k, ctl) {
+  // cleanup is the composer's draft handoff: it runs only after the turn reaches its end with the controller's done answer,
+  // never while the stream is still running or when it broke, so a failed send keeps the draft.
+  async function read(res, turn, k, ctl, submitted, cleanup) {
     let frame = 0;
     const flush = () => { frame = 0; store(k, turn); };
     const later = () => { if (!frame) frame = requestAnimationFrame(flush); };
@@ -381,7 +394,7 @@
       const made = name === 'subagent_started' ? turn.parentSession :
         (name === 'session_started' || name === 'done') && typeof data?.session_id === 'string' ? data.session_id : '';
       if (made && !streamSid) {
-        streamSid = made; bindRecorded(k, made, turn);
+        streamSid = made; bindRecorded(k, made, turn, submitted);
       }
       // The meter follows the stream: each model request reports its prompt size; the done answer carries the recorded snapshot.
       if (k === key && name === 'context') ctx = fromEvent(normalize(ctx) ?? ctx, data);
@@ -398,6 +411,7 @@
       if (ctl.signal.aborted || turn.stopVia === 'controller') stopTurn(turn, now()); else applyEvent(turn, 'error', `The stream broke: ${e.message}. What arrived is kept.`, now());
     } finally {
       if (frame) cancelAnimationFrame(frame); flush(); streaming = false; abortCtl = null; stopping = false; clearTimeout(stopTimer); streamTurnRef = null; loadUsage(); if (sid) loadSessions(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory();
+      if (cleanup && turn.done) cleanup();
     }
   }
   // Without a recorded session there is nothing the controller can stop by id: the page stops listening (the fetch is aborted).
@@ -443,7 +457,13 @@
   const lastIsText = t => t.parts?.at(-1)?.kind === 'text';
   async function startSession() {
     if (starting || !ui.project) return; starting = true;
-    try { const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat', ...(profileId ? {profile_id: profileId} : {})}); if (mounted) { selectSession(s.id); await loadSessions(); } }
+    try {
+      const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat', ...(profileId ? {profile_id: profileId} : {})});
+      if (mounted) {
+        if (!eff && text && !need('PUT', '/sessions/id/draft')) sessionDraft(s.id)?.edit(text);
+        sessions = [...(sessions ?? []), s]; selectSession(s.id); await loadSessions();
+      }
+    }
     catch (e) { sessErr = e.message; } finally { starting = false; }
   }
   // Persisted transcript entries (M7.28): tool rows recorded between a message and the answer sit inside the answer, as in the live stream; an
@@ -795,7 +815,7 @@
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
     {#if injectErr}<p class="note bad slim" role="alert" data-inject-error>{injectErr}</p>{/if}
     {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
-    {:else}<ChatComposer bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
+    {:else}<ChatComposer bind:this={composer} draft={promptDraft} bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
       onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
     {/if}
     {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>

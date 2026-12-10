@@ -75,6 +75,9 @@ module.exports = suite('uploads', [
     assert.deepEqual(att.posts, [{session_id: SID, name: 'hello.txt', mime: 'text/plain', data: 'aGVsbG8gd29ybGQ='}]); assert.equal(await composer(t).inputValue(), 'please read [file: hello.txt] ', 'the chip token is not at the caret'); assert.ok(att.gets > before, 'the list was not refreshed after the upload');
     assert.match(await chip(t, 'hello.txt').innerText(), /hello\.txt\s*11 B/); await t.page.locator('.up-list > summary').click(); const row = t.page.locator('[data-attachment="hello.txt"]'); await row.waitFor(); assert.match(await row.innerText(), /11 B[\s\S]*text\/plain[\s\S]*stored on the controller host at\s*\/state\/attachments\/ses-up-1\/att-1-aaaa/); assert.match(await row.innerText(), /sha256 [a0-9]{12}/);
     assert.ok(!(await t.page.locator('form.composer').innerHTML()).includes('aGVsbG8gd29ybGQ='), 'the encoded bytes are in the page'); await noOverflow(t); await t.shot(`up-chip-${t.vpName}.png`);
+    await t.page.reload();
+    await t.page.waitForFunction(() => document.querySelector('textarea[role=combobox]')?.value === 'please read ');
+    assert.equal(await chip(t, 'hello.txt').count(), 0, 'an attachment must not be restored as an unsent draft');
   }},
   {name: 'limits and the provider notice are visible in the composer; oversized, empty, dotted and path-like files are refused before any request', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const {att} = await open(t); assert.match(await t.page.locator('[data-limit]').innerText().catch(async () => await t.page.locator('[data-limit]').textContent()), /Files up to 10 MB\. Attached file content may be sent to the providers you configured/);

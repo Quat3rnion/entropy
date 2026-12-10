@@ -16,6 +16,67 @@ const empty = t => H.conv(t).getByText(/No messages yet/).waitFor({timeout: 3000
 const spec = {needs: ['project'], noWaitRows: true, allowResourceErrors: true};
 
 module.exports = suite('chat-restore', [
+  {...spec, name: 'Unsent session drafts survive switching and reload, never send on restore, and clear only on request', viewports: ['desktop', 'mobile'], fn: async t => {
+    const other = H.SESS('ses-other', 'Second discussion'), st = fixture(t, [saved, other]);
+    await H.chatOpen(t);
+    const area = H.composer(t), value = expected => t.page.waitForFunction(s => document.querySelector('textarea[role=combobox]')?.value === s, expected, {timeout: 2000});
+    await H.pick(t, 'Record in session', /Completed design review/);
+    await area.fill('  first draft\nsecond line');
+    await H.pick(t, 'Record in session', /Second discussion/);
+    await value('');
+    await area.fill('another draft');
+    await H.pick(t, 'Record in session', /Completed design review/);
+    await value('  first draft\nsecond line');
+    await area.press('End'); await area.press('!');
+    await t.page.reload(); await value('  first draft\nsecond line!');
+    assert.equal(await t.page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('first draft')), false);
+    assert.equal(st.calls.length, 0);
+    const discard = t.page.getByRole('button', {name: 'Discard draft', exact: true});
+    await discard.focus(); await H.noOverflow(t); await t.shot(`draft-${t.vpName}.png`);
+    await discard.press('Enter');
+    await t.page.getByRole('button', {name: 'Confirm discard', exact: true}).press('Enter');
+    await value(''); await t.page.reload(); await value('');
+    await H.pick(t, 'Record in session', /Second discussion/); await value('another draft');
+    await area.press('Enter'); await value(''); assert.equal(st.calls.length, 1);
+    await t.page.reload(); await H.conv(t).getByText('The transcript is empty.').waitFor(); await value('');
+    await area.fill('leave this session');
+    await t.page.getByText('Draft saved.', {exact: true}).waitFor();
+    await H.sessionPop(t); await t.combo('Record in session').press('Escape');
+    await t.page.getByRole('button', {name: 'New chat', exact: true}).press('Enter');
+    await empty(t); await value('');
+    await H.pick(t, 'Record in session', /Second discussion/); await value('');
+    assert.equal(st.calls.length, 1);
+  }},
+  {...spec, name: 'Draft storage failure keeps the prompt in the tab and does not block Send', fn: async t => {
+    const st = fixture(t);
+    await controller(t.page, 'chat-restore').route(['GET /api/sessions/{session}/draft', 'PUT /api/sessions/{session}/draft'], r => r.abort());
+    await H.chatOpen(t); await H.pick(t, 'Record in session', /Completed design review/);
+    const area = H.composer(t);
+    await area.fill('still editable');
+    await t.page.getByText(/Draft storage unavailable/).waitFor();
+    await t.go('board'); await t.go('chat'); await restored(t);
+    assert.equal(await area.inputValue(), 'still editable');
+    assert.equal(st.calls.length, 0);
+    await area.press('Enter');
+    await H.conv(t).getByText('still editable', {exact: true}).first().waitFor();
+    assert.equal(st.calls.length, 1);
+    assert.equal(await area.inputValue(), '');
+  }},
+  {...spec, name: 'Starting a recorded session to attach a file preserves the unrecorded prompt', fn: async t => {
+    const rows = [], st = fixture(t, rows);
+    await controller(t.page, 'chat-restore').route(['POST /api/sessions'], r => {
+      const row = {...H.SESS('ses-new', 'Operator chat'), project: t.data.projectId};
+      rows.push(row); return json(r, row, 201);
+    });
+    await H.chatOpen(t);
+    const area = H.composer(t);
+    await area.fill('attach before sending');
+    await H.startRecorded(t);
+    await t.page.getByText('Draft saved.', {exact: true}).waitFor({timeout: 2000});
+    await t.page.reload();
+    await t.page.waitForFunction(() => document.querySelector('textarea[role=combobox]')?.value === 'attach before sending', null, {timeout: 2000});
+    assert.equal(st.calls.length, 0);
+  }},
   {...spec, name: 'Chat reopens the last completed transcript on Back and reload without writes', viewports: ['desktop', 'mobile'], fn: async t => {
     const st = fixture(t);
     await H.chatOpen(t);
@@ -96,7 +157,8 @@ module.exports = suite('chat-restore', [
     await H.composer(t).press('ArrowUp'); assert.equal(await H.composer(t).inputValue(), '');
     await t.rail().locator('.proj-item', {hasText: p.name}).click(); await restored(t);
     account = 'two'; await t.page.reload(); await empty(t); assert.equal(visits(), first + 1);
-    account = 'one'; await t.page.reload(); await restored(t); assert.equal(st.writes.length, 1);
+    account = 'one'; await t.page.reload(); await restored(t);
+    assert.equal(st.writes.filter(path => !path.includes('/draft?')).length, 1, 'only the explicit Send can add a turn');
   }},
   ...[false, true].map(crossProject => ({...spec, name: `An explicit parent-chat link in ${crossProject ? 'another' : 'the current'} project wins over the last chat`, fn: async t => {
     const parent = H.SESS('ses-parent', 'Linked parent'), child = {...H.SESS('ses-child', 'Child chat'), parent_id: parent.id};

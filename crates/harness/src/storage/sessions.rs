@@ -44,6 +44,12 @@ struct Message {
     rewind: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct DraftRow {
+    data: Session,
+    chat_draft: Option<String>,
+}
+
 impl From<Failure> for SessionError {
     fn from(error: Failure) -> Self {
         Self::Io(error.0)
@@ -56,6 +62,21 @@ impl SurrealStorage {
             db,
             cancels: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn draft_row(tx: &Query<'_>, id: &str, project: &str) -> Result<DraftRow, SessionError> {
+        let row: Option<DraftRow> = tx
+            .value(
+                "SELECT data, chat_draft FROM ONLY type::record('entropy_session', $id)",
+                json!({"id":id}),
+            )
+            .map_err(SessionError::Io)?;
+        row.filter(|row| {
+            row.data.project == project
+                && row.data.parent_id.is_none()
+                && row.data.card_id.is_none()
+        })
+        .ok_or_else(|| SessionError::NotFound(id.into()))
     }
 
     fn append_message(
@@ -240,6 +261,42 @@ impl SessionStorage for SurrealStorage {
 
     fn get(&self, id: &str) -> Result<Option<Session>, SessionError> {
         self.db.read().get(SESSION, id).map_err(SessionError::Io)
+    }
+
+    fn chat_draft(&self, id: &str, project: &str) -> Result<Option<String>, SessionError> {
+        Ok(Self::draft_row(&self.db.read(), id, project)?.chat_draft)
+    }
+
+    fn set_chat_draft(
+        &self,
+        id: &str,
+        project: &str,
+        text: Option<&str>,
+        expected: Option<Option<&str>>,
+    ) -> Result<bool, SessionError> {
+        self.db.transaction(|tx| {
+            let row = Self::draft_row(tx, id, project)?;
+            // The guard holds when it is absent (unconditional), when no draft
+            // is stored, or when the stored draft matches the expected text.
+            let held = match expected {
+                None => true,
+                Some(None) => row.chat_draft.is_none(),
+                Some(Some(text)) => match row.chat_draft.as_deref() {
+                    None => true,
+                    Some(draft) => draft == text,
+                },
+            };
+            if !held {
+                return Ok(false);
+            }
+            // Store alongside the session, but outside the public session data.
+            tx.exec(
+                "UPDATE ONLY type::record('entropy_session', $id) SET chat_draft=$text RETURN NONE",
+                json!({"id":id,"text":text}),
+            )
+            .map_err(SessionError::Io)?;
+            Ok(true)
+        })
     }
 
     fn list(&self, project: Option<&str>) -> Result<Vec<Session>, SessionError> {
@@ -453,7 +510,13 @@ impl SessionStorage for SurrealStorage {
         self.db.read().upsert(INSTRUCTIONS, id, instructions)
     }
 
-    fn append_chat_user(&self, id: &str, text: &str, ids: &[&str]) -> Result<i64, SessionError> {
+    fn append_chat_user(
+        &self,
+        id: &str,
+        text: &str,
+        ids: &[&str],
+        consume_draft: bool,
+    ) -> Result<i64, SessionError> {
         self.db.transaction(|tx| {
             let now = Utc::now();
             let index = Self::append_message(tx, id, "user", text, now)?;
@@ -465,6 +528,14 @@ impl SessionStorage for SurrealStorage {
                 json!({"id":id}),
             )
             .map_err(SessionError::Io)?;
+            if consume_draft {
+                tx.exec(
+                    "UPDATE ONLY type::record('entropy_session', $id)
+                     SET chat_draft=NULL WHERE chat_draft=$text RETURN NONE",
+                    json!({"id":id,"text":text}),
+                )
+                .map_err(|_| SessionError::Io("could not consume chat draft".into()))?;
+            }
             Self::update_time(tx, id, now)?;
             Ok(index)
         })

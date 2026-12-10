@@ -21,7 +21,7 @@
   import PendingQueue from './PendingQueue.svelte';
   import ChatInputDivider from './ChatInputDivider.svelte';
 
-  let {text = $bindable(''), sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
+  let {text = $bindable(''), draft = null, sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
     onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
     conversation, agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject} = $props();
   let injecting = $state(false);
@@ -58,6 +58,37 @@
     return () => { current = false; };
   });
   const live = $derived(chipsInText(text, chips));
+  let draftState = $state(''), epoch = 0, edits = 0;
+  $effect(() => {
+    const session = sid, current = draft, visit = ++epoch;
+    hist = {index: null, draft: ''}; draftState = '';
+    text = current?.text ?? '';
+    if (!current) return;
+    const off = current.subscribe(state => {
+      draftState = state;
+      if (state === 'restored') text = current.text;
+    });
+    const rev = current.revision, before = edits;
+    void current.load().then(value => {
+      if (visit === epoch && before === edits && current.revision === rev && session === sid) text = value;
+    });
+    const leave = () => { void current.flush(true); };
+    window.addEventListener('pagehide', leave);
+    return () => { epoch++; window.removeEventListener('pagehide', leave); void current.flush(); off(); };
+  });
+  function setText(value) {
+    text = value; edits++;
+    if (!draft || need('PUT', '/sessions/id/draft')) return;
+    // Persist only the typed prompt. Inline chip tokens and uploaded records
+    // stay in the attachment flow. Preserve indentation and trailing newlines.
+    let plain = value;
+    for (const chip of chips) while (plain.includes(chip.token)) plain = removeToken(plain, chip.token).text;
+    if (plain !== draft.text) draft.edit(plain);
+  }
+  export function discardDraft() {
+    if (draft && !need('DELETE', '/sessions/id/draft') && (draft.present || draftState === 'loading')) draft.discard();
+    text = ''; chips = []; undo = null; caret = 0; hist = {index: null, draft: ''}; area?.focus();
+  }
   // M7.27: only the skills this message names ($name) show as chips; removing one removes its tokens from the text.
   const usedSkills = $derived(activeSkills(text, skills ?? []));
   function removeSkill(n) { const next = dropSkill(text, n); put(next, Math.min(area?.selectionStart ?? next.length, next.length)); }
@@ -73,7 +104,7 @@
 
   const sync = () => { caret = area?.selectionStart ?? text.length; };
   function oninput() { dismissed = false; active = 0; hist = {index: null, draft: ''}; undo = null; sync(); }
-  async function put(next, at) { text = next; await tick(); area?.focus(); area?.setSelectionRange(at, at); caret = at; }
+  async function put(next, at) { setText(next); await tick(); area?.focus(); area?.setSelectionRange(at, at); caret = at; }
 
   function accept(i = active) {
     const item = items[i]; if (!item || !token) return;
@@ -101,15 +132,26 @@
 
   async function send(action = (streaming ? 'queue' : 'send')) {
     if (sending || injecting || !text.trim() || !project || opNeed || locked) return;
-    const message = text;
+    const message = text, visit = epoch, owner = draft;
+    // Draft cleanup never runs here for a send: the send handler owns it and
+    // only fires after the controller accepted the turn for good. A refused or
+    // broken send keeps the draft, so the prompt is never lost.
+    const accepted = () => {
+      ui.chatHistory[historyScope] = pushHistory(ui.chatHistory[historyScope], message);
+      if (visit !== epoch || text !== message) return false;
+      hist = {index: null, draft: ''}; text = ''; caret = 0;
+      return true;
+    };
     if (action !== 'send') {
       if (!guidanceSession || stopping) return;
       if (live.length) { uploadErr = 'Steer and Queue take text only. Remove the attachments or wait to send.'; return; }
       injecting = true; uploadErr = '';
+      const done = owner?.submitting(true);
       try {
         if (await oninject?.(action, message.trim())) {
-          ui.chatHistory[historyScope] = pushHistory(ui.chatHistory[historyScope], message); hist = {index: null, draft: ''};
-          if (text === message) { text = ''; caret = 0; }
+          // An accepted steer or queue is terminal for this text: clean up now.
+          done?.();
+          accepted();
         }
       } finally { injecting = false; }
       await tick(); area?.focus();
@@ -119,8 +161,9 @@
     if (r.missing.length) { uploadErr = `${r.missing.map(c => c.name).join(', ')} is not in the controller's attachment list any more, so it was not sent. Remove it from the message or attach it again.`; return; }
     uploadErr = '';
     // M7.32: the files go as attachment_ids; the text carries no path. The records travel with the turn, so its thumbnails show at once.
-    const ok = await onsend(r.input, {ids: r.ids, records: r.sent});
-    if (ok) { ui.chatHistory[historyScope] = pushHistory(ui.chatHistory[historyScope], text); hist = {index: null, draft: ''}; text = ''; caret = 0; chips = chips.filter(c => !r.sent.some(x => x.id === c.id)); undo = null; }
+    const done = owner?.submitting(r.input !== owner.text || /^[/@]/.test(r.input));
+    const ok = await onsend(r.input, {ids: r.ids, records: r.sent}, done);
+    if (ok && accepted()) { chips = chips.filter(c => !r.sent.some(x => x.id === c.id)); undo = null; }
     await tick(); area?.focus();
   }
 
@@ -136,11 +179,13 @@
     queue.forEach(upload);
   }
   async function upload(file) {
-    const key = uid + Math.random();
+    const key = uid + Math.random(), session = sid, visit = epoch;
     uploading = [...uploading, {key, name: file.name}];
     try {
       const data = await toBase64(file), mime = file.type || 'application/octet-stream';
-      const rec = await post('/chat/attachments', {session_id: sid, name: file.name || imageFileName(mime), mime, data}, 120000);
+      if (visit !== epoch) return;
+      const rec = await post('/chat/attachments', {session_id: session, name: file.name || imageFileName(mime), mime, data}, 120000);
+      if (visit !== epoch) return;
       local.set(rec.id, {file, url: isImage(mime) ? URL.createObjectURL(file) : ''});
       attach(rec);
       await loadRecords();
@@ -161,12 +206,12 @@
   const drop = e => { if (!hasFiles(e)) return; e.preventDefault(); dragOver = false; addFiles(e.dataTransfer.files); };
 
   // ---- chips ----
-  function removeChip(c) { const r = removeToken(text, c.token); undo = {chip: c, at: r.at}; text = r.text; tick().then(() => area?.focus()); }
+  function removeChip(c) { const r = removeToken(text, c.token); undo = {chip: c, at: r.at}; setText(r.text); tick().then(() => area?.focus()); }
   function undoRemove() { if (!undo) return; const r = insertToken(text, undo.chip.token, undo.at); undo = null; put(r.text, r.caret); }
   const record = id => (records ?? []).find(r => r.id === id);
   function show(c) { const rec = record(c.id); preview = {id: c.id, name: c.name, rec, local: local.get(c.id) ?? null, text: null}; const l = local.get(c.id); if (l && /^text\/|json|xml|javascript|yaml|csv|markdown/i.test(l.file.type) || (l && /\.(txt|md|log|json|ya?ml|toml|csv|rs|js|ts|py|sh|css|html)$/i.test(l.file.name))) l.file.slice(0, 4000).text().then(t => { if (preview?.id === c.id) preview = {...preview, text: t}; }); }
   async function removeRecord(rec) {
-    try { await del(`/chat/attachments/${enc(rec.id)}`); const c = chips.find(x => x.id === rec.id); if (c) { text = removeToken(text, c.token).text; chips = chips.filter(x => x.id !== rec.id); } local.get(rec.id)?.url && URL.revokeObjectURL(local.get(rec.id).url); local.delete(rec.id); uploadErr = ''; }
+    try { await del(`/chat/attachments/${enc(rec.id)}`); const c = chips.find(x => x.id === rec.id); if (c) { setText(removeToken(text, c.token).text); chips = chips.filter(x => x.id !== rec.id); } local.get(rec.id)?.url && URL.revokeObjectURL(local.get(rec.id).url); local.delete(rec.id); uploadErr = ''; }
     catch (e) { uploadErr = `${rec.name}: ${e.message}`; }
     await loadRecords();
   }
@@ -239,7 +284,7 @@
       </ul>
     {/if}
     <label class="field"><span class="sr">Message to the orchestrator</span>
-      <textarea id="message-{uid}" bind:this={area} bind:value={text} rows="2" role="combobox" aria-label="Message to the orchestrator" aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
+      <textarea id="message-{uid}" bind:this={area} bind:value={() => text, setText} rows="2" role="combobox" aria-label="Message to the orchestrator" aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
         aria-describedby={hint ? `command-hint-${uid}` : undefined}
         aria-activedescendant={open ? `sug-${uid}-${active}` : undefined} aria-haspopup="listbox" spellcheck="false"
         disabled={!!locked} placeholder={locked || (specialist ? `Message ${specialist}. $ skills, @ profiles, + attach` : 'Message the orchestrator. / commands, $ skills, @ agents and tools, + attach')} oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
@@ -291,6 +336,12 @@
       </div>
     </div>
   </div>
+  {#if draft && !locked && ((text && draft.present) || draftState === 'local' || draftState === 'loading')}
+    <div class="cluster">
+      <span class="hint xs" role="status">{draftState === 'loading' ? 'Loading draft…' : draftState === 'local' ? 'Draft storage unavailable. Edits stay in this tab.' : need('PUT', '/sessions/id/draft') ? 'Read-only draft.' : draftState === 'saving' ? 'Saving draft…' : 'Draft saved.'}</span>
+      {#if text && !need('DELETE', '/sessions/id/draft')}<ConfirmButton label="Discard draft" confirmLabel="Confirm discard" small disabled={sending || injecting} onconfirm={discardDraft} />{/if}
+    </div>
+  {/if}
   {#if uploadErr}<p class="note bad" role="alert" data-upload-error>{uploadErr}</p>{/if}
   {#if cmdErr}<p class="hint err">Slash commands could not be loaded, so they are not suggested: {cmdErr}</p>{:else if cmdLoading}<p class="hint xs" role="status">Loading slash commands from the controller...</p>{/if}
   {#if skillErr}<p class="hint err">Skills could not be loaded, so only the built-in skill is suggested: {skillErr}</p>{/if}

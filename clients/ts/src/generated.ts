@@ -20336,6 +20336,148 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/sessions/{session}/draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET sessions/{session}/draft */
+        get: {
+            parameters: {
+                query: {
+                    project: string;
+                };
+                header?: never;
+                path: {
+                    session: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChatDraft"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        /** PUT sessions/{session}/draft */
+        put: {
+            parameters: {
+                query: {
+                    project: string;
+                };
+                header?: never;
+                path: {
+                    session: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ChatDraftUpdate"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChatDraft"];
+                    };
+                };
+                /** @description The stored draft does not match the expected version, so the write was refused and nothing changed. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChatDraft"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        /** DELETE sessions/{session}/draft */
+        delete: {
+            parameters: {
+                query: {
+                    project: string;
+                };
+                header?: never;
+                path: {
+                    session: string;
+                };
+                cookie?: never;
+            };
+            /** @description Omit the body to discard unconditionally. With a body, discard only if the text matches exactly. */
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["ChatDraftUpdate"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChatDraft"];
+                    };
+                };
+                /** @description The stored draft does not match the expected version, so the write was refused and nothing changed. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChatDraft"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sessions/{session}/inject": {
         parameters: {
             query?: never;
@@ -21879,6 +22021,14 @@ export interface components {
             label?: string;
             /** @enum {string} */
             runtime?: "lua" | "rust-wasm" | "ts-wasm" | "ts-process" | "rust-process";
+        };
+        ChatDraft: {
+            text: string | null;
+        };
+        ChatDraftUpdate: {
+            /** @description The draft text the client last saw, or null when no draft was present. Omit it for an unconditional write. With a value, the write is refused with 409 unless the stored draft is absent or matches it exactly. */
+            expected?: string | null;
+            text: string;
         };
         ChatRequest: {
             attachment_ids?: string[];

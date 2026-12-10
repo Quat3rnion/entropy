@@ -21,7 +21,11 @@ pub fn document() -> Value {
             .map(|name| json!({"name":name,"in":"path","required":true,"schema":{"type":"string"}}))
             .collect();
         for name in route.query {
-            params.push(json!({"name":name,"in":"query","schema":{"type":"string"}}));
+            let mut param = json!({"name":name,"in":"query","schema":{"type":"string"}});
+            if path == "/api/sessions/{session}/draft" && *name == "project" {
+                param["required"] = json!(true);
+            }
+            params.push(param);
         }
         let status = route.response.status;
         let output = route.response.schema;
@@ -131,8 +135,20 @@ pub fn document() -> Value {
             operation["responses"]["204"] = json!({"description":"No active run."});
         }
         if let super::routes::RequestShape::Json(input) = route.request {
-            operation["requestBody"] = json!({"required": !matches!(input,"*" | "Approve" | "StopSession"),
+            let draft_route = path == "/api/sessions/{session}/draft";
+            let optional_draft = draft_route && verb == "delete";
+            operation["requestBody"] = json!({"required": !(optional_draft || matches!(input,"*" | "Approve" | "StopSession")),
                 "content":{"application/json":{"schema":reference(if input == "*" {""} else {input}, &schemas)}}});
+            if optional_draft {
+                operation["requestBody"]["description"] =
+                    json!("Omit the body to discard unconditionally. With a body, discard only if the text matches exactly.");
+            }
+            if draft_route {
+                operation["responses"]["409"] = json!({
+                    "description":"The stored draft does not match the expected version, so the write was refused and nothing changed.",
+                    "content":{"application/json":{"schema":reference("ChatDraft", &schemas)}}
+                });
+            }
         }
         if matches!(route.request, super::routes::RequestShape::JsonOrMultipart) {
             operation["requestBody"] = json!({"required":false,"content":{

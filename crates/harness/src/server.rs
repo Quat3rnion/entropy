@@ -3489,6 +3489,74 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            SessionsSessionDraft => {
+                let session = parts[2];
+                let Some(project) = query_param_text(path, "project").filter(|p| !p.is_empty())
+                else {
+                    return bad("project is required");
+                };
+                match self.controller.board.project(&project) {
+                    Ok(_) => {}
+                    Err(crate::board::BoardError::NotFound(_)) => return not_found("chat session"),
+                    Err(_) => {
+                        return (500, json!({"error":"chat draft unavailable"}).to_string());
+                    }
+                }
+                // A guarded write carries `expected`: the draft text the client
+                // last saw, or null when it last saw no draft. An omitted
+                // `expected` stays unconditional for legacy clients. A guard
+                // that does not hold is refused with 409 and changes nothing.
+                let sessions = &self.controller.sessions;
+                let result = match method {
+                    "GET" => sessions
+                        .chat_draft(session, &project)
+                        .map(|text| (200, text)),
+                    "PUT" => {
+                        let Ok(value) = serde_json::from_str::<Value>(body) else {
+                            return bad("draft text must be a string");
+                        };
+                        let Some(text) = value.get("text").and_then(Value::as_str) else {
+                            return bad("draft text must be a string");
+                        };
+                        let expected = match value.get("expected") {
+                            None => None,
+                            Some(Value::Null) => Some(None),
+                            Some(Value::String(seen)) => Some(Some(seen.as_str())),
+                            Some(_) => return bad("expected draft text must be a string"),
+                        };
+                        sessions
+                            .set_chat_draft(session, &project, Some(text), expected)
+                            .map(|written| {
+                                (
+                                    if written { 200 } else { 409 },
+                                    written.then(|| text.to_owned()),
+                                )
+                            })
+                    }
+                    _ => {
+                        if body.trim().is_empty() {
+                            sessions
+                                .set_chat_draft(session, &project, None, None)
+                                .map(|cleared| (if cleared { 200 } else { 409 }, None))
+                        } else {
+                            let Ok(value) = serde_json::from_str::<Value>(body) else {
+                                return bad("expected draft text must be a string");
+                            };
+                            let Some(seen) = value.get("text").and_then(Value::as_str) else {
+                                return bad("expected draft text must be a string");
+                            };
+                            sessions
+                                .set_chat_draft(session, &project, None, Some(Some(seen)))
+                                .map(|cleared| (if cleared { 200 } else { 409 }, None))
+                        }
+                    }
+                };
+                match result {
+                    Ok((status, text)) => (status, json!({"text": text}).to_string()),
+                    Err(crate::sessions::SessionError::NotFound(_)) => not_found("chat session"),
+                    Err(_) => (500, json!({"error":"chat draft unavailable"}).to_string()),
+                }
+            }
             GetSessionsSessionTranscript => {
                 let session_id = &parts[2];
                 match self.controller.sessions.transcript(session_id) {
@@ -5788,6 +5856,14 @@ impl Api {
                 .with_header(http_header("Cache-Control", "no-store"))
                 .with_header(http_header("Vary", "Cookie, Authorization"))
                 .with_header(http_header("Referrer-Policy", "no-referrer"));
+        }
+        // A draft read is scoped to one session and must never be served from a
+        // cache: a stale draft would overwrite a newer one.
+        if matches!(
+            request_parts.as_slice(),
+            ["api", "sessions", _, "draft", ..]
+        ) {
+            response = response.with_header(http_header("Cache-Control", "no-store"));
         }
         if matches!(route.trim_matches('/'), "api/updates" | "api/updates/check") {
             response = response.with_header(http_header("Cache-Control", "no-store"));
