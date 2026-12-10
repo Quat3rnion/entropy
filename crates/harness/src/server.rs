@@ -21,6 +21,7 @@ mod panel;
 mod profiles;
 mod recipes;
 mod routes;
+mod sessions;
 mod skills_hub;
 pub(crate) mod tool_catalogue;
 mod trajectories;
@@ -222,18 +223,6 @@ impl Api {
                 };
                 match self.controller.checkpoint_action(&checkpoint, force) {
                     Ok(value) => ok(value),
-                    Err(err) => bad(&err),
-                }
-            }
-            PostSessionsIdUndo => {
-                let id = &parts[2];
-                let action = &parts[3];
-                let force = match checkpoint_force(body) {
-                    Ok(force) => force,
-                    Err(err) => return bad(&err),
-                };
-                match self.controller.rewind_session(id, *action == "redo", force) {
-                    Ok(report) => ok(json!(report)),
                     Err(err) => bad(&err),
                 }
             }
@@ -1790,46 +1779,6 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            GetSessionsSessionApprovalReview => {
-                match self.approval_principal_role(token) {
-                    Ok(None) => {
-                        return (
-                            401,
-                            json!({"error":"Sign in to view the approval."}).to_string(),
-                        )
-                    }
-                    Ok(Some(role)) if role >= crate::auth::Role::Operator => {}
-                    Ok(Some(_)) => {
-                        return (
-                            403,
-                            json!({"error":"An Operator role is required."}).to_string(),
-                        )
-                    }
-                    Err(refusal) => return refusal,
-                }
-                let session = &parts[2];
-                let id = &parts[4];
-                let entries = match self.controller.sessions.recorded_transcript(session) {
-                    Ok(entries) => entries,
-                    Err(err) => return bad(&err.to_string()),
-                };
-                let found = entries.iter().find_map(|entry| {
-                    let info = Self::transcript_approval(entry)?;
-                    (info["request_id"].as_str() == Some(id)).then_some(info)
-                });
-                let Some(info) = found else {
-                    return not_found("No approval for this transcript.");
-                };
-                match self
-                    .controller
-                    .permissions
-                    .transcript_review(Self::approval_session(&info, session), id)
-                {
-                    Ok(Some(review)) => ok(json!(review)),
-                    Ok(None) => not_found("No decided proposal for this approval."),
-                    Err(err) => bad(&err),
-                }
-            }
             GetPermissionsAgent => {
                 let agent = &parts[2];
                 match self.controller.permissions.get(agent) {
@@ -1987,17 +1936,6 @@ impl Api {
                     ok(json!({"accepted":true}))
                 } else {
                     not_found("editor request not pending or result is too large")
-                }
-            }
-            PutSessionsIdProfile => {
-                let id = &parts[2];
-                let payload: Value = serde_json::from_str(body).unwrap_or_default();
-                let Some(profile) = payload["profile_id"].as_str() else {
-                    return bad("Select a profile.");
-                };
-                match self.controller.switch_chat_profile(id, profile) {
-                    Ok(session) => ok(json!(session)),
-                    Err(err) => bad(&err),
                 }
             }
             GetAgentsDefinitionsGlobal => match self.controller.agents.global_agents() {
@@ -2917,16 +2855,6 @@ impl Api {
                 crate::spending::session_view(&self.controller, id, &format!("chat:{id}"))
                     .map_or_else(|err| bad(&err), ok)
             }
-            GetSessionsIdSpending => {
-                let id = &parts[2];
-                let project = match self.controller.sessions.get(id) {
-                    Ok(Some(session)) => session.project,
-                    Ok(None) => return not_found("session not found"),
-                    Err(err) => return bad(&err.to_string()),
-                };
-                crate::spending::session_view(&self.controller, &project, id)
-                    .map_or_else(|err| bad(&err), ok)
-            }
             GetCardsIdSpending => {
                 let id = &parts[2];
                 let card = match self.controller.board.card(id) {
@@ -3166,60 +3094,6 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            PostSessions => {
-                let payload: Value = match serde_json::from_str(body) {
-                    Ok(value) => value,
-                    Err(err) => return bad(&err.to_string()),
-                };
-                let agent = payload["agent"].as_str().unwrap_or("worker");
-                let project = payload["project"].as_str().unwrap_or("");
-                let goal = payload["goal"].as_str().unwrap_or("");
-                let created = if let Some(id) = payload["profile_id"].as_str() {
-                    self.controller
-                        .active_profile(project, id)
-                        .and_then(|profile| {
-                            let agent = self.controller.profile_agent(&profile)?;
-                            self.controller
-                                .sessions
-                                .create_profile(&agent.name, project, goal, id)
-                                .map_err(|e| e.to_string())
-                        })
-                } else {
-                    self.controller
-                        .sessions
-                        .create(agent, project, goal)
-                        .map_err(|e| e.to_string())
-                };
-                match created {
-                    Ok(session) => (201, serde_json::to_string(&session).unwrap_or_default()),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            GetSessions => {
-                let project = query_param(path, "project");
-                match self.controller.sessions.list(project.as_deref()) {
-                    Ok(sessions) => ok(json!(sessions)),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            GetSessionsSearch => {
-                let project = query_param(path, "project").unwrap_or_default();
-                let needle = query_param_text(path, "q")
-                    .or_else(|| query_param_text(path, "needle"))
-                    .unwrap_or_default();
-                match self.controller.sessions.search(&project, &needle) {
-                    Ok(sessions) => ok(json!(sessions)),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            GetSessionsSession => {
-                let session_id = &parts[2];
-                match self.controller.sessions.get(session_id) {
-                    Ok(Some(session)) => ok(json!(session)),
-                    Ok(None) => not_found(session_id),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
             SessionsSessionDraft => {
                 let session = parts[2];
                 let Some(project) = query_param_text(path, "project").filter(|p| !p.is_empty())
@@ -3288,118 +3162,6 @@ impl Api {
                     Err(_) => (500, json!({"error":"chat draft unavailable"}).to_string()),
                 }
             }
-            GetSessionsSessionTranscript => {
-                let session_id = &parts[2];
-                match self.controller.sessions.transcript(session_id) {
-                    Ok(mut entries) => {
-                        self.transcript_approval_states(session_id, &mut entries);
-                        ok(json!(entries))
-                    }
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            PostSessionsSessionInject => {
-                let session_id = &parts[2];
-                let payload: Value = match serde_json::from_str(body) {
-                    Ok(value) => value,
-                    Err(err) => return bad(&err.to_string()),
-                };
-                let kind = match payload["kind"].as_str().unwrap_or("steer") {
-                    "stop" => crate::sessions::InjectionKind::Stop,
-                    "queue" => crate::sessions::InjectionKind::Queue,
-                    "steer" => crate::sessions::InjectionKind::Steer,
-                    _ => return bad("kind must be steer, queue or stop"),
-                };
-                let text = payload["text"].as_str().unwrap_or("").trim();
-                if kind != crate::sessions::InjectionKind::Stop && text.is_empty() {
-                    return bad("a message is required");
-                }
-                match self.controller.sessions.inject(session_id, kind, text) {
-                    Ok(mut injection) if kind == crate::sessions::InjectionKind::Stop => {
-                        if let Err(err) = self.controller.sessions.stop_with_injection(
-                            session_id,
-                            None,
-                            Some(&injection),
-                        ) {
-                            return bad(&err.to_string());
-                        }
-                        injection.state = crate::sessions::InjectionState::Delivered;
-                        injection.delivered_at = Some(chrono::Utc::now());
-                        (201, serde_json::to_string(&injection).unwrap_or_default())
-                    }
-                    Ok(injection) => (201, serde_json::to_string(&injection).unwrap_or_default()),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            PatchSessionsSessionInjectionsId => {
-                let session_id = &parts[2];
-                let id = &parts[4];
-                let (mut text, mut before) = (None, None);
-                let payload;
-                if method == "PATCH" {
-                    payload = match serde_json::from_str::<Value>(body) {
-                        Ok(value) => value,
-                        Err(err) => return bad(&err.to_string()),
-                    };
-                    if let Some(value) = payload.get("text") {
-                        text = match value
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                        {
-                            Some(value) => Some(value),
-                            None => return bad("a message is required"),
-                        };
-                    }
-                    if let Some(value) = payload.get("before_id") {
-                        before = if value.is_null() {
-                            Some(None)
-                        } else if let Some(value) = value.as_str() {
-                            Some(Some(value))
-                        } else {
-                            return bad("before_id must be an injection ID or null");
-                        };
-                    }
-                    if text.is_none() && before.is_none() {
-                        return bad("text or before_id is required");
-                    }
-                }
-                match self.controller.sessions.update_queue(
-                    session_id,
-                    id,
-                    text,
-                    before,
-                    method == "DELETE",
-                ) {
-                    Ok(()) => ok(json!({"id":id})),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            PostSessionsSessionStop => {
-                let session_id = &parts[2];
-                let project = if body.trim().is_empty() {
-                    None
-                } else {
-                    match serde_json::from_str::<Value>(body) {
-                        Ok(value) if value.get("project_id").is_none() => None,
-                        Ok(value) => match value["project_id"].as_str().filter(|id| !id.is_empty())
-                        {
-                            Some(id) => Some(id.to_string()),
-                            None => return bad("project_id must be a non-empty string"),
-                        },
-                        Err(err) => return bad(&err.to_string()),
-                    }
-                };
-                match self
-                    .controller
-                    .sessions
-                    .stop(session_id, project.as_deref())
-                {
-                    Ok(()) => ok(json!({"session_id": session_id, "status": "stopped"})),
-                    Err(crate::sessions::SessionError::NotFound(_)) => not_found(session_id),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
             PostMessagesBroadcast => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
@@ -3434,13 +3196,6 @@ impl Api {
                 Ok(runs) => ok(json!(runs)),
                 Err(err) => bad(&err.to_string()),
             },
-            GetSessionsSessionInjections => {
-                let session_id = &parts[2];
-                match self.controller.sessions.injections(session_id) {
-                    Ok(injections) => ok(json!(injections)),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
             GetRunsRunId => {
                 let run_id = &parts[2];
                 match self.controller.lifecycle.get(run_id) {
@@ -3839,24 +3594,6 @@ impl Api {
                 match self.controller.notifications.mark_read(id) {
                     Ok(()) => ok(json!({"id": id, "read": true})),
                     Err(err) => bad(&err),
-                }
-            }
-            PostSessionsSessionReconcile => {
-                let session_id = &parts[2];
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                // An unrecognized status is refused, not silently completed:
-                // reconciliation is an explicit operator decision.
-                let status = match payload["status"].as_str() {
-                    Some("failed") => crate::sessions::SessionStatus::Failed,
-                    Some("stopped") => crate::sessions::SessionStatus::Stopped,
-                    Some("completed") => crate::sessions::SessionStatus::Completed,
-                    _ => return bad("reconciliation must be completed, failed or stopped"),
-                };
-                match self.controller.sessions.reconcile(session_id, status) {
-                    Ok(()) => {
-                        ok(json!({"session_id": session_id, "status": format!("{status:?}")}))
-                    }
-                    Err(err) => bad(&err.to_string()),
                 }
             }
             GetKnowledgeNotes => {

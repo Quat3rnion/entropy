@@ -371,6 +371,54 @@ group! {
 }
 
 group! {
+    Sessions, |api, call, op| api.handle_sessions(op, call),
+    PostSessionsIdUndo {
+        ("POST", "/api/sessions/{id}/undo", Operator),
+        ("POST", "/api/sessions/{id}/redo", Operator),
+    }
+    PutSessionsIdProfile {
+        ("PUT", "/api/sessions/{id}/profile", Operator),
+    }
+    GetSessionsIdSpending {
+        ("GET", "/api/sessions/{id}/spending", Viewer, NoBody, "200", "SpendingView"),
+    }
+    PostSessions {
+        ("POST", "/api/sessions", Operator, Json("NewSession"), "201", "Session"),
+    }
+    GetSessions {
+        ("GET", "/api/sessions", Viewer, NoBody, "200", "Session[]" ; query ["project"]),
+    }
+    GetSessionsSearch {
+        ("GET", "/api/sessions/search", Viewer),
+    }
+    GetSessionsSession {
+        ("GET", "/api/sessions/{session}", Viewer, NoBody, "200", "Session"),
+    }
+    GetSessionsSessionTranscript {
+        ("GET", "/api/sessions/{session}/transcript", Viewer),
+    }
+    GetSessionsSessionApprovalReview {
+        ("GET", "/api/sessions/{session}/approvals/{id}/review", Operator),
+    }
+    PostSessionsSessionInject {
+        ("POST", "/api/sessions/{session}/inject", Operator, Json("Inject"), "201", "Injection"),
+    }
+    PatchSessionsSessionInjectionsId {
+        ("PATCH", "/api/sessions/{session}/injections/{id}", Operator),
+        ("DELETE", "/api/sessions/{session}/injections/{id}", Operator),
+    }
+    PostSessionsSessionStop {
+        ("POST", "/api/sessions/{session}/stop", Operator, Json("StopSession"), "200", "StoppedSession"),
+    }
+    GetSessionsSessionInjections {
+        ("GET", "/api/sessions/{session}/injections", Viewer, NoBody, "200", "Injection[]"),
+    }
+    PostSessionsSessionReconcile {
+        ("POST", "/api/sessions/{session}/reconcile", Operator),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),
