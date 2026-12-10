@@ -43,6 +43,39 @@ pub(crate) fn is_managed(record: &ExtensionRecord) -> bool {
     record.kind == ExtensionKind::Skill && record.config["hub"]["version"].is_string()
 }
 
+/// Validate content proposed through the lifecycle path: the same SKILL.md
+/// rules a catalogue entry must pass, the name must match the proposal, and
+/// blocked scan findings refuse it. Returns the content digest the approval
+/// binds to.
+pub(crate) fn check_reviewed(content: &str, expected_name: &str) -> Result<String, String> {
+    use crate::registry_index::frontmatter_field;
+    let name = frontmatter_field(content, "name");
+    let description = frontmatter_field(content, "description");
+    if name.is_empty()
+        || name.len() > 80
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || description.is_empty()
+        || content.len() > 16_384
+    {
+        return Err(
+            "Expected a SKILL.md with a valid name, a description, and at most 16 KiB of text."
+                .into(),
+        );
+    }
+    if name != expected_name {
+        return Err("The proposed content is named differently from the proposal.".into());
+    }
+    if let Some(finding) = scan(content, &[]).into_iter().find(|f| f.blocked) {
+        return Err(format!(
+            "Skill proposal refused: {} (line {}).",
+            finding.detail, finding.line
+        ));
+    }
+    Ok(hash(content))
+}
+
 fn pinned(record: &ExtensionRecord) -> &str {
     record.config["hub"]["version"].as_str().unwrap_or("")
 }

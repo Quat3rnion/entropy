@@ -159,6 +159,42 @@ impl ExtensionManager {
         Ok(record)
     }
 
+    /// Insert an exact prebuilt record under the same name/scope/kind guard
+    /// as `add_catalog`. The agent-proposed lifecycle path stages inert
+    /// records (Available, untrusted); trust and enabling stay operator
+    /// actions. Fails closed when the target is occupied.
+    pub(crate) fn insert_staged(&self, record: &ExtensionRecord) -> Result<(), String> {
+        if record.name.trim().is_empty() || record.source.trim().is_empty() {
+            return Err("Extension name and source are required.".into());
+        }
+        if record.kind == ExtensionKind::Skill && record.config.get("hub").is_some() {
+            return Err("Use Skills Hub to install a pinned skill.".into());
+        }
+        if matches!(&record.scope, ExtensionScope::Project(id) if id.trim().is_empty()) {
+            return Err("Extension project ID is required.".into());
+        }
+        check_config(record).map_err(|error| error.to_string())?;
+        let changed = self
+            .conn()
+            .execute(
+                "INSERT INTO extension_catalog (id, kind, name, scope, record)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (name, scope, kind) DO NOTHING",
+                params![
+                    record.id,
+                    record.kind.key(),
+                    record.name,
+                    record.scope.key(),
+                    encode(record)?
+                ],
+            )
+            .map_err(storage_error)?;
+        if changed == 0 {
+            return Err("An extension with this name, scope, and kind already exists.".into());
+        }
+        Ok(())
+    }
+
     /// Record an operator's approval without executing or connecting to the source.
     pub fn install(&self, id: &str, trusted: bool, note: &str) -> Result<ExtensionRecord, String> {
         self.update(id, |record| {
