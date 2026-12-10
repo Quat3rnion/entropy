@@ -911,45 +911,4 @@ operations! {
         ("POST", "/api/notifications/{id}/read", Operator),
     }
 
-    // knowledge
-    GetKnowledgeNotes {
-        ("GET", "/api/knowledge/notes", Viewer),
-    }
-    PostKnowledgeNotes {
-        ("POST", "/api/knowledge/notes", Operator),
-    }
-    GetKnowledgeTodos {
-        ("GET", "/api/knowledge/todos", Viewer),
-    }
-    PostKnowledgeTodos {
-        ("POST", "/api/knowledge/todos", Operator),
-    }
-    GetKnowledgePlans {
-        ("GET", "/api/knowledge/plans", Viewer),
-    }
-    PostKnowledgePlans {
-        ("POST", "/api/knowledge/plans", Operator),
-    }
-    PostKnowledgePlansPlanIdReview {
-        ("POST", "/api/knowledge/plans/{plan_id}/review", Operator),
-    }
-    PostKnowledgePlansPlanIdEdit {
-        ("POST", "/api/knowledge/plans/{plan_id}/edit", Operator),
-    }
-    GetKnowledgeArtifacts {
-        ("GET", "/api/knowledge/artifacts", Viewer),
-    }
-    PostKnowledgeArtifacts {
-        ("POST", "/api/knowledge/artifacts", Operator),
-    }
-    PostKnowledgePin {
-        ("POST", "/api/knowledge/pin", Operator),
-    }
-    GetKnowledgePinned {
-        ("GET", "/api/knowledge/pinned", Viewer),
-    }
-    GetKnowledgeSearch {
-        ("GET", "/api/knowledge/search", Viewer),
-    }
-
 }
