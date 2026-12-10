@@ -1,5 +1,6 @@
 use super::*;
 use crate::auth::Role::{Admin, Owner, Viewer};
+use crate::server::connected_forge::MAX_CREDENTIAL_BODY;
 use crate::server::query_param;
 
 macro_rules! group {
@@ -270,6 +271,102 @@ group! {
     }
     PostProjectsProjectEnvironmentsIdRebuild {
         ("POST", "/api/projects/{project}/environments/{id}/rebuild", Operator),
+    }
+}
+
+group! {
+    Forge, |api, call, op| api.handle_forge(op, call),
+    GetProjectsProjectForge {
+        ("GET", "/api/projects/{project}/forge", Viewer),
+    }
+    PutProjectsProjectForge {
+        ("PUT", "/api/projects/{project}/forge", Operator),
+    }
+    GetProjectsProjectForgeActivity {
+        ("GET", "/api/projects/{project}/forge/activity", Viewer),
+    }
+    GetProjectsProjectForgeSource {
+        ("GET", "/api/projects/{project}/forge/source", Viewer, NoBody, "200", "ForgeSource"),
+    }
+    GetProjectsProjectForgeGithubIssues {
+        ("GET", "/api/projects/{project}/forge/github/issues", Viewer),
+        ("GET", "/api/projects/{project}/forge/github/pulls", Viewer),
+    }
+    GetProjectsProjectForgeGithubWhoami {
+        ("GET", "/api/projects/{project}/forge/github/whoami", Viewer, NoBody, "200", "GitHubForgeAccount"),
+    }
+    ProjectsProjectForgeGithubCredential {
+        ("GET", "/api/projects/{project}/forge/github/credential", Admin, NoBody, "200", "GitHubCredentialStatus"; signed_in; max_body_bytes [0]),
+        ("PUT", "/api/projects/{project}/forge/github/credential", Admin, Json("GitHubCredentialSave"), "200", "GitHubCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+        ("POST", "/api/projects/{project}/forge/github/credential/remove", Admin, Json("GitHubCredentialRemove"), "200", "GitHubCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+    }
+    GetProjectsProjectForgeConnectedAccount {
+        ("GET", "/api/projects/{project}/forge/connected/whoami", Viewer, NoBody, "200", "ConnectedForgeAccount"),
+    }
+    GetProjectsProjectForgeConnectedItems {
+        ("GET", "/api/projects/{project}/forge/connected/issues", Viewer, NoBody, "200", "ConnectedForgePage"; query ["page"]),
+        ("GET", "/api/projects/{project}/forge/connected/pulls", Viewer, NoBody, "200", "ConnectedForgePage"; query ["page"]),
+    }
+    ProjectsProjectForgeConnectedCredential {
+        ("GET", "/api/projects/{project}/forge/connected/credential", Admin, NoBody, "200", "ForgeCredentialStatus"; signed_in; max_body_bytes [0]),
+        ("PUT", "/api/projects/{project}/forge/connected/credential", Admin, Json("ForgeCredentialSave"), "200", "ForgeCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+        ("POST", "/api/projects/{project}/forge/connected/credential/remove", Admin, Json("ForgeCredentialRemove"), "200", "ForgeCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+    }
+    ProjectsProjectForgeGitlabCredential {
+        ("GET", "/api/projects/{project}/forge/gitlab/credential", Admin, NoBody, "200", "GitLabCredentialStatus"; signed_in; max_body_bytes [0]),
+        ("PUT", "/api/projects/{project}/forge/gitlab/credential", Admin, Json("GitLabCredentialSave"), "200", "GitLabCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+        ("POST", "/api/projects/{project}/forge/gitlab/credential/remove", Admin, Json("GitLabCredentialRemove"), "200", "GitLabCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+    }
+    PutProjectsProjectForgeActivity {
+        ("PUT", "/api/projects/{project}/forge/activity", Operator),
+    }
+    GetProjectsProjectForgePeople {
+        ("GET", "/api/projects/{project}/forge/people", Viewer),
+    }
+    PostProjectsProjectForgePeopleValidate {
+        ("POST", "/api/projects/{project}/forge/people/validate", Operator),
+    }
+    GetProjectsProjectForgeLinks {
+        ("GET", "/api/projects/{project}/forge/links", Viewer, NoBody, "200", "ForgeLink[]"),
+    }
+    PostProjectsProjectForgeSync {
+        ("POST", "/api/projects/{project}/forge/sync", Operator),
+    }
+    PostCardsCardForgeLink {
+        ("POST", "/api/cards/{card}/forge/link", Operator, Json("ForgeLinkInput"), "201", "ForgeLink"),
+    }
+    PostCardsCardForgeImport {
+        ("POST", "/api/cards/{card}/forge/import", Operator, Json("ForgeImportInput"), "201", "ForgeImport"),
+    }
+    GetCardsCardForge {
+        ("GET", "/api/cards/{card}/forge", Viewer, NoBody, "200", "ForgeLink[]"),
+    }
+    GetCardsCardForgeActivity {
+        ("GET", "/api/cards/{card}/forge/activity", Viewer),
+    }
+    PostCardsCardForgeActivityEventRead {
+        ("POST", "/api/cards/{card}/forge/activity/{event}/read", Operator),
+    }
+    GetForgeWhoami {
+        ("GET", "/api/forge/whoami", Viewer),
+    }
+    GetForgeProjects {
+        ("GET", "/api/forge/projects", Viewer),
+    }
+    GetForgeIssues {
+        ("GET", "/api/forge/issues", Viewer),
+    }
+    GetForgeMergeRequests {
+        ("GET", "/api/forge/merge_requests", Viewer),
+    }
+    GetForgeComments {
+        ("GET", "/api/forge/comments", Viewer),
+    }
+    GetForgeBranches {
+        ("GET", "/api/forge/branches", Viewer),
+    }
+    DeleteForgeLinksId {
+        ("DELETE", "/api/forge/links/{id}", Operator),
     }
 }
 
