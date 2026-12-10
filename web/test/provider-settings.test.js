@@ -1,8 +1,11 @@
 // Per-provider request settings (t_98795a07): the panel mirrors the controller's validation from
 // crates/harness/src/provider_config.rs (validate_request_settings) so an obvious mistake is shown inline
-// before the request. The controller still decides. Pure functions: no fetch, no DOM.
+// before the request. The controller still decides. Pure functions: no fetch, no DOM — except the
+// role-gating check, which parses the panel template with the Svelte compiler.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {parse} from 'svelte/compiler';
 import {
   RESERVED_HEADER_NAMES, REASONING_EFFORT_LEVELS, MAX_REQUEST_TIMEOUT_SECS, MAX_PROVIDER_RETRIES,
   MAX_RETRY_BASE_DELAY_MS, MAX_CONTEXT_WINDOW, KNOWN_MODALITIES,
@@ -55,6 +58,43 @@ test('header values: no control characters, at most 8192 bytes', () => {
   assert.equal(headerValueProblem('x'.repeat(8192)), '');
   assert.equal(headerValueProblem('ä'.repeat(4096)), '', 'four thousand two-byte characters are 8192 bytes');
   assert.notEqual(headerValueProblem('ä'.repeat(4097)), '');
+});
+
+// Review finding 2: the controller refuses value.chars().any(char::is_control), which is the whole
+// Unicode Cc range — C0 U+0000-U+001F, DEL U+007F and the C1 block U+0080-U+009F. The old client
+// check covered only C0 and DEL, so a value like U+0085 passed here and was refused by the controller.
+test('header values refuse every control character the controller refuses, C0, DEL and C1 alike', () => {
+  const cps = [0x00, 0x09, 0x0a, 0x0d, 0x1f, 0x7f, 0x80, 0x81, 0x85, 0x9e, 0x9f];
+  for (const cp of cps) {
+    assert.notEqual(headerValueProblem(`a${String.fromCodePoint(cp)}b`), '', `U+${cp.toString(16).padStart(4, '0')} is a control character`);
+  }
+  assert.equal(headerValueProblem('a\u00a0b'), '', 'U+00A0 (no-break space) is not a control character');
+  assert.equal(headerValueProblem('plain value'), '');
+});
+
+// Review finding 3: a header named __proto__ is a valid HTTP token. Records arrive through JSON.parse,
+// which makes __proto__ an own property, so the read path (Object.entries) sees it; the PUT body must
+// keep it as an own entry too. A plain {} literal loses it: assigning to __proto__ hits the setter.
+test('a __proto__ header round-trips: the draft reads it and the PUT body keeps it as an own entry', () => {
+  const stored = JSON.parse('{"__proto__": "yes", "X-Test": "keep"}');
+  assert.ok(Object.prototype.hasOwnProperty.call(stored, '__proto__'), 'JSON.parse makes it an own property');
+  const p = record({headers: stored});
+  const d = settingsDraft(p);
+  assert.deepEqual(d.headers, [{name: '__proto__', value: 'yes'}, {name: 'X-Test', value: 'keep'}]);
+  // Saving an unrelated setting must not drop the existing __proto__ header.
+  d.request_timeout_secs = '30';
+  const body = settingsPayload(p, d);
+  assert.ok(Object.prototype.hasOwnProperty.call(body.headers, '__proto__'), '__proto__ must be an own entry of the header map');
+  // The expected map is built with JSON.parse for the same reason: an object literal {'__proto__': ...}
+  // sets the prototype instead of creating an own property.
+  assert.deepEqual(JSON.parse(JSON.stringify(body)).headers, JSON.parse('{"__proto__": "yes", "X-Test": "keep"}'), 'the header survives serialization');
+  // A draft that only adds the header does the same without a stored record.
+  const fresh = settingsDraft(record());
+  fresh.headers = [{name: '__proto__', value: 'added'}, {name: '', value: ''}];
+  const added = settingsPayload(record(), fresh);
+  assert.ok(Object.prototype.hasOwnProperty.call(added.headers, '__proto__'), 'an added __proto__ header is sent');
+  assert.equal(added.headers.__proto__, 'added');
+  assert.deepEqual(Object.keys(added.headers), ['__proto__'], 'the empty row is still not sent');
 });
 
 test('header names that differ only in case are refused inside one draft; every clashing row carries it', () => {
@@ -184,4 +224,47 @@ test('the stamp changes whenever a stored settings field changes, and not otherw
   assert.notEqual(stampOf(record({headers: {'X': 'y'}})), before);
   assert.notEqual(stampOf(record({request_timeout_secs: 5})), before);
   assert.notEqual(stampOf(record({context_windows: {qwen: 1}})), before);
+});
+
+// Review finding 1: the per-model pickers (Combo) omitted disabled={locked}, so a Viewer could select
+// a model and add a draft row it could never edit, remove or save. This parses the panel template and
+// holds every mutating control to the same gate the rest of the panel already uses, including future ones.
+test('every mutating control in the panel is gated by the locked flag, so a Viewer cannot build a draft row', () => {
+  const src = readFileSync(new URL('../src/components/ProviderSettings.svelte', import.meta.url), 'utf8');
+  const ast = parse(src);
+  const controls = [];
+  (function walk(node) {
+    if (!node || typeof node !== 'object') return;
+    // An <input>, <select> or <button> element, or a Combo component: the controls that change state.
+    // <summary>/<details> only open the disclosure and are not mutating.
+    if ((node.type === 'Element' && ['input', 'select', 'button'].includes(node.name)) || (node.type === 'InlineComponent' && node.name === 'Combo')) controls.push(node);
+    for (const key of Object.keys(node)) {
+      const v = node[key];
+      if (Array.isArray(v)) v.forEach(walk);
+      else if (v && typeof v === 'object' && v.type) walk(v);
+    }
+  })(ast.html);
+  assert.ok(controls.length >= 20, `the panel audit found ${controls.length} mutating controls; the walk missed something`);
+  const label = node => node.attributes?.find(a => typeof a.name === 'string' && a.name.startsWith('data-'))?.name ?? `at offset ${node.start}`;
+  const referencesLocked = expr => {
+    let hit = false;
+    (function scan(n) {
+      if (!n || typeof n !== 'object' || hit) return;
+      if (n.type === 'Identifier' && n.name === 'locked') hit = true;
+      for (const key of Object.keys(n)) {
+        const v = n[key];
+        if (Array.isArray(v)) v.forEach(scan);
+        else if (v && typeof v === 'object' && v.type) scan(v);
+      }
+    })(expr);
+    return hit;
+  };
+  for (const node of controls) {
+    const attr = (node.attributes ?? []).find(a => a.name === 'disabled');
+    const where = `${node.name} (${label(node)})`;
+    assert.ok(attr, `${where} must carry disabled={locked} so a Viewer cannot mutate the draft`);
+    const chunks = Array.isArray(attr.value) ? attr.value : [];
+    const gated = chunks.some(chunk => chunk.type === 'MustacheTag' && referencesLocked(chunk.expression));
+    assert.ok(gated, `${where} has a disabled attribute that does not reference locked`);
+  }
 });

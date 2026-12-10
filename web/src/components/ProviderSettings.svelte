@@ -126,7 +126,7 @@
           {#if ctxProblems[i]}<p class="hint err xs" id="{uid}-ctxp-{i}" data-ctx-problem={row.model}>{ctxProblems[i]}</p>{/if}
         {/each}
         {#if knownModels.length}
-          <Combo label="Set a context window for" bind:value={pickCtx} options={ctxOptions}
+          <Combo label="Set a context window for" bind:value={pickCtx} options={ctxOptions} disabled={locked}
             placeholder="Search models" empty="Every known model already has an entry."
             onchange={v => { pickCtx = ''; if (v && !draft.context_windows.some(r => r.model === v)) draft = {...draft, context_windows: [...draft.context_windows, {model: v, window: ''}]}; }} />
         {/if}
@@ -157,7 +157,7 @@
           {#if modProblems[i]}<p class="hint err xs" data-mod-problem={row.model}>{modProblems[i]}</p>{/if}
         {/each}
         {#if knownModels.length}
-          <Combo label="Record modalities for" bind:value={pickMod} options={modOptions}
+          <Combo label="Record modalities for" bind:value={pickMod} options={modOptions} disabled={locked}
             placeholder="Search models" empty="Every known model already has an entry."
             onchange={v => { pickMod = ''; if (v && !draft.modalities.some(r => r.model === v)) draft = {...draft, modalities: [...draft.modalities, {model: v, kinds: []}]}; }} />
         {/if}
@@ -182,7 +182,7 @@
           {#if effProblems[i]}<p class="hint err xs" data-eff-problem={row.model}>{effProblems[i]}</p>{/if}
         {/each}
         {#if knownModels.length}
-          <Combo label="Set a reasoning effort for" bind:value={pickEff} options={effOptions}
+          <Combo label="Set a reasoning effort for" bind:value={pickEff} options={effOptions} disabled={locked}
             placeholder="Search models" empty="Every known model already has an entry."
             onchange={v => { pickEff = ''; if (v && !draft.reasoning_effort.some(r => r.model === v)) draft = {...draft, reasoning_effort: [...draft.reasoning_effort, {model: v, level: ''}]}; }} />
         {/if}
@@ -210,7 +210,7 @@
             aria-label="Remove header {i + 1}" data-hdr-remove={i}>Remove</button>
         </div>
         {#if headerProblems[i]?.name}<p class="hint err xs" id="{uid}-hdrn-{i}" data-hdr-problem={i}>{headerProblems[i].name}</p>{/if}
-        {#if headerProblems[i]?.value}<p class="hint err xs" id="{uid}-hdrv-{i}">{headerProblems[i].value}</p>{/if}
+        {#if headerProblems[i]?.value}<p class="hint err xs" id="{uid}-hdrv-{i}" data-hdr-value-problem={i}>{headerProblems[i].value}</p>{/if}
       {/each}
       <div class="cluster"><button type="button" class="btn small" disabled={locked} onclick={() => (draft.headers = [...draft.headers, {name: '', value: ''}])}
         data-hdr-add>Add header</button>

@@ -19,7 +19,10 @@ export const MAX_HEADER_VALUE = 8192;
 export const KNOWN_MODALITIES = ['text', 'image', 'audio', 'video'];
 
 const byteLength = text => new TextEncoder().encode(String(text ?? '')).length;
-const CONTROL = /[\u0000-\u001f\u007f]/;
+// The controller refuses value.chars().any(char::is_control) (provider_config.rs): the whole Unicode
+// Cc range — C0 U+0000-U+001F, DEL U+007F and the C1 block U+0080-U+009F. Mirror it exactly, or a
+// value the controller will refuse can be submitted.
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 // RFC 9110 token characters. A header name built only from these can never make the HTTP client panic.
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const WHOLE = /^(0|[1-9]\d*)$/;
@@ -94,6 +97,9 @@ export function modelEntryProblem(entry, models) {
 // The draft shape the panel edits. Numeric fields are strings: '' is unset, and the payload turns it
 // into an explicit null so a PUT clears the stored value instead of keeping it.
 export function settingsDraft(p) {
+  // Object.entries lists own enumerable properties only. Records arrive through JSON.parse, which
+  // creates an own property even for a key named __proto__, so the read path never confuses it with
+  // the inherited accessor and never invents a header.
   const map = value => (value && typeof value === 'object' && !Array.isArray(value) ? Object.entries(value) : []);
   return {
     headers: map(p?.headers).map(([name, value]) => ({name: String(name), value: String(value ?? '')})),
@@ -114,8 +120,9 @@ export function settingsDraft(p) {
 // The rest of the record is handed back as read (keepAuth never sends a plaintext credential).
 export function settingsPayload(p, draft) {
   const rows = value => (Array.isArray(value) ? value : []);
-  const headers = {};
-  for (const row of rows(draft.headers)) if (row.name) headers[row.name] = String(row.value ?? '');
+  // Object.fromEntries creates own data properties, so a header named __proto__ (a valid HTTP token)
+  // is kept: assigning it onto a plain {} would hit the __proto__ setter and drop the row silently.
+  const headers = Object.fromEntries(rows(draft.headers).filter(row => row.name).map(row => [row.name, String(row.value ?? '')]));
   const number = text => (String(text ?? '').trim() === '' ? null : Number(String(text).trim()));
   return {
     ...p,

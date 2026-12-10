@@ -116,6 +116,16 @@ module.exports = suite('prov-settings', [
     await p.locator('[data-hdr-name]').last().fill('bad name');
     assert.match(await p.locator('[data-hdr-problem]').last().innerText(), /HTTP token set/);
     await p.locator('[data-hdr-remove]').last().click();
+    // A C1 control character in a value (U+0085) is refused inline too: the controller refuses the
+    // whole Unicode Cc range (char::is_control), so the panel must show the error before sending.
+    await p.locator('[data-hdr-add]').click();
+    await p.locator('[data-hdr-name]').last().fill('X-Entropy-C1');
+    await p.locator('[data-hdr-value]').last().fill('a\u0085b');
+    await p.locator('[data-hdr-value-problem]').last().waitFor();
+    assert.match(await p.locator('[data-hdr-value-problem]').last().innerText(), /control characters/i);
+    assert.ok(await save.isDisabled(), 'a control character in a value must block Save');
+    await p.locator('[data-hdr-remove]').last().click();
+    await p.locator('[data-hdr-value-problem]').last().waitFor({state: 'detached'});
     // Numerics outside the controller bounds.
     const timeout = p.locator('[data-timeout]');
     await timeout.fill('0');
@@ -170,6 +180,13 @@ module.exports = suite('prov-settings', [
     const p = panel(t, 'prv-view-1');
     for (const sel of ['[data-hdr-add]', '[data-timeout]', '[data-retries]', '[data-delay]', '[data-mdp]', '[data-model-add-input]', '[data-model-add]', '[data-ps-save]']) {
       assert.ok(await p.locator(sel).isDisabled(), sel + ' must be disabled for a viewer');
+    }
+    // The per-model pickers are mutating controls too: a viewer must not be able to select a model
+    // and add a draft row it could never edit, remove or save.
+    for (const block of ['ctx', 'mod', 'eff']) {
+      const picker = p.locator(`[data-${block}] input[role=combobox]`);
+      assert.ok(await picker.isVisible(), `the ${block} picker is rendered for a known model`);
+      assert.ok(await picker.isDisabled(), `the ${block} model picker must be disabled for a viewer`);
     }
     const why = p.locator('[data-role-need="admin"]');
     await why.waitFor();
