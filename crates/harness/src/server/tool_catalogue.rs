@@ -38,7 +38,8 @@ pub(crate) fn catalogue(
             .into_iter()
             .filter_map(crate::tools::schema)
             .chain(std::iter::once(crate::goals::heartbeat_tool_schema()))
-            .chain(crate::agent_change_tool::TOOLS.map(crate::agent_change_tool::schema)),
+            .chain(crate::agent_change_tool::TOOLS.map(crate::agent_change_tool::schema))
+            .chain(crate::extension_change_tool::TOOLS.map(crate::extension_change_tool::schema)),
     ) {
         let name = schema["name"].as_str().unwrap_or_default();
         if available(name) && !Capability::ALL.iter().any(|cap| cap.tool_name() == name) {

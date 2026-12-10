@@ -65,10 +65,19 @@ impl PreparedSkillChange {
         &self.before_revision
     }
 
+    /// The exact target the proposal is bound to: the skill name and the
+    /// scope it stages into or removes from. Read-only views for reporting
+    /// and the caller's scope recheck; the commit revalidates everything.
+    pub fn target(&self) -> (&str, &ExtensionScope) {
+        (&self.name, &self.scope)
+    }
+
     /// The exact proposal an operator reviews and approves.
     pub fn preview(&self) -> Value {
+        // The preview vocabulary matches the agent-management previews:
+        // "global" for the user scope, never the storage label.
         let (label, project_id) = match &self.scope {
-            ExtensionScope::User => ("user", Value::Null),
+            ExtensionScope::User => ("global", Value::Null),
             ExtensionScope::Project(id) => ("project", json!(id)),
         };
         let mut preview = json!({

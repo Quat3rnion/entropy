@@ -194,13 +194,19 @@ pub(crate) fn schemas(
         .collect();
     // agent_create stays a native recorded-turn tool. agent_edit and
     // agent_delete are shown by default in chat under the policy the agent
-    // runs with; card and child runs need an explicit Allow rule.
+    // runs with; card and child runs need an explicit Allow rule. The skill
+    // proposal tools follow the same exposure rules.
     if crate::chat_agent_create::supports(run) {
         schemas.push(crate::chat_agent_create::schema());
     }
     for name in crate::agent_change_tool::TOOLS {
         if crate::agent_change_tool::supports(run, name)? {
             schemas.push(crate::agent_change_tool::schema(name));
+        }
+    }
+    for name in crate::extension_change_tool::TOOLS {
+        if crate::agent_change_tool::supports(run, name)? {
+            schemas.push(crate::extension_change_tool::schema(name));
         }
     }
     for reg in controller

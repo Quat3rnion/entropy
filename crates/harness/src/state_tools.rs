@@ -306,6 +306,26 @@ pub fn tool_catalog(
             }),
         );
     }
+    // The skill proposal tools follow the same reporting rule.
+    for tool in crate::extension_change_tool::TOOLS {
+        if known.contains_key(tool) {
+            continue;
+        }
+        let visible = tool_allow.is_empty()
+            && match &policy {
+                Some(set) => set.advertises(scope_project.as_deref().unwrap_or_default(), tool),
+                None => true,
+            };
+        known.insert(
+            tool.to_string(),
+            json!({
+                "name": tool,
+                "purpose": purpose(crate::extension_change_tool::schema(tool)["description"].as_str().unwrap_or_default()),
+                "source": "builtin",
+                "visible_to_current_agent": visible,
+            }),
+        );
+    }
     let mut tools: Vec<Value> = known.into_values().collect();
     tools.sort_by(|a, b| {
         a["name"]

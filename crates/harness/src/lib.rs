@@ -47,6 +47,7 @@ pub mod environments;
 pub mod event_memory;
 pub mod execution;
 pub mod extension_catalog;
+mod extension_change_tool;
 pub mod extension_lifecycle;
 pub mod fixture;
 pub mod forge;

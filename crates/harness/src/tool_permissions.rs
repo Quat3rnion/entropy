@@ -15,7 +15,7 @@ const APPROVAL_COLUMNS: &str =
     "id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources, once_only, proposal";
 
 pub(crate) fn requires_approval_preview(tool: &str) -> bool {
-    crate::agent_change_tool::is_tool(tool)
+    crate::agent_change_tool::is_tool(tool) || crate::extension_change_tool::is_tool(tool)
 }
 
 pub(crate) fn requires_signed_in_operator(tool: &str) -> bool {
@@ -953,10 +953,22 @@ impl PermissionStore {
             ).map_err(db_error)?;
         }
         // A model call waiting for this exact preview cannot survive restart.
+        let exact_tools: Vec<&str> = crate::agent_change_tool::TOOLS
+            .iter()
+            .chain(crate::extension_change_tool::TOOLS.iter())
+            .copied()
+            .collect();
+        let placeholders = exact_tools
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(", ");
         tx.execute(
-            "UPDATE tool_approval_requests_v2 SET state = 'denied', consumed = 1
-             WHERE tool IN (?1, ?2) AND consumed = 0 AND state IN ('pending', 'approved')",
-            crate::agent_change_tool::TOOLS,
+            &format!(
+                "UPDATE tool_approval_requests_v2 SET state = 'denied', consumed = 1
+                 WHERE tool IN ({placeholders}) AND consumed = 0 AND state IN ('pending', 'approved')"
+            ),
+            rusqlite::params_from_iter(exact_tools.iter().copied()),
         )
         .map_err(db_error)?;
         tx.commit().map_err(db_error)?;

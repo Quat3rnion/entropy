@@ -579,6 +579,24 @@ fn decide_inner<'a>(
                 ))
             }
         }
+    } else if crate::extension_change_tool::is_tool(tool) {
+        preflight(run, tool, args)?;
+        match dispatch {
+            Dispatch::Agent {
+                editor: None,
+                agent_proposal: Some(preview),
+                ..
+            } if crate::extension_change_tool::preview_kind(tool) == preview["kind"].as_str()
+                && ctx.services.project.as_deref() == run.project() =>
+            {
+                Some(*preview)
+            }
+            _ => {
+                return Err(Denial::Early(
+                    "Extension proposals require a recorded model proposal.".into(),
+                ))
+            }
+        }
     } else {
         None
     };

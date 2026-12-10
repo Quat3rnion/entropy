@@ -21,7 +21,9 @@ pub(crate) fn is_tool(tool: &str) -> bool {
 }
 
 pub(crate) fn exact_approval(tool: &str) -> bool {
-    is_tool(tool) || tool == crate::chat_agent_create::NAME
+    is_tool(tool)
+        || tool == crate::chat_agent_create::NAME
+        || crate::extension_change_tool::is_tool(tool)
 }
 
 pub(crate) fn schema(tool: &str) -> Value {
@@ -139,6 +141,9 @@ fn parse_policy(value: &Value) -> Option<PermissionSet> {
 /// Decide the role at the store, not from arguments or a caller's claim
 /// about the proposal. A missing or malformed preview cannot be approved.
 pub(crate) fn approval_role(tool: &str, preview: Option<&Value>) -> Result<Role, String> {
+    if crate::extension_change_tool::is_tool(tool) {
+        return crate::extension_change_tool::approval_role(tool, preview);
+    }
     let invalid = || "The approval does not have a valid exact preview.".to_string();
     let preview = preview.and_then(Value::as_object).ok_or_else(invalid)?;
     let field = |key: &str| preview.get(key).unwrap_or(&Value::Null);
@@ -270,7 +275,11 @@ pub(crate) fn chat_default(run: &RunContext<'_>, tool: &str) -> bool {
     })
 }
 
-fn check_actor(
+/// The tool-layer proposer scope rule shared with `extension_change_tool`:
+/// the recorded orchestrator proposes through the recorded chat context on
+/// any turn; a project agent only within its own project. Everything else
+/// is refused.
+pub(crate) fn check_actor(
     run: &RunContext<'_>,
     interaction: InteractionContext<'_>,
     actor: Option<&AgentDefinition>,

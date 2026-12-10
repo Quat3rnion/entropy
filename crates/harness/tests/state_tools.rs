@@ -216,7 +216,13 @@ fn tool_catalog_inventories_and_marks_visibility() {
     assert_eq!(read["source"], "builtin");
     assert!(read["purpose"].as_str().unwrap().len() > 20);
     assert_eq!(read["visible_to_current_agent"], true);
-    for tool in ["agent_edit", "agent_delete"] {
+    for tool in [
+        "agent_edit",
+        "agent_delete",
+        "skill_add",
+        "skill_create",
+        "skill_remove",
+    ] {
         assert!(
             tools.iter().any(|row| row["name"] == tool),
             "{tool} missing from the catalog"

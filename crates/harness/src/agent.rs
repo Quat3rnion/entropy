@@ -784,6 +784,16 @@ pub(crate) fn display_tool_arguments(
                 .filter(|scope| matches!(*scope, "project" | "global")),
         });
     }
+    if crate::extension_change_tool::is_tool(name) {
+        // The proposed content stays out of the transcript: the operator
+        // reviews the redacted exact preview instead.
+        return serde_json::json!({
+            "name": arguments["name"].as_str()
+                .filter(|name| !name.trim().is_empty()),
+            "scope": arguments["scope"].as_str()
+                .filter(|scope| matches!(*scope, "project" | "global")),
+        });
+    }
     if crate::working_context::is_tool(name) {
         return if name == "context_edit" {
             crate::working_context::display_args(arguments)
@@ -809,6 +819,24 @@ pub(crate) fn display_tool_arguments(
         }
     }
     arguments
+}
+
+/// One prepared exact proposal, whatever domain it belongs to. The agent
+/// loop only shows its preview to the permission machinery, which binds the
+/// approval to that exact preview; each domain's execute consumes its own
+/// variant at commit time.
+enum PreparedExact {
+    Agent(crate::agent_change_tool::Proposal),
+    Extension(crate::extension_change_tool::Proposal),
+}
+
+impl PreparedExact {
+    fn preview(&self) -> &serde_json::Value {
+        match self {
+            Self::Agent(proposal) => &proposal.preview,
+            Self::Extension(proposal) => &proposal.preview,
+        }
+    }
 }
 
 fn record_tool(
@@ -2582,6 +2610,8 @@ impl AgentLoop {
                                 let count = usage_tools.entry(call.name.clone()).or_default();
                                 let agent_create = call.name == crate::chat_agent_create::NAME;
                                 let agent_change = crate::agent_change_tool::is_tool(&call.name);
+                                let extension_change =
+                                    crate::extension_change_tool::is_tool(&call.name);
                                 let create_site = context
                                     .agent_creation_message()
                                     .filter(|_| agent_create)
@@ -2596,8 +2626,17 @@ impl AgentLoop {
                                         "agent-change:{attempt_id}:{phase}:{requests}:{ordinal}"
                                     )
                                 });
+                                let extension_site = extension_change.then(|| {
+                                    let phase = wiring
+                                        .phase
+                                        .map_or("", crate::model_routing::RunPhase::as_str);
+                                    format!(
+                                        "extension-skill:{attempt_id}:{phase}:{requests}:{ordinal}"
+                                    )
+                                });
                                 let approval_site = change_site
                                     .as_ref()
+                                    .or(extension_site.as_ref())
                                     .map(|site| format!("{site}:{}", uuid::Uuid::new_v4()));
                                 let exact_approval =
                                     crate::agent_change_tool::exact_approval(&call.name);
@@ -2620,10 +2659,32 @@ impl AgentLoop {
                                             wiring.interactions,
                                             options.agent,
                                         )
+                                        .map(PreparedExact::Agent)
                                     })
                                     .map(Some)
                                 } else if agent_change && !batched {
                                     Err("Agent changes require a native, permission-checked model run.".into())
+                                } else if extension_change && !batched && options.editor.is_none() {
+                                    crate::tool_call_policy::check_agent_proposal(
+                                        context,
+                                        ctx,
+                                        &call.name,
+                                        &call.arguments,
+                                    )
+                                    .map_err(|err| err.reason())
+                                    .and_then(|_| {
+                                        crate::extension_change_tool::prepare(
+                                            &call.name,
+                                            &call.arguments,
+                                            context,
+                                            wiring.interactions,
+                                            options.agent,
+                                        )
+                                        .map(PreparedExact::Extension)
+                                    })
+                                    .map(Some)
+                                } else if extension_change && !batched {
+                                    Err("Extension proposals require a native, permission-checked model run.".into())
                                 } else {
                                     Ok(None)
                                 };
@@ -2657,7 +2718,12 @@ impl AgentLoop {
                                 // Report all sibling results to the model normally.
                                 let authorization = if exact_approval && batched {
                                     Authorization::Deny(Denial::Early(
-                                        crate::chat_agent_create::BATCH_REFUSED.into(),
+                                        if extension_change {
+                                            crate::extension_change_tool::BATCH_REFUSED
+                                        } else {
+                                            crate::chat_agent_create::BATCH_REFUSED
+                                        }
+                                        .into(),
                                     ))
                                 } else if let Err(error) = &proposal {
                                     Authorization::Deny(Denial::Early(error.clone()))
@@ -2682,7 +2748,7 @@ impl AgentLoop {
                                                 .as_ref()
                                                 .ok()
                                                 .and_then(|v| v.as_ref())
-                                                .map(|p| &p.preview),
+                                                .map(PreparedExact::preview),
                                         },
                                         if exact_approval {
                                             wiring.approval_wait.unwrap_or(interaction_wait)
@@ -2732,7 +2798,9 @@ impl AgentLoop {
                                                 return Err(AgentError::Tool(error))
                                             }
                                             Authorization::Deny(error)
-                                                if agent_create || agent_change =>
+                                                if agent_create
+                                                    || agent_change
+                                                    || extension_change =>
                                             {
                                                 count.errors += 1;
                                                 format!("error: {}", error.reason())
@@ -2854,6 +2922,7 @@ impl AgentLoop {
                                     crate::board_tools::WriteTool::find(&call.name).is_none()
                                         && !crate::working_context::is_tool(&call.name)
                                         && !agent_change
+                                        && !extension_change
                                 });
                                 let previously_done = match ledger {
                                     Some(ledger) => match ledger.begin(&key, &attempt_id) {
@@ -2908,20 +2977,52 @@ impl AgentLoop {
                                             );
                                         }
                                         if agent_change {
+                                            let proposal = proposal
+                                                .as_ref()
+                                                .ok()
+                                                .and_then(|v| v.as_ref())
+                                                .and_then(|p| match p {
+                                                    PreparedExact::Agent(proposal) => {
+                                                        Some(proposal)
+                                                    }
+                                                    PreparedExact::Extension(_) => None,
+                                                })
+                                                .expect("authorized exact proposal");
                                             return crate::agent_change_tool::execute(
                                                 context,
                                                 wiring
                                                     .interactions
                                                     .expect("proposal needs controller"),
                                                 options.agent,
-                                                proposal
-                                                    .as_ref()
-                                                    .ok()
-                                                    .and_then(|v| v.as_ref())
-                                                    .expect("authorized exact proposal"),
+                                                proposal,
                                                 change_site
                                                     .as_deref()
                                                     .expect("agent change call site"),
+                                                approved,
+                                            );
+                                        }
+                                        if extension_change {
+                                            let proposal = proposal
+                                                .as_ref()
+                                                .ok()
+                                                .and_then(|v| v.as_ref())
+                                                .and_then(|p| match p {
+                                                    PreparedExact::Extension(proposal) => {
+                                                        Some(proposal)
+                                                    }
+                                                    PreparedExact::Agent(_) => None,
+                                                })
+                                                .expect("authorized exact proposal");
+                                            return crate::extension_change_tool::execute(
+                                                context,
+                                                wiring
+                                                    .interactions
+                                                    .expect("proposal needs controller"),
+                                                options.agent,
+                                                proposal,
+                                                extension_site
+                                                    .as_deref()
+                                                    .expect("extension call site"),
                                                 approved,
                                             );
                                         }

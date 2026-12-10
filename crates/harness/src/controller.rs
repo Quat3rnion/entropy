@@ -74,7 +74,7 @@ Entropy's own state and configuration: use these tools. Do not read Entropy's so
 - Agents: `agents_list` and `agent_show` inspect definitions; `agent_create`, `agent_edit` and `agent_delete` propose changes, each with one exact approval.
 - Profiles: `profiles_list` and `profile_show` inspect profiles; the operator changes them in the panel.
 - Providers and models: `providers_list` and `provider_models_list` list providers and model ids; `provider_test` probes one endpoint.
-- Skills: `skills_list` and `skill_view` read skills; `skill_manage` proposes skills for operator trust.
+- Skills: `skills_list` and `skill_view` read skills; `skill_manage` proposes skills for operator trust; `skill_add`, `skill_create` and `skill_remove` propose catalog changes, each with one exact approval.
 - Settings: `settings_show` reads project settings; only the operator changes them, in the panel. It shows auto-dispatch, where the controller starts Ready cards by itself, and the run budget: the turns, minutes and USD one card run may use.
 - Permissions and approvals: `permissions_show` reads an agent's policy and pending approvals; the signed-in operator grants them in the panel.
 - Resources: `resource_status` lists capacities and tickets; `resource_acquire`, `resource_wait`, `resource_release` and `resource_run` hold them.
