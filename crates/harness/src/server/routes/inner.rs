@@ -687,6 +687,18 @@ operations! {
         ("POST", "/api/providers/oauth/test", Operator),
         ("POST", "/api/providers/{id}/test", Admin),
     }
+    GetProvidersIdSecret {
+        ("GET", "/api/providers/{id}/secret", Viewer, NoBody, "200", "LegacySecretStatus"),
+    }
+    PutProvidersIdSecret {
+        ("PUT", "/api/providers/{id}/secret", Admin, Json("LegacySecretSave"), "200", "LegacySecretStatus"; max_body_bytes [crate::legacy_secrets::MAX_LEGACY_SECRET_BODY_BYTES]),
+    }
+    PostProvidersIdSecretRotate {
+        ("POST", "/api/providers/{id}/secret/rotate", Admin, Json("LegacySecretSave"), "200", "LegacySecretStatus"; max_body_bytes [crate::legacy_secrets::MAX_LEGACY_SECRET_BODY_BYTES]),
+    }
+    DeleteProvidersIdSecret {
+        ("DELETE", "/api/providers/{id}/secret", Admin, NoBody, "200", "LegacySecretStatus"),
+    }
 
     // tools
     GetToolsCatalogue {

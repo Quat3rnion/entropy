@@ -41,6 +41,18 @@ pub struct McpBindingRow {
     pub updated_at: String,
 }
 
+/// One stored legacy secret binding row. The secret stays encrypted until
+/// the exact consumer resolves it; status views never read it.
+#[derive(Clone, Debug)]
+pub struct LegacyBindingRow {
+    pub consumer: String,
+    pub identity: String,
+    pub encrypted: EncryptedSecret,
+    pub state: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 pub struct SecretStore {
     cipher: Aes256Gcm,
     named: PathBuf,
@@ -85,6 +97,14 @@ impl SecretStore {
             CREATE TABLE IF NOT EXISTS messaging_bindings (
                 platform TEXT NOT NULL, field TEXT NOT NULL, destination TEXT NOT NULL,
                 PRIMARY KEY(platform, field)
+            );
+            CREATE TABLE IF NOT EXISTS legacy_bindings (
+                consumer TEXT PRIMARY KEY NOT NULL,
+                identity TEXT NOT NULL,
+                encrypted TEXT NOT NULL,
+                state TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );",
         )
         .map_err(|e| e.to_string())?;
@@ -152,6 +172,21 @@ impl SecretStore {
         // tombstones deliver nothing and stay out of the snapshot.
         let mut stmt = db
             .prepare("SELECT encrypted FROM mcp_bindings WHERE state='active'")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let bound = rows
+            .map(|row| {
+                let encrypted = row.map_err(|e| e.to_string())?;
+                self.decrypt(&serde_json::from_str(&encrypted).map_err(|e| e.to_string())?)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        values.extend(bound);
+        // Active legacy secret bindings redact the same way; a tombstone stops
+        // delivery and stays out of the snapshot.
+        let mut stmt = db
+            .prepare("SELECT encrypted FROM legacy_bindings WHERE state='active'")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
@@ -361,6 +396,75 @@ impl SecretStore {
         Ok(())
     }
 
+    /// Read one stored legacy secret binding row without decrypting it.
+    pub(crate) fn legacy_binding(
+        &self,
+        consumer: &str,
+    ) -> Result<Option<LegacyBindingRow>, String> {
+        let db = self.named_connection()?;
+        let found = db
+            .query_row(
+                "SELECT consumer, identity, encrypted, state, created_at, updated_at
+                 FROM legacy_bindings WHERE consumer=?1",
+                [consumer],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((consumer, identity, encrypted, state, created_at, updated_at)) = found else {
+            return Ok(None);
+        };
+        let encrypted: EncryptedSecret =
+            serde_json::from_str(&encrypted).map_err(|e| e.to_string())?;
+        Ok(Some(LegacyBindingRow {
+            consumer,
+            identity,
+            encrypted,
+            state,
+            created_at,
+            updated_at,
+        }))
+    }
+
+    /// Write the binding row for one exact consumer and encrypt the value with
+    /// the same rules as named secrets. This is the only write path: set and
+    /// rotate share it, so a rotation can never change the stored identity.
+    pub(crate) fn legacy_binding_write(
+        &self,
+        consumer: &str,
+        identity: &str,
+        state: &str,
+        value: &str,
+        created_at: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        if value.is_empty() || value.contains('\0') || value.len() > MAX_NAMED_SECRET_BYTES {
+            return Err("secret must be nonempty, at most 32768 bytes, and contain no NUL".into());
+        }
+        let encrypted = serde_json::to_string(&self.encrypt(value)?).map_err(|e| e.to_string())?;
+        self.named_connection()?
+            .execute(
+                "INSERT INTO legacy_bindings
+                    (consumer, identity, encrypted, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(consumer) DO UPDATE SET identity=excluded.identity,
+                    encrypted=excluded.encrypted, state=excluded.state,
+                    created_at=excluded.created_at, updated_at=excluded.updated_at",
+                rusqlite::params![consumer, identity, encrypted, state, created_at, updated_at],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub(crate) fn messaging_binding_remove(
         &self,
         platform: &str,
@@ -370,6 +474,23 @@ impl SecretStore {
             .execute(
                 "DELETE FROM messaging_bindings WHERE platform=?1 AND field=?2",
                 rusqlite::params![platform, field],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Mark a legacy binding row with a new state (a removal leaves a
+    /// tombstone so the consumer stops instead of falling back to the host).
+    pub(crate) fn legacy_binding_set_state(
+        &self,
+        consumer: &str,
+        state: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        self.named_connection()?
+            .execute(
+                "UPDATE legacy_bindings SET state=?2, updated_at=?3 WHERE consumer=?1",
+                rusqlite::params![consumer, state, updated_at],
             )
             .map_err(|e| e.to_string())?;
         Ok(())

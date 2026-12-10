@@ -317,6 +317,12 @@ group! {
         ("PUT", "/api/projects/{project}/forge/gitlab/credential", Admin, Json("GitLabCredentialSave"), "200", "GitLabCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
         ("POST", "/api/projects/{project}/forge/gitlab/credential/remove", Admin, Json("GitLabCredentialRemove"), "200", "GitLabCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
     }
+    ProjectsProjectForgeGitlabLegacyToken {
+        ("GET", "/api/projects/{project}/forge/gitlab/legacy-token", Admin, NoBody, "200", "LegacySecretStatus"; signed_in),
+        ("PUT", "/api/projects/{project}/forge/gitlab/legacy-token", Admin, Json("LegacySecretSave"), "200", "LegacySecretStatus"; signed_in; max_body_bytes [crate::legacy_secrets::MAX_LEGACY_SECRET_BODY_BYTES]),
+        ("POST", "/api/projects/{project}/forge/gitlab/legacy-token/rotate", Admin, Json("LegacySecretSave"), "200", "LegacySecretStatus"; signed_in; max_body_bytes [crate::legacy_secrets::MAX_LEGACY_SECRET_BODY_BYTES]),
+        ("DELETE", "/api/projects/{project}/forge/gitlab/legacy-token", Admin, NoBody, "200", "LegacySecretStatus"; signed_in),
+    }
     PutProjectsProjectForgeActivity {
         ("PUT", "/api/projects/{project}/forge/activity", Operator),
     }

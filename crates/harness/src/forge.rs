@@ -42,6 +42,14 @@ pub(crate) enum ProjectPatOp<'a> {
     Remove { origin: &'a str },
 }
 
+/// One operation on a project's legacy GitLab token replacement binding.
+pub(crate) enum LegacyTokenOp<'a> {
+    Status,
+    Set { token: &'a str },
+    Rotate { token: &'a str },
+    Remove,
+}
+
 /// One project and target branch, not an account-wide scope.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Target {

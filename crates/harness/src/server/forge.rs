@@ -208,6 +208,9 @@ impl Api {
                 path,
                 body,
             ),
+            ProjectsProjectForgeGitlabLegacyToken => {
+                self.gitlab_legacy_token(parts[2], method, path, body)
+            }
             GetProjectsProjectForgeGithubIssues => {
                 let project_id = &parts[2];
                 let items = &parts[5];

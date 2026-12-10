@@ -1,6 +1,7 @@
 <script>
   import ForgeCredential from './ForgeCredential.svelte';
   import ForgeAuthOff from './ForgeAuthOff.svelte';
+  import LegacyGitLabToken from './LegacyGitLabToken.svelte';
   import {untrack, onDestroy} from 'svelte';
   import Combo from './Combo.svelte';
   import {ui, need} from '../lib/store.svelte.js';
@@ -97,6 +98,9 @@
       {:else}
         <section class="stack tight" aria-labelledby="{uid}-pat"><h3 id="{uid}-pat">Personal access token</h3>
           <p class="hint">{admin ? 'This controller does not offer project token management for this account. Use host sign-in or update the controller.' : 'Only a signed-in Admin or Owner can add, replace or remove a token for this Entropy project.'}</p></section>
+      {/if}
+      {#if admin}
+        <LegacyGitLabToken {project} onchange={() => { changing = true; invalidate(); }} onsettled={() => changing = false} />
       {/if}
       {#if v.saved}
         <dl class="kv small-kv" data-forge-settings>

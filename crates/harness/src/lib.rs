@@ -72,6 +72,7 @@ pub mod interactions;
 pub mod journal;
 pub mod knowledge;
 pub mod leases;
+pub mod legacy_secrets;
 pub mod lifecycle;
 pub mod lsp;
 pub mod mcp_runtime;

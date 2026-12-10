@@ -34,6 +34,14 @@ struct ProjectPatRemove {
     origin: String,
 }
 
+/// Write-only replacement body for the legacy secret surfaces. The value is
+/// never returned by any response.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacySecretSave {
+    value: String,
+}
+
 enum Provider {
     GitLab,
     GitHub,
@@ -123,6 +131,55 @@ impl Api {
                     )
                 }
                 _ => Err("No request body is accepted for project forge credential status.".into()),
+            }
+        };
+        change().map_or_else(|err| bad(&err), ok)
+    }
+
+    /// Write-only management of a project's legacy GitLab token replacement.
+    /// Status is presence-only; set and rotate take the value once; remove
+    /// leaves a tombstone so the host environment never resumes silently.
+    pub(super) fn gitlab_legacy_token(
+        &self,
+        project: &str,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, String) {
+        use crate::forge::LegacyTokenOp;
+        let change = || -> Result<Value, String> {
+            if path.contains('?') {
+                return Err("No query parameters are accepted for the legacy GitLab token.".into());
+            }
+            match method {
+                "GET" if body.is_empty() => {
+                    let status = self
+                        .controller
+                        .gitlab_legacy_token(project, LegacyTokenOp::Status)?;
+                    Ok(json!(status))
+                }
+                "DELETE" if body.is_empty() => {
+                    let status = self
+                        .controller
+                        .gitlab_legacy_token(project, LegacyTokenOp::Remove)?;
+                    Ok(json!(status))
+                }
+                "PUT" | "POST" => {
+                    let input: LegacySecretSave = serde_json::from_str(body)
+                        .map_err(|_| "Expected the stored GitLab token value.")?;
+                    // The value is owned here and borrowed only inside this arm,
+                    // so the borrow never outlives the parsed input.
+                    let token = input.value;
+                    let status = if method == "POST" {
+                        self.controller
+                            .gitlab_legacy_token(project, LegacyTokenOp::Rotate { token: &token })?
+                    } else {
+                        self.controller
+                            .gitlab_legacy_token(project, LegacyTokenOp::Set { token: &token })?
+                    };
+                    Ok(json!(status))
+                }
+                _ => Err("No request body is accepted for this operation.".into()),
             }
         };
         change().map_or_else(|err| bad(&err), ok)

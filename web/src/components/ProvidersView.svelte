@@ -9,6 +9,7 @@
   import ProviderCapabilities from './ProviderCapabilities.svelte';
   import ProviderSignIn from './ProviderSignIn.svelte';
   import ProviderConcurrency from './ProviderConcurrency.svelte';
+  import ProviderStoredSecret from './ProviderStoredSecret.svelte';
   import QueuedWork from './QueuedWork.svelte';
   import ProviderPicker from './ProviderPicker.svelte';
   import {hasCapabilities, discoveredModels, markersLost, markedKeys, capabilityPayload} from '../lib/capabilities.js';
@@ -180,6 +181,9 @@
                 <dt>Credential</dt><dd><code class="wrap-any" data-ref>{authRef(p.auth)}</code>{#if p.auth?.type === 'env' || p.auth?.type === 'file'} <span class="faint">on the controller host</span>{/if}</dd>
                 <dt>Id</dt><dd><code class="faint">{shortId(p.id)}</code></dd>
               </dl>
+              {#if p.auth?.type === 'env' || p.auth?.type === 'file'}
+                <ProviderStoredSecret provider={p} onsettled={() => loadAuth(p)} />
+              {/if}
               {#if a?.error}{@const pe = plainError(a.error)}<div class="hint err" data-auth-error><span>Could not check the credential. {pe.text}</span> <ErrorDetails detail={pe.detail} /></div>{/if}
               <div class="cluster" style="margin-top:var(--s-2)">
                 <button class="btn small" disabled={ui.busy || !!putNeed} onclick={() => edit(p)} aria-label="Edit provider {p.name}">Edit</button>

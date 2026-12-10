@@ -2266,6 +2266,50 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            GetProvidersIdSecret => {
+                let id = &parts[2];
+                match self.controller.providers.legacy_secret_status(id) {
+                    Ok(status) => ok(json!(status)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            PutProvidersIdSecret => {
+                let id = &parts[2];
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self
+                    .controller
+                    .providers
+                    .set_legacy_secret(id, payload["value"].as_str().unwrap_or(""))
+                {
+                    Ok(status) => ok(json!(status)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            PostProvidersIdSecretRotate => {
+                let id = &parts[2];
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self
+                    .controller
+                    .providers
+                    .rotate_legacy_secret(id, payload["value"].as_str().unwrap_or(""))
+                {
+                    Ok(status) => ok(json!(status)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            DeleteProvidersIdSecret => {
+                let id = &parts[2];
+                match self.controller.providers.remove_legacy_secret(id) {
+                    Ok(status) => ok(json!(status)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             GetExtensions => {
                 let scope = query_param(path, "scope");
                 let kind = query_param(path, "kind").map(|value| {

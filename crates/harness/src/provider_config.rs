@@ -481,23 +481,29 @@ impl ProviderStore {
             .ok_or_else(|| ProviderError::NotFound(id.to_string()))?;
         Ok(match provider.auth {
             AuthSource::None => AuthStatus::NotRequired,
-            AuthSource::Env { var } => match std::env::var(&var) {
-                Ok(value) if !value.trim().is_empty() => AuthStatus::Present,
-                Ok(_) => AuthStatus::Missing {
-                    source: format!("env:{var}"),
-                },
-                Err(_) => AuthStatus::Missing {
-                    source: format!("env:{var}"),
+            AuthSource::Env { ref var } => match self.stored_replacement_status(&provider)? {
+                Some(status) => status,
+                None => match std::env::var(var) {
+                    Ok(value) if !value.trim().is_empty() => AuthStatus::Present,
+                    Ok(_) => AuthStatus::Missing {
+                        source: format!("env:{var}"),
+                    },
+                    Err(_) => AuthStatus::Missing {
+                        source: format!("env:{var}"),
+                    },
                 },
             },
-            AuthSource::File { path } => match std::fs::metadata(&path) {
-                Ok(meta) if meta.len() > 0 => AuthStatus::Present,
-                Ok(_) => AuthStatus::Invalid {
-                    source: format!("file:{path}"),
-                    reason: "file is empty".to_string(),
-                },
-                Err(_) => AuthStatus::Missing {
-                    source: format!("file:{path}"),
+            AuthSource::File { ref path } => match self.stored_replacement_status(&provider)? {
+                Some(status) => status,
+                None => match std::fs::metadata(path) {
+                    Ok(meta) if meta.len() > 0 => AuthStatus::Present,
+                    Ok(_) => AuthStatus::Invalid {
+                        source: format!("file:{path}"),
+                        reason: "file is empty".to_string(),
+                    },
+                    Err(_) => AuthStatus::Missing {
+                        source: format!("file:{path}"),
+                    },
                 },
             },
             AuthSource::Inline { .. } => AuthStatus::Present,
@@ -517,6 +523,45 @@ impl ProviderStore {
                 }
             }
         })
+    }
+
+    /// The credential status governed by a stored replacement binding for an
+    /// environment or file reference, when one exists. `None` means the host
+    /// reference keeps reporting its own presence. A stored value reports
+    /// presence only; a tombstone stops the consumer; a reference changed
+    /// under an active binding reports invalid.
+    fn stored_replacement_status(
+        &self,
+        provider: &ProviderConfig,
+    ) -> Result<Option<AuthStatus>, ProviderError> {
+        let Some(store) = &self.secrets else {
+            return Ok(None);
+        };
+        let consumer = crate::legacy_secrets::provider_consumer(&provider.id);
+        let identity = match &provider.auth {
+            AuthSource::Env { var } => crate::legacy_secrets::env_reference(var),
+            AuthSource::File { path } => crate::legacy_secrets::file_reference(path),
+            _ => return Ok(None),
+        };
+        let Some(row) = store.legacy_binding(&consumer).map_err(ProviderError::Io)? else {
+            return Ok(None);
+        };
+        Ok(Some(match row.state.as_str() {
+            "active" if row.identity == identity => AuthStatus::Present,
+            "active" => AuthStatus::Invalid {
+                source: identity,
+                reason: "the stored secret no longer matches this provider's credential \
+                         reference"
+                    .to_string(),
+            },
+            "removed" => AuthStatus::Missing {
+                source: "stored-secret-removed".to_string(),
+            },
+            state => AuthStatus::Invalid {
+                source: identity,
+                reason: format!("stored secret binding has an unknown state '{state}'"),
+            },
+        }))
     }
 
     /// Resolve a credential for internal model use only. Never expose this
@@ -640,13 +685,26 @@ impl ProviderStore {
     ) -> Result<Option<String>, ProviderError> {
         match &provider.auth {
             AuthSource::None => Ok(None),
-            AuthSource::Env { var } => Ok(std::env::var(var).ok()),
-            AuthSource::File { path } => std::fs::read_to_string(path)
-                .ok()
-                .map(|value| Some(value.trim().to_string()))
-                .ok_or_else(|| {
-                    ProviderError::Io(format!("cannot read auth file for {}", provider.id))
-                }),
+            AuthSource::Env { var } => {
+                // A stored replacement binding supersedes the host reference
+                // for this exact provider; a tombstone stops resolution and
+                // the environment never resumes silently.
+                if let Some(value) = self.resolve_stored_replacement(provider)? {
+                    return Ok(Some(value));
+                }
+                Ok(std::env::var(var).ok())
+            }
+            AuthSource::File { path } => {
+                if let Some(value) = self.resolve_stored_replacement(provider)? {
+                    return Ok(Some(value));
+                }
+                std::fs::read_to_string(path)
+                    .ok()
+                    .map(|value| Some(value.trim().to_string()))
+                    .ok_or_else(|| {
+                        ProviderError::Io(format!("cannot read auth file for {}", provider.id))
+                    })
+            }
             AuthSource::Inline { secret } => {
                 let store = self.secrets.as_ref().ok_or_else(|| {
                     ProviderError::Io("inline credential store is not configured".to_string())
@@ -661,6 +719,29 @@ impl ProviderStore {
                 .map(|tokens| Some(tokens.access))
                 .map_err(oauth_error),
         }
+    }
+
+    /// Resolve the stored replacement binding for this provider's credential
+    /// reference. `Ok(None)` keeps the host reference; `Err` stops resolution
+    /// (tombstone, retargeted reference, unknown state or undecryptable value).
+    fn resolve_stored_replacement(
+        &self,
+        provider: &ProviderConfig,
+    ) -> Result<Option<String>, ProviderError> {
+        let Some(store) = &self.secrets else {
+            return Ok(None);
+        };
+        let identity = match &provider.auth {
+            AuthSource::Env { var } => crate::legacy_secrets::env_reference(var),
+            AuthSource::File { path } => crate::legacy_secrets::file_reference(path),
+            _ => return Ok(None),
+        };
+        crate::legacy_secrets::resolve(
+            store,
+            &crate::legacy_secrets::provider_consumer(&provider.id),
+            &identity,
+        )
+        .map_err(ProviderError::Io)
     }
 
     /// A single refresh or sign-out can act on this provider at a time. Do not
@@ -975,6 +1056,138 @@ impl ProviderStore {
             .execute("DELETE FROM oauth_credentials WHERE provider_id=?1", [id])
             .map_err(|_| OAuthError::Storage)?;
         Ok(())
+    }
+
+    /// The consumer key and current reference identity of a provider whose
+    /// credential is an environment variable or a file reference. Other auth
+    /// types keep their own stored credential and refuse this surface.
+    fn legacy_secret_consumer(&self, id: &str) -> Result<(String, String), ProviderError> {
+        let provider = self
+            .get(id)?
+            .ok_or_else(|| ProviderError::NotFound(id.to_string()))?;
+        let identity = match &provider.auth {
+            AuthSource::Env { var } => crate::legacy_secrets::env_reference(var),
+            AuthSource::File { path } => crate::legacy_secrets::file_reference(path),
+            AuthSource::Inline { .. } => {
+                return Err(ProviderError::Invalid(
+                    "this provider stores its credential inline; use Replace key".to_string(),
+                ))
+            }
+            AuthSource::OAuth { .. } | AuthSource::Antigravity { .. } => {
+                return Err(ProviderError::Invalid(
+                    "this provider signs in; use provider sign-in".to_string(),
+                ))
+            }
+            AuthSource::None => {
+                return Err(ProviderError::Invalid(
+                    "this provider declares no credential reference".to_string(),
+                ))
+            }
+        };
+        Ok((
+            crate::legacy_secrets::provider_consumer(&provider.id),
+            identity,
+        ))
+    }
+
+    fn legacy_secret_store(&self) -> Result<Arc<SecretStore>, ProviderError> {
+        self.secrets.clone().ok_or_else(|| {
+            ProviderError::Io("the stored secret store is not configured".to_string())
+        })
+    }
+
+    /// Presence and identity of the stored replacement binding for a provider
+    /// credential reference. Never carries the secret.
+    pub fn legacy_secret_status(
+        &self,
+        id: &str,
+    ) -> Result<crate::legacy_secrets::LegacyBindingStatus, ProviderError> {
+        let provider = self
+            .get(id)?
+            .ok_or_else(|| ProviderError::NotFound(id.to_string()))?;
+        let store = self.legacy_secret_store()?;
+        let consumer = crate::legacy_secrets::provider_consumer(&provider.id);
+        let current = match &provider.auth {
+            AuthSource::Env { var } => crate::legacy_secrets::env_reference(var),
+            AuthSource::File { path } => crate::legacy_secrets::file_reference(path),
+            _ => String::new(),
+        };
+        if current.is_empty() {
+            // The credential is no longer an environment or file reference.
+            // Report any stored row honestly: it cannot be delivered.
+            return match store.legacy_binding(&consumer).map_err(ProviderError::Io)? {
+                None => Ok(crate::legacy_secrets::LegacyBindingStatus {
+                    present: false,
+                    state: None,
+                    stale: false,
+                    identity: None,
+                    created_at: None,
+                    updated_at: None,
+                }),
+                Some(row) => {
+                    let state = match row.state.as_str() {
+                        "active" => Some(crate::legacy_secrets::LegacyBindingState::Active),
+                        "removed" => Some(crate::legacy_secrets::LegacyBindingState::Removed),
+                        _ => {
+                            return Err(ProviderError::Io(format!(
+                                "stored secret binding has an unknown state '{}'",
+                                row.state
+                            )))
+                        }
+                    };
+                    Ok(crate::legacy_secrets::LegacyBindingStatus {
+                        present: false,
+                        state,
+                        stale: true,
+                        identity: Some(row.identity),
+                        created_at: Some(row.created_at),
+                        updated_at: Some(row.updated_at),
+                    })
+                }
+            };
+        }
+        crate::legacy_secrets::binding_status(&store, &consumer, &current)
+            .map_err(ProviderError::Io)
+    }
+
+    /// Store a replacement secret for a provider environment or file
+    /// reference. An active binding is refused; rotate it instead.
+    pub fn set_legacy_secret(
+        &self,
+        id: &str,
+        value: &str,
+    ) -> Result<crate::legacy_secrets::LegacyBindingStatus, ProviderError> {
+        let (consumer, identity) = self.legacy_secret_consumer(id)?;
+        let store = self.legacy_secret_store()?;
+        crate::legacy_secrets::set_binding(&store, &consumer, &identity, value)
+            .map_err(ProviderError::Io)
+    }
+
+    /// Replace the stored value of an active binding. The reference identity
+    /// is immutable: a changed reference keeps the old binding out of service.
+    pub fn rotate_legacy_secret(
+        &self,
+        id: &str,
+        value: &str,
+    ) -> Result<crate::legacy_secrets::LegacyBindingStatus, ProviderError> {
+        let (consumer, identity) = self.legacy_secret_consumer(id)?;
+        let store = self.legacy_secret_store()?;
+        crate::legacy_secrets::rotate_binding(&store, &consumer, &identity, value)
+            .map_err(ProviderError::Io)
+    }
+
+    /// Remove the stored replacement as a tombstone. Resolution stops and the
+    /// host reference does not resume. Removal is not gated on the current
+    /// reference: a tombstone is the strongest stop.
+    pub fn remove_legacy_secret(
+        &self,
+        id: &str,
+    ) -> Result<crate::legacy_secrets::LegacyBindingStatus, ProviderError> {
+        self.get(id)?
+            .ok_or_else(|| ProviderError::NotFound(id.to_string()))?;
+        let store = self.legacy_secret_store()?;
+        crate::legacy_secrets::remove_binding(&store, &crate::legacy_secrets::provider_consumer(id))
+            .map_err(ProviderError::Io)
     }
 }
 
