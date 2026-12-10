@@ -1,13 +1,17 @@
 import {PERMISSIONS, PERMISSION_FIELDS} from './orchestrator.js';
 import {toolExact, toolJsonFragment} from './tool-text.js';
+import {isExtensionChange} from './extensionChangeReview.js';
 
 export const isAgentChange = tool => tool === 'agent_edit' || tool === 'agent_delete';
 export function approvalBody(tool, verb, remember, reviewedHash) {
   if (verb !== 'approve') return {};
   const body = remember ? {remember} : {};
-  if (isAgentChange(tool)) {
-    if (!hash(reviewedHash)) throw new Error('Review the exact agent change before approval.');
-    if (remember && remember !== 'once') throw new Error('An agent change can only be approved once.');
+  // Agent definitions and extension proposals are exact-approval requests: the
+  // controller requires the reviewed hash to match the pending preview, and the
+  // decision applies once. No new decision logic; this formats the existing route.
+  if (isAgentChange(tool) || isExtensionChange(tool)) {
+    if (!hash(reviewedHash)) throw new Error('Review the exact proposal before approval.');
+    if (remember && remember !== 'once') throw new Error('An exact change can only be approved once.');
     body.reviewed_hash = reviewedHash;
   }
   return body;

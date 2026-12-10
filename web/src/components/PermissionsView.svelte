@@ -6,13 +6,18 @@
   import AgentPermissionEditor from './AgentPermissionEditor.svelte';
   import ApprovalChoices from './ApprovalChoices.svelte';
   import AgentChangeReview from './AgentChangeReview.svelte';
+  import ExtensionChangeReview from './ExtensionChangeReview.svelte';
   import {approvalBody, isAgentChange} from '../lib/agentChangeReview.js';
+  import {isExtensionChange} from '../lib/extensionChangeReview.js';
   import {ui, submit, refreshAgents, projectLabel} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId} from '../lib/format.js';
   import {permissionAgents, PERMISSION_FIELDS} from '../lib/orchestrator.js';
+  // Exact-approval requests (agent definitions, extension proposals) carry an
+  // operator preview and need its reviewed hash; other tools do not.
+  const exactReview = tool => isAgentChange(tool) || isExtensionChange(tool);
   // CC-11: the pending list carries no argument preview. Say so, and point to the resources when the controller sent them.
-  const hasResources = r => !isAgentChange(r.tool) && (r.resources ?? []).some(x => PERMISSION_FIELDS.some(f => x[f]));
+  const hasResources = r => !exactReview(r.tool) && (r.resources ?? []).some(x => PERMISSION_FIELDS.some(f => x[f]));
   let agent = $state(''), editor = $state(), dirty = $state(false);
   let pending = $state(null), pendErr = $state(''), decideErr = $state(''), filter = $state('all');
   const choices = $derived(permissionAgents({orchestrator: ui.agentsGlobal?.name ?? 'orchestrator', agents: ui.agents ?? []}));
@@ -65,15 +70,19 @@
               <dl class="kv small-kv">
                 {#if r.project}<dt>Project</dt><dd>{projectLabel(r.project)}</dd>{/if}
                 {#if r.session}<dt>Session</dt><dd><code class="faint" title={r.session}>{shortId(r.session)}</code></dd>{/if}
-                <dt>Arguments</dt><dd data-approval-args>{#if hasResources(r)}The resources below come from the arguments. {/if}<span class="muted">The controller does not send the arguments, only their hash.</span></dd>
+                <dt>Arguments</dt><dd data-approval-args>
+                  {#if isExtensionChange(r.tool)}The exact proposal is reviewed below; the decision binds to its hash.
+                  {:else}{#if hasResources(r)}The resources below come from the arguments. {/if}<span class="muted">The controller does not send the arguments, only their hash.</span>{/if}
+                </dd>
                 <dt>Arguments hash</dt><dd><code class="wrap-any">{r.arguments_hash || 'none'}</code></dd><dt>Request</dt><dd><code class="faint">{shortId(r.id)}</code></dd>
               </dl>
               {#snippet actions(reviewedHash)}
                 <div class="cluster">
-                  <ApprovalChoices resources={isAgentChange(r.tool) ? [] : r.resources} options={isAgentChange(r.tool) ? [] : r.remember_options} disabled={ui.busy || (isAgentChange(r.tool) && !reviewedHash)} confirm onapprove={remember => decide(r, 'approve', remember, reviewedHash)} />
+                  <ApprovalChoices resources={exactReview(r.tool) ? [] : r.resources} options={exactReview(r.tool) ? [] : r.remember_options} disabled={ui.busy || (exactReview(r.tool) && !reviewedHash)} confirm onapprove={remember => decide(r, 'approve', remember, reviewedHash)} />
                   <button class="btn small danger" disabled={ui.busy} onclick={() => decide(r, 'deny')} aria-label="Deny {r.tool} for {r.agent}">Deny</button></div>
               {/snippet}
               {#if isAgentChange(r.tool)}<AgentChangeReview row={r} requestId={r.id} tool={r.tool} {actions} />
+              {:else if isExtensionChange(r.tool)}<ExtensionChangeReview row={r} requestId={r.id} tool={r.tool} {actions} />
               {:else}{@render actions()}{/if}
             </li>
           {/each}
