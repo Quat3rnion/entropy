@@ -217,18 +217,17 @@ fn request_status_error(
         },
         FailureKind::Auth => ChatModelError::Auth(status),
         // A gateway 5xx the client cannot prove did not run (502/504, or a
-        // 5xx timeout_error body) stays Unknown, but a stated Retry-After
-        // must not be lost with it: carry the delay into the Transient
-        // variant as the rate-limit path does, so a retry waits
-        // max(backoff, Retry-After) and a wait beyond the budget is refused
-        // instead of ignored or slept through.
-        FailureKind::Unknown if status >= 500 && retry_after.is_some() => {
-            ChatModelError::Transient {
-                message,
-                retry_after,
-                rejected_before_inference: false,
-            }
-        }
+        // 5xx timeout_error body). Without a stated Retry-After it stays
+        // Unknown; with one the delay must not be lost, but the request may
+        // still have run: GatewayRetryAfter keeps that uncertainty explicit,
+        // so the durable card-run adapter never re-sends it or fails it
+        // over, exactly as it treated a plain Unknown. The streaming retry
+        // loop, which re-sends only when nothing was received, still reads
+        // the delay and refuses a wait beyond the budget.
+        FailureKind::Unknown if status >= 500 => match retry_after {
+            Some(retry_after) => ChatModelError::GatewayRetryAfter { retry_after },
+            None => ChatModelError::Unknown,
+        },
         FailureKind::Unknown => ChatModelError::Unknown,
         FailureKind::Policy => ChatModelError::Policy,
         FailureKind::QuotaRateLimited(provider_delay) => ChatModelError::Transient {
@@ -1041,13 +1040,14 @@ pub fn converse(
 /// while nothing has reached the sink and the provider has produced no
 /// output: a connection reset, a 5xx before the first event or a stream that
 /// ended before its first event has emitted nothing to the caller, so
-/// re-sending cannot duplicate it. The OAuth redaction hold counts as
-/// provider output the deltas it keeps back: a stream that already produced
-/// output is never replayed even though the caller saw nothing. A provider
-/// Retry-After wins over the configured backoff; a response that forbids a
-/// retry is never re-sent. Once an event has been emitted the partial turn
-/// stands and the error is returned — a partial stream is never replayed. An
-/// unset retry policy means one attempt, the previous behaviour.
+/// re-sending cannot duplicate it. Any provider output counts — text deltas
+/// the OAuth redaction hold keeps back and tool-call output items the
+/// decoder accumulates: a stream that already produced output is never
+/// replayed even though the caller saw nothing. A provider Retry-After wins
+/// over the configured backoff; a response that forbids a retry is never
+/// re-sent. Once an event has been emitted the partial turn stands and the
+/// error is returned — a partial stream is never replayed. An unset retry
+/// policy means one attempt, the previous behaviour.
 fn converse_with_provider_retry(
     io: &RequestIo<'_>,
     provider: &ProviderConfig,
@@ -1094,12 +1094,18 @@ fn converse_with_provider_retry(
                 // agent-loop retry budget already does. Waits beyond the
                 // budget were refused by the predicate above.
                 let mut delay = crate::chat_model::retry_backoff(base, attempt);
-                if let ChatModelError::Transient {
-                    retry_after: Some(requested),
-                    ..
-                } = &error
-                {
-                    delay = delay.max(*requested);
+                let requested = match &error {
+                    ChatModelError::Transient {
+                        retry_after: Some(requested),
+                        ..
+                    }
+                    | ChatModelError::GatewayRetryAfter {
+                        retry_after: requested,
+                    } => Some(*requested),
+                    _ => None,
+                };
+                if let Some(requested) = requested {
+                    delay = delay.max(requested);
                 }
                 std::thread::sleep(delay);
             }
@@ -1110,11 +1116,12 @@ fn converse_with_provider_retry(
 
 /// A failure before the first event can safely be re-sent: nothing was
 /// emitted. `Transient` covers a 429/5xx before an event, `NotSent` a failed
-/// connect, `Unknown` a reset the client cannot prove did not run, and
-/// `StreamIncomplete` a stream that ended before its first event — with an
-/// empty sink the re-send cannot duplicate caller-visible output. A
-/// provider-requested wait beyond the budget is refused instead of slept
-/// through, as in the agent-loop retry budget.
+/// connect, `Unknown` a reset the client cannot prove did not run,
+/// `GatewayRetryAfter` a gateway 5xx that may have run — re-sent only within
+/// the Retry-After budget — and `StreamIncomplete` a stream that ended before
+/// its first event: with an empty sink the re-send cannot duplicate
+/// caller-visible output. A provider-requested wait beyond the budget is
+/// refused instead of slept through, as in the agent-loop retry budget.
 fn retryable_before_first_event(error: &ChatModelError) -> bool {
     match error {
         ChatModelError::NotSent | ChatModelError::Unknown | ChatModelError::StreamIncomplete => {
@@ -1124,15 +1131,20 @@ fn retryable_before_first_event(error: &ChatModelError) -> bool {
             retry_after: Some(delay),
             ..
         } => *delay <= crate::chat_model::MAX_RETRY_AFTER,
+        ChatModelError::GatewayRetryAfter { retry_after } => {
+            *retry_after <= crate::chat_model::MAX_RETRY_AFTER
+        }
         ChatModelError::Transient { .. } => true,
         _ => false,
     }
 }
 
-/// `provider_output` is set when the provider produces output that this
-/// function holds back instead of forwarding — the OAuth redaction hold — so
-/// the retry guard can tell an empty stream (safe to re-send) from a partial
-/// one (never replayed, even though the caller saw nothing).
+/// `provider_output` is set when the provider produces output this turn, of
+/// any kind: the OAuth redaction hold records the text deltas it keeps back,
+/// and the Codex decoder records any output item it accumulates, including
+/// tool calls that never become caller events. The retry guard can tell an
+/// empty stream (safe to re-send) from a partial one (never replayed, even
+/// though the caller saw nothing).
 fn converse_with(
     io: &RequestIo<'_>,
     provider: &ProviderConfig,
@@ -1151,9 +1163,18 @@ fn converse_with(
         .filter(|value| !value.trim().is_empty())
         .ok_or(ChatModelError::MissingEndpoint)?;
     let tools = normalized(tools);
-    let run = |sink: &mut dyn FnMut(ChatEvent)| {
+    let run = |sink: &mut dyn FnMut(ChatEvent), provider_output: &std::cell::Cell<bool>| {
         if oauth::vendor(provider) == Some(Vendor::Codex) {
-            return codex(io, provider, endpoint, secret, messages, &tools, sink);
+            return codex(
+                io,
+                provider,
+                endpoint,
+                secret,
+                messages,
+                &tools,
+                sink,
+                provider_output,
+            );
         }
         match provider.protocol {
             ProviderProtocol::OpenAI => {
@@ -1167,9 +1188,16 @@ fn converse_with(
             }
         }
     };
+    // One progress signal for the whole attempt: the OAuth hold records the
+    // text deltas it keeps back, the Codex decoder records any output item it
+    // accumulates. Copy it to the caller's flag on every exit, so a failed
+    // attempt the retry guard must see is never reported as empty.
+    let output = std::cell::Cell::new(false);
     let Some(secret) = secret.filter(|s| !s.is_empty() && provider.auth.oauth_preset().is_some())
     else {
-        return run(sink);
+        let turn = run(sink, &output);
+        *provider_output = output.get();
+        return turn;
     };
     // Hold OAuth response deltas until we can redact across chunk boundaries.
     // Do not let a credential echoed by a vendor into a tool argument reach
@@ -1177,11 +1205,13 @@ fn converse_with(
     // provider produced output: those deltas are billable progress even
     // though they never reached the caller, so a stream that fails after the
     // first delta must not be replayed.
-    let mut hold = |_: ChatEvent| *provider_output = true;
-    let mut turn = run(&mut hold).map_err(|err| match err {
+    let mut hold = |_: ChatEvent| output.set(true);
+    let attempt = run(&mut hold, &output).map_err(|err| match err {
         ChatModelError::Decode(_) => ChatModelError::Decode("Invalid provider response.".into()),
         other => other,
-    })?;
+    });
+    *provider_output = output.get();
+    let mut turn = attempt?;
     // A scrubbed answer is not the exact verdict for a model-only request.
     io.reject_output_if(turn.text.contains(secret));
     let scrub = |text: &mut String| *text = text.replace(secret, "[redacted]");
@@ -1481,6 +1511,7 @@ fn codex(
     messages: &[ModelMessage],
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
+    provider_output: &std::cell::Cell<bool>,
 ) -> Result<Turn, ChatModelError> {
     let mut input = Vec::new();
     for message in messages {
@@ -1557,6 +1588,12 @@ fn codex(
                 acc.reasoning(event["delta"].as_str().unwrap_or_default())
             }
             Some("response.output_item.added" | "response.output_item.done") => {
+                // Any received output item is provider output, including
+                // function calls: the signal means the provider produced
+                // output this turn, whatever the kind, so a tool-only stream
+                // that disconnects before the completion marker must not
+                // look empty to the retry guard and be billed twice.
+                provider_output.set(true);
                 let item = &event["item"];
                 io.reject_output_if(!matches!(
                     item["type"].as_str(),

@@ -1388,3 +1388,187 @@ fn a_streaming_retry_respects_a_gateway_retry_after() {
     );
     assert_eq!(served.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn a_tool_only_oauth_stream_is_never_resent() {
+    use harness::agent::ModelMessage;
+    use harness::chat_tools::converse;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // A Codex OAuth stream delivers a function-call output item and then dies
+    // before the completion marker. The tool call never becomes a
+    // caller-visible event, but the provider already produced billable
+    // output, so the turn must fail once, not be replayed.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            sink.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let sse = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"\"}}\n\n",
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"{}\"}}\n\n",
+            );
+            let _ = stream.write_all(sse.as_bytes());
+            let _ = stream.flush();
+            drop(stream); // close mid-stream, before response.completed
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.auth = AuthSource::OAuth {
+        preset: "codex".to_string(),
+        context: None,
+    };
+    provider.max_retries = Some(1);
+    provider.retry_base_delay_ms = Some(5);
+    let messages = [ModelMessage::User("ping".into())];
+    let mut events = Vec::new();
+    let turn = converse(
+        &provider,
+        Some("fake-oauth-token"),
+        &messages,
+        &[],
+        &mut |event| events.push(event),
+    );
+    assert!(
+        turn.is_err(),
+        "a tool-only OAuth stream must fail, not be replayed"
+    );
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        1,
+        "the provider produced a tool call before the disconnect, so the turn must not be re-sent"
+    );
+    assert!(
+        events.is_empty(),
+        "the held tool call was never forwarded, so the caller saw nothing: {events:?}"
+    );
+}
+
+/// A loopback provider that answers every request with `status`, optionally
+/// carrying a `Retry-After` header, and counts the requests it serves.
+fn gateway_server(status: u16, retry_after: Option<&'static str>) -> (String, Arc<AtomicUsize>) {
+    use tiny_http::Header;
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", server.server_addr());
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        while let Ok(request) = server.recv() {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut response = Response::from_string(r#"{"error":{"message":"gateway timeout"}}"#)
+                .with_status_code(StatusCode(status));
+            if let Some(value) = retry_after {
+                response = response.with_header(Header::from_bytes("Retry-After", value).unwrap());
+            }
+            let _ = request.respond(response);
+        }
+    });
+    (endpoint, count)
+}
+
+#[test]
+fn a_gateway_retry_after_never_replays_a_durable_target() {
+    use harness::model_routing::{ModelRoute, ModelTarget};
+
+    // A durable chat target answers a 504 with Retry-After: 121 — beyond the
+    // 120 s cap — and a fallback model is configured. Carrying the gateway
+    // delay must not grant the adapter permission to replay the unknown
+    // outcome: no same-target retry, no failover, and the run surfaces the
+    // same "may have run" error it surfaced before Retry-After was carried
+    // on a gateway 5xx.
+    let controller = Arc::new(
+        Controller::open_fixture(
+            &Controller::scratch("provider-settings-gateway-card-run"),
+            1,
+        )
+        .unwrap(),
+    );
+    let (primary_endpoint, primary_count) = gateway_server(504, Some("121"));
+    let (fallback_endpoint, fallback_count) = gateway_server(200, None);
+    let project = controller
+        .board
+        .create_project("gateway card run")
+        .unwrap()
+        .id;
+    let session = controller
+        .sessions
+        .create("orchestrator", &project, "gateway card run")
+        .unwrap()
+        .id;
+    let create = |name, model, endpoint| {
+        controller
+            .providers
+            .create_with_protocol(
+                name,
+                ProviderKind::Local,
+                model,
+                Some(endpoint),
+                AuthSource::None,
+                ProviderProtocol::OpenAI,
+            )
+            .unwrap()
+            .id
+    };
+    let primary = create("A", "model-a", &primary_endpoint);
+    let fallback = create("B", "model-b", &fallback_endpoint);
+    for (id, window) in [(&primary, 64_000), (&fallback, 32_000)] {
+        let mut provider = controller.providers.get(id).unwrap().unwrap();
+        provider
+            .context_windows
+            .insert(provider.model.clone(), window);
+        controller.providers.upsert(&provider).unwrap();
+    }
+    controller.gate.set_limit(&primary, Some(1)).unwrap();
+    controller.gate.set_limit(&fallback, Some(1)).unwrap();
+    controller
+        .routes
+        .upsert(&ModelRoute {
+            key: "gateway-card-run".into(),
+            project_id: Some(project.clone()),
+            primary: ModelTarget {
+                provider_id: primary.clone(),
+                model: "model-a".into(),
+            },
+            fallbacks: vec![ModelTarget {
+                provider_id: fallback.clone(),
+                model: "model-b".into(),
+            }],
+        })
+        .unwrap();
+    let api = Api::new(controller);
+    let mut sse = String::new();
+    api.stream_chat(
+        &json!({
+            "project_id": project,
+            "session_id": session,
+            "route_key": "gateway-card-run",
+            "input": "look at the project"
+        })
+        .to_string(),
+        &mut |frame| sse.push_str(frame),
+    )
+    .unwrap();
+    assert_eq!(
+        primary_count.load(Ordering::SeqCst),
+        1,
+        "the primary must not be re-sent after an unknown gateway outcome: {sse}"
+    );
+    assert_eq!(
+        fallback_count.load(Ordering::SeqCst),
+        0,
+        "the fallback must not replay a possibly-accepted request: {sse}"
+    );
+    assert!(!sse.contains("model_switched"), "{sse}");
+    assert!(
+        sse.contains("may have run"),
+        "the run must surface the unknown outcome as before: {sse}"
+    );
+}

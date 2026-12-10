@@ -136,6 +136,12 @@ pub enum ChatModelError {
     Decode(String),
     NotSent,
     Unknown,
+    /// A gateway 5xx that states Retry-After: the request may have run, so a
+    /// durable caller must not replay it, while the streaming retry loop may
+    /// still wait the stated delay and retry when nothing was received.
+    GatewayRetryAfter {
+        retry_after: std::time::Duration,
+    },
     StreamIncomplete,
     Policy,
     Quota {
@@ -164,6 +170,12 @@ impl std::fmt::Display for ChatModelError {
             Self::Decode(msg) => write!(f, "model response could not be read: {msg}"),
             Self::NotSent => f.write_str("could not connect to the provider"),
             Self::Unknown => f.write_str("the provider request may have run; it was not retried"),
+            // Identical to `Unknown` on purpose: the durable card-run adapter
+            // surfaces this exactly as it surfaced a gateway 5xx before
+            // Retry-After started being carried on it.
+            Self::GatewayRetryAfter { .. } => {
+                f.write_str("the provider request may have run; it was not retried")
+            }
             Self::StreamIncomplete => f.write_str("provider stream ended before a completion marker; the request may have run and was not retried"),
             Self::Policy => {
                 f.write_str("request refused by provider policy; no fallback was tried")
