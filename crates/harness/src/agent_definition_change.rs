@@ -412,8 +412,28 @@ impl Controller {
                 self.check_card_binding(agent, &card)
             }
             ScheduleTarget::Recipe {
-                name, parameters, ..
+                name,
+                parameters,
+                recipe_agents,
+                ..
             } => {
+                // New schedules persist the agent bindings reviewed at
+                // creation. Reading them keeps an unloadable recipe from
+                // blocking an unrelated agent's deletion.
+                if let Some(recipe_agents) = recipe_agents {
+                    for bound in recipe_agents {
+                        self.check_standing_name(
+                            agent,
+                            project,
+                            Some(&bound),
+                            "a recipe schedule",
+                        )?;
+                    }
+                    return Ok(());
+                }
+                // Schedules saved before bindings were persisted carry no
+                // stored list. A recipe that fails to load is not proof of
+                // no binding: keep failing closed for those.
                 let snapshot = crate::recipes::prepare(self, project, name, parameters.clone())
                     .map_err(|_| "Cannot verify a recipe schedule's agent bindings. Repair or remove that schedule before deleting this agent.")?;
                 self.check_recipe_binding(agent, project, &snapshot, "a recipe schedule")
@@ -618,6 +638,161 @@ mod tests {
         c.schedules.delete(&schedule.id).unwrap();
         c.execute_agent_definition_change(&deletion).unwrap();
         assert!(c.agents.resolve(&agent.name, &project).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unloadable_recipe_schedule_does_not_block_an_unrelated_agent_deletion() {
+        let c = Controller::open_fixture(&Controller::scratch("agent-recipe-schedule-delete"), 1)
+            .unwrap();
+        let project = c.board.create_project("Recipe delete").unwrap().id;
+        let library = c.dir.join("recipes");
+        std::fs::create_dir_all(&library).unwrap();
+        let recipe = library.join("unrelated.toml");
+        std::fs::write(
+            &recipe,
+            "name = \"unrelated\"\nversion = 1\ndescription = \"Unrelated recipe\"\nagent = \"orchestrator\"\nprompt = \"Do the thing\"\n",
+        )
+        .unwrap();
+        let schedule = crate::recipes::schedule(
+            &c,
+            &project,
+            "unrelated",
+            std::collections::BTreeMap::new(),
+            crate::scheduler::ScheduleKind::Interval { seconds: 3600 },
+        )
+        .unwrap();
+        // The recipe file is removed after the schedule was reviewed. The
+        // schedule stays and must not gate an unrelated agent's deletion.
+        std::fs::remove_file(&recipe).unwrap();
+        let mut victim = AgentRegistry::built_in_orchestrator();
+        victim.name = "unrelated-helper".into();
+        c.create_named_agent(&victim).unwrap();
+        let deletion = c
+            .prepare_agent_definition_delete(&victim.name, &victim.scope)
+            .expect("an unrelated agent must not be blocked by an unloadable recipe schedule");
+        c.execute_agent_definition_change(&deletion)
+            .expect("the unrelated deletion must complete");
+        assert!(c.agents.resolve(&victim.name, &project).unwrap().is_none());
+        c.schedules.delete(&schedule.id).unwrap();
+    }
+
+    #[test]
+    fn a_bound_recipe_schedule_still_blocks_deletion_when_the_recipe_cannot_load() {
+        let c = Controller::open_fixture(&Controller::scratch("agent-recipe-schedule-bound"), 1)
+            .unwrap();
+        let project = c.board.create_project("Recipe bound").unwrap().id;
+        let mut victim = AgentRegistry::built_in_orchestrator();
+        victim.name = "recipe-runner".into();
+        c.create_named_agent(&victim).unwrap();
+        let library = c.dir.join("recipes");
+        std::fs::create_dir_all(&library).unwrap();
+        let recipe = library.join("bound.toml");
+        std::fs::write(
+            &recipe,
+            format!(
+                "name = \"bound\"\nversion = 1\ndescription = \"Bound recipe\"\nagent = \"{}\"\nprompt = \"Do the thing\"\n",
+                victim.name
+            ),
+        )
+        .unwrap();
+        let schedule = crate::recipes::schedule(
+            &c,
+            &project,
+            "bound",
+            std::collections::BTreeMap::new(),
+            crate::scheduler::ScheduleKind::Interval { seconds: 3600 },
+        )
+        .unwrap();
+        // The recipe file is gone, but the persisted binding still names the
+        // agent, so the deletion must stay blocked.
+        std::fs::remove_file(&recipe).unwrap();
+        let error = c
+            .prepare_agent_definition_delete(&victim.name, &victim.scope)
+            .unwrap_err();
+        assert!(error.contains("a recipe schedule"), "{error}");
+        c.schedules.delete(&schedule.id).unwrap();
+        c.execute_agent_definition_change(
+            &c.prepare_agent_definition_delete(&victim.name, &victim.scope)
+                .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_recipe_schedules_without_stored_bindings_use_the_documented_fallback() {
+        let c = Controller::open_fixture(&Controller::scratch("agent-recipe-schedule-legacy"), 1)
+            .unwrap();
+        let project = c.board.create_project("Recipe legacy").unwrap().id;
+        let mut victim = AgentRegistry::built_in_orchestrator();
+        victim.name = "legacy-runner".into();
+        c.create_named_agent(&victim).unwrap();
+        let library = c.dir.join("recipes");
+        std::fs::create_dir_all(&library).unwrap();
+        // A target saved by an older build: no recipe_agents field at all,
+        // exactly like a pre-existing schedules row.
+        let legacy = |name: String| crate::scheduler::ScheduleTarget::Recipe {
+            name,
+            parameters: std::collections::BTreeMap::new(),
+            fingerprint: "legacy-fingerprint".into(),
+            recipe_agents: None,
+        };
+        let bound_recipe = library.join("legacy-bound.toml");
+        std::fs::write(
+            &bound_recipe,
+            format!(
+                "name = \"legacy-bound\"\nversion = 1\ndescription = \"Legacy bound recipe\"\nagent = \"{}\"\nprompt = \"Do the thing\"\n",
+                victim.name
+            ),
+        )
+        .unwrap();
+        let schedule = c
+            .schedules
+            .create_for_profile(
+                &legacy("legacy-bound".into()),
+                &project,
+                crate::scheduler::ScheduleKind::Interval { seconds: 3600 },
+                chrono::Utc::now(),
+                crate::profiles::GENERAL,
+            )
+            .unwrap();
+        // The recipe still loads and names the agent: the fallback gates.
+        let error = c
+            .prepare_agent_definition_delete(&victim.name, &victim.scope)
+            .unwrap_err();
+        assert!(error.contains("a recipe schedule"), "{error}");
+        // The recipe file is gone: the fallback must not read that as
+        // "no binding" and allow the deletion.
+        std::fs::remove_file(&bound_recipe).unwrap();
+        let error = c
+            .prepare_agent_definition_delete(&victim.name, &victim.scope)
+            .unwrap_err();
+        assert!(
+            error.contains("Cannot verify a recipe schedule's agent bindings"),
+            "{error}"
+        );
+        c.schedules.delete(&schedule.id).unwrap();
+        // An unrelated legacy schedule with a loadable recipe does not gate.
+        let other_recipe = library.join("legacy-other.toml");
+        std::fs::write(
+            &other_recipe,
+            "name = \"legacy-other\"\nversion = 1\ndescription = \"Legacy other recipe\"\nagent = \"orchestrator\"\nprompt = \"Do the thing\"\n",
+        )
+        .unwrap();
+        let other = c
+            .schedules
+            .create_for_profile(
+                &legacy("legacy-other".into()),
+                &project,
+                crate::scheduler::ScheduleKind::Interval { seconds: 3600 },
+                chrono::Utc::now(),
+                crate::profiles::GENERAL,
+            )
+            .unwrap();
+        let deletion = c
+            .prepare_agent_definition_delete(&victim.name, &victim.scope)
+            .unwrap();
+        c.execute_agent_definition_change(&deletion).unwrap();
+        c.schedules.delete(&other.id).unwrap();
     }
 
     #[test]

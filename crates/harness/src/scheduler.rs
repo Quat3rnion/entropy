@@ -27,6 +27,12 @@ pub enum ScheduleTarget {
         name: String,
         parameters: std::collections::BTreeMap<String, serde_json::Value>,
         fingerprint: String,
+        /// Agent names reviewed when this schedule was created. New
+        /// schedules persist them so binding checks never need the recipe
+        /// file; schedules saved before this field keep `None` and fall
+        /// back to loading the recipe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipe_agents: Option<Vec<String>>,
     },
     #[serde(rename = "host_probe")]
     HostProbe {
@@ -167,6 +173,7 @@ impl ScheduleStore {
         name: &str,
         parameters: std::collections::BTreeMap<String, serde_json::Value>,
         fingerprint: String,
+        recipe_agents: Vec<String>,
         kind: ScheduleKind,
         from: DateTime<Utc>,
     ) -> Result<Schedule, String> {
@@ -175,6 +182,7 @@ impl ScheduleStore {
                 name: name.into(),
                 parameters,
                 fingerprint,
+                recipe_agents: Some(recipe_agents),
             },
             "",
             project_id,

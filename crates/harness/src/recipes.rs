@@ -964,12 +964,22 @@ pub(crate) fn schedule(
     let snapshot = prepare(c, project, name, input)?;
     let fingerprint = fingerprint(&snapshot)?;
     c.agents.with_definition_bindings(|| {
-        snapshot.visit_agents(|name| agent(c, project, name).map(|_| ()))?;
+        // Record the reviewed agent bindings on the schedule so deletion
+        // checks never need to reload the recipe file.
+        let mut recipe_agents: Vec<String> = Vec::new();
+        snapshot.visit_agents(|name| {
+            agent(c, project, name).map(|_| ())?;
+            if !recipe_agents.iter().any(|seen| seen.as_str() == name) {
+                recipe_agents.push(name.to_string());
+            }
+            Ok(())
+        })?;
         c.schedules.create_recipe(
             project,
             name,
             snapshot.pin.parameters,
             fingerprint,
+            recipe_agents,
             kind,
             chrono::Utc::now(),
         )
@@ -992,6 +1002,7 @@ pub(crate) fn fire(
         name,
         parameters,
         fingerprint: expected,
+        ..
     } = &snapshot.target
     else {
         return Err("Not a recipe schedule".into());
