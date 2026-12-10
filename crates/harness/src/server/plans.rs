@@ -141,6 +141,30 @@ impl Api {
                         .review_plan_artifact(id, revision, change, &reviewer),
                 )
             }
+            GetPlansIdCardGraph => {
+                let id = parts[2];
+                // The preview and the writer share one function, so the
+                // previewed graph is exactly what generation writes.
+                match self.controller.board.plan_card_graph(id) {
+                    Ok(graph) => ok(json!(graph)),
+                    Err(BoardError::NotFound(err)) => not_found(&err),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            PostPlansIdGenerate => {
+                let id = parts[2];
+                let payload = match payload() {
+                    Ok(payload) => payload,
+                    Err(response) => return response,
+                };
+                // Generation is bound to the revision the operator reviewed,
+                // like the edit path: a missing or stale revision is refused.
+                let revision = payload["revision"].as_str().unwrap_or("");
+                if revision.is_empty() {
+                    return bad("revision is required: the revision the operator reviewed.");
+                }
+                stored(self.controller.board.generate_plan_cards(id, revision))
+            }
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Ultra-plan mode (card t_91ba88ec): the plan artifact store, its review
-//! state machine, and the planning swarm draft. Loopback model only; no
-//! Web, no card generation.
+//! state machine, the planning swarm draft, and the card-graph preview +
+//! transactional generation of an approved plan. Loopback model only; no Web.
 
 use harness::agents::{AgentDefinition, AgentScope};
 use harness::{controller::Controller, server::Api};
@@ -1048,4 +1048,461 @@ fn mutations_need_the_operator_role_and_a_reviewer_cannot_self_approve() {
     assert_eq!(status, 200, "{approved}");
     assert_eq!(approved["state"], "approved");
     assert_eq!(approved["review"]["reviewer"], "owner");
+}
+
+// ---------------------------------------------------------------------------
+// Slice 4: card-graph preview and transactional generation.
+// ---------------------------------------------------------------------------
+
+/// Draft a plan carrying the given steps and approve it. Returns the plan id
+/// and the approved artifact (with the revision the review confirmed).
+fn draft_and_approve(f: &Fixture, steps: &Value) -> (String, Value) {
+    let (id, _) = draft_plan(f);
+    f.serve(
+        "plan-model",
+        vec![
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer("# Final", &[], &[], &[], steps.clone()),
+        ],
+    );
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let (status, approved) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({"action": "approve", "revision": drafted["revision"]}),
+    );
+    assert_eq!(status, 200, "{approved}");
+    (id, approved)
+}
+
+fn preview(f: &Fixture, id: &str) -> (u16, Value) {
+    f.call("GET", &format!("/api/plans/{id}/card-graph"), Value::Null)
+}
+
+fn generate(f: &Fixture, id: &str, revision: &str) -> (u16, Value) {
+    f.call(
+        "POST",
+        &format!("/api/plans/{id}/generate"),
+        json!({"revision": revision}),
+    )
+}
+
+/// The cards in the fixture project whose ids the plan generation proposes.
+fn generated_cards(f: &Fixture, id: &str) -> Vec<Value> {
+    let (status, cards) = f.call(
+        "GET",
+        &format!("/api/projects/{}/cards", f.project),
+        Value::Null,
+    );
+    assert_eq!(status, 200);
+    let prefix = format!("plan-{id}-");
+    cards
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|card| card["id"].as_str().unwrap().starts_with(&prefix))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn card_preview_shows_the_proposed_graph_and_writes_nothing() {
+    let f = Fixture::new("preview");
+    let steps = json!([
+        {"id": "step-1", "title": "Close the deck",
+         "description": "Close the deck to winter traffic.", "deps": []},
+        {"id": "step-2", "title": "Rebuild the deck",
+         "description": "Rebuild the deck with scaffolding.", "deps": ["step-1"]},
+        {"id": "step-3", "title": "Inspect and sign off",
+         "description": "Inspect the rebuilt deck.", "deps": ["step-1", "step-2"]},
+        // An awkward step id must still produce a URL-safe card id.
+        {"id": "step 4/sign-off copy", "title": "Archive the record",
+         "description": "Archive the sign-off copy.", "deps": []}
+    ]);
+    let (id, approved) = draft_and_approve(&f, &steps);
+    let revision = approved["revision"].as_str().unwrap().to_owned();
+
+    let (status, graph) = preview(&f, &id);
+    assert_eq!(status, 200, "{graph}");
+    assert_eq!(graph["plan_id"], json!(id));
+    assert_eq!(graph["project_id"], json!(f.project));
+    assert_eq!(graph["revision"], json!(revision));
+    assert_eq!(graph["state"], "approved");
+
+    // One node per step, with the step's content under a deterministic id.
+    let nodes = graph["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 4, "{nodes:?}");
+    for (index, node) in nodes.iter().enumerate() {
+        let step = &steps[index];
+        assert_eq!(node["step_id"], step["id"]);
+        assert_eq!(node["title"], step["title"]);
+        assert_eq!(node["body"], step["description"]);
+        assert_eq!(node["priority"], json!(0));
+        assert_eq!(node["status"], "draft");
+        let card_id = node["id"].as_str().unwrap();
+        assert!(
+            card_id.starts_with(&format!("plan-{id}-")),
+            "{card_id} is not derived from the plan id"
+        );
+    }
+    // The stable id is derived from the plan id and the step id: the
+    // preview names the exact card generation will write.
+    assert!(
+        nodes[0]["id"].as_str().unwrap().ends_with("-step-1"),
+        "{}",
+        nodes[0]["id"]
+    );
+    // Awkward step characters become URL-safe dashes; the id stays stable.
+    assert!(
+        nodes[3]["id"]
+            .as_str()
+            .unwrap()
+            .ends_with("-step-4-sign-off-copy"),
+        "{}",
+        nodes[3]["id"]
+    );
+
+    // One edge per step dependency: the dependent card depends on its
+    // prerequisite cards.
+    let edges = graph["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 3, "{edges:?}");
+    let edge = |card: usize, dep: usize| json!({"card": nodes[card]["id"], "depends_on": nodes[dep]["id"]});
+    assert!(edges.contains(&edge(1, 0)), "{edges:?}");
+    assert!(edges.contains(&edge(2, 0)), "{edges:?}");
+    assert!(edges.contains(&edge(2, 1)), "{edges:?}");
+
+    // Deterministic: a second preview is identical.
+    let (status, again) = preview(&f, &id);
+    assert_eq!(status, 200);
+    assert_eq!(again, graph, "the preview is not deterministic");
+
+    // Nothing was written: no generated cards, no generation record.
+    assert!(generated_cards(&f, &id).is_empty());
+    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
+    assert_eq!(status, 200);
+    assert!(fetched["generation"].is_null());
+}
+
+#[test]
+fn generation_writes_exactly_the_previewed_card_tree() {
+    let f = Fixture::new("generate");
+    let steps = json!([
+        {"id": "step-1", "title": "Close the deck",
+         "description": "Close the deck to winter traffic.", "deps": []},
+        {"id": "step-2", "title": "Rebuild the deck",
+         "description": "Rebuild the deck with scaffolding.", "deps": ["step-1"]},
+        {"id": "step-3", "title": "Inspect and sign off",
+         "description": "Inspect the rebuilt deck.", "deps": ["step-1", "step-2"]}
+    ]);
+    let (id, approved) = draft_and_approve(&f, &steps);
+    let revision = approved["revision"].as_str().unwrap().to_owned();
+
+    // The operator previews first and confirms the exact graph.
+    let (status, graph) = preview(&f, &id);
+    assert_eq!(status, 200, "{graph}");
+    let previewed: Vec<String> = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["id"].as_str().unwrap().to_owned())
+        .collect();
+
+    let (status, generated) = generate(&f, &id, &revision);
+    assert_eq!(status, 200, "{generated}");
+
+    // The created card ids are recorded on the plan as provenance.
+    let record = &generated["generation"];
+    assert_eq!(record["revision"], json!(revision));
+    let recorded: Vec<String> = record["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        recorded, previewed,
+        "generation must write exactly the ids the preview showed"
+    );
+
+    // The cards landed in the plan's project with the step content. Look
+    // each card up by its previewed id; the endpoint's order is not part of
+    // the contract.
+    let cards = generated_cards(&f, &id);
+    assert_eq!(cards.len(), 3, "{cards:?}");
+    let by_id: std::collections::HashMap<&str, &Value> = cards
+        .iter()
+        .map(|card| (card["id"].as_str().unwrap(), card))
+        .collect();
+    let preview_nodes = graph["nodes"].as_array().unwrap();
+    for (index, node) in preview_nodes.iter().enumerate() {
+        let card_id = node["id"].as_str().unwrap();
+        let card = *by_id
+            .get(card_id)
+            .unwrap_or_else(|| panic!("previewed card {card_id} was not created"));
+        assert_eq!(card["title"], steps[index]["title"]);
+        assert_eq!(card["body"], steps[index]["description"]);
+        assert_eq!(card["status"], "draft");
+        assert_eq!(card["priority"], json!(0));
+        assert_eq!(card["project_id"], json!(f.project));
+    }
+    // The dependency edges mirror the step deps.
+    let deps_of = |position: usize| {
+        let card = by_id
+            .get(previewed[position].as_str())
+            .unwrap_or_else(|| panic!("previewed card was not created"));
+        (*card)["dependencies"].clone()
+    };
+    assert_eq!(deps_of(0), json!([]));
+    assert_eq!(deps_of(1), json!([previewed[0]]));
+    assert_eq!(deps_of(2), json!([previewed[0], previewed[1]]));
+
+    // The record is durable: a fresh fetch still shows it.
+    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
+    assert_eq!(status, 200);
+    assert_eq!(fetched["generation"]["cards"], json!(previewed));
+}
+
+#[test]
+fn regenerating_an_approved_plan_is_idempotent() {
+    let f = Fixture::new("idempotent");
+    let steps = json!([
+        {"id": "step-1", "title": "Close the deck",
+         "description": "Close the deck to winter traffic.", "deps": []},
+        {"id": "step-2", "title": "Rebuild the deck",
+         "description": "Rebuild the deck with scaffolding.", "deps": ["step-1"]}
+    ]);
+    let (id, approved) = draft_and_approve(&f, &steps);
+    let revision = approved["revision"].as_str().unwrap().to_owned();
+
+    let (status, generated) = generate(&f, &id, &revision);
+    assert_eq!(status, 200, "{generated}");
+    let first_record = generated["generation"].clone();
+    let first_cards = generated_cards(&f, &id);
+    assert_eq!(first_cards.len(), 2);
+
+    // A second generation writes nothing new: same ids, no duplicates.
+    let (status, again) = generate(&f, &id, &revision);
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["generation"], first_record);
+    let second_cards = generated_cards(&f, &id);
+    assert_eq!(second_cards.len(), 2, "generation duplicated cards");
+    assert_eq!(second_cards, first_cards);
+}
+
+#[test]
+fn a_step_dependency_cycle_is_refused_with_nothing_written() {
+    let f = Fixture::new("cycle");
+    let steps = json!([
+        {"id": "step-a", "title": "First", "description": "Depends on the second.",
+         "deps": ["step-b"]},
+        {"id": "step-b", "title": "Second", "description": "Depends on the first.",
+         "deps": ["step-a"]}
+    ]);
+    let (id, approved) = draft_and_approve(&f, &steps);
+    let revision = approved["revision"].as_str().unwrap().to_owned();
+
+    // The preview refuses the same cycle: one function computes both.
+    let (status, body) = preview(&f, &id);
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("cycle"), "{body}");
+
+    let (status, body) = generate(&f, &id, &revision);
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("cycle"), "{body}");
+
+    // Nothing was written.
+    assert!(generated_cards(&f, &id).is_empty());
+    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
+    assert_eq!(status, 200);
+    assert!(fetched["generation"].is_null());
+}
+
+#[test]
+fn generation_requires_an_approved_plan_and_the_current_revision() {
+    let f = Fixture::new("guard");
+    let (id, plan) = draft_plan(&f);
+
+    // Generation without the reviewed revision is a bad request.
+    let (status, body) = f.call("POST", &format!("/api/plans/{id}/generate"), json!({}));
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("revision"),
+        "{body}"
+    );
+
+    // A plan that is still drafting cannot generate.
+    let (status, body) = generate(&f, &id, plan["revision"].as_str().unwrap());
+    assert_eq!(status, 409, "{body}");
+
+    f.serve(
+        "plan-model",
+        vec![
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer(
+                "# Final",
+                &[],
+                &[],
+                &[],
+                json!([{"id": "step-1", "title": "Only step",
+                        "description": "Do the step.", "deps": []}]),
+            ),
+        ],
+    );
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let revision = drafted["revision"].as_str().unwrap().to_owned();
+
+    // Ready for review is not approved either.
+    let (status, body) = generate(&f, &id, &revision);
+    assert_eq!(status, 409, "{body}");
+    assert!(generated_cards(&f, &id).is_empty());
+
+    // A wrong revision is stale, even for an approved plan: generation binds
+    // to the revision the operator reviewed, like the edit path.
+    let (status, approved) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({"action": "approve", "revision": revision}),
+    );
+    assert_eq!(status, 200, "{approved}");
+    let (status, body) = generate(&f, &id, "not-the-reviewed-revision");
+    assert_eq!(status, 409, "{body}");
+    assert!(generated_cards(&f, &id).is_empty());
+    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
+    assert_eq!(status, 200);
+    assert!(fetched["generation"].is_null());
+
+    // The reviewed revision generates.
+    let (status, generated) = generate(&f, &id, &revision);
+    assert_eq!(status, 200, "{generated}");
+    assert_eq!(generated_cards(&f, &id).len(), 1);
+}
+
+#[test]
+fn preview_is_readable_by_viewers_but_generation_needs_the_operator() {
+    let f = Fixture::new("generate-roles");
+    let controller = &f.controller;
+    let owner = controller
+        .auth
+        .setup_owner("owner", "m107-gen-owner-pass")
+        .unwrap()
+        .unwrap();
+    controller
+        .auth
+        .set_password(
+            "viewer",
+            harness::auth::Role::Viewer,
+            "m107-gen-viewer-pass",
+        )
+        .unwrap();
+    let viewer = controller
+        .auth
+        .authenticate("viewer", "m107-gen-viewer-pass")
+        .unwrap()
+        .unwrap();
+    controller.auth.set_required(true).unwrap();
+
+    let post = |path: &str, payload: Value, token: &str| {
+        let (status, body) = Api::new(controller.clone()).handle_with_auth(
+            "POST",
+            path,
+            &payload.to_string(),
+            Some(token),
+        );
+        (
+            status,
+            serde_json::from_str::<Value>(&body).unwrap_or(Value::Null),
+        )
+    };
+    let get = |path: &str, token: &str| {
+        let (status, body) =
+            Api::new(controller.clone()).handle_with_auth("GET", path, "", Some(token));
+        (
+            status,
+            serde_json::from_str::<Value>(&body).unwrap_or(Value::Null),
+        )
+    };
+
+    let (status, plan) = post(
+        &f.plans,
+        json!({"title": "Guarded generation", "source_prompt": "Plan it."}),
+        &owner.token,
+    );
+    assert_eq!(status, 201, "{plan}");
+    let id = plan["id"].as_str().unwrap().to_owned();
+    f.serve(
+        "plan-model",
+        vec![
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer(
+                "# Final",
+                &[],
+                &[],
+                &[],
+                json!([{"id": "step-1", "title": "Only step",
+                        "description": "Do the step.", "deps": []}]),
+            ),
+        ],
+    );
+    let (status, drafted) = post(
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+        &owner.token,
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let (status, approved) = post(
+        &format!("/api/plans/{id}/review"),
+        json!({"action": "approve", "revision": drafted["revision"]}),
+        &owner.token,
+    );
+    assert_eq!(status, 200, "{approved}");
+
+    // A Viewer may preview the graph but never write it.
+    let (status, graph) = get(&format!("/api/plans/{id}/card-graph"), &viewer.token);
+    assert_eq!(status, 200, "{graph}");
+    let (status, body) = post(
+        &format!("/api/plans/{id}/generate"),
+        json!({"revision": approved["revision"]}),
+        &viewer.token,
+    );
+    assert_eq!(status, 403, "{body}");
+    let count_generated = |token: &str| {
+        let (status, cards) = get(&format!("/api/projects/{}/cards", f.project), token);
+        assert_eq!(status, 200);
+        let prefix = format!("plan-{id}-");
+        cards
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|card| card["id"].as_str().unwrap().starts_with(&prefix))
+            .count()
+    };
+    assert_eq!(count_generated(&owner.token), 0);
+
+    // The operator generates.
+    let (status, generated) = post(
+        &format!("/api/plans/{id}/generate"),
+        json!({"revision": approved["revision"]}),
+        &owner.token,
+    );
+    assert_eq!(status, 200, "{generated}");
+    assert_eq!(count_generated(&owner.token), 1);
 }

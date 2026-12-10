@@ -1,6 +1,8 @@
 //! Ultra-plan mode (card t_91ba88ec): the plan-artifact store and its review
-//! state machine. The artifact lives in the board database so a later slice
-//! can create cards transactionally with the approve transition.
+//! state machine, plus the card-graph preview and the transactional
+//! generation of an approved plan. The artifact lives in the board database
+//! so generation and the review decisions share one database; generation
+//! writes the whole card tree in one IMMEDIATE transaction.
 //!
 //! Storage follows the knowledge KV + content-hash revision pattern
 //! (crate::knowledge): structured content is JSON, and `revision` is a SHA-256
@@ -9,7 +11,7 @@
 //! transaction per change, stale revisions refused, decisions recorded with a
 //! reviewer.
 
-use super::{board_io, Board, BoardError};
+use super::{board_io, Board, BoardError, CardStatus};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -17,8 +19,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// The lifecycle of a plan artifact. `drafting` is the only state a draft run
-/// may write from; `approved` is terminal for now (card generation attaches
-/// to it in a later slice).
+/// may write from; `approved` is terminal for review, and card generation is
+/// the only action that attaches to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanState {
@@ -61,13 +63,211 @@ pub struct Sections {
     pub acceptance_criteria: Vec<String>,
 }
 
-/// One planned work step. Stored, never turned into a card in slice 1.
+/// One planned work step. Generation turns each step into one card with the
+/// stable id `plan-<plan id>-<slug of the step id>` (see
+/// `propose_plan_card_graph`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanStep {
     pub id: String,
     pub title: String,
     pub description: String,
     pub deps: Vec<String>,
+}
+
+/// One card proposed from a plan step. Both the preview and the writer use
+/// this type, and the `id` is derived from the plan id and the step id —
+/// never random — so a preview names exactly the cards generation writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedCard {
+    /// The stable card id generation writes (and the preview shows).
+    pub id: String,
+    /// The plan step this card comes from.
+    pub step_id: String,
+    pub title: String,
+    pub body: String,
+    /// Generated cards carry the neutral default priority; steps have none
+    /// of their own.
+    pub priority: i32,
+    /// The board state generated cards land in.
+    pub status: String,
+}
+
+/// One dependency edge: `card` depends on `depends_on`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedEdge {
+    pub card: String,
+    pub depends_on: String,
+}
+
+/// The card graph a plan's steps propose: what the preview shows and what
+/// generation writes, computed by one function so neither can drift.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanCardGraph {
+    pub plan_id: String,
+    pub project_id: String,
+    /// The content revision the graph was computed from.
+    pub revision: String,
+    pub state: PlanState,
+    /// One node per step, in step order.
+    pub nodes: Vec<ProposedCard>,
+    /// One edge per step dependency, deduplicated, in step order.
+    pub edges: Vec<ProposedEdge>,
+    /// The write order: dependencies before dependents (indices into
+    /// `nodes`). Writer-only; not part of the preview payload.
+    #[serde(skip)]
+    pub order: Vec<usize>,
+}
+
+/// A URL-safe slug of a step id: ASCII letters, digits, '_' and '-'. Every
+/// other character becomes '-', runs collapse, and an empty result falls
+/// back to the step id's SHA-256. Deterministic, so the previewed id is the
+/// id generation writes.
+fn step_slug(step_id: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+    for ch in step_id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_dash = false;
+            slug.push(ch);
+        } else {
+            pending_dash = true;
+        }
+    }
+    if slug.len() > 64 {
+        slug.truncate(64);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() {
+        return Sha256::digest(step_id.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+    }
+    slug
+}
+
+/// Compute the card graph a plan's steps propose. The single source of both
+/// the preview and the writer: the same steps always produce the same nodes,
+/// edges and ids. Refuses a plan whose steps cannot form a card tree:
+/// duplicate or empty step ids, dependencies on unknown steps, two steps
+/// colliding on one card id, or a dependency cycle.
+pub fn propose_plan_card_graph(plan: &PlanArtifact) -> Result<PlanCardGraph, BoardError> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (position, step) in plan.steps.iter().enumerate() {
+        if step.id.is_empty() || !seen.insert(step.id.clone()) {
+            return Err(BoardError::Corrupt(
+                "plan step ids must be unique and non-empty".into(),
+            ));
+        }
+        index.insert(step.id.as_str(), position);
+    }
+    for step in &plan.steps {
+        for dep in &step.deps {
+            if !index.contains_key(dep.as_str()) {
+                return Err(BoardError::Corrupt(format!(
+                    "plan step '{}' depends on unknown step '{}'",
+                    step.id, dep
+                )));
+            }
+        }
+    }
+
+    // Stable, deterministic card ids. A collision means two steps sanitize to
+    // the same id, which would silently merge two cards into one.
+    let mut proposed_ids = std::collections::BTreeSet::new();
+    let mut nodes = Vec::with_capacity(plan.steps.len());
+    for step in &plan.steps {
+        let id = format!("plan-{}-{}", plan.id, step_slug(&step.id));
+        if !proposed_ids.insert(id.clone()) {
+            return Err(BoardError::Corrupt(format!(
+                "plan steps collide on the card id '{id}'"
+            )));
+        }
+        nodes.push(ProposedCard {
+            id,
+            step_id: step.id.clone(),
+            title: step.title.clone(),
+            body: step.description.clone(),
+            priority: 0,
+            status: CardStatus::Draft.as_str().into(),
+        });
+    }
+
+    // A deterministic topological order (dependencies before dependents).
+    // Steps left out of the order form a dependency cycle, which no card tree
+    // can express; generation refuses it before writing anything.
+    let count = plan.steps.len();
+    let mut indegree = vec![0usize; count];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (position, step) in plan.steps.iter().enumerate() {
+        let mut checked = std::collections::BTreeSet::new();
+        for dep in &step.deps {
+            if !checked.insert(dep.clone()) {
+                continue; // A repeated dep is one edge.
+            }
+            let before = index[dep.as_str()];
+            indegree[position] += 1;
+            dependents[before].push(position);
+        }
+    }
+    let mut queue: Vec<usize> = (0..count)
+        .filter(|position| indegree[*position] == 0)
+        .collect();
+    let mut placed = vec![false; count];
+    let mut order = Vec::with_capacity(count);
+    let mut head = 0;
+    while head < queue.len() {
+        let position = queue[head];
+        head += 1;
+        placed[position] = true;
+        order.push(position);
+        for &dependent in &dependents[position] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 {
+                queue.push(dependent);
+            }
+        }
+    }
+    if order.len() != count {
+        let stuck = placed
+            .iter()
+            .position(|placed| !placed)
+            .expect("a step is left out of the order");
+        return Err(BoardError::Cycle(format!(
+            "plan step '{}'",
+            plan.steps[stuck].id
+        )));
+    }
+
+    let mut edges = Vec::new();
+    for (position, step) in plan.steps.iter().enumerate() {
+        let mut checked = std::collections::BTreeSet::new();
+        for dep in &step.deps {
+            if !checked.insert(dep.clone()) {
+                continue;
+            }
+            edges.push(ProposedEdge {
+                card: nodes[position].id.clone(),
+                depends_on: nodes[index[dep.as_str()]].id.clone(),
+            });
+        }
+    }
+
+    Ok(PlanCardGraph {
+        plan_id: plan.id.clone(),
+        project_id: plan.project_id.clone(),
+        revision: plan.revision.clone(),
+        state: plan.state,
+        nodes,
+        edges,
+        order,
+    })
 }
 
 /// How one draft run ended.
@@ -151,6 +351,16 @@ pub struct SpendSnapshot {
     pub unpriced_calls: u64,
 }
 
+/// Provenance of a card generation: the plan revision it was generated from
+/// and the card ids it wrote, in step order. Set only by
+/// `Board::generate_plan_cards`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanGeneration {
+    pub revision: String,
+    pub cards: Vec<String>,
+    pub at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanArtifact {
     pub id: String,
@@ -170,6 +380,9 @@ pub struct PlanArtifact {
     pub review: Option<ReviewDecision>,
     pub cost_ceiling_usd: Option<f64>,
     pub spend: Option<SpendSnapshot>,
+    /// The card generation provenance: the revision that produced the cards
+    /// and their ids. `None` until the plan's cards are generated.
+    pub generation: Option<PlanGeneration>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -200,7 +413,8 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), BoardError> {
              cost_ceiling_usd REAL,
              spend TEXT,
              created_at TEXT NOT NULL,
-             updated_at TEXT NOT NULL
+             updated_at TEXT NOT NULL,
+             generation TEXT
          );
          CREATE INDEX IF NOT EXISTS plan_artifacts_project
              ON plan_artifacts (project_id, state);",
@@ -212,6 +426,9 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), BoardError> {
         "ALTER TABLE plan_artifacts ADD COLUMN roles TEXT NOT NULL DEFAULT '[]'",
         [],
     );
+    // Databases created before the card-generation slice predate the
+    // generation column. Same pattern: a fresh database has it already.
+    let _ = conn.execute("ALTER TABLE plan_artifacts ADD COLUMN generation TEXT", []);
     Ok(())
 }
 
@@ -255,6 +472,7 @@ struct RawPlan {
     spend: Option<String>,
     created_at: String,
     updated_at: String,
+    generation: Option<String>,
 }
 
 fn read_row(row: &rusqlite::Row<'_>) -> Result<RawPlan, rusqlite::Error> {
@@ -275,6 +493,7 @@ fn read_row(row: &rusqlite::Row<'_>) -> Result<RawPlan, rusqlite::Error> {
         spend: row.get(13)?,
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
+        generation: row.get(16)?,
     })
 }
 
@@ -301,6 +520,7 @@ impl RawPlan {
             review: parse_optional_json(self.review)?,
             cost_ceiling_usd: self.cost_ceiling_usd,
             spend: parse_optional_json(self.spend)?,
+            generation: parse_optional_json(self.generation)?,
             created_at: timestamp(&self.created_at)?,
             updated_at: timestamp(&self.updated_at)?,
         })
@@ -309,13 +529,13 @@ impl RawPlan {
 
 const COLUMNS: &str = "id, project_id, title, source_prompt, markdown, revision, state,
     sections, steps, roles, provenance, review, cost_ceiling_usd, spend, created_at,
-    updated_at";
+    updated_at, generation";
 
 fn save(conn: &Connection, plan: &PlanArtifact) -> Result<(), BoardError> {
     conn.execute(
         &format!(
             "INSERT INTO plan_artifacts ({COLUMNS})
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
              ON CONFLICT (id) DO UPDATE SET
                  title=excluded.title, source_prompt=excluded.source_prompt,
                  markdown=excluded.markdown, revision=excluded.revision,
@@ -323,7 +543,8 @@ fn save(conn: &Connection, plan: &PlanArtifact) -> Result<(), BoardError> {
                  steps=excluded.steps, roles=excluded.roles,
                  provenance=excluded.provenance,
                  review=excluded.review, cost_ceiling_usd=excluded.cost_ceiling_usd,
-                 spend=excluded.spend, updated_at=excluded.updated_at"
+                 spend=excluded.spend, generation=excluded.generation,
+                 updated_at=excluded.updated_at"
         ),
         params![
             plan.id,
@@ -342,6 +563,7 @@ fn save(conn: &Connection, plan: &PlanArtifact) -> Result<(), BoardError> {
             plan.spend.as_ref().map(json_column).transpose()?,
             plan.created_at.to_rfc3339(),
             plan.updated_at.to_rfc3339(),
+            plan.generation.as_ref().map(json_column).transpose()?,
         ],
     )
     .map_err(board_io)?;
@@ -429,6 +651,7 @@ impl Board {
             review: None,
             cost_ceiling_usd,
             spend: None,
+            generation: None,
             created_at: now,
             updated_at: now,
         };
@@ -634,4 +857,98 @@ impl Board {
         tx.commit().map_err(board_io)?;
         Ok(plan)
     }
+
+    /// The card graph the plan's steps propose, without writing anything.
+    /// The preview and the writer share `propose_plan_card_graph`, so the
+    /// preview cannot drift from what generation writes. A plan whose steps
+    /// form a dependency cycle is refused here as well as at generation.
+    pub fn plan_card_graph(&self, id: &str) -> Result<PlanCardGraph, BoardError> {
+        let conn = self.lock()?;
+        let plan = require(&conn, id)?;
+        propose_plan_card_graph(&plan)
+    }
+
+    /// Write an approved plan's steps as one card tree in a single
+    /// IMMEDIATE transaction. Each card reuses the stable-id creation path
+    /// (`insert_card_in`): a card id that already exists in the plan's
+    /// project is reused, never duplicated, so re-running a completed
+    /// generation writes nothing. The dependency edges carry the same cycle
+    /// refusal as the preview (refused atomically, nothing written), and the
+    /// created card ids are recorded back onto the plan as provenance,
+    /// bound to the reviewed revision.
+    pub fn generate_plan_cards(
+        &self,
+        id: &str,
+        expected_revision: &str,
+    ) -> Result<PlanArtifact, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut plan = require(&tx, id)?;
+        if plan.state != PlanState::Approved {
+            return Err(conflict("Only an approved plan generates cards."));
+        }
+        if plan.revision != expected_revision {
+            return Err(conflict("The plan revision is stale."));
+        }
+        let graph = propose_plan_card_graph(&plan)?;
+        let card_ids: Vec<String> = graph.nodes.iter().map(|node| node.id.clone()).collect();
+        // A completed generation is a no-op: every card exists and the record
+        // already names them for this revision.
+        if let Some(generation) = &plan.generation {
+            if generation.revision == plan.revision && generation.cards == card_ids {
+                let mut all_exist = true;
+                for card in &card_ids {
+                    if !card_exists(&tx, card)? {
+                        all_exist = false;
+                        break;
+                    }
+                }
+                if all_exist {
+                    tx.rollback().map_err(board_io)?;
+                    return Ok(plan);
+                }
+            }
+        }
+        for position in &graph.order {
+            let node = &graph.nodes[*position];
+            let deps: Vec<&str> = graph
+                .edges
+                .iter()
+                .filter(|edge| edge.card == node.id)
+                .map(|edge| edge.depends_on.as_str())
+                .collect();
+            Self::insert_card_in(
+                &tx,
+                Some(node.id.as_str()),
+                None,
+                &plan.project_id,
+                &node.title,
+                &node.body,
+                node.priority,
+                &deps,
+                CardStatus::Draft,
+                &format!("generated from plan {} step {}", plan.id, node.step_id),
+            )?;
+        }
+        plan.generation = Some(PlanGeneration {
+            revision: plan.revision.clone(),
+            cards: card_ids,
+            at: Utc::now(),
+        });
+        plan.updated_at = Utc::now();
+        save(&tx, &plan)?;
+        tx.commit().map_err(board_io)?;
+        Ok(plan)
+    }
+}
+
+fn card_exists(conn: &Connection, id: &str) -> Result<bool, BoardError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cards WHERE id = ?1)",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(board_io)
 }

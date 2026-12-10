@@ -487,6 +487,12 @@ group! {
     PostPlansIdReview {
         ("POST", "/api/plans/{id}/review", Operator),
     }
+    GetPlansIdCardGraph {
+        ("GET", "/api/plans/{id}/card-graph", Viewer),
+    }
+    PostPlansIdGenerate {
+        ("POST", "/api/plans/{id}/generate", Operator),
+    }
 }
 
 group! {
