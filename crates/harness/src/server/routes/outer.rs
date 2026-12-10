@@ -468,6 +468,28 @@ group! {
 }
 
 group! {
+    Plans, |api, call, op| api.handle_plans(op, call),
+    GetProjectsProjectPlans {
+        ("GET", "/api/projects/{project}/plans", Viewer),
+    }
+    PostProjectsProjectPlans {
+        ("POST", "/api/projects/{project}/plans", Operator),
+    }
+    GetPlansId {
+        ("GET", "/api/plans/{id}", Viewer),
+    }
+    PostPlansIdDraft {
+        ("POST", "/api/plans/{id}/draft", Operator),
+    }
+    PostPlansIdEdit {
+        ("POST", "/api/plans/{id}/edit", Operator),
+    }
+    PostPlansIdReview {
+        ("POST", "/api/plans/{id}/review", Operator),
+    }
+}
+
+group! {
     Memory, |api, call, op| api.handle_memory(op, call),
     GetMemoryGraph {
         ("GET", "/api/memory/graph", Viewer),

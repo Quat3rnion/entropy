@@ -15,6 +15,7 @@ pub(crate) mod auto_triage;
 pub(crate) mod best_of;
 mod delegation;
 pub mod plan;
+pub mod plans;
 mod publication;
 mod recipe_runs;
 pub(crate) mod review;
@@ -473,6 +474,7 @@ impl Board {
         delegation::initialize(&conn)?;
         spending::initialize(&conn)?;
         recipe_runs::initialize(&conn)?;
+        plans::initialize(&conn)?;
         crate::card_run_lifecycle::initialize(&conn)?;
         crate::publish::initialize_policy(&conn).map_err(board_io)?;
         for column in [

@@ -21,6 +21,7 @@ mod memory;
 mod messaging_gateway;
 mod openapi;
 mod panel;
+mod plans;
 mod profiles;
 mod providers;
 mod recipes;

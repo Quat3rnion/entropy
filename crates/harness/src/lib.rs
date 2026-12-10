@@ -87,6 +87,7 @@ pub mod notifications;
 pub mod orchestrator;
 pub mod otlp;
 pub mod overrides;
+pub(crate) mod plans;
 pub mod platform;
 pub mod plugin_api;
 mod plugin_package;
