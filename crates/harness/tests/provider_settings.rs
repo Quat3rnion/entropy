@@ -993,3 +993,161 @@ fn a_reset_before_the_first_event_is_retried_but_a_partial_stream_is_not() {
     );
     assert!(!events.is_empty(), "the emitted event must reach the sink");
 }
+
+#[test]
+fn a_503_with_x_should_retry_false_is_never_retried() {
+    use harness::agent::ModelMessage;
+    use harness::chat_tools::converse;
+    use tiny_http::Header;
+
+    // The provider explicitly said not to resend: even with a retry policy
+    // set and nothing emitted, the request must go out exactly once.
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    std::thread::spawn(move || {
+        while let Ok(mut request) = server.recv() {
+            sink.fetch_add(1, Ordering::SeqCst);
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let _ = request.respond(
+                Response::from_string(r#"{"error":{"message":"unavailable"}}"#)
+                    .with_status_code(StatusCode(503))
+                    .with_header(Header::from_bytes("x-should-retry", "false").unwrap()),
+            );
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.max_retries = Some(2);
+    provider.retry_base_delay_ms = Some(5);
+    let messages = [ModelMessage::User("ping".into())];
+    let turn = converse(&provider, None, &messages, &[], &mut |_| {});
+    assert!(turn.is_err(), "a refused retry must not succeed silently");
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        1,
+        "x-should-retry: false must never be re-sent"
+    );
+}
+
+#[test]
+fn an_sse_stream_that_closes_before_its_first_event_is_retried() {
+    use harness::agent::ModelMessage;
+    use harness::chat_tools::converse;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // The first two connections answer 200 + event-stream headers and close
+    // before a single event byte arrives. Nothing reached the caller, so the
+    // retry must be allowed and the third attempt may complete. A stream that
+    // already emitted an event is still never replayed (see the test above).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let attempt = sink.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            if attempt < 2 {
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                                Connection: close\r\n\r\n";
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.flush();
+                drop(stream); // close before the first event
+                continue;
+            }
+            let sse = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"pong\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let _ = stream.write_all(sse.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.max_retries = Some(2);
+    provider.retry_base_delay_ms = Some(5);
+    let messages = [ModelMessage::User("ping".into())];
+    let turn = converse(&provider, None, &messages, &[], &mut |_| {});
+    assert!(
+        turn.is_ok(),
+        "a stream that closed before its first event must be retried: {turn:?}"
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_streaming_retry_respects_retry_after() {
+    use harness::agent::ModelMessage;
+    use harness::chat_tools::converse;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    // The provider answers 429 with Retry-After: 2 and only admits a new
+    // request once two seconds have passed since the first. With a 0 ms base
+    // delay the retry must wait for the provider instead of exhausting every
+    // attempt before it will accept a request.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    let first = Arc::new(Mutex::new(None::<Instant>));
+    let seen = first.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            sink.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let admitted = {
+                let mut seen = seen.lock().unwrap();
+                match *seen {
+                    None => {
+                        *seen = Some(Instant::now());
+                        false
+                    }
+                    Some(start) => start.elapsed() >= Duration::from_secs(2),
+                }
+            };
+            let (status, content_type, body) = if admitted {
+                (
+                    "200 OK",
+                    "application/json",
+                    format!("Content-Length: {}\r\n\r\n{COMPLETION}", COMPLETION.len()),
+                )
+            } else {
+                (
+                    "429 Too Many Requests",
+                    "application/json",
+                    format!(
+                        "Retry-After: 2\r\nContent-Length: {}\r\n\r\n{{\"error\":{{\"message\":\"rate limited\"}}}}",
+                        r#"{"error":{"message":"rate limited"}}"#.len()
+                    ),
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nConnection: close\r\n{body}"
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.max_retries = Some(1);
+    provider.retry_base_delay_ms = Some(0);
+    let messages = [ModelMessage::User("ping".into())];
+    let turn = converse(&provider, None, &messages, &[], &mut |_| {});
+    assert!(
+        turn.is_ok(),
+        "the retry must wait out Retry-After instead of exhausting attempts: {turn:?}"
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+}

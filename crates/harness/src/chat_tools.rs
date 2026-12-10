@@ -183,10 +183,15 @@ fn request_status_error(
     }
     let message = format!("HTTP {status}");
     let kind = classify_failure(Some(status), &redact_error(&snippet, secret));
-    // A gateway timeout or an explicit "do not retry" on a 5xx means the
-    // request may have run. A plain 500 stays transient (see classify_failure).
+    // An explicit "do not retry" on a 5xx is a hard stop: the request may
+    // have run, so the outcome is never re-sent, even before the first
+    // event. A plain 500 stays transient and a gateway timeout stays Unknown
+    // (see classify_failure).
     if status >= 500 && should_retry == Some(false) {
-        return ChatModelError::Unknown;
+        return ChatModelError::RetryRefused {
+            status,
+            rejected_before_inference: false,
+        };
     }
     // The header forbids another request to this target. It does not hide
     // what the rejection means: quota and credential errors keep their kind,
@@ -1007,11 +1012,13 @@ pub fn converse(
 }
 
 /// Retry a failed first attempt under the provider's retry policy, but only
-/// while nothing has reached the sink: a connection reset or a 5xx before the
-/// first event has emitted nothing to the caller, so re-sending cannot
-/// duplicate it. Once an event has been emitted the partial turn stands and
-/// the error is returned — a partial stream is never replayed. An unset retry
-/// policy means one attempt, the previous behaviour.
+/// while nothing has reached the sink: a connection reset, a 5xx before the
+/// first event or a stream that ended before its first event has emitted
+/// nothing to the caller, so re-sending cannot duplicate it. A provider
+/// Retry-After wins over the configured backoff; a response that forbids a
+/// retry is never re-sent. Once an event has been emitted the partial turn
+/// stands and the error is returned — a partial stream is never replayed. An
+/// unset retry policy means one attempt, the previous behaviour.
 fn converse_with_provider_retry(
     io: &RequestIo<'_>,
     provider: &ProviderConfig,
@@ -1036,7 +1043,19 @@ fn converse_with_provider_retry(
             Ok(turn) => return Ok(turn),
             Err(error) if attempt < max && !emitted && retryable_before_first_event(&error) => {
                 attempt += 1;
-                std::thread::sleep(crate::chat_model::retry_backoff(base, attempt));
+                // A provider-requested Retry-After wins over the local
+                // backoff: never re-send before the requested wait, as the
+                // agent-loop retry budget already does. Waits beyond the
+                // budget were refused by the predicate above.
+                let mut delay = crate::chat_model::retry_backoff(base, attempt);
+                if let ChatModelError::Transient {
+                    retry_after: Some(requested),
+                    ..
+                } = &error
+                {
+                    delay = delay.max(*requested);
+                }
+                std::thread::sleep(delay);
             }
             Err(error) => return Err(error),
         }
@@ -1045,13 +1064,23 @@ fn converse_with_provider_retry(
 
 /// A failure before the first event can safely be re-sent: nothing was
 /// emitted. `Transient` covers a 429/5xx before an event, `NotSent` a failed
-/// connect, and `Unknown` a reset the client cannot prove did not run — with
-/// an empty sink the re-send cannot duplicate caller-visible output.
+/// connect, `Unknown` a reset the client cannot prove did not run, and
+/// `StreamIncomplete` a stream that ended before its first event — with an
+/// empty sink the re-send cannot duplicate caller-visible output. A
+/// provider-requested wait beyond the budget is refused instead of slept
+/// through, as in the agent-loop retry budget.
 fn retryable_before_first_event(error: &ChatModelError) -> bool {
-    matches!(
-        error,
-        ChatModelError::NotSent | ChatModelError::Unknown | ChatModelError::Transient { .. }
-    )
+    match error {
+        ChatModelError::NotSent | ChatModelError::Unknown | ChatModelError::StreamIncomplete => {
+            true
+        }
+        ChatModelError::Transient {
+            retry_after: Some(delay),
+            ..
+        } => *delay <= crate::chat_model::MAX_RETRY_AFTER,
+        ChatModelError::Transient { .. } => true,
+        _ => false,
+    }
 }
 
 fn converse_with(
