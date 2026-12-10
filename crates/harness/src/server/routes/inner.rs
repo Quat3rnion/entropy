@@ -390,32 +390,6 @@ operations! {
         ("POST", "/api/otlp/export", Admin),
     }
 
-    // git
-    GetGitOverview {
-        ("GET", "/api/git/overview", Viewer),
-    }
-    GetGitTimeline {
-        ("GET", "/api/git/timeline", Viewer),
-    }
-    GetGitCommit {
-        ("GET", "/api/git/commit", Viewer),
-    }
-    GetGitFileHistory {
-        ("GET", "/api/git/file_history", Viewer, NoBody, "200", "GitFileHistoryRow[]"; query ["project", "path", "limit"]),
-    }
-    GetGitBranches {
-        ("GET", "/api/git/branches", Viewer),
-    }
-    GetGitStashes {
-        ("GET", "/api/git/stashes", Viewer),
-    }
-    PostGitBranches {
-        ("POST", "/api/git/branches", Operator),
-    }
-    PostGitStashes {
-        ("POST", "/api/git/stashes", Operator),
-    }
-
     // readiness
     GetReadiness {
         ("GET", "/api/readiness", Viewer),

@@ -517,6 +517,34 @@ group! {
 }
 
 group! {
+    Git, |api, call, op| api.handle_git(op, call),
+    GetGitOverview {
+        ("GET", "/api/git/overview", Viewer),
+    }
+    GetGitTimeline {
+        ("GET", "/api/git/timeline", Viewer),
+    }
+    GetGitCommit {
+        ("GET", "/api/git/commit", Viewer),
+    }
+    GetGitFileHistory {
+        ("GET", "/api/git/file_history", Viewer, NoBody, "200", "GitFileHistoryRow[]"; query ["project", "path", "limit"]),
+    }
+    GetGitBranches {
+        ("GET", "/api/git/branches", Viewer),
+    }
+    GetGitStashes {
+        ("GET", "/api/git/stashes", Viewer),
+    }
+    PostGitBranches {
+        ("POST", "/api/git/branches", Operator),
+    }
+    PostGitStashes {
+        ("POST", "/api/git/stashes", Operator),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),

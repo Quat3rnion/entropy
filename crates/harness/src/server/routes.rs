@@ -378,7 +378,7 @@ mod inner;
 mod outer;
 pub(super) use inner::Inner;
 pub(super) use outer::{
-    Auth, Authenticated, BestOf, Environment, EventMemory, Forge, Hosts, Knowledge, Memory,
+    Auth, Authenticated, BestOf, Environment, EventMemory, Forge, Git, Hosts, Knowledge, Memory,
     Profiles, Recipes, Review, Sessions, SkillsHub,
 };
 
@@ -492,6 +492,7 @@ fn ordinary() -> impl Iterator<Item = &'static Route> {
         Sessions::ROUTES,
         Knowledge::ROUTES,
         Memory::ROUTES,
+        Git::ROUTES,
     ]
     .into_iter()
     .flatten()
