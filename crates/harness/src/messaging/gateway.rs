@@ -89,8 +89,187 @@ fn validate_credential_value(value: &str) -> Result<(), &'static str> {
 
 pub(crate) enum CredentialError {
     Invalid,
+    /// The field exists but the value violates its destination rule.
+    Unusable(String),
     Connected,
     Storage,
+}
+
+fn valid_homeserver(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/"
+    })
+}
+
+fn valid_mail_host(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 253
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+}
+
+fn valid_mail_address(value: &str) -> bool {
+    value.parse::<lettre::Address>().is_ok()
+}
+
+/// Verify one host setting with the same rule the connection validator applies
+/// to the whole configuration, so a restricted destination is never stored.
+pub fn validate_setting(platform: Platform, field: &str, value: &str) -> Result<(), String> {
+    let valid = match (platform, field) {
+        (Platform::Matrix, "homeserver") => valid_homeserver(value),
+        (Platform::Email, "address") => valid_mail_address(value),
+        (Platform::Email, "imap_host" | "smtp_host") => valid_mail_host(value),
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(match (platform, field) {
+            (Platform::Matrix, _) => "Enter an HTTPS Matrix homeserver origin.".to_string(),
+            (Platform::Email, "address") => "Enter a valid email address.".to_string(),
+            _ => "Enter a valid IMAP or SMTP hostname.".to_string(),
+        })
+    }
+}
+
+fn mail_destination(account: &str, host: &str, port: u16, scheme: &str) -> String {
+    serde_json::json!({"account": account, "host": host, "port": port, "scheme": scheme})
+        .to_string()
+}
+
+/// The canonical form of the destination one credential may be delivered to.
+/// The same function produces the stored binding and the compared value, so
+/// any change of account, host, port or scheme is a different destination.
+/// `None` means the settings needed for this credential are missing or
+/// unverified. Email ports are the implicit-TLS protocol constants (IMAP 993,
+/// SMTP 465); they are part of the destination, not operator configuration.
+fn canonical_credential_destination(
+    platform: Platform,
+    field: &str,
+    homeserver: Option<&str>,
+    mail: Option<&MailConfig>,
+) -> Option<String> {
+    match (platform, field) {
+        (Platform::Matrix, "token") => {
+            let home = homeserver?;
+            valid_homeserver(home)
+                .then(|| url::Url::parse(home).ok())?
+                .map(|url| url.as_str().to_string())
+        }
+        (Platform::Email, "imap_password") => {
+            let mail = mail?;
+            (valid_mail_address(&mail.address) && valid_mail_host(&mail.imap_host))
+                .then(|| mail_destination(&mail.address, &mail.imap_host, 993, "imaps"))
+        }
+        (Platform::Email, "smtp_password") => {
+            let mail = mail?;
+            (valid_mail_address(&mail.address) && valid_mail_host(&mail.smtp_host))
+                .then(|| mail_destination(&mail.address, &mail.smtp_host, 465, "smtps"))
+        }
+        _ => None,
+    }
+}
+
+/// The canonical destination of every credential of a platform derived from
+/// the current host settings. Used by connect, which already validated them.
+fn credential_destinations(platform: Platform, config: &Connect) -> Vec<(&'static str, String)> {
+    match platform {
+        Platform::Matrix => vec![(
+            "token",
+            canonical_credential_destination(platform, "token", config.homeserver.as_deref(), None)
+                .expect("a validated Matrix connection declares a homeserver"),
+        )],
+        Platform::Email => vec![
+            (
+                "imap_password",
+                canonical_credential_destination(
+                    platform,
+                    "imap_password",
+                    None,
+                    config.mail.as_ref(),
+                )
+                .expect("a validated email connection declares mail settings"),
+            ),
+            (
+                "smtp_password",
+                canonical_credential_destination(
+                    platform,
+                    "smtp_password",
+                    None,
+                    config.mail.as_ref(),
+                )
+                .expect("a validated email connection declares mail settings"),
+            ),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// The current canonical destination of each credential of a platform, derived
+/// from the stored host settings. `None` when a needed setting is missing or
+/// unverified. Never decrypts a credential value.
+fn current_credential_destinations(
+    platform: Platform,
+    secrets: &SecretStore,
+) -> Vec<(&'static str, Option<String>)> {
+    let setting = |name: &str| -> Option<String> {
+        secrets
+            .resolve_named(SECRET_SCOPE, &platform.secret_name(name))
+            .ok()
+    };
+    match platform {
+        Platform::Matrix => vec![(
+            "token",
+            setting("homeserver").as_deref().and_then(|home| {
+                canonical_credential_destination(platform, "token", Some(home), None)
+            }),
+        )],
+        Platform::Email => {
+            let mail = MailConfig {
+                address: setting("address").unwrap_or_default(),
+                imap_host: setting("imap_host").unwrap_or_default(),
+                smtp_host: setting("smtp_host").unwrap_or_default(),
+            };
+            vec![
+                (
+                    "imap_password",
+                    canonical_credential_destination(platform, "imap_password", None, Some(&mail)),
+                ),
+                (
+                    "smtp_password",
+                    canonical_credential_destination(platform, "smtp_password", None, Some(&mail)),
+                ),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Record the destination a stored credential was approved for. A credential
+/// stored while its destination is missing or unverified carries no binding;
+/// it is bound only when a connection to a verified destination is approved.
+fn bind_stored_credential(
+    platform: Platform,
+    secrets: &SecretStore,
+    field: &str,
+) -> Result<(), String> {
+    match current_credential_destinations(platform, secrets)
+        .into_iter()
+        .find(|(name, _)| *name == field)
+    {
+        Some((_, Some(destination))) => {
+            secrets.messaging_binding_write(platform.key(), field, &destination)
+        }
+        Some((_, None)) => secrets.messaging_binding_remove(platform.key(), field),
+        None => Ok(()),
+    }
 }
 
 /// Host provisioning for credentials and host-only connection settings.
@@ -100,11 +279,20 @@ pub fn save_credential(
     field: &str,
     value: &str,
 ) -> Result<(), String> {
-    if !(platform.credentials().contains(&field) || platform.host_settings().contains(&field)) {
+    let setting = platform.host_settings().contains(&field);
+    if !(platform.credentials().contains(&field) || setting) {
         return Err("Invalid messaging credential field or value.".into());
     }
     validate_credential_value(value)?;
-    SecretStore::open(dir)?.save_named(SECRET_SCOPE, &platform.secret_name(field), value)
+    if setting {
+        validate_setting(platform, field, value)?;
+    }
+    let secrets = SecretStore::open(dir)?;
+    secrets.save_named(SECRET_SCOPE, &platform.secret_name(field), value)?;
+    if !setting {
+        bind_stored_credential(platform, &secrets, field)?;
+    }
+    Ok(())
 }
 
 fn credentials(secrets: &SecretStore, platform: Platform) -> Result<Vec<String>, String> {
@@ -172,29 +360,12 @@ impl Connect {
 
     fn validate(&self, platform: Platform) -> Result<(), String> {
         match (platform, &self.homeserver, &self.mail) {
-            (Platform::Matrix, Some(home), None)
-                if url::Url::parse(home).is_ok_and(|url| {
-                    url.scheme() == "https"
-                        && url.host().is_some()
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                        && url.query().is_none()
-                        && url.fragment().is_none()
-                        && url.path() == "/"
-                }) =>
-            {
-                Ok(())
-            }
+            (Platform::Matrix, Some(home), None) if valid_homeserver(home) => Ok(()),
             (Platform::Matrix, _, _) => Err("Enter an HTTPS Matrix homeserver origin.".into()),
             (Platform::Email, None, Some(mail))
-                if mail.address.parse::<lettre::Address>().is_ok()
-                    && [&mail.imap_host, &mail.smtp_host].into_iter().all(|host| {
-                        !host.is_empty()
-                            && host.len() <= 253
-                            && host
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
-                    }) =>
+                if valid_mail_address(&mail.address)
+                    && valid_mail_host(&mail.imap_host)
+                    && valid_mail_host(&mail.smtp_host) =>
             {
                 Ok(())
             }

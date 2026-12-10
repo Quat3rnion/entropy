@@ -90,6 +90,7 @@ impl Api {
         ) {
             Ok(()) => ok(json!({"name":field, "stored":value.is_some()})),
             Err(CredentialError::Invalid) => bad("Invalid messaging credential field or value."),
+            Err(CredentialError::Unusable(error)) => bad(&error),
             Err(CredentialError::Connected) => (
                 409,
                 json!({"error":"Disconnect the platform before changing its credentials."})

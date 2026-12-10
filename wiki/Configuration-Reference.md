@@ -52,7 +52,7 @@ Sign in as an Admin or Owner. In **Control Center → Messaging**, select the pl
 
 To replace or remove a value, disconnect the platform first. After you replace it, connect the platform and pair its users again. Saving a value does not connect the platform or send a test message.
 
-Matrix and email still need their host or account settings from the controller host. Use HTTPS or a trusted local connection when you enter private values.
+Matrix and email destinations are nonsecret configuration. You can set the Matrix homeserver and the email address and IMAP and SMTP hostnames in the panel, under Host settings, or on the controller host. A stored credential stays bound to the destination it was stored under: changing a destination invalidates the credential until you remove it and store it again under the new destination. Use HTTPS or a trusted local connection when you enter private values.
 
 ## Profile fields and defaults
 

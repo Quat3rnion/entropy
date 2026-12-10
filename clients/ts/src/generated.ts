@@ -8731,6 +8731,188 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/mcp/{id}/secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET mcp/{id}/secret */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["McpSecretStatus"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        /** PUT mcp/{id}/secret */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["McpSecretPut"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["McpSecretStatus"];
+                    };
+                };
+                /** @description The request body exceeds 131072 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        /** DELETE mcp/{id}/secret */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["McpSecretStatus"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp/{id}/secret/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST mcp/{id}/secret/rotate */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["McpSecretRotate"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["McpSecretStatus"];
+                    };
+                };
+                /** @description The request body exceeds 131072 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/memory/chain/{id}": {
         parameters: {
             query?: never;
@@ -9717,7 +9899,7 @@ export interface paths {
         get?: never;
         /**
          * PUT messaging/{platform}/credentials/{field}
-         * @description Requires sign-in and the admin role. The platform must be disconnected. Returns only the field name and whether a value is stored. Use token for Discord, Telegram, and Matrix; token or app_token for Slack; imap_password or smtp_password for email. Connection settings stay on the controller host.
+         * @description Requires sign-in and the admin role. The platform must be disconnected. Returns only the field name and whether a value is stored. Use token for Discord, Telegram, and Matrix; token or app_token for Slack; imap_password or smtp_password for email. The Matrix homeserver and the email address and IMAP/SMTP hosts are fields of this operation too: they are verified, nonsecret destinations, readable from the messaging status. A stored credential stays bound to the destination it was stored under; changing a destination invalidates it until it is stored again. No network connection happens on save.
          */
         put: {
             parameters: {
@@ -9794,7 +9976,7 @@ export interface paths {
         post?: never;
         /**
          * DELETE messaging/{platform}/credentials/{field}
-         * @description Requires sign-in and the admin role. The platform must be disconnected. Returns only the field name and whether a value is stored. Use token for Discord, Telegram, and Matrix; token or app_token for Slack; imap_password or smtp_password for email. Connection settings stay on the controller host.
+         * @description Requires sign-in and the admin role. The platform must be disconnected. Returns only the field name and whether a value is stored. Use token for Discord, Telegram, and Matrix; token or app_token for Slack; imap_password or smtp_password for email. The Matrix homeserver and the email address and IMAP/SMTP hosts are fields of this operation too: they are verified, nonsecret destinations, readable from the messaging status. A stored credential stays bound to the destination it was stored under; changing a destination invalidates it until it is stored again. No network connection happens on save.
          */
         delete: {
             parameters: {
@@ -22407,6 +22589,34 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        McpSecretPut: {
+            /** @description Declared canonical header name: one RFC 7230 token. The stored secret is delivered only under this name, to the exact canonical endpoint of the trusted MCP entry. */
+            header: string;
+            /** @description Private secret value, at most 32768 UTF-8 bytes and no NUL. */
+            value: string;
+        };
+        McpSecretRotate: {
+            /** @description Replacement secret value. Rotation keeps the immutable trust identity: endpoint, scope and header never change. */
+            value: string;
+        };
+        McpSecretStatus: {
+            created_at: string | null;
+            /** @description Canonical approved endpoint recorded when the binding was set. */
+            endpoint: string | null;
+            header: string | null;
+            /** @description True only while an active binding exists. The secret itself is never returned. */
+            present: boolean;
+            /** @description Trusted scope key recorded when the binding was set. */
+            scope: string | null;
+            /** @description True when an active binding no longer matches the current record. Delivery of it fails closed. */
+            stale: boolean;
+            /**
+             * @description active or removed; null when the entry has no binding at all.
+             * @enum {string|null}
+             */
+            state: "active" | "removed" | null;
+            updated_at: string | null;
+        };
         MessagingConnect: {
             project_id: string;
         };
@@ -22461,7 +22671,11 @@ export interface components {
                 config: null | components["schemas"]["MessagingConnect"];
                 credentials: {
                     name: string;
+                    /** @description For a platform with destinations: true while the stored value is bound to a different destination. Connecting fails closed until the value is stored again. */
+                    stale?: boolean;
                     stored: boolean;
+                    /** @description For a nonsecret host setting: the current value, or null when it is not stored. */
+                    value?: string | null;
                 }[];
                 failed_deliveries: number;
                 paired_users: components["schemas"]["MessagingPeer"][];

@@ -560,8 +560,11 @@ fn messaging_credentials_require_explicit_admin_and_refuse_connected_changes() {
         ("unknown", "token"),
     ] {
         let path = format!("/api/messaging/{platform}/credentials/{field}");
+        // The host settings are routable nonsecret destinations now: an invalid
+        // value is still refused, but removal is allowed.
+        let setting = matches!(field, "homeserver" | "address" | "imap_host" | "smtp_host");
         check("PUT", &path, &body, 400);
-        check("DELETE", &path, "", 400);
+        check("DELETE", &path, "", if setting { 200 } else { 400 });
     }
     for data in [
         json!({"value":""}),
@@ -1111,6 +1114,357 @@ fn email_requires_proof_of_sender_and_smtp_sends_text_fallback() {
         .iter()
         .any(|entry| entry.text.contains("> hello email")));
     assert!(transcript.iter().all(|entry| !entry.text.contains(proof)));
+}
+
+fn platform_row(f: &GatewayFixture, token: &str, platform: &str) -> Value {
+    let (status, body) =
+        Api::new(f.c.clone()).handle_with_auth("GET", "/api/messaging", "", Some(token));
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str::<Value>(&body).unwrap()["platforms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["platform"] == platform)
+        .cloned()
+        .unwrap()
+}
+
+// The credential routes are signed_in: they need a session even while sign-in is off (CC-2).
+fn web_session(f: &GatewayFixture) -> String {
+    let owner = f.c.auth.setup_owner("owner", "test-pass").unwrap().unwrap();
+    f.c.auth.set_required(false).unwrap();
+    owner.token
+}
+
+fn web(
+    f: &GatewayFixture,
+    token: &str,
+    method: &str,
+    path: &str,
+    data: Value,
+    expected: u16,
+) -> Value {
+    // The credential DELETE route accepts no body at all; the others ignore it.
+    let body = if method == "DELETE" {
+        String::new()
+    } else {
+        data.to_string()
+    };
+    let (status, body) = Api::new(f.c.clone()).handle_with_auth(method, path, &body, Some(token));
+    assert_eq!(status, expected, "{method} {path}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn try_connect(f: &GatewayFixture, token: &str, platform: &str) -> (u16, String) {
+    let body = json!({"project_id": f.project}).to_string();
+    Api::new(f.c.clone()).handle_with_auth(
+        "PUT",
+        &format!("/api/messaging/{platform}"),
+        &body,
+        Some(token),
+    )
+}
+
+#[test]
+fn matrix_setup_from_the_web_binds_the_token_to_the_approved_homeserver() {
+    let f = GatewayFixture::new();
+    let token = web_session(&f);
+    // Loopback tripwire: any connection attempt to the configured destination lands here.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let silent = || listener.accept().is_err();
+    let home = format!("https://127.0.0.1:{port}/");
+
+    // The destination is nonsecret configuration: set it from the API and read it back.
+    assert_eq!(
+        web(
+            &f,
+            &token,
+            "PUT",
+            "/api/messaging/matrix/credentials/homeserver",
+            json!({"value": home}),
+            200,
+        ),
+        json!({"name":"homeserver","stored":true})
+    );
+    assert_eq!(
+        platform_row(&f, &token, "matrix")["credentials"],
+        json!([
+            {"name":"token","stored":false,"stale":false},
+            {"name":"homeserver","stored":true,"value":home},
+        ])
+    );
+    assert!(
+        silent(),
+        "saving the destination must not touch the network"
+    );
+
+    // Save the token while the destination is approved; the binding is recorded locally.
+    assert_eq!(
+        web(
+            &f,
+            &token,
+            "PUT",
+            "/api/messaging/matrix/credentials/token",
+            json!({"value":TOKEN}),
+            200,
+        ),
+        json!({"name":"token","stored":true})
+    );
+    assert_eq!(
+        platform_row(&f, &token, "matrix")["credentials"],
+        json!([
+            {"name":"token","stored":true,"stale":false},
+            {"name":"homeserver","stored":true,"value":home},
+        ])
+    );
+    assert!(silent(), "saving the credential must not touch the network");
+
+    // Connecting is the approval of destination plus credentials.
+    web(
+        &f,
+        &token,
+        "PUT",
+        "/api/messaging/matrix",
+        json!({"project_id":f.project}),
+        200,
+    );
+    web(
+        &f,
+        &token,
+        "DELETE",
+        "/api/messaging/matrix",
+        Value::Null,
+        200,
+    );
+
+    // A destination change invalidates the binding: the old token must not follow it.
+    web(
+        &f,
+        &token,
+        "PUT",
+        "/api/messaging/matrix/credentials/homeserver",
+        json!({"value":"https://matrix-b.example.test/"}),
+        200,
+    );
+    let (status, body) = try_connect(&f, &token, "matrix");
+    assert_eq!(
+        status, 400,
+        "a credential bound to another destination must fail closed: {body}"
+    );
+    assert_eq!(
+        platform_row(&f, &token, "matrix")["credentials"],
+        json!([
+            {"name":"token","stored":true,"stale":true},
+            {"name":"homeserver","stored":true,"value":"https://matrix-b.example.test/"},
+        ])
+    );
+
+    // Removal stops the platform until a credential is entered again for the new destination.
+    web(
+        &f,
+        &token,
+        "DELETE",
+        "/api/messaging/matrix/credentials/token",
+        Value::Null,
+        200,
+    );
+    let (status, body) = try_connect(&f, &token, "matrix");
+    assert_eq!(
+        status, 400,
+        "a removed credential must stop connecting: {body}"
+    );
+    web(
+        &f,
+        &token,
+        "PUT",
+        "/api/messaging/matrix/credentials/token",
+        json!({"value":"opaque-platform-fixture_54321"}),
+        200,
+    );
+    assert_eq!(
+        platform_row(&f, &token, "matrix")["credentials"],
+        json!([
+            {"name":"token","stored":true,"stale":false},
+            {"name":"homeserver","stored":true,"value":"https://matrix-b.example.test/"},
+        ])
+    );
+    web(
+        &f,
+        &token,
+        "PUT",
+        "/api/messaging/matrix",
+        json!({"project_id":f.project}),
+        200,
+    );
+    assert!(silent(), "setup must never touch the network");
+}
+
+#[test]
+fn email_passwords_bind_to_their_own_destination_and_keep_the_unrelated_one() {
+    let f = GatewayFixture::new();
+    let token = web_session(&f);
+    for (field, value) in [
+        ("address", "bot@example.test"),
+        ("imap_host", "imap-a.example.test"),
+        ("smtp_host", "smtp-a.example.test"),
+    ] {
+        web(
+            &f,
+            &token,
+            "PUT",
+            &format!("/api/messaging/email/credentials/{field}"),
+            json!({"value":value}),
+            200,
+        );
+    }
+    for (field, value) in [
+        ("imap_password", "imap-fixture"),
+        ("smtp_password", "smtp-fixture"),
+    ] {
+        web(
+            &f,
+            &token,
+            "PUT",
+            &format!("/api/messaging/email/credentials/{field}"),
+            json!({"value":value}),
+            200,
+        );
+    }
+    assert_eq!(
+        platform_row(&f, &token, "email")["credentials"],
+        json!([
+            {"name":"imap_password","stored":true,"stale":false},
+            {"name":"smtp_password","stored":true,"stale":false},
+            {"name":"address","stored":true,"value":"bot@example.test"},
+            {"name":"imap_host","stored":true,"value":"imap-a.example.test"},
+            {"name":"smtp_host","stored":true,"value":"smtp-a.example.test"},
+        ])
+    );
+
+    // Change only the SMTP host: only the SMTP binding is invalidated.
+    web(
+        &f,
+        &token,
+        "PUT",
+        "/api/messaging/email/credentials/smtp_host",
+        json!({"value":"smtp-b.example.test"}),
+        200,
+    );
+    assert_eq!(
+        platform_row(&f, &token, "email")["credentials"],
+        json!([
+            {"name":"imap_password","stored":true,"stale":false},
+            {"name":"smtp_password","stored":true,"stale":true},
+            {"name":"address","stored":true,"value":"bot@example.test"},
+            {"name":"imap_host","stored":true,"value":"imap-a.example.test"},
+            {"name":"smtp_host","stored":true,"value":"smtp-b.example.test"},
+        ])
+    );
+    let (status, body) = try_connect(&f, &token, "email");
+    assert_eq!(
+        status, 400,
+        "a stale credential must fail the whole connection: {body}"
+    );
+
+    // Re-enter only the invalidated credential; the valid binding stays valid.
+    web(
+        &f,
+        &token,
+        "PUT",
+        "/api/messaging/email/credentials/smtp_password",
+        json!({"value":"smtp-fixture-2"}),
+        200,
+    );
+    assert_eq!(
+        platform_row(&f, &token, "email")["credentials"],
+        json!([
+            {"name":"imap_password","stored":true,"stale":false},
+            {"name":"smtp_password","stored":true,"stale":false},
+            {"name":"address","stored":true,"value":"bot@example.test"},
+            {"name":"imap_host","stored":true,"value":"imap-a.example.test"},
+            {"name":"smtp_host","stored":true,"value":"smtp-b.example.test"},
+        ])
+    );
+    web(
+        &f,
+        &token,
+        "PUT",
+        "/api/messaging/email",
+        json!({"project_id":f.project}),
+        200,
+    );
+}
+
+#[test]
+fn host_route_order_still_works_and_pre_destination_credentials_bind_at_connect() {
+    let f = GatewayFixture::new();
+    let token = web_session(&f);
+    // The host-controlled route still accepts credentials before any destination exists.
+    save_credential(&f.root, Platform::Matrix, "token", TOKEN).unwrap();
+    save_credential(
+        &f.root,
+        Platform::Matrix,
+        "homeserver",
+        "https://matrix-a.example.test/",
+    )
+    .unwrap();
+    assert_eq!(
+        platform_row(&f, &token, "matrix")["credentials"],
+        json!([
+            {"name":"token","stored":true,"stale":false},
+            {"name":"homeserver","stored":true,"value":"https://matrix-a.example.test/"},
+        ])
+    );
+    // Connecting is the approval that binds such a credential to the destination.
+    web(
+        &f,
+        &token,
+        "PUT",
+        "/api/messaging/matrix",
+        json!({"project_id":f.project}),
+        200,
+    );
+    web(
+        &f,
+        &token,
+        "DELETE",
+        "/api/messaging/matrix",
+        Value::Null,
+        200,
+    );
+
+    // A later host-side destination change invalidates the binding: the old token must not follow it.
+    save_credential(
+        &f.root,
+        Platform::Matrix,
+        "homeserver",
+        "https://matrix-b.example.test/",
+    )
+    .unwrap();
+    let (status, body) = try_connect(&f, &token, "matrix");
+    assert_eq!(
+        status, 400,
+        "a credential bound to another destination must fail closed: {body}"
+    );
+
+    // The host route can re-bind by storing the credential under the current destination.
+    save_credential(
+        &f.root,
+        Platform::Matrix,
+        "token",
+        "opaque-platform-fixture_54321",
+    )
+    .unwrap();
+    web(
+        &f,
+        &token,
+        "PUT",
+        "/api/messaging/matrix",
+        json!({"project_id":f.project}),
+        200,
+    );
 }
 
 #[test]

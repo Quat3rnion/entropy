@@ -125,7 +125,7 @@ pub fn document() -> Value {
                 json!(format!("Requires the {role} role when sign-in is enabled."));
         }
         if output == "MessagingCredentialPresence" {
-            operation["description"] = json!("Requires sign-in and the admin role. The platform must be disconnected. Returns only the field name and whether a value is stored. Use token for Discord, Telegram, and Matrix; token or app_token for Slack; imap_password or smtp_password for email. Connection settings stay on the controller host.");
+            operation["description"] = json!("Requires sign-in and the admin role. The platform must be disconnected. Returns only the field name and whether a value is stored. Use token for Discord, Telegram, and Matrix; token or app_token for Slack; imap_password or smtp_password for email. The Matrix homeserver and the email address and IMAP/SMTP hosts are fields of this operation too: they are verified, nonsecret destinations, readable from the messaging status. A stored credential stays bound to the destination it was stored under; changing a destination invalidates it until it is stored again. No network connection happens on save.");
             operation["responses"]["409"] =
                 error_response("The platform has a connection configuration.");
         } else if path.starts_with("/api/messaging") {

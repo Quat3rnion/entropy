@@ -81,6 +81,10 @@ impl SecretStore {
                 state TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS messaging_bindings (
+                platform TEXT NOT NULL, field TEXT NOT NULL, destination TEXT NOT NULL,
+                PRIMARY KEY(platform, field)
             );",
         )
         .map_err(|e| e.to_string())?;
@@ -315,6 +319,57 @@ impl SecretStore {
             .execute(
                 "UPDATE mcp_bindings SET state=?2, updated_at=?3 WHERE server_id=?1",
                 rusqlite::params![server_id, state, updated_at],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The canonical destination a messaging credential was bound to when it
+    /// was stored, without decrypting the credential itself. `None` means the
+    /// credential carries no binding yet and is only bound when a connection
+    /// is approved.
+    pub(crate) fn messaging_binding(
+        &self,
+        platform: &str,
+        field: &str,
+    ) -> Result<Option<String>, String> {
+        self.named_connection()?
+            .query_row(
+                "SELECT destination FROM messaging_bindings WHERE platform=?1 AND field=?2",
+                rusqlite::params![platform, field],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Record the approved destination of one messaging credential. The value
+    /// itself stays a named secret; this row is binding metadata only.
+    pub(crate) fn messaging_binding_write(
+        &self,
+        platform: &str,
+        field: &str,
+        destination: &str,
+    ) -> Result<(), String> {
+        self.named_connection()?
+            .execute(
+                "INSERT INTO messaging_bindings (platform, field, destination) VALUES (?1, ?2, ?3)
+             ON CONFLICT(platform, field) DO UPDATE SET destination=excluded.destination",
+                rusqlite::params![platform, field, destination],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn messaging_binding_remove(
+        &self,
+        platform: &str,
+        field: &str,
+    ) -> Result<(), String> {
+        self.named_connection()?
+            .execute(
+                "DELETE FROM messaging_bindings WHERE platform=?1 AND field=?2",
+                rusqlite::params![platform, field],
             )
             .map_err(|e| e.to_string())?;
         Ok(())

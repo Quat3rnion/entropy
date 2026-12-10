@@ -180,16 +180,25 @@ Forge activity (M92). In a card's **Links** tab, select a forge item from the pr
 
 ### Messaging (M98)
 
-In **Control Center → Messaging**, select a platform and a project. Use the
-same state directory and secret key as the server when you provision a
-value on the controller host:
+In **Control Center → Messaging**, select a platform and a project. An
+Admin or Owner adds, replaces, or removes each credential in the panel.
+The controller encrypts the value and the panel shows only that it is
+stored; it never shows the value again, and saving never connects to the
+platform. The Matrix homeserver and the email address and IMAP and SMTP
+hostnames are nonsecret destinations that the panel also sets, under
+Host settings. A credential stays bound to the destination it was stored
+under: changing a destination invalidates the credential until you remove
+it and store it again under the new destination.
+
+You can also provision a value on the controller host with the same state
+directory and secret key as the server. Read the value from a private
+file, not from a command argument:
 
 ```sh
 ENTROPY_STATE_DIR=/var/lib/entropy entropy-server messaging-secret telegram token < private-file
 ```
 
-Do not put a credential in a command argument or in the panel. The panel
-lists the required fields. Discord needs a bot token and direct messages.
+The panel lists the required fields. Discord needs a bot token and direct messages.
 Telegram needs a bot token and a bot without a webhook. Slack needs a bot
 token (`im:history`, `chat:write`), an app token (`connections:write`),
 Socket Mode, the `message.im` event and interactivity. Matrix needs a bot

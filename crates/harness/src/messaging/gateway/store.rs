@@ -131,15 +131,31 @@ impl Gateway {
         platform: Platform,
         project: &str,
     ) -> Result<(), String> {
-        let mut db = self.db();
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
         // Submitting an unchanged configuration is harmless; changing the destination
         // or project starts a new pairing and outbox namespace.
         let values = credentials(secrets, platform)?;
         let config = Connect::for_host(project, platform, &values)?;
+        // Bind every credential to the destination being approved before any
+        // network I/O: a binding that no longer matches fails closed and needs
+        // a fresh credential; a credential stored before any destination existed
+        // is bound by this approval. A credential never follows a destination.
+        for (field, destination) in credential_destinations(platform, &config) {
+            match secrets.messaging_binding(platform.key(), field)? {
+                Some(bound) if bound != destination => {
+                    return Err(format!(
+                        "The {} {} was stored for a different destination. Remove it and store it again under the current destination.",
+                        platform.key(),
+                        field
+                    ));
+                }
+                _ => secrets.messaging_binding_write(platform.key(), field, &destination)?,
+            }
+        }
         let config = serde_json::to_string(&config).map_err(|_| "Invalid connection settings.")?;
+        let mut db = self.db();
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
         let old: Option<(String, String)> = tx
             .query_row(
                 "SELECT generation,config FROM connections WHERE platform=?1",
@@ -169,10 +185,15 @@ impl Gateway {
         field: &str,
         value: Option<&str>,
     ) -> Result<(), CredentialError> {
-        if !platform.credentials().contains(&field)
-            || value.is_some_and(|value| validate_credential_value(value).is_err())
-        {
+        let setting = platform.host_settings().contains(&field);
+        if !(platform.credentials().contains(&field) || setting) {
             return Err(CredentialError::Invalid);
+        }
+        if let Some(value) = value {
+            validate_credential_value(value).map_err(|_| CredentialError::Invalid)?;
+            if setting {
+                validate_setting(platform, field, value).map_err(CredentialError::Unusable)?;
+            }
         }
         // Exclude connect/disconnect until the separate encrypted store has
         // finished. This transaction does not change any gateway state.
@@ -192,10 +213,28 @@ impl Gateway {
         }
         let name = platform.secret_name(field);
         match value {
-            Some(value) => secrets.save_named(SECRET_SCOPE, &name, value),
-            None => secrets.remove_named(SECRET_SCOPE, &name),
+            Some(value) => {
+                secrets
+                    .save_named(SECRET_SCOPE, &name, value)
+                    .map_err(|_| CredentialError::Storage)?;
+                if !setting {
+                    // Re-bind the credential to the destination currently stored.
+                    bind_stored_credential(platform, secrets, field)
+                        .map_err(|_| CredentialError::Storage)?;
+                }
+            }
+            None => {
+                secrets
+                    .remove_named(SECRET_SCOPE, &name)
+                    .map_err(|_| CredentialError::Storage)?;
+                if !setting {
+                    secrets
+                        .messaging_binding_remove(platform.key(), field)
+                        .map_err(|_| CredentialError::Storage)?;
+                }
+            }
         }
-        .map_err(|_| CredentialError::Storage)
+        Ok(())
     }
 
     pub fn disconnect(&self, platform: Platform) -> Result<(), String> {
@@ -247,9 +286,44 @@ impl Gateway {
                 )
                 .optional()
                 .map_err(sql)?;
-            let fields: Vec<_> = p.credentials().iter().chain(p.host_settings()).map(|field| {
-                json!({"name":field, "stored":secrets.resolve_named(SECRET_SCOPE, &p.secret_name(field)).is_ok()})
-            }).collect();
+            // Host settings are nonsecret destination configuration: readable.
+            // Credentials stay presence-only. A stored credential whose binding
+            // no longer matches the current destination is honestly marked
+            // stale: connecting fails closed until it is stored again.
+            let bound = !p.host_settings().is_empty();
+            let destinations: Vec<(&str, Option<String>)> = if bound {
+                current_credential_destinations(p, secrets)
+            } else {
+                Vec::new()
+            };
+            let mut fields = Vec::new();
+            for field in p.credentials() {
+                let stored = secrets
+                    .resolve_named(SECRET_SCOPE, &p.secret_name(field))
+                    .is_ok();
+                let mut entry = json!({"name":field, "stored":stored});
+                if bound {
+                    let current = destinations
+                        .iter()
+                        .find(|(name, _)| *name == *field)
+                        .and_then(|(_, destination)| destination.clone());
+                    let stale = stored
+                        && match secrets.messaging_binding(p.key(), field)? {
+                            Some(destination) => {
+                                !current.is_some_and(|candidate| candidate == destination)
+                            }
+                            None => false,
+                        };
+                    entry["stale"] = json!(stale);
+                }
+                fields.push(entry);
+            }
+            for field in p.host_settings() {
+                let value = secrets
+                    .resolve_named(SECRET_SCOPE, &p.secret_name(field))
+                    .ok();
+                fields.push(json!({"name":field, "stored":value.is_some(), "value":value}));
+            }
             let mut view = json!({"platform":p, "credentials":fields, "state":"disconnected",
                 "config":null, "paired_users":[], "failed_deliveries":0, "retry_at":null});
             if let Some((generation, state, config, retry_at)) = row {
