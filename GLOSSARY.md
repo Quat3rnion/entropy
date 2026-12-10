@@ -50,6 +50,15 @@ The features a controller or launcher can use on its platform, such as a
 worker sandbox, shell tools, Git, and Docker workers. A supported feature can
 still be unavailable if a required program or service is not ready.
 
+**Workspace mode**:
+The project setting that fixes the file access an agent and its worker
+commands have. `trusted_local`, the default, keeps the earlier behaviour.
+`folder` confines file tools and worker subprocesses to one
+controller-selected root and adds no host mounts. `managed` adds
+per-agent and per-project rules and directory mounts. A run that carries a
+policy it cannot enforce is refused; it never runs unconfined.
+_Avoid_: sandbox mode (that setting chooses the isolation mechanism)
+
 **Workstation**:
 The persistent, isolated computer an agent sees: its own root filesystem layer, its home, and its terminals. There is one workstation per agent per project, and it lasts across sessions and card runs.
 _Avoid_: container, VM, box, sandbox (the sandbox is how the controller confines a command, not what the agent sees)

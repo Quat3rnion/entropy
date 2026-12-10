@@ -26,12 +26,49 @@ pub enum Network {
     Host,
 }
 
+/// Workspace file-access policy for a project.
+///
+/// The modes form a rollout ladder. `trusted_local` is the legacy default:
+/// worker isolation follows `sandbox.mode`, and file tools confine paths
+/// only through their own workspace path checks. A policy-bearing mode
+/// never falls back to unconfined execution: a run on a surface that cannot
+/// enforce it is refused.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMode {
+    /// Existing behaviour. No filesystem policy is set.
+    #[default]
+    TrustedLocal,
+    /// A controller-selected workspace root. File tools and worker
+    /// subprocesses touch only that root, with no extra host mounts.
+    Folder,
+    /// Per-agent and per-project read/write rules plus directory mounts.
+    /// Enforcement ships after Folder.
+    Managed,
+}
+
+impl WorkspaceMode {
+    /// The legacy default: no workspace policy is set.
+    pub(crate) fn is_trusted_local(&self) -> bool {
+        matches!(self, Self::TrustedLocal)
+    }
+
+    /// True when a run must enforce a filesystem boundary or be refused.
+    pub(crate) fn requires_enforcement(&self) -> bool {
+        !self.is_trusted_local()
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     pub mode: Mode,
     pub network: Network,
     pub browser_allowlist: Vec<String>,
+    /// Workspace file-access policy. Omitted or `trusted_local` preserves
+    /// the behaviour of projects saved before this setting existed.
+    #[serde(default, skip_serializing_if = "WorkspaceMode::is_trusted_local")]
+    pub workspace: WorkspaceMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -611,6 +648,36 @@ impl Sandbox {
         Ok(reason)
     }
 
+    /// A run carrying a workspace policy is admitted only when the surface
+    /// can enforce it. It never falls back to unconfined execution.
+    fn workspace_admission(&self) -> Result<(), String> {
+        match self.settings.sandbox.workspace {
+            WorkspaceMode::TrustedLocal => Ok(()),
+            WorkspaceMode::Folder if self.mode() != Mode::Off => Ok(()),
+            WorkspaceMode::Folder => Err(
+                "folder workspace policy requires worker sandbox enforcement; sandbox.mode is off"
+                    .into(),
+            ),
+            WorkspaceMode::Managed => Err(
+                "managed workspace policy is not enforced on this controller yet; refusing an unconfined run".into(),
+            ),
+        }
+    }
+
+    /// The refusal for a worker command that would otherwise run unconfined
+    /// under a workspace policy. `None` preserves the legacy fallback.
+    fn workspace_unconfined_refusal(&self, reason: &str) -> Option<String> {
+        match self.settings.sandbox.workspace {
+            WorkspaceMode::TrustedLocal => None,
+            WorkspaceMode::Folder => Some(format!(
+                "folder workspace policy cannot run unconfined: {reason}"
+            )),
+            WorkspaceMode::Managed => Some(format!(
+                "managed workspace policy cannot run unconfined: {reason}"
+            )),
+        }
+    }
+
     fn unconfined_command<S: AsRef<OsStr>>(
         root: &Path,
         program: &str,
@@ -649,6 +716,7 @@ impl Sandbox {
         if self.environment.is_some() {
             return Err("Streaming subprocesses are not available in Docker environments.".into());
         }
+        self.workspace_admission()?;
         let (root, protected) = self.mount_paths(root)?;
         let reason = if self.mode() == Mode::Off {
             "project sandbox.mode is off".into()
@@ -673,6 +741,9 @@ impl Sandbox {
             }
             status.reason.unwrap_or_else(|| "bwrap unavailable".into())
         };
+        if let Some(refusal) = self.workspace_unconfined_refusal(&reason) {
+            return Err(refusal);
+        }
         let reason = self.fallback_reason(reason)?;
         let child = Self::unconfined_command(&root, program, args, "target")
             .envs(secrets.iter().copied())
@@ -733,6 +804,7 @@ impl Sandbox {
         if let Some(reason) = platform.remote_worker_refusal() {
             return Err(reason.into());
         }
+        self.workspace_admission()?;
         let (root, protected) = self.mount_paths(root)?;
         let cancellation =
             cancellation.or_else(|| self.resources.as_ref().and_then(|scope| scope.token()));
@@ -798,6 +870,9 @@ impl Sandbox {
             #[cfg(not(target_os = "linux"))]
             status.reason.unwrap_or_else(|| "bwrap unavailable".into())
         };
+        if let Some(refusal) = self.workspace_unconfined_refusal(&reason) {
+            return Err(refusal);
+        }
         let reason = self.fallback_reason(reason)?;
         // An explicit opt-out cannot promise filesystem or network isolation.
         // Do not pass ambient controller credentials even in this mode.
@@ -929,11 +1004,18 @@ impl Sandbox {
     ) -> Result<WorkerOutput, String> {
         use std::os::fd::AsRawFd;
 
+        self.workspace_admission()?;
         let (root, protected) = self.mount_paths(root)?;
         let (bwrap, status) = detect();
         let fds: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
         if self.mode() == Mode::Off || !status.available {
             return Err("terminal state requires a confined worker".into());
+        }
+        if self.settings.sandbox.workspace.requires_enforcement() && workstation.is_some() {
+            // Folder forbids extra host mounts; the workstation home and
+            // overlay are such a mount. Callers skip the workstation under a
+            // policy, so a workstation here is a programming error to refuse.
+            return Err("folder workspace policy does not mount the workstation home".into());
         }
         self.command(
             &bwrap,
@@ -1588,4 +1670,108 @@ fn signal_command(child: &Child, force: bool) {
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = (child, force);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, Policy, Sandbox, WorkspaceMode};
+
+    fn sandbox_with(workspace: WorkspaceMode, mode: Mode) -> Sandbox {
+        let mut sandbox = Sandbox::default();
+        sandbox.settings.sandbox.workspace = workspace;
+        sandbox.settings.sandbox.mode = mode;
+        sandbox
+    }
+
+    #[test]
+    fn settings_saved_before_the_workspace_setting_load_as_trusted_local() {
+        // A project row saved before the workspace policy existed has no
+        // workspace key. It must keep the legacy behaviour, not fail.
+        let legacy: Policy = serde_json::from_str(
+            r#"{"mode":"required","network":"host","browser_allowlist":["localhost:8888"]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.workspace, WorkspaceMode::TrustedLocal);
+        let empty: Policy = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.workspace, WorkspaceMode::TrustedLocal);
+        assert!(Policy::default().workspace.is_trusted_local());
+    }
+
+    #[test]
+    fn workspace_modes_parse_and_reject_unknown_values() {
+        assert_eq!(
+            serde_json::from_str::<WorkspaceMode>(r#""trusted_local""#).unwrap(),
+            WorkspaceMode::TrustedLocal
+        );
+        assert_eq!(
+            serde_json::from_str::<WorkspaceMode>(r#""folder""#).unwrap(),
+            WorkspaceMode::Folder
+        );
+        assert_eq!(
+            serde_json::from_str::<WorkspaceMode>(r#""managed""#).unwrap(),
+            WorkspaceMode::Managed
+        );
+        assert!(serde_json::from_str::<WorkspaceMode>(r#""unconfined""#).is_err());
+        assert!(WorkspaceMode::Folder.requires_enforcement());
+        assert!(WorkspaceMode::Managed.requires_enforcement());
+        assert!(!WorkspaceMode::TrustedLocal.requires_enforcement());
+    }
+
+    #[test]
+    fn trusted_local_is_not_serialized_into_stored_settings() {
+        let legacy = Policy::default();
+        let text = serde_json::to_string(&legacy).unwrap();
+        assert!(!text.contains("workspace"), "{text}");
+        let folder = Policy {
+            workspace: WorkspaceMode::Folder,
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&folder).unwrap();
+        assert!(text.contains(r#""workspace":"folder""#), "{text}");
+    }
+
+    #[test]
+    fn a_policy_run_is_refused_when_the_surface_cannot_enforce_it() {
+        // Trusted local never gates on the workspace policy.
+        assert!(sandbox_with(WorkspaceMode::TrustedLocal, Mode::Off)
+            .workspace_admission()
+            .is_ok());
+        assert!(sandbox_with(WorkspaceMode::TrustedLocal, Mode::BestEffort)
+            .workspace_admission()
+            .is_ok());
+        // Folder needs a confined worker: sandbox.mode off cannot enforce it.
+        let error = sandbox_with(WorkspaceMode::Folder, Mode::Off)
+            .workspace_admission()
+            .unwrap_err();
+        assert!(error.contains("folder workspace policy"), "{error}");
+        assert!(sandbox_with(WorkspaceMode::Folder, Mode::Required)
+            .workspace_admission()
+            .is_ok());
+        assert!(sandbox_with(WorkspaceMode::Folder, Mode::BestEffort)
+            .workspace_admission()
+            .is_ok());
+        // Managed is not enforced yet; every managed run is refused.
+        for mode in [Mode::Required, Mode::BestEffort, Mode::Off] {
+            let error = sandbox_with(WorkspaceMode::Managed, mode)
+                .workspace_admission()
+                .unwrap_err();
+            assert!(error.contains("managed workspace policy"), "{error}");
+        }
+    }
+
+    #[test]
+    fn only_policy_runs_refuse_the_unconfined_fallback() {
+        assert!(sandbox_with(WorkspaceMode::TrustedLocal, Mode::Off)
+            .workspace_unconfined_refusal("bwrap unavailable")
+            .is_none());
+        let error = sandbox_with(WorkspaceMode::Folder, Mode::BestEffort)
+            .workspace_unconfined_refusal("bwrap unavailable")
+            .unwrap();
+        assert!(error.contains("folder workspace policy"), "{error}");
+        assert!(error.contains("bwrap unavailable"), "{error}");
+        let error = sandbox_with(WorkspaceMode::Managed, Mode::BestEffort)
+            .workspace_unconfined_refusal("bwrap unavailable")
+            .unwrap();
+        assert!(error.contains("managed workspace policy"), "{error}");
+    }
 }

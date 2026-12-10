@@ -1068,6 +1068,12 @@ impl AgentLoop {
                     environment: None,
                     ..Default::default()
                 };
+                // A workspace policy forbids extra host mounts: the
+                // workstation home and overlay are such mounts, so they are
+                // never opened under Folder or Managed.
+                if sandbox.settings.sandbox.workspace.requires_enforcement() {
+                    return Ok(None);
+                }
                 let station_agent = ctx.services.profile.as_deref().map_or_else(
                     || std::borrow::Cow::Borrowed(agent_name.as_str()),
                     |p| p.workstation_agent(&agent_name),

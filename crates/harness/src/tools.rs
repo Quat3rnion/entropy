@@ -1384,7 +1384,12 @@ impl Builtin {
                 #[cfg(target_os = "linux")]
                 let run_overlay = run.and_then(|run| run.workstation);
                 #[cfg(target_os = "linux")]
-                let temporary_overlay = if run_overlay.is_none() && sandbox.confined() {
+                let temporary_overlay = if run_overlay.is_none()
+                    && sandbox.confined()
+                    // A workspace policy forbids extra host mounts, so the
+                    // shell runs without a workstation overlay under it.
+                    && !sandbox.settings.sandbox.workspace.requires_enforcement()
+                {
                     terminal_scope(ctx, run, sandbox)
                         .map(|(state, project, agent, _)| {
                             crate::workstation::Workstation::open(
@@ -2029,18 +2034,21 @@ impl Builtin {
                 ctx,
                 crate::provider_capabilities::Capability::Search,
                 run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
+                sandbox.settings.sandbox.workspace,
             ),
             Self::ProviderImageGenerate => call_provider_capability(
                 args,
                 ctx,
                 crate::provider_capabilities::Capability::ImageGenerate,
                 run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
+                sandbox.settings.sandbox.workspace,
             ),
             Self::ProviderImageEdit => call_provider_capability(
                 args,
                 ctx,
                 crate::provider_capabilities::Capability::ImageEdit,
                 run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
+                sandbox.settings.sandbox.workspace,
             ),
             Self::AgentsList => crate::state_tools::agents_list(state_controller(run)?, args, ctx),
             Self::AgentShow => crate::state_tools::agent_show(state_controller(run)?, args, ctx),
@@ -3267,6 +3275,7 @@ fn call_provider_capability(
     ctx: &ToolContext,
     capability: crate::provider_capabilities::Capability,
     meter: crate::provider_capabilities::Meter<'_>,
+    workspace: crate::sandbox::WorkspaceMode,
 ) -> Result<ToolResult, ToolError> {
     let Some(store) = ctx.services.providers else {
         return Err(ToolError::Workspace(
@@ -3292,7 +3301,14 @@ fn call_provider_capability(
         crate::provider_capabilities::Capability::ImageEdit => {
             let prompt = string_arg(args, "prompt")?;
             let image_path = string_arg(args, "image_path")?;
-            let data = std::fs::read(ctx.root.join(image_path.trim_start_matches('/')))
+            // A workspace policy confines every file tool to the selected
+            // root; the legacy path keeps its lenient join.
+            let source = if workspace.requires_enforcement() {
+                workspace_path(&ctx.root, &image_path)?
+            } else {
+                ctx.root.join(image_path.trim_start_matches('/'))
+            };
+            let data = std::fs::read(&source)
                 .map_err(|e| ToolError::Workspace(format!("read {image_path}: {e}")))?;
             use base64::Engine;
             let mime = match image_path.rsplit('.').next().unwrap_or("") {
