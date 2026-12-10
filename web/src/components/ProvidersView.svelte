@@ -10,6 +10,7 @@
   import ProviderSignIn from './ProviderSignIn.svelte';
   import ProviderConcurrency from './ProviderConcurrency.svelte';
   import ProviderStoredSecret from './ProviderStoredSecret.svelte';
+  import ProviderSettings from './ProviderSettings.svelte';
   import QueuedWork from './QueuedWork.svelte';
   import ProviderPicker from './ProviderPicker.svelte';
   import {hasCapabilities, discoveredModels, markersLost, markedKeys, capabilityPayload} from '../lib/capabilities.js';
@@ -213,6 +214,7 @@
               {:else if refreshes[p.id]?.lost}<p class="note bad" role="alert" data-caps-lost>The refresh dropped the capability markings ({refreshes[p.id].lost.join(', ')}) and putting them back failed: {refreshes[p.id].restoreErr}. Mark them again below.</p>{/if}
               {#if hasCapabilities(p)}<ProviderCapabilities provider={p} auth={a?.status ?? null} onsaved={load} />{/if}
               <ProviderConcurrency provider={p} {caps} {capsErr} {capsLoading} onreload={loadCaps} />
+              <ProviderSettings provider={p} onsaved={load} />
             </li>
           {/each}
         </ul>
