@@ -15,7 +15,7 @@
   // SH-13: macOS uses Command+K (App.svelte accepts Ctrl and Meta).
   const mac = typeof navigator !== 'undefined' && /mac/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? '');
   // Views that show NoProject, with its full Get started list, while no project is open.
-  const NO_PROJECT_VIEWS = new Set(['board', 'chat', 'queue', 'activity', 'recipes', 'hosts', 'files', 'git', 'gitlab', 'knowledge', 'conversations', 'workstations']);
+  const NO_PROJECT_VIEWS = new Set(['board', 'chat', 'queue', 'activity', 'recipes', 'hosts', 'files', 'git', 'gitlab', 'knowledge', 'plans', 'conversations', 'workstations']);
   const plist = $derived(projectRows());
   const current = $derived(ui.projects?.find(r => r.id === ui.project));
   let pq = $state(''), railEl = $state(), listEl = $state(), opened = false;

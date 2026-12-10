@@ -1932,3 +1932,10 @@ details.err-detail > code { display: block; margin-top: var(--s-1); font-size: v
 /* Narrow sheets start below the caption buttons, so their own close buttons stay reachable. */
 @media (max-width: 760px) { [data-desktop] .rail, [data-desktop] .drawer { top: var(--caption-h); } }
 @media (prefers-reduced-motion: reduce) { .caption .cap { transition: none; } }
+
+/* Ultra-plan mode (card t_91ba88ec, slice 3): the plan review surface. Plan artifact states on the
+   state pill; drafting keeps the neutral pill. Tokens only, same tones as the knowledge plan pills. */
+[data-plan='ready_for_review'] { background: var(--info-bg); border-color: var(--info-line); }
+[data-plan='revision_requested'] { background: var(--warn-bg); border-color: var(--warn-line); }
+[data-plan='rejected'] { background: var(--crit-bg); border-color: var(--crit-line); }
+[data-plans] { container-type: inline-size; container-name: plans; }

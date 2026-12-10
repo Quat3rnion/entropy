@@ -1,0 +1,325 @@
+<script>
+  // Ultra-plan mode (card t_91ba88ec), slice 3: the plan review surface. A plan artifact is a
+  // Markdown deliverable the planning agents draft for the operator. The list and the detail follow
+  // the Knowledge plans tab; the edit/approve/reject state machine follows CardPlan: every write
+  // carries the revision this panel last saw, a stale one surfaces the controller's 409 and the
+  // server copy is adopted instead of overwritten. Mutations are Operator-gated by the route hints.
+  import NoProject from './NoProject.svelte';
+  import InfoNote from './InfoNote.svelte';
+  import Markdown from './Markdown.svelte';
+  import RoleNeed from './RoleNeed.svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import {onMount, tick} from 'svelte';
+  import {ui, need, submit} from '../lib/store.svelte.js';
+  import {api, post, enc} from '../lib/api.js';
+  import {redactText, shortId, relTime, clock} from '../lib/format.js';
+  import {
+    stateLabel, actionLabel, outcomeLabel, canDraft, canEdit, canDecide, lockReason,
+    createProblem, decisionProblem, ceilingPayload, spendText, ceilingText, isConflict
+  } from '../lib/planReview.js';
+
+  let plans = $state(null); // null: not loaded yet; array: the controller's list, full artifacts included
+  let plansError = $state('');
+  let selPlan = $state(''); // chosen only from the loaded rows; there is no ID entry anywhere
+  let showNew = $state(false);
+  let nTitle = $state(''), nPrompt = $state(''), nCeiling = $state('');
+  let editing = $state(false), draftMd = $state(''), editRevision = $state('');
+  let rationale = $state('');
+  let draftBusy = $state(false); // a draft request is running in this tab
+  let error = $state('');
+  let heading = $state();
+  let loadSeq = 0;
+  // The reviewer the controller will record: the signed-in principal, or "operator" while sign-in is off.
+  const reviewer = $derived(ui.auth.required ? ui.auth.principal?.name ?? '' : 'operator');
+  const P = () => enc(ui.project);
+
+  async function load() {
+    const project = ui.project;
+    if (!project) { plans = null; plansError = ''; return; }
+    const seq = ++loadSeq;
+    try {
+      const list = await api(`/projects/${P()}/plans`);
+      if (seq !== loadSeq || project !== ui.project) return;
+      plans = Array.isArray(list) ? list : [];
+      plansError = '';
+    } catch (e) {
+      if (seq !== loadSeq || project !== ui.project) return;
+      plans = null;
+      plansError = e.message;
+    }
+  }
+  $effect(() => { ui.project; selPlan = ''; editing = false; rationale = ''; error = ''; plans = null; plansError = ''; load(); });
+  onMount(() => { const t = setInterval(() => { if (!document.hidden && !ui.busy) load(); }, 5000); return () => clearInterval(t); });
+
+  const plan = $derived((plans ?? []).find(p => p.id === selPlan) ?? null);
+  const newProblem = $derived(createProblem(nTitle, nPrompt, nCeiling));
+  const createNeed = $derived(need('POST', `/projects/${P()}/plans`));
+  const draftNeed = $derived(plan ? need('POST', `/plans/${enc(plan.id)}/draft`) : '');
+  const editNeed = $derived(plan ? need('POST', `/plans/${enc(plan.id)}/edit`) : '');
+  const reviewNeed = $derived(plan ? need('POST', `/plans/${enc(plan.id)}/review`) : '');
+  const approveProblem = $derived(plan ? decisionProblem('approve', rationale) : '');
+  const rejectProblem = $derived(plan ? decisionProblem('reject', rationale) : '');
+  const reviseProblem = $derived(plan ? decisionProblem('request_revision', rationale) : '');
+
+  // Replace one plan in the loaded list with the controller's answer (or add one the list never
+  // held, like a plan this tab just created). The list is only as fresh as the last read or write.
+  function adopt(updated) {
+    if (!updated?.id || !plans) return;
+    const i = plans.findIndex(p => p.id === updated.id);
+    plans = i >= 0 ? plans.map(p => (p.id === updated.id ? updated : p)) : [...plans, updated];
+  }
+  async function focusHeading() { await tick(); heading?.focus(); }
+  // A write lost the revision race: read the controller's copy, show it, and say why.
+  async function loseRace(id, message, cause) {
+    const fresh = await api(`/plans/${enc(id)}`).catch(() => null);
+    if (fresh) adopt(fresh);
+    editing = false;
+    throw new Error(message, {cause});
+  }
+
+  async function createAndDraft() {
+    if (createNeed || newProblem || ui.busy) return;
+    const title = nTitle.trim();
+    let created = null;
+    const ok = await submit(async () => {
+      created = await post(`/projects/${P()}/plans`, {title, source_prompt: nPrompt.trim(), cost_ceiling_usd: ceilingPayload(nCeiling)}, 30000);
+      adopt(created);
+      selPlan = created.id;
+      showNew = false;
+      nTitle = ''; nPrompt = ''; nCeiling = '';
+      error = '';
+      draftBusy = true;
+      try {
+        const drafted = await post(`/plans/${enc(created.id)}/draft`, {}, 600000);
+        adopt(drafted);
+        await focusHeading();
+        return drafted;
+      } catch (e) {
+        // The plan exists and stays in Drafting with the failed run recorded as provenance.
+        await load();
+        throw new Error(`Plan "${created.title}" was created, but the draft did not complete: ${e.message} It stays in Drafting with the failed run recorded.`, {cause: e});
+      } finally {
+        draftBusy = false;
+      }
+    }, 'Plan created and drafted. It is ready for review.', title);
+    if (ok) error = '';
+    else { error = ui.failure; await load(); await focusHeading().catch(() => {}); }
+  }
+
+  async function runDraft(id) {
+    const current = (plans ?? []).find(p => p.id === id);
+    if (!current || draftBusy || ui.busy || draftNeed || !canDraft(current.state)) return;
+    draftBusy = true; error = '';
+    const ok = await submit(async () => {
+      const drafted = await post(`/plans/${enc(id)}/draft`, {}, 600000);
+      adopt(drafted);
+      await focusHeading();
+      return drafted;
+    }, 'Draft complete. The plan is ready for review.', current.title);
+    draftBusy = false;
+    if (ok) error = '';
+    else { error = ui.failure; await load(); } // the failed run is recorded; show the honest state
+  }
+
+  function startEdit() {
+    if (!plan || !canEdit(plan.state)) return;
+    draftMd = plan.markdown;
+    editRevision = plan.revision; // the revision this panel last saw; a save carries it
+    editing = true; error = '';
+  }
+
+  async function saveEdit() {
+    const current = plan;
+    if (!current || !editing || ui.busy || editNeed) return;
+    const ok = await submit(async () => {
+      try {
+        const updated = await post(`/plans/${enc(current.id)}/edit`, {markdown: draftMd, revision: editRevision}, 30000);
+        adopt(updated);
+        editing = false;
+        error = '';
+        await focusHeading();
+        return updated;
+      } catch (e) {
+        if (isConflict(e)) await loseRace(current.id, 'The plan changed while you edited it. Your edit was not saved; the server copy is shown.', e);
+        throw e;
+      }
+    }, 'Plan saved.', current.title);
+    if (!ok) { error = ui.failure; await load(); }
+  }
+
+  async function decide(action) {
+    const current = plan;
+    if (!current || ui.busy || reviewNeed || !canDecide(current.state)) return;
+    const comment = rationale.trim();
+    const ok = await submit(async () => {
+      try {
+        const updated = await post(`/plans/${enc(current.id)}/review`, {action, revision: current.revision, comment}, 30000);
+        adopt(updated);
+        rationale = '';
+        error = '';
+        await focusHeading();
+        return updated;
+      } catch (e) {
+        if (isConflict(e)) await loseRace(current.id, 'The plan changed since you opened it. Your decision was not recorded; the server copy is shown.', e);
+        throw e;
+      }
+    }, action === 'approve' ? 'Plan approved.' : action === 'reject' ? 'Plan rejected.' : 'Revision requested.', current.title);
+    if (!ok) { error = ui.failure; await load(); }
+  }
+</script>
+
+{#if !ui.project}
+  <NoProject text="Plan artifacts are drafted and reviewed per project." />
+{:else}
+  <div class="stack" data-plans>
+    <div class="view-head"><h2 style="font-size:var(--fs-lg)">Plans</h2>
+      <InfoNote topic="plan artifacts">Markdown deliverables the planning agents draft for this project. The operator reads, edits and decides; the controller never lets an agent approve its own plan. Plans with todos and checklists live in the Knowledge view.</InfoNote>
+    </div>
+    <div class="grid-2 wide-r">
+      <section class="panel" aria-labelledby="pl-h" data-plan-list>
+        <header><h2 id="pl-h">Plan artifacts {#if plans}<span class="count">{plans.length}</span>{/if}</h2>
+          <button class="btn small" onclick={() => (showNew = !showNew)} aria-expanded={showNew}>New plan</button></header>
+        {#if showNew}
+          <form class="body form" style="border-bottom:1px solid var(--line-soft)" data-plan-new onsubmit={e => { e.preventDefault(); createAndDraft(); }}>
+            <p class="hint">Creating a plan starts a draft: one planner agent turns the source prompt into the deliverable. The plan waits for your review afterwards.</p>
+            <label class="field"><span>Title</span><input required bind:value={nTitle} disabled={ui.busy}></label>
+            <label class="field"><span>Source prompt</span><textarea rows="4" required bind:value={nPrompt} disabled={ui.busy}></textarea></label>
+            <label class="field"><span>Cost ceiling in USD (optional, per draft run)</span><input type="number" min="0" step="any" bind:value={nCeiling} disabled={ui.busy}></label>
+            {#if newProblem}<p class="hint bad-t" data-problem>{newProblem}</p>{/if}
+            <div class="cluster"><button class="btn primary" disabled={ui.busy || !!createNeed || !!newProblem}>Create and draft</button>
+              <button class="btn" type="button" disabled={ui.busy} onclick={() => (showNew = false)}>Cancel</button></div>
+            <RoleNeed need={createNeed} what="creating a plan" />
+          </form>
+        {/if}
+        <div class="body flush">
+          {#if plansError}<p class="note bad" role="alert" data-plans-error>Plans: {plansError}</p>
+          {:else if plans === null}<p class="hint" style="padding:var(--s-4)">Loading plans...</p>
+          {:else if !plans.length}<div class="empty" data-plans-empty><h3>No plans</h3><p>Nothing exists for this project yet. Create a plan to have the planning agents draft one.</p></div>{/if}
+          <ul class="rows">
+            {#each plans ?? [] as p (p.id)}
+              <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={() => { selPlan = p.id; editing = false; rationale = ''; error = ''; }}>
+                <span class="grow"><span class="title truncate block">{p.title}</span>
+                  <span class="sub">rev {shortId(p.revision)} | updated {relTime(p.updated_at)}</span></span>
+                <span class="pill" data-plan={p.state}>{stateLabel(p.state)}</span>
+              </button></li>
+            {/each}
+          </ul>
+        </div>
+      </section>
+
+      <div class="stack">
+        {#if error}<p class="note bad" role="alert" data-plan-error>{error}</p>{/if}
+        {#if !plan}
+          <section class="panel"><div class="empty left"><p>Select a plan to read it and act on its review.</p></div></section>
+        {:else}
+          <section class="panel" aria-labelledby="plan-title" data-plan-detail>
+            <header><h2 id="plan-title" tabindex="-1" bind:this={heading}>{plan.title}</h2>
+              <span class="pill" data-plan={plan.state}>{stateLabel(plan.state)}</span></header>
+            <div class="body">
+              <dl class="kv">
+                <dt>Current revision</dt><dd><code>{shortId(plan.revision)}</code> <span class="faint xs">{plan.revision}</span></dd>
+                <dt>Cost ceiling</dt><dd>{ceilingText(plan.cost_ceiling_usd)}</dd>
+                <dt>Spend</dt><dd>{spendText(plan.spend)}</dd>
+                <dt>Created</dt><dd><time datetime={plan.created_at} title={clock(plan.created_at)}>{relTime(plan.created_at)}</time></dd>
+                <dt>Updated</dt><dd><time datetime={plan.updated_at} title={clock(plan.updated_at)}>{relTime(plan.updated_at)}</time></dd>
+              </dl>
+
+              <details class="disclosure"><summary>Source prompt</summary>
+                <p class="pre-wrap wrap-any" style="padding:var(--s-2) 0">{redactText(plan.source_prompt)}</p>
+              </details>
+
+              {#if draftBusy}
+                <p class="note info" role="status" data-drafting>The planner agent is writing the deliverable. This runs on the controller and can take a few minutes.</p>
+              {/if}
+
+              {#if editing && canEdit(plan.state)}
+                <form class="form" aria-label="Edit plan markdown" data-plan-edit onsubmit={e => { e.preventDefault(); saveEdit(); }}>
+                  <label class="field"><span>Markdown</span><textarea rows="12" bind:value={draftMd} disabled={ui.busy}></textarea></label>
+                  <p class="hint">Saving checks revision <code>{shortId(editRevision)}</code>. A conflict means the plan changed since you opened it; the server copy is then shown.</p>
+                  <div class="cluster"><button class="btn primary" disabled={ui.busy || !!editNeed}>Save plan</button>
+                    <button class="btn" type="button" disabled={ui.busy} onclick={() => { editing = false; heading?.focus(); }}>Cancel edit</button></div>
+                  <RoleNeed need={editNeed} what="editing the plan" />
+                </form>
+              {:else if plan.markdown}
+                <Markdown text={plan.markdown} toggle label="Plan markdown" />
+                <div class="cluster">
+                  {#if canEdit(plan.state)}
+                    <button class="btn small" disabled={ui.busy || !!editNeed} onclick={startEdit}>Edit markdown</button>
+                  {:else}
+                    <button class="btn small" disabled aria-describedby="plan-lock">Edit markdown</button>
+                  {/if}
+                  {#if !canEdit(plan.state)}<span class="hint xs" id="plan-lock" data-plan-locked>{lockReason(plan.state)}</span>{/if}
+                  <RoleNeed need={editNeed} what="editing the plan" />
+                </div>
+              {:else if canDraft(plan.state)}
+                <p class="hint">No deliverable yet. A draft run produces the Markdown document; until then there is nothing to read or edit.</p>
+              {/if}
+
+              {#if canDraft(plan.state)}
+                <div class="cluster" style="margin-top:var(--s-2)">
+                  <button class="btn primary" disabled={ui.busy || draftBusy || !!draftNeed}
+                    onclick={() => runDraft(plan.id)}>{plan.state === 'drafting' ? 'Draft' : 'Draft again'}</button>
+                  {#if draftNeed}<RoleNeed need={draftNeed} what="drafting the plan" />{/if}
+                </div>
+                {#if plan.state !== 'drafting'}
+                  <p class="hint">Drafting again runs the planner on the source prompt; the recorded feedback below is not sent to it yet.</p>
+                {/if}
+              {/if}
+
+              <h3>Plan sections</h3>
+              {#each [['Research references', plan.sections?.research_refs], ['Stats', plan.sections?.stats], ['Acceptance criteria', plan.sections?.acceptance_criteria]] as [label, items]}
+                <div><h4>{label}</h4>
+                  {#if items?.length}<ul>{#each items as item}<li class="wrap-any">{redactText(item)}</li>{/each}</ul>
+                  {:else}<p class="hint">None recorded.</p>{/if}
+                </div>
+              {/each}
+
+              <h3>Steps</h3>
+              {#if plan.steps?.length}
+                <ol>{#each plan.steps as step (step.id)}
+                  <li><b>{step.title}</b>{#if step.description}<p class="pre-wrap wrap-any muted">{redactText(step.description)}</p>{/if}
+                    {#if step.deps?.length}<p class="sub">Depends on: {step.deps.join(', ')}</p>{/if}</li>
+                {/each}</ol>
+              {:else}<p class="hint">No steps recorded.</p>{/if}
+            </div>
+          </section>
+
+          <section class="panel" aria-labelledby="rv-h" data-plan-review>
+            <header><h2 id="rv-h">Review</h2></header>
+            <div class="body">
+              {#if canDecide(plan.state)}
+                <p class="hint">Your decision is recorded against revision <code>{shortId(plan.revision)}</code> as <b>{reviewer || 'operator'}</b>. Agents cannot decide their own plan.</p>
+                {#if !ui.auth.required}<p class="hint xs">Sign-in is off. The controller records operator, not a personal identity.</p>{/if}
+                <label class="field"><span>Reason (required to reject or request revision)</span>
+                  <textarea rows="3" bind:value={rationale} disabled={ui.busy || !!reviewNeed}></textarea></label>
+                {#if approveProblem}<p class="hint bad-t" data-problem>{approveProblem}</p>{/if}
+                <div class="cluster">
+                  <button class="btn primary" disabled={ui.busy || !!reviewNeed || !!approveProblem} onclick={() => decide('approve')}>Approve</button>
+                  <ConfirmButton small label="Reject" confirmLabel="Confirm rejection" disabled={ui.busy || !!reviewNeed || !!rejectProblem} onconfirm={() => decide('reject')} />
+                  <button class="btn" disabled={ui.busy || !!reviewNeed || !!reviseProblem} onclick={() => decide('request_revision')}>Request revision</button>
+                  <RoleNeed need={reviewNeed} what="reviewing the plan" />
+                </div>
+              {/if}
+              {#if plan.review}
+                <h3>Recorded decision</h3>
+                <p><b>{actionLabel(plan.review.action)}</b> by {plan.review.reviewer} on <time datetime={plan.review.at} title={clock(plan.review.at)}>{relTime(plan.review.at)}</time></p>
+                {#if plan.review.rationale}<p class="pre-wrap wrap-any">{redactText(plan.review.rationale)}</p>{/if}
+                <p class="hint">Reviewed revision <code>{shortId(plan.review.revision)}</code>{#if plan.review.revision !== plan.revision}<b class="warn-t"> — the plan changed after this review</b>{/if}</p>
+              {:else if !canDecide(plan.state)}
+                <p class="hint">No review recorded.</p>
+              {/if}
+              <h3>Draft runs</h3>
+              {#if plan.provenance?.length}
+                <ul class="plain">{#each plan.provenance as run}
+                  <li><b>{outcomeLabel(run.outcome)}</b> <span class="muted">{relTime(run.at)}</span> — model {run.model}
+                    {#if run.error}<p class="pre-wrap wrap-any bad-t">{redactText(run.error)}</p>{/if}
+                    <span class="sub">run card {shortId(run.card)} | session {shortId(run.session)}</span></li>
+                {/each}</ul>
+              {:else}<p class="hint">No draft runs recorded.</p>{/if}
+            </div>
+          </section>
+        {/if}
+      </div>
+    </div>
+  </div>
+{/if}
