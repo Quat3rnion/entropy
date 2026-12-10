@@ -186,6 +186,7 @@ fn request_status_error(
     // An explicit "do not retry" on a 5xx is a hard stop: the request may
     // have run, so the outcome is never re-sent, even before the first
     // event. A plain 500 stays transient and a gateway timeout stays Unknown
+    // unless it states a Retry-After, which is carried into the delay below
     // (see classify_failure).
     if status >= 500 && should_retry == Some(false) {
         return ChatModelError::RetryRefused {
@@ -215,6 +216,19 @@ fn request_status_error(
             rejected_before_inference: kind == FailureKind::QuotaRejected,
         },
         FailureKind::Auth => ChatModelError::Auth(status),
+        // A gateway 5xx the client cannot prove did not run (502/504, or a
+        // 5xx timeout_error body) stays Unknown, but a stated Retry-After
+        // must not be lost with it: carry the delay into the Transient
+        // variant as the rate-limit path does, so a retry waits
+        // max(backoff, Retry-After) and a wait beyond the budget is refused
+        // instead of ignored or slept through.
+        FailureKind::Unknown if status >= 500 && retry_after.is_some() => {
+            ChatModelError::Transient {
+                message,
+                retry_after,
+                rejected_before_inference: false,
+            }
+        }
         FailureKind::Unknown => ChatModelError::Unknown,
         FailureKind::Policy => ChatModelError::Policy,
         FailureKind::QuotaRateLimited(provider_delay) => ChatModelError::Transient {
@@ -587,7 +601,19 @@ impl ModelOnlyTurn {
                 settle_unsent().map_err(|_| ModelOnlyRequestError::Accounting)?;
                 return Err(ModelOnlyRequestError::RetryDenied);
             }
-            match converse_with(&self.0, provider, secret, &messages, &[], &mut |_| {}) {
+            // Only a connector failure (NotSent) is ever re-sent on this
+            // path and every other outcome reports as Uncertain, so the
+            // provider-output signal has nothing to guard here.
+            let mut provider_output = false;
+            match converse_with(
+                &self.0,
+                provider,
+                secret,
+                &messages,
+                &[],
+                &mut |_| {},
+                &mut provider_output,
+            ) {
                 Ok(turn) => break turn,
                 Err(error @ ChatModelError::NotSent) => {
                     settle_unsent().map_err(|_| ModelOnlyRequestError::Accounting)?;
@@ -1012,9 +1038,12 @@ pub fn converse(
 }
 
 /// Retry a failed first attempt under the provider's retry policy, but only
-/// while nothing has reached the sink: a connection reset, a 5xx before the
-/// first event or a stream that ended before its first event has emitted
-/// nothing to the caller, so re-sending cannot duplicate it. A provider
+/// while nothing has reached the sink and the provider has produced no
+/// output: a connection reset, a 5xx before the first event or a stream that
+/// ended before its first event has emitted nothing to the caller, so
+/// re-sending cannot duplicate it. The OAuth redaction hold counts as
+/// provider output the deltas it keeps back: a stream that already produced
+/// output is never replayed even though the caller saw nothing. A provider
 /// Retry-After wins over the configured backoff; a response that forbids a
 /// retry is never re-sent. Once an event has been emitted the partial turn
 /// stands and the error is returned — a partial stream is never replayed. An
@@ -1032,16 +1061,33 @@ fn converse_with_provider_retry(
     let mut attempt = 0;
     loop {
         let mut emitted = false;
+        // Provider progress inside the OAuth hold never reaches `emitted`:
+        // redacted deltas are billable progress even when the caller saw
+        // nothing, so they block a replay just the same.
+        let mut provider_output = false;
         let result = {
             let mut counting = |event: ChatEvent| {
                 emitted = true;
                 sink(event);
             };
-            converse_with(io, provider, secret, messages, tools, &mut counting)
+            converse_with(
+                io,
+                provider,
+                secret,
+                messages,
+                tools,
+                &mut counting,
+                &mut provider_output,
+            )
         };
         match result {
             Ok(turn) => return Ok(turn),
-            Err(error) if attempt < max && !emitted && retryable_before_first_event(&error) => {
+            Err(error)
+                if attempt < max
+                    && !emitted
+                    && !provider_output
+                    && retryable_before_first_event(&error) =>
+            {
                 attempt += 1;
                 // A provider-requested Retry-After wins over the local
                 // backoff: never re-send before the requested wait, as the
@@ -1083,6 +1129,10 @@ fn retryable_before_first_event(error: &ChatModelError) -> bool {
     }
 }
 
+/// `provider_output` is set when the provider produces output that this
+/// function holds back instead of forwarding — the OAuth redaction hold — so
+/// the retry guard can tell an empty stream (safe to re-send) from a partial
+/// one (never replayed, even though the caller saw nothing).
 fn converse_with(
     io: &RequestIo<'_>,
     provider: &ProviderConfig,
@@ -1090,6 +1140,7 @@ fn converse_with(
     messages: &[ModelMessage],
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
+    provider_output: &mut bool,
 ) -> Result<Turn, ChatModelError> {
     if provider.auth.oauth_preset().is_some() && provider.model.trim().is_empty() {
         return Err(ChatModelError::MissingModel);
@@ -1122,8 +1173,12 @@ fn converse_with(
     };
     // Hold OAuth response deltas until we can redact across chunk boundaries.
     // Do not let a credential echoed by a vendor into a tool argument reach
-    // the agent or its transcript either.
-    let mut turn = run(&mut |_| {}).map_err(|err| match err {
+    // the agent or its transcript either. The hold also records that the
+    // provider produced output: those deltas are billable progress even
+    // though they never reached the caller, so a stream that fails after the
+    // first delta must not be replayed.
+    let mut hold = |_: ChatEvent| *provider_output = true;
+    let mut turn = run(&mut hold).map_err(|err| match err {
         ChatModelError::Decode(_) => ChatModelError::Decode("Invalid provider response.".into()),
         other => other,
     })?;
@@ -2520,6 +2575,11 @@ impl ModelAdapter for ProviderAdapter {
             };
             let started = Instant::now();
             io.partial_usage.take();
+            // The retry arms below (transient_delay) only re-send a NotSent
+            // connector failure or a Transient HTTP error, both decided
+            // before any provider output exists, so the provider-output
+            // signal has nothing to guard here.
+            let mut provider_output = false;
             match converse_with(
                 &io,
                 &active.provider,
@@ -2527,6 +2587,7 @@ impl ModelAdapter for ProviderAdapter {
                 messages,
                 &self.tools,
                 &mut sink,
+                &mut provider_output,
             ) {
                 Ok(turn) => {
                     record(

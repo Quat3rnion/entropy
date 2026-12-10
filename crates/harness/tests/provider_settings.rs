@@ -1151,3 +1151,240 @@ fn a_streaming_retry_respects_retry_after() {
     );
     assert_eq!(served.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn an_oauth_stream_that_emitted_a_delta_is_never_resent() {
+    use harness::agent::ModelMessage;
+    use harness::chat_tools::converse;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // A Codex OAuth stream sends one text delta and then dies before the
+    // completion marker. The OAuth hold keeps the delta back for redaction,
+    // so the caller's sink never sees it — but the provider already produced
+    // billable output, so the turn must fail once, not be replayed.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            sink.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let sse = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+            );
+            let _ = stream.write_all(sse.as_bytes());
+            let _ = stream.flush();
+            drop(stream); // close mid-stream, before response.completed
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.auth = AuthSource::OAuth {
+        preset: "codex".to_string(),
+        context: None,
+    };
+    provider.max_retries = Some(1);
+    provider.retry_base_delay_ms = Some(5);
+    let messages = [ModelMessage::User("ping".into())];
+    let mut events = Vec::new();
+    let turn = converse(
+        &provider,
+        Some("fake-oauth-token"),
+        &messages,
+        &[],
+        &mut |event| events.push(event),
+    );
+    assert!(
+        turn.is_err(),
+        "a partial OAuth stream must fail, not be replayed"
+    );
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        1,
+        "provider output was received before the disconnect, so the turn must not be re-sent"
+    );
+    assert!(
+        events.is_empty(),
+        "the held delta was never forwarded, so the caller saw nothing: {events:?}"
+    );
+}
+
+#[test]
+fn an_empty_oauth_stream_is_still_retried() {
+    use harness::agent::ModelMessage;
+    use harness::chat_tools::converse;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // The first two connections answer 200 + event-stream headers and close
+    // before a single event: the OAuth hold received nothing, so the retry is
+    // still allowed and the third attempt may complete.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let attempt = sink.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            if attempt < 2 {
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                                Connection: close\r\n\r\n";
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.flush();
+                drop(stream); // close before the first event
+                continue;
+            }
+            let sse = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"pong\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"pong\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let _ = stream.write_all(sse.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.auth = AuthSource::OAuth {
+        preset: "codex".to_string(),
+        context: None,
+    };
+    provider.max_retries = Some(2);
+    provider.retry_base_delay_ms = Some(5);
+    let messages = [ModelMessage::User("ping".into())];
+    let mut events = Vec::new();
+    let turn = converse(
+        &provider,
+        Some("fake-oauth-token"),
+        &messages,
+        &[],
+        &mut |event| events.push(event),
+    );
+    assert!(
+        turn.is_ok(),
+        "an OAuth stream that closed before its first event must be retried: {turn:?}"
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 3);
+    assert!(
+        !events.is_empty(),
+        "the completed answer must reach the sink"
+    );
+}
+
+#[test]
+fn a_gateway_5xx_retry_after_beyond_the_budget_is_refused() {
+    use harness::agent::ModelMessage;
+    use harness::chat_tools::converse;
+    use tiny_http::Header;
+
+    // A 504 that states Retry-After: 121 must not be re-sent: the requested
+    // wait exceeds MAX_RETRY_AFTER (120 s), so the existing budget semantics
+    // refuse the retry — and with a 0 ms base delay an immediate resend is
+    // exactly what must not happen.
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    std::thread::spawn(move || {
+        while let Ok(mut request) = server.recv() {
+            sink.fetch_add(1, Ordering::SeqCst);
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let _ = request.respond(
+                Response::from_string(r#"{"error":{"message":"gateway timeout"}}"#)
+                    .with_status_code(StatusCode(504))
+                    .with_header(Header::from_bytes("Retry-After", "121").unwrap()),
+            );
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.max_retries = Some(1);
+    provider.retry_base_delay_ms = Some(0);
+    let messages = [ModelMessage::User("ping".into())];
+    let turn = converse(&provider, None, &messages, &[], &mut |_| {});
+    assert!(
+        turn.is_err(),
+        "a refused wait must surface the failure, not succeed silently"
+    );
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        1,
+        "a Retry-After beyond MAX_RETRY_AFTER must not be re-sent immediately"
+    );
+}
+
+#[test]
+fn a_streaming_retry_respects_a_gateway_retry_after() {
+    use harness::agent::ModelMessage;
+    use harness::chat_tools::converse;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    // A 504 with Retry-After: 2 and a 0 ms base delay: the retry must wait
+    // for the provider instead of resending immediately. The server only
+    // admits a new request once two seconds have passed since the first.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    let first = Arc::new(Mutex::new(None::<Instant>));
+    let seen = first.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            sink.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let admitted = {
+                let mut seen = seen.lock().unwrap();
+                match *seen {
+                    None => {
+                        *seen = Some(Instant::now());
+                        false
+                    }
+                    Some(start) => start.elapsed() >= Duration::from_secs(2),
+                }
+            };
+            let (status, body) = if admitted {
+                (
+                    "200 OK",
+                    format!("Content-Length: {}\r\n\r\n{COMPLETION}", COMPLETION.len()),
+                )
+            } else {
+                (
+                    "504 Gateway Timeout",
+                    format!(
+                        "Retry-After: 2\r\nContent-Length: {}\r\n\r\n{{\"error\":{{\"message\":\"gateway timeout\"}}}}",
+                        r#"{"error":{"message":"gateway timeout"}}"#.len()
+                    ),
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\n{body}"
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.max_retries = Some(1);
+    provider.retry_base_delay_ms = Some(0);
+    let messages = [ModelMessage::User("ping".into())];
+    let turn = converse(&provider, None, &messages, &[], &mut |_| {});
+    assert!(
+        turn.is_ok(),
+        "the retry must wait out the gateway Retry-After instead of resending immediately: {turn:?}"
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+}
