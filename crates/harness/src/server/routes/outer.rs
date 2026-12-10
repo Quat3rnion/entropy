@@ -545,6 +545,59 @@ group! {
 }
 
 group! {
+    Providers, |api, call, op| api.handle_providers(op, call),
+    // providers
+    GetProvidersPresets {
+        ("GET", "/api/providers/presets", Viewer),
+    }
+    GetProvidersPresetsOauth {
+        ("GET", "/api/providers/presets/oauth", Viewer),
+    }
+    GetProviders {
+        ("GET", "/api/providers", Viewer),
+    }
+    PostProviders {
+        ("POST", "/api/providers", Admin),
+    }
+    PutProvidersId {
+        ("PUT", "/api/providers/oauth", Operator),
+        ("PUT", "/api/providers/{id}", Admin),
+    }
+    DeleteProvidersId {
+        ("DELETE", "/api/providers/oauth", Operator),
+        ("DELETE", "/api/providers/{id}", Admin),
+    }
+    GetProvidersIdAuth {
+        ("GET", "/api/providers/oauth/auth", Operator),
+        ("GET", "/api/providers/{id}/auth", Viewer),
+    }
+    GetProvidersIdModels {
+        ("GET", "/api/providers/oauth/models", Operator),
+        ("GET", "/api/providers/{id}/models", Viewer),
+    }
+    PostProvidersIdModelsRefresh {
+        ("POST", "/api/providers/oauth/models/refresh", Operator),
+        ("POST", "/api/providers/{id}/models/refresh", Admin),
+    }
+    PostProvidersIdTest {
+        ("POST", "/api/providers/oauth/test", Operator),
+        ("POST", "/api/providers/{id}/test", Admin),
+    }
+    GetProvidersIdSecret {
+        ("GET", "/api/providers/{id}/secret", Viewer, NoBody, "200", "LegacySecretStatus"),
+    }
+    PutProvidersIdSecret {
+        ("PUT", "/api/providers/{id}/secret", Admin, Json("LegacySecretSave"), "200", "LegacySecretStatus"; max_body_bytes [crate::legacy_secrets::MAX_LEGACY_SECRET_BODY_BYTES]),
+    }
+    PostProvidersIdSecretRotate {
+        ("POST", "/api/providers/{id}/secret/rotate", Admin, Json("LegacySecretSave"), "200", "LegacySecretStatus"; max_body_bytes [crate::legacy_secrets::MAX_LEGACY_SECRET_BODY_BYTES]),
+    }
+    DeleteProvidersIdSecret {
+        ("DELETE", "/api/providers/{id}/secret", Admin, NoBody, "200", "LegacySecretStatus"),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),
