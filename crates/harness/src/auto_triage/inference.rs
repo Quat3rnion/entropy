@@ -108,7 +108,7 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
     if !matches!(provider.auth, AuthSource::None) && secret.is_none() {
         return Err(Unavailable(credential_error));
     }
-    let request = ModelOnlyTurn::new(restricted)
+    let request = ModelOnlyTurn::new(restricted, &provider)
         .map_err(|_| Unavailable("The triage model connection could not be prepared."))?;
     let redact = |text: &str| {
         let mut text = TraceStore::redact(text);
@@ -521,7 +521,7 @@ mod tests {
         std::thread::scope(|scope| {
             let run = scope.spawn(|| {
                 let claim = c.board.claim_auto_triage(&card).unwrap().unwrap();
-                ModelOnlyTurn::new(true).unwrap().run(
+                ModelOnlyTurn::new(true, &provider).unwrap().run(
                     &provider,
                     None,
                     SYSTEM,

@@ -133,7 +133,7 @@ impl PreparedReview {
         let instructions = guidance(agent, input)?;
         let creds = Credentials::load(c, &admission.project_id, &provider)?;
         check_payload(admission, input, &instructions, &creds)?;
-        let request = ModelOnlyTurn::new(pin.offline || pin.local_only)
+        let request = ModelOnlyTurn::new(pin.offline || pin.local_only, &provider)
             .map_err(|_| Unavailable("The reviewer model connection could not be prepared."))?;
         Ok(Self {
             admission: admission.clone(),

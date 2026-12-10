@@ -39,13 +39,23 @@ impl Api {
                     Some("gemini") => ProviderProtocol::Gemini,
                     _ => ProviderProtocol::OpenAI,
                 };
-                match self.controller.providers.create_with_protocol(
+                // The same six request settings a PUT carries. A value of the
+                // wrong type is refused here, and an invalid one is refused by
+                // the store before the record is written; the create-time
+                // discovery probe then runs with the settings applied.
+                let settings: crate::provider_config::ProviderRequestSettings =
+                    match serde_json::from_value(payload.clone()) {
+                        Ok(settings) => settings,
+                        Err(err) => return bad(&err.to_string()),
+                    };
+                match self.controller.providers.create_with_request_settings(
                     payload["name"].as_str().unwrap_or(""),
                     kind,
                     payload["model"].as_str().unwrap_or(""),
                     payload["endpoint"].as_str(),
                     auth,
                     protocol,
+                    settings,
                 ) {
                     Ok(provider) => {
                         let _ = self.controller.refresh_provider_models(&provider.id);

@@ -337,7 +337,7 @@ fn request_timeout_is_enforced_against_a_slow_endpoint() {
 
 #[test]
 fn tls_verification_is_skipped_only_for_a_configured_local_endpoint() {
-    let base = self_signed_completion_server();
+    let (base, accepted) = self_signed_completion_server();
     // A local provider that opts in reaches the self-signed server.
     let mut skip = honour_provider(&base);
     skip.tls_skip_verify = true;
@@ -348,14 +348,23 @@ fn tls_verification_is_skipped_only_for_a_configured_local_endpoint() {
     );
 
     // A local provider that does not opt in is refused by the self-signed cert.
+    // The server must still be listening (it serves every connection), so the
+    // only way this fails is the certificate check, not a dead port: prove the
+    // attempt reached the server before asserting the refusal.
+    let before = accepted.load(Ordering::SeqCst);
     let verify = honour_provider(&base);
     let refused = chat_model::complete(&verify, None, "system", &[ping()]);
     assert!(
         refused.is_err(),
         "local provider without TLS skip must reject the self-signed cert"
     );
+    assert!(
+        accepted.load(Ordering::SeqCst) > before,
+        "the refusal must reach the server and be a cert rejection, not a connection refusal"
+    );
 
     // A hosted provider always verifies, even with the opt-in set.
+    let before = accepted.load(Ordering::SeqCst);
     let mut hosted = honour_provider(&base);
     hosted.kind = ProviderKind::Hosted;
     hosted.tls_skip_verify = true;
@@ -364,22 +373,33 @@ fn tls_verification_is_skipped_only_for_a_configured_local_endpoint() {
         hosted_refused.is_err(),
         "a hosted provider must always verify TLS"
     );
+    assert!(
+        accepted.load(Ordering::SeqCst) > before,
+        "the hosted refusal must also reach the server, not fail on connection"
+    );
 }
 
 #[test]
 fn a_local_server_without_a_models_endpoint_can_be_fully_configured() {
     // Halogen shape: a local OpenAI-compatible LAN server with no /models
-    // endpoint and no auth. Discovery must not be required to configure it.
+    // endpoint and no auth. Discovery must not be required to configure it,
+    // and the real draft path must never call it.
     let server = Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr());
+    let models_seen = Arc::new(AtomicUsize::new(0));
+    let completions_seen = Arc::new(AtomicUsize::new(0));
+    let models = models_seen.clone();
+    let completions = completions_seen.clone();
     std::thread::spawn(move || {
         while let Ok(request) = server.recv() {
             if request.url() == "/v1/models" {
+                models.fetch_add(1, Ordering::SeqCst);
                 let _ = request.respond(
                     Response::from_string(r#"{"error":"no models here"}"#)
                         .with_status_code(StatusCode(404)),
                 );
             } else {
+                completions.fetch_add(1, Ordering::SeqCst);
                 let _ = request
                     .respond(Response::from_string(COMPLETION).with_status_code(StatusCode(200)));
             }
@@ -389,16 +409,16 @@ fn a_local_server_without_a_models_endpoint_can_be_fully_configured() {
         Controller::open_fixture(&Controller::scratch("provider-settings-halogen"), 1).unwrap(),
     );
     let api = Api::new(controller.clone());
-    // Create against the server itself: the automatic discovery probe hits the
-    // missing /models endpoint, fails, and must leave the record alone. The
-    // operator already knows the model they run, so the default model is given
-    // by hand; discovery is never required.
+    // Create against a closed port: the automatic discovery probe fails to
+    // connect and invents nothing, and this server never sees a discovery
+    // request. The operator already knows the model they run, so the default
+    // model is given by hand; discovery is never required.
     let (status, body) = api.handle(
         "POST",
         "/api/providers",
         &json!({
             "name": "halogen-lab", "kind": "local", "model": "halogen-v2-abliterated",
-            "endpoint": base, "protocol": "openai",
+            "endpoint": "http://127.0.0.1:9", "protocol": "openai",
             "auth": {"type": "none"}
         })
         .to_string(),
@@ -463,16 +483,49 @@ fn a_local_server_without_a_models_endpoint_can_be_fully_configured() {
         "{stored}"
     );
 
-    // Inference works with the manual configuration and without any discovery.
-    let provider = controller.providers.get(&id).unwrap().unwrap();
-    let completion = chat_model::complete(&provider, None, "system", &[ping()]);
-    assert!(completion.is_ok(), "{completion:?}");
+    // The real draft path: create a plan and draft it. This is the path a
+    // plan artifact uses (the provider-independent client the review flagged),
+    // not a direct complete(). It must complete on the manual configuration.
+    let project = controller.board.create_project("halogen lab").unwrap().id;
+    let (status, body) = api.handle(
+        "POST",
+        &format!("/api/projects/{project}/plans"),
+        &json!({
+            "title": "Rebuild the deck",
+            "source_prompt": "Write a plan to rebuild the deck.",
+            "cost_ceiling_usd": Value::Null
+        })
+        .to_string(),
+    );
+    assert_eq!(status, 201, "{body}");
+    let plan = parsed(&body)["id"].as_str().unwrap().to_string();
+    let (status, drafted) = api.handle(
+        "POST",
+        &format!("/api/plans/{plan}/draft"),
+        &Value::Null.to_string(),
+    );
+    assert_eq!(status, 200, "the draft must succeed: {drafted}");
+
+    // The draft reached the model and never touched model discovery.
+    assert!(
+        completions_seen.load(Ordering::SeqCst) >= 1,
+        "the draft must have sent the plan to the model"
+    );
+    assert_eq!(
+        models_seen.load(Ordering::SeqCst),
+        0,
+        "a configured local server without /models must trigger zero discovery requests"
+    );
 }
 
-/// Serve one self-signed HTTPS completion on a loopback port and return its
-/// base URL. The certificate is only valid for `localhost`/`127.0.0.1` and is
-/// not in any trust store, so a client that verifies certificates fails.
-fn self_signed_completion_server() -> String {
+/// Serve self-signed HTTPS on a loopback port and return its base URL plus
+/// the number of connections the server has accepted. The certificate is only
+/// valid for `localhost`/`127.0.0.1` and is not in any trust store, so a
+/// client that verifies certificates fails at the handshake. Every connection
+/// is served, so a test can prove a client reached the TLS layer instead of
+/// passing on a connection refusal: `/v1/models` answers 404 (the Halogen
+/// shape), anything else answers a completion.
+fn self_signed_completion_server() -> (String, Arc<AtomicUsize>) {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -525,41 +578,418 @@ fn self_signed_completion_server() -> String {
         .unwrap(),
     );
 
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut tls = ServerConnection::new(config).unwrap();
-        tls.complete_io(&mut stream).ok();
-        let mut conn = StreamOwned::new(tls, stream);
-        // Read until the request headers end; the body is not needed to answer.
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 2048];
-        loop {
-            match conn.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            counter.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut tls = ServerConnection::new(config.clone()).unwrap();
+            tls.complete_io(&mut stream).ok();
+            let mut conn = StreamOwned::new(tls, stream);
+            // Read the request headers, then the body the client declared, so a
+            // large draft request never writes into a socket we closed.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            let mut header_end = None;
+            loop {
+                match conn.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            let head = String::from_utf8_lossy(&buf[..end.saturating_sub(4)]);
+                            let mut path = String::new();
+                            let mut expected = 0usize;
+                            for (i, line) in head.lines().enumerate() {
+                                if i == 0 {
+                                    path = line.split(' ').nth(1).unwrap_or("").to_string();
+                                } else if let Some((name, value)) = line.split_once(':') {
+                                    if name.eq_ignore_ascii_case("content-length") {
+                                        expected = value.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            let _ = path;
+                            if buf.len() - end >= expected {
+                                break;
+                            }
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
+            }
+            let head = String::from_utf8_lossy(&buf);
+            let path = head.lines().next().and_then(|l| l.split(' ').nth(1));
+            let (code, body) = match path {
+                Some(path) if path.starts_with("/v1/models") => {
+                    (404, r#"{"error":"no models here"}"#.to_string())
+                }
+                _ => (200, COMPLETION.to_string()),
+            };
+            let response = format!(
+                "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = conn.write_all(response.as_bytes());
+            let _ = conn.flush();
+        }
+    });
+    (format!("https://127.0.0.1:{port}"), accepted)
+}
+
+// ---- The provider's client settings must be honoured on every path ----
+
+/// Create a local provider through the API against a dead port (the create-time
+/// probe fails and invents nothing) and return its id. The caller then PUTs the
+/// real endpoint and the settings under test.
+fn create_local_offline(api: &Api, name: &str) -> String {
+    let (status, body) = api.handle(
+        "POST",
+        "/api/providers",
+        &json!({
+            "name": name, "kind": "local", "model": "halogen-v2-abliterated",
+            "endpoint": "http://127.0.0.1:9", "protocol": "openai",
+            "auth": {"type": "none"}
+        })
+        .to_string(),
+    );
+    assert_eq!(status, 201, "{body}");
+    parsed(&body)["id"].as_str().unwrap().to_string()
+}
+
+/// Point a created provider at `endpoint` with a partial settings body.
+fn put_settings(api: &Api, id: &str, endpoint: &str, settings: Value) {
+    let mut body = json!({
+        "id": id, "name": "halogen", "kind": "local",
+        "model": "halogen-v2-abliterated", "endpoint": endpoint,
+        "protocol": "openai", "auth": {"type": "none"}, "enabled": true
+    });
+    if let Value::Object(map) = settings {
+        for (key, value) in map {
+            body[key] = value;
+        }
+    }
+    let (status, resp) = api.handle("PUT", &format!("/api/providers/{id}"), &body.to_string());
+    assert_eq!(status, 200, "{resp}");
+}
+
+/// Create a project with a plan in the drafting state and return the plan id.
+fn create_drafting_plan(controller: &Controller, api: &Api) -> String {
+    let project = controller
+        .board
+        .create_project("provider settings")
+        .unwrap()
+        .id;
+    let (status, body) = api.handle(
+        "POST",
+        &format!("/api/projects/{project}/plans"),
+        &json!({
+            "title": "Rebuild the deck",
+            "source_prompt": "Write a plan to rebuild the deck.",
+            "cost_ceiling_usd": Value::Null
+        })
+        .to_string(),
+    );
+    assert_eq!(status, 201, "{body}");
+    parsed(&body)["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_plan_draft_honours_tls_skip_verify_on_a_self_signed_provider() {
+    let (base, accepted) = self_signed_completion_server();
+    let controller = Arc::new(
+        Controller::open_fixture(&Controller::scratch("provider-settings-draft-tls"), 1).unwrap(),
+    );
+    let api = Api::new(controller.clone());
+    let id = create_local_offline(&api, "halogen-tls");
+    put_settings(&api, &id, &base, json!({"tls_skip_verify": true}));
+    let plan = create_drafting_plan(&controller, &api);
+    let before = accepted.load(Ordering::SeqCst);
+    let (status, drafted) = api.handle(
+        "POST",
+        &format!("/api/plans/{plan}/draft"),
+        &Value::Null.to_string(),
+    );
+    assert!(
+        accepted.load(Ordering::SeqCst) > before,
+        "the draft must reach the self-signed server, not fail on connection"
+    );
+    assert_eq!(
+        status, 200,
+        "the draft must honour tls_skip_verify on a self-signed local provider: {drafted}"
+    );
+}
+
+#[test]
+fn a_plan_draft_honours_request_timeout_secs() {
+    // A slow endpoint: a completion waits three seconds before replying.
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    std::thread::spawn(move || {
+        while let Ok(request) = server.recv() {
+            if request.url() == "/v1/models" {
+                let _ =
+                    request.respond(Response::from_string("{}").with_status_code(StatusCode(404)));
+            } else {
+                std::thread::sleep(Duration::from_secs(3));
+                let _ = request
+                    .respond(Response::from_string(COMPLETION).with_status_code(StatusCode(200)));
             }
         }
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            COMPLETION.len(),
-            COMPLETION
-        );
-        let _ = conn.write_all(response.as_bytes());
-        let _ = conn.flush();
     });
-    format!("https://127.0.0.1:{port}")
+    let controller = Arc::new(
+        Controller::open_fixture(&Controller::scratch("provider-settings-draft-timeout"), 1)
+            .unwrap(),
+    );
+    let api = Api::new(controller.clone());
+    let id = create_local_offline(&api, "halogen-slow");
+    put_settings(&api, &id, &base, json!({"request_timeout_secs": 1}));
+    let plan = create_drafting_plan(&controller, &api);
+    let started = std::time::Instant::now();
+    let (status, drafted) = api.handle(
+        "POST",
+        &format!("/api/plans/{plan}/draft"),
+        &Value::Null.to_string(),
+    );
+    let elapsed = started.elapsed();
+    assert_ne!(
+        status, 200,
+        "a 1s request_timeout_secs must stop the draft: {drafted}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the draft must not wait out the 3s slow reply: {elapsed:?}"
+    );
+}
+
+#[test]
+fn create_path_validates_request_settings_like_put() {
+    let controller = Arc::new(
+        Controller::open_fixture(&Controller::scratch("provider-settings-create-invalid"), 1)
+            .unwrap(),
+    );
+    let api = Api::new(controller);
+    // A reserved header must be refused with 400 before anything is created.
+    let (status, body) = api.handle(
+        "POST",
+        "/api/providers",
+        &json!({
+            "name": "lan", "kind": "local", "model": "m",
+            "endpoint": "http://127.0.0.1:9", "protocol": "openai",
+            "auth": {"type": "none"},
+            "headers": {"Authorization": "Bearer x"}
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        status, 400,
+        "a reserved header must be refused at create: {body}"
+    );
+    // Bad timeouts and an unknown reasoning-effort level are refused the same way.
+    for bad in [
+        json!({"request_timeout_secs": 0}),
+        json!({"request_timeout_secs": 999999}),
+        json!({"reasoning_effort": {"m": "extreme"}}),
+    ] {
+        let mut payload = json!({
+            "name": "lan", "kind": "local", "model": "m",
+            "endpoint": "http://127.0.0.1:9", "protocol": "openai",
+            "auth": {"type": "none"}
+        });
+        if let Value::Object(map) = bad {
+            for (key, value) in map {
+                payload[key] = value;
+            }
+        }
+        let (status, body) = api.handle("POST", "/api/providers", &payload.to_string());
+        assert_eq!(
+            status, 400,
+            "invalid settings must be refused at create: {body}"
+        );
+    }
+}
+
+#[test]
+fn create_path_applies_request_settings_to_its_discovery_probe() {
+    // The create-time discovery probe must carry the operator's custom header.
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let saw_header = Arc::new(Mutex::new(false));
+    let flag = saw_header.clone();
+    std::thread::spawn(move || {
+        while let Ok(request) = server.recv() {
+            if request.url() == "/v1/models" {
+                let seen = request.headers().iter().any(|header| {
+                    header
+                        .field
+                        .to_string()
+                        .eq_ignore_ascii_case("x-discovery-probe")
+                        && header.value == "yes"
+                });
+                *flag.lock().unwrap() = seen;
+                let _ =
+                    request.respond(Response::from_string("{}").with_status_code(StatusCode(200)));
+            }
+        }
+    });
+    let controller = Arc::new(
+        Controller::open_fixture(&Controller::scratch("provider-settings-create-probe"), 1)
+            .unwrap(),
+    );
+    let api = Api::new(controller);
+    let (status, body) = api.handle(
+        "POST",
+        "/api/providers",
+        &json!({
+            "name": "lan", "kind": "local", "model": "m",
+            "endpoint": base, "protocol": "openai",
+            "auth": {"type": "none"},
+            "headers": {"X-Discovery-Probe": "yes"}
+        })
+        .to_string(),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert!(
+        *saw_header.lock().unwrap(),
+        "the create-time probe must carry the operator's header"
+    );
+}
+
+#[test]
+fn a_connection_reset_before_response_headers_is_retried() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    // A raw server that closes the first two connections without a reply and
+    // answers the third with a completion.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let attempt = sink.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            if attempt < 2 {
+                drop(stream); // close before any response header
+                continue;
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{COMPLETION}",
+                COMPLETION.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.max_retries = Some(2);
+    provider.retry_base_delay_ms = Some(5);
+    let completion = chat_model::complete(&provider, None, "system", &[ping()]);
+    assert!(
+        completion.is_ok(),
+        "a reset before response headers must be retried: {completion:?}"
+    );
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        3,
+        "two resets then one success"
+    );
+}
+
+#[test]
+fn a_reset_before_the_first_event_is_retried_but_a_partial_stream_is_not() {
+    use harness::agent::ModelMessage;
+    use harness::chat_tools::converse;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // Part A: the server closes the first two connections before any reply, so
+    // nothing has been emitted; converse must retry under max_retries and the
+    // third connection completes.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let attempt = sink.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            if attempt < 2 {
+                drop(stream);
+                continue;
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{COMPLETION}",
+                COMPLETION.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.max_retries = Some(2);
+    provider.retry_base_delay_ms = Some(5);
+    let messages = [ModelMessage::User("ping".into())];
+    let turn = converse(&provider, None, &messages, &[], &mut |_| {});
+    assert!(
+        turn.is_ok(),
+        "a reset before the first event must be retried: {turn:?}"
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 3);
+
+    // Part B: a stream that emits one event then dies has emitted something, so
+    // it must not be replayed: exactly one request and a failed turn.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            sink.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let sse =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                       data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+            let _ = stream.write_all(sse.as_bytes());
+            let _ = stream.flush();
+            drop(stream); // close mid-stream, before a completion marker
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.max_retries = Some(2);
+    provider.retry_base_delay_ms = Some(5);
+    let mut events = Vec::new();
+    let turn = converse(&provider, None, &messages, &[], &mut |event| {
+        events.push(event)
+    });
+    assert!(turn.is_err(), "a partial stream must fail, not be replayed");
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        1,
+        "the partial stream must not be replayed"
+    );
+    assert!(!events.is_empty(), "the emitted event must reach the sink");
 }

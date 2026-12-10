@@ -297,6 +297,33 @@ fn wait_for_retry(
     }
 }
 
+/// Build a provider HTTP client with the given connect timeout and default
+/// whole-request timeout. A provider's `request_timeout_secs` and local-endpoint
+/// TLS opt-in are applied on top; a provider that sets neither keeps the
+/// defaults, so it is unchanged until configured. Callers that need `no_proxy`
+/// apply it to the returned builder. This is the single place every inference
+/// path selects its client, so a configured provider is honoured everywhere.
+fn provider_client(
+    provider: Option<&ProviderConfig>,
+    connect: Duration,
+    default: Duration,
+) -> reqwest::ClientBuilder {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(connect)
+        .timeout(default)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+    if let Some(provider) = provider {
+        if let Some(secs) = provider.request_timeout_secs.filter(|secs| *secs > 0) {
+            builder = builder.timeout(Duration::from_secs(secs));
+        }
+        if provider.tls_skip_verify && provider.kind == ProviderKind::Local {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+    }
+    builder
+}
+
 /// A synchronous facade for the provider request and its body. Dropping the
 /// selected I/O future on Stop closes our stream without abandoning a thread.
 struct RequestIo<'a> {
@@ -309,34 +336,11 @@ struct RequestIo<'a> {
 }
 
 impl<'a> RequestIo<'a> {
-    fn new(
-        cancellation: Option<&'a crate::subagents::Cancellation>,
-    ) -> Result<Self, ChatModelError> {
-        Self::build(cancellation, Self::provider_client(), None)
-    }
-
-    fn provider_client() -> reqwest::ClientBuilder {
-        Self::provider_client_for(None)
-    }
-
-    /// The shared inference client. When a provider is given, its request
-    /// timeout and local-endpoint TLS opt-in are applied; unset settings keep
-    /// the previous defaults, so no provider changes behaviour until configured.
+    /// The shared inference client: the provider's request timeout and
+    /// local-endpoint TLS opt-in are applied; unset settings keep the
+    /// streaming defaults, so no provider changes behaviour until configured.
     fn provider_client_for(provider: Option<&ProviderConfig>) -> reqwest::ClientBuilder {
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(900))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
-        if let Some(provider) = provider {
-            if let Some(secs) = provider.request_timeout_secs.filter(|secs| *secs > 0) {
-                builder = builder.timeout(Duration::from_secs(secs));
-            }
-            if provider.tls_skip_verify && provider.kind == ProviderKind::Local {
-                builder = builder.danger_accept_invalid_certs(true);
-            }
-        }
-        builder
+        provider_client(provider, Duration::from_secs(20), Duration::from_secs(900))
     }
 
     fn build(
@@ -528,12 +532,18 @@ pub(crate) fn validate_model_only_target(
 }
 
 impl ModelOnlyTurn {
-    pub(crate) fn new(no_proxy: bool) -> Result<Self, ModelOnlyRequestError> {
-        let mut client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(45))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
+    pub(crate) fn new(
+        no_proxy: bool,
+        provider: &ProviderConfig,
+    ) -> Result<Self, ModelOnlyRequestError> {
+        // A model-only turn stays short by default; the provider's own request
+        // timeout and local TLS opt-in layer on top, so a configured provider
+        // is honoured here too.
+        let mut client = provider_client(
+            Some(provider),
+            Duration::from_secs(5),
+            Duration::from_secs(45),
+        );
         if no_proxy {
             client = client.no_proxy();
         }
@@ -886,7 +896,7 @@ pub(crate) mod provider_recovery_tests {
                 crate::provider_config::AuthSource::None,
             )
             .unwrap();
-        let turn = ModelOnlyTurn::new(true).unwrap();
+        let turn = ModelOnlyTurn::new(true, &provider).unwrap();
         let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
         let permit = gate.try_acquire_owned(&provider.id).unwrap();
         std::thread::scope(|scope| {
@@ -993,7 +1003,55 @@ pub fn converse(
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Turn, ChatModelError> {
     let io = RequestIo::build(None, RequestIo::provider_client_for(Some(provider)), None)?;
-    converse_with(&io, provider, secret, messages, tools, sink)
+    converse_with_provider_retry(&io, provider, secret, messages, tools, sink)
+}
+
+/// Retry a failed first attempt under the provider's retry policy, but only
+/// while nothing has reached the sink: a connection reset or a 5xx before the
+/// first event has emitted nothing to the caller, so re-sending cannot
+/// duplicate it. Once an event has been emitted the partial turn stands and
+/// the error is returned — a partial stream is never replayed. An unset retry
+/// policy means one attempt, the previous behaviour.
+fn converse_with_provider_retry(
+    io: &RequestIo<'_>,
+    provider: &ProviderConfig,
+    secret: Option<&str>,
+    messages: &[ModelMessage],
+    tools: &[Value],
+    sink: &mut dyn FnMut(ChatEvent),
+) -> Result<Turn, ChatModelError> {
+    let max = provider.max_retries.unwrap_or(0);
+    let base = Duration::from_millis(provider.retry_base_delay_ms.unwrap_or(500));
+    let mut attempt = 0;
+    loop {
+        let mut emitted = false;
+        let result = {
+            let mut counting = |event: ChatEvent| {
+                emitted = true;
+                sink(event);
+            };
+            converse_with(io, provider, secret, messages, tools, &mut counting)
+        };
+        match result {
+            Ok(turn) => return Ok(turn),
+            Err(error) if attempt < max && !emitted && retryable_before_first_event(&error) => {
+                attempt += 1;
+                std::thread::sleep(crate::chat_model::retry_backoff(base, attempt));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// A failure before the first event can safely be re-sent: nothing was
+/// emitted. `Transient` covers a 429/5xx before an event, `NotSent` a failed
+/// connect, and `Unknown` a reset the client cannot prove did not run — with
+/// an empty sink the re-send cannot duplicate caller-visible output.
+fn retryable_before_first_event(error: &ChatModelError) -> bool {
+    matches!(
+        error,
+        ChatModelError::NotSent | ChatModelError::Unknown | ChatModelError::Transient { .. }
+    )
 }
 
 fn converse_with(
@@ -2363,17 +2421,19 @@ impl ModelAdapter for ProviderAdapter {
             });
         let mut retries = 0;
         let mut retry_budget = crate::chat_model::MAX_RETRY_AFTER;
-        let io = match &self.fixed_target {
-            Some(fixed) => {
-                let mut client = RequestIo::provider_client();
-                if fixed.no_proxy {
-                    client = client.no_proxy();
-                }
-                RequestIo::build(self.cancellation.as_ref(), client, None)
+        // The client carries the admitted target's request timeout and local
+        // TLS opt-in, so every provider this loop can reach is honoured. A
+        // failover returns ModelSwitched and the run loop re-enters this
+        // method, so each target gets its own client; a retry inside one call
+        // keeps the same provider and reuses this client.
+        let mut client = RequestIo::provider_client_for(Some(&active.provider));
+        if let Some(fixed) = &self.fixed_target {
+            if fixed.no_proxy {
+                client = client.no_proxy();
             }
-            None => RequestIo::new(self.cancellation.as_ref()),
         }
-        .map_err(|err| AgentError::Tool(err.to_string()))?;
+        let io = RequestIo::build(self.cancellation.as_ref(), client, None)
+            .map_err(|err| AgentError::Tool(err.to_string()))?;
         let turn = loop {
             let check_retry = || {
                 self.check_cancelled()?;

@@ -1218,26 +1218,51 @@ fn probe_inner(
         _ => join_url(endpoint, models_path(endpoint)),
     };
     let response = if let Some(transport) = transport {
-        let mut request = match transport.request(reqwest::Method::GET, &target) {
-            Ok(request) => request,
-            Err(err) => return probe_failure(0, err.to_string()),
-        };
-        if provider.protocol == ProviderProtocol::Anthropic {
-            request = request.header("anthropic-version", "2023-06-01");
-        }
-        if vendor == Some(Vendor::Claude) {
-            request = request.query(&[("limit", 1000)]);
-        }
-        request = apply_provider_headers(request, provider);
-        if let Some(secret) = secret {
-            request = oauth::authenticate(request, provider, secret);
-        }
-        match request.send() {
-            Ok(response) => response,
-            Err(_) if vendor.is_some() => {
-                return probe_failure(0, "Could not reach the model service.")
+        // OAuth Test/Refresh discovery honours the provider's own timeout and
+        // retry policy instead of the transport's fixed 12 s single shot.
+        let timeout = provider_timeout(provider, std::time::Duration::from_secs(12));
+        let max = provider.max_retries.unwrap_or(0);
+        let base = std::time::Duration::from_millis(provider.retry_base_delay_ms.unwrap_or(500));
+        let mut attempt = 0;
+        loop {
+            let mut request =
+                match transport.request_with_timeout(reqwest::Method::GET, &target, timeout) {
+                    Ok(request) => request,
+                    Err(err) => return probe_failure(0, err.to_string()),
+                };
+            if provider.protocol == ProviderProtocol::Anthropic {
+                request = request.header("anthropic-version", "2023-06-01");
             }
-            Err(err) => return probe_failure(0, TraceStore::redact(&err.to_string())),
+            if vendor == Some(Vendor::Claude) {
+                request = request.query(&[("limit", 1000)]);
+            }
+            request = apply_provider_headers(request, provider);
+            if let Some(secret) = secret {
+                request = oauth::authenticate(request, provider, secret);
+            }
+            match request.send() {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    if attempt < max && (status == 429 || status >= 500) {
+                        attempt += 1;
+                        std::thread::sleep(retry_backoff(base, attempt));
+                        continue;
+                    }
+                    break response;
+                }
+                Err(err) => {
+                    if attempt < max && (err.is_timeout() || err.is_connect() || err.is_request()) {
+                        attempt += 1;
+                        std::thread::sleep(retry_backoff(base, attempt));
+                        continue;
+                    }
+                    return if vendor.is_some() {
+                        probe_failure(0, "Could not reach the model service.")
+                    } else {
+                        probe_failure(0, TraceStore::redact(&err.to_string()))
+                    };
+                }
+            }
         }
     } else {
         let client = match provider_blocking_client(provider, std::time::Duration::from_secs(10)) {
@@ -1477,7 +1502,7 @@ fn provider_skips_tls(provider: &ProviderConfig) -> bool {
 
 /// Backoff before retry attempt `attempt` (1-based): the configured base,
 /// doubling each step, capped at 30 s so a long policy cannot stall a run.
-fn retry_backoff(base: std::time::Duration, attempt: u32) -> std::time::Duration {
+pub(crate) fn retry_backoff(base: std::time::Duration, attempt: u32) -> std::time::Duration {
     base.saturating_mul(2u32.saturating_pow(attempt.saturating_sub(1)))
         .min(std::time::Duration::from_secs(30))
 }
@@ -1504,7 +1529,10 @@ fn send_with_provider_retry(
                 return Ok(response);
             }
             Err(err) => {
-                if attempt < max && (err.is_timeout() || err.is_connect()) {
+                // A connection reset before the response headers is a request
+                // error, not a connect or timeout error, but nothing was
+                // emitted, so the operator's retry policy may safely replay it.
+                if attempt < max && (err.is_timeout() || err.is_connect() || err.is_request()) {
                     attempt += 1;
                     std::thread::sleep(retry_backoff(base, attempt));
                     continue;

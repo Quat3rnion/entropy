@@ -147,6 +147,20 @@ pub struct ProviderConfig {
     pub tls_skip_verify: bool,
 }
 
+/// The operator's per-provider request settings, as carried by a create or
+/// update request. The field types match `ProviderConfig`, so POST and PUT
+/// accept or refuse the same values; the store validates them on write.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ProviderRequestSettings {
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub request_timeout_secs: Option<u64>,
+    pub max_retries: Option<u32>,
+    pub retry_base_delay_ms: Option<u64>,
+    pub reasoning_effort: std::collections::BTreeMap<String, String>,
+    pub tls_skip_verify: bool,
+}
+
 /// Header names the controller sets itself; a custom header may not replace one.
 const RESERVED_HEADER_NAMES: [&str; 4] =
     ["authorization", "content-type", "content-length", "host"];
@@ -540,6 +554,31 @@ impl ProviderStore {
         auth: AuthSource,
         protocol: ProviderProtocol,
     ) -> Result<ProviderConfig, ProviderError> {
+        self.create_with_request_settings(
+            name,
+            kind,
+            model,
+            endpoint,
+            auth,
+            protocol,
+            ProviderRequestSettings::default(),
+        )
+    }
+
+    /// Create a provider carrying the operator's request settings. The settings
+    /// go through the same validation as a PUT before the record is written, so
+    /// a bad value is refused (HTTP 400 through the API) and the create-time
+    /// discovery probe runs only after they are known valid — and it uses them.
+    pub fn create_with_request_settings(
+        &self,
+        name: &str,
+        kind: ProviderKind,
+        model: &str,
+        endpoint: Option<&str>,
+        auth: AuthSource,
+        protocol: ProviderProtocol,
+        settings: ProviderRequestSettings,
+    ) -> Result<ProviderConfig, ProviderError> {
         self.upsert(&ProviderConfig {
             id: format!("prv-{}", Uuid::new_v4()),
             name: name.to_string(),
@@ -554,12 +593,12 @@ impl ProviderStore {
             modalities: Default::default(),
             models_dev_provider: None,
             enabled: true,
-            headers: Default::default(),
-            request_timeout_secs: None,
-            max_retries: None,
-            retry_base_delay_ms: None,
-            reasoning_effort: Default::default(),
-            tls_skip_verify: false,
+            headers: settings.headers,
+            request_timeout_secs: settings.request_timeout_secs,
+            max_retries: settings.max_retries,
+            retry_base_delay_ms: settings.retry_base_delay_ms,
+            reasoning_effort: settings.reasoning_effort,
+            tls_skip_verify: settings.tls_skip_verify,
         })
     }
 

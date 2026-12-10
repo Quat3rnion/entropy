@@ -65,6 +65,18 @@ impl Transport {
         method: reqwest::Method,
         url: &str,
     ) -> Result<RequestBuilder, Error> {
+        self.request_with_timeout(method, url, Duration::from_secs(12))
+    }
+
+    /// Like [`Transport::request`], but the caller supplies the whole-request
+    /// timeout: model discovery on a provider whose operator set
+    /// `request_timeout_secs` uses that value instead of the fixed 12 s.
+    pub(crate) fn request_with_timeout(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<RequestBuilder, Error> {
         let mut url = Url::parse(url).map_err(|_| Error::Protocol)?;
         if let Some(mock) = self.mock_origin.get() {
             let mut remapped = mock.clone();
@@ -74,7 +86,7 @@ impl Transport {
         }
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(12))
+            .timeout(timeout)
             .user_agent("Entropy")
             .build()
             .map_err(|_| Error::Network)?;
