@@ -390,53 +390,6 @@ operations! {
         ("POST", "/api/otlp/export", Admin),
     }
 
-    // memory
-    GetMemoryGraph {
-        ("GET", "/api/memory/graph", Viewer),
-    }
-    GetMemoryDreams {
-        ("GET", "/api/memory/dreams", Viewer),
-    }
-    PostMemoryDreamsIdRestore {
-        ("POST", "/api/memory/dreams/{id}/restore", Operator),
-    }
-    GetMemoryStats {
-        ("GET", "/api/memory/stats", Viewer),
-    }
-    GetMemoryRecall {
-        ("GET", "/api/memory/recall", Viewer),
-    }
-    GetMemoryExplainId {
-        ("GET", "/api/memory/explain/{id}", Viewer),
-    }
-    GetMemoryChainId {
-        ("GET", "/api/memory/chain/{id}", Viewer),
-    }
-    GetMemoryLinks {
-        ("GET", "/api/memory/links", Viewer),
-    }
-    PostMemoryLinksRemove {
-        ("POST", "/api/memory/links/remove", Operator),
-    }
-    PostMemoryLinks {
-        ("POST", "/api/memory/links", Operator),
-    }
-    PostMemoryEntriesIdRetract {
-        ("POST", "/api/memory/entries/{id}/retract", Operator),
-    }
-    PutMemoryEntriesId {
-        ("PUT", "/api/memory/entries/{id}", Operator),
-    }
-    PostMemoryEntries {
-        ("POST", "/api/memory/entries", Operator),
-    }
-    DeleteMemoryEntriesId {
-        ("DELETE", "/api/memory/entries/{id}", Operator),
-    }
-    GetMemoryEntriesId {
-        ("GET", "/api/memory/entries/{id}", Viewer),
-    }
-
     // git
     GetGitOverview {
         ("GET", "/api/git/overview", Viewer),
