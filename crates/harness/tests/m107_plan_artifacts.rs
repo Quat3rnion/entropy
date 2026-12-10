@@ -1,19 +1,28 @@
-//! Ultra-plan mode slice 1 (card t_91ba88ec): the plan artifact store, its
-//! review state machine, and the single-agent draft. Loopback model only;
-//! no swarm, no Web, no card generation.
+//! Ultra-plan mode (card t_91ba88ec): the plan artifact store, its review
+//! state machine, and the planning swarm draft. Loopback model only; no
+//! Web, no card generation.
 
+use harness::agents::{AgentDefinition, AgentScope};
 use harness::{controller::Controller, server::Api};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tiny_http::{Response, Server};
 
 struct Model {
     provider: String,
-    prompts: mpsc::Receiver<String>,
+    prompts: Arc<Mutex<Vec<String>>>,
     calls: Arc<AtomicUsize>,
+    max_in_flight: Arc<AtomicUsize>,
+}
+
+impl Model {
+    /// Every prompt the fixture model received, in arrival order.
+    fn prompts(&self) -> Vec<String> {
+        self.prompts.lock().unwrap().clone()
+    }
 }
 
 struct Fixture {
@@ -54,10 +63,32 @@ impl Fixture {
         )
     }
 
-    /// A loopback OpenAI-compatible model. Each answer is one full chat
-    /// completion response; the request count and the last user prompt are
-    /// observable for assertions.
+    /// A loopback OpenAI-compatible model. Answers are positional by request
+    /// arrival; the request count, the last user prompt of every request, and
+    /// the peak number of concurrent requests are observable for assertions.
     fn serve(&self, model: &str, answers: Vec<Value>) -> Model {
+        self.serve_inner(model, answers, None)
+    }
+
+    /// A gated model: after the first request (the builder), the next `held`
+    /// requests are answered only when the returned channel is released.
+    fn serve_gated(
+        &self,
+        model: &str,
+        answers: Vec<Value>,
+        held: usize,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+        held_count: Arc<AtomicUsize>,
+    ) -> Model {
+        self.serve_inner(model, answers, Some((held, release, held_count)))
+    }
+
+    fn serve_inner(
+        &self,
+        model: &str,
+        answers: Vec<Value>,
+        gate: Option<(usize, Arc<Mutex<mpsc::Receiver<()>>>, Arc<AtomicUsize>)>,
+    ) -> Model {
         use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
         let server = Server::http("127.0.0.1:0").unwrap();
         let provider = self
@@ -72,30 +103,65 @@ impl Fixture {
                 ProviderProtocol::OpenAI,
             )
             .unwrap();
-        let (send, prompts) = mpsc::channel();
+        let prompts = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(AtomicUsize::new(0));
-        let count = calls.clone();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let answers = Arc::new(answers);
+        let (prompts_rx, calls_rx, in_flight_rx, max_in_flight_rx, answers_rx, gate_rx) = (
+            prompts.clone(),
+            calls.clone(),
+            in_flight.clone(),
+            max_in_flight.clone(),
+            answers.clone(),
+            gate,
+        );
         std::thread::spawn(move || {
-            let mut answers = answers.into_iter();
             while let Ok(mut request) = server.recv() {
-                let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
-                let prompt = body["messages"]
-                    .as_array()
-                    .and_then(|messages| messages.iter().rev().find(|m| m["role"] == "user"))
-                    .and_then(|m| m["content"].as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                count.fetch_add(1, Ordering::SeqCst);
-                let reply = answers.next().unwrap_or_else(|| answer("draft complete"));
-                let _ = request.respond(Response::from_string(reply.to_string()));
-                // Best effort: a dropped receiver must not take the server down.
-                let _ = send.send(prompt);
+                let idx = calls_rx.fetch_add(1, Ordering::SeqCst);
+                let (prompts, in_flight, max_in_flight) = (
+                    prompts_rx.clone(),
+                    in_flight_rx.clone(),
+                    max_in_flight_rx.clone(),
+                );
+                let answers = answers_rx.clone();
+                let gate = gate_rx.clone();
+                // One thread per request: concurrent role runs must be
+                // observable, never serialized by the fixture.
+                std::thread::spawn(move || {
+                    in_flight.fetch_add(1, Ordering::SeqCst);
+                    let current = in_flight.load(Ordering::SeqCst);
+                    if current > max_in_flight.load(Ordering::SeqCst) {
+                        max_in_flight.store(current, Ordering::SeqCst);
+                    }
+                    let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                    let prompt = body["messages"]
+                        .as_array()
+                        .and_then(|messages| messages.iter().rev().find(|m| m["role"] == "user"))
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    prompts.lock().unwrap().push(prompt);
+                    if let Some((held, release, held_count)) = &gate {
+                        if idx >= 1 && (idx as usize) <= *held {
+                            held_count.fetch_add(1, Ordering::SeqCst);
+                            let _ = release.lock().unwrap().recv();
+                        }
+                    }
+                    let reply = answers
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| answer("draft complete"));
+                    let _ = request.respond(Response::from_string(reply.to_string()));
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                });
             }
         });
         Model {
             provider: provider.id,
             prompts,
             calls,
+            max_in_flight,
         }
     }
 
@@ -123,6 +189,27 @@ fn answer(text: &str) -> Value {
         "usage":{"prompt_tokens":1000,"completion_tokens":10}})
 }
 
+/// One coordinating-planner merge answer: the JSON contract the swarm
+/// orchestrator parses.
+fn merge_answer(
+    markdown: &str,
+    research_refs: &[&str],
+    acceptance_criteria: &[&str],
+    stats: &[&str],
+    steps: Value,
+) -> Value {
+    answer(
+        &json!({
+            "markdown": markdown,
+            "research_refs": research_refs,
+            "stats": stats,
+            "acceptance_criteria": acceptance_criteria,
+            "steps": steps,
+        })
+        .to_string(),
+    )
+}
+
 fn draft_plan(f: &Fixture) -> (String, Value) {
     let (status, plan) = f.create(
         "Rebuild the bridge",
@@ -134,6 +221,15 @@ fn draft_plan(f: &Fixture) -> (String, Value) {
     (id, plan)
 }
 
+fn roles_of(drafted: &Value) -> Vec<String> {
+    drafted["provenance"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["role"].as_str().unwrap_or("<none>").to_owned())
+        .collect()
+}
+
 #[test]
 fn a_plan_is_created_listed_and_fetched() {
     let f = Fixture::new("crud");
@@ -143,6 +239,7 @@ fn a_plan_is_created_listed_and_fetched() {
     assert_eq!(plan["revision"].as_str().unwrap().len(), 64);
     assert_eq!(plan["cost_ceiling_usd"], json!(0.5));
     assert_eq!(plan["steps"], json!([]));
+    assert_eq!(plan["roles"], json!([]));
     assert_eq!(plan["markdown"], json!(""));
     let id = plan["id"].as_str().unwrap().to_owned();
 
@@ -164,54 +261,399 @@ fn a_plan_is_created_listed_and_fetched() {
 }
 
 #[test]
-fn a_single_agent_draft_fills_the_markdown_and_records_provenance() {
-    let f = Fixture::new("draft");
+fn a_swarm_draft_fills_the_markdown_sections_and_steps() {
+    let f = Fixture::new("swarm");
     let (id, _) = draft_plan(&f);
     let model = f.serve(
         "plan-model",
-        vec![answer("# Bridge plan\n\nRebuild the deck.")],
+        vec![
+            answer("# Bridge plan\n\nRebuild the deck."),
+            answer("The draft ignores winter closure."),
+            answer("The draft ignores scaffolding costs."),
+            answer("Ref: bolt tension standard 1234."),
+            merge_answer(
+                "# Bridge plan\n\nRebuild the deck safely.",
+                &["Ref: bolt tension standard 1234."],
+                &["The deck passes load test 42."],
+                &["Span: 120 m"],
+                json!([
+                    {"id": "step-1", "title": "Close the deck",
+                     "description": "Close the deck to winter traffic.", "deps": []}
+                ]),
+            ),
+        ],
     );
     f.price(&model);
 
-    let (status, drafted) = f.call("POST", &format!("/api/plans/{id}/draft"), Value::Null);
+    // The default launch: the four roles, serially for a deterministic order.
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
     assert_eq!(status, 200, "{drafted}");
     assert_eq!(drafted["state"], "ready_for_review");
-    assert_eq!(drafted["markdown"], "# Bridge plan\n\nRebuild the deck.");
+    assert_eq!(
+        drafted["markdown"],
+        "# Bridge plan\n\nRebuild the deck safely."
+    );
     assert_eq!(drafted["revision"].as_str().unwrap().len(), 64);
 
-    let provenance = drafted["provenance"].as_array().unwrap();
-    assert_eq!(provenance.len(), 1, "{provenance:?}");
-    let run = &provenance[0];
-    assert_eq!(run["outcome"], "completed");
-    assert!(!run["session"].as_str().unwrap().is_empty());
-    assert!(!run["card"].as_str().unwrap().is_empty());
-
-    // The planner saw the artifact's source prompt.
-    let prompt = model.prompts.recv_timeout(Duration::from_secs(30)).unwrap();
-    assert!(
-        prompt.contains("Write a plan to rebuild the bridge deck."),
-        "{prompt}"
+    let sections = &drafted["sections"];
+    assert_eq!(
+        sections["research_refs"],
+        json!(["Ref: bolt tension standard 1234."])
     );
-    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sections["acceptance_criteria"],
+        json!(["The deck passes load test 42."])
+    );
+    assert_eq!(sections["stats"], json!(["Span: 120 m"]));
+    let steps = drafted["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0]["id"], "step-1");
+
+    // One evidence run per role, in roster order; every role ran.
+    let provenance = drafted["provenance"].as_array().unwrap();
+    assert_eq!(provenance.len(), 5, "{provenance:?}");
+    assert_eq!(
+        roles_of(&drafted),
+        ["builder", "critic", "acceptance", "researcher", "planner"]
+    );
+    for run in provenance {
+        assert_eq!(run["outcome"], "completed", "{run}");
+        assert!(!run["session"].as_str().unwrap().is_empty());
+        assert!(!run["card"].as_str().unwrap().is_empty());
+        assert!(run["warning"].is_null());
+    }
+    // Every role session is linked to the one backing card of the launch.
+    let cards: Vec<&str> = provenance
+        .iter()
+        .map(|run| run["card"].as_str().unwrap())
+        .collect();
+    assert!(cards.windows(2).all(|pair| pair[0] == pair[1]), "{cards:?}");
+
+    // The builder saw the artifact's source prompt; every fan-out role saw
+    // the source prompt and the builder's draft; the merge saw every role
+    // output.
+    let prompts = model.prompts();
+    assert_eq!(prompts.len(), 5);
+    assert!(
+        prompts[0].contains("Write a plan to rebuild the bridge deck."),
+        "{}",
+        prompts[0]
+    );
+    for prompt in &prompts[1..4] {
+        assert!(
+            prompt.contains("Write a plan to rebuild the bridge deck."),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("# Bridge plan\n\nRebuild the deck."),
+            "{prompt}"
+        );
+    }
+    let merge_prompt = &prompts[4];
+    assert!(
+        merge_prompt.contains("The draft ignores winter closure."),
+        "{merge_prompt}"
+    );
+    assert!(
+        merge_prompt.contains("The draft ignores scaffolding costs."),
+        "{merge_prompt}"
+    );
+    assert!(
+        merge_prompt.contains("Ref: bolt tension standard 1234."),
+        "{merge_prompt}"
+    );
+    assert_eq!(model.calls.load(Ordering::SeqCst), 5);
 
     let spend = &drafted["spend"];
-    assert_eq!(spend["priced_calls"], json!(1));
+    assert_eq!(spend["priced_calls"], json!(5));
     assert_eq!(spend["unpriced_calls"], json!(0));
     assert!(spend["known_usd"].as_f64().unwrap() > 0.0);
 
     // The draft is durable: a fresh fetch still shows it.
     let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
     assert_eq!(status, 200);
-    assert_eq!(fetched["markdown"], "# Bridge plan\n\nRebuild the deck.");
+    assert_eq!(
+        fetched["markdown"],
+        "# Bridge plan\n\nRebuild the deck safely."
+    );
     assert_eq!(fetched["state"], "ready_for_review");
+}
+
+#[test]
+fn the_swarm_cap_bounds_concurrent_role_runs() {
+    let f = Fixture::new("cap");
+    let (id, _) = draft_plan(&f);
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let held_count = Arc::new(AtomicUsize::new(0));
+    let model = f.serve_gated(
+        "plan-model",
+        vec![
+            answer("# Draft"),
+            answer("critique one"),
+            answer("critique two"),
+            answer("critique three"),
+            merge_answer("# Final", &[], &[], &[], json!([])),
+        ],
+        2,
+        Arc::new(Mutex::new(release_rx)),
+        held_count.clone(),
+    );
+    f.price(&model);
+
+    let controller = f.controller.clone();
+    let id_for_thread = id.clone();
+    let draft_thread = std::thread::spawn(move || {
+        let (status, body) = Api::new(controller).handle_with_auth(
+            "POST",
+            &format!("/api/plans/{id_for_thread}/draft"),
+            &json!({"swarm_size": 2}).to_string(),
+            None,
+        );
+        (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+    });
+
+    // Wait for the builder to finish and the first two fan-out roles to be
+    // held by the fixture.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while held_count.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(held_count.load(Ordering::SeqCst), 2);
+    // The builder plus the two held roles arrived; the third fan-out role is
+    // waiting for a slot, not making a request.
+    assert_eq!(model.calls.load(Ordering::SeqCst), 3);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        3,
+        "the cap let a third role run while two were in flight"
+    );
+
+    release_tx.send(()).unwrap();
+    release_tx.send(()).unwrap();
+    let (status, drafted) = draft_thread.join().unwrap();
+    assert_eq!(status, 200, "{drafted}");
+    assert_eq!(drafted["state"], "ready_for_review");
+    assert_eq!(model.calls.load(Ordering::SeqCst), 5);
+    // The fan-out really ran two roles at once, and never more.
+    assert_eq!(model.max_in_flight.load(Ordering::SeqCst), 2);
+    let provenance = drafted["provenance"].as_array().unwrap();
+    assert_eq!(provenance.len(), 5, "{provenance:?}");
+    for run in provenance {
+        assert_eq!(run["outcome"], "completed", "{run}");
+    }
+}
+
+#[test]
+fn an_operator_extra_role_runs_and_is_recorded() {
+    let f = Fixture::new("extra");
+    let (id, _) = draft_plan(&f);
+    f.controller
+        .agents
+        .create_named(&AgentDefinition {
+            name: "auditor".into(),
+            soul_md: String::new(),
+            system_prompt: "You audit plans for risks.".into(),
+            model: String::new(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: vec![],
+            scope: AgentScope::Project(f.project.clone()),
+        })
+        .unwrap();
+    let model = f.serve(
+        "plan-model",
+        vec![
+            answer("# Draft"),
+            answer("fan-out one"),
+            answer("fan-out two"),
+            answer("fan-out three"),
+            answer("fan-out four"),
+            merge_answer("# Final", &[], &[], &[], json!([])),
+        ],
+    );
+    f.price(&model);
+
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({
+            "swarm_size": 1,
+            "roles": [{"name": "security-audit",
+                       "prompt": "Audit the draft for risks.",
+                       "agent": "auditor"}],
+        }),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    assert_eq!(drafted["state"], "ready_for_review");
+    assert_eq!(
+        roles_of(&drafted),
+        [
+            "builder",
+            "critic",
+            "acceptance",
+            "researcher",
+            "security-audit",
+            "planner"
+        ]
+    );
+    // The extra role is recorded on the plan for later revisions.
+    let roles = drafted["roles"].as_array().unwrap();
+    assert_eq!(roles.len(), 1);
+    assert_eq!(roles[0]["name"], "security-audit");
+    assert_eq!(roles[0]["agent"], "auditor");
+
+    // The extra role ran with the operator's task prompt...
+    let prompts = model.prompts();
+    assert!(
+        prompts
+            .iter()
+            .any(|prompt| prompt.contains("Audit the draft for risks.")),
+        "{prompts:?}"
+    );
+    // ...and its output reached the merge.
+    let merge_prompt = prompts.last().unwrap();
+    assert!(
+        merge_prompt.contains("== security-audit =="),
+        "{merge_prompt}"
+    );
+    assert_eq!(model.calls.load(Ordering::SeqCst), 6);
+}
+
+#[test]
+fn an_unknown_extra_role_agent_fails_before_any_run() {
+    let f = Fixture::new("unknown-agent");
+    let (id, _) = draft_plan(&f);
+    let model = f.serve("plan-model", vec![answer("never asked")]);
+    let (status, body) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({
+            "swarm_size": 1,
+            "roles": [{"name": "auditor", "prompt": "Audit.", "agent": "ghost"}],
+        }),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
+    assert_eq!(status, 200);
+    assert_eq!(fetched["state"], "drafting");
+    assert_eq!(fetched["provenance"], json!([]));
+}
+
+#[test]
+fn an_unpriced_role_model_warns_but_does_not_block() {
+    let f = Fixture::new("unpriced");
+    let (id, _) = draft_plan(&f);
+    // The fixture catalog is empty: this model has no price on record.
+    f.serve(
+        "free-local-model",
+        vec![
+            answer("# Draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer("# Final", &[], &[], &[], json!([])),
+        ],
+    );
+    // Deliberately unpriced: a free local model must still run a swarm.
+
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    assert_eq!(drafted["state"], "ready_for_review");
+    let provenance = drafted["provenance"].as_array().unwrap();
+    assert_eq!(provenance.len(), 5, "{provenance:?}");
+    for run in provenance {
+        let warning = run["warning"].as_str().unwrap_or("");
+        assert!(warning.contains("without a price on record"), "{run}");
+        assert!(warning.contains("free-local-model"), "{warning}");
+        assert!(
+            warning.contains("does not count toward the run's dollar ceiling"),
+            "{warning}"
+        );
+    }
+    // Tokens are tracked; the dollar ceiling is not enforced for them.
+    let spend = &drafted["spend"];
+    assert_eq!(spend["priced_calls"], json!(0));
+    assert_eq!(spend["unpriced_calls"], json!(5));
+    assert_eq!(spend["known_usd"], json!(0.0));
+}
+
+#[test]
+fn a_draft_that_would_exceed_the_cost_ceiling_is_stopped_and_reported() {
+    let f = Fixture::new("ceiling");
+    let (status, plan) = f.create("Expensive plan", "Plan something costly.", json!(0.0));
+    assert_eq!(status, 201, "{plan}");
+    let id = plan["id"].as_str().unwrap().to_owned();
+    let model = f.serve("plan-model", vec![answer("should never be asked")]);
+    f.price(&model);
+
+    let (status, body) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 409, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("limit"), "{error}");
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+
+    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
+    assert_eq!(status, 200);
+    assert_eq!(fetched["state"], "drafting");
+    assert_eq!(fetched["markdown"], json!(""));
+    let provenance = fetched["provenance"].as_array().unwrap();
+    assert_eq!(provenance.len(), 1, "{provenance:?}");
+    assert_eq!(provenance[0]["role"], "builder");
+    assert_eq!(provenance[0]["outcome"], "stopped_at_cost_ceiling");
+    assert!(provenance[0]["error"].as_str().unwrap().contains("limit"));
+}
+
+#[test]
+fn a_launch_ceiling_override_stops_the_swarm() {
+    let f = Fixture::new("override");
+    let (id, _) = draft_plan(&f);
+    let model = f.serve("plan-model", vec![answer("should never be asked")]);
+    f.price(&model);
+
+    // The plan has no stored ceiling; the launch may carry one.
+    let (status, body) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1, "cost_ceiling_usd": 0.0}),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("limit"));
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
 fn an_edit_bumps_the_revision_and_a_stale_edit_is_refused() {
     let f = Fixture::new("edit");
     let (id, _) = draft_plan(&f);
-    f.serve("plan-model", vec![answer("first draft")]);
-    let (status, drafted) = f.call("POST", &format!("/api/plans/{id}/draft"), Value::Null);
+    f.serve(
+        "plan-model",
+        vec![
+            answer("first draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer("# Swarm draft", &[], &[], &[], json!([])),
+        ],
+    );
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
     assert_eq!(status, 200, "{drafted}");
     let revision = drafted["revision"].as_str().unwrap().to_owned();
 
@@ -251,8 +693,25 @@ fn review_transitions_enforce_the_state_machine() {
     );
     assert_eq!(status, 409, "{body}");
 
-    f.serve("plan-model", vec![answer("draft one"), answer("draft two")]);
-    let (status, drafted) = f.call("POST", &format!("/api/plans/{id}/draft"), Value::Null);
+    let model = f.serve(
+        "plan-model",
+        vec![
+            // First draft: builder, fan-out, merge.
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer("draft one", &[], &[], &[], json!([])),
+            // Revision: the named role (critic) re-runs, then the merge.
+            answer("Winter closure covered."),
+            merge_answer("draft two", &[], &[], &[], json!([])),
+        ],
+    );
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
     assert_eq!(status, 200, "{drafted}");
     let ready = drafted["revision"].as_str().unwrap().to_owned();
 
@@ -285,12 +744,15 @@ fn review_transitions_enforce_the_state_machine() {
         json!({
             "action": "request_revision",
             "revision": ready,
-            "comment": "Cover the winter closure."
+            "comment": "Critic: cover the winter closure."
         }),
     );
     assert_eq!(status, 200, "{revised}");
     assert_eq!(revised["state"], "revision_requested");
-    assert_eq!(revised["review"]["rationale"], "Cover the winter closure.");
+    assert_eq!(
+        revised["review"]["rationale"],
+        "Critic: cover the winter closure."
+    );
     assert!(!revised["review"]["reviewer"].as_str().unwrap().is_empty());
 
     // approve is not available from revision_requested.
@@ -301,12 +763,26 @@ fn review_transitions_enforce_the_state_machine() {
     );
     assert_eq!(status, 409, "{body}");
 
-    // A revision loop re-runs the draft: fresh content, reviewable again.
-    let (status, redrafted) = f.call("POST", &format!("/api/plans/{id}/draft"), Value::Null);
+    // The revision loop re-runs the named role (critic) and the merge only.
+    let calls_before = model.calls.load(Ordering::SeqCst);
+    let (status, redrafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
     assert_eq!(status, 200, "{redrafted}");
     assert_eq!(redrafted["state"], "ready_for_review");
-    assert_eq!(redrafted["markdown"], "draft two");
+    assert_eq!(
+        redrafted["markdown"], "draft two",
+        "the merge of the revision produced the new content"
+    );
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        calls_before + 2,
+        "only two roles re-ran"
+    );
     let redrafted_revision = redrafted["revision"].as_str().unwrap().to_owned();
+    assert_ne!(redrafted_revision, ready);
 
     // reject is terminal for this slice.
     let (status, rejected) = f.call(
@@ -332,28 +808,157 @@ fn review_transitions_enforce_the_state_machine() {
 }
 
 #[test]
-fn a_draft_that_would_exceed_the_cost_ceiling_is_stopped_and_reported() {
-    let f = Fixture::new("ceiling");
-    let (status, plan) = f.create("Expensive plan", "Plan something costly.", json!(0.0));
-    assert_eq!(status, 201, "{plan}");
-    let id = plan["id"].as_str().unwrap().to_owned();
-    let model = f.serve("plan-model", vec![answer("should never be asked")]);
-    f.price(&model);
+fn a_revision_feedback_must_name_a_role() {
+    let f = Fixture::new("revise-naming");
+    let (id, _) = draft_plan(&f);
+    f.serve(
+        "plan-model",
+        vec![
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer("draft one", &[], &[], &[], json!([])),
+        ],
+    );
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let (status, revised) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({
+            "action": "request_revision",
+            "revision": drafted["revision"],
+            "comment": "Make it better."
+        }),
+    );
+    assert_eq!(status, 200, "{revised}");
 
-    let (status, body) = f.call("POST", &format!("/api/plans/{id}/draft"), Value::Null);
-    assert_eq!(status, 409, "{body}");
-    let error = body["error"].as_str().unwrap();
-    assert!(error.contains("limit"), "{error}");
-    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
-
+    // Feedback that names no role cannot start a revision.
+    let (status, body) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("names no swarm role"));
     let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
     assert_eq!(status, 200);
-    assert_eq!(fetched["state"], "drafting");
-    assert_eq!(fetched["markdown"], json!(""));
-    let provenance = fetched["provenance"].as_array().unwrap();
-    assert_eq!(provenance.len(), 1, "{provenance:?}");
-    assert_eq!(provenance[0]["outcome"], "stopped_at_cost_ceiling");
-    assert!(provenance[0]["error"].as_str().unwrap().contains("limit"));
+    assert_eq!(fetched["state"], "revision_requested");
+}
+
+#[test]
+fn a_revision_reruns_only_the_roles_the_feedback_names() {
+    let f = Fixture::new("revision");
+    let (id, _) = draft_plan(&f);
+    let model = f.serve(
+        "plan-model",
+        vec![
+            // First draft: builder, fan-out, merge.
+            answer("# Bridge plan\n\nRebuild the deck."),
+            answer("The draft ignores winter closure."),
+            answer("Deck loads are fine."),
+            answer("Ref: winter standards."),
+            merge_answer(
+                "# Bridge plan\n\nRebuild the deck.",
+                &["Ref: winter standards."],
+                &["The deck passes load test 42."],
+                &[],
+                json!([
+                    {"id": "step-1", "title": "Rebuild",
+                     "description": "Rebuild the deck.", "deps": []}
+                ]),
+            ),
+            // Revision: the named role (critic) re-runs, then the merge.
+            answer("Winter closure needs a traffic plan."),
+            merge_answer(
+                "# Bridge plan\n\nRebuild the deck with a winter traffic plan.",
+                &["Ref: winter standards."],
+                &["The deck passes load test 42."],
+                &[],
+                json!([
+                    {"id": "step-1", "title": "Rebuild",
+                     "description": "Rebuild the deck.", "deps": []}
+                ]),
+            ),
+        ],
+    );
+    f.price(&model);
+
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let first_revision = drafted["revision"].as_str().unwrap().to_owned();
+    let calls_before = model.calls.load(Ordering::SeqCst);
+
+    let (status, revised) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({
+            "action": "request_revision",
+            "revision": first_revision,
+            "comment": "Critic: the winter closure needs a traffic plan."
+        }),
+    );
+    assert_eq!(status, 200, "{revised}");
+    assert_eq!(revised["state"], "revision_requested");
+
+    let (status, redrafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{redrafted}");
+    assert_eq!(redrafted["state"], "ready_for_review");
+    assert_eq!(
+        redrafted["markdown"],
+        "# Bridge plan\n\nRebuild the deck with a winter traffic plan."
+    );
+    assert_ne!(redrafted["revision"].as_str().unwrap(), first_revision);
+
+    // Only the named role and the coordinating planner re-ran: two calls,
+    // not the five a full draft makes.
+    assert_eq!(model.calls.load(Ordering::SeqCst), calls_before + 2);
+    let prompts = model.prompts();
+    assert_eq!(prompts.len(), 7);
+    let critic_prompt = &prompts[5];
+    assert!(
+        critic_prompt.contains("Critic: the winter closure needs a traffic plan."),
+        "{critic_prompt}"
+    );
+    assert!(
+        critic_prompt.contains("# Bridge plan\n\nRebuild the deck."),
+        "{critic_prompt}"
+    );
+    let merge_prompt = &prompts[6];
+    assert!(
+        merge_prompt.contains("Winter closure needs a traffic plan."),
+        "{merge_prompt}"
+    );
+    // The recorded review rationale is reused; the provenance shows the
+    // revision runs after the first draft's runs.
+    assert_eq!(
+        roles_of(&redrafted),
+        [
+            "builder",
+            "critic",
+            "acceptance",
+            "researcher",
+            "planner",
+            "critic",
+            "planner"
+        ]
+    );
 }
 
 #[test]
@@ -419,9 +1024,21 @@ fn mutations_need_the_operator_role_and_a_reviewer_cannot_self_approve() {
 
     // The operator drafts, then approves. The reviewer identity comes from
     // the sign-in: a client-supplied name in the body is ignored.
-    let model = f.serve("plan-model", vec![answer("guarded draft")]);
-    f.price(&model);
-    let (status, drafted) = post(&format!("/api/plans/{id}/draft"), json!({}), &owner.token);
+    f.serve(
+        "plan-model",
+        vec![
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer("guarded draft", &[], &[], &[], json!([])),
+        ],
+    );
+    let (status, drafted) = post(
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+        &owner.token,
+    );
     assert_eq!(status, 200, "{drafted}");
     let (status, approved) = post(
         &format!("/api/plans/{id}/review"),

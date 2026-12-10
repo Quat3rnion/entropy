@@ -86,10 +86,40 @@ pub struct DraftRun {
     pub card: String,
     pub session: String,
     pub model: String,
+    /// The swarm role the run performed. `None` for runs recorded before the
+    /// swarm slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub outcome: DraftOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Set when the run used a model without a price on record: the usage is
+    /// tracked, but it does not count toward the run's dollar ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     pub at: DateTime<Utc>,
+}
+
+/// One operator-defined extra role launched with a draft. The four built-in
+/// roles (builder, critic, acceptance, researcher) are code and are not
+/// stored; the coordinating planner is not a role choice. The roster records
+/// the extras so a later revision can re-run a role the feedback names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRole {
+    pub name: String,
+    pub prompt: String,
+    /// The stored agent identity the role runs as.
+    pub agent: String,
+}
+
+/// The merged deliverable of a completed swarm draft, with one evidence run
+/// per role and the aggregated spend of the whole launch.
+pub struct DraftCompletion {
+    pub markdown: String,
+    pub sections: Sections,
+    pub steps: Vec<PlanStep>,
+    pub runs: Vec<DraftRun>,
+    pub spend: SpendSnapshot,
 }
 
 /// The most recent review decision. The reviewer always comes from the
@@ -134,6 +164,8 @@ pub struct PlanArtifact {
     pub state: PlanState,
     pub sections: Sections,
     pub steps: Vec<PlanStep>,
+    /// The operator-defined extra roles of the most recent full draft.
+    pub roles: Vec<PlanRole>,
     pub provenance: Vec<DraftRun>,
     pub review: Option<ReviewDecision>,
     pub cost_ceiling_usd: Option<f64>,
@@ -162,6 +194,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), BoardError> {
              state TEXT NOT NULL,
              sections TEXT NOT NULL CHECK (json_valid(sections)),
              steps TEXT NOT NULL CHECK (json_valid(steps)),
+             roles TEXT NOT NULL DEFAULT '[]',
              provenance TEXT NOT NULL CHECK (json_valid(provenance)),
              review TEXT,
              cost_ceiling_usd REAL,
@@ -172,7 +205,14 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), BoardError> {
          CREATE INDEX IF NOT EXISTS plan_artifacts_project
              ON plan_artifacts (project_id, state);",
     )
-    .map_err(board_io)
+    .map_err(board_io)?;
+    // Databases created before the swarm slice predate the roles column.
+    // Keep them readable; a fresh database already has the column.
+    let _ = conn.execute(
+        "ALTER TABLE plan_artifacts ADD COLUMN roles TEXT NOT NULL DEFAULT '[]'",
+        [],
+    );
+    Ok(())
 }
 
 fn content_digest(content: impl Serialize) -> Result<String, BoardError> {
@@ -208,6 +248,7 @@ struct RawPlan {
     state: String,
     sections: String,
     steps: String,
+    roles: String,
     provenance: String,
     review: Option<String>,
     cost_ceiling_usd: Option<f64>,
@@ -227,12 +268,13 @@ fn read_row(row: &rusqlite::Row<'_>) -> Result<RawPlan, rusqlite::Error> {
         state: row.get(6)?,
         sections: row.get(7)?,
         steps: row.get(8)?,
-        provenance: row.get(9)?,
-        review: row.get(10)?,
-        cost_ceiling_usd: row.get(11)?,
-        spend: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        roles: row.get(9)?,
+        provenance: row.get(10)?,
+        review: row.get(11)?,
+        cost_ceiling_usd: row.get(12)?,
+        spend: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
 }
 
@@ -254,6 +296,7 @@ impl RawPlan {
             state: PlanState::parse(&self.state)?,
             sections: parse_json(&self.sections)?,
             steps: parse_json(&self.steps)?,
+            roles: parse_json(&self.roles)?,
             provenance: parse_json(&self.provenance)?,
             review: parse_optional_json(self.review)?,
             cost_ceiling_usd: self.cost_ceiling_usd,
@@ -265,18 +308,20 @@ impl RawPlan {
 }
 
 const COLUMNS: &str = "id, project_id, title, source_prompt, markdown, revision, state,
-    sections, steps, provenance, review, cost_ceiling_usd, spend, created_at, updated_at";
+    sections, steps, roles, provenance, review, cost_ceiling_usd, spend, created_at,
+    updated_at";
 
 fn save(conn: &Connection, plan: &PlanArtifact) -> Result<(), BoardError> {
     conn.execute(
         &format!(
             "INSERT INTO plan_artifacts ({COLUMNS})
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
              ON CONFLICT (id) DO UPDATE SET
                  title=excluded.title, source_prompt=excluded.source_prompt,
                  markdown=excluded.markdown, revision=excluded.revision,
                  state=excluded.state, sections=excluded.sections,
-                 steps=excluded.steps, provenance=excluded.provenance,
+                 steps=excluded.steps, roles=excluded.roles,
+                 provenance=excluded.provenance,
                  review=excluded.review, cost_ceiling_usd=excluded.cost_ceiling_usd,
                  spend=excluded.spend, updated_at=excluded.updated_at"
         ),
@@ -290,6 +335,7 @@ fn save(conn: &Connection, plan: &PlanArtifact) -> Result<(), BoardError> {
             plan.state.as_str(),
             json_column(&plan.sections)?,
             json_column(&plan.steps)?,
+            json_column(&plan.roles)?,
             json_column(&plan.provenance)?,
             plan.review.as_ref().map(json_column).transpose()?,
             plan.cost_ceiling_usd,
@@ -378,6 +424,7 @@ impl Board {
             state: PlanState::Drafting,
             sections: Sections::default(),
             steps: Vec::new(),
+            roles: Vec::new(),
             provenance: Vec::new(),
             review: None,
             cost_ceiling_usd,
@@ -446,8 +493,14 @@ impl Board {
 
     /// Record the intent to draft before any model call. Allowed from the
     /// initial `drafting` state and from both post-decision states, so a
-    /// revision loop re-runs the draft with a fresh run.
-    pub fn begin_plan_draft(&self, id: &str) -> Result<PlanArtifact, BoardError> {
+    /// revision loop re-runs the draft with a fresh run. `roles` replaces the
+    /// stored extra-role roster on a full draft; `None` keeps the roster a
+    /// revision reuses.
+    pub fn begin_plan_draft(
+        &self,
+        id: &str,
+        roles: Option<&[PlanRole]>,
+    ) -> Result<PlanArtifact, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -460,21 +513,22 @@ impl Board {
             return Err(conflict("This plan is not waiting for a draft."));
         }
         plan.state = PlanState::Drafting;
+        if let Some(roles) = roles {
+            plan.roles = roles.to_vec();
+        }
         plan.updated_at = Utc::now();
         save(&tx, &plan)?;
         tx.commit().map_err(board_io)?;
         Ok(plan)
     }
 
-    /// A completed draft: the deliverable becomes the model's final answer and
-    /// the plan becomes reviewable. Requires the `drafting` state so a stale
-    /// run cannot overwrite a decided plan.
+    /// A completed swarm draft: the merged deliverable, its sections and
+    /// steps, and one evidence run per role. Requires the `drafting` state so
+    /// a stale run cannot overwrite a decided plan.
     pub fn complete_plan_draft(
         &self,
         id: &str,
-        markdown: &str,
-        run: DraftRun,
-        spend: SpendSnapshot,
+        completion: DraftCompletion,
     ) -> Result<PlanArtifact, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -486,11 +540,13 @@ impl Board {
                 "The plan is no longer drafting; this draft was not recorded.",
             ));
         }
-        plan.revision = content_digest((&plan.title, markdown))?;
-        plan.markdown = markdown.into();
+        plan.revision = content_digest((&plan.title, &completion.markdown))?;
+        plan.markdown = completion.markdown;
+        plan.sections = completion.sections;
+        plan.steps = completion.steps;
         plan.state = PlanState::ReadyForReview;
-        plan.provenance.push(run);
-        plan.spend = Some(spend);
+        plan.provenance.extend(completion.runs);
+        plan.spend = Some(completion.spend);
         plan.updated_at = Utc::now();
         save(&tx, &plan)?;
         tx.commit().map_err(board_io)?;
@@ -498,11 +554,11 @@ impl Board {
     }
 
     /// A draft that did not produce a deliverable. The plan stays in
-    /// `drafting` and the failed run is recorded as provenance.
+    /// `drafting` and every role run is recorded as provenance.
     pub fn fail_plan_draft(
         &self,
         id: &str,
-        run: DraftRun,
+        runs: Vec<DraftRun>,
         spend: SpendSnapshot,
     ) -> Result<PlanArtifact, BoardError> {
         let mut conn = self.lock()?;
@@ -515,7 +571,7 @@ impl Board {
                 "The plan is no longer drafting; this draft was not recorded.",
             ));
         }
-        plan.provenance.push(run);
+        plan.provenance.extend(runs);
         plan.spend = Some(spend);
         plan.updated_at = Utc::now();
         save(&tx, &plan)?;

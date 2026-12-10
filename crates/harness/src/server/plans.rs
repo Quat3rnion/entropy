@@ -74,9 +74,20 @@ impl Api {
             }
             PostPlansIdDraft => {
                 let id = parts[2];
-                match crate::plans::draft(&self.controller, id) {
+                let payload = match payload() {
+                    Ok(payload) => payload,
+                    Err(response) => return response,
+                };
+                // The draft request carries the per-launch choices: extra
+                // roles, the swarm size cap and the run's cost ceiling.
+                let request = match crate::plans::DraftRequest::from_payload(&payload) {
+                    Ok(request) => request,
+                    Err(err) => return bad(&err),
+                };
+                match crate::plans::draft(&self.controller, id, &request) {
                     Ok(plan) => ok(json!(plan)),
                     Err(crate::plans::DraftError::NotFound(message)) => not_found(&message),
+                    Err(crate::plans::DraftError::Invalid(message)) => bad(&message),
                     Err(err) => (409, json!({"error": err.message()}).to_string()),
                 }
             }

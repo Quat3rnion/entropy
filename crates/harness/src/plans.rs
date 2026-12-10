@@ -1,4 +1,4 @@
-//! Ultra-plan mode (card t_91ba88ec), slice 1: the single-agent draft.
+//! Ultra-plan mode (card t_91ba88ec), slice 2: the plan draft surface.
 //!
 //! One planner agent turns a plan artifact's `source_prompt` into the
 //! deliverable markdown. The runner reuses the recipe-step inference pattern
@@ -10,21 +10,22 @@
 //! (spending::assess through the adapter) stops the run when recorded spend
 //! reaches it.
 //!
-//! Slice-2 seam: a [`Role`] is one agent draft (identity plus prompt).
-//! [`draft`] runs exactly the planner role; a swarm runs the role runner per
-//! role under its own cap and merges the results into the artifact.
+//! A draft is now a planning swarm (crate::plans_swarm): the four default
+//! roles and any operator-defined extra roles run as [`run_role`] calls under
+//! the per-launch concurrency cap, and the coordinating planner merges their
+//! outputs into the deliverable. This module keeps the artifact-facing draft
+//! surface and the role primitive; the fan-out lives in plans_swarm.
 
 use crate::agent::{
     AgentError, AgentLoop, InferenceRoute, InferenceRouter, ProjectPolicy, RunOptions,
 };
-use crate::agents::{AgentDefinition, AgentScope};
-use crate::board::plans::{DraftOutcome, DraftRun, PlanArtifact, SpendSnapshot};
+use crate::agents::AgentDefinition;
+use crate::board::plans::{PlanArtifact, SpendSnapshot};
 use crate::chat_tools::{Failover, ProviderAdapter};
 use crate::controller::Controller;
 use crate::run_budget::{RunBudget, RunMeter};
 use crate::run_context::{RunContext, RunIdentity};
 use crate::run_wiring::RunWiring;
-use crate::spending::CardLimit;
 use crate::subagents::Cancellation;
 use crate::tools::{InteractionContext, ToolContext, ToolRegistry};
 use crate::usage::UsageKind;
@@ -33,25 +34,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// The built-in planner identity. It leaves model selection to routing and
-/// grants no tools: slice 1 is a writing task, research roles come later.
-const PLANNER_NAME: &str = "planner";
-
-const PLANNER_SYSTEM_PROMPT: &str = "\
-You are the planner for Entropy's ultra-plan mode. One planning agent drafts
-the plan document for the operator's request.
-
-Write a single Markdown plan document that covers the goal, the approach,
-the work steps, the risks, and an \"Acceptance criteria\" section of
-checkable statements. Start with one level-1 heading that names the plan.
-The document must stand on its own for the operator who reviews it.
-
-Reply with the Markdown document only: no questions, no commentary outside
-the document, and no claim of work that was not done. You have no tools.";
-
 /// One agent draft: the identity that runs and the prompt it receives. A
-/// swarm role is one of these plus its own cost and tool ceilings, added in
-/// a later slice.
+/// swarm role is one of these; the identity's tool allowlist is the role's
+/// tool ceiling (empty means no tools).
 pub(crate) struct Role {
     pub agent: AgentDefinition,
     pub prompt: String,
@@ -73,168 +58,148 @@ pub(crate) enum RoleOutcome {
 pub(crate) enum DraftError {
     NotFound(String),
     Conflict(String),
+    /// The request itself is wrong (an unknown role agent, revision
+    /// feedback that names no role). The plan is untouched.
+    Invalid(String),
 }
 
 impl DraftError {
     pub(crate) fn message(&self) -> String {
         match self {
-            Self::NotFound(message) | Self::Conflict(message) => message.clone(),
+            Self::NotFound(message) | Self::Conflict(message) | Self::Invalid(message) => {
+                message.clone()
+            }
         }
     }
 }
 
-fn planner_role(plan: &PlanArtifact) -> Role {
-    Role {
-        agent: AgentDefinition {
-            name: PLANNER_NAME.into(),
-            soul_md: String::new(),
-            system_prompt: PLANNER_SYSTEM_PROMPT.into(),
-            model: String::new(),
-            planner_model: None,
-            editor_model: None,
-            tool_allow: Vec::new(),
-            scope: AgentScope::Global,
-        },
-        prompt: plan.source_prompt.clone(),
-    }
+/// The default number of role runs in flight when a launch does not choose
+/// one. The cap is a per-launch choice, never a stored project setting.
+pub(crate) const DEFAULT_SWARM_SIZE: usize = 2;
+/// The most operator-defined extra roles one launch may add.
+pub(crate) const MAX_EXTRA_ROLES: usize = 8;
+/// The most role runs one launch may have in flight.
+pub(crate) const MAX_SWARM_SIZE: usize = 32;
+
+/// The role names the swarm owns; an extra role may not take one.
+pub(crate) const RESERVED_ROLE_NAMES: [&str; 5] =
+    ["builder", "critic", "acceptance", "researcher", "planner"];
+
+/// One operator-defined extra role of a launch: a label, the task prompt the
+/// role receives, and the stored agent identity it runs as.
+#[derive(Debug, Clone)]
+pub(crate) struct ExtraRole {
+    pub name: String,
+    pub prompt: String,
+    pub agent: String,
 }
 
-/// Draft one plan artifact with the single planner role. The state machine
-/// lives in the board store: this records the intent before the first model
-/// call, then writes the outcome (or the failure) as durable evidence.
-pub(crate) fn draft(c: &Controller, plan_id: &str) -> Result<PlanArtifact, DraftError> {
-    let conflict = |err: crate::board::BoardError| DraftError::Conflict(err.to_string());
-    let plan = c
-        .board
-        .plan_artifact(plan_id)
-        .map_err(conflict)?
-        .ok_or_else(|| DraftError::NotFound(format!("plan artifact {plan_id}")))?;
-    let settings = c
-        .board
-        .project_settings(&plan.project_id)
-        .map_err(|err| DraftError::Conflict(err.to_string()))?;
-    if settings.offline {
-        return Err(DraftError::Conflict(
-            "The project has inference offline.".into(),
-        ));
-    }
-    // Persist the intent before the first effect.
-    let plan = c.board.begin_plan_draft(plan_id).map_err(conflict)?;
+/// The per-launch choices of a swarm draft. None of them is a stored project
+/// setting: the operator chooses them when launching the draft.
+#[derive(Debug, Default)]
+pub(crate) struct DraftRequest {
+    /// Operator-defined extra roles, in addition to the four defaults.
+    pub roles: Vec<ExtraRole>,
+    /// The most role runs in flight (the swarm size cap).
+    pub swarm_size: usize,
+    /// The cost ceiling for this launch; `None` falls back to the ceiling
+    /// stored with the plan.
+    pub cost_ceiling_usd: Option<f64>,
+}
 
-    let card = match c.board.create_card(
-        &plan.project_id,
-        &format!("Draft plan: {}", plan.title),
-        &format!("Single-agent plan draft for plan artifact {}.", plan.id),
-        0,
-        &[],
-    ) {
-        Ok(card) => card,
-        Err(err) => return Err(conflict(err)),
-    };
-    if let Some(ceiling) = plan.cost_ceiling_usd {
-        if let Err(err) = c.board.save_card_spending(
-            &card.id,
-            &CardLimit {
-                limit_usd: Some(ceiling),
-            },
-        ) {
-            return Err(conflict(err));
-        }
-    }
-    let session = match c.sessions.create(
-        PLANNER_NAME,
-        &plan.project_id,
-        &format!("Draft plan: {}", plan.title),
-    ) {
-        Ok(session) => session,
-        Err(err) => {
-            let _ = c.board.fail_plan_draft(
-                &plan.id,
-                failed_run(&card.id, "", "unresolved", err.to_string()),
-                SpendSnapshot::default(),
-            );
-            return Err(DraftError::Conflict(err.to_string()));
-        }
-    };
-    if let Err(err) = c.sessions.link_card(&card.id, &session.id) {
-        let _ = c.board.fail_plan_draft(
-            &plan.id,
-            failed_run(&card.id, &session.id, "unresolved", err.to_string()),
-            SpendSnapshot::default(),
-        );
-        return Err(DraftError::Conflict(err.to_string()));
-    }
-
-    let result = run_role(
-        c,
-        &plan,
-        &card,
-        &session.id,
-        &planner_role(&plan),
-        &settings,
-    );
-    let spend = spend_snapshot(c, &plan.project_id, &session.id);
-    let model = result.model;
-    let model_label = model
-        .as_ref()
-        .map(|(name, model)| format!("{name}:{model}"))
-        .unwrap_or_else(|| "unresolved".into());
-    match result.outcome {
-        RoleOutcome::Completed(markdown) => c
-            .board
-            .complete_plan_draft(
-                &plan.id,
-                &markdown,
-                DraftRun {
-                    card: card.id.clone(),
-                    session: session.id.clone(),
-                    model: model_label,
-                    outcome: DraftOutcome::Completed,
-                    error: None,
-                    at: chrono::Utc::now(),
-                },
-                spend,
-            )
-            .map_err(conflict),
-        RoleOutcome::Failed(failure) => {
-            let (outcome, message) = match failure {
-                RunFailure::StoppedAtCostCeiling(reason) => {
-                    (DraftOutcome::StoppedAtCostCeiling, reason)
+impl DraftRequest {
+    /// Parse the draft request body. A missing or empty body is the default
+    /// launch: the four default roles, the default cap, the stored ceiling.
+    pub(crate) fn from_payload(payload: &serde_json::Value) -> Result<Self, String> {
+        let payload = payload
+            .as_object()
+            .ok_or("The draft body must be a JSON object.")?;
+        let mut request = DraftRequest::default();
+        match payload.get("roles") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Array(items)) => {
+                if items.len() > MAX_EXTRA_ROLES {
+                    return Err(format!(
+                        "A launch may add at most {MAX_EXTRA_ROLES} extra roles."
+                    ));
                 }
-                RunFailure::Failed(message) => (DraftOutcome::Failed, message),
-            };
-            c.board
-                .fail_plan_draft(
-                    &plan.id,
-                    DraftRun {
-                        card: card.id.clone(),
-                        session: session.id.clone(),
-                        model: model_label,
-                        outcome,
-                        error: Some(message.clone()),
-                        at: chrono::Utc::now(),
-                    },
-                    spend,
-                )
-                .map_err(conflict)?;
-            Err(DraftError::Conflict(message))
+                for item in items {
+                    let role = item
+                        .as_object()
+                        .ok_or("Every extra role must be a JSON object.")?;
+                    let text = |key: &str, limit: usize| -> Result<String, String> {
+                        let value = role
+                            .get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .ok_or_else(|| format!("Every extra role needs a {key}."))?
+                            .to_owned();
+                        if value.len() > limit || value.contains('\0') {
+                            return Err(format!(
+                                "The extra role {key} must be 1 to {limit} bytes without NUL."
+                            ));
+                        }
+                        Ok(value)
+                    };
+                    let name = text("name", 96)?;
+                    if RESERVED_ROLE_NAMES.contains(&name.as_str()) {
+                        return Err(format!(
+                            "The role name '{name}' belongs to the built-in swarm roles."
+                        ));
+                    }
+                    if request.roles.iter().any(|role| role.name == name) {
+                        return Err(format!("The extra role name '{name}' is a duplicate."));
+                    }
+                    let prompt = text("prompt", 65_536)?;
+                    let agent = text("agent", 96)?;
+                    request.roles.push(ExtraRole {
+                        name,
+                        prompt,
+                        agent,
+                    });
+                }
+            }
+            Some(_) => return Err("roles must be an array of role objects.".into()),
         }
+        match payload.get("swarm_size") {
+            None | Some(serde_json::Value::Null) => request.swarm_size = DEFAULT_SWARM_SIZE,
+            Some(value) => {
+                let size = value.as_u64().ok_or("swarm_size must be a whole number.")?;
+                if !(1..=MAX_SWARM_SIZE as u64).contains(&size) {
+                    return Err(format!(
+                        "swarm_size must be between 1 and {MAX_SWARM_SIZE}."
+                    ));
+                }
+                request.swarm_size = size as usize;
+            }
+        }
+        match payload.get("cost_ceiling_usd") {
+            None | Some(serde_json::Value::Null) => request.cost_ceiling_usd = None,
+            Some(value) => {
+                let ceiling = value
+                    .as_f64()
+                    .ok_or("cost_ceiling_usd must be a number or null.")?;
+                crate::spending::valid(Some(ceiling))?;
+                request.cost_ceiling_usd = Some(ceiling);
+            }
+        }
+        Ok(request)
     }
 }
 
-fn failed_run(card: &str, session: &str, model: &str, error: String) -> DraftRun {
-    DraftRun {
-        card: card.into(),
-        session: session.into(),
-        model: model.into(),
-        outcome: DraftOutcome::Failed,
-        error: Some(error),
-        at: chrono::Utc::now(),
-    }
+/// Draft one plan artifact with the planning swarm. The orchestration lives
+/// in plans_swarm; this entry keeps the artifact-facing surface in one place.
+pub(crate) fn draft(
+    c: &Controller,
+    plan_id: &str,
+    request: &DraftRequest,
+) -> Result<PlanArtifact, DraftError> {
+    crate::plans_swarm::draft(c, plan_id, request)
 }
 
 /// The spend recorded for one draft session, priced like Stats.
-fn spend_snapshot(c: &Controller, project: &str, session: &str) -> SpendSnapshot {
+pub(crate) fn spend_snapshot(c: &Controller, project: &str, session: &str) -> SpendSnapshot {
     crate::spending::session_view(c, project, session)
         .ok()
         .and_then(|view| view.get("spend").cloned())
@@ -243,17 +208,19 @@ fn spend_snapshot(c: &Controller, project: &str, session: &str) -> SpendSnapshot
 }
 
 /// The outcome of one role draft plus the model identity for provenance.
-struct RoleResult {
-    outcome: RoleOutcome,
-    model: Option<(String, String)>,
+pub(crate) struct RoleResult {
+    pub(crate) outcome: RoleOutcome,
+    pub(crate) model: Option<(String, String)>,
 }
 
 /// Run one role as a plan draft: the session is already created and linked,
 /// one AgentLoop runs under the project RunMeter and the provider
 /// ConcurrencyGate, and the final assistant message is captured as the
-/// deliverable. A later slice calls this per swarm role with role-specific
-/// ceilings.
-fn run_role(
+/// deliverable. The swarm orchestrator calls this per role; the role's tool
+/// ceiling is its agent identity's tool allowlist, and plan roles are not
+/// permission-checked runs, so the controller's permission store does not
+/// gate them - the launch-time roster does.
+pub(crate) fn run_role(
     c: &Controller,
     plan: &PlanArtifact,
     card: &crate::board::Card,
@@ -291,22 +258,20 @@ fn run_role(
         }
     };
     let route = ProviderAdapter::route_for(&provider);
-    let catalogue = RunContext::recipe_step(
-        RunIdentity::new(
-            c.platform,
-            &plan.project_id,
-            &role.agent.name,
-            None,
-            &card.id,
-        ),
-        &c.permissions,
-        // The artifact deliverable is markdown, not the card-plan JSON
-        // contract, so the planner does not run in plan-output mode.
-        false,
-        &[],
-        &[],
-        &[],
-    );
+    // The artifact deliverable is markdown, not the card-plan JSON contract,
+    // and a role's tool ceiling is its identity's allowlist: an empty
+    // allowlist grants no tools.
+    let tools = role.agent.tool_allow.clone();
+    let role_tools = |identity: RunIdentity| {
+        RunContext::card(identity, None, false, &[], &tools).restrict_to(&tools)
+    };
+    let catalogue = role_tools(RunIdentity::new(
+        c.platform,
+        &plan.project_id,
+        &role.agent.name,
+        None,
+        &card.id,
+    ));
     let schemas = match crate::subagents::schemas(c, &catalogue, None, false, false) {
         Ok(schemas) => schemas,
         Err(err) => {
@@ -354,20 +319,13 @@ fn run_role(
             }
             Ok(())
         });
-    let run_context = RunContext::recipe_step(
-        RunIdentity::new(
-            c.platform,
-            &plan.project_id,
-            &role.agent.name,
-            Some(session_id),
-            &card.id,
-        ),
-        &c.permissions,
-        false,
-        &[],
-        &[],
-        &[],
-    )
+    let run_context = role_tools(RunIdentity::new(
+        c.platform,
+        &plan.project_id,
+        &role.agent.name,
+        Some(session_id),
+        &card.id,
+    ))
     .with_wiring(RunWiring {
         sessions: Some(&c.sessions),
         session_id: Some(session_id),
