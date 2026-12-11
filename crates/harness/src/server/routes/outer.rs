@@ -1034,6 +1034,78 @@ group! {
 }
 
 group! {
+    ModelRoutes, |api, call, op| api.handle_model_routes(op, call),
+    // model-routes
+    GetModelRoutes {
+        ("GET", "/api/model-routes", Viewer),
+    }
+    PostModelRoutes {
+        ("POST", "/api/model-routes", Admin),
+    }
+    GetModelRoutesKey {
+        ("GET", "/api/model-routes/{key}", Viewer),
+    }
+    DeleteModelRoutesKey {
+        ("DELETE", "/api/model-routes/{key}", Admin),
+    }
+}
+
+group! {
+    Notifications, |api, call, op| api.handle_notifications(op, call),
+    // notifications
+    GetNotifications {
+        ("GET", "/api/notifications", Viewer),
+    }
+    PostNotificationsIdRead {
+        ("POST", "/api/notifications/{id}/read", Operator),
+    }
+}
+
+group! {
+    Lsp, |api, call, op| api.handle_lsp(op, call),
+    // lsp
+    GetLsp {
+        ("GET", "/api/lsp", Viewer),
+    }
+    PutLspLanguage {
+        ("PUT", "/api/lsp/{language}", Admin),
+    }
+}
+
+group! {
+    Concurrency, |api, call, op| api.handle_concurrency(op, call),
+    // concurrency
+    GetConcurrency {
+        ("GET", "/api/concurrency", Viewer),
+    }
+    PutConcurrencyId {
+        ("PUT", "/api/concurrency/{id}", Admin),
+    }
+}
+
+group! {
+    Compaction, |api, call, op| api.handle_compaction(op, call),
+    // compaction
+    PostCompaction {
+        ("POST", "/api/compaction", Operator),
+    }
+    PostCompactionShake {
+        ("POST", "/api/compaction/shake", Operator),
+    }
+}
+
+group! {
+    Tools, |api, call, op| api.handle_tools(op, call),
+    // tools
+    GetToolsCatalogue {
+        ("GET", "/api/tools/catalogue", Viewer, NoBody, "200", "CatalogueTool[]" ; query ["project", "profile"]),
+    }
+    GetTools {
+        ("GET", "/api/tools", Viewer ; query ["project"]),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),

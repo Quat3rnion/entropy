@@ -311,14 +311,6 @@ operations! {
         ("POST", "/api/auth/revoke", Viewer),
     }
 
-    // compaction
-    PostCompaction {
-        ("POST", "/api/compaction", Operator),
-    }
-    PostCompactionShake {
-        ("POST", "/api/compaction/shake", Operator),
-    }
-
     // context
     GetContext {
         ("GET", "/api/context", Viewer),
@@ -339,47 +331,9 @@ operations! {
         ("GET", "/api/skills", Viewer),
     }
 
-    // model-routes
-    GetModelRoutes {
-        ("GET", "/api/model-routes", Viewer),
-    }
-    PostModelRoutes {
-        ("POST", "/api/model-routes", Admin),
-    }
-    GetModelRoutesKey {
-        ("GET", "/api/model-routes/{key}", Viewer),
-    }
-    DeleteModelRoutesKey {
-        ("DELETE", "/api/model-routes/{key}", Admin),
-    }
-
-    // concurrency
-    GetConcurrency {
-        ("GET", "/api/concurrency", Viewer),
-    }
-    PutConcurrencyId {
-        ("PUT", "/api/concurrency/{id}", Admin),
-    }
-
     // maintenance
     PostMaintenancePrune {
         ("POST", "/api/maintenance/prune", Admin),
-    }
-
-    // lsp
-    GetLsp {
-        ("GET", "/api/lsp", Viewer),
-    }
-    PutLspLanguage {
-        ("PUT", "/api/lsp/{language}", Admin),
-    }
-
-    // tools
-    GetToolsCatalogue {
-        ("GET", "/api/tools/catalogue", Viewer, NoBody, "200", "CatalogueTool[]" ; query ["project", "profile"]),
-    }
-    GetTools {
-        ("GET", "/api/tools", Viewer ; query ["project"]),
     }
 
     // agents
@@ -423,14 +377,6 @@ operations! {
     // effects
     GetEffectsKey {
         ("GET", "/api/effects/{key}", Viewer),
-    }
-
-    // notifications
-    GetNotifications {
-        ("GET", "/api/notifications", Viewer),
-    }
-    PostNotificationsIdRead {
-        ("POST", "/api/notifications/{id}/read", Operator),
     }
 
 }

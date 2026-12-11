@@ -16,6 +16,8 @@ mod boards;
 mod chat;
 mod checkpoints;
 mod commands;
+mod compaction;
+mod concurrency;
 mod connected_forge;
 mod event_memory;
 mod extensions;
@@ -25,10 +27,13 @@ mod git;
 mod hosts;
 mod interactions;
 mod knowledge;
+mod lsp;
 mod mcp;
 mod memory;
 mod messages;
 mod messaging_gateway;
+mod model_routes;
+mod notifications;
 mod openapi;
 mod panel;
 mod permissions;
@@ -46,6 +51,7 @@ mod schedules;
 mod sessions;
 mod skills_hub;
 pub(crate) mod tool_catalogue;
+mod tools;
 mod trajectories;
 mod transfers;
 
@@ -512,38 +518,6 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            PostCompaction => {
-                let payload: Value = match serde_json::from_str(body) {
-                    Ok(value) => value,
-                    Err(err) => return bad(&err.to_string()),
-                };
-                let messages: Vec<crate::compaction::CompactMessage> =
-                    match serde_json::from_value(payload["messages"].clone()) {
-                        Ok(messages) => messages,
-                        Err(err) => return bad(&err.to_string()),
-                    };
-                let method = parse_compaction_method(payload["method"].as_str().unwrap_or("soft"));
-                let result =
-                    crate::compaction::compact(&messages, method, payload["focus"].as_str());
-                ok(json!(result))
-            }
-            PostCompactionShake => {
-                let payload: Value = match serde_json::from_str(body) {
-                    Ok(value) => value,
-                    Err(err) => return bad(&err.to_string()),
-                };
-                let messages: Vec<crate::compaction::CompactMessage> =
-                    match serde_json::from_value(payload["messages"].clone()) {
-                        Ok(messages) => messages,
-                        Err(err) => return bad(&err.to_string()),
-                    };
-                let target = match payload["target"].as_str().unwrap_or("elide") {
-                    "images" => crate::compaction::ShakeTarget::Images,
-                    "thinking" => crate::compaction::ShakeTarget::Thinking,
-                    _ => crate::compaction::ShakeTarget::Elide,
-                };
-                ok(json!(crate::compaction::shake(&messages, target)))
-            }
             // Latest measured context occupancy for the project chat and cards.
             // An unmeasured card has no entry.
             GetProjectsProjectContext => {
@@ -731,66 +705,6 @@ impl Api {
                     .collect::<Vec<_>>())),
                 Err(err) => bad(&err),
             },
-            GetModelRoutes => {
-                let project = query_param(path, "project");
-                match self.controller.routes.list(project.as_deref()) {
-                    Ok(routes) => ok(json!(routes)),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            PostModelRoutes => {
-                let route: crate::model_routing::ModelRoute = match serde_json::from_str(body) {
-                    Ok(route) => route,
-                    Err(err) => return bad(&err.to_string()),
-                };
-                match self.controller.routes.upsert(&route) {
-                    Ok(saved) => (201, serde_json::to_string(&saved).unwrap_or_default()),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            GetModelRoutesKey => {
-                let key = &parts[2];
-                match self.controller.routes.get(key) {
-                    Ok(Some(route)) => ok(json!(route)),
-                    Ok(None) => not_found(key),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            DeleteModelRoutesKey => {
-                let key = &parts[2];
-                match self.controller.routes.delete(key) {
-                    Ok(()) => ok(json!({"key": key, "deleted": true})),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            GetConcurrency => match self.controller.gate.status_all() {
-                Ok(rows) => ok(json!(rows)),
-                Err(err) => bad(&err.to_string()),
-            },
-            PutConcurrencyId => {
-                let id = &parts[2];
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                let max = match &payload["max"] {
-                    Value::Null => None,
-                    value => match value.as_u64() {
-                        Some(max) if max <= 10_000 => Some(max),
-                        _ => return bad("max must be a positive integer (0 pauses the provider)"),
-                    },
-                };
-                let known = self
-                    .controller
-                    .providers
-                    .get(id)
-                    .map(|found| found.is_some())
-                    .unwrap_or(false);
-                if !known {
-                    return not_found(id);
-                }
-                match self.controller.gate.set_limit(id, max) {
-                    Ok(()) => ok(json!({"provider_id": id, "max": max})),
-                    Err(err) => bad(&err),
-                }
-            }
             PostMaintenancePrune => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let days = payload["keep_days"].as_u64().unwrap_or(30).clamp(1, 3650);
@@ -798,62 +712,6 @@ impl Api {
                     Ok(report) => ok(json!(report)),
                     Err(err) => bad(&err),
                 }
-            }
-            GetLsp => {
-                let rows = crate::lsp::installed_status(&self.controller.lsp);
-                let overrides = self.controller.lsp.overrides().unwrap_or_default();
-                ok(json!({"servers": rows, "overrides": overrides}))
-            }
-            PutLspLanguage => {
-                let language = &parts[2];
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                let value = crate::lsp::LanguageOverride {
-                    language: language.to_string(),
-                    command: payload["command"].as_str().map(str::to_string),
-                    enabled: payload["enabled"].as_bool().unwrap_or(true),
-                };
-                match self.controller.lsp.set_override(&value) {
-                    Ok(()) => ok(json!(value)),
-                    Err(err) => bad(&err),
-                }
-            }
-            GetToolsCatalogue => {
-                let project = query_param_text(path, "project");
-                let profile = query_param_text(path, "profile");
-                tool_catalogue::catalogue(&self.controller, project.as_deref(), profile.as_deref())
-                    .map_or_else(|err| bad(&err), ok)
-            }
-            GetTools => {
-                if self.controller.on_phone() {
-                    return ok(json!(crate::tools::ToolRegistry::for_platform(
-                        self.controller.platform
-                    )
-                    .names()
-                    .into_iter()
-                    .filter(|name| !crate::working_context::is_tool(name))
-                    .filter_map(crate::tools::schema)
-                    .collect::<Vec<_>>()));
-                }
-                let project = query_param(path, "project");
-                let mut tools = crate::tools::schemas();
-                tools.retain(|schema| {
-                    !schema["name"]
-                        .as_str()
-                        .is_some_and(crate::working_context::is_tool)
-                });
-                match self
-                    .controller
-                    .plugins
-                    .tool_registrations(project.as_deref())
-                {
-                    Ok(registrations) => tools.extend(
-                        registrations
-                            .iter()
-                            .map(crate::plugin_api::PluginRegistration::tool_schema),
-                    ),
-                    Err(err) => return bad(&err.to_string()),
-                }
-                ok(json!(tools))
             }
             PatchAgentsDefinitions | PatchProjectsProjectAgents => {
                 use crate::agents::{AgentDefinition, AgentScope};
@@ -1770,22 +1628,6 @@ impl Api {
                 match self.controller.overrides.set(&override_, expected, &agent) {
                     Ok(saved) => ok(json!(saved)),
                     Err(err) => bad(&err.to_string()),
-                }
-            }
-            GetNotifications => {
-                let unread_only = query_param(path, "unread")
-                    .map(|value| value == "1" || value == "true")
-                    .unwrap_or(false);
-                match self.controller.notifications.list(unread_only) {
-                    Ok(notices) => ok(json!(notices)),
-                    Err(err) => bad(&err),
-                }
-            }
-            PostNotificationsIdRead => {
-                let id = &parts[2];
-                match self.controller.notifications.mark_read(id) {
-                    Ok(()) => ok(json!({"id": id, "read": true})),
-                    Err(err) => bad(&err),
                 }
             }
             PostCardsCardReady => {
