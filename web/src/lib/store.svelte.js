@@ -113,7 +113,11 @@ export async function refreshBoard() {
   const token = ++boardToken;
   const next = await readAll({board: `/board?project=${enc(project)}`, settings: `/projects/${enc(project)}/settings`});
   if (token !== boardToken || project !== ui.project) return;
-  ui.board = next.board; ui.settings = next.settings; ui.boardErrors = next.errors; ui.loadedAt = Date.now();
+  // A read that failed keeps the last good board beside the error instead of blanking the page:
+  // only the first read has nothing to keep. The error banner still says what could not be read.
+  if (next.board) { ui.board = next.board; ui.loadedAt = Date.now(); }
+  if (next.settings) ui.settings = next.settings;
+  ui.boardErrors = next.errors;
   noteDone(project, next.board?.cards);
   refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks(); refreshStalled(); refreshCardContext(); refreshInteractions(); refreshCardSpending(project, token);
 }
@@ -252,7 +256,16 @@ export async function refreshDetail() {
     workspace: path + '/workspace', budget: path + '/budget', patch: path + '/patch'
   });
   Object.assign(next, await childRead);
-  if (token === detailToken && id === ui.selected) ui.detail = next;
+  if (token !== detailToken || id !== ui.selected) return;
+  // Reconcile in place: a read that failed keeps the last good value of its section instead of
+  // blanking it, so one bad read cannot make the drawer flash. The banner lists what failed.
+  const prev = ui.detail;
+  const merged = {errors: next.errors};
+  for (const key of ['card', 'checks', 'attempts', 'events', 'workspace', 'budget', 'patch', 'children']) {
+    merged[key] = next[key] ?? prev?.[key] ?? null;
+  }
+  merged.childrenError = merged.children != null ? '' : next.childrenError ?? '';
+  ui.detail = merged;
 }
 
 export function selectCard(id, tab) {

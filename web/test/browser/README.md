@@ -355,3 +355,13 @@ page origin, so no token or cookie can ride along), the Copy button puts the add
 plain-HTTP notes match the origin the browser uses (both show on the scratch controller, which is http on 127.0.0.1). One
 test decodes the rendered code with `zbarimg` and compares it with the expected `entropy-controller:` payload; it skips when
 zbarimg is not installed.
+
+## Board refresh stability (t_b6d47873)
+
+`suites/refresh-flash.cjs` covers the board and the card drawer against the 5s controller poll. With unchanged data it
+records every mutation (MutationObserver) inside the board panel, the goals panel and an open drawer, and fails when a watched
+card node, column or drawer section is re-created or moved, when a loading, empty or unavailable state appears even briefly,
+or when the drawer loses its scroll position or focused element. It proves the window spanned real polls by counting
+`GET /api/board` requests. The `WRITE` test creates a card through the API, marks it ready through the API and asserts only
+that card's row updates. Needs a scratch controller (the read-only pass, and `WITH_WRITES=1` for the WRITE test);
+screenshots go to `SHOT_DIR` when set.
