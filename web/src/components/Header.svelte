@@ -1,5 +1,5 @@
 <script>
-  import {ui, focusProjects, projectLabel, activeTheme, themePair, useMode} from '../lib/store.svelte.js';
+  import {ui, projectLabel, activeTheme, themePair, useMode} from '../lib/store.svelte.js';
   import {connection, shortId} from '../lib/format.js';
   import {viewLabel} from '../lib/nav.js';
   import UserMenu from './UserMenu.svelte';
@@ -15,13 +15,13 @@
 </script>
 
 <header class="topbar" data-titlebar={desktop.titleBar ? '' : undefined} use:titlebar>
-  <button class="btn icon menu" aria-label="Open navigation" aria-expanded={ui.rail} aria-controls="workspace" onclick={() => (ui.rail = !ui.rail)}>Menu</button>
   <span class="brand">
     <img src="./favicon.svg" width="26" height="26" alt="">
     <span class="hide-s">Entropy</span> <span class="muted hide-s">operator</span>
   </span>
-  <button class="proj-now" onclick={focusProjects} aria-label={ui.project ? `Current project: ${pname}. Go to the project list` : 'No project open. Go to the project list'} title="Projects are listed in the left sidebar">
+  <button class="proj-now" onclick={() => (ui.projectSwitcher = true)} aria-haspopup="dialog" aria-expanded={ui.projectSwitcher} aria-label={ui.project ? `Current project: ${pname}. Switch project` : 'No project open. Switch project'} title="Switch project">
     <span class="truncate pn">{ui.project ? pname : 'None open'}</span>{#if ui.project}<code class="faint xs">{shortId(ui.project)}</code>{/if}
+    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" style="flex:none"><path d="m4 6 4 4 4-4"/></svg>
   </button>
   <span class="view-name" data-view-name aria-hidden="true">{viewLabel(ui.view)}</span>
   <span class="grow"></span>

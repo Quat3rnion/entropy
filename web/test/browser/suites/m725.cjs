@@ -60,7 +60,7 @@ module.exports = suite('m725', [
     const page = await ctx.newPage();
     try {
       await page.goto(`${BASE}?project=${encodeURIComponent(t.data.projectId)}`); await page.locator('.topbar').waitFor(); await page.waitForLoadState('networkidle').catch(() => {});
-      await page.getByRole('button', {name: 'Open navigation'}).tap(); await page.waitForTimeout(260); await page.locator('#view-chat').tap(); await page.waitForTimeout(300);
+      await page.getByRole('navigation', {name: 'Quick navigation'}).getByRole('button', {name: 'More', exact: true}).tap(); await page.waitForTimeout(260); await page.locator('#view-chat').tap(); await page.waitForTimeout(300);
       const b = page.getByRole('button', {name: 'About the composer', exact: true});
       await b.waitFor(); await b.scrollIntoViewIfNeeded();
       const pop = page.locator('#' + await b.getAttribute('aria-controls'));

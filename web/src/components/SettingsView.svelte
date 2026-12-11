@@ -50,6 +50,28 @@
   ];
   // Sections whose changes need the admin role while sign-in is on (lib/auth.js mirrors the controller's table).
   const ADMIN_CC = ['providers', 'agents', 'permissions', 'lsp', 'schedules'];
+  let query = $state(''), search = $state();
+  const terms = $derived(query.trim().toLowerCase().split(/\s+/));
+  const matches = $derived(GROUPS.map(([name, scope, why, items]) => [
+    name, scope, why, items.filter(([id, label]) => terms.every(term =>
+      `${name} ${scope} ${label} ${id}`.toLowerCase().includes(term)))
+  ]).filter(([, , , items]) => items.length));
+  function clearSearch() { query = ''; search.focus(); }
+  async function chooseSection(id) {
+    ui.cc = id;
+    await tick();
+    if (id === 'updates') document.getElementById('updates-heading')?.focus();
+    else if (query.trim() || matchMedia('(max-width: 900px)').matches) {
+      const panel = document.getElementById('cc-panel');
+      panel?.focus({preventScroll: true});
+      panel?.scrollIntoView({block: 'start'});
+    }
+  }
+  function searchKey(e) {
+    if (e.isComposing) return;
+    if (e.key === 'Escape' && query) { e.preventDefault(); e.stopPropagation(); clearSearch(); }
+    if (e.key === 'Enter' && matches.length) { e.preventDefault(); chooseSection(matches[0][3][0][0]); }
+  }
   let unread = $state(null);
   async function countUnread() { try { unread = (await api('/notifications?unread=1')).length; } catch { unread = null; } }
   let usageSession = $state(''), scoped = $state(null), scopedErr = $state(''), allSessions = $state(null), allSessionsErr = $state('');
@@ -87,16 +109,21 @@
   <div class="view-head"><h1 style="font-size:var(--fs-lg)">Control Center</h1><InfoNote topic="Control Center">Controller, workspace and interface settings in one place. A section is read-only unless it shows a form.</InfoNote></div>
   <div class="cc">
     <nav class="cc-nav" aria-label="Control Center sections">
-      {#each GROUPS as [name, scope, why, items] (name)}
+      <div class="cc-search">
+        <input type="search" aria-label="Search Control Center" placeholder="Search settings" bind:this={search} bind:value={query} onkeydown={searchKey} autocomplete="off" />
+        {#if query.trim()}<div class="between"><span class="small" role="status">{matches.length ? `Matches: ${matches.reduce((count, g) => count + g[3].length, 0)}` : 'No matching sections.'}</span>
+          <button class="btn small ghost" onclick={clearSearch}>Clear</button></div>{/if}
+      </div>
+      {#each matches as [name, scope, why, items] (name)}
         <div class="group" data-group={name}><div class="gh"><span class="eyebrow">{name}</span><span class="badge plain scope-badge" data-scope-badge title={why}>{scope}</span></div>
           {#each items as [id, label] (id)}
-            <button aria-current={ui.cc === id ? 'page' : undefined} onclick={async () => { ui.cc = id; if (id === 'updates') { await tick(); document.getElementById('updates-heading')?.focus(); } }}>{label}{#if id === 'receipts' && ui.receipts.length}<span class="count">{ui.receipts.length}</span>{:else if id === 'notifications' && unread}<span class="count" data-unread>{unread}</span>{/if}</button>
+            <button aria-current={ui.cc === id ? 'page' : undefined} onclick={() => chooseSection(id)}>{label}{#if id === 'receipts' && ui.receipts.length}<span class="count">{ui.receipts.length}</span>{:else if id === 'notifications' && unread}<span class="count" data-unread>{unread}</span>{/if}</button>
           {/each}
         </div>
       {/each}
     </nav>
 
-    <div class="stack" id="cc-panel">
+    <div class="stack" id="cc-panel" tabindex="-1">
     {#if ADMIN_CC.includes(ui.cc) && need('PUT', '/projects/id/settings')}<p class="note info slim" role="status" data-role-banner>Signed in as <b>{ui.auth.principal?.name}</b> ({ui.auth.principal?.role}). You can read this section. Changes that need the admin role are disabled.<RoleNeed need={need('PUT', '/projects/id/settings')} what="changes in this section" /></p>{/if}
     {#if ui.cc === 'health'}
       <section class="panel" aria-labelledby="h-h">

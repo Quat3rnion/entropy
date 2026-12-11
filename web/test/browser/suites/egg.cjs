@@ -7,7 +7,7 @@ async function run(t, shot) {
   await t.open();
   assert.equal(await dialog(t).count(), 0, 'the egg must never open by itself');
   const theme = t.page.getByRole('button', {name: 'Dark', exact: true});
-  const anchor = (await theme.isVisible()) ? theme : t.page.getByRole('button', {name: 'Open navigation'});
+  const anchor = (await theme.isVisible()) ? theme : t.page.getByRole('navigation', {name: 'Quick navigation'}).getByRole('button', {name: 'More', exact: true});
   await anchor.focus();
   for (const k of KONAMI) await t.page.keyboard.press(k);
   await dialog(t).waitFor();

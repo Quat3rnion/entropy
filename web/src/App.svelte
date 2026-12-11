@@ -139,8 +139,8 @@
 </div>
 <WindowControls base />
 
-<div class="app" class:has-drawer={drawerOpen} style:--drawer-w="{width}px">
-  <Rail inert={cardSheet} />
+<div class="app" class:has-drawer={drawerOpen} class:icons-only={ui.iconsOnly && !narrow} style:--drawer-w="{width}px">
+  <Rail {narrow} inert={cardSheet} />
   {#if ui.rail}<!-- svelte-ignore a11y_click_events_have_key_events -->
     <div class="scrim rail-scrim" role="presentation" onclick={() => (ui.rail = false)}></div>{/if}
   <main id="main" class="main" tabindex="-1" inert={railSheet || cardSheet}>

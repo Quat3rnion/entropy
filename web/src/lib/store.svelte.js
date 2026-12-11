@@ -24,7 +24,7 @@ const systemQuery = typeof matchMedia === 'function' ? matchMedia('(prefers-colo
 export const ui = $state({
   ...initial,
   customThemes: themes.loadCustom(storage), systemDark: systemQuery ? systemQuery.matches : true,
-  rail: false, palette: false, cc: 'health',
+  rail: false, projectSwitcher: false, palette: false, cc: 'health',
   selected: urlProject && urlCard ? urlCard : '', tab: urlProject && urlCard ? 'publish' : 'overview',
   board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '', session: '',
@@ -67,6 +67,7 @@ if (typeof document !== 'undefined') {
     });
     $effect(() => {
       prefs.save(storage, $state.snapshot({
+        iconsOnly: ui.iconsOnly, favouriteViews: ui.favouriteViews, recentViews: ui.recentViews, foldedGroups: ui.foldedGroups,
         reopenChat: ui.reopenChat,
         project: ui.project, view: ui.view, boardMode: ui.boardMode, theme: ui.theme, themeFollow: ui.themeFollow, themeDark: ui.themeDark, themeLight: ui.themeLight, density: ui.density,
         grouped: ui.grouped, zen: ui.zen, chatDensity: ui.chatDensity, sessionsGrouped: ui.sessionsGrouped, celebrate: ui.celebrate, fireworkSounds: ui.fireworkSounds, fireworkVolume: ui.fireworkVolume, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, archivedProjects: ui.archivedProjects, filters: ui.filters
@@ -309,6 +310,7 @@ export const projectFocusTarget = () => document.getElementById('rail-project-se
 // Move keyboard focus to the project list in the left rail. Below 761px the rail is a slide-over, so open it first.
 export function focusProjects() {
   const narrow = typeof matchMedia !== 'undefined' && matchMedia('(max-width: 760px)').matches;
+  if (ui.iconsOnly && !narrow) { ui.projectSwitcher = true; return; }
   if (narrow) ui.rail = true;
   const go = () => projectFocusTarget()?.focus();
   if (narrow) setTimeout(go, 200); else go();

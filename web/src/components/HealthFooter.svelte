@@ -1,5 +1,8 @@
 <script>
   import {ui} from '../lib/store.svelte.js';
+  import ViewIcon from './ViewIcon.svelte';
+  import {viewLabel} from '../lib/nav.js';
+  const quick = ['board', 'chat', 'activity'];
   import {level, THRESHOLDS, usageStats, pct, liveSession, outputSpeed} from '../lib/format.js';
   let {el = $bindable()} = $props();
   const [la, lr] = THRESHOLDS.latencyMs, [ba, br] = THRESHOLDS.boardAgeS;
@@ -22,4 +25,26 @@
   <span class="item hide-s" data-tone="unknown" title="Cache read tokens divided by input, cache read and cache write tokens, across all sessions."><span class="shape" aria-hidden="true"></span>
     {ui.usage ? (ui.usage.records ? `Cache read share ${pct(stats.cacheShare)} | output ${speed.state === 'known' ? speed.text + ' tok/s' : 'speed unknown'}` : 'No usage recorded') : ui.usageError ? 'Usage unavailable' : 'Usage loading'}</span>
   <span class="item lead hide-s" data-tone="info"><span class="shape" aria-hidden="true"></span>Trust is enforced by the controller. Logs are redacted here.</span>
+  <nav class="quick" aria-label="Quick navigation">
+    {#each quick as id (id)}
+      <button aria-current={ui.view === id ? 'page' : undefined} onclick={() => { ui.view = id; window.scrollTo({top: 0, behavior: 'instant'}); }}>
+        <ViewIcon name={id} />{viewLabel(id)}
+      </button>
+    {/each}
+    <button class="menu" aria-label="More" aria-expanded={ui.rail} aria-controls="workspace" class:active={!quick.includes(ui.view)} onclick={() => (ui.rail = true)}>
+      <ViewIcon name="more" />More
+    </button>
+  </nav>
 </footer>
+
+<style>
+  .quick { display: none; }
+  @media (max-width: 760px) {
+    .foot { min-height: 0; padding: var(--s-1) var(--s-2) max(var(--s-1), env(safe-area-inset-bottom)); gap: var(--s-1) var(--s-2); justify-content: space-around; }
+    .foot .item { gap: var(--s-1); }
+    .quick { flex-basis: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s-1); }
+    .quick button { display: flex; flex-direction: column; justify-content: center; align-items: center; min-height: calc(var(--ctl) + var(--s-1)); border-radius: var(--r-md); border: none; background: transparent; color: var(--text-2); font-size: var(--fs-xs); font-weight: 600; cursor: pointer; }
+    .quick button:hover { background: var(--surface-2); }
+    .quick button:is([aria-current], .active, :active) { background: var(--accent-soft); color: var(--accent); }
+  }
+</style>

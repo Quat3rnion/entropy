@@ -21,6 +21,61 @@ const noOverflow = async t => { const w = await t.page.evaluate(() => document.d
 const firstCard = 'table.data tbody tr:not(.grp) .cell-title, .k-card';
 
 module.exports = suite('navigation', [
+  {name: 'Workspace shortcuts: a project switcher, saved favourites, recent views and collapsible groups', boardMode: 'kanban', viewports: ['desktop', 'laptop', 'mobile'], needs: ['cards'], fn: async t => {
+    await mockProjects(t); await t.open();
+    await t.shot(`workspace-${t.vpName}.png`);
+    await t.page.locator('.proj-now').click();
+    await t.shot(`projects-${t.vpName}.png`);
+    const dialog = t.page.getByRole('dialog', {name: 'Switch project'});
+    assert.ok(await dialog.isVisible());
+    const field = dialog.getByRole('searchbox', {name: 'Search projects'});
+    await field.fill('alpha');
+    assert.equal(await dialog.locator('.proj-item').count(), 1);
+    await field.press('Escape'); assert.equal(await field.inputValue(), '');
+    await field.press('Escape'); await dialog.waitFor({state:'detached'});
+    assert.ok(await t.page.locator('.proj-now').evaluate(el => el === document.activeElement));
+    if (t.vp.width <= 760) {
+      const nav = t.page.getByRole('navigation', {name: 'Quick navigation'});
+      assert.deepEqual(await nav.getByRole('button').allInnerTexts(), ['Board','Chat','Activity','More']);
+      for (const name of ['Chat', 'Activity', 'Board']) {
+        await nav.getByRole('button', {name}).click();
+        assert.equal(urlView(t), name.toLowerCase());
+      }
+    }
+    await t.openRail();
+    const work = t.rail().getByRole('button', {name: 'Work', exact: true});
+    await work.press('Enter');
+    assert.equal(await work.getAttribute('aria-expanded'), 'false');
+    assert.ok(!await t.page.locator('#view-plans').isVisible());
+    await work.press('Enter');
+    await t.rail().getByRole('button', {name: 'Favourite Board'}).click();
+    await t.page.locator('#view-plans').click();
+    await t.page.reload(); await t.openRail();
+    await t.rail().getByRole('button', {name: 'Favourite: Board'}).waitFor();
+    await t.shot(`shortcuts-${t.vpName}.png`);
+    await t.rail().getByRole('button', {name: 'Favourite: Board'}).click();
+    await t.openRail(); await t.rail().getByRole('button', {name: 'Recent: Plans'}).waitFor();
+    if (t.vp.width > 760) {
+      const toggle = t.rail().getByRole('button', {name: 'Icons only'});
+      await toggle.click();
+      assert.ok((await t.rail().boundingBox()).width < 80);
+      await t.shot(`icons-${t.vpName}.png`);
+      await t.page.reload(); await t.rail().waitFor();
+      assert.ok((await t.rail().boundingBox()).width < 80);
+      await toggle.press('Enter');
+      assert.ok((await t.rail().boundingBox()).width > 200);
+    }
+    await t.page.locator('#view-settings').click();
+    if (t.vp.width <= 760) await t.page.locator('.rail').waitFor({state: 'hidden'});
+    const search = t.page.getByRole('searchbox', {name: 'Search Control Center'});
+    await search.fill('nothing matched');
+    await t.page.getByText('No matching sections.').waitFor();
+    await search.fill('tool perm');
+    await t.shot(`settings-${t.vpName}.png`);
+    await search.press('Enter');
+    await t.page.locator('.cc-nav [aria-current=page]').filter({hasText: 'Tool permissions'}).waitFor();
+    await noOverflow(t);
+  }},
   // ================= Project switcher =================
   {name: 'rail switcher: lists every controller project with name, short id, directory or remote hint and exactly one Current marker', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     await mockProjects(t); await t.open(); await t.openRail(); const rows = await items(t).evaluateAll(es => es.map(e => ({id: e.dataset.project, text: e.innerText.replace(/\s+/g, ' '), cur: e.getAttribute('aria-current')})));
@@ -30,7 +85,7 @@ module.exports = suite('navigation', [
     assert.equal(rows.filter(r => r.id !== t.data.projectId && /Current/.test(r.text)).length, 0, 'Current marker on another project');
     assert.match(await t.rail().locator('#rail-projects').innerText(), /Projects\s*\d+/i); await noOverflow(t); await t.shot(`sw-list-${t.vpName}.png`);
   }},
-  {name: 'rail switcher: clicking a project switches to it (address, marker, header display) without a header picker', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+  {name: 'rail switcher: clicking a project updates its address, marker and header without duplicating the list', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     await mockProjects(t); await t.open(); await t.openRail(); await items(t).filter({hasText: 'Alpha service'}).click(); await t.page.waitForTimeout(300);
     assert.equal(urlProject(t), extra[0].id); await t.openRail(); assert.equal(await items(t).filter({hasText: 'Alpha service'}).getAttribute('aria-current'), 'true'); assert.equal(await items(t).evaluateAll(es => es.filter(e => e.getAttribute('aria-current') === 'true').length), 1);
     assert.match(await t.page.locator('.proj-now').innerText(), /Alpha service/); assert.match(await t.page.locator('.proj-now').textContent(), /aaaaaaaa/, 'the short id is in the header display (hidden visually at 360px)');
@@ -55,11 +110,17 @@ module.exports = suite('navigation', [
     await mockProjects(t); await t.open(); const s = search(t); await s.fill('beta'); await t.page.keyboard.press('Escape'); assert.equal(await s.inputValue(), '', 'Escape did not clear the search'); assert.equal(await items(t).count(), t.data.projects.length + 2);
     await s.fill('beta'); await t.page.keyboard.press('Enter'); await t.page.waitForTimeout(250); assert.equal(urlProject(t), extra[1].id);
   }},
-  {name: 'header project display: shows the current name and short id, goes to the rail search, and is not the only way to switch', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+  {name: 'header project display opens the same searchable project list in a dialog', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    await mockProjects(t);
     await t.open(); const b = t.page.locator('.proj-now'); const p = t.data.projects.find(p => p.id === t.data.projectId); assert.ok((await b.innerText()).includes(p.name));
-    assert.match(await b.getAttribute('aria-label'), /^Current project: .*Go to the project list/); assert.equal(await t.page.getByRole('combobox', {name: 'Project', exact: true}).count(), 0);
-    await b.click(); await t.page.waitForTimeout(450); assert.equal(await active(t), 'rail-project-search'); assert.ok(await t.page.evaluate(() => { const r = document.querySelector('.rail').getBoundingClientRect(); return r.left >= 0 && r.width > 100; }), 'the rail is not on screen');
-    assert.ok(await t.rail().getByRole('list', {name: 'Projects'}).isVisible());
+    assert.match(await b.getAttribute('aria-label'), /^Current project: .*Switch project/); assert.equal(await b.getAttribute('aria-haspopup'), 'dialog');
+    await b.click(); const dlg = t.page.getByRole('dialog', {name: 'Switch project'}); await dlg.waitFor();
+    assert.equal(await active(t), 'rail-project-search');
+    assert.ok(await dlg.getByRole('list', {name: 'Projects'}).isVisible());
+    assert.equal(await t.page.locator('#rail-project-list').count(), 1);
+    const q = dlg.getByRole('searchbox'); await q.fill('Beta docs'); await q.press('Enter');
+    await dlg.waitFor({state:'detached'}); assert.equal(urlProject(t), extra[1].id);
+    assert.match(await b.innerText(), /Beta docs/);
   }},
   {name: 'rail switcher: the Projects panel lists projects and links to the Projects page, where create, enroll and clone sit (M7.36)', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     await t.open(); await t.openRail(); const panel = t.rail().locator('section[aria-labelledby=rail-projects]'); assert.equal(await panel.locator('.proj-list').count(), 1); assert.equal(await panel.locator('details.mini').count(), 0);
@@ -86,11 +147,11 @@ module.exports = suite('navigation', [
     let o = await outline(); assert.ok(o.w >= 2 && o.s !== 'none', 'header display: ' + JSON.stringify(o));
     await search(t).focus(); await t.page.keyboard.press('ArrowDown'); o = await outline(); assert.ok(o.w >= 2 && o.s !== 'none', 'project item: ' + JSON.stringify(o)); await t.shot('sw-focus.png');
   }},
-  {name: 'slide-over rail (<= 760px): sits above its scrim, moves focus to the current view in its navigation, and Escape closes it and returns focus to Menu', viewports: ['mobile'], needs: ['project'], fn: async t => {
-    await t.open(); const menu = t.page.getByRole('button', {name: 'Open navigation'}); await menu.click(); await t.page.waitForTimeout(450);
+  {name: 'slide-over rail (<= 760px): sits above its scrim, moves focus to the current view in its navigation, and Escape closes it and returns focus to More', viewports: ['mobile'], needs: ['project'], fn: async t => {
+    await t.open(); const menu = t.page.getByRole('navigation', {name: 'Quick navigation'}).getByRole('button', {name: 'More', exact: true}); await menu.click(); await t.page.waitForTimeout(450);
     assert.equal(await active(t), 'view-' + (urlView(t) || 'board'), 'focus did not move to the current view in the rail'); const cov = await t.page.evaluate(coveredShare, '.rail'); assert.ok(cov.ok >= cov.total - 1, 'rail covered by ' + cov.bad.join(', '));
     assert.equal(await t.page.evaluate(() => getComputedStyle(document.querySelector('.rail-scrim')).display !== 'none'), true); await t.page.keyboard.press('Escape'); await t.page.waitForTimeout(300);
-    assert.equal(await menu.getAttribute('aria-expanded'), 'false'); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Open navigation', 'focus did not return to Menu');
+    assert.equal(await menu.getAttribute('aria-expanded'), 'false'); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'More', 'focus did not return to More');
   }},
   // ================= Navigation and layout audit =================
   {name: 'landmarks: one banner, one main, one footer, labelled navigation, unique landmark names, one h1 per view and both skip links', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {

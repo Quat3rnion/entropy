@@ -1,4 +1,4 @@
-// Views of the operator UI. The left rail is the one navigation surface (M7.18): views are listed there in these groups, in this order.
+// Views of the operator UI. The left rail lists every view in these groups, in this order.
 // A group answers "what is the operator doing": Work (cards and their flow), Code (the checkout and the forge), Intelligence (what agents know
 // and can use), Ops (running sessions and configuration). DESIGN.md says which group a new view joins.
 export const NAV_GROUPS = [

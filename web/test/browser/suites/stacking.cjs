@@ -83,7 +83,7 @@ module.exports = suite('stacking', [
   }},
   {name: 'rail slide-over is above its scrim and the drawer at 360px', viewports: ['mobile'], fn: async t => {
     await t.open(); if (t.data.cards.length) { await t.openDrawer(); await t.page.getByRole('button', {name: 'Close inspector'}).click(); }
-    await t.page.getByRole('button', {name: 'Open navigation'}).click(); await t.page.waitForTimeout(300);
+    await t.page.getByRole('navigation', {name: 'Quick navigation'}).getByRole('button', {name: 'More', exact: true}).click(); await t.page.waitForTimeout(300);
     const cov = await t.page.evaluate(coveredShare, '.rail'); assert.equal(cov.ok, cov.total, 'rail covered by ' + cov.bad.join(', '));
     const x = await t.page.evaluate(() => document.elementFromPoint(innerWidth - 6, 20)?.className); assert.match(x, /rail-scrim/, 'scrim does not cover the page behind the rail');
     const sw = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(sw <= 360);

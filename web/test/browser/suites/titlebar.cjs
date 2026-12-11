@@ -57,6 +57,7 @@ module.exports = suite('titlebar', [
     assert.equal(await max.getAttribute('aria-label'), 'Restore');
     await p.locator('.proj-now').dblclick();
     assert.deepEqual(await sent(t), [], 'a button in the header is not a drag region');
+    if (await p.getByRole('dialog', {name: 'Switch project'}).isVisible()) await p.keyboard.press('Escape');
     // Keyboard: the caption buttons are focusable and act on Enter.
     await max.focus(); await p.keyboard.press('Enter');
     assert.equal(await max.getAttribute('aria-label'), 'Maximize');

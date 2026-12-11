@@ -56,8 +56,13 @@ module.exports = suite('a11y', [
   }},
   {name: 'rail navigation: arrow keys move focus and Enter opens a view; "/" focuses search; Ctrl+K opens the palette and Enter navigates', viewports: ['desktop'], needs: ['cards'], fn: async t => {
     await t.open(); await t.page.locator('#view-board').focus(); await t.page.keyboard.press('ArrowDown');
+    assert.equal(await t.page.evaluate(() => document.activeElement.id), 'view-plans');
+    assert.equal(await t.page.locator('#view-board').getAttribute('aria-current'), 'page');
+    await t.page.keyboard.press('ArrowDown');
     assert.equal(await t.page.evaluate(() => document.activeElement.id), 'view-chat'); assert.equal(await t.page.locator('#view-chat').getAttribute('aria-current'), null, 'an arrow opened the view'); await t.page.keyboard.press('Enter');
-    assert.equal(await t.page.locator('#view-chat').getAttribute('aria-current'), 'page'); await t.page.keyboard.press('ArrowUp'); await t.page.keyboard.press('Enter'); await t.page.locator('main').click({position: {x: 5, y: 5}}); await t.page.keyboard.press('/');
+    assert.equal(await t.page.locator('#view-chat').getAttribute('aria-current'), 'page'); await t.page.keyboard.press('ArrowUp');
+    assert.equal(await t.page.evaluate(() => document.activeElement.id), 'view-plans');
+    await t.page.keyboard.press('ArrowUp'); await t.page.keyboard.press('Enter'); await t.page.locator('main').click({position: {x: 5, y: 5}}); await t.page.keyboard.press('/');
     assert.equal(await t.page.evaluate(() => document.activeElement.id), 'search');
     await t.page.keyboard.press('Control+k'); const pal = t.page.locator('.palette'); await pal.waitFor(); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('role')), 'combobox', 'palette did not take focus');
     await t.page.keyboard.press('Tab'); assert.ok(await pal.evaluate(e => e.contains(document.activeElement)), 'focus escaped the palette'); await t.page.keyboard.type('queue'); await t.page.keyboard.press('Enter');

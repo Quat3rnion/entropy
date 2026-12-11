@@ -65,31 +65,31 @@ module.exports = suite('alignment', [
     for (const w of [360, 600, 768, 1024, 1440]) {
       await t.page.setViewportSize({width: w, height: w <= 600 ? 780 : 900}); await t.page.waitForTimeout(300);
       const m = await t.page.evaluate(() => { const h = document.querySelector('.topbar'), over = [...h.querySelectorAll('*')].filter(e => e.scrollWidth > e.clientWidth + 1 && /(auto|scroll)/.test(getComputedStyle(e).overflowX)).map(e => e.className);
-        return {sw: h.scrollWidth - h.clientWidth, over, tabs: h.querySelectorAll('[role=tab], [data-view]').length, h: Math.round(h.getBoundingClientRect().height), doc: document.documentElement.scrollWidth - innerWidth, menu: getComputedStyle(h.querySelector('.menu')).display !== 'none'}; });
+        return {sw: h.scrollWidth - h.clientWidth, over, tabs: h.querySelectorAll('[role=tab], [data-view]').length, h: Math.round(h.getBoundingClientRect().height), doc: document.documentElement.scrollWidth - innerWidth, menu: getComputedStyle(document.querySelector('.foot .menu')).display !== 'none'}; });
       assert.equal(m.sw, 0, `${w}px: the header scrolls sideways by ${m.sw}`); assert.deepEqual(m.over, [], `${w}px: a header element scrolls`); assert.equal(m.tabs, 0, `${w}px: view tabs in the header`); assert.ok(m.doc <= 0, `${w}px: the page overflows by ${m.doc}`);
-      assert.ok(m.h <= 64, `${w}px: the header is ${m.h}px tall; it should be one row`); assert.equal(m.menu, w <= 760, `${w}px: the Menu button is ${m.menu ? 'shown' : 'hidden'}`); await t.shot(`nav-header-${w}.png`);
+      assert.ok(m.h <= 64, `${w}px: the header is ${m.h}px tall; it should be one row`); assert.equal(m.menu, w <= 760, `${w}px: the More button is ${m.menu ? 'shown' : 'hidden'}`); await t.shot(`nav-header-${w}.png`);
     }
     const groups = await t.page.locator('nav[aria-label=Views] [data-nav-group]').evaluateAll(es => es.map(g => ({id: g.dataset.navGroup, views: [...g.querySelectorAll('[data-view]')].map(b => b.dataset.view)})));
     assert.deepEqual(groups, NAV_GROUPS.map(g => ({id: g.id, views: g.views.map(v => v[0])}))); assert.equal(await t.page.locator('nav[aria-label=Views] [aria-current=page]').count(), 1); assert.equal(await t.page.locator('nav[aria-label=Views] [tabindex="0"]').count(), 1, 'the nav is not one tab stop');
   }},
-  {name: 'navigation: every view is reachable by keyboard through the rail (Tab into the nav, arrows, Enter); at 360px through the Menu button and the rail drawer', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'navigation: every view is reachable by keyboard through the rail (Tab into the nav, arrows, Enter); at 360px through the More button and the rail drawer', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.open(); const views = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.dataset.view)); const mobile = t.vp.width <= 760;
     const focusNav = async () => {
       if (mobile) { await t.page.locator('.menu').focus(); await t.page.keyboard.press('Enter'); await t.page.waitForTimeout(450); }
-      else { await t.page.locator('a.skip2').focus(); for (let i = 0; i < 12; i++) { await t.page.keyboard.press('Tab'); if (await t.page.evaluate(() => !!document.activeElement?.dataset?.view)) break; } }
+      else { await t.page.locator('a.skip2').focus(); for (let i = 0; i < 36; i++) { await t.page.keyboard.press('Tab'); if (await t.page.evaluate(() => !!document.activeElement?.dataset?.view)) break; } }
       assert.ok(await t.page.evaluate(() => !!document.activeElement?.dataset?.view), 'keyboard focus did not reach the rail navigation');
     };
     for (let i = 1; i < views.length; i++) {
       await focusNav(); const cur = await t.page.evaluate(() => document.activeElement.dataset.view); assert.equal(cur, views[i - 1], 'the tab stop is not the current view');
       await t.page.keyboard.press('ArrowDown'); assert.equal(await t.page.evaluate(() => document.activeElement.dataset.view), views[i]); await t.page.keyboard.press('Enter'); await t.page.waitForTimeout(300);
       assert.equal(await t.page.locator(`#view-${views[i]}`).getAttribute('aria-current'), 'page', views[i] + ' did not open'); assert.match(t.page.url(), new RegExp('view=' + views[i]));
-      if (mobile) { assert.equal(await t.page.locator('.menu').getAttribute('aria-expanded'), 'false', 'the rail stayed open'); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Open navigation', 'focus did not return to Menu'); }
+      if (mobile) { assert.equal(await t.page.locator('.menu').getAttribute('aria-expanded'), 'false', 'the rail stayed open'); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'More', 'focus did not return to More'); }
     }
     await focusNav(); await t.page.keyboard.press('End'); assert.equal(await t.page.evaluate(() => document.activeElement.dataset.view), views.at(-1)); await t.page.keyboard.press('Home'); assert.equal(await t.page.evaluate(() => document.activeElement.dataset.view), views[0]);
     await t.shot(`nav-rail-keyboard-${t.vpName}.png`);
   }},
   {name: 'layout: on every page and Control Center panel no control sticks out of its card, no box scrolls sideways by accident, badges in a row share a baseline, and the Get started steps share one column', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await fake(t.page).route(['GET /api/readiness'], r => json(r, READY)); await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); await t.open(); if (t.vp.width <= 760) { await t.page.getByRole('button', {name: 'Open navigation'}).click(); await t.page.waitForTimeout(350); await layoutOk(t, 'rail'); await t.page.keyboard.press('Escape'); }
+    await fake(t.page).route(['GET /api/readiness'], r => json(r, READY)); await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); await t.open(); if (t.vp.width <= 760) { await t.page.getByRole('navigation', {name: 'Quick navigation'}).getByRole('button', {name: 'More', exact: true}).click(); await t.page.waitForTimeout(350); await layoutOk(t, 'rail'); await t.page.keyboard.press('Escape'); }
     for (const v of ['board', 'chat', 'queue', 'activity', 'projects', 'recipes', 'hosts', 'files', 'git', 'gitlab', 'knowledge', 'memory', 'skills', 'mcp', 'plugins', 'sessions', 'conversations', 'workstations', 'stats']) { await t.go(v); await t.page.waitForTimeout(450); await layoutOk(t, v); await noOverflow(t); }
     await t.go('memory'); await t.page.locator('#mp-dreams').click(); await t.page.waitForTimeout(350); await layoutOk(t, 'memory/dreams');
     await t.go('git'); await t.page.waitForTimeout(500); const gc = t.page.locator('[data-git-timeline] .git-open').first(); if (await gc.count()) { await gc.click(); await t.page.locator('[data-git-commit] .udiff, [data-git-commit] [data-commit-error], [data-git-commit] [data-diff-empty]').first().waitFor({timeout: 15000}); await layoutOk(t, 'git/commit'); await noOverflow(t); }

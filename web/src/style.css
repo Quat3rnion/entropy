@@ -387,6 +387,9 @@ details.disclosure.flat > summary { padding-left: 14px; }
 
 .app { display: grid; grid-template-columns: var(--rail-w) minmax(0, 1fr); align-items: start; min-height: calc(100dvh - var(--chrome-h) - var(--foot-h)); }
 .app.has-drawer { grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--drawer-w); }
+.app.icons-only { --rail-w: calc(var(--s-6) * 2); }
+.app.icons-only .rail { padding-inline: var(--s-2); }
+.app.icons-only .rail > :not(.rail-nav) { display: none; }
 .rail, .drawer { position: sticky; z-index: var(--z-side); top: var(--chrome-h); height: calc(100dvh - var(--chrome-h) - var(--foot-h)); overflow-y: auto; min-width: 0; background: var(--bg); }
 .rail { border-right: 1px solid var(--line-soft); padding: var(--s-3); display: flex; flex-direction: column; gap: var(--s-3); }
 .drawer { border-left: 1px solid var(--line-soft); padding: 0 var(--s-3) var(--s-3); }
@@ -407,7 +410,7 @@ details.disclosure.flat > summary { padding-left: 14px; }
 .view-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-1) var(--s-3); }
 .scrim { position: fixed; inset: 0; background: var(--scrim); z-index: var(--z-modal-scrim); } .rail-scrim { display: none; z-index: var(--z-scrim); }
 
-.foot { position: sticky; bottom: 0; z-index: var(--z-foot); display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--s-4); padding: 6px var(--s-4); min-height: var(--foot-h); background: var(--header-bg); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); border-top: 1px solid var(--line-soft); font-size: var(--fs-xs); color: var(--text-2); }
+.foot { position: sticky; bottom: 0; z-index: var(--z-foot); display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--s-4); padding: 6px var(--s-4); min-height: var(--ctl); background: var(--header-bg); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); border-top: 1px solid var(--line-soft); font-size: var(--fs-xs); color: var(--text-2); }
 .foot .item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .foot .lead { margin-left: auto; }
 
@@ -420,6 +423,12 @@ details.disclosure.flat > summary { padding-left: 14px; }
 /* Control Center */
 .cc { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: var(--s-4); align-items: start; }
 .cc-nav { position: sticky; top: calc(var(--chrome-h) + var(--s-4)); display: flex; flex-direction: column; gap: var(--s-3); }
+.cc-search { min-width: 0; padding: var(--s-1); }
+.cc-search input { width: 100%; }
+@media (min-width: 901px) {
+  .cc-nav { max-height: calc(100dvh - var(--chrome-h) - var(--foot-h) - var(--s-6)); overflow-y: auto; scrollbar-width: thin; scroll-padding-top: var(--chrome-h); }
+  .cc-search { position: sticky; top: 0; z-index: var(--z-sticky); background: var(--bg); }
+}
 .cc-nav .group { display: flex; flex-direction: column; gap: 2px; }
 .cc-nav .group > .gh { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-1); padding: 0 var(--s-2); margin-bottom: 2px; } .scope-badge { font-size: 0.6875rem; padding: 0 6px; }
 .cc-nav button { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); min-height: var(--ctl-bar); padding: 0 var(--s-3); border: 1px solid transparent; border-radius: var(--r-md); background: transparent; color: var(--text-2); font-size: var(--fs-sm); text-align: left; cursor: pointer; }
@@ -443,7 +452,7 @@ details.disclosure.flat > summary { padding-left: 14px; }
   .drawer { position: fixed; z-index: var(--z-drawer); top: var(--chrome-h); right: 0; bottom: var(--foot-h); height: auto; width: min(460px, 100%); border-left: 1px solid var(--line); background: var(--surface); }
 }
 @media (max-width: 760px) {
-  .app, .app.has-drawer { grid-template-columns: minmax(0, 1fr); }
+  .app, .app.has-drawer { grid-template-columns: minmax(0, 1fr); min-height: calc(100dvh - var(--chrome-h)); padding-bottom: var(--foot-h); }
   .rail { position: fixed; z-index: var(--z-rail); top: 0; bottom: 0; left: 0; height: auto; width: min(304px, 88vw); background: var(--surface); transform: translateX(-102%); visibility: hidden; transition: transform 180ms var(--ease), visibility 0s 180ms; }
   .rail.open { transform: none; visibility: visible; transition: transform 180ms var(--ease); }
   .rail-scrim { display: block; }
@@ -456,7 +465,8 @@ details.disclosure.flat > summary { padding-left: 14px; }
   .main { padding: var(--s-3); }
   .topbar { padding: var(--s-2) var(--s-3); }
   .picker { flex: 1 1 90px; } .picker select { width: 100%; max-width: none; }
-  .foot { padding: 6px var(--s-3); } .foot .lead { margin-left: 0; }
+  /* A sticky footer scrolls the document when More takes focus. Reserve its measured height above. */
+  .foot { position: fixed; inset: auto 0 0; } .foot .lead { margin-left: 0; }
   .jobs { padding: 6px var(--s-3); }
 }
 
@@ -594,7 +604,7 @@ details.disclosure.flat > summary { padding-left: 14px; }
 .t-ico.dir.openicon { background: var(--accent-soft); border-color: var(--accent); }
 pre.file { max-height: 64vh; white-space: pre; overflow: auto; }
 
-/* Current-project display in the header: the list itself lives in the left rail */
+/* Current-project switcher: the header opens the project list in a dialog. */
 .proj-now { display: inline-flex; align-items: center; gap: var(--s-2); min-width: 0; max-width: 210px; min-height: 32px; padding: 0 var(--s-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); color: var(--text); cursor: pointer; text-align: left; font: inherit; font-weight: 600; }
 .proj-now:hover { border-color: var(--accent); background: var(--surface-2); }
 .proj-now .pn { flex: 0 1 auto; min-width: 0; } .proj-now code { flex: none; font-weight: 400; }
@@ -968,7 +978,7 @@ dialog.dialog::backdrop { background: var(--scrim); }
 .git-bname { font-weight: 600; }
 .git-last { min-width: 0; }
 
-/* Rail navigation (M7.18). The left rail is the one navigation surface: grouped views above the projects. One row per view, the current one
+/* Rail navigation (M7.18). Grouped views above the projects. One row per view, the current one
    marked with aria-current="page" (tint and a left border, no shadow). The header carries no view tabs, so it never scrolls sideways. */
 .rail-nav { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-2); padding: 0 0 var(--s-1); }
 .rn-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; }

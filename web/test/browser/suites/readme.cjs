@@ -92,7 +92,7 @@ module.exports = suite('readme', [{
       await t.open({project});
       await capture('board');
       await page.setViewportSize(VIEWPORTS.phone);
-      await page.getByRole('button', {name: 'Open navigation'}).waitFor();
+      await page.getByRole('navigation', {name: 'Quick navigation'}).getByRole('button', {name: 'More', exact: true}).waitFor();
       await capture('mobile-board');
       await page.setViewportSize(desktop);
       for (const [name, tab] of [[checks, /^Checks/], [history, /^Activity/]]) {

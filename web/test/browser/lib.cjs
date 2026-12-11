@@ -137,7 +137,11 @@ async function runTest(browser, data, def, vpName) {
     rail: () => page.getByRole('navigation', {name: 'Workspace'}),
     // Views are in the left rail (M7.18). Below 761px the rail is a slide-over, so open it first; choosing a view closes it again.
     async go(view) { await t.openRail(); await page.locator('#view-' + view).click(); await page.waitForLoadState('networkidle').catch(() => {}); await page.waitForTimeout(250); },
-    async openRail() { if (vp.width <= 760 && await page.getByRole('button', {name: 'Open navigation'}).getAttribute('aria-expanded') !== 'true') { await page.getByRole('button', {name: 'Open navigation'}).click(); await page.waitForTimeout(260); } },
+    async openRail() {
+      if (vp.width > 760 || await page.locator('.rail.open').count()) return;
+      await page.getByRole('navigation', {name: 'Quick navigation'}).getByRole('button', {name: 'More', exact: true}).click();
+      await page.waitForTimeout(260);
+    },
     // M7.36: create, enroll and clone are on the Projects page.
     createForm: () => page.locator('[data-pj-create]'),
     async openCreateForm() { if (!(await page.locator('[data-pj-create]').count())) await t.go('projects'); const d = page.locator('[data-pj-create] details'); await d.waitFor(); if (await d.getAttribute('open') === null) await d.locator('summary').click(); },

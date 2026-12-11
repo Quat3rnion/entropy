@@ -62,12 +62,12 @@ module.exports = suite('shell-fixes', [
     await toast.getByRole('button', {name: 'Dismiss'}).click(); assert.equal(await toast.count(), 0);
   }},
   {name: 'SH-6, SH-7: at 360px the rail and the inspector sheet keep Tab inside; the rail has a Close navigation button', viewports: ['mobile'], needs: ['cards'], fn: async t => {
-    await t.open(); await t.page.getByRole('button', {name: 'Open navigation'}).click(); await t.page.waitForTimeout(300);
+    await t.open(); await t.page.getByRole('navigation', {name: 'Quick navigation'}).getByRole('button', {name: 'More', exact: true}).click(); await t.page.waitForTimeout(300);
     // After the last rail control, Tab goes to the browser (document.body here) and then back to the rail, as with a native modal dialog.
     const inside = () => t.page.evaluate(() => { const a = document.activeElement; return !a || a === document.body || !!a.closest('.rail'); });
     for (let i = 0; i < 40; i++) { await t.page.keyboard.press('Tab'); assert.ok(await inside(), `Tab ${i + 1} went to ${await t.page.evaluate(() => document.activeElement?.outerHTML.slice(0, 80))}`); }
     await t.page.getByRole('button', {name: 'Close navigation'}).click(); await t.page.waitForTimeout(300);
-    assert.equal(await t.page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Open navigation');
+    assert.equal(await t.page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'More');
     await t.page.locator('.jobs .chip').first().click().catch(() => {});
     if (!(await t.page.locator('.drawer').count())) return;
     await t.page.waitForTimeout(300);
