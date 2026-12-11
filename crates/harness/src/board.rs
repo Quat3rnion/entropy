@@ -1957,7 +1957,44 @@ impl Board {
             .map_err(board_io)?;
         // Releasing children depends on the persisted parent being done.
         Self::move_card(conn, card, CardStatus::Done, "card.done", "done")?;
+        Self::close_open_attempts(conn, card)?;
         Self::release_children(conn, &card.id)
+    }
+
+    /// Completion is a terminal handoff for any run that still holds the card
+    /// (ADR 0004): close its open attempts so the completed card has no
+    /// running attempt. A late worker handoff is then refused by the existing
+    /// finished_at checks; nothing replays.
+    fn close_open_attempts(conn: &Connection, card: &Card) -> Result<(), BoardError> {
+        let card_id = &card.id;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, payload FROM attempts
+                 WHERE card_id = ?1 AND json_extract(payload, '$.finished_at') IS NULL",
+            )
+            .map_err(board_io)?;
+        let rows = stmt
+            .query_map(params![card_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(board_io)?;
+        let open = rows.collect::<Result<Vec<_>, _>>().map_err(board_io)?;
+        use crate::card_run_lifecycle::Exit;
+        for (id, payload) in open {
+            let mut attempt: Attempt =
+                serde_json::from_str(&payload).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+            attempt.finished_at = Some(Utc::now());
+            let payload =
+                serde_json::to_string(&attempt).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+            conn.execute(
+                "UPDATE attempts SET status = 'released', payload = ?1 WHERE id = ?2",
+                params![payload, id],
+            )
+            .map_err(board_io)?;
+            Self::event(conn, card_id, "attempt.released", &id)?;
+            crate::card_run_lifecycle::close_in(conn, &id, Exit::Released, card.status)?;
+        }
+        Ok(())
     }
 
     fn check_completion_contract(

@@ -780,6 +780,112 @@ fn board_comment_is_recorded_on_a_running_card() {
 }
 
 #[test]
+fn completing_a_running_card_ends_its_attempt_and_stays_commentable() {
+    // t_5bc33aa1: POST /api/cards/:id/complete on a running card completed
+    // the card but left its attempt open, so the completed card still "had a
+    // running attempt". Completion is a terminal handoff (ADR 0004): the
+    // completed card must own no running attempt, and board_comment must
+    // still be accepted on it.
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let (controller, project) = fixture(&format!("http://{}", server.server_addr()));
+    let card = controller
+        .board
+        .create_card(&project, "Completed with an open attempt", "", 0, &[])
+        .unwrap()
+        .id;
+    controller.board.ready(&card).unwrap();
+    controller.board.mark_running(&card).unwrap();
+    // The dispatcher's reservation for the run in flight, exactly as a real
+    // dispatch leaves it.
+    controller
+        .board
+        .insert_attempt(&Attempt {
+            id: "open-attempt".into(),
+            card_id: card.clone(),
+            reserved_at: chrono::Utc::now(),
+            finished_at: None,
+        })
+        .unwrap();
+
+    // The operator completes the card through the same entry the HTTP route
+    // POST /api/cards/{card}/complete calls.
+    let done = controller
+        .board
+        .complete_card(&card, "Operator completion", "{}")
+        .unwrap();
+    assert_eq!(done.status, CardStatus::Done);
+
+    // A history comment is accepted on the completed card and recorded.
+    let note_target = card.clone();
+    let model = std::thread::spawn(move || {
+        next(&server)
+            .respond(Response::from_string(
+                call(
+                    "note",
+                    "board_comment",
+                    json!({"card_id": &note_target, "text": "Note after completion."}),
+                )
+                .to_string(),
+            ))
+            .unwrap();
+        let mut request = next(&server);
+        let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+        let result = outcome(&body).to_owned();
+        request
+            .respond(Response::from_string(answer().to_string()))
+            .unwrap();
+        result
+    });
+    let response = controller
+        .chat(
+            &project,
+            None,
+            "Add a note to the completed card",
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let output = model.join().unwrap();
+    assert!(
+        !output.starts_with("error:"),
+        "a history comment on a completed card must be accepted, not refused: {output}"
+    );
+    let events = controller.board.events(&card).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "card.commented" && e.detail.contains("Note after completion.")),
+        "the comment must be recorded as card.commented: {events:?}"
+    );
+
+    // The completed card must not keep a running attempt: completion closes
+    // every open attempt as a terminal handoff.
+    let open = controller
+        .board
+        .attempts(&card)
+        .unwrap()
+        .into_iter()
+        .filter(|attempt| attempt.finished_at.is_none())
+        .count();
+    assert_eq!(open, 0, "a completed card must not have a running attempt");
+
+    // The terminal handoff fences a stale worker: its retry is refused and
+    // the completed card is not requeued.
+    assert!(
+        !controller
+            .board
+            .retry_attempt("open-attempt")
+            .expect("the fence must answer instead of failing"),
+        "a stale worker must not requeue the attempt of a completed card"
+    );
+    assert_eq!(
+        controller.board.card(&card).unwrap().status,
+        CardStatus::Done
+    );
+}
+
+#[test]
 fn explicit_tool_rules_override_ask_but_do_not_override_the_plan_policy() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let (controller, project) = fixture(&format!("http://{}", server.server_addr()));
