@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="1024" height="1024" role="img" aria-labelledby="title">
+  <title id="title">Entropy</title>
+  <defs>
+    <linearGradient id="fold" x2="0" y2="1">
+      <stop stop-color="#bba0ff"/>
+      <stop offset="1" stop-color="#6942dd"/>
+    </linearGradient>
+    <linearGradient id="face" x2="1" y2=".4">
+      <stop stop-color="#f2eaff"/>
+      <stop offset="1" stop-color="#ac88ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="#151120"/>
+  <g transform="translate(128 128)">
+    <path fill="url(#fold)" d="M-84-48-52-30V30L0 60V97L-84 48Z"/>
+    <path fill="url(#face)" d="M-84-48 0-97 32-78-52-30ZM-84 12 0-37 32-18-52 30ZM-32 41 52-8 84 11 0 60Z"/>
+    <path fill="#9865ff" d="M0 60 84 11V48L0 97Z"/>
+    <path fill="#c6acff" d="M44-72 64-84 84-72 64-60ZM12-43 32-55 52-43 32-31Z"/>
+    <path fill="#73e6da" d="M66-37 80-45 94-37 80-29Z"/>
+  </g>
+</svg>
