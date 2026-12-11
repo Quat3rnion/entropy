@@ -40,8 +40,16 @@ cleanup() {
   rm -rf "$scratch"
 }
 trap cleanup EXIT
+# The scratch controller must never refresh prices from models.dev. Seed the
+# same empty local catalog that Controller::seed_fixture_catalog writes for
+# Rust tests and web/test/browser/scratch.sh, and keep any stale refresh on a
+# dead loopback unless the caller already set a URL (the offline pricing
+# tripwire sets one).
+mkdir -p "$scratch/state"
+printf '%s' '{"fixture":{"models":{}}}' >"$scratch/state/models-dev.json"
 ENTROPY_STATE_DIR="$scratch/state" ENTROPY_WEB_DIR="$root/web/dist" \
   ENTROPY_LISTEN=127.0.0.1:0 ENTROPY_REQUIRE_AUTH=0 ENTROPY_LOCAL_APP=0 \
+  ENTROPY_MODELS_DEV_URL="${ENTROPY_MODELS_DEV_URL:-http://127.0.0.1:0}" \
   "$ENTROPY_SERVER" > "$scratch/controller.log" 2>&1 &
 controller_pid=$!
 for ((i=0; i<300; i++)); do

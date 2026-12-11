@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the debug APK on a disposable Android emulator with real inference."""
+import base64
 import concurrent.futures
 import atexit
 import json
@@ -19,6 +20,17 @@ PKG = "software.lumina.entropy"
 NOTICE = "Not available on this phone. Connect to a controller for this tool."
 GIT = "https://github.com/Quat3rnion/entropy-publish-test.git"
 ADB = pathlib.Path(os.environ["ANDROID_HOME"]) / "platform-tools/adb"
+# The same empty local catalog that Controller::seed_fixture_catalog seeds for
+# Rust tests, so the on-device controller never refreshes prices from
+# models.dev. base64 keeps the JSON out of the device shell's quoting.
+PRICING_CATALOG = base64.b64encode(b'{"fixture":{"models":{}}}')
+
+
+def seed_pricing_catalog():
+    """Seed the catalog into the state directory PhoneController.kt uses."""
+    adb("shell", f"run-as {PKG} sh -c "
+                 f"'mkdir -p files/controller && echo {PRICING_CATALOG.decode()}"
+                 " | base64 -d > files/controller/models-dev.json'")
 
 
 def adb(*args, fail=True):
@@ -56,6 +68,7 @@ def main():
     print(adb("install", "-r", "-g", sys.argv[1]), flush=True)
     adb("shell", "pm", "clear", PKG)
     adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS")
+    seed_pricing_catalog()
     adb("shell", "am", "start", "-W", "-n", f"{PKG}/.MainActivity")
     tap("Run on this phone")
     def read_launch():

@@ -62,6 +62,16 @@ def main():
             "XDG_CACHE_HOME": scratch + "/cache",
             "APPIMAGE_EXTRACT_AND_RUN": "1",
         }
+        # The bundled controller must never refresh prices from models.dev.
+        # Seed the same empty local catalog that Controller::seed_fixture_catalog
+        # writes for Rust tests into the app data directory the desktop uses
+        # (XDG_DATA_HOME/<identifier>/controller, see crates/desktop/src/main.rs),
+        # and keep any stale refresh on a dead loopback unless the caller
+        # already set a URL (the offline pricing tripwire sets one).
+        catalog = Path(data_env["XDG_DATA_HOME"]) / "software.lumina.entropy" / "controller"
+        catalog.mkdir(parents=True, exist_ok=True)
+        (catalog / "models-dev.json").write_text('{"fixture":{"models":{}}}')
+        data_env["ENTROPY_MODELS_DEV_URL"] = os.environ.get("ENTROPY_MODELS_DEV_URL") or "http://127.0.0.1:0"
         if args.flatpak:
             command = ["flatpak", "run", "--user", "--nosocket=wayland", "--socket=x11",
                        "--env=GDK_BACKEND=x11",

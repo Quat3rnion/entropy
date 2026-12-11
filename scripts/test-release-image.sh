@@ -13,17 +13,27 @@ volume="$name"
 bind_name="$name-bind"
 bind_volume="$name-bind-state"
 bind_fixture=""
+# The controller must never refresh prices from models.dev. Seed the same
+# empty local catalog that Controller::seed_fixture_catalog writes for Rust
+# tests, bind it read-only into the state volume of every smoke container, and
+# keep any stale refresh on a dead loopback unless the caller already set a
+# URL (the offline pricing tripwire sets one).
+offline_scratch="$(mktemp -d "${TMPDIR:-/arboretum}/entropy-offline-pricing.XXXXXX")"
+printf '%s' '{"fixture":{"models":{}}}' >"$offline_scratch/models-dev.json"
+pricing_mount="$offline_scratch/models-dev.json:/var/lib/entropy/models-dev.json:ro"
+pricing_env="ENTROPY_MODELS_DEV_URL=${ENTROPY_MODELS_DEV_URL:-http://127.0.0.1:0}"
 cleanup() {
   "$runtime" rm -f "$name" >/dev/null 2>&1 || true
   "$runtime" volume rm "$volume" >/dev/null 2>&1 || true
   "$runtime" rm -f "$bind_name" >/dev/null 2>&1 || true
   "$runtime" volume rm "$bind_volume" >/dev/null 2>&1 || true
   if [ -n "$bind_fixture" ]; then rm -rf "$bind_fixture"; fi
+  rm -rf "$offline_scratch"
 }
 trap cleanup EXIT
 "$runtime" volume create "$volume" >/dev/null
 "$runtime" run -d --name "$name" -p 127.0.0.1::8080 -v "$volume:/var/lib/entropy" \
-  -e ENTROPY_REQUIRE_AUTH=0 "$image" >/dev/null
+  -v "$pricing_mount" -e ENTROPY_REQUIRE_AUTH=0 -e "$pricing_env" "$image" >/dev/null
 wait_for_health() {
   container="$1"
   url="http://$("$runtime" port "$container" 8080/tcp | head -1)"
@@ -74,8 +84,9 @@ if [ "${ENTROPY_SMOKE_BIND_PROJECT:-0}" = "1" ]; then
     "$runtime" run -d --name "$bind_name" -p 127.0.0.1::8080 \
       --userns=keep-id:uid=10001,gid=10001 \
       -v "$bind_volume:/var/lib/entropy" \
+      -v "$pricing_mount" \
       -v "$bind_project:/projects" \
-      -e ENTROPY_REQUIRE_AUTH=0 -e ENTROPY_FS_ROOTS=/projects \
+      -e ENTROPY_REQUIRE_AUTH=0 -e ENTROPY_FS_ROOTS=/projects -e "$pricing_env" \
       "$image" >/dev/null
   else
     # Docker without user-namespace remapping: run as the host owner so the
@@ -83,8 +94,9 @@ if [ "${ENTROPY_SMOKE_BIND_PROJECT:-0}" = "1" ]; then
     "$runtime" run -d --name "$bind_name" -p 127.0.0.1::8080 \
       --user "$(id -u):$(id -g)" \
       -v "$bind_state:/var/lib/entropy" \
+      -v "$pricing_mount" \
       -v "$bind_project:/projects" \
-      -e ENTROPY_REQUIRE_AUTH=0 -e ENTROPY_FS_ROOTS=/projects \
+      -e ENTROPY_REQUIRE_AUTH=0 -e ENTROPY_FS_ROOTS=/projects -e "$pricing_env" \
       "$image" >/dev/null
   fi
   wait_for_health "$bind_name"
