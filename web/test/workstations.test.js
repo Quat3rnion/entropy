@@ -1,9 +1,21 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {fmtBytes, quotaOf, pctText, workstationOf, mapWorkstations, workstationsPath, workstationPath, RESET_PARTS, resetPart, exitText, exitTone,
-  parseFooterLine, splitShellFooter, footerChips} from '../src/lib/workstations.js';
+  parseFooterLine, splitShellFooter, footerChips, inventoryRows} from '../src/lib/workstations.js';
 
 const GiB = 1024 ** 3;
+
+test('inventory filters by name and sorts by disk pressure or terminal count without moving unknown pressure first', () => {
+  const list = mapWorkstations([
+    {agent:'zeta', home_bytes:2, overlay_bytes:0, quota_bytes:2},
+    {agent:'beta', home_bytes:3, overlay_bytes:1, quota_bytes:10, terminals:[{}]},
+    {agent:'alpha'}
+  ]);
+  assert.deepEqual(inventoryRows(list, ' ETA ', 'disk').map(w => w.agent), ['zeta','beta']);
+  assert.deepEqual(inventoryRows(list, '', 'disk').map(w => w.agent), ['zeta','beta','alpha']);
+  assert.equal(inventoryRows(list, '', 'terminals')[0].agent, 'beta');
+  assert.deepEqual(inventoryRows(list, '', 'name').map(w => w.agent), ['alpha','beta','zeta']);
+});
 
 test('fmtBytes formats binary units and keeps unknown', () => {
   assert.equal(fmtBytes(0), '0 B'); assert.equal(fmtBytes(512), '512 B'); assert.equal(fmtBytes(1536), '1.5 KiB');

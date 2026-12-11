@@ -78,6 +78,7 @@ export function workstationOf(w) {
     project: str(w.project), agent: w.agent, home, overlay, quota, q: quotaOf(home, overlay, quota),
     // Only an explicit false is the fallback; a missing field is unknown.
     overlay_available: w.overlay_available === false ? false : w.overlay_available === true ? true : null,
+    terminalCount: Array.isArray(w.terminals) ? w.terminals.length : null,
     terminals: Array.isArray(w.terminals) ? w.terminals.map(terminalOf) : []
   };
 }
@@ -86,6 +87,15 @@ export function workstationOf(w) {
 export function mapWorkstations(d) {
   const list = Array.isArray(d?.workstations) ? d.workstations : Array.isArray(d) ? d : [];
   return list.map(workstationOf).filter(Boolean).sort((a, b) => a.agent.localeCompare(b.agent));
+}
+
+/** Keep the controller list's name order for ties and put missing data last. */
+export function inventoryRows(list, query, sort) {
+  const term = query.trim().toLowerCase();
+  const rows = list.filter(w => w.agent.toLowerCase().includes(term));
+  if (sort === 'disk') rows.sort((a, b) => (b.q.pct ?? -1) - (a.q.pct ?? -1));
+  if (sort === 'terminals') rows.sort((a, b) => (b.terminalCount ?? -1) - (a.terminalCount ?? -1));
+  return rows;
 }
 
 /** Reset parts. The body is {part}. lost says what the operator loses. */
