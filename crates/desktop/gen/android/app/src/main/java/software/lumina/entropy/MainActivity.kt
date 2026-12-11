@@ -49,7 +49,26 @@ class MainActivity : TauriActivity() {
   private val updateWorker = Executors.newSingleThreadExecutor()
   private lateinit var root: FrameLayout
   private var connectScreen: ConnectScreen? = null
+  private var scanner: android.app.Dialog? = null
+  private var discovery: ControllerDiscovery? = null
+  private var pendingPermission: ConnectScreen? = null
+  private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+    val screen = pendingPermission
+    pendingPermission = null
+    if (screen != null && screen === connectScreen && visible) {
+      if (granted) startScanner(screen) else screen.pairingState(R.string.camera_permission)
+    }
+  }
+  private val networkPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+    val screen = pendingPermission
+    pendingPermission = null
+    if (screen != null && screen === connectScreen && visible) {
+      if (networkAllowed()) startSearch(screen)
+      else screen.pairingState(if (Build.VERSION.SDK_INT >= 33) R.string.nearby_permission else R.string.location_permission)
+    }
+  }
   private var lastProbe: ProbeResult.Reachable? = null
+  private var probeGeneration = 0L
   private val installedVersion by lazy {
     @Suppress("DEPRECATION")
     runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
@@ -115,6 +134,7 @@ class MainActivity : TauriActivity() {
   }
 
   private fun showScreen(view: View) {
+    stopPairing()
     setupBack.isEnabled = view !== panelContainer && (panel != null || view === connectScreen?.view)
     root.removeAllViews()
     root.addView(view, FrameLayout.LayoutParams(-1, -1))
@@ -171,6 +191,27 @@ class MainActivity : TauriActivity() {
   }
 
   private val connectActions = object : ConnectActions {
+    override fun onScan() {
+      val screen = connectScreen ?: return
+      stopPairing()
+      screen.pairingState()
+      if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startScanner(screen)
+      else {
+        pendingPermission = screen
+        cameraPermission.launch(Manifest.permission.CAMERA)
+      }
+    }
+
+    override fun onFindNearby() {
+      val screen = connectScreen ?: return
+      if (discovery != null) return stopSearch()
+      if (networkAllowed()) startSearch(screen)
+      else {
+        pendingPermission = screen
+        networkPermission.launch(networkPermissions())
+      }
+    }
+
     override fun onCheckAddress(address: String) = checkAddress(address)
     override fun onConnect() = connectChecked()
     override fun onSwitchToSaved(entry: SavedController) = switchToSaved(entry)
@@ -179,8 +220,46 @@ class MainActivity : TauriActivity() {
     override fun onBackToOnboarding() = leaveSetup()
   }
 
+  private fun networkPermissions() = if (Build.VERSION.SDK_INT >= 33) {
+    arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+  } else {
+    // Android 12 requires coarse and fine to be requested together.
+    arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+  }
+
+  private fun networkAllowed() = networkPermissions().all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+  private fun startSearch(screen: ConnectScreen) {
+    discovery = ControllerDiscovery(this, screen, ::stopSearch)
+    discovery?.start()
+  }
+
+  private fun stopSearch(message: Int = 0) {
+    val search = discovery ?: return
+    discovery = null
+    search.stop()
+    connectScreen?.pairingState(message)
+  }
+
+  private fun startScanner(screen: ConnectScreen) {
+    probeGeneration++
+    lastProbe = null
+    screen.renderChecking(cleared = true)
+    scanner = pairingScanner(this, screen).also { it.show() }
+  }
+
+  private fun stopPairing() {
+    pendingPermission = null
+    scanner?.dismiss()
+    scanner = null
+    stopSearch()
+  }
+
   private fun checkAddress(raw: String) {
     val screen = connectScreen ?: return
+    val generation = ++probeGeneration
+    stopSearch()
+    screen.pairingState()
     lastProbe = null
     val address = parseControllerAddress(raw)
     if (address == null) {
@@ -193,7 +272,7 @@ class MainActivity : TauriActivity() {
     worker.execute {
       val result = ControllerProbe.probe(address)
       handler.post {
-        if (isDestroyed || connectScreen !== screen || screen.addressText != raw) return@post
+        if (isDestroyed || connectScreen !== screen || screen.addressText != raw || generation != probeGeneration) return@post
         lastProbe = result as? ProbeResult.Reachable
         screen.renderResult(result)
       }
@@ -580,6 +659,9 @@ class MainActivity : TauriActivity() {
   // --- Lifecycle -----------------------------------------------------------
 
   override fun onPause() {
+    scanner?.dismiss()
+    scanner = null
+    stopSearch()
     active = false
     updateDialog?.dismiss()
     refreshUpdateState()
@@ -603,6 +685,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onStop() {
+    stopPairing()
     visible = false
     if (isPhone()) {
       // Do not send cookies to an old loopback port after the child exits.
@@ -614,6 +697,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    stopPairing()
     active = false
     closePanel()
     worker.shutdownNow()

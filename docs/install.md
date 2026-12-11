@@ -246,6 +246,13 @@ the traffic, including sign-in data. Use HTTPS whenever possible. The app
 asks for confirmation before the first HTTP connection to an origin.
 Use **Saved controllers** to reopen, rename or remove an address.
 
+You can also select **Scan QR code** or **Find nearby**. For a QR code,
+open **Control Center → Connect a phone** in a browser at an address the
+phone can reach. The code contains the address, not sign-in credentials.
+For nearby discovery, connect to the same network as the controller and
+select a controller from the list. Check the address before you select
+**Connect**. If you do not grant camera or network access, type the address.
+
 Local mode runs a controller in the app's private storage. Add a remote
 model provider; the app does not run models on the phone. A card run can
 continue in the background with a persistent notification. The controller

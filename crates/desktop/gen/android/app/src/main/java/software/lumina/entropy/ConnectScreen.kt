@@ -19,6 +19,12 @@ internal class ConnectScreen(private val context: Context, private val actions: 
   private val savedList: LinearLayout
   private val errorText = TextView(context)
   private val checkButton = secondaryButton(context, R.string.connect_check) { check() }
+  private val nearbyButton = secondaryButton(context, R.string.find_nearby) { actions.onFindNearby() }
+  private val nearbyList = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+  private val pairingStatus = label(context, R.string.search_active).apply {
+    accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+    visibility = View.GONE
+  }
 
   private fun check() {
     androidx.core.view.ViewCompat.getWindowInsetsController(view)?.hide(androidx.core.view.WindowInsetsCompat.Type.ime())
@@ -41,6 +47,18 @@ internal class ConnectScreen(private val context: Context, private val actions: 
       heading(context, R.string.connect_title),
       LinearLayout.LayoutParams(-1, -2).also { it.topMargin = SetupUi.dp(context, 16) },
     )
+    val methods = LinearLayout(context)
+    val stacked = context.resources.configuration.run { screenWidthDp < 360 || fontScale > 1.5f }
+    if (stacked) methods.orientation = LinearLayout.VERTICAL
+    val gap = SetupUi.dp(context, 8)
+    fun methodSize() = if (stacked) LinearLayout.LayoutParams(-1, -2) else LinearLayout.LayoutParams(0, -2, 1f)
+    methods.addView(secondaryButton(context, R.string.scan_code) { actions.onScan() }, methodSize().apply {
+      if (stacked) bottomMargin = gap else marginEnd = gap
+    })
+    methods.addView(nearbyButton, methodSize())
+    content.addView(methods, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 2 * gap })
+    content.addView(pairingStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = gap })
+    content.addView(nearbyList, LinearLayout.LayoutParams(-1, -2))
     content.addView(
       label(context, R.string.connect_address_label),
       LinearLayout.LayoutParams(-1, -2).also { it.topMargin = SetupUi.dp(context, 16) },
@@ -104,8 +122,26 @@ internal class ConnectScreen(private val context: Context, private val actions: 
 
   val addressText: String get() = addressField.text.toString()
 
-  fun setAddress(text: String) {
-    addressField.setText(text)
+  fun checkCandidate(url: String) {
+    addressField.setText(url)
+    check()
+    view.post { view.scrollTo(0, 0) }
+  }
+
+  fun pairingState(message: Int = 0, searching: Boolean = false, entries: List<NearbyController> = emptyList()) {
+    nearbyButton.setText(if (searching) R.string.stop_search else R.string.find_nearby)
+    pairingStatus.visibility = if (message == 0) View.GONE else View.VISIBLE
+    if (message != 0) pairingStatus.setText(message)
+    nearbyList.removeAllViews()
+    for (entry in entries) {
+      val button = secondaryButton(context, R.string.connect_check) { checkCandidate(entry.url) }
+      button.text = context.getString(R.string.nearby_row, entry.name, entry.url)
+      button.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+      button.isSingleLine = false
+      val pad = SetupUi.dp(context, 12)
+      button.setPadding(pad, pad, pad, pad)
+      nearbyList.addView(button, LinearLayout.LayoutParams(-1, -2).apply { topMargin = SetupUi.dp(context, 8) })
+    }
   }
 
   fun showAddressError(message: String) {

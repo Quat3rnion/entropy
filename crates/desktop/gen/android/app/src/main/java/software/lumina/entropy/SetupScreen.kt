@@ -28,6 +28,8 @@ internal fun scrollableColumn(context: Context): ScrollView {
 
 /** Actions the connect screen asks the hosting activity to perform. */
 internal interface ConnectActions {
+  fun onScan()
+  fun onFindNearby()
   fun onCheckAddress(address: String)
   fun onConnect()
   fun onSwitchToSaved(entry: SavedController)
