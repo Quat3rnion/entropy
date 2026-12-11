@@ -49,6 +49,40 @@ async function feed(t) {
 }
 
 module.exports = suite('m729', [
+  {name: 'Chat workspace: starters fill without sending and completed tools fold separately from errors and replies', viewports: ['desktop','laptop','mobile'], needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
+    await open(t);
+    const box = composer(t);
+    await t.shot(`chat-empty-${t.vpName}.png`);
+    await ask(t, 'What changed in the scheduler?');
+    for (const [id, name, args] of [['a','git_status',{}], ['b','read',{path:'src/scheduler.rs'}], ['c','grep',{pattern:'lease'}]]) {
+      await ev(t, 'tool_call', {id, name, arguments: args});
+      await ev(t, 'tool_result', {id, name, output: id === 'c' ? 'error: bad pattern' : 'ok', truncated: false});
+    }
+    const reply = 'The **scheduler** now retries expired jobs. The search failed, so I could not verify lease handling.';
+    await ev(t, 'delta', reply); await ev(t, 'done', DONE(reply)); await done(t);
+    await asst(t).locator('strong').first().waitFor();
+    await t.shot(`chat-tools-${t.vpName}.png`);
+    const group = asst(t).locator('[data-tool-group]');
+    assert.equal(await group.count(), 1);
+    const toggle = group.getByRole('button', {name: /2 tool calls/});
+    await toggle.press('Enter');
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await group.locator('[data-tool-call]:visible').count(), 0);
+    assert.ok(await asst(t).locator('[data-tool-call=grep][data-status=error]').isVisible());
+    assert.ok(await asst(t).locator('strong').isVisible());
+    await noOverflow(t); await t.shot(`chat-folded-${t.vpName}.png`);
+    await toggle.press('Space');
+    assert.equal(await group.locator('[data-tool-call]:visible').count(), 2);
+    await t.page.reload(); await box.waitFor();
+    const starter = conv(t).getByRole('button', {name: 'Plan next steps'});
+    await starter.press('Enter');
+    assert.match(await box.inputValue(), /next steps/i);
+    assert.ok(await box.evaluate(el => document.activeElement === el));
+    assert.equal(await t.page.evaluate(() => window.__sse.calls.length), 0);
+    await box.fill('An unfinished draft');
+    assert.ok(await starter.isDisabled());
+    assert.equal(await box.inputValue(), 'An unfinished draft');
+  }},
   {name: 'm729 toggle: Zen is off by default, persists across a reload, works by keyboard and from the palette', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await open(t); const z = toggle(t);
     assert.equal(await z.getAttribute('aria-pressed'), 'false'); assert.equal(await z.innerText(), 'Zen');

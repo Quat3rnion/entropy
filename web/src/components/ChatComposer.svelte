@@ -1,6 +1,6 @@
 <script>
   // The chat composer: a text area with inline attachment chips, a + menu, file upload (picker, drag and drop, pasted images) through
-  // POST /api/chat/attachments, /command, $skill and @tool completion, send and history keys, and a small floating decode-speed indicator above it.
+  // POST /api/chat/attachments, /command, $skill and @tool completion, send and history keys, and expandable usage.
   // Uploads need a recorded session (the endpoint stores files per session id; an id is never typed or invented). The controller never returns stored bytes,
   // so an attachment preview uses the bytes this page still holds. Command previews show unexpanded templates from the controller.
   // M7.32: chips are sent as attachment_ids (serializeInput removes them from the text); the controller tells the model about the files itself.
@@ -13,7 +13,7 @@
   import RoleNeed from './RoleNeed.svelte';
   const opNeed = $derived(need('POST', '/chat'));
   import {api, post, del, enc} from '../lib/api.js';
-  import {humanSize, relTime, outputSpeed, cardOptions, filterOptions, redactText, shortId} from '../lib/format.js';
+  import {humanSize, relTime, outputSpeed, usageTiles, cardOptions, filterOptions, redactText, shortId} from '../lib/format.js';
   import {tokenAt, suggest, applySuggestion, commandWithArguments, commandHint} from '../lib/orchestrator.js';
   import {activeSkills, dropSkill} from '../lib/context.js';
   import {MAX_LABEL, fileProblem, officeKind, imageFileName, isImage, tokenFor, chipsInText, removeToken, insertToken, serializeInput, pickerStep, pickerAccept, pushHistory, historyKey, recall, joinAbs, isAbs, cardRef} from '../lib/attachments.js';
@@ -105,6 +105,11 @@
   const sync = () => { caret = area?.selectionStart ?? text.length; };
   function oninput() { dismissed = false; active = 0; hist = {index: null, draft: ''}; undo = null; sync(); }
   async function put(next, at) { setText(next); await tick(); area?.focus(); area?.setSelectionRange(at, at); caret = at; }
+  export function fillPrompt(prompt) {
+    if (locked || sending || streaming || text || opNeed || draftState === 'loading') return;
+    dismissed = true; hist = {index: null, draft: ''};
+    return put(prompt, prompt.length);
+  }
 
   function accept(i = active) {
     const item = items[i]; if (!item || !token) return;
@@ -238,19 +243,32 @@
     let t = ''; if (refKind === 'file') { const e = (refList ?? []).find(x => x.path === value); if (e && isAbs(joinAbs(dir, e.path))) t = joinAbs(dir, e.path); } else { const c = cardChoices().find(x => x.id === value); if (c) t = cardRef(c); }
     refKind = ''; if (!t) return; const r = insertToken(text, t, area?.selectionStart ?? text.length); put(r.text, r.caret);
   }
-  const usageNote = $derived(usageErr ? 'usage unavailable' : usageScope === 'session' ? 'this session' : 'all sessions');
+  const usageNote = $derived(usageScope === 'session' ? 'this session' : 'all sessions');
 </script>
 
-<ChatInputDivider {area} {conversation} controls="message-{uid}" />
 <form class="composer" class:drag={dragOver} onsubmit={e => { e.preventDefault(); send(); }} aria-label="Message composer" ondragover={dragover} ondragleave={() => (dragOver = false)} ondrop={drop}>
-  <div class="speed-float" role="status" aria-label="Decode speed" data-speed data-state={sp.state} data-source={sp.source} title={usageErr ? usageErr : `${sp.why} Scope: ${usageNote}.`}>
-    <span class="sf-k">decode</span>
-    {#if usageErr}<span class="sf-v unk">unavailable</span>
-    {:else if sp.state === 'known'}<span class="sf-v">{sp.text}</span><span class="sf-u">tok/s</span>
-    {:else if sp.state === 'loading'}<span class="sf-v unk">...</span>
-    {:else}<span class="sf-v unk">unknown</span><span class="sf-u">tok/s</span>{/if}
-    <span class="sf-s">{usageNote}</span>
-    <button type="button" class="sf-b" onclick={() => { ui.view = 'settings'; ui.cc = 'usage'; }} aria-label="Open the detailed usage breakdown in Control Center">details</button>
+  <div class="composer-head">
+    <ChatInputDivider {area} {conversation} controls="message-{uid}" />
+    <details class="chat-usage">
+      <summary data-speed data-state={sp.state} data-source={sp.source} title={usageErr ? usageErr : `${sp.why} Scope: ${usageNote}.`}>
+        <span class="think-chev" aria-hidden="true"></span>
+        <span class="sf-k">Usage</span>
+        {#if usageErr}<span class="sf-v unk">unavailable</span>
+        {:else if sp.state === 'known'}<span class="sf-v">{sp.text}</span><span>tok/s</span>
+        {:else if sp.state === 'loading'}<span class="sf-v unk">loading</span>
+        {:else}<span class="sf-v unk">unknown</span><span>tok/s</span>{/if}
+        <span>{usageNote}</span>
+      </summary>
+      <div class="usage-breakdown">
+        <p class="hint xs" class:bad-t={!!usageErr}>{usageErr || sp.why}</p>
+        {#if usage && !usageErr}
+          <dl>{#each usageTiles(usage).slice(1) as item (item.key)}
+            <div><dt>{item.label}</dt><dd>{item.value} {item.unit}</dd></div>
+          {/each}</dl>
+        {/if}
+        <button type="button" class="link small" onclick={() => { ui.view = 'settings'; ui.cc = 'usage'; }} aria-label="Open the detailed usage breakdown in Control Center">Open usage in Control Center</button>
+      </div>
+    </details>
   </div>
 
   {#if live.length || undo}
@@ -287,7 +305,7 @@
       <textarea id="message-{uid}" bind:this={area} bind:value={() => text, setText} rows="2" role="combobox" aria-label="Message to the orchestrator" aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
         aria-describedby={hint ? `command-hint-${uid}` : undefined}
         aria-activedescendant={open ? `sug-${uid}-${active}` : undefined} aria-haspopup="listbox" spellcheck="false"
-        disabled={!!locked} placeholder={locked || (specialist ? `Message ${specialist}. $ skills, @ profiles, + attach` : 'Message the orchestrator. / commands, $ skills, @ agents and tools, + attach')} oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
+        disabled={!!locked} placeholder={locked || (specialist ? `Message ${specialist}` : 'Message the orchestrator or type /')} oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
     {#if dragOver}<div class="drop-hint" aria-hidden="true">Drop files to attach</div>{/if}
     {#if hint}<p id="command-hint-{uid}" class="command-hint hint xs wrap-any" data-command-hint>{hint}</p>{/if}
 
@@ -326,7 +344,7 @@
       </div>
       <div class="c-bar-r">
         {@render meter?.()}
-        <span class="c-keys"><InfoNote topic="the composer" data-limit>Enter sends, or queues while the agent runs. Ctrl+Enter or Cmd+Enter interrupts the run with your message. Shift+Enter adds a line. Up and Down recall earlier messages. Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.{#if catalogLine}{' '}<span data-catalog>{catalogLine}</span> Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters).{/if}</InfoNote></span>
+        <span class="c-keys"><InfoNote topic="the composer" data-limit>Enter sends, or queues while the agent runs. Ctrl+Enter or Cmd+Enter interrupts the run with your message. Shift+Enter adds a line. Up and Down recall earlier messages. Type $ for skills and @ for {specialist ? 'profiles' : 'agents and tools'}. Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.{#if catalogLine}{' '}<span data-catalog>{catalogLine}</span> Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters).{/if}</InfoNote></span>
         {#if streaming}
           <button type="button" class="btn small" data-steer disabled={injecting || stopping || !!opNeed || !guidanceSession || !text.trim()} onclick={() => send('steer')}>Steer</button>
           <button type="button" class="btn small" data-queue disabled={injecting || stopping || !!opNeed || !guidanceSession || !text.trim()} onclick={() => send('queue')}>Queue</button>
@@ -336,37 +354,39 @@
       </div>
     </div>
   </div>
-  {#if draft && !locked && ((text && draft.present) || draftState === 'local' || draftState === 'loading')}
-    <div class="cluster">
-      <span class="hint xs" role="status">{draftState === 'loading' ? 'Loading draft…' : draftState === 'local' ? 'Draft storage unavailable. Edits stay in this tab.' : need('PUT', '/sessions/id/draft') ? 'Read-only draft.' : draftState === 'saving' ? 'Saving draft…' : 'Draft saved.'}</span>
-      {#if text && !need('DELETE', '/sessions/id/draft')}<ConfirmButton label="Discard draft" confirmLabel="Confirm discard" small disabled={sending || injecting} onconfirm={discardDraft} />{/if}
-    </div>
-  {/if}
   {#if uploadErr}<p class="note bad" role="alert" data-upload-error>{uploadErr}</p>{/if}
   {#if cmdErr}<p class="hint err">Slash commands could not be loaded, so they are not suggested: {cmdErr}</p>{:else if cmdLoading}<p class="hint xs" role="status">Loading slash commands from the controller...</p>{/if}
   {#if skillErr}<p class="hint err">Skills could not be loaded, so only the built-in skill is suggested: {skillErr}</p>{/if}
   {#if toolErr}<p class="hint err">Tools could not be loaded, so they are not suggested: {toolErr}</p>{/if}
 
   {#if sid}
-    <details class="up-list">
-      <summary>Uploaded in this session {#if records}<span class="count">{records.length}</span>{/if}</summary>
-      {#if recErr}<p class="note bad" role="alert">The attachment list could not be read: {recErr}</p>
-      {:else if !records}<p class="hint xs">Loading...</p>
-      {:else if !records.length}<p class="hint xs">Nothing uploaded in this session.</p>
-      {:else}
-        <ul class="plain stack tight" aria-label="Uploaded files">
-          {#each records as r (r.id)}
-            <li class="item-card up-item" data-attachment={r.name}>
-              <div class="between"><b class="truncate">{r.name}</b><span class="faint xs">{humanSize(r.size)} | {r.mime} | <time datetime={r.created_at}>{relTime(r.created_at, ui.now)}</time></span></div>
-              <p class="xs faint wrap-any">sha256 <code>{r.sha256.slice(0, 12)}</code> | stored on the controller host at <code>{r.path}</code></p>
-              <div class="cluster"><button type="button" class="btn small" onclick={() => attach(r, false)} aria-label="Insert {r.name} into the message">Insert</button>
-                <button type="button" class="btn small" onclick={() => show({id: r.id, name: r.name})} aria-label="Details of {r.name}">Details</button>
-                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" onconfirm={() => removeRecord(r)} /></div>
-            </li>
-          {/each}
-        </ul>
+    <div class="session-tools">
+      {#if draft && !locked && ((text && draft.present) || draftState === 'local' || draftState === 'loading')}
+        <div class="cluster">
+          <span class="hint xs" role="status">{draftState === 'loading' ? 'Loading draft…' : draftState === 'local' ? 'Draft storage unavailable. Edits stay in this tab.' : need('PUT', '/sessions/id/draft') ? 'Read-only draft.' : draftState === 'saving' ? 'Saving draft…' : 'Draft saved.'}</span>
+          {#if text && !need('DELETE', '/sessions/id/draft')}<ConfirmButton label="Discard draft" confirmLabel="Confirm discard" small disabled={sending || injecting} onconfirm={discardDraft} />{/if}
+        </div>
       {/if}
-    </details>
+      <details class="up-list">
+        <summary>Uploads<span class="sr"> in this session</span> {#if records}<span class="count">{records.length}</span>{/if}</summary>
+        {#if recErr}<p class="note bad" role="alert">The attachment list could not be read: {recErr}</p>
+        {:else if !records}<p class="hint xs">Loading...</p>
+        {:else if !records.length}<p class="hint xs">Nothing uploaded in this session.</p>
+        {:else}
+          <ul class="plain stack tight" aria-label="Uploaded files">
+            {#each records as r (r.id)}
+              <li class="item-card up-item" data-attachment={r.name}>
+                <div class="between"><b class="truncate">{r.name}</b><span class="faint xs">{humanSize(r.size)} | {r.mime} | <time datetime={r.created_at}>{relTime(r.created_at, ui.now)}</time></span></div>
+                <p class="xs faint wrap-any">sha256 <code>{r.sha256.slice(0, 12)}</code> | stored on the controller host at <code>{r.path}</code></p>
+                <div class="cluster"><button type="button" class="btn small" onclick={() => attach(r, false)} aria-label="Insert {r.name} into the message">Insert</button>
+                  <button type="button" class="btn small" onclick={() => show({id: r.id, name: r.name})} aria-label="Details of {r.name}">Details</button>
+                  <ConfirmButton small label="Delete" confirmLabel="Confirm delete" onconfirm={() => removeRecord(r)} /></div>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </details>
+    </div>
   {/if}
 </form>
 
@@ -382,6 +402,10 @@
 {/if}
 
 <style>
+  .session-tools { display: flex; align-items: center; flex-wrap: wrap; gap: var(--gap-in); justify-content: space-between; }
+  .session-tools details { min-width: 0; }
+  .session-tools details[open] { flex-basis: 100%; }
+  .session-tools summary { padding-block: var(--s-1); }
   .command-hint { margin: 0 var(--s-3); }
   /* While a turn streams, the right group holds the meter, Steer, Queue and Stop. On a narrow composer it may shrink and wrap, so Stop stays
      inside the surface. */

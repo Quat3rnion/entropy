@@ -2,7 +2,8 @@
   import {onMount} from 'svelte';
   import {enc, noteStatus} from '../lib/api.js';
   import {applyEvent, splitTurn, sseParser, streamTurn, thinkLabel} from '../lib/chatstream.js';
-  import {zenParts} from '../lib/zen.js';
+  import {zenParts, toolRuns} from '../lib/zen.js';
+  import ToolGroup from './ToolGroup.svelte';
   import {callImages} from '../lib/images.js';
   import {redactText} from '../lib/format.js';
   import {cards, refreshDetail, ui, cardSpendingOf} from '../lib/store.svelte.js';
@@ -143,7 +144,10 @@
           {:else}{@render part(live, group.item, group.index)}{/if}
         {/each}
       {:else}
-        {#each live.parts as p, i (i)}{@render part(live, p, i)}{/each}
+        {#each toolRuns(live.parts, p => p.kind === 'tool' && p) as g (g.key)}
+          {#if g.work}<ToolGroup count={g.items.length}>{#each g.items as x (x.index)}{@render part(live, x.item, x.index)}{/each}</ToolGroup>
+          {:else}{@render part(live, g.item, g.index)}{/if}
+        {/each}
       {/if}
     </div>
   {/if}

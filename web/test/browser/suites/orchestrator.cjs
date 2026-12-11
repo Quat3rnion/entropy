@@ -362,7 +362,7 @@ const SUITE = suite('orchestrator', [
   }},
   // ================= Chat =================
   {name: 'chat: Chat is in the main navigation; opening it only reads; messages need a project', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    const st = fakeChat(t, {skills: [SK('review')]}); await chatOpen(t); assert.equal(await t.page.locator('#view-chat').getAttribute('aria-current'), 'page'); assert.deepEqual(await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())).then(x => x.slice(0, 3)), ['Board', 'Chat', 'Queue']);
+    const st = fakeChat(t, {skills: [SK('review')]}); await chatOpen(t); assert.equal(await t.page.locator('#view-chat').getAttribute('aria-current'), 'page'); assert.deepEqual(await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())).then(x => x.slice(0, 4)), ['Board', 'Plans', 'Chat', 'Queue']);
     assert.equal(st.calls.length, 0, 'opening the view sent a chat request'); assert.match(await t.page.getByRole('heading', {name: /^Chat/}).first().innerText(), /Chat/); assert.equal(await t.page.getByText('The controller handles every message').count(), 0, 'the removed chat note is back'); assert.doesNotMatch(await t.page.locator('main').innerText(), /handles every message/); assert.match(await conv(t).innerText(), /No messages yet/); await noOverflow(t); await t.shot(`ch-empty-${t.vpName}.png`);
   }},
   {name: 'chat: with no project the view says so and links to the project list', allowResourceErrors: true, noWaitRows: true, fn: async t => {

@@ -20,7 +20,8 @@
   import MessageCall from './MessageCall.svelte';
   import ChildCardBlock from './ChildCardBlock.svelte';
   import {messagesPath, readsById, isMessagingLine} from '../lib/messages.js';
-  import {runs as zenRuns, callStats} from '../lib/zen.js';
+  import {runs as zenRuns, callStats, toolRuns} from '../lib/zen.js';
+  import ToolGroup from './ToolGroup.svelte';
   import {ui, cards, need} from '../lib/store.svelte.js';
   import {api, enc, post} from '../lib/api.js';
   import {relTime, clock, redactText, shortId} from '../lib/format.js';
@@ -146,12 +147,17 @@
               {:else}<li data-role={g.item.role}>{@render msg(g.item, true)}</li>{/if}
             {/each}
           {:else}
-          {#each items as it (it.i)}
-            <li data-role={it.role}>
-              {#if it.role === 'tool' || it.role === 'subagent' || it.role === 'message'}{@render tool(it)}
-              {:else if it.role === 'child_card'}<ChildCardBlock child={it.child} />
-              {:else}{@render msg(it, false)}{/if}
-            </li>
+          {#each toolRuns(items, it => it.call) as g (g.key)}
+            {#if g.work}
+              <li data-role="tool"><ToolGroup count={g.items.length}>{#each g.items as x (x.item.i)}{@render tool(x.item)}{/each}</ToolGroup></li>
+            {:else}
+              {@const it = g.item}
+              <li data-role={it.role}>
+                {#if it.role === 'tool' || it.role === 'subagent' || it.role === 'message'}{@render tool(it)}
+                {:else if it.role === 'child_card'}<ChildCardBlock child={it.child} />
+                {:else}{@render msg(it, false)}{/if}
+              </li>
+            {/if}
           {/each}
           {/if}
         </ol>

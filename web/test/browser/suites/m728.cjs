@@ -181,6 +181,11 @@ module.exports = suite('m728', [
     await open(t, {sessions: [H.SESS('ses-m728', 'Recorded chat')], transcript: {'ses-m728': entries}}); await H.pick(t, 'Record in session', /Recorded chat/);
     const hist = conv(t).locator('.msg[data-source=transcript][data-role=assistant]'); await hist.nth(1).waitFor();
     assert.deepEqual(await hist.nth(0).locator('[data-tool-call]').evaluateAll(es => es.map(e => e.dataset.toolCall)), ['board_inspect', 'read']);
+    const group = hist.nth(0).getByRole('button', {name: '2 tool calls'});
+    await group.press('Space');
+    assert.equal(await hist.nth(0).locator('[data-tool-call]:visible').count(), 0);
+    assert.ok(await hist.nth(0).locator('.md').isVisible());
+    await group.press('Enter');
     assert.equal(await summary(hist.nth(0).locator('[data-tool-call=read]')), 'Read README.md'); assert.match(await hist.nth(0).locator('.md').innerText(), /Two cards/);
     const legacy = hist.nth(1).locator('[data-tool-call][data-legacy]'); assert.equal(await legacy.count(), 2); assert.equal(await summary(legacy.nth(0)), 'Tool call');
     await noRawJson(conv(t), 'recorded chat'); await legacy.nth(1).locator('summary').click(); assert.match(await legacy.nth(1).locator('pre.tc-text').innerText(), /^\{"name":"read","arguments":\{$/);
@@ -223,6 +228,10 @@ module.exports = suite('m728', [
     // Keyboard: open a row, then Raw, then Copy, without the mouse.
     await tr.locator('[data-tool-call=managed_shell] summary').focus(); await t.page.keyboard.press('Enter'); const sh = tr.locator('[data-tool-call=managed_shell]');
     await sh.locator('[data-exit]').waitFor(); assert.equal(await sh.locator('[data-exit]').innerText(), 'exit 0');
+    const group = tr.getByRole('button', {name: '3 tool calls'});
+    await group.press('Enter'); assert.ok(await sh.isHidden());
+    await group.press('Enter'); assert.ok(await sh.locator('[data-exit]').isVisible());
+    await sh.locator('summary').focus();
     for (let i = 0; i < 8 && !(await t.page.evaluate(() => document.activeElement?.hasAttribute('data-raw-toggle'))); i++) await t.page.keyboard.press('Tab');
     assert.ok(await t.page.evaluate(() => document.activeElement?.closest('[data-tool-call]')?.dataset.toolCall === 'managed_shell'), 'Tab did not reach Raw of the open row');
     await t.page.keyboard.press('Enter'); await sh.locator('[data-raw-args]').waitFor(); assert.match(await sh.locator('[data-raw-args]').innerText(), /"command": "npm test"/);
@@ -246,6 +255,11 @@ module.exports = suite('m728', [
     fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, []), {url: /\/api\/sessions\/ses-m728s\/injections$/});
     await t.open({view: 'sessions'}); await t.page.getByRole('button', {name: /Session with tools/}).first().click();
     const list = t.page.locator('ol.transcript'); await list.locator('[data-tool-call=git_status]').waitFor();
+    const group = list.getByRole('button', {name: '2 tool calls'});
+    await group.press('Enter');
+    assert.ok(await list.locator('[data-tool-call=git_status]').isHidden());
+    assert.ok(await list.locator('[data-role=assistant]').isVisible());
+    await group.press('Space');
     assert.equal(await summary(list.locator('[data-tool-call=git_status]')), 'Git status'); assert.equal(await list.locator('[data-tool-call][data-legacy]').count(), 1);
     await noRawJson(list, 'sessions transcript'); await list.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`m728-sessions-${t.vpName}.png`);
     await t.page.getByRole('group', {name: 'Transcript view'}).getByRole('button', {name: 'Source'}).press('Enter');

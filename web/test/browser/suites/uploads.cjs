@@ -175,10 +175,10 @@ module.exports = suite('uploads', [
     await chip(t, 'k.txt').getByRole('button', {name: 'Preview k.txt'}).focus(); await t.page.keyboard.press('Enter'); await t.page.getByRole('dialog').waitFor(); for (let i = 0; i < 6; i++) { await t.page.keyboard.press('Tab'); assert.ok(await t.page.evaluate(() => !!document.activeElement.closest('dialog')), 'focus left the dialog'); } await t.page.keyboard.press('Escape'); await t.page.getByRole('dialog').waitFor({state: 'detached'});
     await chip(t, 'k.txt').getByRole('button', {name: 'Remove k.txt from the message'}).focus(); await t.page.keyboard.press('Space'); assert.equal(await chip(t, 'k.txt').count(), 0); await t.page.locator('.att-undo').getByRole('button', {name: 'Undo'}).focus(); await t.page.keyboard.press('Enter'); await chip(t, 'k.txt').waitFor();
   }},
-  // ================= Floating speed =================
-  {name: 'the decode speed indicator floats on the composer, not in a header, and does not move the composer or cover the text area', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+  // ================= Usage summary =================
+  {name: 'the decode speed indicator sits in the composer, not in a header, and does not cover the text area', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     await open(t); const g = await t.page.evaluate(() => { const s = document.querySelector('[data-speed]').getBoundingClientRect(), a = document.querySelector('textarea[role=combobox]').getBoundingClientRect(), h = document.querySelector('.topbar').getBoundingClientRect(); return {sBottom: s.bottom, aTop: a.top, sTop: s.top, hBottom: h.bottom}; });
-    assert.ok(g.sBottom <= g.aTop + 6, 'the indicator overlaps the text area: ' + JSON.stringify(g)); assert.ok(g.sTop > g.hBottom, 'the indicator is in the header'); assert.match(await t.page.locator('[data-speed]').innerText(), /decode\s+20\.0\s+tok\/s\s+this session/i); await t.shot(`up-speed-${t.vpName}.png`);
+    assert.ok(g.sBottom < g.aTop, 'the indicator overlaps the text area: ' + JSON.stringify(g)); assert.ok(g.sTop > g.hBottom, 'the indicator is in the header'); assert.match(await t.page.locator('[data-speed]').innerText(), /usage\s+20\.0\s+tok\/s\s+this session/i); await t.shot(`up-speed-${t.vpName}.png`);
   }},
   // ================= 360px =================
   {name: 'composer at 360px with a long chip name and a long draft: no sideways overflow; the menu and the notices fit', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {

@@ -29,7 +29,8 @@
   import {isReviewerSession} from '../lib/sessions.js';
   import {chatScope, lastChat, rememberChat, readingPosition, bookmark} from '../lib/chatView.js';
   import {chatDrafts} from '../lib/chatDraft.js';
-  import {zenParts, runs as zenRuns, workStats, callStats} from '../lib/zen.js';
+  import {zenParts, runs as zenRuns, workStats, callStats, toolRuns} from '../lib/zen.js';
+  import ToolGroup from './ToolGroup.svelte';
   import {ui, projectLabel, goTo, submit, cards, need} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
   import {api, post, put, enc, noteStatus} from '../lib/api.js';
@@ -306,9 +307,9 @@
   $effect(() => { sid; restore = null; snapshots = []; rewindNote = ''; rewindError = ''; checkpointError = ''; if (sid && canRestore) loadCheckpoints(); });
   $effect(() => { sid; usage = null; loadUsage(); });
 
-  async function scroll() { await tick(); if (listEl) listEl.scrollTop = listEl.scrollHeight; }
+  async function scroll() { await tick(); if (listEl) listEl.scrollTop = !sid && !turns.length ? 0 : listEl.scrollHeight; }
   function onListScroll() {
-    if (pendingRestore || restoring) return;
+    if (pendingRestore || restoring || (!sid && !turns.length)) return;
     follow = atBottom(listEl);
     if (eff && (history || recorded)) bookmark(scope, eff, follow ? null : listEl.scrollTop);
   }
@@ -490,6 +491,13 @@
   const cardTitle = id => cards().find(c => c.id === id)?.title ?? '';
   // M7.37: Compact chat density draws each message head as one `HH:MM nick>` line (LineHead); Comfy keeps the M7.26 blocks unchanged.
   const dense = $derived(ui.chatDensity === 'compact');
+  const starters = $derived([
+    ['Plan next steps', 'Suggest the next steps for this project. Check the board for dependencies and priorities first.'],
+    ...(cards().some(c => c.status === 'blocked')
+      ? [['Review blockers', 'Summarize the blocked cards. What would unblock each one?']]
+      : [['Summarize work', 'Summarize the current project board and highlight work that needs my attention.']]),
+    ...(specialist ? [] : [['Show commands', '/help']])
+  ]);
   const tone = t => (t === 'bad' ? 'bad' : t === 'warn' ? 'warn' : t === 'ok' ? 'ok' : t === 'unknown' ? 'unknown' : 'info');
 </script>
 
@@ -662,7 +670,19 @@
       {#if sid && histErr}<li class="chat-note"><p class="note bad" role="alert">The transcript could not be read: {histErr}</p></li>{/if}
       {#if sid && history === null && !histErr}<li class="chat-note"><p class="hint">Loading the transcript...</p></li>{/if}
       {#if sid && history && !history.length && !turns.length}<li class="chat-note"><p class="hint">The transcript is empty.</p></li>{/if}
-      {#if !sid && !pendingRestore && !turns.length}<li class="chat-note chat-empty"><StateArt name="chat" /><p class="hint">No messages yet. Type a message, or start with <code>/help</code>. A model run starts a recorded session so you can guide it.</p>
+      {#if !sid && !pendingRestore && !turns.length}<li class="chat-note chat-empty">
+        <div class="chat-welcome">
+          <StateArt name="chat" />
+          <div class="stack tight">
+            <h3>How can I help with {projectLabel(ui.project)}?</h3>
+            <p class="hint">No messages yet. Choose a prompt to edit, or write your own. A model run starts a recorded session so you can guide it.</p>
+          </div>
+          <div class="cluster chat-starters" role="group" aria-label="Starter prompts">
+            {#each starters as [label, prompt] (label)}
+              <button type="button" class="btn small" disabled={!!text || !!need('POST', '/chat') || newChatDisabled} onclick={() => composer?.fillPrompt(prompt)}>{label}</button>
+            {/each}
+          </div>
+        </div>
         <Readiness variant="inline" compact why="Chat answers with a model. Until a usable provider is added, plain messages get an error; slash commands still work." /></li>{/if}
       {#each histRows as m, i (i)}
         <li class="turn hist" data-reverted={m.reverted || undefined}>
@@ -683,7 +703,12 @@
                     <ZenWork stats={callStats(tools)} images={callImages(tools)}>{#each g.items as x (x.index)}{@render histCall(x.item, m.reverted)}{/each}</ZenWork>
                   {:else}{@render histCall(g.item, m.reverted)}{/if}
                 {/each}
-              {:else}{#each m.tools as c, k (k)}{@render histCall(c, m.reverted)}{/each}{/if}
+              {:else}
+                {#each toolRuns(m.tools, c => !c.kind && c) as g (g.key)}
+                  {#if g.work}<ToolGroup count={g.items.length}>{#each g.items as x (x.index)}{@render histCall(x.item, m.reverted)}{/each}</ToolGroup>
+                  {:else}{@render histCall(g.item, m.reverted)}{/if}
+                {/each}
+              {/if}
               {#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} answered={nextInput[i]} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>{#if restoreAt.has(i)}{@render restoreButton(m.turn)}{/if}</div>{' '}
           {/if}
         </li>
@@ -746,7 +771,10 @@
                       {:else}{@render part(t, g.item, g.index)}{/if}
                     {/each}
                   {:else}
-                    {#each t.parts ?? [] as p, i (i)}{@render part(t, p, i)}{/each}
+                    {#each toolRuns(t.parts, p => p.kind === 'tool' && p) as g (g.key)}
+                      {#if g.work}<ToolGroup count={g.items.length}>{#each g.items as x (x.index)}{@render part(t, x.item, x.index)}{/each}</ToolGroup>
+                      {:else}{@render part(t, g.item, g.index)}{/if}
+                    {/each}
                   {/if}
                   {#if t.streaming && !lastIsText(t) && !(ui.zen && t.parts?.length) && !t.parts?.some(p => (p.kind === 'thinking' && p.endedAt === null) || (p.kind === 'tool' && p.state === 'pending') || (p.kind === 'interaction' && p.state === 'pending') || (p.kind === 'subagent' && p.status === 'running'))}<p class="hint xs wait" role="status" data-waiting><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span> Waiting for the model...</p>{/if}
                   {#if t.streaming && lastIsText(t)}<span class="caret" aria-hidden="true" data-caret></span>{/if}
@@ -766,8 +794,7 @@
                   {#if t.recordingStarted}<p class="note info slim" role="status" data-recording-started>{recordingNote(t)}</p>{/if}
                 </div>{#if !t.streaming}{@render restoreButton(t.messageIndex)}{/if}</div>
             {/if}
-            {#snippet turnTools()}
-            {#each t.tools as tool, k (k)}
+            {#snippet turnTool(tool)}
               {@const legacy = tool.ok === null && /bytes of output$/.test(tool.output)}
               <div class="msg" data-role="tool" data-source="turn" data-tool={tool.name} data-ok={String(tool.ok)}>
                 {#if dense}<LineHead role="tool" at={t.at} zen={ui.zen} extra="{tool.ok === true ? 'succeeded' : tool.ok === false ? 'failed' : 'ran'}{tool.truncated ? ', truncated by the controller' : ''}" />{:else}
@@ -780,10 +807,14 @@
                   {#if legacy}<p class="hint xs">This controller reports only a byte count, not the tool's own output.</p>{/if}
                 </div>
               </div>
-            {/each}
             {/snippet}
-            {#if ui.zen && t.tools.length}<div class="msg" data-role="tool" data-source="turn" data-zen-tools><div class="m-body"><ZenWork stats={workStats(t.tools.map(x => ({kind: 'tool', state: x.ok === false ? 'error' : 'done', output: x.output})))} images={callImages(t.tools)}>{@render turnTools()}</ZenWork></div></div>
-            {:else}{@render turnTools()}{/if}
+            {#if ui.zen && t.tools.length}<div class="msg" data-role="tool" data-source="turn" data-zen-tools><div class="m-body"><ZenWork stats={workStats(t.tools.map(x => ({kind: 'tool', state: x.ok === false ? 'error' : 'done', output: x.output})))} images={callImages(t.tools)}>{#each t.tools as tool, k (k)}{@render turnTool(tool)}{/each}</ZenWork></div></div>
+            {:else}
+              {#each toolRuns(t.tools, tool => tool) as g (g.key)}
+                {#if g.work}<ToolGroup count={g.items.length}>{#each g.items as x (x.index)}{@render turnTool(x.item)}{/each}</ToolGroup>
+                {:else}{@render turnTool(g.item)}{/if}
+              {/each}
+            {/if}
             {#if visibleActions(t.actions).length}
               <div class="msg actions" data-role="system" data-source="turn">
                 {#if dense}<LineHead role="actions" at={t.at} zen={ui.zen} extra="applied by the controller" />{:else}

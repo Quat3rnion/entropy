@@ -56,8 +56,7 @@
   onlostpointercapture={e => { if (e.pointerId === drag?.id) drag = null; }}></div>
 
 <style>
-  [role='separator'] { display: grid; place-items: center; flex: none; height: var(--s-5); border-top: 1px solid var(--line); background: var(--surface); cursor: row-resize; touch-action: none; user-select: none; }
-  @media (max-width: 760px) { [role='separator'] { margin-bottom: var(--s-3); } }
+  [role='separator'] { display: grid; place-items: center; flex: none; height: var(--ctl-sm); background: var(--surface); cursor: row-resize; touch-action: none; user-select: none; }
   [role='separator']::after { content: ''; width: var(--s-6); height: var(--s-1); border-radius: var(--r-pill); background: var(--line-strong); }
   [role='separator']:is(:hover, :focus-visible, .dragging)::after { background: var(--accent); }
   [role='separator']:focus-visible { outline: none; }

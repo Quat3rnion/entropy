@@ -41,9 +41,12 @@ test('control heights come from tokens at both breakpoints, never from a raw num
   for (const sel of ['.btn', '.btn.small', '.picker select', '.topbar .combo-box input', '.c-head .combo-box input', '.c-modelbar .combo-box input', '.cc-nav button']) { const d = decls(sel).join(' '); assert.match(d, /min-height: var\(--ctl/, sel + ': ' + d.slice(0, 80)); assert.doesNotMatch(d, /min-height: \d+px/, sel); }
   assert.doesNotMatch(decls('.seg > button').join(' '), /min-height: \d+px/); assert.equal((css.match(/\.btn \{ min-height: 40px/g) ?? []).length, 0, 'a mobile height override is back');
 });
-test('.chat has one mobile height and .composer one base and one mobile padding, with the speed clearance in the same rule', () => {
+test('.chat has one mobile height and .composer one base and one mobile padding, with usage in normal flow', () => {
   const chat = decls('.chat').filter(d => /height:/.test(d)); assert.equal(chat.length, 2, 'base and mobile only: ' + chat.length); assert.equal(chat.filter(d => /clamp\(220px, 50dvh, 460px\)/.test(d)).length, 1);
-  const comp = decls('.composer').filter(d => /padding/.test(d)); assert.equal(comp.length, 2, 'composer padding declarations: ' + comp.length); assert.ok(comp.every(d => /--float-clear/.test(d)));
+  const comp = decls('.composer').filter(d => /padding/.test(d)); assert.equal(comp.length, 2, 'composer padding declarations: ' + comp.length);
+  assert.doesNotMatch(css, /--float-clear|\.speed-float/);
+  assert.match(decls('.composer-head').join(' '), /display: grid/);
+  assert.doesNotMatch(decls('.chat-usage').concat(decls('.chat-usage > summary')).join(' '), /position:\s*(absolute|fixed)/);
   assert.equal((css.match(/\.composer \{ padding-top/g) ?? []).length, 0);
 });
 test('flexible tracks use minmax(0, ...) or a container query, not fixed minimums', () => {

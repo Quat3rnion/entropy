@@ -196,7 +196,8 @@ module.exports = suite('m737', [
     });
     assert.ok(g.col > g.headRight, 'the text column overlaps the head');
     for (const k of ['think', 'tool', 'sub', 'msg', 'appr', 'img']) { assert.ok(g[k], `no ${k} block`); assert.ok(g[k].left >= g.col - 1, `${k} sits left of the text column (${g[k].left} < ${g.col})`); }
-    assert.ok(g.summary.h <= Math.max(26, g.summaryLh * 1.5), `the tool row is not one line: ${g.summary.h}px ${g.kids}`);
+    if (t.vp.width > 760) assert.ok(g.summary.h <= Math.max(26, g.summaryLh * 1.5), `the tool row is not one line: ${g.summary.h}px ${g.kids}`);
+    else assert.ok(await a.locator('.tc-s').first().evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), 'tool name and target must be legible');
     assert.ok(g.img.w <= 121, `the image is not a thumbnail: ${g.img.w}px`);
     assert.ok(g.lineCount >= 2, 'the long text did not wrap'); assert.equal(g.lines, g.pLeft, 'a wrapped line does not hang under the text column');
     await noOverflow(t); await a.scrollIntoViewIfNeeded(); await t.shot(`m737-blocks-${t.vpName}.png`);
@@ -217,6 +218,7 @@ module.exports = suite('m737', [
       assert.ok(x.headW <= 90, `the nick column is ${x.headW}px at 360px`); assert.match(x.sr, /^\d\d:\d\d (user|assistant)/, 'screen readers lose the time or the role: ' + x.sr);
     }
     await noOverflow(t); const w = await conv(t).evaluate(c => c.scrollWidth - c.clientWidth); assert.ok(w <= 1, 'the conversation scrolls sideways: ' + w);
+    assert.deepEqual(await conv(t).locator('.tc-s').evaluateAll(es => es.filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.textContent)), [], 'tool names and arguments are clipped');
     await view(t); await t.shot('m737-compact-360.png');
     // Keyboard: the toggle, then into the conversation and open a tool row.
     await toggle(t).focus(); await t.page.keyboard.press('Space'); assert.equal(await density(t), null); await t.page.keyboard.press('Space'); assert.equal(await density(t), 'compact');

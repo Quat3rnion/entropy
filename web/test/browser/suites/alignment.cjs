@@ -161,8 +161,9 @@ module.exports = suite('alignment', [
   {name: 'alignment: the chat console (M7.27) fills the viewport height: the conversation takes the rest, and the composer padding keeps the speed indicator clear of the text area', viewports: ['mobile', 'desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeChat(t, {sessions: [], usage: {input_tokens: 1, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, cost: null, api_equivalent_cost: null, latency_ms: 10, records: 1, output_tokens_per_second: 12}}); await chatOpen(t); await t.page.waitForTimeout(300);
     const m = await t.page.evaluate(() => { const chat = document.querySelector('.chat'), comp = document.querySelector('.composer'), cs = getComputedStyle(comp), sp = document.querySelector('[data-speed]').getBoundingClientRect(), ta = document.querySelector('.composer textarea').getBoundingClientRect(); return {h: chat.getBoundingClientRect().height, vh: innerHeight, pt: parseFloat(cs.paddingTop), pb: parseFloat(cs.paddingBottom), pl: parseFloat(cs.paddingLeft), clear: ta.top - sp.bottom, float: cs.getPropertyValue('--float-clear').trim()}; });
-    assert.ok(m.h >= 200 && m.h >= m.vh * 0.35, `chat height ${m.h} of ${m.vh}`); if (t.vp.width <= 760) { assert.equal(m.pt, 8); assert.equal(m.pl, 8); assert.equal(m.pb, 8); } else { assert.equal(m.pt, 12); assert.equal(m.pl, 12); assert.equal(m.pb, 8); }
-    assert.ok(m.clear >= -6, 'the speed indicator overlaps the text area: ' + m.clear); await t.shot(`al-chat-${t.vpName}.png`); await noOverflow(t);
+    assert.ok(m.h >= 200 && m.h >= m.vh * 0.35, `chat height ${m.h} of ${m.vh}`);
+    assert.equal(m.pt, 0); assert.equal(m.pl, t.vp.width <= 760 ? 8 : 12); assert.equal(m.pb, 8);
+    assert.ok(m.clear >= 4, 'the speed indicator overlaps the text area: ' + m.clear); await t.shot(`al-chat-${t.vpName}.png`); await noOverflow(t);
   }},
   // A regression for the chat toolbar (t_4143008e): the session and profile selectors used to be pushed to the far right of the header
   // (the run-state badge and the view toggles each claimed a `margin-left: auto` spacer). They now sit directly after the project label,

@@ -1,6 +1,7 @@
 // Zen mode (M7.29): a transcript shows only the answers. Each run of consecutive work (thinking blocks and tool calls) becomes one collapsed
 // line, for example "Worked · 3 tools · thought 6s". Nothing is removed: the line expands to the same rows as without Zen. Pure: no DOM.
 import {toolStatus} from './toolfmt.js';
+import {isMessagingLine} from './messages.js';
 
 /** Thinking and tool parts of a streamed turn are work; text and approvals are not (an approval blocks the run, so it stays visible). */
 // M773: a subagent block is work too; the approvals and questions inside it are drawn beside the line, so they stay visible.
@@ -18,6 +19,17 @@ export function runs(list, isWork) {
     else { cur = null; out.push({work: false, key: index, item, index}); }
   });
   return out;
+}
+
+// Unlike Zen, normal mode groups only consecutive completed calls. Active work,
+// errors, approvals and messages must stay visible even when a group is closed.
+export function toolRuns(list, callOf) {
+  return runs(list, item => {
+    const call = callOf(item);
+    return call && !isMessagingLine(call) && call.ok !== false && toolStatus(call.state, call.output) === 'done'
+      && !/^exit -?[1-9]\d*\b/.test(call.output ?? '');
+  }).flatMap(group => group.work && group.items.length === 1
+    ? [{work: false, key: group.key, ...group.items[0]}] : [group]);
 }
 
 /**

@@ -1,12 +1,22 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {runs, isWorkPart, workStats, zenParts, callStats, thoughtText, workLabel, workText} from '../src/lib/zen.js';
+import {runs, toolRuns, isWorkPart, workStats, zenParts, callStats, thoughtText, workLabel, workText} from '../src/lib/zen.js';
 import {sanitize} from '../src/lib/prefs.js';
 
 const think = (a, b) => ({kind: 'thinking', text: 't', startedAt: a, endedAt: b});
 const tool = (state, output = '') => ({kind: 'tool', name: 'read', args: {}, state, output});
 const text = s => ({kind: 'text', text: s});
 const appr = () => ({kind: 'approval', requestId: 'r1', name: 'shell'});
+
+test('normal tool groups never hide active calls, requests, errors, denied results, or replies', () => {
+  const good = tool('done', 'ok');
+  for (const boundary of [appr(), tool('pending'), tool('stopped'), tool('no_result'), tool('error'), tool('done', 'error: failed'),
+    tool('done', 'shell awaits operator approval'), tool('done', 'shell was denied by the operator'), tool('done', 'exit 1\nfailure'), text('answer'), {kind:'interaction'}]) {
+    const groups = toolRuns([good, good, boundary, good], p => p.kind === 'tool' && p);
+    assert.deepEqual(groups.map(g => g.work ? g.items.map(x => x.index) : g.index), [[0, 1], 2, 3]);
+    assert.equal(groups[1].item, boundary);
+  }
+});
 
 test('runs: consecutive work parts become one group; text and approvals split them; keys are first indexes', () => {
   const parts = [think(0, 6000), tool('done', 'ok'), tool('done', 'ok'), text('a'), tool('done'), appr(), tool('pending'), text('b')];

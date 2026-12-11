@@ -35,7 +35,8 @@
   import RoleNeed from './RoleNeed.svelte';
   import {parseMessageEntry, parseChildCard, pairMessages, messagesPath, readsById, isMessagingLine} from '../lib/messages.js';
   import {callImages, foldAttachments} from '../lib/images.js';
-  import {runs as zenRuns, callStats} from '../lib/zen.js';
+  import {runs as zenRuns, callStats, toolRuns} from '../lib/zen.js';
+  import ToolGroup from './ToolGroup.svelte';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
   import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText} from '../lib/sessions.js';
@@ -362,8 +363,14 @@
                       {#if g.work}{@const calls = g.items.map(x => entryCall(x.item))}<li data-role="tool" data-zen-group><ZenWork stats={callStats(calls)} images={callImages(calls.filter(c => c.kind !== 'subagent' && c.kind !== 'message'))}>{#each calls as c, k (k)}{#if c.kind === 'subagent'}<SubagentBlock part={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{:else if c.kind === 'message'}<MessageRow msg={c} readBy={sReads?.get(c.id)} />{:else if isMessagingLine(c)}<MessageCall call={c} reads={sReads} />{:else}<ToolCallRow call={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{/if}{/each}</ZenWork></li>
                       {:else}{@render entry(g.item, true)}{/if}
                     {/each}
+                  {:else if trSource}
+                    {#each transcript as t, i (i)}{@render entry(t, false)}{/each}
                   {:else}
-                  {#each trSource ? transcript : shown(transcript) as t, i (i)}{@render entry(t, false)}{/each}
+                    {#each toolRuns(shown(transcript), t => t.role === 'tool' && entryCall(t)) as g (g.key)}
+                      {#if g.work}
+                        <li data-role="tool"><ToolGroup count={g.items.length}><ol class="plain grouped-entries">{#each g.items as x (x.index)}{@render entry(x.item, false)}{/each}</ol></ToolGroup></li>
+                      {:else}{@render entry(g.item, false)}{/if}
+                    {/each}
                   {/if}
                 </ol>
               {/if}
