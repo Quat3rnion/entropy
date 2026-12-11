@@ -704,21 +704,14 @@ mod linux {
     }
 
     fn icon(unread: bool) -> Image<'static> {
-        let mut rgba = vec![0; 24 * 24 * 4];
-        for y in 0usize..24 {
-            for x in 0usize..24 {
-                let color = if unread && x >= 17 && y < 7 {
-                    [245, 181, 68, 255]
-                } else if (4..20).contains(&x) && (4..20).contains(&y) {
-                    if x < 7 || y < 7 || y >= 17 || ((10..13).contains(&y) && x < 17) {
-                        [182, 156, 255, 255]
-                    } else {
-                        [21, 17, 31, 255]
-                    }
-                } else {
-                    continue;
-                };
-                rgba[(y * 24 + x) * 4..(y * 24 + x + 1) * 4].copy_from_slice(&color);
+        let logo = tauri::include_image!("icons/tray.png");
+        if !unread {
+            return logo;
+        }
+        let mut rgba = logo.rgba().to_vec();
+        for row in rgba.chunks_exact_mut(24 * 4).take(7) {
+            for pixel in row[17 * 4..].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[245, 181, 68, 255]);
             }
         }
         Image::new_owned(rgba, 24, 24)
