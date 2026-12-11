@@ -115,7 +115,50 @@
     "required": ["github", "connected"],
     "properties": {
       "github": {"type": ["string", "null"]},
-      "connected": {"anyOf": [{"$ref": "#/components/schemas/ConnectedForgeSource"}, {"type": "null"}]}
+      "connected": {"anyOf": [{"$ref": "#/components/schemas/ConnectedForgeSource"}, {"type": "null"}]},
+      "secondaries": {"type": "array", "items": {"$ref": "#/components/schemas/ForgeUpstream"}, "description": "Operator-managed secondary upstreams. The controller always sends this list; it stays optional so responses from before secondaries existed remain valid."}
+    }
+  },
+  "ForgeUpstreamPlatform": {
+    "type": "string",
+    "enum": ["github", "gitlab"]
+  },
+  "ForgeUpstreamRole": {
+    "type": "string",
+    "enum": ["mirror", "publish_target"]
+  },
+  "ForgeUpstreamInput": {
+    "type": "object",
+    "required": ["platform", "host", "repository", "roles"],
+    "additionalProperties": false,
+    "properties": {
+      "platform": {"$ref": "#/components/schemas/ForgeUpstreamPlatform"},
+      "host": {"type": "string", "minLength": 1, "maxLength": 253, "description": "Forge host name. A scheme, a git@ prefix, letter case and a default port normalise away."},
+      "repository": {"type": "string", "minLength": 1, "maxLength": 253, "description": "Owner and name path. Letter case, a .git suffix and surrounding slashes normalise away."},
+      "roles": {"type": "array", "items": {"$ref": "#/components/schemas/ForgeUpstreamRole"}, "minItems": 1, "maxItems": 2, "uniqueItems": true}
+    }
+  },
+  "ForgeUpstream": {
+    "type": "object",
+    "required": ["id", "platform", "host", "repository", "repository_key", "roles", "credential_stored"],
+    "additionalProperties": false,
+    "properties": {
+      "id": {"type": "string"},
+      "platform": {"$ref": "#/components/schemas/ForgeUpstreamPlatform"},
+      "host": {"type": "string", "description": "Canonical host: lowercase, no scheme, no trailing slash, no default port."},
+      "repository": {"type": "string", "description": "Canonical lowercase owner/name path without a .git suffix."},
+      "repository_key": {"type": "string", "description": "Opaque key that matches the stored upstream identity."},
+      "roles": {"type": "array", "items": {"$ref": "#/components/schemas/ForgeUpstreamRole"}, "minItems": 1, "maxItems": 2},
+      "credential_stored": {"type": "boolean", "description": "True if the controller has a token bound to this project and upstream identity. This does not verify the token with the forge."}
+    }
+  },
+  "ForgeUpstreamDeleted": {
+    "type": "object",
+    "required": ["id", "deleted"],
+    "additionalProperties": false,
+    "properties": {
+      "id": {"type": "string"},
+      "deleted": {"type": "boolean", "const": true}
     }
   },
   "ConnectedForgeAccount": {

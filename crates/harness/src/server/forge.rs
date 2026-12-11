@@ -274,6 +274,33 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            GetProjectsProjectForgeUpstreams => {
+                let project_id = &parts[2];
+                match self.controller.forge_upstreams(project_id) {
+                    Ok(upstreams) => ok(json!(upstreams)),
+                    Err(err) => upstream_error(err),
+                }
+            }
+            PostProjectsProjectForgeUpstreams => {
+                let project_id = &parts[2];
+                let input: crate::forge_upstreams::UpstreamInput = match serde_json::from_str(body)
+                {
+                    Ok(input) => input,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.add_forge_upstream(project_id, &input) {
+                    Ok(upstream) => (201, upstream.to_string()),
+                    Err(err) => upstream_error(err),
+                }
+            }
+            DeleteProjectsProjectForgeUpstreamId => {
+                let project_id = &parts[2];
+                let id = &parts[5];
+                match self.controller.delete_forge_upstream(project_id, id) {
+                    Ok(()) => ok(json!({"id": id, "deleted": true})),
+                    Err(err) => upstream_error(err),
+                }
+            }
             DeleteForgeLinksId => {
                 let id = &parts[3];
                 match self.controller.forge_unlink(id) {
@@ -289,5 +316,16 @@ impl Api {
                 }
             }
         }
+    }
+}
+
+/// Map a refused upstream operation onto its HTTP status: policy errors are
+/// 400, taken identities are 409, and absent projects or upstreams are 404.
+fn upstream_error(err: crate::forge_upstreams::UpstreamError) -> (u16, String) {
+    use crate::forge_upstreams::UpstreamError;
+    match err {
+        UpstreamError::Invalid(err) => bad(&err),
+        UpstreamError::Conflict(err) => (409, json!({"error": err}).to_string()),
+        UpstreamError::Missing(err) => not_found(&err),
     }
 }

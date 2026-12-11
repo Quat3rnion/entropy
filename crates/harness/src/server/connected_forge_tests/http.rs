@@ -676,13 +676,13 @@ fn source_refuses_a_known_forge_with_an_invalid_origin_but_preserves_legacy_alia
     repo.git_ok(&["remote", "set-url", "origin", "legacy:Team/Legacy.git"]);
     assert_eq!(
         request(&api, "GET", &path, Value::Null, None, 200),
-        json!({"github":"Team/Legacy","connected":null})
+        json!({"github":"Team/Legacy","connected":null,"secondaries":[]})
     );
     repo.git_ok(&["config", "url.https://gitlab.example/.insteadOf", "lab:"]);
     repo.git_ok(&["remote", "set-url", "origin", "lab:Team/Legacy.git"]);
     assert_eq!(
         request(&api, "GET", &path, Value::Null, None, 200),
-        json!({"github":null,"connected":null})
+        json!({"github":null,"connected":null,"secondaries":[]})
     );
     api.connected_forge_fixture = Some(ForgeInstances::parse_fixture(
         r#"{"invalid":"UPSTREAM_ERROR_DETAIL"}"#,

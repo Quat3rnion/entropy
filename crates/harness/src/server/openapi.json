@@ -1364,6 +1364,13 @@
               "string",
               "null"
             ]
+          },
+          "secondaries": {
+            "description": "Operator-managed secondary upstreams. The controller always sends this list; it stays optional so responses from before secondaries existed remain valid.",
+            "items": {
+              "$ref": "#/components/schemas/ForgeUpstream"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -1371,6 +1378,118 @@
           "connected"
         ],
         "type": "object"
+      },
+      "ForgeUpstream": {
+        "additionalProperties": false,
+        "properties": {
+          "credential_stored": {
+            "description": "True if the controller has a token bound to this project and upstream identity. This does not verify the token with the forge.",
+            "type": "boolean"
+          },
+          "host": {
+            "description": "Canonical host: lowercase, no scheme, no trailing slash, no default port.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/ForgeUpstreamPlatform"
+          },
+          "repository": {
+            "description": "Canonical lowercase owner/name path without a .git suffix.",
+            "type": "string"
+          },
+          "repository_key": {
+            "description": "Opaque key that matches the stored upstream identity.",
+            "type": "string"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/ForgeUpstreamRole"
+            },
+            "maxItems": 2,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "platform",
+          "host",
+          "repository",
+          "repository_key",
+          "roles",
+          "credential_stored"
+        ],
+        "type": "object"
+      },
+      "ForgeUpstreamDeleted": {
+        "additionalProperties": false,
+        "properties": {
+          "deleted": {
+            "const": true,
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "deleted"
+        ],
+        "type": "object"
+      },
+      "ForgeUpstreamInput": {
+        "additionalProperties": false,
+        "properties": {
+          "host": {
+            "description": "Forge host name. A scheme, a git@ prefix, letter case and a default port normalise away.",
+            "maxLength": 253,
+            "minLength": 1,
+            "type": "string"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/ForgeUpstreamPlatform"
+          },
+          "repository": {
+            "description": "Owner and name path. Letter case, a .git suffix and surrounding slashes normalise away.",
+            "maxLength": 253,
+            "minLength": 1,
+            "type": "string"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/ForgeUpstreamRole"
+            },
+            "maxItems": 2,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "platform",
+          "host",
+          "repository",
+          "roles"
+        ],
+        "type": "object"
+      },
+      "ForgeUpstreamPlatform": {
+        "enum": [
+          "github",
+          "gitlab"
+        ],
+        "type": "string"
+      },
+      "ForgeUpstreamRole": {
+        "enum": [
+          "mirror",
+          "publish_target"
+        ],
+        "type": "string"
       },
       "GitFileHistoryRow": {
         "properties": {
@@ -17328,6 +17447,145 @@
           }
         },
         "summary": "POST projects/{project}/forge/sync",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/projects/{project}/forge/upstreams": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ForgeUpstream"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET projects/{project}/forge/upstreams",
+        "tags": [
+          "projects"
+        ]
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ForgeUpstreamInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForgeUpstream"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST projects/{project}/forge/upstreams",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/projects/{project}/forge/upstreams/{id}": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForgeUpstreamDeleted"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "DELETE projects/{project}/forge/upstreams/{id}",
         "tags": [
           "projects"
         ]

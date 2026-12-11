@@ -172,7 +172,7 @@ fn phone_project_forge_allowlist_does_not_bypass_signed_in_admin() {
             None,
             200
         ),
-        json!({"github":null,"connected":null})
+        json!({"github":null,"connected":null,"secondaries":[]})
     );
     for endpoint in ["whoami", "issues", "pulls"] {
         assert!(request(

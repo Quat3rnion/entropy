@@ -3,6 +3,7 @@
 //! only the variable NAME.
 
 mod feed;
+pub(crate) mod upstreams;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -107,6 +108,7 @@ impl ForgeStore {
         )
         .map_err(|e| e.to_string())?;
         feed::initialize(&conn)?;
+        upstreams::initialize(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })

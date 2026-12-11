@@ -335,6 +335,15 @@ group! {
     GetProjectsProjectForgeLinks {
         ("GET", "/api/projects/{project}/forge/links", Viewer, NoBody, "200", "ForgeLink[]"),
     }
+    GetProjectsProjectForgeUpstreams {
+        ("GET", "/api/projects/{project}/forge/upstreams", Viewer, NoBody, "200", "ForgeUpstream[]"),
+    }
+    PostProjectsProjectForgeUpstreams {
+        ("POST", "/api/projects/{project}/forge/upstreams", Operator, Json("ForgeUpstreamInput"), "201", "ForgeUpstream"),
+    }
+    DeleteProjectsProjectForgeUpstreamId {
+        ("DELETE", "/api/projects/{project}/forge/upstreams/{id}", Operator, NoBody, "200", "ForgeUpstreamDeleted"),
+    }
     PostProjectsProjectForgeSync {
         ("POST", "/api/projects/{project}/forge/sync", Operator),
     }

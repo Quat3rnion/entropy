@@ -167,7 +167,13 @@ impl Controller {
         } else {
             None
         };
-        Ok(serde_json::json!({"github": github, "connected": connected}))
+        // The old keys keep their exact values; secondaries are additive.
+        let secondaries = self.forge_upstream_secondaries(&project.id)?;
+        Ok(serde_json::json!({
+            "github": github,
+            "connected": connected,
+            "secondaries": secondaries,
+        }))
     }
 
     pub(crate) fn feed_settings(&self, project: &str) -> Result<FeedSettings, String> {

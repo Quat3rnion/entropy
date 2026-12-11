@@ -59,6 +59,7 @@ pub mod forge_feed;
 mod forge_instances;
 pub mod forge_store;
 pub mod forge_transport;
+mod forge_upstreams;
 pub mod forge_wait;
 mod formatters;
 pub mod fs;

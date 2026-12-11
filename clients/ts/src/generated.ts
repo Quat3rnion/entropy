@@ -14951,6 +14951,136 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project}/forge/upstreams": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET projects/{project}/forge/upstreams */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    project: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ForgeUpstream"][];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** POST projects/{project}/forge/upstreams */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    project: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ForgeUpstreamInput"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ForgeUpstream"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project}/forge/upstreams/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** DELETE projects/{project}/forge/upstreams/{id} */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    project: string;
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ForgeUpstreamDeleted"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project}/git/remotes": {
         parameters: {
             query?: never;
@@ -23365,7 +23495,39 @@ export interface components {
         ForgeSource: {
             connected: components["schemas"]["ConnectedForgeSource"] | null;
             github: string | null;
+            /** @description Operator-managed secondary upstreams. The controller always sends this list; it stays optional so responses from before secondaries existed remain valid. */
+            secondaries?: components["schemas"]["ForgeUpstream"][];
         };
+        ForgeUpstream: {
+            /** @description True if the controller has a token bound to this project and upstream identity. This does not verify the token with the forge. */
+            credential_stored: boolean;
+            /** @description Canonical host: lowercase, no scheme, no trailing slash, no default port. */
+            host: string;
+            id: string;
+            platform: components["schemas"]["ForgeUpstreamPlatform"];
+            /** @description Canonical lowercase owner/name path without a .git suffix. */
+            repository: string;
+            /** @description Opaque key that matches the stored upstream identity. */
+            repository_key: string;
+            roles: components["schemas"]["ForgeUpstreamRole"][];
+        };
+        ForgeUpstreamDeleted: {
+            /** @constant */
+            deleted: true;
+            id: string;
+        };
+        ForgeUpstreamInput: {
+            /** @description Forge host name. A scheme, a git@ prefix, letter case and a default port normalise away. */
+            host: string;
+            platform: components["schemas"]["ForgeUpstreamPlatform"];
+            /** @description Owner and name path. Letter case, a .git suffix and surrounding slashes normalise away. */
+            repository: string;
+            roles: components["schemas"]["ForgeUpstreamRole"][];
+        };
+        /** @enum {string} */
+        ForgeUpstreamPlatform: "github" | "gitlab";
+        /** @enum {string} */
+        ForgeUpstreamRole: "mirror" | "publish_target";
         GitFileHistoryRow: {
             /** Format: date-time */
             at: string;
