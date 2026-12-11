@@ -8,6 +8,11 @@ use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
+/// Controller-side selection of which notices a signed-in install should be
+/// pushed. Kept separate from the durable inbox so selection rules can evolve
+/// without touching storage or routes.
+pub(crate) mod eligibility;
+
 #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 #[path = "storage/notifications.rs"]
 mod adapter;
