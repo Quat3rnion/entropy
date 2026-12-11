@@ -21,7 +21,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
@@ -465,9 +465,10 @@ fn framed_send(stdin: &Mutex<ChildStdin>, value: &Value) -> Result<(), LspError>
 }
 
 /// What the reader thread has learned from one server: the latest published
-/// diagnostics per URI, and whether the server's background check (rust-analyzer's
-/// flycheck) finished since it last started. The wait in `diagnose_in` trusts
-/// `flycheck_complete` before calling an empty publication a result.
+/// diagnostics per URI, and the state of the server's background check
+/// (rust-analyzer's flycheck). The wait in `diagnose_with_server` trusts
+/// `flycheck_complete` before calling an empty publication a result, and only
+/// for a server that actually emits flycheck progress.
 #[derive(Debug, Default)]
 struct AnalysisState {
     inner: Mutex<AnalysisInner>,
@@ -476,7 +477,14 @@ struct AnalysisState {
 #[derive(Debug, Default)]
 struct AnalysisInner {
     diagnostics: HashMap<String, Vec<DiagnosticRow>>,
-    flycheck_complete: bool,
+    /// Flycheck progress tokens that have begun and not yet ended. Each check
+    /// is tracked under its own token, so one check ending cannot mark an
+    /// overlapping check complete.
+    flycheck_active: HashSet<String>,
+    /// Set when any flycheck check has ended since the document was last
+    /// changed. An empty publication is a result only while this is set and no
+    /// check is still running.
+    flycheck_completed: bool,
 }
 
 impl AnalysisState {
@@ -486,16 +494,29 @@ impl AnalysisState {
         }
     }
 
-    /// A background check started: any earlier completion is stale.
-    fn flycheck_begin(&self) {
+    /// A background check started under its own progress token.
+    fn flycheck_begin(&self, token: &str) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.flycheck_complete = false;
+            guard.flycheck_active.insert(token.to_string());
         }
     }
 
-    fn flycheck_end(&self) {
+    /// One check finished: retire its token. A completion only counts once no
+    /// other check is still running, so overlapping checks cannot cross-complete.
+    fn flycheck_end(&self, token: &str) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.flycheck_complete = true;
+            guard.flycheck_active.remove(token);
+            guard.flycheck_completed = true;
+        }
+    }
+
+    /// Drop everything remembered about one URI: its diagnostics and any flycheck
+    /// completion. Called on didChange so a prior version's rows never satisfy a
+    /// wait and a stale completion never vouches for a new version.
+    fn forget(&self, uri: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.diagnostics.remove(uri);
+            guard.flycheck_completed = false;
         }
     }
 
@@ -507,10 +528,12 @@ impl AnalysisState {
             .and_then(|guard| guard.diagnostics.get(uri).cloned())
     }
 
+    /// True when a background check has completed and none is still running:
+    /// the state in which an empty publication is a trustworthy result.
     fn flycheck_complete(&self) -> bool {
         self.inner
             .lock()
-            .map(|guard| guard.flycheck_complete)
+            .map(|guard| guard.flycheck_completed && guard.flycheck_active.is_empty())
             .unwrap_or(false)
     }
 }
@@ -617,6 +640,13 @@ impl ServerProcess {
             &json!({"jsonrpc": "2.0", "method": method, "params": params}),
         )
     }
+
+    /// True while the server process has not exited. An unchanged-file retry
+    /// uses this to notice a server that died since the last call instead of
+    /// waiting on a process that will never publish again.
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
 }
 
 /// Parse framed messages off the wire. Publications land in the shared state,
@@ -692,13 +722,14 @@ fn reader_loop(
         }
         if message["method"] == "$/progress" {
             // rust-analyzer reports its background check as progress under
-            // its flycheck token prefix; only the matching end makes a
-            // publication a result.
+            // its flycheck token prefix. Each check is tracked by its own
+            // token; only when every outstanding check has ended does an
+            // empty publication become a result.
             let token = message["params"]["token"].as_str().unwrap_or("");
             if token.starts_with(FLYCHECK_PROGRESS_PREFIX) {
                 match message["params"]["value"]["kind"].as_str() {
-                    Some("begin") => state.flycheck_begin(),
-                    Some("end") => state.flycheck_end(),
+                    Some("begin") => state.flycheck_begin(token),
+                    Some("end") => state.flycheck_end(token),
                     _ => {}
                 }
             }
@@ -765,8 +796,13 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// A live server process kept for one (workspace, language) pair.
+/// A live server process kept for one (workspace, language) pair under one
+/// spawn policy. `policy` fingerprints the sandbox policy and the resolved
+/// executable the process was spawned with; a call whose fingerprint differs
+/// must never reuse it, so a stricter sandbox or a changed executable always
+/// gets a freshly admitted process instead of a looser cached one.
 struct CachedServer {
+    policy: String,
     process: Mutex<ServerProcess>,
     next_id: AtomicU64,
     state: Arc<AnalysisState>,
@@ -778,6 +814,34 @@ struct CachedServer {
 
 type ServerKey = (PathBuf, String);
 type ServerCache = Arc<Mutex<HashMap<ServerKey, Arc<CachedServer>>>>;
+
+/// Fingerprint of everything `Sandbox::spawn` admission and confinement read:
+/// the sandbox policy, the network flags that tighten it, the state directory
+/// it mounts from, the read-only flag, whether a Docker runtime is in play,
+/// the agent identity that keys managed rules, and the resolved executable.
+/// Two calls may share a cached server only when their fingerprints match.
+fn spawn_fingerprint(sandbox: &crate::sandbox::Sandbox, executable: &Path) -> String {
+    let state_dir = match sandbox.state_dir.as_deref() {
+        Some(path) => json!(path.to_string_lossy().into_owned()),
+        None => Value::Null,
+    };
+    let agent = match sandbox.agent.as_deref() {
+        Some(name) => json!(name),
+        None => Value::Null,
+    };
+    json!({
+        "policy": serde_json::to_value(&sandbox.settings.sandbox).unwrap_or(Value::Null),
+        "offline": sandbox.settings.offline,
+        "local_only": sandbox.settings.local_only,
+        "plan_mode": sandbox.settings.plan_mode,
+        "state_dir": state_dir,
+        "read_only": sandbox.read_only,
+        "docker": sandbox.environment.is_some(),
+        "agent": agent,
+        "executable": json!(executable.to_string_lossy().into_owned()),
+    })
+    .to_string()
+}
 
 /// The process cache, created on first use. A lazy reaper shuts down servers
 /// that idle out; entries still in use are only dropped once their last call
@@ -800,7 +864,10 @@ fn server_cache() -> ServerCache {
 }
 
 /// Hand out the cached server for a key, or start a fresh one. The bool says
-/// whether this call got a brand-new process (and must initialize it).
+/// whether this call got a brand-new process (and must initialize it). A fresh
+/// process is deliberately NOT cached here: the caller caches it only after
+/// initialize succeeds, so a server that fails to initialize is dropped (and
+/// killed) instead of lingering half-built for the next call to reuse.
 fn acquire_server(
     key: ServerKey,
     executable: &Path,
@@ -809,11 +876,16 @@ fn acquire_server(
     sandbox: &crate::sandbox::Sandbox,
 ) -> Result<(Arc<CachedServer>, bool), LspError> {
     let cache = server_cache();
+    let fingerprint = spawn_fingerprint(sandbox, executable);
     {
         let mut map = cache.lock().unwrap();
         if let Some(server) = map.get(&key).cloned() {
             let idle = now_ms().saturating_sub(server.last_used.load(Ordering::SeqCst));
-            if idle < SERVER_IDLE_TTL.as_millis() as u64 {
+            // Reuse only a server spawned under the same sandbox policy and
+            // executable. A stricter policy or a changed executable must not
+            // inherit a looser process: evict the mismatched entry and fall
+            // through to a fresh, freshly-admitted spawn.
+            if server.policy == fingerprint && idle < SERVER_IDLE_TTL.as_millis() as u64 {
                 server.last_used.store(now_ms(), Ordering::SeqCst);
                 return Ok((server, false));
             }
@@ -822,17 +894,23 @@ fn acquire_server(
     }
     let (process, state) = ServerProcess::spawn(executable, args, root, sandbox)?;
     let server = Arc::new(CachedServer {
+        policy: fingerprint,
         process: Mutex::new(process),
         next_id: AtomicU64::new(0),
         state,
         synced: Mutex::new(HashMap::new()),
         last_used: AtomicU64::new(now_ms()),
     });
+    Ok((server, true))
+}
+
+/// Record a freshly initialized server in the cache, keeping the size cap. The
+/// entry just added was touched last, so it is the last to be evicted.
+fn remember_server(key: ServerKey, server: &Arc<CachedServer>) {
+    let cache = server_cache();
     let mut map = cache.lock().unwrap();
-    map.insert(key, Arc::clone(&server));
+    map.insert(key, Arc::clone(server));
     if map.len() > MAX_CACHED_SERVERS {
-        // Evict the least recently used entries until the cap holds; the
-        // entry just acquired was touched last and survives.
         let mut order: Vec<(u64, ServerKey)> = map
             .iter()
             .map(|(key, server)| (server.last_used.load(Ordering::SeqCst), key.clone()))
@@ -842,7 +920,6 @@ fn acquire_server(
             map.remove(key);
         }
     }
-    Ok((server, true))
 }
 
 /// Errors that mean a cached server is gone; the caller must retry it fresh.
@@ -909,6 +986,7 @@ pub(crate) fn diagnose_in(
         let result = diagnose_with_server(
             &cached,
             fresh,
+            key.clone(),
             &server,
             root,
             root_uri.as_str(),
@@ -930,11 +1008,13 @@ pub(crate) fn diagnose_in(
 
 /// One call against a cached server: initialize when fresh, sync the document
 /// only when its text changed, then wait honestly for a publication that is a
-/// result.
+/// result. A fresh server is cached only after its initialize handshake
+/// succeeds, so a server that fails to initialize is never reused.
 #[allow(clippy::too_many_arguments)]
 fn diagnose_with_server(
-    cached: &CachedServer,
+    cached: &Arc<CachedServer>,
     fresh: bool,
+    key: ServerKey,
     config: &LanguageServer,
     root: &Path,
     root_uri: &str,
@@ -943,7 +1023,7 @@ fn diagnose_with_server(
     language: &str,
     content: &str,
 ) -> Result<DiagnosticReport, LspError> {
-    let process = cached
+    let mut process = cached
         .process
         .lock()
         .map_err(|_| LspError::Protocol("the server state lock is poisoned".to_string()))?;
@@ -984,6 +1064,11 @@ fn diagnose_with_server(
                 other => other,
             })?;
         process.notify("initialized", json!({}))?;
+        // The handshake is complete: only now is the server worth keeping. On
+        // an initialize failure the caller returns early and this entry is
+        // never cached, so the process is dropped (killed) instead of being
+        // reused half-initialized.
+        remember_server(key, cached);
     }
     // Open the document once and re-send only when its text changed: an
     // unchanged file must not re-trigger analysis on a server that is still
@@ -1008,7 +1093,18 @@ fn diagnose_with_server(
                 )?;
                 synced.insert(uri.to_string(), (content.to_string(), 2));
             }
-            Some((last, version)) if last == content => {}
+            Some((last, _version)) if last == content => {
+                // Nothing to sync, but the cached server may have died since
+                // the last call. Confirm it is still alive; a dead server must
+                // reach the caller's evict-and-retry-fresh branch instead of
+                // leaving this call waiting on a process that will never
+                // publish again.
+                if !process.alive() {
+                    return Err(LspError::Protocol(
+                        "the language server stopped responding".to_string(),
+                    ));
+                }
+            }
             Some((_, version)) => {
                 let next = *version;
                 process.notify(
@@ -1018,21 +1114,28 @@ fn diagnose_with_server(
                         "contentChanges": [{"text": content}],
                     }),
                 )?;
-                // A changed file invalidates the previous completion locally;
-                // the server's next flycheck end is what counts again.
-                cached.state.flycheck_begin();
+                // A changed file invalidates the previous version's state:
+                // drop its diagnostics so stale rows never satisfy the wait,
+                // and reset flycheck completion so only a check that ends
+                // after this change vouches for the new version.
+                cached.state.forget(uri);
                 synced.insert(uri.to_string(), (content.to_string(), next + 1));
             }
         }
     }
-    // Servers often publish an empty set before their analysis finishes. An
-    // empty publication is a result only once the server's background check
-    // has completed; before that the honest answer is "still indexing".
+    // Servers often publish an empty set before their analysis finishes. For
+    // rust-analyzer an empty publication is a result only once its background
+    // check has completed; before that the honest answer is "still indexing".
+    // Other language servers emit no flycheck completion signal at all, so
+    // for them a publication -- empty or not -- is the result.
+    let awaits_flycheck = language == "rust";
     let budget = diagnostic_wait();
     let deadline = Instant::now() + budget;
     let (received, mut rows) = loop {
         if let Some(published) = cached.state.snapshot(uri) {
-            if !published.is_empty() || cached.state.flycheck_complete() {
+            let is_result =
+                !published.is_empty() || !awaits_flycheck || cached.state.flycheck_complete();
+            if is_result {
                 break (true, published);
             }
         }
@@ -1144,4 +1247,47 @@ pub fn render_report(report: &DiagnosticReport) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spawn_fingerprint;
+    use crate::sandbox::{Sandbox, WorkspaceMode};
+    use std::path::Path;
+
+    /// P1a: the cache identity must track the sandbox policy and the resolved
+    /// executable, so a stricter policy or a changed binary never reuses a
+    /// server spawned under a looser one. (The behavioural half -- a changed
+    /// executable respawning instead of being reused -- is covered by
+    /// `a_changed_executable_is_not_served_by_the_cached_server` in
+    /// m38_lsp_wire; sandbox enforcement varies by host, so the policy half is
+    /// checked here at the cache-key level.)
+    #[test]
+    fn cache_identity_tracks_sandbox_policy_and_executable() {
+        let exe = Path::new("/usr/bin/rust-analyzer");
+        let base = Sandbox::default();
+        let base_fp = spawn_fingerprint(&base, exe);
+        // An identical policy and executable reuse the same cache identity.
+        assert_eq!(base_fp, spawn_fingerprint(&Sandbox::default(), exe));
+
+        // A workspace policy stricter than the trusted-local default must not
+        // inherit a server spawned without it.
+        let mut folder = Sandbox::default();
+        folder.settings.sandbox.workspace = WorkspaceMode::Folder;
+        assert_ne!(base_fp, spawn_fingerprint(&folder, exe));
+        let mut managed = Sandbox::default();
+        managed.settings.sandbox.workspace = WorkspaceMode::Managed;
+        assert_ne!(base_fp, spawn_fingerprint(&managed, exe));
+
+        // A read-only run is a different confinement than a writable one.
+        let mut read_only = Sandbox::default();
+        read_only.read_only = true;
+        assert_ne!(base_fp, spawn_fingerprint(&read_only, exe));
+
+        // A changed resolved executable is a different cache identity.
+        assert_ne!(
+            base_fp,
+            spawn_fingerprint(&base, Path::new("/opt/rust-analyzer"))
+        );
+    }
 }
