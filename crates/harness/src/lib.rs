@@ -4,6 +4,7 @@
 //! trust boundary for every attributed edit: workers claim whole files, record
 //! deltas, and are reconstructed in clean checkouts.
 
+pub mod acp_client;
 pub mod agent;
 mod agent_change_tool;
 mod agent_definition_change;

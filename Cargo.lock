@@ -3147,10 +3147,13 @@ name = "harness"
 version = "0.3.1"
 dependencies = [
  "aes-gcm",
+ "agent-client-protocol",
  "argon2 0.6.0",
  "base64 0.23.1",
  "chrono",
+ "futures-channel",
  "futures-executor",
+ "futures-sink",
  "futures-util",
  "glob",
  "harness",

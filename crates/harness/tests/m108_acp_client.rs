@@ -1,0 +1,749 @@
+//! Outbound ACP client: registration records plus a one-turn driver exercised
+//! against a scripted ACP agent (this test binary re-executed in agent mode).
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
+    Content, ContentBlock, ContentChunk, Implementation, InitializeResponse, NewSessionResponse,
+    PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
+    PromptResponse, RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason,
+    TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind,
+};
+use harness::acp_client::{
+    AcpAgentRecord, AcpAgentRegistry, AcpTimeouts, GitReconciliation, TurnOutcome,
+};
+use harness::chat_model::ChatEvent;
+use harness::controller::Controller;
+use harness::sandbox::Mode;
+use harness::tool_permissions::{PermissionSet, ToolPermission, ToolRule};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Set in the child process to make this test binary act as the scripted ACP
+/// agent instead of the driver. Also declared in the record's `env_names` so
+/// the value reaches the agent through the sandbox env allowlist.
+const AGENT_MODE: &str = "ENTROPY_ACP_SCRIPTED_AGENT";
+/// A secret declared by the record; the agent must receive its value and the
+/// test must prove undeclared controller env (ENTROPY_TOKEN/ENTROPY_URL) does
+/// not leak into the agent.
+const TEST_SECRET: &str = "ENTROPY_ACP_TEST_SECRET";
+const SECRET_VALUE: &str = "s3cret-delivered";
+const DRIVER_TEST: &str = "outbound_acp_client_drives_one_prompt_turn";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+struct Fixture {
+    dir: PathBuf,
+    controller: Arc<Controller>,
+    project: String,
+    checkout: PathBuf,
+    record: AcpAgentRecord,
+    registry: AcpAgentRegistry,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let dir = Controller::scratch(&format!("m108-{tag}"));
+        let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+        let project = controller.board.create_project("m108").unwrap().id;
+        // Deterministic sandbox: the unconfined branch of Sandbox::spawn keeps
+        // the same env-clear + allowlist behaviour without depending on host
+        // bubblewrap availability inside the test run.
+        let mut settings = controller.board.project_settings(&project).unwrap();
+        settings.sandbox.mode = Mode::Off;
+        controller
+            .board
+            .set_project_settings(&project, &settings)
+            .unwrap();
+        let checkout = dir.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        git(&checkout, &["init", "-q"]);
+        git(&checkout, &["config", "user.email", "m108@entropy.local"]);
+        git(&checkout, &["config", "user.name", "m108"]);
+        std::fs::write(checkout.join("seed.txt"), "seed\n").unwrap();
+        git(&checkout, &["add", "seed.txt"]);
+        git(&checkout, &["commit", "-qm", "seed"]);
+        let record = AcpAgentRecord {
+            name: format!("m108-scripted-{tag}"),
+            command: std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            args: vec![
+                "--exact".to_string(),
+                DRIVER_TEST.to_string(),
+                // --quiet keeps libtest's status lines off the agent's
+                // protocol channel; the remainder is tolerated as malformed.
+                "--quiet".to_string(),
+                "--test-threads=1".to_string(),
+            ],
+            env_names: vec![AGENT_MODE.to_string(), TEST_SECRET.to_string()],
+        };
+        let registry = AcpAgentRegistry::open(&dir.join("acp-agents.sqlite")).unwrap();
+        registry.put(&record).unwrap();
+        Self {
+            dir,
+            controller,
+            project,
+            checkout,
+            record,
+            registry,
+        }
+    }
+
+    /// Round-trip the record through the registry so the driver consumes the
+    /// stored form, not a hand-built one.
+    fn stored_record(&self) -> AcpAgentRecord {
+        self.registry.get(&self.record.name).unwrap().unwrap()
+    }
+}
+
+struct Run {
+    outcome: Result<TurnOutcome, String>,
+    events: Vec<Value>,
+}
+
+fn describe(event: ChatEvent) -> Value {
+    match event {
+        ChatEvent::Thinking(text) => json!({"event": "thinking", "text": text}),
+        ChatEvent::Delta(text) => json!({"event": "delta", "text": text}),
+        ChatEvent::ToolCall {
+            id,
+            name,
+            arguments,
+        } => json!({"event": "tool_call", "id": id, "name": name, "arguments": arguments}),
+        ChatEvent::ToolProgress(text) => json!({"event": "tool_progress", "text": text}),
+        ChatEvent::ToolResult {
+            id, name, output, ..
+        } => json!({"event": "tool_result", "id": id, "name": name, "output": output}),
+        ChatEvent::Plan(value) => json!({"event": "plan", "value": value}),
+        ChatEvent::AwaitingApproval {
+            id,
+            name,
+            request_id,
+            arguments,
+            remember_options,
+            ..
+        } => json!({
+            "event": "awaiting_approval", "id": id, "name": name,
+            "request_id": request_id, "arguments": arguments,
+            "remember_options": remember_options,
+        }),
+        ChatEvent::ApprovalResolved {
+            request_id,
+            state,
+            remembered,
+            ..
+        } => json!({
+            "event": "approval_resolved", "request_id": request_id,
+            "state": state, "remembered": remembered,
+        }),
+        other => {
+            let _ = other;
+            json!({"event": "other"})
+        }
+    }
+}
+
+fn run_turn(
+    fx: &Fixture,
+    scenario: &str,
+    timeouts: &AcpTimeouts,
+    approver: Option<Arc<Controller>>,
+) -> Run {
+    // The record references the scenario by name; the driver reads the value
+    // from the controller environment at spawn time, exactly like a secret.
+    std::env::set_var(AGENT_MODE, scenario);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink_events = events.clone();
+    let mut sink = |event: ChatEvent| {
+        let described = describe(event);
+        if described["event"] == "awaiting_approval" {
+            if let Some(controller) = &approver {
+                let controller = controller.clone();
+                let request_id = described["request_id"].as_str().unwrap().to_owned();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    controller.permissions.approve(&request_id).unwrap();
+                });
+            }
+        }
+        sink_events.lock().unwrap().push(described);
+    };
+    let outcome = harness::acp_client::run_prompt_turn(
+        &fx.controller.board,
+        &fx.controller.sessions,
+        &fx.controller.permissions,
+        &fx.stored_record(),
+        &fx.project,
+        &fx.checkout,
+        "List the files and create agent-made.txt",
+        timeouts,
+        Some(&mut sink),
+    );
+    let collected = events.lock().unwrap().clone();
+    drop(events);
+    Run {
+        outcome,
+        events: collected,
+    }
+}
+
+fn events_named<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|event| event["event"] == name)
+        .collect()
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    path.exists()
+}
+
+fn transcript_texts(controller: &Controller, session_id: &str) -> Vec<(String, String)> {
+    controller
+        .sessions
+        .transcript(session_id)
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.role, entry.text))
+        .collect()
+}
+
+#[test]
+fn outbound_acp_client_drives_one_prompt_turn() {
+    if let Some(scenario) = std::env::var(AGENT_MODE).ok() {
+        scripted_agent(&scenario);
+        return;
+    }
+    std::env::set_var(TEST_SECRET, SECRET_VALUE);
+    std::env::set_var("ENTROPY_TOKEN", "leak-check");
+    std::env::set_var("ENTROPY_URL", "http://leak.invalid");
+
+    // --- S1: saved Allow policy auto-allows once; full capture + Git reconciliation.
+    {
+        let fx = Fixture::new("allow");
+        let mut rules = PermissionSet::new(ToolPermission::Ask);
+        rules
+            .rules
+            .push(ToolRule::legacy("m108_tool", ToolPermission::Allow));
+        fx.controller
+            .permissions
+            .set(&fx.record.name, &rules)
+            .unwrap();
+
+        let timeouts = AcpTimeouts {
+            approval: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let run = run_turn(&fx, "capture", &timeouts, None);
+        let outcome = run.outcome.expect("turn must succeed");
+        assert_eq!(outcome.stop_reason, "end_turn");
+        assert_eq!(
+            outcome.agent_info.as_ref().unwrap()["name"],
+            "scripted-acp-agent"
+        );
+
+        // Captured session updates reach the sink as ChatEvents. A saved
+        // Allow policy must not open the operator inbox.
+        assert!(
+            !run.events
+                .iter()
+                .any(|event| event["event"] == "awaiting_approval"),
+            "a saved Allow policy must not open the operator inbox: {:?}",
+            run.events
+        );
+        assert!(run
+            .events
+            .iter()
+            .any(|event| event["event"] == "delta"
+                && event["text"] == "Hello from the scripted agent"));
+        assert!(run.events.iter().any(|event| event["event"] == "thinking"));
+        assert!(run.events.iter().any(|event| event["event"] == "plan"));
+        let tool_calls = events_named(&run.events, "tool_call");
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0]["name"], "m108_tool");
+        assert!(run
+            .events
+            .iter()
+            .any(|event| event["event"] == "tool_progress"));
+        assert!(run
+            .events
+            .iter()
+            .any(|event| event["event"] == "tool_result"));
+
+        // initialize pinned protocolVersion 1 and session/new used the checkout.
+        let initialized = std::fs::read_to_string(fx.checkout.join("agent-initialized")).unwrap();
+        assert_eq!(initialized.trim(), "1");
+        let cwd = std::fs::read_to_string(fx.checkout.join("agent-session-new")).unwrap();
+        assert_eq!(
+            Path::new(cwd.trim()).canonicalize().unwrap(),
+            fx.checkout.canonicalize().unwrap()
+        );
+
+        // The declared secret arrives; undeclared controller authority does not.
+        let env_report: Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.checkout.join("agent-env-report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(env_report["secret"], SECRET_VALUE);
+        assert!(env_report["token"].is_null());
+        assert!(env_report["url"].is_null());
+        assert_eq!(env_report["path"], true);
+
+        // The allow-always option was offered but never selected.
+        let permission: Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.checkout.join("agent-permission.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(permission["outcome"], "selected");
+        assert_eq!(permission["option_id"], "opt-once");
+
+        // Git reconciliation attributes the agent's file edit to the turn and
+        // records it without committing.
+        let recon: GitReconciliation = outcome.git;
+        assert!(recon.repository);
+        assert_eq!(recon.head_before, recon.head_after);
+        assert!(
+            recon
+                .changed_files
+                .iter()
+                .any(|file| file.contains("agent-made.txt")),
+            "changed files: {:?}",
+            recon.changed_files
+        );
+        assert!(
+            recon
+                .changed_files
+                .iter()
+                .any(|file| file.contains("seed.txt")),
+            "changed files: {:?}",
+            recon.changed_files
+        );
+        assert!(recon.diff.contains("touched by the scripted agent"));
+        assert!(fx.checkout.join("agent-made.txt").exists());
+        let status = git(&fx.checkout, &["status", "--porcelain"]);
+        assert!(
+            status.contains("agent-made.txt"),
+            "the turn must not commit: {status}"
+        );
+
+        // Transcript: user prompt, assistant text, tool result, git attribution.
+        let transcript = transcript_texts(&fx.controller, &outcome.session_id);
+        assert!(transcript
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains("create agent-made.txt")));
+        assert!(transcript
+            .iter()
+            .any(|(role, text)| role == "assistant"
+                && text.contains("Hello from the scripted agent")));
+        assert!(transcript.iter().any(|(role, text)| role == "tool"
+            && text.contains("m108_tool")
+            && text.contains("wrote agent-made.txt")));
+        assert!(transcript
+            .iter()
+            .any(|(role, text)| role == "acp_git" && text.contains("agent-made.txt")));
+
+        // Teardown: the agent saw stdin EOF and exited on its own.
+        assert!(wait_for_file(
+            &fx.checkout.join("agent-exited"),
+            Duration::from_secs(5)
+        ));
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+
+    // --- S2: no saved policy defaults to Ask; the operator approves via the inbox.
+    {
+        let fx = Fixture::new("ask-approve");
+        let timeouts = AcpTimeouts {
+            approval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let run = run_turn(&fx, "capture", &timeouts, Some(fx.controller.clone()));
+        let outcome = run.outcome.expect("approved turn must succeed");
+        assert_eq!(outcome.stop_reason, "end_turn");
+        let awaiting = events_named(&run.events, "awaiting_approval");
+        assert_eq!(awaiting.len(), 1);
+        // Exact-request binding: the event names the request and offers only
+        // the once option (never a silent allow-always).
+        assert_eq!(awaiting[0]["name"], "m108_tool");
+        assert_eq!(awaiting[0]["remember_options"], json!(["once"]));
+        assert!(!awaiting[0]["request_id"].as_str().unwrap().is_empty());
+        let resolved = events_named(&run.events, "approval_resolved");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0]["state"], "approved");
+        let permission: Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.checkout.join("agent-permission.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(permission["option_id"], "opt-once");
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+
+    // --- S3: Ask with nobody at the inbox fails closed after the approval timeout.
+    {
+        let fx = Fixture::new("ask-timeout");
+        let timeouts = AcpTimeouts {
+            approval: Duration::from_secs(1),
+            ..Default::default()
+        };
+        let run = run_turn(&fx, "capture", &timeouts, None);
+        let outcome = run.outcome.expect("denied tool still ends the turn");
+        assert_eq!(outcome.stop_reason, "end_turn");
+        let resolved = events_named(&run.events, "approval_resolved");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0]["state"], "expired");
+        let permission: Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.checkout.join("agent-permission.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(permission["outcome"], "selected");
+        assert_eq!(permission["option_id"], "opt-reject");
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+
+    // --- S4: a saved Deny rule rejects without opening the inbox.
+    {
+        let fx = Fixture::new("deny-policy");
+        let mut rules = PermissionSet::new(ToolPermission::Ask);
+        rules
+            .rules
+            .push(ToolRule::legacy("m108_tool", ToolPermission::Deny));
+        fx.controller
+            .permissions
+            .set(&fx.record.name, &rules)
+            .unwrap();
+        let timeouts = AcpTimeouts {
+            approval: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let run = run_turn(&fx, "capture", &timeouts, None);
+        let outcome = run.outcome.expect("turn must succeed");
+        assert_eq!(outcome.stop_reason, "end_turn");
+        assert!(
+            !run.events
+                .iter()
+                .any(|event| event["event"] == "awaiting_approval"),
+            "a saved Deny must not open the operator inbox"
+        );
+        let permission: Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.checkout.join("agent-permission.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(permission["outcome"], "selected");
+        assert_eq!(permission["option_id"], "opt-reject");
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+
+    // --- S5: a hung turn is cancelled on the prompt timeout; the agent sees
+    // session/cancel and exits on stdin EOF.
+    {
+        let fx = Fixture::new("cancel");
+        let timeouts = AcpTimeouts {
+            prompt: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let run = run_turn(&fx, "hang", &timeouts, None);
+        assert!(
+            run.outcome.is_err(),
+            "a timed-out turn must fail: {:?}",
+            run.outcome
+        );
+        assert!(wait_for_file(
+            &fx.checkout.join("agent-cancel-received"),
+            Duration::from_secs(5)
+        ));
+        assert!(wait_for_file(
+            &fx.checkout.join("agent-exited"),
+            Duration::from_secs(5)
+        ));
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+}
+
+#[test]
+fn outbound_acp_agent_registry_records() {
+    let dir = Controller::scratch("m108-registry");
+    std::fs::create_dir_all(&dir).unwrap();
+    let registry = AcpAgentRegistry::open(&dir.join("acp-agents.sqlite")).unwrap();
+    let record = AcpAgentRecord {
+        name: "antigravity".into(),
+        command: "/usr/bin/antigravity-acp".into(),
+        args: vec!["--stdio".into()],
+        env_names: vec!["ANTIGRAVITY_TOKEN".into()],
+    };
+    registry.put(&record).unwrap();
+    // put is an upsert keyed by name.
+    let mut updated = record.clone();
+    updated.args = vec!["--stdio".into(), "--verbose".into()];
+    registry.put(&updated).unwrap();
+    assert_eq!(registry.list().unwrap(), vec![updated.clone()]);
+    assert_eq!(registry.get("antigravity").unwrap(), Some(updated));
+    assert!(registry.get("missing").unwrap().is_none());
+    assert!(registry.remove("antigravity").unwrap());
+    assert!(!registry.remove("antigravity").unwrap());
+
+    let mut bad = record.clone();
+    bad.name = " ".into();
+    assert!(bad.validate().is_err());
+    let mut bad = record;
+    bad.command = String::new();
+    assert!(bad.validate().is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Scripted ACP agent: JSON-RPC over stdin/stdout. Wire messages are built
+// with the same schema types the driver consumes, so the fixture cannot drift
+// from the protocol.
+// ---------------------------------------------------------------------------
+
+fn scripted_agent(scenario: &str) {
+    let cwd = std::env::current_dir().unwrap();
+    let env_report = json!({
+        "secret": std::env::var(TEST_SECRET).ok(),
+        "token": std::env::var("ENTROPY_TOKEN").ok(),
+        "url": std::env::var("ENTROPY_URL").ok(),
+        "path": std::env::var("PATH").is_ok(),
+    });
+    std::fs::write(cwd.join("agent-env-report.json"), env_report.to_string()).unwrap();
+
+    let mut input = BufReader::new(std::io::stdin());
+    let mut prompt_id: Option<Value> = None;
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line).unwrap_or(0) == 0 {
+            // stdin EOF: the client finished its shutdown ladder.
+            std::fs::write(cwd.join("agent-exited"), "eof\n").unwrap();
+            return;
+        }
+        let message: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = message["method"].as_str().unwrap_or_default();
+        let id = message.get("id").cloned();
+        match method {
+            "initialize" => {
+                std::fs::write(
+                    cwd.join("agent-initialized"),
+                    format!("{}\n", message["params"]["protocolVersion"]),
+                )
+                .unwrap();
+                respond_typed(
+                    id,
+                    &InitializeResponse::new(ProtocolVersion::V1)
+                        .agent_info(Implementation::new("scripted-acp-agent", "0.1.0")),
+                );
+            }
+            "session/new" => {
+                std::fs::write(
+                    cwd.join("agent-session-new"),
+                    format!("{}\n", message["params"]["cwd"].as_str().unwrap_or("")),
+                )
+                .unwrap();
+                respond_typed(id, &NewSessionResponse::new("ses-scripted-1"));
+            }
+            "session/prompt" => {
+                std::fs::write(
+                    cwd.join("agent-prompt"),
+                    message["params"]["prompt"].to_string(),
+                )
+                .unwrap();
+                if scenario == "hang" {
+                    prompt_id = id;
+                    continue;
+                }
+                capture_turn(&cwd);
+                let outcome = permission_roundtrip(&mut input);
+                write_json(&cwd.join("agent-permission.json"), &outcome);
+                respond_typed(id, &PromptResponse::new(StopReason::EndTurn));
+            }
+            "session/cancel" => {
+                std::fs::write(cwd.join("agent-cancel-received"), "yes\n").unwrap();
+                if let Some(id) = prompt_id.take() {
+                    respond_typed(Some(id), &PromptResponse::new(StopReason::Cancelled));
+                }
+            }
+            _ => {
+                // Answer only real requests; parse-error replies for
+                // libtest's banner lines carry a null id.
+                let requestable = id
+                    .as_ref()
+                    .is_some_and(|id| id.is_number() || id.is_string());
+                if let (Some(id), true) = (id, requestable) {
+                    respond_error(id, -32601, "method not found");
+                }
+            }
+        }
+    }
+}
+
+/// Stream one thought, one message, one plan and one tool call lifecycle.
+fn capture_turn(cwd: &Path) {
+    notify_update(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+        ContentBlock::Text(TextContent::new("Thinking about the request")),
+    )));
+    notify_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+        ContentBlock::Text(TextContent::new("Hello from the scripted agent")),
+    )));
+    notify_update(SessionUpdate::Plan(Plan::new(vec![PlanEntry::new(
+        "Create the file",
+        PlanEntryPriority::Medium,
+        PlanEntryStatus::Pending,
+    )])));
+    notify_update(SessionUpdate::ToolCall(
+        ToolCall::new("call-1", "Create agent-made.txt")
+            .name("m108_tool")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::InProgress)
+            .raw_input(json!({"path": "agent-made.txt"})),
+    ));
+    std::fs::write(
+        cwd.join("agent-made.txt"),
+        "created by the scripted agent\n",
+    )
+    .unwrap();
+    // Also modify a tracked file so the reconciliation diff has content.
+    let mut seed = std::fs::read_to_string(cwd.join("seed.txt")).unwrap();
+    seed.push_str("touched by the scripted agent\n");
+    std::fs::write(cwd.join("seed.txt"), seed).unwrap();
+    // A mid-run update without a terminal status: the driver reports it as
+    // tool progress.
+    notify_update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "call-1",
+        ToolCallUpdateFields::new().title("Writing agent-made.txt"),
+    )));
+    notify_update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "call-1",
+        ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Completed)
+            .content(Some(vec![ToolCallContent::Content(Content::new(
+                ContentBlock::Text(TextContent::new("wrote agent-made.txt")),
+            ))])),
+    )));
+}
+
+/// Ask for permission and report the outcome the client selected.
+fn permission_roundtrip(input: &mut BufReader<std::io::Stdin>) -> Value {
+    let request_id = 900;
+    let request = RequestPermissionRequest::new(
+        "ses-scripted-1",
+        ToolCallUpdate::new(
+            "call-1",
+            ToolCallUpdateFields::new()
+                .title("Create agent-made.txt")
+                .name("m108_tool")
+                .kind(ToolKind::Edit)
+                .raw_input(json!({"path": "agent-made.txt"})),
+        ),
+        vec![
+            PermissionOption::new("opt-once", "Allow once", PermissionOptionKind::AllowOnce),
+            PermissionOption::new(
+                "opt-always",
+                "Allow always",
+                PermissionOptionKind::AllowAlways,
+            ),
+            PermissionOption::new("opt-reject", "Reject", PermissionOptionKind::RejectOnce),
+        ],
+    );
+    write_line(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "session/request_permission",
+            "params": serde_json::to_value(&request).unwrap(),
+        })
+        .to_string(),
+    );
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line).unwrap_or(0) == 0 {
+            return json!({"outcome": "eof"});
+        }
+        let message: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if message.get("id") == Some(&json!(request_id)) && message.get("result").is_some() {
+            // The response nests the tagged outcome:
+            // {"outcome": {"outcome": "selected", "optionId": "..."}}.
+            let outcome = &message["result"]["outcome"];
+            return json!({
+                "outcome": outcome_tag(outcome),
+                "option_id": outcome["optionId"],
+            });
+        }
+    }
+}
+
+fn outcome_tag(outcome: &Value) -> Value {
+    match outcome["outcome"].as_str() {
+        Some("selected") => json!("selected"),
+        Some("cancelled") => json!("cancelled"),
+        _ => json!("unknown"),
+    }
+}
+
+fn notify_update(update: SessionUpdate) {
+    let notification = SessionNotification::new("ses-scripted-1", update);
+    write_line(
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": serde_json::to_value(&notification).unwrap(),
+        })
+        .to_string(),
+    );
+}
+
+fn respond_typed<T: serde::Serialize>(id: Option<Value>, result: &T) {
+    let Some(id) = id else { return };
+    write_line(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": serde_json::to_value(result).unwrap(),
+        })
+        .to_string(),
+    );
+}
+
+fn respond_error(id: Value, code: i64, message: &str) {
+    write_line(
+        &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+            .to_string(),
+    );
+}
+
+fn write_line(line: &str) {
+    writeln!(std::io::stdout(), "{line}").unwrap();
+    std::io::stdout().flush().unwrap();
+}
+
+fn write_json(path: &Path, value: &Value) {
+    std::fs::write(path, value.to_string()).unwrap();
+}
