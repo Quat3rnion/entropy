@@ -31,3 +31,18 @@ expiry = "2026-12-12"
 advisories = [
   "RUSTSEC-2026-0649",
 ]
+
+[[fixes]]
+crate = "lettre"
+previous = "0.11.25"
+version = "0.11.26"
+reference = "a7e5c9119315e1cde8a0bd0763fec0613afd00a9"
+reason = "Upgrade lettre before the cooldown to fix email vulnerabilities: FileTransport path traversal, a quadratic line-ending denial of service, predictable MIME boundaries, header injection through CR and LF in custom header names, and SMTP command injection through line breaks in command arguments."
+expiry = "2026-12-18"
+advisories = [
+  "RUSTSEC-2026-0665",
+  "RUSTSEC-2026-0666",
+  "RUSTSEC-2026-0667",
+  "RUSTSEC-2026-0668",
+  "RUSTSEC-2026-0669",
+]
