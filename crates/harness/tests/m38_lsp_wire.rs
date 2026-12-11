@@ -31,9 +31,9 @@ def progress(token, kind):
     send(dict(jsonrpc='2.0', method='$/progress',
               params=dict(token=token, value=dict(kind=kind))))
 
-def publish(uri, diagnostics):
+def publish(uri, diagnostics, version=1):
     send(dict(jsonrpc='2.0', method='textDocument/publishDiagnostics',
-              params=dict(uri=uri, version=1, diagnostics=diagnostics)))
+              params=dict(uri=uri, version=version, diagnostics=diagnostics)))
 
 def fail(request_id, message):
     send(dict(jsonrpc='2.0', id=request_id,
@@ -328,7 +328,11 @@ sys.stdin.buffer.read()
 }
 
 /// P1b: an edit must clear the previous version's diagnostics so a fixed error
-/// is not reported as still present.
+/// is not reported as still present, and a publication for the OLD version
+/// must never satisfy the wait for the new version. The fixture delivers the
+/// old-version publication immediately after the didChange (no sleep) and the
+/// edited version's clean result at its real version, so the only honest
+/// result is the clean one.
 #[test]
 fn an_edit_clears_stale_diagnostics_so_a_fixed_error_is_not_reported() {
     let repo = DisposableRepo::new("m38-lsp-p1b");
@@ -346,17 +350,28 @@ uri = did['params']['textDocument']['uri']
 # The broken version reports a real error.
 publish(uri, [dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
                    severity=1, message='bad-error', source='fixture')])
-receive()  # didChange for the fixed version
-time.sleep(0.1)
-# The fixed version is clean: an empty publication after a completed check.
+change = receive()  # didChange for the fixed version
+version = change['params']['textDocument']['version']
+# A publication for the OLD version that was already in flight when the edit
+# landed: it arrives immediately after the didChange and must be ignored, not
+# recorded as the edited document's result.
+publish(uri, [dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
+                   severity=1, message='stale-old-version', source='fixture')], version - 1)
+# The server's fresh analysis of the edited version finishes shortly after,
+# published at its real version right after its completed check. Nothing
+# sleeps between the didChange and the first post-edit publication.
+time.sleep(0.5)
 progress('rust-analyzer/flycheck/9', 'begin')
 progress('rust-analyzer/flycheck/9', 'end')
-publish(uri, [])
+publish(uri, [], version)
 sys.stdin.buffer.read()
 "#,
     );
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "rust", &server);
+    // Bounded wait: long enough for the staged post-edit publication, short
+    // enough that a stale row is the only thing an unfixed wait can see.
+    std::env::set_var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS", "2");
 
     let broken = diagnose(
         &settings,
@@ -368,7 +383,8 @@ sys.stdin.buffer.read()
     assert_eq!(broken.status, "ok");
     assert_eq!(broken.diagnostics[0].message, "bad-error");
 
-    // Fix the error and re-run: the stale error must not be reported.
+    // Fix the error and re-run: neither the stale error of the broken version
+    // nor a late publication for the old version may be reported.
     let fixed = diagnose(
         &settings,
         &root,
@@ -428,6 +444,66 @@ sys.stdin.buffer.read()
         "pending",
         "the still-running second check must keep an empty publication honest: {}",
         harness::lsp::render_report(&report)
+    );
+}
+
+/// P1c: a flycheck that began before an edit must not certify the edited
+/// version's early empty publication: only a check that began at or after the
+/// edit can vouch for it, and an end for an unknown token counts for nothing.
+#[test]
+fn a_check_begun_before_an_edit_cannot_certify_the_edited_file() {
+    let repo = DisposableRepo::new("m38-lsp-p1c-pre");
+    let root = repo.path("p1c-pre");
+    let document = "src/lib.rs";
+    repo.write("p1c-pre/src/lib.rs", "pub fn a() -> i32 { 1 }\n");
+    let server = fake_server(
+        &root,
+        r#"
+init = receive()
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={})))
+receive()
+did = receive()
+uri = did['params']['textDocument']['uri']
+# A check begins for the original version and reports a real error.
+progress('rust-analyzer/flycheck/1', 'begin')
+publish(uri, [dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
+                   severity=1, message='bad-error', source='fixture')])
+change = receive()  # didChange for the edited version
+# The pre-edit check ends only AFTER the edit, and an end for an unknown
+# token arrives: neither may vouch for the edited version.
+progress('rust-analyzer/flycheck/1', 'end')
+progress('rust-analyzer/flycheck/never-begun', 'end')
+# An early empty publication for the edited version, before any new check.
+publish(uri, [], change['params']['textDocument']['version'])
+sys.stdin.buffer.read()
+"#,
+    );
+    let settings = LspSettings::open_in_memory().unwrap();
+    use_fake(&settings, "rust", &server);
+    std::env::set_var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS", "1");
+
+    let broken = diagnose(
+        &settings,
+        &root,
+        document,
+        Some("pub fn a() -> i32 { 1 }\n"),
+    )
+    .unwrap();
+    assert_eq!(broken.status, "ok");
+    assert_eq!(broken.diagnostics[0].message, "bad-error");
+
+    let edited = diagnose(
+        &settings,
+        &root,
+        document,
+        Some("pub fn a() -> i32 { 2 }\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        edited.status,
+        "pending",
+        "a check that began before the edit must not certify the edited file: {}",
+        harness::lsp::render_report(&edited)
     );
 }
 
@@ -554,5 +630,65 @@ while True:
     assert!(
         !log.contains("didOpen"),
         "a half-initialized server must never receive didOpen: {log}"
+    );
+}
+
+/// P2: two concurrent cold calls for the same key must share one server.
+/// The second caller waits for the first caller's handshake instead of
+/// launching a second indexer for the same workspace; the launch marker
+/// counts every server the fake script runs.
+#[test]
+fn concurrent_cold_calls_share_one_server() {
+    let repo = DisposableRepo::new("m38-lsp-p2-share");
+    let root = repo.path("p2s");
+    let document = "src/lib.rs";
+    repo.write("p2s/src/lib.rs", "pub fn a() -> i32 { 1 }\n");
+    let server = fake_server(
+        &root,
+        r#"
+init = receive()
+# Every launch marks itself, before the handshake can complete.
+with open('launches', 'a') as handle:
+    handle.write('launch\n')
+# Hold the handshake open so the second caller arrives while it is in flight.
+time.sleep(0.5)
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={})))
+receive()
+did = receive()
+uri = did['params']['textDocument']['uri']
+publish(uri, [dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
+                   severity=1, message='x', source='fixture')])
+sys.stdin.buffer.read()
+"#,
+    );
+    let settings = LspSettings::open_in_memory().unwrap();
+    use_fake(&settings, "rust", &server);
+    std::env::set_var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS", "5");
+
+    let reports = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| scope.spawn(|| diagnose(&settings, &root, document, None).unwrap()))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    for report in &reports {
+        assert_eq!(
+            report.status,
+            "ok",
+            "every concurrent caller must get a result: {}",
+            harness::lsp::render_report(report)
+        );
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].message, "x");
+    }
+    let launches = fs::read_to_string(root.join("launches")).unwrap_or_default();
+    assert_eq!(
+        launches.lines().count(),
+        1,
+        "concurrent cold calls must share one server, got {} launches: {launches}",
+        launches.lines().count()
     );
 }

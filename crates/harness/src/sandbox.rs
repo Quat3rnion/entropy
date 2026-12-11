@@ -999,6 +999,29 @@ pub(crate) fn reserved_env(name: &str) -> bool {
         )
 }
 
+/// How `Sandbox::spawn` would confine one run right now, computed without
+/// launching anything. A cached process may be reused only while the host
+/// still produces the same plan: SSH keys, eligible host roots and other
+/// host state can change after the process started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnPlan {
+    /// The worker sandbox enforces the run.
+    Confined,
+    /// The run escapes confinement for this reason.
+    Unconfined(String),
+}
+
+/// The outcome of `Sandbox::decide`: the built confined invocation, ready to
+/// spawn, or the unconfined fallback with its canonical root and reason.
+enum SpawnDecision {
+    #[cfg(target_os = "linux")]
+    Confined(Invocation),
+    Unconfined {
+        root: PathBuf,
+        reason: String,
+    },
+}
+
 impl Sandbox {
     pub(crate) fn prepare_command(&self, program: &str, args: &[&str]) -> Result<Self, String> {
         let mut sandbox = self.clone();
@@ -1195,13 +1218,34 @@ impl Sandbox {
         cmd
     }
 
-    pub fn spawn(
+    /// The admission decision `spawn` would make for one run, computed
+    /// without launching anything: the confinement plan, or the refusal that
+    /// stops the run. `spawn` and cache-reuse checks share `decide`, so
+    /// there is one source of truth for how a run is admitted.
+    pub fn admission(
         &self,
         root: &Path,
         program: &str,
         args: &[String],
         secrets: &[(&str, &str)],
-    ) -> Result<(Child, Option<String>), String> {
+    ) -> Result<SpawnPlan, String> {
+        Ok(match self.decide(root, program, args, secrets)? {
+            #[cfg(target_os = "linux")]
+            SpawnDecision::Confined(_) => SpawnPlan::Confined,
+            SpawnDecision::Unconfined { reason, .. } => SpawnPlan::Unconfined(reason),
+        })
+    }
+
+    /// Resolve how one run would be confined right now, without spawning:
+    /// every admission rule of `spawn` (platform, Docker, workspace policy,
+    /// mounts, managed grants, unconfined fallback) runs here.
+    fn decide(
+        &self,
+        root: &Path,
+        program: &str,
+        args: &[String],
+        secrets: &[(&str, &str)],
+    ) -> Result<SpawnDecision, String> {
         if PlatformCapabilities::detect().shell_family() == ShellFamily::Unavailable {
             return Err(PHONE_REFUSAL.into());
         }
@@ -1210,12 +1254,12 @@ impl Sandbox {
         }
         self.workspace_admission()?;
         let (root, protected) = self.mount_paths(root)?;
-        let reason = if self.mode() == Mode::Off {
-            "project sandbox.mode is off".into()
-        } else {
+        if self.mode() != Mode::Off {
             let (bwrap, status) = detect();
             #[cfg(target_os = "linux")]
             if status.available {
+                // Building the invocation runs every mount and managed-grant
+                // check without launching anything.
                 let invocation = self.command(
                     &bwrap,
                     &status,
@@ -1229,22 +1273,49 @@ impl Sandbox {
                     None,
                     &|path| check_mount(&protected, path),
                 )?;
-                return invocation.spawn().map(|child| (child, None));
+                return Ok(SpawnDecision::Confined(invocation));
             }
-            status.reason.unwrap_or_else(|| "bwrap unavailable".into())
-        };
+            let reason = status.reason.unwrap_or_else(|| "bwrap unavailable".into());
+            self.decide_unconfined(root, reason)
+        } else {
+            self.decide_unconfined(root, "project sandbox.mode is off".into())
+        }
+    }
+
+    /// The unconfined admission: a workspace policy that cannot run
+    /// unconfined is refused; otherwise the fallback rules decide whether the
+    /// run escapes confinement at all, and why.
+    fn decide_unconfined(&self, root: PathBuf, reason: String) -> Result<SpawnDecision, String> {
         if let Some(refusal) = self.workspace_unconfined_refusal(&reason) {
             return Err(refusal);
         }
-        let reason = self.fallback_reason(reason)?;
-        let child = Self::unconfined_command(&root, program, args, "target")
-            .envs(secrets.iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
-        Ok((child, Some(reason)))
+        Ok(SpawnDecision::Unconfined {
+            reason: self.fallback_reason(reason)?,
+            root,
+        })
+    }
+
+    pub fn spawn(
+        &self,
+        root: &Path,
+        program: &str,
+        args: &[String],
+        secrets: &[(&str, &str)],
+    ) -> Result<(Child, Option<String>), String> {
+        match self.decide(root, program, args, secrets)? {
+            #[cfg(target_os = "linux")]
+            SpawnDecision::Confined(invocation) => invocation.spawn().map(|child| (child, None)),
+            SpawnDecision::Unconfined { root, reason } => {
+                let child = Self::unconfined_command(&root, program, args, "target")
+                    .envs(secrets.iter().copied())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
+                Ok((child, Some(reason)))
+            }
+        }
     }
 
     pub fn output<I, S>(&self, root: &Path, program: &str, args: I) -> Result<WorkerOutput, String>

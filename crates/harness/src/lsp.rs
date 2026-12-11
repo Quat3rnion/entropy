@@ -21,13 +21,13 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use url::Url;
 
@@ -477,46 +477,91 @@ struct AnalysisState {
 #[derive(Debug, Default)]
 struct AnalysisInner {
     diagnostics: HashMap<String, Vec<DiagnosticRow>>,
-    /// Flycheck progress tokens that have begun and not yet ended. Each check
-    /// is tracked under its own token, so one check ending cannot mark an
-    /// overlapping check complete.
-    flycheck_active: HashSet<String>,
-    /// Set when any flycheck check has ended since the document was last
-    /// changed. An empty publication is a result only while this is set and no
-    /// check is still running.
-    flycheck_completed: bool,
+    /// The latest document version the client sent for each URI. A publication
+    /// whose `version` is present and lower than the expected one is a late
+    /// answer for an older version: it must never satisfy a wait for the new
+    /// version.
+    expected_versions: HashMap<String, i32>,
+    /// Flycheck progress tokens that have begun and not yet ended, with the
+    /// generation each began in. A check that began before a document edit
+    /// analysed the old state and cannot vouch for the edited version.
+    flycheck_active: HashMap<String, u64>,
+    /// The document generation: incremented on every document change
+    /// (didChange). Only a check that began at or after the current
+    /// generation counts toward completion.
+    generation: u64,
+    /// The latest generation a completed check began in, once any check has
+    /// completed.
+    completed_generation: Option<u64>,
 }
 
 impl AnalysisState {
-    fn record(&self, uri: &str, rows: Vec<DiagnosticRow>) {
+    fn record(&self, uri: &str, rows: Vec<DiagnosticRow>, version: Option<i64>) {
         if let Ok(mut guard) = self.inner.lock() {
+            if let (Some(version), Some(expected)) = (version, guard.expected_versions.get(uri)) {
+                if (version as i32) < *expected {
+                    // A late publication for an older version: the document
+                    // has moved on, so these rows must not be recorded.
+                    return;
+                }
+            }
             guard.diagnostics.insert(uri.to_string(), rows);
         }
     }
 
-    /// A background check started under its own progress token.
+    /// A background check started under its own progress token. It records
+    /// the generation it began in: a check begun before a document edit can
+    /// only ever vouch for the pre-edit state.
     fn flycheck_begin(&self, token: &str) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.flycheck_active.insert(token.to_string());
+            let generation = guard.generation;
+            guard.flycheck_active.insert(token.to_string(), generation);
         }
     }
 
-    /// One check finished: retire its token. A completion only counts once no
-    /// other check is still running, so overlapping checks cannot cross-complete.
+    /// One check finished: retire its token. An end for an unknown token is
+    /// ignored. A completion only counts when the check began at or after the
+    /// current generation and no check is still running, so a pre-edit check
+    /// ending after an edit cannot certify the edited version and overlapping
+    /// checks cannot cross-complete.
     fn flycheck_end(&self, token: &str) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.flycheck_active.remove(token);
-            guard.flycheck_completed = true;
+            if let Some(began_in) = guard.flycheck_active.remove(token) {
+                guard.completed_generation = Some(
+                    guard
+                        .completed_generation
+                        .map_or(began_in, |old| old.max(began_in)),
+                );
+            }
         }
     }
 
-    /// Drop everything remembered about one URI: its diagnostics and any flycheck
-    /// completion. Called on didChange so a prior version's rows never satisfy a
-    /// wait and a stale completion never vouches for a new version.
-    fn forget(&self, uri: &str) {
+    /// The client sent a version of one document (didOpen or didChange):
+    /// everything remembered for the previous version is stale. Called BEFORE
+    /// the sync goes on the wire, so a publication the reader records after
+    /// this point always belongs to the new version and can never be erased
+    /// after the fact; the expected version also lets the reader drop late
+    /// publications for older ones.
+    fn begin_sync(&self, uri: &str, version: i32) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.diagnostics.remove(uri);
-            guard.flycheck_completed = false;
+            guard.expected_versions.insert(uri.to_string(), version);
+        }
+    }
+
+    /// The client changed a document (didChange): the same invalidation as
+    /// `begin_sync`, and the document generation moves on -- a check that
+    /// began before the change analysed the old state and can never vouch
+    /// for the new version. Only changes move the generation: for a file
+    /// that was never edited, the server's workspace-load check is the only
+    /// analysis that ever runs, and its result must still count (with the
+    /// generation bumped on open as well, rust-analyzer 1.99.1 left clean
+    /// files "still indexing" forever, because its workspace check began
+    /// before the didOpen).
+    fn begin_edit(&self, uri: &str, version: i32) {
+        self.begin_sync(uri, version);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.generation += 1;
         }
     }
 
@@ -528,12 +573,20 @@ impl AnalysisState {
             .and_then(|guard| guard.diagnostics.get(uri).cloned())
     }
 
-    /// True when a background check has completed and none is still running:
-    /// the state in which an empty publication is a trustworthy result.
+    /// True when a background check that began at or after the current
+    /// generation has completed and none is still running: the state in which
+    /// an empty publication is a trustworthy result for the current version.
+    /// A token left by an unmatched begin keeps this false; the bounded wait
+    /// then reports an honest pending instead of a false clean.
     fn flycheck_complete(&self) -> bool {
         self.inner
             .lock()
-            .map(|guard| guard.flycheck_completed && guard.flycheck_active.is_empty())
+            .map(|guard| {
+                guard.flycheck_active.is_empty()
+                    && guard
+                        .completed_generation
+                        .is_some_and(|generation| generation >= guard.generation)
+            })
             .unwrap_or(false)
     }
 }
@@ -694,6 +747,10 @@ fn reader_loop(
         };
         if message["method"] == "textDocument/publishDiagnostics" {
             let uri = message["params"]["uri"].as_str().unwrap_or("");
+            // The version the publication claims. When the client already sent
+            // a newer version for this URI, a lower one is a late answer for
+            // the old version and is dropped instead of satisfying a wait.
+            let version = message["params"]["version"].as_i64();
             let path = Url::parse(uri)
                 .ok()
                 .filter(|url| url.scheme() == "file")
@@ -717,7 +774,7 @@ fn reader_loop(
                     }
                 })
                 .collect();
-            state.record(uri, rows);
+            state.record(uri, rows, version);
             continue;
         }
         if message["method"] == "$/progress" {
@@ -800,9 +857,13 @@ fn now_ms() -> u64 {
 /// spawn policy. `policy` fingerprints the sandbox policy and the resolved
 /// executable the process was spawned with; a call whose fingerprint differs
 /// must never reuse it, so a stricter sandbox or a changed executable always
-/// gets a freshly admitted process instead of a looser cached one.
+/// gets a freshly admitted process instead of a looser cached one. `plan`
+/// records the confinement the process actually got: host state can change
+/// after spawn (an imported SSH key, a revoked eligible host root), so every
+/// cache hit re-runs the admission decision and evicts on any difference.
 struct CachedServer {
     policy: String,
+    plan: crate::sandbox::SpawnPlan,
     process: Mutex<ServerProcess>,
     next_id: AtomicU64,
     state: Arc<AnalysisState>,
@@ -813,7 +874,75 @@ struct CachedServer {
 }
 
 type ServerKey = (PathBuf, String);
-type ServerCache = Arc<Mutex<HashMap<ServerKey, Arc<CachedServer>>>>;
+
+/// One cache slot per (workspace, language). A slot is either a server whose
+/// initialize handshake has completed, or a server that another call is
+/// initializing right now. A second cold caller for the same key waits for
+/// the in-flight handshake instead of launching a parallel indexer, and a
+/// failed handshake is dropped from the map so nobody reuses a half-built
+/// process.
+struct ServerEntry {
+    handshake: Mutex<Handshake>,
+    completed: Condvar,
+    /// When the slot was claimed, so the reaper can drop a stuck initializer.
+    born: AtomicU64,
+}
+
+enum Handshake {
+    Initializing,
+    Ready(Arc<CachedServer>),
+    /// The handshake failed and the slot is dropped; the error belongs to
+    /// the caller that experienced it, waiters simply retry the spawn.
+    Failed,
+}
+
+impl ServerEntry {
+    fn new() -> Self {
+        Self {
+            handshake: Mutex::new(Handshake::Initializing),
+            completed: Condvar::new(),
+            born: AtomicU64::new(now_ms()),
+        }
+    }
+
+    /// The handshake finished: waiters wake up and reuse the server.
+    fn complete(&self, server: Arc<CachedServer>) {
+        *self.handshake.lock().unwrap() = Handshake::Ready(server);
+        self.completed.notify_all();
+    }
+
+    /// The handshake failed: waiters wake up and the slot is dropped, so a
+    /// failed handshake is never reused.
+    fn fail(&self) {
+        *self.handshake.lock().unwrap() = Handshake::Failed;
+        self.completed.notify_all();
+    }
+
+    /// True while the initialize handshake is still in flight.
+    fn initializing(&self) -> bool {
+        matches!(&*self.handshake.lock().unwrap(), Handshake::Initializing)
+    }
+
+    /// The last-used timestamp of a ready server, if the slot is ready.
+    fn ready_last_used(&self) -> Option<u64> {
+        match &*self.handshake.lock().unwrap() {
+            Handshake::Ready(server) => Some(server.last_used.load(Ordering::SeqCst)),
+            _ => None,
+        }
+    }
+}
+
+/// What `acquire_server` resolves for one call.
+enum ServerAcquisition {
+    /// A ready cached server this call's policy and the current admission
+    /// decision still allow it to reuse.
+    Reuse(Arc<CachedServer>),
+    /// This call claimed the in-flight slot: it must spawn and initialize the
+    /// server, then complete or fail the slot for anyone waiting on it.
+    Spawn(Arc<ServerEntry>),
+}
+
+type ServerCache = Arc<Mutex<HashMap<ServerKey, Arc<ServerEntry>>>>;
 
 /// Fingerprint of everything `Sandbox::spawn` admission and confinement read:
 /// the sandbox policy, the network flags that tighten it, the state directory
@@ -843,9 +972,10 @@ fn spawn_fingerprint(sandbox: &crate::sandbox::Sandbox, executable: &Path) -> St
     .to_string()
 }
 
-/// The process cache, created on first use. A lazy reaper shuts down servers
-/// that idle out; entries still in use are only dropped once their last call
-/// returns, because `ServerProcess::drop` is what kills the child.
+/// The slot cache, created on first use. A lazy reaper shuts down servers
+/// that idle out and drops stuck initializers; slots still in use are only
+/// dropped once their last call returns, because `ServerProcess::drop` is
+/// what kills the child.
 fn server_cache() -> ServerCache {
     static CACHE: OnceLock<ServerCache> = OnceLock::new();
     Arc::clone(CACHE.get_or_init(|| {
@@ -853,72 +983,189 @@ fn server_cache() -> ServerCache {
         let reaper = Arc::clone(&cache);
         std::thread::spawn(move || loop {
             std::thread::sleep(REAPER_INTERVAL);
-            let cutoff = now_ms().saturating_sub(SERVER_IDLE_TTL.as_millis() as u64);
-            reaper
-                .lock()
-                .unwrap()
-                .retain(|_, server| server.last_used.load(Ordering::SeqCst) >= cutoff);
+            let now = now_ms();
+            let idle_cutoff = now.saturating_sub(SERVER_IDLE_TTL.as_millis() as u64);
+            // A stuck initializer is dropped once its handshake window and
+            // the idle window have both passed, so a dead claim never blocks
+            // the key forever.
+            let init_cutoff =
+                now.saturating_sub((INIT_TIMEOUT + SERVER_IDLE_TTL).as_millis() as u64);
+            reaper.lock().unwrap().retain(|_, entry| {
+                if entry.initializing() {
+                    entry.born.load(Ordering::SeqCst) >= init_cutoff
+                } else {
+                    entry
+                        .ready_last_used()
+                        .is_some_and(|last| last >= idle_cutoff)
+                }
+            });
         });
         cache
     }))
 }
 
-/// Hand out the cached server for a key, or start a fresh one. The bool says
-/// whether this call got a brand-new process (and must initialize it). A fresh
-/// process is deliberately NOT cached here: the caller caches it only after
-/// initialize succeeds, so a server that fails to initialize is dropped (and
-/// killed) instead of lingering half-built for the next call to reuse.
+/// Resolve what this call may do with the key: reuse a ready cached server,
+/// or claim the in-flight slot and spawn. A ready server is reused only when
+/// its spawn fingerprint still matches and the host still admits the run the
+/// same way (`Sandbox::admission`); a changed or refused admission evicts
+/// the slot. While another call is initializing the key, this call waits for
+/// that handshake instead of launching a second indexer for the same
+/// workspace; a failed handshake is never left behind for reuse.
 fn acquire_server(
     key: ServerKey,
     executable: &Path,
     args: &[String],
     root: &Path,
     sandbox: &crate::sandbox::Sandbox,
-) -> Result<(Arc<CachedServer>, bool), LspError> {
+) -> Result<ServerAcquisition, LspError> {
     let cache = server_cache();
     let fingerprint = spawn_fingerprint(sandbox, executable);
-    {
-        let mut map = cache.lock().unwrap();
-        if let Some(server) = map.get(&key).cloned() {
-            let idle = now_ms().saturating_sub(server.last_used.load(Ordering::SeqCst));
-            // Reuse only a server spawned under the same sandbox policy and
-            // executable. A stricter policy or a changed executable must not
-            // inherit a looser process: evict the mismatched entry and fall
-            // through to a fresh, freshly-admitted spawn.
-            if server.policy == fingerprint && idle < SERVER_IDLE_TTL.as_millis() as u64 {
-                server.last_used.store(now_ms(), Ordering::SeqCst);
-                return Ok((server, false));
+    loop {
+        // Claim the key: an existing slot, or a fresh in-flight slot that
+        // this call must initialize.
+        let entry = {
+            let mut map = cache.lock().unwrap();
+            if let Some(entry) = map.get(&key).cloned() {
+                entry
+            } else {
+                let entry = Arc::new(ServerEntry::new());
+                map.insert(key.clone(), entry.clone());
+                return Ok(ServerAcquisition::Spawn(entry));
             }
+        };
+        // Wait for an in-flight handshake, then decide whether the finished
+        // server may serve this call.
+        {
+            let mut guard = entry.handshake.lock().unwrap();
+            while matches!(&*guard, Handshake::Initializing) {
+                guard = entry.completed.wait(guard).unwrap();
+            }
+            if let Handshake::Ready(server) = &*guard {
+                let idle = now_ms().saturating_sub(server.last_used.load(Ordering::SeqCst));
+                // Reuse only a server spawned under the same sandbox policy
+                // and executable, and while the host still admits the run the
+                // same way it was admitted at spawn: host state (an imported
+                // SSH key, a revoked eligible host root) can change after the
+                // process started. A changed or refused admission evicts the
+                // slot and falls through to a fresh spawn, which applies the
+                // refusal.
+                let admitted = server.policy == fingerprint
+                    && idle < SERVER_IDLE_TTL.as_millis() as u64
+                    && sandbox
+                        .admission(root, &executable.to_string_lossy(), args, &[])
+                        .is_ok_and(|plan| plan == server.plan);
+                if admitted {
+                    server.last_used.store(now_ms(), Ordering::SeqCst);
+                    return Ok(ServerAcquisition::Reuse(Arc::clone(server)));
+                }
+            }
+        }
+        // The slot is unusable -- a failed handshake, or a server this call
+        // must not inherit. Drop it (only if it is still the same slot) and
+        // try again: the next pass claims a fresh slot or waits on a newer
+        // initializer.
+        let mut map = cache.lock().unwrap();
+        if map.get(&key).is_some_and(|held| Arc::ptr_eq(held, &entry)) {
             map.remove(&key);
         }
     }
+}
+
+/// Spawn a fresh server for a claimed slot and complete its initialize
+/// handshake. The server is visible to waiters only once the handshake
+/// succeeded; on failure the caller fails the slot, so the process is dropped
+/// (killed) instead of lingering half-initialized for the next call.
+#[allow(clippy::too_many_arguments)]
+fn spawn_and_initialize(
+    entry: &Arc<ServerEntry>,
+    key: ServerKey,
+    executable: &Path,
+    args: &[String],
+    config: &LanguageServer,
+    root: &Path,
+    root_uri: &str,
+    sandbox: &crate::sandbox::Sandbox,
+) -> Result<Arc<CachedServer>, LspError> {
     let (process, state) = ServerProcess::spawn(executable, args, root, sandbox)?;
-    let server = Arc::new(CachedServer {
-        policy: fingerprint,
+    // Record the confinement the process actually got. A cached server may
+    // only be reused while the host still admits it the same way.
+    let plan = match process.unconfined.as_deref() {
+        Some(reason) => crate::sandbox::SpawnPlan::Unconfined(reason.to_string()),
+        None => crate::sandbox::SpawnPlan::Confined,
+    };
+    let cached = Arc::new(CachedServer {
+        policy: spawn_fingerprint(sandbox, executable),
+        plan,
         process: Mutex::new(process),
         next_id: AtomicU64::new(0),
         state,
         synced: Mutex::new(HashMap::new()),
         last_used: AtomicU64::new(now_ms()),
     });
-    Ok((server, true))
+    {
+        let process = cached
+            .process
+            .lock()
+            .map_err(|_| LspError::Protocol("the server state lock is poisoned".to_string()))?;
+        process
+            .rpc(
+                &cached.next_id,
+                "initialize",
+                json!({
+                    "processId": null,
+                    "capabilities": {
+                        "textDocument": {"synchronization": {"didSave": false}},
+                        // Declaring this lets rust-analyzer report its
+                        // background check, which is how an empty
+                        // publication becomes distinguishable from unfinished
+                        // analysis.
+                        "window": {"workDoneProgress": true},
+                    },
+                    "workspaceFolders": [{
+                        "uri": root_uri,
+                        "name": root.file_name().and_then(|name| name.to_str()).unwrap_or("workspace"),
+                    }],
+                    "rootUri": root_uri,
+                }),
+                INIT_TIMEOUT,
+            )
+            .map_err(|err| match err {
+                LspError::Timeout(_) => LspError::Timeout(format!(
+                    "{} did not initialize within {} seconds (check its prerequisite: {})",
+                    config.command,
+                    INIT_TIMEOUT.as_secs(),
+                    if config.prerequisite.is_empty() {
+                        "none documented"
+                    } else {
+                        &config.prerequisite
+                    }
+                )),
+                other => other,
+            })?;
+        process.notify("initialized", json!({}))?;
+    }
+    entry.complete(Arc::clone(&cached));
+    trim_cache(&key);
+    Ok(cached)
 }
 
-/// Record a freshly initialized server in the cache, keeping the size cap. The
-/// entry just added was touched last, so it is the last to be evicted.
-fn remember_server(key: ServerKey, server: &Arc<CachedServer>) {
+/// Keep the cache within its cap after a successful handshake. The slot that
+/// just completed was touched last, so it is the last to be evicted; slots
+/// still initializing are never trimmed.
+fn trim_cache(completed: &ServerKey) {
     let cache = server_cache();
     let mut map = cache.lock().unwrap();
-    map.insert(key, Arc::clone(server));
-    if map.len() > MAX_CACHED_SERVERS {
-        let mut order: Vec<(u64, ServerKey)> = map
-            .iter()
-            .map(|(key, server)| (server.last_used.load(Ordering::SeqCst), key.clone()))
-            .collect();
-        order.sort();
-        for (_, key) in order.iter().take(map.len() - MAX_CACHED_SERVERS) {
-            map.remove(key);
-        }
+    if map.len() <= MAX_CACHED_SERVERS {
+        return;
+    }
+    let mut order: Vec<(u64, ServerKey)> = map
+        .iter()
+        .filter(|(key, _)| *key != completed)
+        .filter_map(|(key, entry)| entry.ready_last_used().map(|last| (last, key.clone())))
+        .collect();
+    order.sort();
+    for (_, key) in order.iter().take(map.len() - MAX_CACHED_SERVERS) {
+        map.remove(&key);
     }
 }
 
@@ -981,43 +1228,68 @@ pub(crate) fn diagnose_in(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let (cached, fresh) =
-            acquire_server(key.clone(), &executable, &server.args, root, sandbox)?;
-        let result = diagnose_with_server(
-            &cached,
-            fresh,
-            key.clone(),
-            &server,
-            root,
-            root_uri.as_str(),
-            relative_path,
-            uri.as_str(),
-            language,
-            &content,
-        );
-        match result {
-            Ok(report) => return Ok(report),
-            Err(err) if !fresh && attempt == 1 && indicates_dead_server(&err) => {
-                // The cached server died between calls: drop it and retry once.
-                server_cache().lock().unwrap().remove(&key);
+        match acquire_server(key.clone(), &executable, &server.args, root, sandbox)? {
+            ServerAcquisition::Reuse(cached) => {
+                let result = diagnose_with_server(
+                    &cached,
+                    &server,
+                    relative_path,
+                    uri.as_str(),
+                    language,
+                    &content,
+                );
+                match result {
+                    Ok(report) => return Ok(report),
+                    Err(err) if attempt == 1 && indicates_dead_server(&err) => {
+                        // The cached server died between calls: drop it and
+                        // retry once with a fresh one.
+                        server_cache().lock().unwrap().remove(&key);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-            Err(err) => return Err(err),
+            ServerAcquisition::Spawn(entry) => {
+                // This call owns the fresh spawn: a refusal is applied here,
+                // and a failed handshake fails the slot instead of lingering
+                // half-initialized for the next call to reuse.
+                match spawn_and_initialize(
+                    &entry,
+                    key.clone(),
+                    &executable,
+                    &server.args,
+                    &server,
+                    root,
+                    root_uri.as_str(),
+                    sandbox,
+                ) {
+                    Err(err) => {
+                        server_cache().lock().unwrap().remove(&key);
+                        entry.fail();
+                        return Err(err);
+                    }
+                    Ok(cached) => {
+                        return Ok(diagnose_with_server(
+                            &cached,
+                            &server,
+                            relative_path,
+                            uri.as_str(),
+                            language,
+                            &content,
+                        )?);
+                    }
+                }
+            }
         }
     }
 }
 
-/// One call against a cached server: initialize when fresh, sync the document
-/// only when its text changed, then wait honestly for a publication that is a
-/// result. A fresh server is cached only after its initialize handshake
-/// succeeds, so a server that fails to initialize is never reused.
-#[allow(clippy::too_many_arguments)]
+/// One call against a cached server: sync the document only when its text
+/// changed, then wait honestly for a publication that is a result. The
+/// initialize handshake completed before the server became visible to this
+/// call, so it never talks to a half-initialized process.
 fn diagnose_with_server(
     cached: &Arc<CachedServer>,
-    fresh: bool,
-    key: ServerKey,
     config: &LanguageServer,
-    root: &Path,
-    root_uri: &str,
     relative_path: &str,
     uri: &str,
     language: &str,
@@ -1027,49 +1299,6 @@ fn diagnose_with_server(
         .process
         .lock()
         .map_err(|_| LspError::Protocol("the server state lock is poisoned".to_string()))?;
-    if fresh {
-        process
-            .rpc(
-                &cached.next_id,
-                "initialize",
-                json!({
-                    "processId": null,
-                    "capabilities": {
-                        "textDocument": {"synchronization": {"didSave": false}},
-                        // Declaring this lets rust-analyzer report its
-                        // background check, which is how an empty
-                        // publication becomes distinguishable from unfinished
-                        // analysis.
-                        "window": {"workDoneProgress": true},
-                    },
-                    "workspaceFolders": [{
-                        "uri": root_uri,
-                        "name": root.file_name().and_then(|name| name.to_str()).unwrap_or("workspace"),
-                    }],
-                    "rootUri": root_uri,
-                }),
-                INIT_TIMEOUT,
-            )
-            .map_err(|err| match err {
-                LspError::Timeout(_) => LspError::Timeout(format!(
-                    "{} did not initialize within {} seconds (check its prerequisite: {})",
-                    config.command,
-                    INIT_TIMEOUT.as_secs(),
-                    if config.prerequisite.is_empty() {
-                        "none documented"
-                    } else {
-                        &config.prerequisite
-                    }
-                )),
-                other => other,
-            })?;
-        process.notify("initialized", json!({}))?;
-        // The handshake is complete: only now is the server worth keeping. On
-        // an initialize failure the caller returns early and this entry is
-        // never cached, so the process is dropped (killed) instead of being
-        // reused half-initialized.
-        remember_server(key, cached);
-    }
     // Open the document once and re-send only when its text changed: an
     // unchanged file must not re-trigger analysis on a server that is still
     // working through its first check.
@@ -1080,6 +1309,10 @@ fn diagnose_with_server(
             .map_err(|_| LspError::Protocol("the sync state lock is poisoned".to_string()))?;
         match synced.get(uri) {
             None => {
+                // Invalidate the previous version's state BEFORE the document
+                // goes on the wire, so a publication the reader records for
+                // this version can never be erased after the fact.
+                cached.state.begin_sync(uri, 1);
                 process.notify(
                     "textDocument/didOpen",
                     json!(DidOpenTextDocumentParams {
@@ -1107,6 +1340,13 @@ fn diagnose_with_server(
             }
             Some((_, version)) => {
                 let next = *version;
+                // Invalidate BEFORE the change goes on the wire: a late
+                // publication for the old version must not satisfy this wait,
+                // and the new version's own publication must never be erased
+                // after it was recorded. The generation moves on too: a check
+                // that began before this change cannot vouch for the new
+                // version.
+                cached.state.begin_edit(uri, next);
                 process.notify(
                     "textDocument/didChange",
                     json!({
@@ -1114,11 +1354,6 @@ fn diagnose_with_server(
                         "contentChanges": [{"text": content}],
                     }),
                 )?;
-                // A changed file invalidates the previous version's state:
-                // drop its diagnostics so stale rows never satisfy the wait,
-                // and reset flycheck completion so only a check that ends
-                // after this change vouches for the new version.
-                cached.state.forget(uri);
                 synced.insert(uri.to_string(), (content.to_string(), next + 1));
             }
         }
@@ -1251,9 +1486,84 @@ pub fn render_report(report: &DiagnosticReport) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::spawn_fingerprint;
-    use crate::sandbox::{Sandbox, WorkspaceMode};
+    use super::{
+        acquire_server, now_ms, spawn_fingerprint, CachedServer, LspError, ServerAcquisition,
+        ServerKey, ServerProcess,
+    };
+    use crate::fixture::DisposableRepo;
+    use crate::sandbox::{Mode, Sandbox, WorkspaceMode};
+    use std::collections::HashMap;
     use std::path::Path;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    /// P1a: a cache hit must re-run the admission decision `Sandbox::spawn`
+    /// would make. Importing an SSH key after an unconfined server started
+    /// makes a fresh spawn refuse the run; the cached server must not be
+    /// served: the slot is evicted and the fresh path applies the refusal.
+    #[test]
+    fn a_cache_hit_is_refused_when_host_state_no_longer_admits_the_server() {
+        let repo = DisposableRepo::new("m38-lsp-p1a-admission");
+        let state = repo.path("state");
+        std::fs::create_dir_all(state.join("ssh-keys")).unwrap();
+        let root = repo.path("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut sandbox = Sandbox::default();
+        // Mode Off forces the unconfined path, where the SSH-key admission
+        // rule applies; the workspace policy stays TrustedLocal.
+        sandbox.settings.sandbox.mode = Mode::Off;
+        sandbox.state_dir = Some(state.clone());
+        let exe = Path::new("/bin/true");
+        let key: ServerKey = (root.canonicalize().unwrap(), "rust".to_string());
+
+        // First call: no SSH keys yet, the unconfined run is admitted; the
+        // call claims the in-flight slot. Stand in for the caller's spawn
+        // and record the admission the process actually got.
+        let entry = match acquire_server(key.clone(), exe, &[], &root, &sandbox).unwrap() {
+            ServerAcquisition::Spawn(entry) => entry,
+            ServerAcquisition::Reuse(_) => panic!("the first call must claim a fresh slot"),
+        };
+        let (process, analysis) = ServerProcess::spawn(exe, &[], &root, &sandbox).unwrap();
+        let plan = match process.unconfined.as_deref() {
+            Some(reason) => crate::sandbox::SpawnPlan::Unconfined(reason.to_string()),
+            None => crate::sandbox::SpawnPlan::Confined,
+        };
+        let server = Arc::new(CachedServer {
+            policy: spawn_fingerprint(&sandbox, exe),
+            plan,
+            process: Mutex::new(process),
+            next_id: AtomicU64::new(0),
+            state: analysis,
+            synced: Mutex::new(HashMap::new()),
+            last_used: AtomicU64::new(now_ms()),
+        });
+        entry.complete(Arc::clone(&server));
+
+        // An unchanged host state reuses the cached server.
+        match acquire_server(key.clone(), exe, &[], &root, &sandbox).unwrap() {
+            ServerAcquisition::Reuse(again) => assert!(Arc::ptr_eq(&server, &again)),
+            ServerAcquisition::Spawn(_) => {
+                panic!("an unchanged admission must reuse the server")
+            }
+        }
+
+        // The controller imports an SSH key: a fresh spawn would now refuse
+        // the unconfined run. The cache hit must not serve the old process:
+        // the slot is evicted and the fresh path applies the refusal.
+        std::fs::write(state.join("ssh-keys/imported"), "key").unwrap();
+        match acquire_server(key.clone(), exe, &[], &root, &sandbox).unwrap() {
+            ServerAcquisition::Reuse(_) => {
+                panic!("a changed admission must evict the cached server, not reuse it")
+            }
+            ServerAcquisition::Spawn(_) => {
+                let refused = ServerProcess::spawn(exe, &[], &root, &sandbox);
+                assert!(
+                    matches!(refused, Err(LspError::Spawn(_))),
+                    "a fresh spawn under the new host state must be refused"
+                );
+            }
+        }
+    }
 
     /// P1a: the cache identity must track the sandbox policy and the resolved
     /// executable, so a stricter policy or a changed binary never reuses a
