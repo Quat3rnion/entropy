@@ -1639,6 +1639,11 @@ impl AgentLoop {
                 // Do not mistake them for protected user input next time.
                 let mut replayed = BTreeSet::new();
                 let mut replayed_tools = BTreeSet::new();
+                // The summary of the first compaction is reused for the rest
+                // of the run: a later compaction only moves the boundary
+                // forward and never rewrites or regenerates the summary, so
+                // the cached prefix stays byte-identical between requests.
+                let mut compaction_summary: Option<String> = None;
                 let mut steps = Vec::new();
                 let mut first_task = options.first_task.clone();
                 let mut task_ids = std::collections::HashSet::new();
@@ -1916,6 +1921,14 @@ impl AgentLoop {
                             }
                         }
                         if tokens > budget {
+                            // The summary of an earlier compaction is reused as
+                            // protected context: it is never dropped and never
+                            // summarized again. Only the boundary moves forward.
+                            let prior_summary = compaction_summary.as_deref().and_then(|text| {
+                                messages.iter().position(|message| {
+                                    matches!(message, ModelMessage::User(kept) if kept == text)
+                                })
+                            });
                             let compact_messages: Vec<crate::compaction::CompactMessage> = messages
                                 .iter()
                                 .enumerate()
@@ -1973,18 +1986,25 @@ impl AgentLoop {
                                         _ => 0,
                                     },
                                     thinking: None,
-                                    protected: !replayed.contains(&index)
-                                        && matches!(
-                                            message,
-                                            ModelMessage::User(_) | ModelMessage::UserImages { .. }
-                                        ),
+                                    protected: Some(index) == prior_summary
+                                        || (!replayed.contains(&index)
+                                            && matches!(
+                                                message,
+                                                ModelMessage::User(_)
+                                                    | ModelMessage::UserImages { .. }
+                                            )),
                                 })
                                 .collect();
-                            let result = crate::compaction::compact(
+                            let mut result = crate::compaction::compact(
                                 &compact_messages,
                                 crate::compaction::Method::Soft,
                                 None,
                             );
+                            if prior_summary.is_some() {
+                                // Reuse the earlier summary; a later compaction
+                                // never replaces it with a fresh recap.
+                                result.summary = None;
+                            }
                             let mut compacted = vec![messages[0].clone()];
                             let mut next_replayed = BTreeSet::new();
                             let mut next_replayed_tools = BTreeSet::new();
@@ -2016,8 +2036,8 @@ impl AgentLoop {
                             }
                             let mut after = message_tokens(&compacted);
                             if let Some(summary) = &result.summary {
-                                let summary =
-                                    ModelMessage::User(format!("[context summary] {summary}"));
+                                let text = format!("[context summary] {summary}");
+                                let summary = ModelMessage::User(text.clone());
                                 let with_summary =
                                     after + message_tokens(std::slice::from_ref(&summary));
                                 if !retry_context
@@ -2039,6 +2059,9 @@ impl AgentLoop {
                                         .collect();
                                     remapped_positions.iter_mut().for_each(|index| *index += 1);
                                     after = with_summary;
+                                    // Later compactions reuse this summary
+                                    // instead of generating a new one.
+                                    compaction_summary = Some(text);
                                 }
                             }
                             if after < tokens {
