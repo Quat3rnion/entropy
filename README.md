@@ -1,4 +1,4 @@
-# Entropy
+# ![Entropy](branding/entropy-banner.png)
 
 Entropy is a self-hosted system for running agents on software development
 and system administration tasks. The controller schedules work from a

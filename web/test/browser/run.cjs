@@ -50,6 +50,7 @@ names.push('pillnav');
 names.push('pairing');
 names.push('refresh-flash');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
+if (requested.includes('readme')) names.push('readme');
 const unknown = requested.filter(n => !names.includes(n));
 if (unknown.length) { console.error(`unknown browser suites: ${unknown.join(', ')}`); process.exit(2); }
 const suites = names.filter(n => requested.includes(n)).map(n => require(`./suites/${n}.cjs`));

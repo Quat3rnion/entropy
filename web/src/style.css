@@ -372,7 +372,7 @@ details.disclosure.flat > summary { padding-left: 14px; }
 .chrome { position: sticky; top: 0; z-index: var(--z-chrome); }
 .topbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-3); padding: var(--s-2) var(--s-4); background: var(--header-bg); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line-soft); min-width: 0; }
 .brand { display: inline-flex; align-items: center; gap: var(--s-2); color: var(--text); text-decoration: none; font-weight: 600; font-size: var(--fs-title); white-space: nowrap; }
-.brand svg { flex: none; } .brand .muted { font-weight: 400; font-size: var(--fs-sm); }
+.brand img { flex: none; } .brand .muted { font-weight: 400; font-size: var(--fs-sm); }
 .picker select { width: auto; max-width: 220px; font-weight: 600; min-height: var(--ctl-bar); }
 .conn { display: inline-flex; align-items: center; gap: var(--s-2); font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap; }
 .menu { display: none; }

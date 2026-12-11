@@ -36,7 +36,7 @@ module.exports = suite('egg', [
   }},
   {name: 'egg seven quick clicks on the header logo open it; a click closes it', noWaitRows: true, fn: async t => {
     await t.open();
-    const logo = t.page.locator('.topbar .brand svg');
+    const logo = t.page.locator('.topbar .brand img');
     for (let i = 0; i < 6; i++) await logo.click();
     assert.equal(await dialog(t).count(), 0, 'six clicks are not enough');
     await logo.click();

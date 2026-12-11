@@ -17,7 +17,7 @@
 <header class="topbar" data-titlebar={desktop.titleBar ? '' : undefined} use:titlebar>
   <button class="btn icon menu" aria-label="Open navigation" aria-expanded={ui.rail} aria-controls="workspace" onclick={() => (ui.rail = !ui.rail)}>Menu</button>
   <span class="brand">
-    <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true" focusable="false"><rect x="1" y="1" width="20" height="20" rx="5" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4"/><rect x="5" y="5" width="12" height="2.6" rx="1.3" fill="var(--accent)"/><rect x="5" y="9.7" width="8" height="2.6" rx="1.3" fill="var(--accent)" opacity=".8"/><rect x="5" y="14.4" width="4" height="2.6" rx="1.3" fill="var(--accent)" opacity=".55"/></svg>
+    <img src="./favicon.svg" width="26" height="26" alt="">
     <span class="hide-s">Entropy</span> <span class="muted hide-s">operator</span>
   </span>
   <button class="proj-now" onclick={focusProjects} aria-label={ui.project ? `Current project: ${pname}. Go to the project list` : 'No project open. Go to the project list'} title="Projects are listed in the left sidebar">
