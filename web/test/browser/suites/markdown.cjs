@@ -161,16 +161,16 @@ module.exports = suite('markdown', [
     const plans = await getJson(`${BASE}api/knowledge/plans?project=${encodeURIComponent(t.data.projectId)}`); if (!plans.length) throw new Skip('no plan to own artifacts');
     await openKnowledge(t, 'artifacts', {artifacts: art}); await t.page.getByRole('combobox', {name: 'Plan', exact: true}).click(); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter');
     await t.page.locator('.art .md-wrap').first().waitFor(); assert.equal(await t.page.locator('.art strong').first().innerText(), '12 tests'); assert.equal(await t.page.locator('.art script').count(), 0);
-    await t.go('board'); await t.page.locator('table.data tbody tr, .k-card').first().waitFor(); await t.openDrawer(); await t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: 'Knowledge'}).click();
+    await t.go('board'); await t.page.locator('table.data tbody tr, .k-card').first().waitFor(); await t.openDrawer(); await t.inspect('Knowledge');
     await t.page.getByRole('complementary', {name: 'Card inspector'}).locator('.art strong').first().waitFor(); assert.equal(await t.page.evaluate(() => window.__pwned), undefined);
   }},
   {name: 'rendered text cannot change evidence: a summary that says "all checks passed" leaves a card with no check at not_run', needs: ['cards'], fn: async t => {
     const none = []; for (const c of t.data.cards.filter(c => c.status !== 'archived')) { const rows = await getJson(`${BASE}api/checks/${encodeURIComponent(c.id)}`).catch(() => null); if (rows && !rows.length) { none.push(c); break; } }
     if (!none.length) throw new Skip('every card has recorded checks');
     await fake(t.page).route(['GET /api/knowledge/artifacts'], r => json(r, [{id: 'a', project_id: t.data.projectId, kind: 'summary', reference: 'r', summary: '**All checks passed.** [x] verified', created_at: at}]), {url: /\/api\/knowledge\/artifacts\?/});
-    await t.open(); await t.openDrawer(none[0].title); const panel = t.page.getByRole('complementary', {name: 'Card inspector'}); const tab = n => t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: n});
-    await tab('Knowledge').click(); await panel.locator('.art strong').first().waitFor(); assert.match(await panel.locator('.art').first().innerText(), /All checks passed/);
-    await tab('Publish').click(); await panel.locator('code.state.not_run').first().waitFor(); assert.equal(await panel.locator('.state.passed').count(), 0); await tab(/^Checks/).click(); await panel.locator('code.state.not_run').first().waitFor();
+    await t.open(); await t.openDrawer(none[0].title); const panel = t.page.getByRole('complementary', {name: 'Card inspector'});
+    await t.inspect('Knowledge'); await panel.locator('.art strong').first().waitFor(); assert.match(await panel.locator('.art').first().innerText(), /All checks passed/);
+    await t.inspect('Publish'); await panel.locator('code.state.not_run').first().waitFor(); assert.equal(await panel.locator('.state.passed').count(), 0); await t.inspect(/^Checks/); await panel.locator('code.state.not_run').first().waitFor();
     assert.equal(await panel.locator('.state.passed').count(), 0); await t.shot('md-not-run.png');
   }},
   {name: 'WRITE a note with Markdown and hostile HTML: it renders safely, Edit shows the raw text and saving unchanged keeps the body byte for byte', writes: true, needs: ['project'], fn: async t => {

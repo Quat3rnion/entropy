@@ -25,6 +25,7 @@
   const choices = $derived(cardOptions(cardChoices()));
   const all = $derived(cards());
   const byId = $derived(new Map(all.map(c => [c.id, c])));
+  const searchable = $derived(choices.map(o => ({...o, keywords: `${o.keywords} ${byId.get(o.value)?.body ?? ''}`})));
   const shown = $derived(filterCards(all, ui.filters, ui.meta));
   const pos = $derived(new Map(queueRows(ui.board).map(r => [r.cardId, r.position])));
   const groups = $derived(STATUSES.map(s => ({status: s, rows: shown.filter(c => c.status === s)})).filter(g => g.rows.length));
@@ -51,11 +52,17 @@
 {:else}
   {#if ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
 
-  <details class="disclosure" bind:open>
-    <summary><b>New card</b><InfoNote topic="new cards">Raw ideas start in triage. Specify one to promote it to todo. A draft is marked ready by hand.</InfoNote></summary>
-    <div class="dbody">
+  <section class="panel board-panel" aria-labelledby="board-h">
+    <header><h2 id="board-h">Cards {#if ui.board}<span class="count">{shown.length}</span>{/if}</h2>
+      <div class="seg" role="group" aria-label="Board layout">
+        <button aria-pressed={ui.boardMode === 'kanban'} onclick={() => (ui.boardMode = 'kanban')}>Kanban</button>
+        <button aria-pressed={ui.boardMode === 'list'} onclick={() => (ui.boardMode = 'list')}>List</button>
+        <button aria-pressed={ui.boardMode === 'graph'} onclick={() => (ui.boardMode = 'graph')}>Graph</button></div>
+      <button class="btn primary" aria-expanded={open} aria-controls="new-card" onclick={() => open = !open}>New card</button>
+    </header>
+    <div class="body" id="new-card" hidden={!open}>
       <form class="form" onsubmit={submit}>
-        <div class="field"><span>Start in</span>
+        <div class="field"><span>Start in <InfoNote topic="new cards">Raw ideas start in triage. Specify one to promote it to todo. A draft is marked ready by hand.</InfoNote></span>
           <div class="seg" role="group" aria-label="Start in">
             <button type="button" aria-pressed={start === 'triage'} onclick={() => (start = 'triage')}>Triage</button>
             <button type="button" aria-pressed={start === 'draft'} onclick={() => (start = 'draft')}>Draft</button>
@@ -69,17 +76,13 @@
         <div class="cluster"><button class="btn primary" disabled={ui.busy || !title.trim() || !!opNeed}>Create card</button><RoleNeed need={opNeed} what="Create card" /></div>
       </form>
     </div>
-  </details>
-
-  <section class="panel" aria-labelledby="board-h">
-    <header><h2 id="board-h">Cards {#if ui.board}<span class="count">{shown.length}</span>{/if}</h2>
-      <div class="seg" role="group" aria-label="Board layout">
-        <button aria-pressed={ui.boardMode === 'kanban'} onclick={() => (ui.boardMode = 'kanban')}>Kanban</button>
-        <button aria-pressed={ui.boardMode === 'list'} onclick={() => (ui.boardMode = 'list')}>List</button>
-        <button aria-pressed={ui.boardMode === 'graph'} onclick={() => (ui.boardMode = 'graph')}>Graph</button></div>
-      <div class="jump"><Combo label="Open a card" hideLabel bind:value={jump} options={choices} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError}
-        empty="This project has no cards yet." placeholder="Open a card: search by title or id" onchange={id => { if (id) { selectCard(id); jump = ''; } }} /></div></header>
-    <FilterBar showGroup={ui.boardMode === 'list'} shown={shown.length} />
+    <FilterBar showGroup={ui.boardMode === 'list'} shown={shown.length}>
+      {#snippet search()}
+        <Combo label="Open a card" hideLabel inputId="search" bind:filter={ui.filters.search} bind:value={jump} options={searchable}
+          disabled={!all.length && !choices.length} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError} empty="This project has no cards yet."
+          placeholder="Search cards or open  ( / )" onchange={id => { if (id) { selectCard(id); jump = ''; ui.filters.search = ''; } }} />
+      {/snippet}
+    </FilterBar>
     <div class="body flush">
       {#if !ui.board}<p class="hint" style="padding: var(--s-4)">Loading board...</p>
       {:else if !all.length}<div class="empty"><StateArt name="board" /><h2>No cards yet</h2><p>Create a card to start.</p></div><div class="pad"><Readiness variant="inline" why="While you have no cards, these steps get the controller ready to run them." /></div>
@@ -119,6 +122,13 @@
 {/if}
 
 <style>
+  .board-panel { container-type: inline-size; }
+  .board-panel > header { padding: var(--s-2) var(--s-3); gap: var(--gap-in); border: none; }
+  .board-panel .seg { margin-right: auto; }
+  @container (max-width: 380px) {
+    #board-h { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    .board-panel > header { flex-wrap: wrap; }
+  }
   /* Selected row: aria-current, because aria-selected is not valid on a row of a plain table. */
   tr[aria-current='true'] { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
   /* ContextMeter and SpendMark render nothing when no data is measured; an empty box must not add a line to the row. */

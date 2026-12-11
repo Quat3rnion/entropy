@@ -100,7 +100,7 @@ module.exports = suite('m790', [
     const {card, calls} = await mock(t);
     await t.open();
     await t.openDrawer(card.title);
-    await t.page.getByRole('tab', {name:'Workspace', exact:true}).click();
+    await t.inspect('Workspace');
     const section = t.page.locator('[data-environment-selection]');
     await section.getByText('bbbbbbbbbbbb', {exact:true}).waitFor();
     await pick(t, 'Card environment', 'Rust', /Rust toolchain/);

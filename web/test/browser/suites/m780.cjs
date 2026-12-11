@@ -32,7 +32,7 @@ async function openPublish(t, card) {
   } else {
     await t.openDrawer(card.title);
   }
-  await t.page.getByRole('tab', {name: 'Publish', exact: true}).click();
+  await t.inspect('Publish');
   return t.page.getByRole('region', {name: 'Publication', exact: true});
 }
 

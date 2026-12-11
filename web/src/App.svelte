@@ -61,6 +61,17 @@
   const railSheet = $derived(narrow && ui.rail);
   const cardSheet = $derived(narrow && drawerOpen && !ui.rail);
   let drawerEl = $state(), sheetOpener = null;
+  let viewport = $state(window.innerWidth), inspectorWidth = $state(440);
+  const minWidth = 380;
+  const maxWidth = $derived(Math.floor(viewport * 0.55));
+  const width = $derived(Math.min(maxWidth, inspectorWidth));
+  function resizeInspector(value) {
+    inspectorWidth = Math.max(minWidth, Math.min(value, maxWidth));
+  }
+  function sizeKey(e) {
+    const sizes = {ArrowLeft: width + 24, ArrowRight: width - 24, Home: minWidth, End: maxWidth};
+    if (Object.hasOwn(sizes, e.key)) { e.preventDefault(); resizeInspector(sizes[e.key]); }
+  }
   $effect(() => {
     if (!cardSheet) return;
     untrack(() => {
@@ -110,7 +121,7 @@
   }
 </script>
 
-<svelte:window onkeydown={keydown} />
+<svelte:window onkeydown={keydown} bind:innerWidth={viewport} />
 {#if desktop.titleBar && gate !== 'app'}
   <!-- The desktop app has no OS title bar. Before the app shell loads, a plain bar keeps the window movable. -->
   <header class="topbar" data-titlebar use:titlebar><span class="brand">Entropy</span></header>
@@ -128,7 +139,7 @@
 </div>
 <WindowControls base />
 
-<div class="app" class:has-drawer={drawerOpen}>
+<div class="app" class:has-drawer={drawerOpen} style:--drawer-w="{width}px">
   <Rail inert={cardSheet} />
   {#if ui.rail}<!-- svelte-ignore a11y_click_events_have_key_events -->
     <div class="scrim rail-scrim" role="presentation" onclick={() => (ui.rail = false)}></div>{/if}
@@ -165,7 +176,17 @@
     </div>
   </main>
   {#if drawerOpen}
-    <aside class="drawer" aria-label="Card inspector" bind:this={drawerEl} inert={railSheet} tabindex={cardSheet ? -1 : undefined}><Inspector /></aside>
+    <aside id="inspector" class="drawer" aria-label="Card inspector" bind:this={drawerEl} inert={railSheet} tabindex={cardSheet ? -1 : undefined}>
+      {#if viewport > 1180}
+        <span class="sr" id="splitter-help">Use Left or Right to resize. Home sets the minimum width and End sets the maximum.</span>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+        <div class="inspector-splitter" role="separator" aria-orientation="vertical" aria-label="Inspector width"
+          aria-controls="inspector" aria-describedby="splitter-help" aria-valuemin={minWidth} aria-valuemax={maxWidth} aria-valuenow={width} aria-valuetext="{width} pixels"
+          tabindex="0" onkeydown={sizeKey} onpointerdown={e => e.currentTarget.setPointerCapture(e.pointerId)}
+          onpointermove={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) resizeInspector(Math.round(drawerEl.getBoundingClientRect().right - e.clientX)); }}></div>
+      {/if}
+      <Inspector />
+    </aside>
   {/if}
 </div>
   <!-- AI-18: progress and success are a toast over the page, so they never move the controls. A failure stays in the flow, where it is read. -->

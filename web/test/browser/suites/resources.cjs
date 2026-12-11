@@ -259,7 +259,7 @@ module.exports = suite('resources', [
     await t.open({view: 'board'}); await t.openDrawer('Run the GPU benchmark');
     const note = t.page.locator('[data-card-resource-wait=build]'); await note.waitFor();
     assert.match(await note.innerText(), /A run of this card waits for a build slot \(position 1, about 45s\)\. It continues when a slot is free\./);
-    const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
+    await t.inspect('Execution'); const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
     const rows = tr.locator('[data-tool-call=managed_shell]');
     assert.equal(await rows.nth(0).locator('[data-resource-wait]').innerText(), 'Waited 1m 15s for a build slot'); assert.equal(await rows.nth(1).locator('[data-resource-wait]').count(), 0);
     await note.scrollIntoViewIfNeeded(); await t.shot(`resources-inspector-${t.vpName}.png`);

@@ -178,7 +178,7 @@ module.exports = suite('m773', [
     fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m773$/});
     H.fakeChat(t, {sessions: [{...H.SESS('ses-m773k', 'Run the tests', 'stopped'), agent: 'tester', parent_id: 'ses-m773r'}, H.SESS('ses-m773r', 'card run', 'stopped')], transcript: {'ses-m773k': [{at, role: 'assistant', text: 'Running.'}], 'ses-m773r': entries}});
     fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, []));
-    await t.open({view: 'board'}); await t.openDrawer('Card with a subagent'); const tr = t.page.locator('[data-card-transcript]'); const s = sub(tr, 'c9'); await s.waitFor();
+    await t.open({view: 'board'}); await t.openDrawer('Card with a subagent'); await t.inspect('Execution'); const tr = t.page.locator('[data-card-transcript]'); const s = sub(tr, 'c9'); await s.waitFor();
     assert.equal(await s.getAttribute('data-status'), 'stopped'); assert.equal(await s.locator('[data-sub-usage]').innerText(), '900 tokens · cost unknown');
     await s.locator('.sub-t').click(); await s.locator('[data-sub-transcript]').getByText('Running.').waitFor(); await tr.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`m773-card-${t.vpName}.png`);
     await tr.locator('[data-zen-toggle]').click(); const line = tr.locator('[data-zen-work]'); await line.waitFor(); assert.match((await line.locator('[data-zen-label]').innerText()).replace(/\s+/g, ' '), /^Worked · 1 subagent$/); await tr.locator('[data-zen-toggle]').click();

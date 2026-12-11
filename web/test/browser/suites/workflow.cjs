@@ -22,14 +22,13 @@ const find = (t, title) => { const c = t.data.cards.find(c => c.title === title)
 // Tests therefore ask the controller for the current status instead of trusting the list read at start-up.
 const fresh = async t => getJson(`${BASE}api/projects/${encodeURIComponent(t.data.projectId)}/cards`);
 const freshStatus = async (t, title) => (await fresh(t)).find(c => c.title === title)?.status;
-const tab = (t, name) => t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name});
 const panel = t => t.page.locator('#insp-panel');
 async function pick(t, title) {
   const close = t.page.getByRole('button', {name: 'Close inspector'}); if (t.vp.width <= 760 && await close.count()) { await close.click(); await t.page.waitForTimeout(150); }
   const c = t.combo('Open a card'); await c.click(); await c.fill(title); await t.page.keyboard.press('Enter');
   await t.page.getByRole('complementary', {name: 'Card inspector'}).getByRole('heading', {name: title}).waitFor(); await t.page.waitForTimeout(150);
 }
-async function workflowTab(t, title) { await pick(t, title); await tab(t, /^Workflow/).click(); await panel(t).locator('[aria-label="Phase"]').waitFor(); }
+async function workflowTab(t, title) { await pick(t, title); await t.inspect(/^Workflow/); await panel(t).locator('[aria-label="Phase"]').waitFor(); }
 const section = (t, name) => panel(t).locator(`[aria-label="${name}"]`);
 const accepted = t => t.page.locator('.note.ok').filter({hasText: 'Accepted.'});
 const refused = t => t.page.locator('.note.bad[role=alert]');
@@ -70,21 +69,21 @@ module.exports = suite('workflow', [
     await cancel.click();
     assert.deepEqual(calls, []);
     assert.ok(await t.page.getByRole('button', {name: 'Confirm cancel', exact: true}).isVisible());
-    await tab(t, /^Workflow/).click();
+    await t.inspect(/^Workflow/);
     await section(t, 'Archive').getByRole('button', {name: 'Archive card'}).click();
     assert.deepEqual(calls, []);
     assert.ok(await section(t, 'Archive').getByRole('button', {name: 'Confirm archive'}).isVisible());
   }},
   // ---------- read-only: lanes, filters, queue ----------
   {name: 'board lanes list triage and todo first and archived last, each with its own mark', needs: ['cards'], fn: async t => {
-    await t.open(); await t.page.getByRole('checkbox', {name: /Show archived/}).check(); await t.page.waitForTimeout(200);
+    await t.open(); await t.expandFilters(); await t.page.getByRole('checkbox', {name: /Show archived/}).check(); await t.page.waitForTimeout(200);
     const lanes = await t.page.locator('table.data tr.grp .badge').allInnerTexts(); const want = ['triage', 'todo', 'draft', 'ready', 'running', 'paused', 'blocked', 'review', 'done', 'canceled', 'archived'];
     const nowCards = await fresh(t); const present = want.filter(s => nowCards.some(c => c.status === s)); assert.deepEqual(lanes.map(x => x.trim().toLowerCase()), present);
     for (const s of ['triage', 'todo', 'archived']) if (present.includes(s)) assert.ok(await t.page.locator(`table.data tr.grp [data-status="${s}"]`).count() === 1, s + ' lane missing');
     await t.shot('wf-board-lanes.png');
   }},
   {name: 'status filter has all twelve statuses with counts; All excludes archived until shown', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
-    await t.open(); const g = t.page.getByRole('group', {name: 'Status filter'}); const names = (await g.getByRole('button').allInnerTexts()).map(x => x.replace(/\s+\d+$/, '').trim());
+    await t.open(); await t.expandFilters(); const g = t.page.getByRole('group', {name: 'Status filter'}); const names = (await g.getByRole('button').allInnerTexts()).map(x => x.replace(/\s+\d+$/, '').trim());
     assert.deepEqual(names, ['All', 'triage', 'todo', 'draft', 'ready', 'running', 'plan_ready', 'paused', 'blocked', 'review', 'done', 'canceled', 'archived']);
     const now = await fresh(t), archived = now.filter(c => c.status === 'archived').length, total = now.length;
     assert.equal(Number((await g.getByRole('button', {name: /^All/}).innerText()).replace(/\D/g, '')), total - archived);
@@ -92,7 +91,7 @@ module.exports = suite('workflow', [
     if (archived) { assert.equal(await t.page.locator('table.data tbody tr:not(.grp)').count(), total - archived); await t.page.getByRole('checkbox', {name: /Show archived/}).check(); assert.equal(await t.page.locator('table.data tbody tr:not(.grp)').count(), total); }
   }},
   {name: 'archived cards are visually secondary but reachable by toggle, by status filter and by the card select', needs: ['cards'], fn: async t => {
-    const a = find(t, T.archived); await t.open();
+    const a = find(t, T.archived); await t.open(); await t.expandFilters();
     assert.equal(await t.page.locator('table.data').getByText(a.title).count(), 0, 'archived card is in the default view');
     await t.page.getByRole('checkbox', {name: /Show archived/}).check(); const row = t.page.locator('table.data tbody tr', {hasText: a.title}); await row.waitFor();
     const op = await row.evaluate(e => parseFloat(getComputedStyle(e).opacity)); assert.ok(op < 1, 'archived row is not dimmed: ' + op);
@@ -109,9 +108,9 @@ module.exports = suite('workflow', [
     await t.shot('wf-queue-grouped.png');
   }},
   {name: 'new card form starts in triage; draft shows the parent select; triage hides it with the reason', needs: ['project'], fn: async t => {
-    await t.open({view: 'board'}); await t.page.locator('details.disclosure > summary').first().click(); const g = t.page.getByRole('group', {name: 'Start in'});
+    await t.open({view: 'board'}); await t.page.getByRole('button', {name: 'New card'}).click(); const g = t.page.getByRole('group', {name: 'Start in'});
     assert.equal(await g.getByRole('button', {name: 'Triage'}).getAttribute('aria-pressed'), 'true'); assert.equal(await t.combo('Depends on (cards in this project)').count(), 0);
-    await explanation(t.page.locator('details.disclosure').first(), 'About parents in triage', /Parents are linked after the card is specified/);
+    await explanation(t.page.locator('#new-card'), 'About parents in triage', /Parents are linked after the card is specified/);
     await g.getByRole('button', {name: 'Draft'}).click(); assert.equal(await t.combo('Depends on (cards in this project)').count(), 1);
   }},
   // ---------- read-only: inspector per state ----------
@@ -171,38 +170,38 @@ module.exports = suite('workflow', [
   }},
   // ---------- read-only: links and contract ----------
   {name: 'links show parents and children both ways from the loaded cards, with link selects and no id field', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
-    const p = find(t, T.parent), ch = find(t, T.child); await t.open(); await pick(t, p.title); await tab(t, /^Links/).click();
+    const p = find(t, T.parent), ch = find(t, T.child); await t.open(); await pick(t, p.title); await t.inspect(/^Links/);
     const kids = section(t, 'Children'); await kids.waitFor(); const kidText = await kids.innerText(); assert.ok(kidText.includes(ch.title), 'child missing'); assert.ok(kidText.includes('Add a child'));
     const expectKids = t.data.cards.filter(c => c.dependencies.includes(p.id)).length; assert.equal(await kids.locator('ul.plain > li').count(), expectKids);
-    await pick(t, ch.title); await tab(t, /^Links/).click(); const par = section(t, 'Parents'); await par.waitFor(); assert.ok((await par.innerText()).includes(p.title)); assert.match(await par.innerText(), /Open: this parent holds the card/);
+    await pick(t, ch.title); await t.inspect(/^Links/); const par = section(t, 'Parents'); await par.waitFor(); assert.ok((await par.innerText()).includes(p.title)); assert.match(await par.innerText(), /Open: this parent holds the card/);
     await par.getByRole('button', {name: 'Unlink'}).first().waitFor(); const pc = t.combo('Add a parent'); await pc.click(); const o = await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts();
     assert.ok(!o.some(x => x.startsWith(ch.title)), 'the card itself is offered as its own parent'); assert.ok(!o.some(x => x.startsWith(p.title)), 'an existing parent is offered again'); await t.page.keyboard.press('Escape');
     assert.equal(await t.page.locator('#insp-panel input:not([role=combobox])').count(), 0, 'a free-text field exists in Links'); await t.shot(`wf-links-${t.vpName}.png`);
   }},
   {name: 'a running card takes no new parent and says why; link candidates exclude descendants (cycles) and running cards', needs: ['cards'], fn: async t => {
-    const p = find(t, T.parent); if (p.status !== 'running') throw new Skip('card is ' + p.status); await t.open(); await pick(t, p.title); await tab(t, /^Links/).click();
+    const p = find(t, T.parent); if (p.status !== 'running') throw new Skip('card is ' + p.status); await t.open(); await pick(t, p.title); await t.inspect(/^Links/);
     assert.match(await panel(t).innerText(), /A running card cannot take a new parent/); assert.equal(await t.combo('Add a parent').count(), 0);
     const cc = t.combo('Add a child'); await cc.click(); const o = (await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts()).map(x => x.split('\n')[0]);
     const running = t.data.cards.filter(c => c.status === 'running').map(c => c.title); assert.ok(o.every(x => !running.includes(x)), 'running card offered as a child: ' + o.filter(x => running.includes(x)));
     assert.ok(!o.includes(p.title)); await t.page.keyboard.press('Escape');
   }},
   {name: 'contract and evidence: required checks with no record are not_run, never passed (Checks and Publish)', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
-    const c = find(t, T.contract); await t.open(); await pick(t, c.title); await tab(t, /^Checks/).click();
+    const c = find(t, T.contract); await t.open(); await pick(t, c.title); await t.inspect(/^Checks/);
     const cp = panel(t).locator('[aria-label="Completion contract"]'); await cp.waitFor(); const txt = await cp.innerText();
     assert.match(txt, /2 required checks/); assert.match(txt, /unit-tests/); assert.match(txt, /lint/); assert.match(txt, /2 not passed \(2 not_run\)/);
     await explanation(cp, 'About missing checks', /never passed/);
     assert.equal(await cp.locator('ul[aria-label="Required checks"] code.state.not_run').count(), 2); assert.equal(await panel(t).locator('.state.passed').count(), 0);
-    await tab(t, 'Publish').click(); await panel(t).locator('code.state.not_run').first().waitFor(); assert.equal(await panel(t).locator('.state.passed').count(), 0); assert.match(await panel(t).innerText(), /2 required checks/);
+    await t.inspect('Publish'); await panel(t).locator('code.state.not_run').first().waitFor(); assert.equal(await panel(t).locator('.state.passed').count(), 0); assert.match(await panel(t).innerText(), /2 required checks/);
     await t.shot(`wf-contract-${t.vpName}.png`);
   }},
   {name: 'a card without a contract says so, and a failed events read says unknown rather than none (mocked 500)', needs: ['cards'], allowResourceErrors: true, fn: async t => {
     const c = find(t, T.triage); await fake(t.page).route(['GET /api/cards/{card}/events'], r => r.fulfill({status: 500, contentType: 'application/json', body: '{"error":"boom"}'}), {url: '**/api/cards/*/events'});
-    await t.open(); await pick(t, c.title); await tab(t, /^Checks/).click(); const txt = await panel(t).locator('[aria-label="Completion contract"]').innerText();
+    await t.open(); await pick(t, c.title); await t.inspect(/^Checks/); const txt = await panel(t).locator('[aria-label="Completion contract"]').innerText();
     assert.match(txt, /could not be read, so the contract is unknown/); assert.doesNotMatch(txt, /No completion contract is recorded/);
   }},
   {name: 'workflow and links tabs: no overflow, no overlap, focus visible, at 360px', viewports: ['mobile'], needs: ['cards'], fn: async t => {
     await t.open(); for (const [title, tabName] of [[T.review, /^Workflow/], [T.blocked, /^Workflow/], [T.parent, /^Links/], [T.contract, /^Checks/]]) {
-      const c = t.data.cards.find(c => c.title === title); if (!c) continue; await t.page.locator('table.data').waitFor(); await pick(t, title); await tab(t, tabName).click(); await t.page.waitForTimeout(250);
+      const c = t.data.cards.find(c => c.title === title); if (!c) continue; await t.page.locator('table.data').waitFor(); await pick(t, title); await t.inspect(tabName); await t.page.waitForTimeout(250);
       assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth) <= 360, 'overflow on ' + title); const cov = await t.page.evaluate(coveredShare, '.drawer'); assert.equal(cov.ok, cov.total, 'drawer covered by ' + cov.bad.join(', '));
       const bad = await t.page.evaluate(() => [...document.querySelectorAll('#insp-panel button, #insp-panel input, #insp-panel textarea')].filter(e => { if (!e.offsetParent || e.getBoundingClientRect().right <= innerWidth + 1) return false; for (let a = e.parentElement; a && a.id !== 'insp-panel'; a = a.parentElement) if (/(auto|scroll)/.test(getComputedStyle(a).overflowX)) return false; return true; }).map(e => e.tagName + '.' + e.className + ' ' + e.textContent.trim().slice(0, 20)));
       assert.deepEqual(bad, [], 'controls outside the viewport');
@@ -218,9 +217,9 @@ module.exports = suite('workflow', [
   // ---------- writes (scratch controller only) ----------
   {name: 'WRITE triage create and specify: request bodies, lane changes, returned status shown', writes: true, needs: ['project'], fn: async t => {
     const title = uniq('UI triage'), reqs = []; t.page.on('request', r => { if (r.method() === 'POST') reqs.push({u: r.url().replace(BASE + 'api', ''), b: r.postData()}); });
-    await t.open({view: 'board'}); await t.page.locator('details.disclosure > summary').first().click(); await t.page.getByRole('textbox', {name: 'Title'}).fill(title); await t.page.getByRole('textbox', {name: 'Description'}).fill('raw idea'); await t.page.getByRole('button', {name: 'Create card'}).click();
+    await t.open({view: 'board'}); await t.page.getByRole('button', {name: 'New card'}).click(); await t.page.getByRole('textbox', {name: 'Title'}).fill(title); await t.page.getByRole('textbox', {name: 'Description'}).fill('raw idea'); await t.page.getByRole('button', {name: 'Create card'}).click();
     await t.page.locator('.note.ok', {hasText: 'Card created in triage.'}).waitFor(); const tr = reqs.find(r => r.u === '/cards/triage'); assert.ok(tr, 'no POST /cards/triage'); assert.deepEqual(JSON.parse(tr.b), {project_id: t.data.projectId, title, body: 'raw idea', priority: 0});
-    await t.page.getByRole('complementary', {name: 'Card inspector'}).getByRole('heading', {name: title}).waitFor(); await tab(t, /^Workflow/).click();
+    await t.page.getByRole('complementary', {name: 'Card inspector'}).getByRole('heading', {name: title}).waitFor(); await t.inspect(/^Workflow/);
     const f = section(t, 'Specify'); await f.getByRole('textbox', {name: 'Goal'}).fill('Ship it'); await f.getByRole('textbox', {name: 'Approach'}).fill('Small steps'); await f.getByRole('textbox', {name: 'Acceptance criteria'}).fill('Tests pass'); await f.getByRole('button', {name: /Specify and promote/}).click();
     await accepted(t).filter({hasText: 'Specified. The card is now todo.'}).waitFor(); const sp = reqs.find(r => /\/specify$/.test(r.u)); assert.deepEqual(JSON.parse(sp.b), {goal: 'Ship it', approach: 'Small steps', acceptance: 'Tests pass'});
     const id = (await api('GET', `/projects/${t.data.projectId}/cards`)).find(c => c.title === title).id; assert.ok(['todo', 'ready'].includes(await status(id)), 'expected todo, or ready once the dispatcher promoted it');
@@ -251,7 +250,11 @@ module.exports = suite('workflow', [
     const ct = section(t, 'Contract editor'); await ct.getByRole('textbox', {name: 'New check name'}).fill('unit-tests'); await ct.getByRole('button', {name: 'Add check'}).click(); await ct.getByRole('button', {name: 'Save contract'}).click();
     await accepted(t).filter({hasText: 'Completion contract set: 1 required check.'}).waitFor(); await ct.locator('ul[aria-label="Required checks"] code.state.not_run').waitFor();
     const f = section(t, 'Complete'); await f.getByRole('textbox', {name: /Summary/}).fill('Done with tests'); assert.match(await f.innerText(), /Contract requires 1 more: unit-tests/);
-    await f.getByRole('button', {name: 'Complete card'}).click(); await refused(t).waitFor(); const err = await refused(t).innerText(); assert.match(err, /missing required completion checks: unit-tests/); assert.match(err, /400/); assert.equal(await accepted(t).count(), 0); assert.equal(await status(id2), 'review');
+    await f.getByRole('button', {name: 'Complete card'}).click(); await refused(t).waitFor();
+    assert.match(await refused(t).innerText(), /missing required completion checks: unit-tests/);
+    await refused(t).locator('summary', {hasText: 'Request details'}).click();
+    assert.match(await refused(t).locator('details code').innerText(), /\b400\b/);
+    assert.equal(await accepted(t).count(), 0); assert.equal(await status(id2), 'review');
     await t.shot('wf-complete-refused.png');
     await ct.locator('[aria-label="Required checks"], form').first().waitFor(); await t.page.getByRole('button', {name: 'Remove unit-tests'}).click(); await ct.getByRole('button', {name: 'Save contract'}).click(); await accepted(t).filter({hasText: 'Completion contract set: 0 required checks.'}).waitFor();
     await section(t, 'Complete').getByRole('textbox', {name: /Summary/}).fill('Done without a contract'); await section(t, 'Complete').getByRole('textbox', {name: 'Changed files (one per line)'}).fill('src/a.rs\nsrc/b.rs'); await section(t, 'Complete').getByRole('button', {name: 'Complete card'}).click();
@@ -261,19 +264,19 @@ module.exports = suite('workflow', [
   }},
   {name: 'WRITE link and unlink: candidates come from the loaded list, the edge demotes the child, unlink promotes it', writes: true, needs: ['project'], fn: async t => {
     const pt = uniq('UI parent'), ct = uniq('UI child'), parent = await make(t, pt, 'ready'), child = await make(t, ct, 'ready');
-    await t.page.waitForTimeout(0); await t.open(); await t.page.waitForTimeout(5200); await t.open(); await pick(t, ct); await tab(t, /^Links/).click();
+    await t.page.waitForTimeout(0); await t.open(); await t.page.waitForTimeout(5200); await t.open(); await pick(t, ct); await t.inspect(/^Links/);
     await t.combo('Add a parent').click(); const o = (await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts()).map(x => x.split('\n')[0]); assert.ok(o.includes(pt), 'parent candidate missing'); assert.ok(!o.includes(ct)); await t.page.keyboard.type(pt); await t.page.keyboard.press('Enter');
     await t.page.getByRole('button', {name: 'Link parent'}).click(); await accepted(t).filter({hasText: 'Linked:'}).waitFor(); assert.equal(await status(child), 'todo'); const par = section(t, 'Parents'); await par.getByText(pt).waitFor();
     assert.match(await par.innerText(), /Open: this parent holds the card/); await t.shot('wf-after-link.png');
     await t.combo('Add a parent').click(); const o2 = (await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts()).map(x => x.split('\n')[0]); assert.ok(!o2.includes(pt), 'linked parent offered again'); await t.page.keyboard.press('Escape');
-    await pick(t, pt); await tab(t, /^Links/).click(); await section(t, 'Children').getByText(ct).waitFor(); await t.combo('Add a child').click(); const o3 = (await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts()).map(x => x.split('\n')[0]); assert.ok(!o3.includes(ct), 'existing child offered again'); await t.page.keyboard.press('Escape');
-    await pick(t, ct); await tab(t, /^Links/).click(); await section(t, 'Parents').getByRole('button', {name: 'Unlink'}).click(); await section(t, 'Parents').getByRole('button', {name: 'Confirm unlink'}).click();
+    await pick(t, pt); await t.inspect(/^Links/); await section(t, 'Children').getByText(ct).waitFor(); await t.combo('Add a child').click(); const o3 = (await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts()).map(x => x.split('\n')[0]); assert.ok(!o3.includes(ct), 'existing child offered again'); await t.page.keyboard.press('Escape');
+    await pick(t, ct); await t.inspect(/^Links/); await section(t, 'Parents').getByRole('button', {name: 'Unlink'}).click(); await section(t, 'Parents').getByRole('button', {name: 'Confirm unlink'}).click();
     await accepted(t).filter({hasText: 'Unlinked:'}).waitFor(); assert.equal(await status(child), 'ready'); await section(t, 'Parents').getByText(/No parents/).waitFor();
   }},
   {name: 'WRITE cycle and running-child refusals show the controller error and change nothing', writes: true, needs: ['project'], fn: async t => {
     const a = uniq('UI cyc A'), b = uniq('UI cyc B'), ida = await make(t, a, 'draft'), idb = await make(t, b, 'draft'); await api('POST', `/cards/${ida}/link`, {child_id: idb});
     await fake(t.page).route(['GET /api/projects/{project}/cards'], async r => { const resp = await r.fetch(); await r.fulfill({response: resp}); }, {url: '**/api/projects/*/cards'});
-    await t.open(); await t.page.waitForTimeout(5200); await t.open(); await pick(t, a); await tab(t, /^Links/).click();
+    await t.open(); await t.page.waitForTimeout(5200); await t.open(); await pick(t, a); await t.inspect(/^Links/);
     const cc = t.combo('Add a parent'); await cc.click(); const o = (await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts()).map(x => x.split('\n')[0]); assert.ok(!o.includes(b), 'descendant offered as a parent (would close a cycle)'); await t.page.keyboard.press('Escape');
     // the UI filters cycles, so force the request to see the controller answer
     const before = await api('GET', `/cards/${ida}`); const res = await fetch(BASE + `api/cards/${idb}/link`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({child_id: ida})}); assert.equal(res.status, 400); assert.match((await res.json()).error, /cycle/);

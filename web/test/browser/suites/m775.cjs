@@ -192,7 +192,7 @@ module.exports = suite('m775', [
     fake(t.page).route(['GET /api/cards/{card}', 'GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/best-of', 'GET /api/cards/{card}/budget', 'GET /api/cards/{card}/children', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'GET /api/cards/{card}/run-stream', 'GET /api/cards/{card}/transcript', 'GET /api/cards/{card}/workspace', 'GET /api/cards/{id}/spending'], r => { const empty = emptyCardRead(r); if (empty) return empty; const u = r.request().url(); if (/\/transcript/.test(u)) return /card-m775c\//.test(u) ? json(r, null) : json(r, {session: {id: 'ses-m775r', status: 'running', created_at: A}, runs: ['ses-m775r'], entries}); if (/\/best-of$/.test(u)) return json(r, null); if (/\/(events|patch|attempts)$/.test(u)) return json(r, []); return json(r, cards.find(c => u.includes(c.id + '?') || u.endsWith(c.id)) ?? {}); }, {url: /\/api\/cards\/card-m775c?(\/[a-z-]+)?(\?.*)?$/});
     fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m775c?$/});
     const st = fakeMessages(t, {threads: [THREADS[0]], byThread: {40: T40}, rows: [ROW(SENT, {read_by: [{address: 'reader', read_at: at(4)}]})]});
-    await t.open({view: 'board'}); await t.openDrawer('Parent with messages'); const tr = t.page.locator('[data-card-transcript]');
+    await t.open({view: 'board'}); await t.openDrawer('Parent with messages'); await t.inspect('Execution'); const tr = t.page.locator('[data-card-transcript]');
     const s = tr.locator('.msgl[data-msg-id="41"]'); await s.waitFor(); assert.equal(await tr.locator('[data-tool-call=agent_message]').count(), 0);
     await s.locator('[data-read="partial"]').waitFor(); assert.equal(await s.locator('[data-read]').innerText(), '✓✓ 1/2 read');
     assert.ok(st.gets.some(g => /card=card-m775(&|$)/.test(g)), 'read state was not read for the card');
@@ -206,11 +206,11 @@ module.exports = suite('m775', [
     assert.match((await line.locator('[data-zen-label]').innerText()).replace(/\s+/g, ' '), /^Worked · 1 message$/); assert.equal(await tr.locator('[data-child-card]').count(), 1);
     await tr.locator('[data-zen-toggle]').click();
     // The inspector's Conversations tab reads the card scope.
-    await t.page.locator('#insp-conversations').click(); const cv = t.page.locator('[data-conversations="cvc"]'); await cv.locator('[data-thread="40"]').waitFor();
+    await t.inspect('Conversations'); const cv = t.page.locator('[data-conversations="cvc"]'); await cv.locator('[data-thread="40"]').waitFor();
     assert.ok(st.gets.some(g => /\/threads\?project=.*&card=card-m775$/.test(g)), 'threads not read for the card: ' + st.gets.join(','));
     await cv.locator('[data-thread="40"]').click(); await cv.locator('.msgl[data-msg-id="42"]').waitFor(); await noOverflow(t); await t.shot(`m775-inspector-${t.vpName}.png`);
     // Open card selects the child in the inspector.
-    await t.page.locator('#insp-overview').click(); await b.locator('[data-cc-open]').click();
+    await t.inspect('Execution'); await b.locator('[data-cc-open]').click();
     await t.page.waitForFunction(() => document.querySelector('#insp-title')?.textContent === 'Child: run the tests');
   }},
   {name: 'm775 conversations view: thread list, filters (channel, participant, unread), a nested thread with files and read state, operator reply as multipart with reply_to', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

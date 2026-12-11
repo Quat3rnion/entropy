@@ -105,7 +105,7 @@ module.exports = suite('m783', [
     await region.getByRole('button', {name: 'Save plan mode'}).click();
     await t.go('board');
     await t.openDrawer(card.title);
-    await t.page.getByRole('tab', {name: 'Workspace', exact: true}).click();
+    await t.inspect('Workspace');
     await t.page.getByRole('combobox', {name: 'Plan mode', exact: true}).selectOption('off');
     await t.page.getByRole('button', {name: 'Save run settings'}).click();
     await t.page.getByText('Saved.', {exact: true}).waitFor();

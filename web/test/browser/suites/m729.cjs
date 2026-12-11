@@ -164,7 +164,7 @@ module.exports = suite('m729', [
     await check(H.conv(t));
     await t.go('board');
     await t.openDrawer(card.title);
-    const transcript = t.page.locator('[data-card-transcript]');
+    await t.inspect('Execution'); const transcript = t.page.locator('[data-card-transcript]');
     await transcript.locator('[data-transcript-count]').waitFor();
     if ((await transcript.getAttribute('open')) === null) await transcript.locator(':scope > summary').click();
     await check(transcript);
@@ -186,7 +186,7 @@ module.exports = suite('m729', [
     fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m729-ran$/});
     fake(t.page).route(['GET /api/cards/{card}/transcript'], r => json(r, {session: S, runs: [S.id], entries}), {url: /\/api\/cards\/card-m729-ran\/transcript(\?.*)?$/});
     await t.open({view: 'board'}); await t.openDrawer('Card in zen');
-    const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
+    await t.inspect('Execution'); const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
     if ((await tr.getAttribute('open')) === null) await tr.locator(':scope > summary').click();
     const decided = tr.locator('[data-card-approval=apr-history]');
     await decided.locator('summary').waitFor();

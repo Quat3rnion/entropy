@@ -186,7 +186,7 @@ module.exports = suite('git', [
   // ================= card worktree =================
   {name: 'card worktree: with none the section offers Provision and never provisions by itself; the base branch is a loaded select in the run settings', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const card = C(t), gets = []; t.page.on('request', r => { if (/\/worktree/.test(r.url())) gets.push(r.method() + ' ' + r.url()); });
-    await t.open(); await t.openDrawer(card.title); await t.page.locator('#insp-workspace').click(); const w = t.page.locator('[data-card-worktree]'); await w.waitFor();
+    await t.open(); await t.openDrawer(card.title); await t.inspect('Workspace'); const w = t.page.locator('[data-card-worktree]'); await w.waitFor();
     await w.locator('[data-no-worktree], [data-worktree], [data-worktree-nodir]').first().waitFor(); assert.equal(gets.length, 0, 'opening the inspector called GET worktree, which provisions: ' + gets.join());
     if (await w.locator('[data-worktree-nodir]').count()) return;
     await require('./_shared.cjs').explanation(w, 'About card worktrees', /board data has no worktree field/);
@@ -201,7 +201,7 @@ module.exports = suite('git', [
       if (/execution/.test(u)) return req.method() === 'GET' ? json(r, {card_id: card.id, model: 'm-1', provider: null, skills: ['review'], tool_allow: ['read'], credential_scope: null, worktree: false, base_branch: null, revision: 4}) : json(r, {...JSON.parse(req.postData()), card_id: card.id, revision: 5});
       if (req.method() === 'DELETE') return json(r, {error: 'the worktree has 2 uncommitted file(s); commit or stash them, or pass force'}, 400);
       return json(r, {card_id: card.id, path: '/arboretum/wt-card', branch: `entropy/${card.id}`, base_branch: 'main', existing: true}); }, {url: new RegExp(`/api/cards/${card.id}/(worktree|execution)(\\?.*)?$`)});
-    await t.open(); await t.openDrawer(card.title); await t.page.locator('#insp-workspace').click(); const w = t.page.locator('[data-card-worktree]'); await w.locator('[data-worktree]').waitFor();
+    await t.open(); await t.openDrawer(card.title); await t.inspect('Workspace'); const w = t.page.locator('[data-card-worktree]'); await w.locator('[data-worktree]').waitFor();
     assert.equal(await w.locator('[data-worktree-path]').innerText(), '/arboretum/wt-card'); assert.match(await w.locator('[data-worktree-state]').innerText(), /listed by git for this card's branch/); assert.equal(calls.filter(c => /worktree/.test(c.u)).length, 0);
     await w.locator('[data-worktree-show]').click(); await w.locator('[data-worktree-base]').waitFor(); assert.equal(await w.locator('[data-worktree-base]').innerText(), 'main');
     await w.getByRole('button', {name: 'Remove worktree'}).click(); assert.equal(calls.filter(c => c.m === 'DELETE').length, 0); await w.getByRole('button', {name: 'Confirm remove'}).click(); await w.locator('[data-worktree-remove-error]').waitFor();
@@ -236,7 +236,7 @@ module.exports = suite('git', [
     await s.locator('[data-stash="0"] [data-pop]').click(); await t.page.getByRole('dialog').locator('[data-pop-confirm]').click(); await t.page.waitForFunction(() => document.querySelectorAll('[data-stash]').length === 1); await t.shot('git-real-stashes.png');
     const r1 = s.locator('[data-stash="0"]'); await r1.getByRole('button', {name: 'Drop'}).click(); await r1.getByRole('button', {name: 'Confirm drop'}).click(); await s.locator('[data-no-stashes]').waitFor();
     fs.writeFileSync(path.join(dir, 'README.md'), fs.readFileSync(path.join(dir, 'README.md'), 'utf8').replace('\nlocal edit from the M7.18 test\n', ''));
-    const card = C(t); await t.go('board'); await t.openDrawer(card.title); await t.page.locator('#insp-workspace').click(); const w = t.page.locator('[data-card-worktree]'); await w.locator('[data-worktree-provision], [data-worktree]').first().waitFor();
+    const card = C(t); await t.go('board'); await t.openDrawer(card.title); await t.inspect('Workspace'); const w = t.page.locator('[data-card-worktree]'); await w.locator('[data-worktree-provision], [data-worktree]').first().waitFor();
     if (await w.locator('[data-worktree-provision]').count()) await w.locator('[data-worktree-provision]').click(); await w.locator('[data-worktree-path]').waitFor({timeout: 30000}); const wpath = await w.locator('[data-worktree-path]').innerText(); assert.ok(fs.existsSync(wpath), wpath); await t.shot('git-real-worktree.png');
     fs.writeFileSync(path.join(wpath, 'dirty.txt'), 'x'); await w.getByRole('button', {name: 'Remove worktree'}).click(); await w.getByRole('button', {name: 'Confirm remove'}).click(); await w.locator('[data-worktree-remove-error]').waitFor(); assert.match(await w.locator('[data-worktree-remove-error]').innerText(), /1 uncommitted file/); assert.ok(fs.existsSync(wpath));
     fs.unlinkSync(path.join(wpath, 'dirty.txt')); await w.getByRole('button', {name: 'Remove worktree'}).click(); await w.getByRole('button', {name: 'Confirm remove'}).click(); await w.locator('[data-no-worktree]').waitFor(); assert.ok(!fs.existsSync(wpath), 'the worktree directory is still there');

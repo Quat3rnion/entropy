@@ -8,6 +8,72 @@ const RAW_ID = /card-[0-9a-f]{8}-[0-9a-f]{4}-/;
 const drawer = t => t.page.getByRole('complementary', {name: 'Card inspector'});
 
 module.exports = suite('board-ui', [
+  {name: 'Compact board: search filters and opens a card, grouped inspector stays accessible', boardMode: 'kanban', viewports: ['desktop', 'laptop', 'mobile'], needs: ['cards'], fn: async t => {
+    await t.open();
+    const first = t.page.locator('.k-card').first();
+    const id = await first.getAttribute('data-card');
+    const {title, status} = t.data.cards.find(c => c.id === id);
+    const y = (await first.boundingBox()).y;
+    console.log(`# ${t.vpName}: first card starts at y=${y}`);
+    await t.shot(`board-${t.vpName}.png`);
+    await first.click();
+    const d = drawer(t);
+    await d.locator('.desc').waitFor();
+    await t.shot(`inspector-${t.vpName}.png`);
+    assert.ok(y < 320, `First card at ${y}`);
+    const heading = d.locator('#insp-title');
+    const top = (await heading.boundingBox()).y;
+    await t.advancedOptions();
+    await d.getByRole('form', {name: 'Card spending limit'}).waitFor();
+    await d.evaluate(el => el.scrollTop = el.scrollHeight);
+    assert.ok(await d.evaluate(el => el.scrollTop > 0));
+    assert.equal((await heading.boundingBox()).y, top);
+    if (['draft', 'triage', 'todo', 'blocked', 'review', 'done', 'canceled'].includes(status)) {
+      await d.getByRole('button', {name: 'Workflow actions'}).click();
+      assert.equal(await d.getByRole('tab', {name: 'Workflow'}).getAttribute('aria-selected'), 'true');
+    }
+    await t.inspect('Overview');
+    const tabs = d.getByRole('tablist', {name: 'Card detail'});
+    assert.deepEqual(await tabs.getByRole('tab').allTextContents(), ['Overview', 'Execution', 'Changes', 'Review', 'Activity']);
+    await tabs.getByRole('tab', {name: 'Overview'}).focus();
+    await t.page.keyboard.press('ArrowRight');
+    await d.getByRole('heading', {name: /^Attempts/}).waitFor();
+    if (t.vp.width > 1180) {
+      const handle = d.getByRole('separator', {name: 'Inspector width'});
+      const width = (await d.boundingBox()).width;
+      await handle.press('ArrowLeft');
+      assert.ok((await d.boundingBox()).width > width);
+      await handle.press('ArrowRight');
+      assert.equal((await d.boundingBox()).width, width);
+      const box = await handle.boundingBox();
+      await t.page.mouse.move(box.x + 3, box.y + 50);
+      await t.page.mouse.down();
+      await t.page.mouse.move(box.x - 50, box.y + 50);
+      await t.page.mouse.up();
+      assert.ok((await d.boundingBox()).width > width + 40);
+    }
+    await d.getByRole('button', {name: 'Close inspector'}).click();
+    await t.page.keyboard.press('/');
+    const input = t.combo('Open a card');
+    assert.ok(await input.evaluate(el => el === document.activeElement));
+    await input.fill(id);
+    await input.press('Tab');
+    assert.equal(await input.inputValue(), id);
+    assert.equal(await t.page.locator('.k-card').count(), 1);
+    assert.equal(await first.getAttribute('data-card'), id);
+    await input.click(); await input.press('Enter');
+    await d.getByRole('heading', {name: title, exact: true}).waitFor();
+  }},
+  {name: 'Card deep link opens Review at Publish, not a default section', needs: ['cards'], fn: async t => {
+    const card = t.data.cards[0];
+    await t.open({query: `&card=${encodeURIComponent(card.id)}`});
+    const d = drawer(t);
+    await d.getByRole('heading', {name: card.title, exact: true}).waitFor();
+    for (const name of ['Review', 'Publish']) {
+      assert.equal(await d.getByRole('tab', {name, exact: true}).getAttribute('aria-selected'), 'true');
+    }
+    await d.getByText('Evidence', {exact: true}).waitFor();
+  }},
   {name: 'BD-1/6/7: Check run finds the run of the attempt; a running card offers "Request review" and no automatic run form', needs: ['running', 'runs'], fn: async t => {
     await t.open(); const card = t.data.cards.find(c => c.status === 'running'); await t.openDrawer(card.title);
     const d = drawer(t);
@@ -15,6 +81,7 @@ module.exports = suite('board-ui', [
     assert.equal(await d.getByRole('button', {name: 'Review', exact: true}).count(), 0, 'ambiguous "Review" label');
     assert.equal(await d.locator('[data-autorun]').count(), 0, 'automatic run form on a running card');
     assert.equal(await d.locator('[data-autorun-hidden]').count(), 1);
+    await t.inspect('Execution');
     await d.getByRole('button', {name: 'Check run'}).first().click();
     const line = d.locator('li.item-card .sub').first(); await line.waitFor();
     const text = await line.innerText();

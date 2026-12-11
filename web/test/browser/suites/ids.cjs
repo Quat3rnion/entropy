@@ -33,7 +33,7 @@ module.exports = suite('ids', [
   {name: 'the card select and dependency select offer exactly the cards of the open project', needs: ['cards'], fn: async t => {
     await t.open(); await t.combo('Open a card').click(); let o = await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts();
     assert.equal(o.length, t.data.cards.length); for (const c of t.data.cards) assert.ok(o.some(x => norm(x).startsWith(norm(c.title))), 'missing card ' + c.title);
-    await t.page.keyboard.press('Escape'); await t.page.locator('details.disclosure > summary').first().click(); await t.page.getByRole('group', {name: 'Start in'}).getByRole('button', {name: 'Draft'}).click();
+    await t.page.keyboard.press('Escape'); await t.page.getByRole('button', {name: 'New card'}).click(); await t.page.getByRole('group', {name: 'Start in'}).getByRole('button', {name: 'Draft'}).click();
     await t.combo('Depends on (cards in this project)').click(); o = await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts(); assert.equal(o.length, t.data.cards.length);
     await t.page.keyboard.type('zzzz'); await t.page.keyboard.press('Enter'); assert.equal(await t.page.locator('.chip-sel').count(), 0, 'text that matched nothing became a dependency');
   }},
@@ -73,11 +73,11 @@ module.exports = suite('ids', [
     await t.page.locator('#kn-todos').click(); assert.equal(await t.combo('Plan (optional; empty means standalone)').count(), 1);
   }},
   {name: 'Publish tab has no effect-key field and says why', needs: ['cards'], fn: async t => {
-    await t.open(); await t.openDrawer(); await t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: 'Publish'}).click();
+    await t.open(); await t.openDrawer(); await t.inspect('Publish');
     await explanation(t.page, 'About publishing', /Effect records \(idempotency keys\) cannot be looked up here/); assert.equal(await t.page.getByText('Look up an effect by key').count(), 0);
   }},
   {name: 'filters are selects or segmented buttons, not text', needs: ['cards'], fn: async t => {
-    await t.open(); const f = t.page.locator('[role=search]'); assert.ok(await f.getByRole('group', {name: 'Status filter'}).count() === 1);
+    await t.open(); await t.expandFilters(); const f = t.page.locator('[role=search]'); assert.ok(await f.getByRole('group', {name: 'Status filter'}).count() === 1);
     assert.equal(await f.locator('select').count(), 2); assert.equal(await f.locator('input[type=search]').count(), 1, 'only the free-text card search is a text field');
   }}
 ]);

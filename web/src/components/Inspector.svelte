@@ -57,16 +57,29 @@
   const presence = $derived(runPresence(card, ui.runs, d?.attempts));
   const stall = $derived(card?.status === 'running' ? stallOf(card.id, ui.stalled) : null);
   const all = $derived(cards());
-  const title = id => all.find(c => c.id === id)?.title ?? shortId(id);
-  const dependents = $derived(card ? all.filter(c => c.dependencies.includes(card.id)) : []);
   const checks = $derived(d?.checks ? d.checks.map(c => ({...c, state: checkState(c)})) : null);
   const failed = $derived(checks?.filter(c => c.state === 'failed').length ?? 0);
-  const tabs = $derived([
-    {id: 'overview', label: 'Overview'}, {id: 'workflow', label: 'Workflow'}, {id: 'links', label: 'Links', count: card ? (card.dependencies.length + all.filter(c => c.dependencies.includes(card.id)).length + (ui.forgeLinks ?? []).filter(l => l.card_id === card.id).length) : undefined}, {id: 'workspace', label: 'Workspace'},
-    {id: 'patch', label: 'Patch', count: d?.patch?.length}, {id: 'checks', label: 'Checks', count: checks ? checks.length : undefined},
-    {id: 'activity', label: 'Activity', count: d?.events?.length},
-    {id: 'publish', label: 'Publish'}, {id: 'knowledge', label: 'Knowledge'}, {id: 'files', label: 'Files'}, {id: 'conversations', label: 'Conversations'}
-  ]);
+  // Keep the original destination ids in the store: links from other views select a leaf directly.
+  const groups = [
+    {id: 'overview', label: 'Overview', pages: ['overview', 'links']},
+    {id: 'execution', label: 'Execution', pages: ['attempts', 'workflow']},
+    {id: 'changes', label: 'Changes', pages: ['workspace', 'files', 'patch']},
+    {id: 'review', label: 'Review', pages: ['checks', 'publish']},
+    {id: 'activity', label: 'Activity', pages: ['activity', 'conversations', 'knowledge']}
+  ];
+  const group = $derived(groups.find(g => g.pages.includes(ui.tab)) ?? groups[0]);
+  const counts = $derived({
+    links: card ? card.dependencies.length + all.filter(c => c.dependencies.includes(card.id)).length + (ui.forgeLinks ?? []).filter(l => l.card_id === card.id).length : undefined,
+    patch: d?.patch?.length, checks: checks?.length, activity: d?.events?.length, attempts: d?.attempts?.length
+  });
+  const labels = {overview: 'Details', activity: 'History'};
+  const pages = $derived(group.pages.map(id => ({id, label: labels[id] ?? id[0].toUpperCase() + id.slice(1), count: counts[id]})));
+  let headHeight = $state(0);
+  function openGroup(id) { ui.tab = groups.find(g => g.id === id).pages[0]; }
+  function workflow() {
+    ui.tab = 'workflow';
+    queueMicrotask(() => document.getElementById('insp-workflow')?.focus());
+  }
 
   // Lazy data for the Knowledge and Overview tabs.
   let artifacts = $state(null), artifactErr = $state(''), runs = $state({});
@@ -94,25 +107,28 @@
   const lines = text => String(text ?? '').split('\n');
 </script>
 
-<section class="stack" aria-labelledby="insp-title">
+<section class="stack inspector" aria-labelledby="insp-title" style:--head-size="{headHeight}px">
   {#if !ui.selected}
     <p class="hint">Select a card to inspect.</p>
   {:else}
-    <section class="panel">
-      <header>
+    <div class="sticky-head" bind:offsetHeight={headHeight}>
+      <header class="between">
         <span class="eyebrow">Card <code>{shortId(ui.selected)}</code></span>
         <button class="btn small ghost" onclick={() => selectCard('')} aria-label="Close inspector">Close</button>
       </header>
-      <div class="body">
       {#if card}
-        <h2 id="insp-title" tabindex="-1" use:focusLinkedTitle style="font-size:var(--fs-lg)">{card.title}</h2>
+        <h2 id="insp-title" tabindex="-1" use:focusLinkedTitle>{card.title}</h2>
         <div class="cluster">
           <StatusMark status={card.status} /><StalledMark id={card.id} />
           {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}
           {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{quickLabel(a)}</button>{/each}
-          {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={() => (ui.tab = 'workflow')}>Workflow actions</button>{/if}
+          {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={workflow}>Workflow actions</button>{/if}
           {#if !bestOfActive && card.allowed_moves?.includes('canceled')}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
         </div>
+      {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
+    </div>
+    {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
+    {#if card}
         {#if stall && bestOfActive}<p class="note warn" role="status" data-stalled-card><b>Best-of attempt stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. It will not retry automatically.</p>
         {:else if stall}<div class="note warn" role="status" data-stalled-card><p><b>Stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. Nothing works on this card, and it still takes a capacity slot. The controller does not release it by itself.</p>
           <div class="cluster"><ConfirmButton small danger={false} label="Release to ready" confirmLabel="Confirm release" disabled={ui.busy} onconfirm={() => releaseCard(card.id, card.title)} /></div></div>
@@ -127,17 +143,9 @@
         <CardInteractions {card} />
         {#if card.auto_dispatch_hold && card.status === 'ready'}<p class="note info" role="status" data-dispatch-hold>On hold: start it with Run. Automatic dispatch skips this card until you do.</p>{/if}
         {#if card.phone_workspace_notice}<p class="note info">{card.phone_workspace_notice}</p>{/if}
-        {#if card.plan}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
-        {#if !card.recipe && !card.phone_workspace_notice}{#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}{/if}
-        {#if !bestOfActive && !card.waiting_on_model && (autoRunOffered(card.status) || autoRanOn === card.id)}<CardAutoRun {card} onrunning={markAutoRun} />
-        {:else if !bestOfActive && card.status === 'running'}<p class="hint xs" data-autorun-hidden>A run is in progress, so an automatic run is not offered.</p>{/if}
-      {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
-      {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
-      </div>
-    </section>
-
-    {#if card}
-      <Tabs {tabs} bind:value={ui.tab} label="Card detail" idPrefix="insp" />
+      <Tabs tabs={groups} value={group.id} onchange={openGroup} label="Card detail" idPrefix="insp-group" />
+      <div id="insp-group-panel" role="tabpanel" aria-labelledby="insp-group-{group.id}">
+      <Tabs tabs={pages} bind:value={ui.tab} label="{group.label} sections" idPrefix="insp" />
       <section class="panel"><div class="body insp-body" id="insp-panel" role="tabpanel" aria-labelledby="insp-{ui.tab}" tabindex="-1">
         {#if ui.tab === 'overview'}
           <p class="desc">{card.body || 'No description.'}</p>
@@ -153,11 +161,22 @@
             <dt>Created</dt><dd><time datetime={card.created_at} title={clock(card.created_at)}>{relTime(card.created_at)}</time></dd>
             <dt>Context</dt><dd data-card-context><span class="cluster">{#if ui.cardCtxError && !ui.cardCtx}<span class="bad-t" role="alert">Could not be read: {ui.cardCtxError}</span>{:else if ui.cardCtx === null}<span class="faint">loading...</span>{:else}<ContextMeter snap={cardContextOf(card.id)} empty="text" name="Card context" />{/if}<SpendMark row={cardSpendingOf(card.id)} badge /></span></dd>
           </dl>
-          {#if card.owner_profile}{#key card.id}<CardProfile {card} locked={bestOfActive || launching === card.id} />{/key}{/if}
-          <h3>Spending limit</h3>
-          {#key card.id}<SpendingForm id={card.id} name={card.title} />{/key}
+          {#key card.id}
+            <details class="disclosure">
+              <summary>Advanced options</summary>
+              <div class="dbody stack">
+                {#if card.owner_profile}<CardProfile {card} locked={bestOfActive || launching === card.id} />{/if}
+                <h3>Spending limit</h3>
+                <SpendingForm id={card.id} name={card.title} />
+                {#if !card.recipe}<CardSchedule {card} />{/if}
+              </div>
+            </details>
+          {/key}
           {#if card.recipe}{#key card.id}<CardRecipe {card} />{/key}
           {:else}{#key card.id}<CardDelegation {card} />{/key}{/if}
+          <h3>Action log (this tab)</h3>
+          <Receipts target={card.title} limit={5} />
+        {:else if ui.tab === 'attempts'}
           <h3>Attempts {d.attempts ? `(${d.attempts.length})` : ''}</h3>
           {#if !d.attempts}<p class="hint err">Attempts unavailable.</p>
           {:else if !d.attempts.length}<p class="hint">No attempts yet.</p>
@@ -178,9 +197,6 @@
           {/if}
           {#if launching === card.id || card.status === 'running'}{#key card.id}<CardLiveRun {card} />{/key}{/if}
           <CardTranscript {card} />
-          {#if !card.recipe}<CardSchedule {card} />{/if}
-          <h3>Action log (this tab)</h3>
-          <Receipts target={card.title} limit={5} />
         {:else if ui.tab === 'workspace'}
           <dl class="kv">
             <dt>File owner</dt><dd>{d.workspace ? d.workspace.file_owner ?? 'Unclaimed' : 'Unavailable'}</dd>
@@ -255,6 +271,26 @@
           <button class="btn small" onclick={() => (ui.view = 'knowledge')}>Open project knowledge</button>
         {/if}
       </div></section>
+      </div>
+      {#if card.plan}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
+      {#if !card.recipe && !card.phone_workspace_notice}{#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}{/if}
+      {#if !bestOfActive && !card.waiting_on_model && (autoRunOffered(card.status) || autoRanOn === card.id)}<CardAutoRun {card} onrunning={markAutoRun} />
+      {:else if !bestOfActive && card.status === 'running'}<p class="hint xs" data-autorun-hidden>A run is in progress, so an automatic run is not offered.</p>{/if}
     {/if}
   {/if}
 </section>
+
+<style>
+  .sticky-head { position: sticky; top: 0; z-index: var(--z-sticky); background: var(--bg); padding: var(--s-2) 0 var(--s-3); display: grid; gap: var(--gap-in); border-bottom: 1px solid var(--line); max-height: 40dvh; overflow: auto; }
+  #insp-title { font-size: var(--fs-lg); line-height: 1.25; overflow-wrap: anywhere; }
+  .inspector { gap: var(--gap-in); }
+  .inspector :global(:is(button,input,summary,select,textarea,[tabindex],details)) { scroll-margin-top: calc(var(--head-size) + var(--s-2)); }
+  .inspector :global(.seg[role=tablist] > button) { justify-content: center; padding-inline: var(--s-1); flex: 1; }
+  #insp-group-panel > :global(.seg[role=tablist]) { border: none; background: transparent; padding-inline: 0; margin-bottom: var(--s-2); }
+  #insp-group-panel > :global(.seg[role=tablist] > button) { flex: none; padding-inline: var(--s-2); border-color: transparent; }
+  #insp-group-panel > :global(.seg[role=tablist] > button.on) { color: var(--accent); background: var(--accent-soft); }
+  .desc { overflow-wrap: anywhere; }
+  @media (max-width: 390px) {
+    .inspector :global(.seg[role=tablist] > button) { font-size: var(--fs-xs); padding-inline: 2px; }
+  }
+</style>

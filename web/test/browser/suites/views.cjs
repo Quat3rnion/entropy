@@ -33,7 +33,7 @@ module.exports = suite('views', [
   }},
   {name: 'status segment filter narrows the board and Clear restores it', needs: ['cards'], fn: async t => {
     await t.open(); const shown = t.data.cards.filter(c => c.status !== 'archived'), status = shown[0].status, n = shown.filter(c => c.status === status).length;
-    await t.page.getByRole('group', {name: 'Status filter'}).getByRole('button', {name: new RegExp('^' + status)}).click(); assert.equal(await t.page.locator('table.data tbody tr:not(.grp)').count(), n);
+    await t.expandFilters(); await t.page.getByRole('group', {name: 'Status filter'}).getByRole('button', {name: new RegExp('^' + status)}).click(); assert.equal(await t.page.locator('table.data tbody tr:not(.grp)').count(), n);
     await t.page.getByRole('button', {name: /Clear 1 filter/}).click(); assert.equal(await t.page.locator('table.data tbody tr:not(.grp)').count(), shown.length, 'archived cards are hidden by default');
   }},
   {name: 'queue shows the controller decisions with readable wait reasons', needs: ['cards'], fn: async t => {

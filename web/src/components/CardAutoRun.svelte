@@ -29,9 +29,9 @@
     if (!ok && id === card.id) err = ui.failure;
     running = false; onrunning?.(id, false);
   }
-  // M7.28: steps_summary names only the tools; the transcript in the Overview tab has each call with its arguments and output.
+  // M7.28: steps_summary names only the tools; Execution shows each call with its arguments and output.
   async function showTranscript() {
-    ui.tab = 'overview'; await tick();
+    ui.tab = 'attempts'; await tick();
     const el = document.getElementById('card-transcript'); if (!el) return;
     el.open = true; el.scrollIntoView({block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'}); el.querySelector('summary')?.focus({preventScroll: true});
   }

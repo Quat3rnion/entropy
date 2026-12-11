@@ -155,9 +155,17 @@ module.exports = suite('navigation', [
     await t.openRail(); await noOverflow(t); await t.page.keyboard.press('Escape'); await t.go('board'); await t.page.waitForTimeout(200);
     if (t.data.cards.length) { await t.page.locator(firstCard).first().click(); await t.page.getByRole('complementary', {name: 'Card inspector'}).waitFor(); await noOverflow(t); await t.shot('nav-drawer-mobile.png'); }
   }},
-  {name: 'board: one tool disclosure (New card) above the cards; the layout switch, filters and board follow in reading order; Sections sit under the kanban', boardMode: 'kanban', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], fn: async t => {
-    await t.open(); const o = await t.page.evaluate(() => { const y = s => document.querySelector(s)?.getBoundingClientRect().top ?? null; return {nc: y('details.disclosure > summary'), cards: y('#board-h'), filter: y('#search'), board: y('.kanban'), sections: y('.board-foot')}; });
-    assert.ok(o.nc !== null && o.nc < o.cards && o.cards < o.filter && o.filter < o.board && o.board < o.sections, JSON.stringify(o)); assert.equal(await t.page.locator('main details.disclosure > summary').filter({hasText: 'New card'}).count(), 1);
+  {name: 'board: New card shares the layout row; search and board follow, with Sections beneath the kanban', boardMode: 'kanban', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], fn: async t => {
+    await t.open(); const o = await t.page.evaluate(() => { const y = s => document.querySelector(s)?.getBoundingClientRect().top ?? null; return {nc: y('[aria-controls=new-card]'), layout: y('[aria-label="Board layout"]'), filter: y('#search'), board: y('.kanban'), sections: y('.board-foot')}; });
+    assert.ok(o.nc !== null && Math.abs(o.nc - o.layout) < 2 && o.layout < o.filter && o.filter < o.board && o.board < o.sections, JSON.stringify(o));
+    assert.equal(await t.page.getByRole('button', {name: 'New card', expanded: false}).count(), 1);
+    if (!t.data.sections.length) assert.equal(await t.page.locator('.k-map').count(), 0, 'default status mappings are redundant');
+    await t.expandFilters();
+    await t.page.getByRole('checkbox', {name: /Show archived/}).check();
+    await t.page.getByRole('button', {name: /^Filters/, expanded: true}).click();
+    await t.page.getByRole('button', {name: /^Filters\s*1/}).waitFor();
+    await t.page.getByRole('button', {name: 'Clear 1 filter'}).click();
+    assert.equal(await t.page.locator('.k-card[data-status=archived]').count(), 0);
     await t.shot(`nav-board-${t.vpName}.png`);
   }},
   {name: 'no layout overlap: header, job strip, rail, drawer and footer stay disjoint with the new switcher', viewports: ['desktop', 'laptop', 'tablet'], needs: ['project', 'cards'], fn: async t => {

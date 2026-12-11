@@ -3,7 +3,6 @@ const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'evidence');
 const {json} = require('./_shared.cjs');
 const panel = t => t.page.getByRole('complementary', {name: 'Card inspector'});
-const tab = (t, name) => t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name});
 
 async function cardWithChecks(data, want) {
   for (const c of data.cards.filter(c => c.status !== 'archived')) { const rows = await getJson(`${BASE}api/checks/${encodeURIComponent(c.id)}`).catch(() => null); if (rows && (want ? rows.length : !rows.length)) return {card: c, rows}; }
@@ -14,27 +13,27 @@ module.exports = suite('evidence', [
   {name: 'a card with no recorded check renders not_run in Checks and Publish, never passed', needs: ['cards'], fn: async t => {
     const hit = await cardWithChecks(t.data, false); assert.ok(hit, 'every card has checks; seed one without');
     await t.open(); await t.openDrawer(hit.card.title);
-    await tab(t, /^Checks/).click(); await panel(t).locator('code.state.not_run').first().waitFor();
+    await t.inspect(/^Checks/); await panel(t).locator('code.state.not_run').first().waitFor();
     assert.equal(await panel(t).locator('.state.passed').count(), 0); assert.match(await panel(t).innerText(), /A missing check is never treated as passed/);
-    await tab(t, 'Publish').click(); await panel(t).locator('code.state.not_run').first().waitFor(); assert.equal(await panel(t).locator('.state.passed').count(), 0);
+    await t.inspect('Publish'); await panel(t).locator('code.state.not_run').first().waitFor(); assert.equal(await panel(t).locator('.state.passed').count(), 0);
     await t.shot('after-not-run.png');
   }},
   {name: 'recorded checks render their own state: passed true is passed, false is failed', needs: ['cards'], fn: async t => {
     const hit = await cardWithChecks(t.data, true); if (!hit) { console.log('#   no card has recorded checks; covered with a mocked response'); }
     const rows = hit ? hit.rows : [{name: 'unit', passed: true, revision: 'r1', recorded_at: new Date().toISOString()}, {name: 'lint', passed: false, revision: 'r1', recorded_at: new Date().toISOString()}, {name: 'odd', passed: null, revision: 'r1', recorded_at: new Date().toISOString()}];
     if (!hit) await fake(t.page).route(['GET /api/checks/{card}'], r => json(r, rows), {url: '**/api/checks/*'});
-    await t.open(); await t.openDrawer((hit ?? {card: t.data.cards[0]}).card.title); await tab(t, /^Checks/).click(); await t.page.waitForTimeout(300);
+    await t.open(); await t.openDrawer((hit ?? {card: t.data.cards[0]}).card.title); await t.inspect(/^Checks/); await t.page.waitForTimeout(300);
     const states = await panel(t).locator('li code.state').allInnerTexts();
     assert.deepEqual(states, rows.map(r => r.passed === true ? 'passed' : r.passed === false ? 'failed' : 'not_run'));
   }},
   {name: 'failed reads of checks, patch, attempts and events render "unavailable", never passed or not_run (mocked 500)', needs: ['cards'], allowResourceErrors: true, fn: async t => {
     for (const p of ['checks/*', 'cards/*/patch', 'cards/*/attempts', 'cards/*/events']) await fake(t.page).route(['GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'GET /api/checks/{card}'], r => json(r, {error: 'boom'}, 500), {url: '**/api/' + p});
     await t.open(); await t.openDrawer();
-    await tab(t, /^Checks/).click(); assert.match(await panel(t).innerText(), /Checks unavailable\. This is not the same as not run/); assert.equal(await panel(t).locator('.state').count(), 0, 'a state badge was shown for a failed read');
-    await tab(t, 'Publish').click(); const pub = await panel(t).innerText(); assert.match(pub, /unavailable/); assert.equal(await panel(t).locator('.state.passed, .state.not_run').count(), 0);
-    await tab(t, /^Patch/).click(); assert.match(await panel(t).innerText(), /Patch unavailable/);
-    await tab(t, /^Activity/).click(); assert.match(await panel(t).innerText(), /Events unavailable/);
-    await tab(t, 'Overview').click(); assert.match(await panel(t).innerText(), /Attempts unavailable/);
+    await t.inspect(/^Checks/); assert.match(await panel(t).innerText(), /Checks unavailable\. This is not the same as not run/); assert.equal(await panel(t).locator('.state').count(), 0, 'a state badge was shown for a failed read');
+    await t.inspect('Publish'); const pub = await panel(t).innerText(); assert.match(pub, /unavailable/); assert.equal(await panel(t).locator('.state.passed, .state.not_run').count(), 0);
+    await t.inspect(/^Patch/); assert.match(await panel(t).innerText(), /Patch unavailable/);
+    await t.inspect(/^Activity/); assert.match(await panel(t).innerText(), /Events unavailable/);
+    await t.inspect('Execution'); assert.match(await panel(t).innerText(), /Attempts unavailable/);
     assert.match(await panel(t).locator('.note.bad[role=alert]').first().innerText(), /boom/); // the status is detail, not message (AI-10) await t.shot('after-unavailable.png');
   }},
   {name: 'failed board and card-list reads are visible errors, not an empty board (mocked 500)', needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

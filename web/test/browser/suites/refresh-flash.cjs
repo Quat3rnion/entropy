@@ -167,8 +167,7 @@ function assertStable(rf, {allowMoved = [], label}) {
 // Open a card drawer and leave it on the named tab.
 async function openDrawerOnTab(t, cardTitle, tab) {
   await t.openDrawer(cardTitle);
-  const button = t.page.getByRole('tab', {name: new RegExp('^' + tab, 'i')}).first();
-  if (await button.count() && await button.getAttribute('aria-selected') !== 'true') await button.click();
+  await t.inspect(tab);
   await t.page.waitForTimeout(400);
 }
 
@@ -177,8 +176,7 @@ async function openDrawerOnTab(t, cardTitle, tab) {
 // name of the tab left open.
 async function drawerTabWithOverflow(t) {
   for (const tab of ['overview', 'activity', 'workflow']) {
-    const button = t.page.getByRole('tab', {name: new RegExp('^' + tab, 'i')}).first();
-    if (await button.count() && await button.getAttribute('aria-selected') !== 'true') await button.click();
+    await t.inspect(tab);
     await t.page.waitForTimeout(400);
     const overflow = await t.page.evaluate(() => { const d = document.querySelector('aside.drawer'); return d ? d.scrollHeight - d.clientHeight : -1; });
     if (overflow >= 40) return tab;
@@ -329,7 +327,7 @@ module.exports = suite('refresh-flash', [
       if (n % 3 === 0) return route.fulfill({status: 500, contentType: 'application/json', body: JSON.stringify({error: 'simulated controller hiccup'})});
       await route.continue();
     });
-    await t.open(); await t.openDrawer(card.title);
+    await t.open(); await t.openDrawer(card.title); await t.inspect('Execution');
     await t.page.waitForTimeout(6000);
     const polls = countPolls(t.page);
     await install(t.page, {mode: 'list', drawer: true});

@@ -139,7 +139,7 @@ module.exports = suite('m794', [
   {name: 'm794 card owner is chosen from the active profiles', needs: ['project', 'cards'], fn: async t => {
     const {card, calls} = await mock(t);
     await t.open();
-    await t.openDrawer(card.title);
+    await t.openDrawer(card.title); await t.advancedOptions();
     const select = t.page.getByRole('combobox', {name: 'Owner profile'});
     await select.click();
     await select.fill('Retired');

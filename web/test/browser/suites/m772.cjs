@@ -56,7 +56,7 @@ module.exports = suite('m772', [
     }, {url: /\/api\/messages\?/});
     await t.open({view: 'board'});
     await t.openDrawer(card.title);
-    await t.page.getByRole('tab', {name: 'Files', exact: true}).click();
+    await t.inspect('Files');
     const files = panel(t);
     await files.getByRole('link', {name: 'card-result.txt'}).waitFor();
     assert.equal(await files.getByText('Send file to agent', {exact: true}).count(), 0);

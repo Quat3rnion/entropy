@@ -40,6 +40,8 @@ module.exports = suite('card-auto-triage', [
     const source = result.getByRole('button', {name: child.title});
     await t.page.getByRole('tab', {name: 'Overview', exact: true}).focus();
     await t.page.keyboard.press('Tab');
+    assert.ok(await t.page.getByRole('tab', {name: 'Details', exact: true}).evaluate(el => el === document.activeElement));
+    await t.page.keyboard.press('Tab');
     assert.ok(await source.evaluate(el => el === document.activeElement));
     assert.doesNotMatch(await result.innerText(), /INTERNAL DETAIL|waiting_on_integration|worker is running/i);
     await result.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
@@ -78,6 +80,8 @@ module.exports = suite('card-auto-triage', [
       assert.match(items[2], /card-foreign.*not in the loaded project/i);
       const open = result.getByRole('button', {name: child.title});
       await t.page.getByRole('tab', {name: 'Overview', exact: true}).focus();
+      await t.page.keyboard.press('Tab');
+      assert.ok(await t.page.getByRole('tab', {name: 'Details', exact: true}).evaluate(el => el === document.activeElement));
       await t.page.keyboard.press('Tab');
       assert.ok(await open.evaluate(el => el === document.activeElement));
       assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));

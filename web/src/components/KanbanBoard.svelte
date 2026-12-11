@@ -69,13 +69,12 @@
 
 <div class="k-wrap">
   <p class="sr" role="status" aria-live="assertive">{live}</p>
-  <p class="hint k-hint">{#if built.usingDefaults}<b>Default columns (one per status, not saved).</b>{:else}Columns are the project's sections.{/if}<InfoNote topic="moving cards" data-kanban-note>Drag a card to another column, or focus it and press Space, then Left or Right, then Space. On a touch screen, choose the column in the card's Workflow tab. Each column maps to one status. The controller decides every move; a refused move goes back with its error.</InfoNote></p>
   <div class="kanban" class:more-left={more.left} class:more-right={more.right} role="group" aria-label="Kanban board" ondragover={edge} {@attach overflowCue}>
     {#each cols as col, ci (col.section.id)}
       <section class="k-col" class:over={over === col.section.id} class:hint-ok={held && likelyMove(held, col.section.status)} class:hint-no={refused(col)}
         data-section={col.section.id} data-status={col.section.status} aria-label="{col.section.name}, status {col.section.status}, {col.cards.length} cards" ondragover={e => allow(e, col)} ondragleave={() => { if (over === col.section.id) over = ''; }} ondrop={e => drop(e, col)}>
         <header class="k-head"><span class="badge plain" data-status={col.section.status}><span class="shape" aria-hidden="true"></span>{col.section.name}</span><span class="count">{col.cards.length}</span></header>
-        <p class="k-map xs faint">status {col.section.status}{#if col.shares} | cards show in {col.shares.name}{/if}</p>
+        {#if !built.usingDefaults}<p class="k-map xs faint">status {col.section.status}{#if col.shares} | cards show in {col.shares.name}{/if}</p>{/if}
         {#if over === col.section.id && refused(col)}<p class="k-refuse xs" data-refuse-hint>The controller may refuse this move.</p>{/if}
         <ul class="k-cards plain">
           {#each col.cards as card (card.id)}
@@ -106,9 +105,19 @@
       </section>
     {/if}
   </div>
+  <p class="hint k-hint">{#if built.usingDefaults}Default columns (one per status, not saved).{:else}Columns are the project's sections.{/if}<InfoNote topic="moving cards" data-kanban-note>Drag a card to another column, or focus it and press Space, then Left or Right, then Space. On a touch screen, choose the column in Execution, then Workflow. Each column maps to one status. The controller decides every move; a refused move goes back with its error.</InfoNote></p>
 </div>
 
 <style>
+  .kanban { align-items: stretch; min-height: max(240px, calc(100dvh - var(--chrome-h) - var(--foot-h) - 264px)); padding: var(--s-3); }
+  .k-head { padding: var(--s-1) var(--s-1) var(--s-2); }
+  .k-head .badge { border: none; background: none; padding: 0; font-size: var(--fs-md); overflow-wrap: anywhere; }
+  .k-card { padding: var(--pad-card); gap: var(--gap-in); }
+  .k-meta code { color: var(--text-2); background: transparent; }
+  .k-meta .prio.hi { background: var(--warn-bg); }
+  .k-meta .prio.lo { opacity: 1; color: var(--info); border-color: var(--info-line); }
+  .k-meta .prio:not(.hi,.lo) { border: none; min-width: 0; padding: 0; }
+  .k-hint { padding: 0 var(--s-3) var(--s-2); border: none; }
   .forge-wait-link { padding: var(--s-1) var(--s-2) 0; }
   .kanban.more-right { mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent); }
   .kanban.more-left { mask-image: linear-gradient(to right, transparent, #000 40px); }

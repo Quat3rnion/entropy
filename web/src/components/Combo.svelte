@@ -14,7 +14,8 @@
   let {
     options = [], value = $bindable(''), values = $bindable([]), multiple = false,
     label, hideLabel = false, placeholder = 'Type to search', empty = 'Nothing to choose from.', error = '', loading = false,
-    disabled = false, onchange, onquery, sheet = false, hint = '', clearable = false, fallback = ''
+    disabled = false, onchange, onquery, sheet = false, hint = '', clearable = false, fallback = '',
+    inputId, filter = $bindable()
   } = $props();
   const uid = 'cb-' + Math.random().toString(36).slice(2, 8);
   let open = $state(false), q = $state(''), active = $state(0), input = $state(), root = $state(), listEl = $state(), remote = $state(null), pos = $state(''), timer;
@@ -22,7 +23,7 @@
   const chosen = $derived(multiple ? values : value ? [value] : []);
   const selectedLabel = $derived(!multiple && value ? (byValue.get(value)?.label ?? fallback) : '');
   const matches = $derived.by(() => {
-    const local = filterOptions(options, q);
+    const local = filterOptions(options, filter ?? q);
     if (!remote || !q.trim()) return local;
     const ids = new Set(remote);
     return options.filter(o => ids.has(o.value) || local.includes(o));
@@ -82,7 +83,7 @@
 </script>
 
 <div class="combo" class:sheet bind:this={root} onfocusout={focusout}>
-  <label class="field" for={uid}>
+  <label class="field" for={inputId ?? uid}>
     <span class:sr={hideLabel}>{label}</span>
   </label>
   {#if multiple && chosen.length}
@@ -94,11 +95,11 @@
     </ul>
   {/if}
   <div class="combo-box">
-    <input bind:this={input} id={uid} type="text" role="combobox" autocomplete="off" spellcheck="false" aria-autocomplete="list" aria-haspopup="listbox"
+    <input bind:this={input} id={inputId ?? uid} type={filter === undefined ? 'text' : 'search'} role="combobox" autocomplete="off" spellcheck="false" aria-autocomplete="list" aria-haspopup="listbox"
       aria-expanded={open} aria-controls="{uid}-l" aria-activedescendant={open && matches[active] ? `${uid}-o${active}` : undefined}
       aria-describedby={reason || hint ? `${uid}-h` : undefined}
-      disabled={disabled || loading || options.length === 0} placeholder={open ? (selectedLabel || placeholder) : placeholder}
-      value={open ? q : selectedLabel} oninput={e => { q = e.currentTarget.value; typed(); }} onfocus={show} onclick={() => { if (!open) show(); }} onkeydown={key}>
+      disabled={disabled || (filter === undefined && (loading || options.length === 0))} placeholder={open ? (selectedLabel || placeholder) : placeholder}
+      value={filter ?? (open ? q : selectedLabel)} oninput={e => { q = e.currentTarget.value; if (filter !== undefined) filter = q; if (options.length) typed(); }} onfocus={show} onclick={() => { if (!open) show(); }} onkeydown={key}>
     <span class="combo-caret" aria-hidden="true"></span>
     {#if clearable && chosen.length && !multiple}<button type="button" class="clear" aria-label="Clear {label}" onclick={clear}>x</button>{/if}
   </div>
@@ -110,7 +111,7 @@
           onmousedown={e => e.preventDefault()} onclick={() => pick(o)} onmousemove={() => (active = i)}>
           {#if o.swatches}<span class="o-sw" aria-hidden="true">{#each o.swatches as c, j (j)}<i style:background={c}></i>{/each}</span>{/if}<span class="o-l truncate">{o.label}</span>{#if o.sub}<span class="o-s truncate">{o.sub}</span>{/if}
         </li>
-      {:else}<li class="none" role="option" aria-selected="false" aria-disabled="true">No loaded option matches "{q}". {options.length} loaded.</li>{/each}
+      {:else}<li class="none" role="option" aria-selected="false" aria-disabled="true">No loaded option matches "{filter ?? q}". {options.length} loaded.</li>{/each}
     </ul>
     <p class="sr" role="status">{matches.length} of {options.length} options</p>
   {/if}

@@ -51,7 +51,7 @@ module.exports = suite('pillnav', [
     assert.equal(geo.padBottom, '8px', 'the scrollbar room is reserved under the labels');
     assert.ok(geo.inside, 'the last label stays fully inside the track at the end of the scroll');
   }},
-  {name: 'pillnav: the card inspector drawer wraps its tabs and keeps the 2px track padding', needs: ['cards'], fn: async t => {
+  {name: 'pillnav: the five card inspector tabs fit in one desktop row with 2px track padding and wrap as needed', needs: ['cards'], fn: async t => {
     await t.open(); await t.openDrawer();
     const nav = t.page.getByRole('tablist', {name: 'Card detail'});
     await nav.waitFor();
@@ -64,6 +64,8 @@ module.exports = suite('pillnav', [
     assert.equal(geo.padTop, '2px', 'the drawer keeps the track padding');
     assert.equal(geo.padBottom, geo.padTop, 'the drawer track stays symmetric');
     assert.equal(geo.wrap, 'wrap', 'the drawer tabs wrap into rows');
-    assert.ok(geo.rows > 1, 'the many card detail tabs wrap onto several rows');
+    assert.equal(geo.rows, 1, 'the five primary groups fit in one row');
+    await nav.getByRole('tab', {name: 'Activity'}).click();
+    assert.equal(await t.page.getByRole('tablist', {name: 'Activity sections'}).getByRole('tab').count(), 3);
   }},
 ]);

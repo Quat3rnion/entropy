@@ -80,7 +80,7 @@ module.exports = suite('m766', [
     await fake(t.page).route(['POST /api/checkpoints/{id}/restore'], r => json(r, result), {url: '**/api/checkpoints/cp-m766/restore'});
     await fake(t.page).route(['POST /api/sessions/{id}/redo'], r => json(r, result), {url: '**/api/sessions/ses-m766/redo'});
     await t.open({view: 'board'}); await t.openDrawer(card.title);
-    const transcript = t.page.locator('[data-card-transcript]');
+    await t.inspect('Execution'); const transcript = t.page.locator('[data-card-transcript]');
     const zen = transcript.getByRole('button', {name: 'Zen'});
     await zen.waitFor();
     if (await zen.getAttribute('aria-pressed') === 'false') await zen.click();

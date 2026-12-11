@@ -251,7 +251,7 @@ module.exports = suite('m737', [
     fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m737-ran$/});
     fake(t.page).route(['GET /api/cards/{card}/transcript'], r => json(r, {session: S, runs: [S.id], entries}), {url: /\/api\/cards\/card-m737-ran\/transcript(\?.*)?$/});
     await t.open({view: 'board'}); await t.openDrawer('Card in compact');
-    const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
+    await t.inspect('Execution'); const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
     if ((await tr.getAttribute('open')) === null) await tr.locator('summary').click();
     const list = tr.locator('ol.ctr-list'); assert.equal(await list.getAttribute('data-chat-density'), 'compact');
     assert.equal(await tr.locator('.ctr-msg [data-line-head]').count(), 3); assert.equal(await tr.locator('.ctr-msg > .between').count(), 0);

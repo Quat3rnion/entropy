@@ -69,7 +69,7 @@ async function mock(t, {role = 'operator', policy = 'patch_only'} = {}) {
 
 async function inspect(t, card) {
   await t.open(); await t.openDrawer(card.title);
-  await t.page.getByRole('tab', {name: 'Workflow'}).click();
+  await t.inspect('Workflow');
   const review = t.page.getByRole('region', {name: 'Review', exact: true});
   await review.getByRole('heading', {name: 'Candidate diff'}).waitFor();
   return review;

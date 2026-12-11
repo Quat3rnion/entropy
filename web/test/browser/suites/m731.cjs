@@ -257,7 +257,7 @@ module.exports = suite('m731', [
     assert.deepEqual(st.posts.at(-1).body, {answer: {answers: [['Red'], ['Tests']]}});
     await t.page.waitForFunction(() => document.querySelector('[data-inbox-count]')?.textContent === '1'); await t.shot(`m731-inspector-answered-${t.vpName}.png`);
     // The card transcript shows the interaction entry like chat.
-    const tr = insp.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor(); if ((await tr.getAttribute('open')) === null) await tr.locator('summary').click();
+    await t.inspect('Execution'); const tr = insp.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor(); if ((await tr.getAttribute('open')) === null) await tr.locator('summary').click();
     await tr.locator('[data-interaction=intr-c1][data-state=answered]').waitFor();
     // The chat link opens the session in Chat.
     if (t.vp.width <= 760) await t.page.getByRole('button', {name: 'Close inspector'}).click().catch(() => {});

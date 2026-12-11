@@ -109,7 +109,7 @@ module.exports = suite('m781', [
     await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**/api/cards/${card.id}`});
     await t.open();
     await t.openDrawer(card.title);
-    await streamReady(t, 'card');
+    await t.inspect('Execution'); await streamReady(t, 'card');
     const live = t.page.getByRole('region', {name: 'Live card run'});
     await send(t, 'card', 'session_started', {session_id: 'ses-card'});
     await send(t, 'card', 'thinking', 'Planning');

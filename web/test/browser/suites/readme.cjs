@@ -97,7 +97,7 @@ module.exports = suite('readme', [{
       await page.setViewportSize(desktop);
       for (const [name, tab] of [[checks, /^Checks/], [history, /^Activity/]]) {
         await page.locator('.k-card').filter({hasText: name}).click();
-        await page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: tab}).click();
+        await t.inspect(tab);
         await page.locator('.k-card[aria-current=true]').evaluate(el => el.scrollIntoView({inline: 'center', block: 'nearest'}));
         if (name === checks) {
           await page.getByRole('list', {name: 'Required checks'}).locator('.not_run').nth(1).waitFor();

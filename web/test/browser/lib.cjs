@@ -122,6 +122,18 @@ async function runTest(browser, data, def, vpName) {
     },
     async shot(file) { if (SHOT_DIR) { fs.mkdirSync(SHOT_DIR, {recursive: true}); await page.screenshot({path: path.join(SHOT_DIR, file)}); } },
     combo: name => page.getByRole('combobox', {name, exact: true}),
+    async inspect(name) {
+      const drawer = page.getByRole('complementary', {name: 'Card inspector'});
+      const groups = {Overview: ['Details', 'Links'], Execution: ['Attempts', 'Workflow'], Changes: ['Workspace', 'Files', 'Patch'], Review: ['Checks', 'Publish'], Activity: ['History', 'Conversations', 'Knowledge']};
+      const matches = label => typeof name === 'string' ? label.toLowerCase() === name.toLowerCase() : name.test(label);
+      const group = Object.keys(groups).find(g => matches(g) || groups[g].some(matches));
+      assert.ok(group, `Unknown inspector destination: ${name}`);
+      await drawer.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: group, exact: true}).click();
+      const leaf = groups[group].find(matches);
+      if (leaf) await drawer.getByRole('tablist', {name: `${group} sections`}).getByRole('tab', {name: new RegExp('^' + leaf)}).click();
+    },
+    async advancedOptions() { await page.locator('.drawer summary').filter({hasText: 'Advanced options'}).click(); },
+    async expandFilters() { await page.getByRole('button', {name: /^Filters/, expanded: false}).click(); },
     rail: () => page.getByRole('navigation', {name: 'Workspace'}),
     // Views are in the left rail (M7.18). Below 761px the rail is a slide-over, so open it first; choosing a view closes it again.
     async go(view) { await t.openRail(); await page.locator('#view-' + view).click(); await page.waitForLoadState('networkidle').catch(() => {}); await page.waitForTimeout(250); },

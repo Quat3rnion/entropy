@@ -29,7 +29,7 @@ module.exports = suite('m784', [
     const {card, current, allowed} = await cardRoutes(t);
     await t.open();
     await t.page.getByText('Spending paused', {exact: true}).waitFor();
-    await t.openDrawer(card.title);
+    await t.openDrawer(card.title); await t.advancedOptions();
     const drawer = t.page.getByRole('complementary', {name: 'Card inspector'});
     await drawer.locator('[data-card-context]').getByText('at least $8.00, 2 calls unpriced').waitFor();
     const form = drawer.getByRole('form', {name: 'Card spending limit'});
@@ -67,7 +67,7 @@ module.exports = suite('m784', [
     const {card} = await cardRoutes(t);
     await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'viewer', name: 'Viewer', role: 'viewer'}}));
     await t.open();
-    await t.openDrawer(card.title);
+    await t.openDrawer(card.title); await t.advancedOptions();
     const drawer = t.page.getByRole('complementary', {name: 'Card inspector'});
     await drawer.getByRole('textbox', {name: 'Card limit (USD)'}).waitFor();
     assert.equal(await drawer.getByRole('textbox', {name: 'Card limit (USD)'}).isEnabled(), false);
@@ -76,7 +76,7 @@ module.exports = suite('m784', [
   {name: 'm784 confirm the loss of pending child edits before changing its limit or resuming', viewports: ['desktop'], needs: ['cards'], fn: async t => {
     const {card, current, allowed} = await cardRoutes(t, {unsaved_child_edits: true});
     await t.open();
-    await t.openDrawer(card.title);
+    await t.openDrawer(card.title); await t.advancedOptions();
     const drawer = t.page.getByRole('complementary', {name: 'Card inspector'});
     await drawer.getByRole('textbox', {name: 'Card limit (USD)'}).fill('12');
     await drawer.getByRole('button', {name: 'Save card limit'}).click();

@@ -229,7 +229,7 @@ module.exports = suite('explorer', [
     await t.page.keyboard.press('Enter'); await t.page.getByRole('complementary', {name: 'Card inspector'}).waitFor();
   }},
   {name: 'inspector: "Move to a section" is the non-drag alternative; it warns about moves the controller will probably refuse (mocked)', boardMode: 'kanban', needs: ['cards'], allowResourceErrors: true, fn: async t => {
-    const c = readyCard(t), reqs = moveReq(t); await mockMove(t, r => json(r, {...c, ...cardMoves.paused})); await t.open(); await card(t, c.id).click(); await t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: /^Workflow/}).click();
+    const c = readyCard(t), reqs = moveReq(t); await mockMove(t, r => json(r, {...c, ...cardMoves.paused})); await t.open(); await card(t, c.id).click(); await t.inspect(/^Workflow/);
     const sec = t.page.locator('#insp-panel [aria-label="Move"]'); const go = sec.getByRole('button', {name: 'Move card'}); assert.ok(await go.isDisabled()); const cb = sec.getByRole('combobox', {name: 'Section'}); await cb.click(); await cb.fill('done'); await t.page.keyboard.press('Enter');
     assert.match(await sec.innerText(), /probably refused/); await cb.click(); await cb.fill('paused'); await t.page.keyboard.press('Enter'); assert.match(await sec.innerText(), /a transition the controller accepts/); await go.click(); await t.page.locator('.note.ok').first().waitFor(); assert.deepEqual(reqs.map(r => r.b), [{status: 'paused'}]);
   }},
@@ -312,7 +312,7 @@ module.exports = suite('explorer', [
   }},
   {name: 'graph: filters hide nodes and the page counts the connectors it could not draw; archived cards stay out until shown', boardMode: 'graph', needs: ['cards'], fn: async t => {
     await t.open(); const total = await t.page.locator('.graph [data-node]').count(); const dep = t.data.cards.find(c => c.status !== 'archived' && c.dependencies.length); if (!dep) throw new Skip('no dependency');
-    const parent = t.data.cards.find(c => c.id === dep.dependencies[0]); await t.page.getByRole('group', {name: 'Status filter'}).getByRole('button', {name: new RegExp('^' + dep.status)}).click(); const n = await t.page.locator('.graph [data-node]').count(); assert.ok(n < total);
+    const parent = t.data.cards.find(c => c.id === dep.dependencies[0]); await t.expandFilters(); await t.page.getByRole('group', {name: 'Status filter'}).getByRole('button', {name: new RegExp('^' + dep.status)}).click(); const n = await t.page.locator('.graph [data-node]').count(); assert.ok(n < total);
     if (parent && parent.status !== dep.status && parent.status !== 'archived') assert.match(await t.page.locator('[data-graph-note=hidden]').innerText(), /hidden because a card is filtered out/);
     await t.page.getByRole('button', {name: /Clear 1 filter/}).click(); const arch = t.data.cards.filter(c => c.status === 'archived').length; assert.equal(await t.page.locator('.graph [data-node]').count(), total); if (arch) { await t.page.getByRole('checkbox', {name: /Show archived/}).check(); assert.equal(await t.page.locator('.graph [data-node]').count(), total + arch); }
   }},

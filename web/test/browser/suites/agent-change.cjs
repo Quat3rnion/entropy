@@ -257,7 +257,7 @@ module.exports = suite('agent-change', [
     const edit = row('card-edit', 'agent_edit', t.data.projectId);
     const calls = await pending(t, [edit]); await t.page.addInitScript(S.installStreams);
     await controller(t.page, 'agent-change').route(['GET /api/cards/{card}'], r => json(r, card), {url: `**/api/cards/${card.id}`});
-    await t.open(); await t.openDrawer(card.title); await S.streamReady(t, 'card');
+    await t.open(); await t.openDrawer(card.title); await t.inspect('Execution'); await S.streamReady(t, 'card');
     await S.send(t, 'card', 'approval', {id: 'call', request_id: edit.id, name: edit.tool, arguments: {scope: 'project', name: 'reviewer'}});
     const item = t.page.locator('[data-card-approval="card-edit"]');
     await item.getByLabel('Exact agent change').waitFor();

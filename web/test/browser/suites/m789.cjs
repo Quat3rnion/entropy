@@ -77,7 +77,7 @@ module.exports = suite('m789', [
     const {card, calls} = await mock(t);
     await t.open();
     await t.openDrawer(card.title);
-    await t.page.getByRole('tab', {name:'Workspace', exact:true}).click();
+    await t.inspect('Workspace');
     await pick(t, 'Planner model', 'arch', /Route architect/);
     await pick(t, 'Editor model', 'editor', /Fixture \/ editor-model/);
     await t.page.getByRole('button', {name:'Save run settings'}).click();
@@ -106,7 +106,7 @@ module.exports = suite('m789', [
     const {card, calls} = await mock(t, 'viewer');
     await t.open();
     await t.openDrawer(card.title);
-    await t.page.getByRole('tab', {name:'Workspace', exact:true}).click();
+    await t.inspect('Workspace');
     const input = t.page.getByRole('combobox', {name:'Planner model'});
     await input.waitFor();
     assert.ok(await input.isDisabled());
@@ -117,7 +117,7 @@ module.exports = suite('m789', [
     const {card} = await mock(t, 'operator', true);
     await t.open();
     await t.openDrawer(card.title);
-    const live = t.page.locator('[data-card-live]'), transcript = t.page.locator('[data-card-transcript]');
+    await t.inspect('Execution'); const live = t.page.locator('[data-card-live]'), transcript = t.page.locator('[data-card-transcript]');
     for (const region of [live, transcript]) {
       await region.getByText('Planner · planner-model', {exact:true}).waitFor();
       await region.getByText('Editor · editor-model', {exact:true}).waitFor();

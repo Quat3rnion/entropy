@@ -215,7 +215,7 @@ module.exports = suite('m728', [
       return json(r, u.searchParams.get('session') === 'ses-m728-old' ? older : latest);
     }, {url: /\/api\/cards\/card-m728-[a-z]+\/transcript(\?.*)?$/});
     await t.open({view: 'board'}); await t.openDrawer('Card with runs');
-    const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
+    await t.inspect('Execution'); const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
     assert.equal(await tr.locator('[data-transcript-count]').innerText(), '6 entries, 3 tool calls, 2 runs'); assert.equal(await tr.getAttribute('open'), '', 'a short transcript is not open');
     await noRawJson(tr, 'card transcript'); assert.match(await tr.locator('.ctr-msg[data-role=assistant] .md').first().innerText(), /read the form first/); assert.equal(await tr.locator('.ctr-msg strong').first().innerText(), 'form');
     assert.equal(await summary(tr.locator('[data-tool-call=read]')), 'Read web/login.svelte lines 1\u20132'); assert.equal(await summary(tr.locator('[data-tool-call=managed_shell]')), 'Run npm test');
@@ -234,9 +234,9 @@ module.exports = suite('m728', [
     assert.ok(reads.includes('card-m728-ran/transcript?session=ses-m728-old'), JSON.stringify(reads)); assert.match(await tr.locator('[data-transcript-session]').innerText(), /failed/);
     assert.equal(await summary(tr.locator('[data-tool-call=tests]')), 'Run tests default command'); assert.equal(await tr.locator('[data-tool-call=tests]').getAttribute('data-status'), 'done');
     // Never ran, and an error shown inline.
-    await t.page.getByRole('button', {name: 'Close inspector'}).click(); await t.openDrawer('Card never ran'); const nr = t.page.locator('[data-card-transcript]'); await nr.locator('summary', {hasText: 'never ran'}).waitFor(); await nr.locator('summary').click();
+    await t.page.getByRole('button', {name: 'Close inspector'}).click(); await t.openDrawer('Card never ran'); await t.inspect('Execution'); const nr = t.page.locator('[data-card-transcript]'); await nr.locator('summary', {hasText: 'never ran'}).waitFor(); await nr.locator('summary').click();
     assert.match(await nr.locator('[data-transcript-empty]').innerText(), /Never ran/); await nr.scrollIntoViewIfNeeded(); await t.shot(`m728-card-never-${t.vpName}.png`);
-    await t.page.getByRole('button', {name: 'Close inspector'}).click(); await t.openDrawer('Card with a broken transcript'); const er = t.page.locator('[data-transcript-error]'); await er.waitFor(); assert.equal(await er.getAttribute('role'), 'alert');
+    await t.page.getByRole('button', {name: 'Close inspector'}).click(); await t.openDrawer('Card with a broken transcript'); await t.inspect('Execution'); const er = t.page.locator('[data-transcript-error]'); await er.waitFor(); assert.equal(await er.getAttribute('role'), 'alert');
     assert.match(await er.innerText(), /session store is locked/); await noOverflow(t);
   }},
   {name: 'm728 sessions view: tool entries use the same rows, with no raw JSON by default', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
@@ -275,7 +275,7 @@ module.exports = suite('m728', [
     if (card) {
       const r = await get(`cards/${card.id}/transcript`);
       if (sessions.length) await t.go('board'); else await t.open({view: 'board'});
-      await t.openDrawer(card.title); const tr = t.page.locator('[data-card-transcript]');
+      await t.openDrawer(card.title); await t.inspect('Execution'); const tr = t.page.locator('[data-card-transcript]');
       if (r === null) await tr.locator('summary', {hasText: 'never ran'}).waitFor();
       else { await tr.locator('[data-transcript-count]').waitFor(); assert.match(await tr.locator('[data-transcript-count]').innerText(), new RegExp(`^${r.entries.length} entr`)); await noRawJson(tr, 'live card transcript'); }
       await t.shot('m728-live-card.png'); checked++;

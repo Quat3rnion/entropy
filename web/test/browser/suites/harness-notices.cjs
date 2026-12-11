@@ -63,7 +63,7 @@ module.exports = suite('harness-notices', [
     await transcript.locator('[data-harness-notice]').first().scrollIntoViewIfNeeded();
     await t.shot(`sessions-compact-${t.vpName}.png`);
     await t.go('board'); await t.openDrawer();
-    const card = t.page.getByRole('list', {name: 'Run transcript'});
+    await t.inspect('Execution'); const card = t.page.getByRole('list', {name: 'Run transcript'});
     await recorded(card); await card.locator('[data-harness-notice]').first().scrollIntoViewIfNeeded();
     await t.shot(`card-compact-${t.vpName}.png`); await H.noOverflow(t);
   }}
