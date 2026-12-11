@@ -151,6 +151,65 @@ fn guidance_loaded_mid_run_never_rewrites_the_system_prompt() {
     );
 }
 
+/// Guidance loaded mid-run must leave an audit row in the session
+/// transcript, so card transcripts and the review UI show that nested
+/// guidance was loaded. The row rides a role that chat replay skips — the
+/// guidance already moves into the next run's system prompt — and it never
+/// changes what the model saw.
+#[test]
+fn mid_run_guidance_leaves_a_replay_skipped_audit_row() {
+    use harness::sessions::SessionRegistry;
+
+    let repo = DisposableRepo::new("stable-prompt-guidance-audit");
+    repo.write("AGENTS.md", "root guidance marker");
+    repo.write("dev/AGENTS.md", "nested guidance marker");
+    repo.write("dev/data.txt", "payload");
+    let state = DisposableRepo::new("stable-prompt-state-audit");
+    let root = repo.root.canonicalize().unwrap();
+    let mut instructions = Instructions::new(Some(&root), None);
+    instructions.load_initial(&state.root, &[]);
+    let sessions = SessionRegistry::open_in_memory().unwrap();
+    let session = sessions
+        .create("worker", "fixture", "read the nested data file")
+        .unwrap();
+    let recorder = Recorder {
+        turn: AtomicUsize::new(0),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let steps = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(recorder)]),
+        ToolRegistry::builtins(),
+    )
+    .run_with_guidance(
+        "read the nested data file",
+        ProjectPolicy::scripted(),
+        &context(&repo),
+        RunOptions {
+            sessions: Some(&sessions),
+            session_id: Some(&session.id),
+            ..RunOptions::default()
+        },
+        Some(&mut instructions),
+    )
+    .expect("the run finishes");
+    assert_eq!(steps.len(), 1, "one tool step");
+    let transcript = sessions.transcript(&session.id).unwrap();
+    let rows: Vec<_> = transcript
+        .iter()
+        .filter(|row| row.role == "system" && row.text.contains("Repository guidance loaded"))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "exactly one guidance audit row, got {transcript:?}"
+    );
+    assert!(
+        rows[0].text.contains("dev/AGENTS.md"),
+        "the audit row names the loaded guidance: {}",
+        rows[0].text
+    );
+}
+
 /// Facts are reloaded every turn but travel as one trailing user message in
 /// that request only, together with the turn-meter footer: they never enter
 /// the system prompt and never accumulate in the history.

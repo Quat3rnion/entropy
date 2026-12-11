@@ -118,6 +118,11 @@ pub(crate) struct WorkingContext {
     latest_user: usize,
     next: usize,
     injected: [Option<usize>; 2],
+    /// Message indexes of repository guidance appended mid-run. Loaded
+    /// guidance is a durable instruction: compaction and context edits never
+    /// drop it, matching the managed path, where soft compaction never drops
+    /// user input.
+    guidance: Vec<usize>,
 }
 
 fn tokens(messages: &[ModelMessage]) -> usize {
@@ -136,11 +141,18 @@ impl WorkingContext {
             latest_user: initial_user,
             next: 0,
             injected: [None; 2],
+            guidance: Vec::new(),
         }
     }
 
     pub(crate) fn user_added(&mut self, index: usize) {
         self.latest_user = index;
+    }
+
+    /// Record repository guidance appended at `index`: loaded guidance is a
+    /// durable instruction, so compaction and context edits never drop it.
+    pub(crate) fn guidance_appended(&mut self, index: usize) {
+        self.guidance.push(index);
     }
 
     /// Learn new entries without changing any prior ID. If a tool batch is
@@ -180,10 +192,16 @@ impl WorkingContext {
         self.injected = [facts, skills];
     }
 
-    fn protected(inherited_end: usize, latest_user: usize, entry: &Entry) -> bool {
+    fn protected(
+        inherited_end: usize,
+        latest_user: usize,
+        guidance: &[usize],
+        entry: &Entry,
+    ) -> bool {
         entry.role == "system"
             || entry.range.start < inherited_end
             || entry.range.contains(&latest_user)
+            || guidance.contains(&entry.range.start)
     }
 
     pub(crate) fn project(&self, raw: &[ModelMessage]) -> Vec<ModelMessage> {
@@ -215,7 +233,7 @@ impl WorkingContext {
         let mut after = before;
         for (index, entry) in self.entries.iter_mut().enumerate() {
             if Some(index) != latest_batch
-                && !Self::protected(self.inherited_end, self.latest_user, entry)
+                && !Self::protected(self.inherited_end, self.latest_user, &self.guidance, entry)
             {
                 after -= request_tokens(entry.active(raw));
                 entry.state = State::Dropped;
@@ -239,7 +257,7 @@ impl WorkingContext {
                     "original_tokens": tokens(entry.original(raw)),
                     "active_tokens": tokens(entry.active(raw)),
                     "state": entry.state_name(),
-                    "protected": Self::protected(self.inherited_end, self.latest_user, entry)
+                    "protected": Self::protected(self.inherited_end, self.latest_user, &self.guidance, entry)
                 })
             })
             .collect();
@@ -296,7 +314,7 @@ impl WorkingContext {
                 .entries
                 .get_mut(index)
                 .ok_or_else(|| bad("unknown context entry"))?;
-            if Self::protected(self.inherited_end, self.latest_user, entry) {
+            if Self::protected(self.inherited_end, self.latest_user, &self.guidance, entry) {
                 return Err(bad("context entry is protected"));
             }
             let before_tokens = tokens(entry.active(raw));

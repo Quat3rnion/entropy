@@ -2966,3 +2966,68 @@ impl ModelAdapter for ProviderAdapter {
             .unwrap_or_default()
     }
 }
+
+#[cfg(test)]
+mod anthropic_builder_tests {
+    use super::anthropic_messages;
+    use crate::agent::{ModelMessage, ToolCall};
+    use serde_json::json;
+
+    /// Anthropic merges consecutive same-role turns. A batch that appends a
+    /// user note after its tool results must keep the tool_result blocks
+    /// first in the merged user turn — they belong to the assistant's
+    /// tool_use blocks — with the note text after them.
+    #[test]
+    fn merged_user_turn_keeps_tool_results_before_user_text() {
+        let messages = vec![
+            ModelMessage::System("system".into()),
+            ModelMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "call-1".into(),
+                        name: "read".into(),
+                        arguments: json!({"path": "a.txt"}),
+                    },
+                    ToolCall {
+                        id: "call-2".into(),
+                        name: "read".into(),
+                        arguments: json!({"path": "b.txt"}),
+                    },
+                ],
+            },
+            ModelMessage::ToolResult {
+                id: "call-1".into(),
+                output: "result one".into(),
+            },
+            ModelMessage::ToolResult {
+                id: "call-2".into(),
+                output: "result two".into(),
+            },
+            ModelMessage::User("a note after the results".into()),
+        ];
+        let out = anthropic_messages(&messages);
+        assert_eq!(
+            out.len(),
+            2,
+            "the system prompt is skipped and the batch merges: {out:#?}"
+        );
+        assert_eq!(out[0]["role"], "assistant");
+        let ids: Vec<_> = out[0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["id"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(ids, ["call-1", "call-2"], "tool_use blocks keep call order");
+        assert_eq!(out[1]["role"], "user");
+        let blocks = out[1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3, "one merged user turn: {blocks:#?}");
+        for (index, id) in ["call-1", "call-2"].into_iter().enumerate() {
+            assert_eq!(blocks[index]["type"], "tool_result");
+            assert_eq!(blocks[index]["tool_use_id"], id);
+        }
+        assert_eq!(blocks[2]["type"], "text");
+        assert_eq!(blocks[2]["text"], "a note after the results");
+    }
+}

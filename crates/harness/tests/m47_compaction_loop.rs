@@ -830,3 +830,104 @@ fn the_loop_compacts_under_context_pressure_and_traces_it() {
         .iter()
         .any(|row| row.role == "system" && row.text.starts_with("context compacted:")));
 }
+
+/// Mid-run guidance is a durable instruction: compaction must not drop the
+/// appended guidance on the self-managed path, just as soft compaction never
+/// drops protected user input on the managed path.
+#[test]
+fn self_managed_compaction_keeps_appended_guidance() {
+    use harness::instructions::Instructions;
+    use harness::profiles::{ContextMode, Profile, ProfileConfig};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct GuidanceModel {
+        turn: AtomicUsize,
+        saw_guidance: Arc<AtomicBool>,
+    }
+    impl ModelAdapter for GuidanceModel {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+            if turn == 0 {
+                return Ok(ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "read-1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "dev/data.txt"}),
+                }]));
+            }
+            self.saw_guidance.store(
+                messages.iter().any(|message| {
+                    matches!(message, ModelMessage::User(text)
+                        if text.starts_with("Repository guidance loaded after the run started:"))
+                }),
+                Ordering::Relaxed,
+            );
+            Ok(ModelResponse::Text("done".into()))
+        }
+    }
+
+    let repo = DisposableRepo::new("m47-guidance-protection");
+    repo.write("AGENTS.md", "root guidance");
+    repo.write(
+        "dev/AGENTS.md",
+        &format!("nested guidance marker\n{}", "x".repeat(4_000)),
+    );
+    repo.write("dev/data.txt", "payload");
+    let root = repo.root.canonicalize().unwrap();
+    let state = DisposableRepo::new("m47-guidance-state");
+    let mut instructions = Instructions::new(Some(&root), None);
+    instructions.load_initial(&state.root, &[]);
+
+    // A self-managed profile turns on the working-context path, where the
+    // agent (and mechanical compaction) may edit this run's context.
+    let profile = Profile {
+        id: "general".into(),
+        project_id: "fixture".into(),
+        archived: false,
+        config: ProfileConfig {
+            context_mode: ContextMode::SelfManaged,
+            ..ProfileConfig::default()
+        },
+    };
+    let ctx = ToolContext {
+        root: repo.root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),
+        card_id: "card-m47".into(),
+        owner: "tester".into(),
+        services: ToolServices {
+            profile: Some(Arc::new(profile)),
+            ..ToolServices::default()
+        },
+        board: None,
+        journal: None,
+    };
+    let model = GuidanceModel {
+        turn: AtomicUsize::new(0),
+        saw_guidance: Arc::new(AtomicBool::new(false)),
+    };
+    let saw = Arc::clone(&model.saw_guidance);
+    let steps = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(model)]),
+        ToolRegistry::builtins(),
+    )
+    .run_with_guidance(
+        "read the nested data file",
+        ProjectPolicy::scripted(),
+        &ctx,
+        RunOptions {
+            // Small enough that the appended guidance puts the request over
+            // the budget and mechanical compaction runs.
+            context_budget: Some(100),
+            ..RunOptions::default()
+        },
+        Some(&mut instructions),
+    )
+    .expect("the run finishes");
+    assert_eq!(steps.len(), 1, "one tool step");
+    assert!(
+        saw.load(Ordering::Relaxed),
+        "compaction dropped the appended guidance"
+    );
+}

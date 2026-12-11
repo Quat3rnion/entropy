@@ -753,20 +753,46 @@ fn refresh_instructions(
 /// Guidance files loaded mid-run reach the model as appended history, never
 /// as a rewrite of the system message: the system prompt must stay
 /// byte-identical for the whole run (provider prompt caching). Returns the
-/// newly loaded text for the caller to append after the batch's tool
-/// results, so tool results stay next to their calls on the wire.
+/// loaded paths and the newly loaded text so the caller can append the text
+/// after the batch's tool results (tool results stay next to their calls on
+/// the wire) and record the paths as an audit row.
 fn load_touched_guidance(
     instructions: &mut crate::instructions::Instructions,
     observer: Option<&(dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
-) -> String {
+) -> (Vec<String>, String) {
     let (paths, text) = instructions.take_new();
     if !paths.is_empty() {
         notify(
             observer,
-            crate::chat_model::ChatEvent::Instructions { paths },
+            crate::chat_model::ChatEvent::Instructions {
+                paths: paths.clone(),
+            },
         );
     }
-    text
+    (paths, text)
+}
+
+/// Audit row for guidance appended mid-run: a "system" transcript row that
+/// chat replay skips, naming the loaded guidance paths so card transcripts
+/// and the review UI show that nested guidance was loaded. The model never
+/// sees the row; it mirrors the appended user message, and the guidance
+/// itself moves into the next run's system prompt.
+fn record_guidance_audit(
+    session: Option<(&crate::sessions::SessionRegistry, &str)>,
+    paths: &[String],
+) {
+    let Some((sessions, id)) = session else {
+        return;
+    };
+    let text = if paths.is_empty() {
+        "Repository guidance loaded after the run started.".to_owned()
+    } else {
+        format!(
+            "Repository guidance loaded after the run started: {}",
+            paths.join(", ")
+        )
+    };
+    let _ = sessions.append(id, "system", &text);
 }
 
 /// Persist one tool call with its result as a structured transcript entry:
@@ -2482,6 +2508,7 @@ impl AgentLoop {
                                 // Guidance loaded by this batch joins the
                                 // history after the batch's tool results.
                                 let mut guidance = String::new();
+                                let mut guidance_paths: Vec<String> = Vec::new();
                                 let mut spending_pause = None;
                                 for (call, (outcome, paths, notices, model_preview)) in
                                     calls.iter().zip(outcomes)
@@ -2539,10 +2566,12 @@ impl AgentLoop {
                                     if !paths.is_empty() {
                                         if let Some(instructions) = instructions.as_deref_mut() {
                                             instructions.load_touched(paths);
-                                            guidance.push_str(&load_touched_guidance(
+                                            let (loaded, text) = load_touched_guidance(
                                                 instructions,
                                                 options.observer,
-                                            ));
+                                            );
+                                            guidance_paths.extend(loaded);
+                                            guidance.push_str(&text);
                                         }
                                     }
                                     record_tool(
@@ -2596,12 +2625,17 @@ impl AgentLoop {
                                     messages.push(ModelMessage::User(format!(
                                         "Repository guidance loaded after the run started:\n{guidance}"
                                     )));
+                                    record_guidance_audit(session_scope, &guidance_paths);
+                                    if let Some(working) = &mut working {
+                                        working.guidance_appended(messages.len() - 1);
+                                    }
                                 }
                                 continue;
                             }
                             // Guidance loaded by this batch joins the
                             // history after the batch's tool results.
                             let mut guidance = String::new();
+                            let mut guidance_paths: Vec<String> = Vec::new();
                             for (ordinal, call) in calls.into_iter().enumerate() {
                                 if cancelled() {
                                     return Ok(steps);
@@ -3311,10 +3345,10 @@ impl AgentLoop {
                                 if !paths.is_empty() {
                                     if let Some(instructions) = instructions.as_deref_mut() {
                                         instructions.load_touched(paths);
-                                        guidance.push_str(&load_touched_guidance(
-                                            instructions,
-                                            options.observer,
-                                        ));
+                                        let (loaded, text) =
+                                            load_touched_guidance(instructions, options.observer);
+                                        guidance_paths.extend(loaded);
+                                        guidance.push_str(&text);
                                     }
                                 }
                                 record_tool(
@@ -3369,6 +3403,10 @@ impl AgentLoop {
                                 messages.push(ModelMessage::User(format!(
                                     "Repository guidance loaded after the run started:\n{guidance}"
                                 )));
+                                record_guidance_audit(session_scope, &guidance_paths);
+                                if let Some(working) = &mut working {
+                                    working.guidance_appended(messages.len() - 1);
+                                }
                             }
                         }
                     }
