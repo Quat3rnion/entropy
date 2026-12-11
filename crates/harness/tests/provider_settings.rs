@@ -332,6 +332,82 @@ fn retry_policy_gives_up_after_the_configured_attempts() {
 }
 
 #[test]
+fn a_blocking_completion_never_resends_when_x_should_retry_is_false() {
+    use tiny_http::Header;
+
+    // The provider explicitly said do not resend. Even with retry budget to
+    // spare, the blocking path must send exactly one request and surface the
+    // refusal: a second POST would duplicate a request the provider forbade,
+    // and may bill for it twice.
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    std::thread::spawn(move || {
+        while let Ok(mut request) = server.recv() {
+            sink.fetch_add(1, Ordering::SeqCst);
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let _ = request.respond(
+                Response::from_string(r#"{"error":{"message":"unavailable"}}"#)
+                    .with_status_code(StatusCode(503))
+                    .with_header(Header::from_bytes("x-should-retry", "false").unwrap()),
+            );
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.max_retries = Some(1);
+    provider.retry_base_delay_ms = Some(5);
+    let completion = chat_model::complete(&provider, None, "system", &[ping()]);
+    assert!(
+        completion.is_err(),
+        "a refused retry must not succeed silently: {completion:?}"
+    );
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        1,
+        "x-should-retry: false must never be re-sent, whatever the budget"
+    );
+}
+
+#[test]
+fn x_should_retry_true_keeps_retrying_within_the_budget() {
+    use tiny_http::Header;
+
+    // The control for the test above: an explicit "may retry" leaves the
+    // existing policy intact — one attempt plus max_retries, then the error.
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let served = Arc::new(AtomicUsize::new(0));
+    let sink = served.clone();
+    std::thread::spawn(move || {
+        while let Ok(mut request) = server.recv() {
+            sink.fetch_add(1, Ordering::SeqCst);
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let _ = request.respond(
+                Response::from_string(r#"{"error":{"message":"busy"}}"#)
+                    .with_status_code(StatusCode(503))
+                    .with_header(Header::from_bytes("x-should-retry", "true").unwrap()),
+            );
+        }
+    });
+    let mut provider = honour_provider(&base);
+    provider.max_retries = Some(1);
+    provider.retry_base_delay_ms = Some(5);
+    let completion = chat_model::complete(&provider, None, "system", &[ping()]);
+    assert!(
+        completion.is_err(),
+        "a permanently failing endpoint must fail: {completion:?}"
+    );
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        2,
+        "x-should-retry: true must keep the existing one-attempt-plus-budget behaviour"
+    );
+}
+
+#[test]
 fn request_timeout_is_enforced_against_a_slow_endpoint() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr());

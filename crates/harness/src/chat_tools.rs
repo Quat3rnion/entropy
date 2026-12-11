@@ -15,7 +15,8 @@ use crate::agent::{
     AgentError, InferenceRoute, ModelAdapter, ModelMessage, ModelResponse, ModelUsage, ToolCall,
 };
 use crate::chat_model::{
-    classify_failure, join_url, read_sse_lines, Accumulator, ChatEvent, ChatModelError, FailureKind,
+    classify_failure, join_url, read_sse_lines, retry_stance, Accumulator, ChatEvent,
+    ChatModelError, FailureKind,
 };
 use crate::concurrency::{ConcurrencyGate, OwnedPermit};
 use crate::model_routing::ModelTarget;
@@ -138,15 +139,7 @@ fn request_status_error(
     secret: Option<&str>,
 ) -> ChatModelError {
     let status = response.status().as_u16();
-    let should_retry =
-        response
-            .headers()
-            .get("x-should-retry")
-            .and_then(|value| match value.to_str().ok()? {
-                "true" => Some(true),
-                "false" => Some(false),
-                _ => None,
-            });
+    let should_retry = retry_stance(response.headers());
     let retry_after = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)

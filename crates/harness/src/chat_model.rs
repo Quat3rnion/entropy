@@ -1296,6 +1296,11 @@ fn probe_inner(
             request.send()
         }) {
             Ok(response) => response,
+            // The provider refused the resend: report the status it gave,
+            // exactly as it reports any other HTTP failure, and never re-send.
+            Err(ChatModelError::RetryRefused { status, .. }) => {
+                return probe_failure(status, format!("Model service returned HTTP {status}."))
+            }
             Err(_) if vendor.is_some() => {
                 return probe_failure(0, "Could not reach the model service.")
             }
@@ -1519,13 +1524,32 @@ pub(crate) fn retry_backoff(base: std::time::Duration, attempt: u32) -> std::tim
         .min(std::time::Duration::from_secs(30))
 }
 
+/// The provider's explicit statement about resending: the `x-should-retry`
+/// header. Only the exact values `true` and `false` are a statement; any
+/// other value (or no header) leaves the decision to the status code. The
+/// blocking and streaming paths share this reading so a refusal means the
+/// same thing on both.
+pub(crate) fn retry_stance(headers: &reqwest::header::HeaderMap) -> Option<bool> {
+    headers
+        .get("x-should-retry")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| match value {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        })
+}
+
 /// Send one blocking request honouring the provider's retry policy: transport
 /// failures and HTTP 429/5xx responses are retried with backoff up to
 /// `max_retries`. An unset policy means one attempt, the previous behaviour.
+/// A provider that explicitly refuses a resend (`x-should-retry: false`) ends
+/// the loop at once, whatever the budget: the request may have run, and a
+/// second POST would duplicate a request the provider forbade.
 fn send_with_provider_retry(
     provider: &ProviderConfig,
     mut send: impl FnMut() -> Result<reqwest::blocking::Response, reqwest::Error>,
-) -> Result<reqwest::blocking::Response, reqwest::Error> {
+) -> Result<reqwest::blocking::Response, ChatModelError> {
     let max = provider.max_retries.unwrap_or(0);
     let base = std::time::Duration::from_millis(provider.retry_base_delay_ms.unwrap_or(500));
     let mut attempt = 0;
@@ -1534,6 +1558,15 @@ fn send_with_provider_retry(
             Ok(response) => {
                 let status = response.status().as_u16();
                 if attempt < max && (status == 429 || status >= 500) {
+                    if retry_stance(response.headers()) == Some(false) {
+                        // The provider declined the resend. A rate limit was
+                        // rejected before inference; a 5xx may have run, so
+                        // the caller must not assume either way.
+                        return Err(ChatModelError::RetryRefused {
+                            status,
+                            rejected_before_inference: status == 429,
+                        });
+                    }
                     attempt += 1;
                     std::thread::sleep(retry_backoff(base, attempt));
                     continue;
@@ -1549,7 +1582,7 @@ fn send_with_provider_retry(
                     std::thread::sleep(retry_backoff(base, attempt));
                     continue;
                 }
-                return Err(err);
+                return Err(crate::chat_tools::transport_error(err));
             }
         }
     }
@@ -1617,8 +1650,7 @@ fn complete_openai(
             request = oauth::authenticate(request, provider, secret);
         }
         request.send()
-    })
-    .map_err(crate::chat_tools::transport_error)?;
+    })?;
     let status = response.status().as_u16();
     let raw = response
         .text()
@@ -1689,8 +1721,7 @@ fn complete_anthropic(
             request = oauth::authenticate(request, provider, secret);
         }
         request.send()
-    })
-    .map_err(crate::chat_tools::transport_error)?;
+    })?;
     let status = response.status().as_u16();
     let raw = response
         .text()
@@ -1765,8 +1796,7 @@ fn complete_gemini_chat(
         request = apply_provider_headers(request, provider);
         request = oauth::authenticate(request, provider, secret);
         request.json(&body).send()
-    })
-    .map_err(crate::chat_tools::transport_error)?;
+    })?;
     let status = response.status().as_u16();
     let raw = response
         .text()
