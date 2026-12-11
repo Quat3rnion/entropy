@@ -38,11 +38,6 @@ operations! {
         ("POST", "/api/projects/{project}/agents/create", Operator, Json("AgentDefinition"), "201", "AgentDefinition"; signed_in; max_body_bytes [MAX_DEFINITION_BYTES]),
     }
 
-    // health
-    GetHealth {
-        ("GET", "/api/health", Public, NoBody, "200", "Health"),
-    }
-
     GetUpdates {
         ("GET", "/api/updates", Viewer, NoBody, "200", "UpdateCheck"),
     }
@@ -50,32 +45,11 @@ operations! {
         ("POST", "/api/updates/check", Viewer, NoBody, "200", "UpdateCheck"; max_body_bytes [0]),
     }
 
-    // openapi.json
-    GetOpenapiJson {
-        ("GET", "/api/openapi.json", Viewer),
-    }
-
-    // export
-    PostExportTrajectories {
-        ("POST", "/api/export/trajectories", Operator, Json("TrajectoryFilters"), "200", "#ndjson"),
-    }
-
     // sessions
     SessionsSessionDraft {
         ("GET", "/api/sessions/{session}/draft", Viewer, NoBody, "200", "ChatDraft" ; query ["project"]),
         ("PUT", "/api/sessions/{session}/draft", Operator, Json("ChatDraftUpdate"), "200", "ChatDraft" ; query ["project"]),
         ("DELETE", "/api/sessions/{session}/draft", Operator, Json("ChatDraftUpdate"), "200", "ChatDraft" ; query ["project"]),
-    }
-
-    // sandbox
-    GetSandbox {
-        ("GET", "/api/sandbox", Viewer),
-    }
-
-    // workspace owner roots for Managed mode grants
-    GetWorkspaceRoots {
-        ("GET", "/api/workspace/roots", Admin, NoBody, "200", ""),
-        ("PUT", "/api/workspace/roots", Admin, Json("*"), "200", ""),
     }
 
     // workstations
@@ -114,31 +88,6 @@ operations! {
         ("POST", "/api/auth/revoke", Viewer),
     }
 
-    // context
-    GetContext {
-        ("GET", "/api/context", Viewer),
-    }
-
-    // otlp
-    PostOtlpExport {
-        ("POST", "/api/otlp/export", Admin),
-    }
-
-    // readiness
-    GetReadiness {
-        ("GET", "/api/readiness", Viewer),
-    }
-
-    // skills
-    GetSkills {
-        ("GET", "/api/skills", Viewer),
-    }
-
-    // maintenance
-    PostMaintenancePrune {
-        ("POST", "/api/maintenance/prune", Admin),
-    }
-
     // agents
     PatchAgentsDefinitions {
         ("PATCH", "/api/agents/definitions", Admin, Json("AgentDefinition"), "200", "AgentDefinition"; signed_in; max_body_bytes [MAX_DEFINITION_BYTES]),
@@ -146,40 +95,4 @@ operations! {
     PostAgentsDefinitionsGlobalCreate {
         ("POST", "/api/agents/definitions/global/create", Operator, Json("AgentDefinition"), "201", "AgentDefinition"; signed_in; max_body_bytes [MAX_DEFINITION_BYTES]),
     }
-
-    // sections
-    DeleteSectionsSectionId {
-        ("DELETE", "/api/sections/{section_id}", Admin),
-    }
-
-    // tick
-    PostTick {
-        ("POST", "/api/tick", Operator, Json("DispatchTick"), "200", ""),
-    }
-
-    // board
-    GetBoard {
-        ("GET", "/api/board", Viewer ; query ["project"]),
-    }
-
-    // checks
-    GetChecksCard {
-        ("GET", "/api/checks/{card}", Viewer),
-    }
-
-    // stats
-    GetStats {
-        ("GET", "/api/stats", Viewer, NoBody, "200", "StatsReport"; query ["range", "from", "to", "bucket", "project", "provider", "model", "kind", "phase"]),
-    }
-
-    // transfers
-    GetTransfersStats {
-        ("GET", "/api/transfers/stats", Viewer),
-    }
-
-    // effects
-    GetEffectsKey {
-        ("GET", "/api/effects/{key}", Viewer),
-    }
-
 }

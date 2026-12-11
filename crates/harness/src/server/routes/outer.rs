@@ -1376,3 +1376,92 @@ group! {
         ("POST", "/api/goals/{id}/abandon", Operator),
     }
 }
+
+group! {
+    System, |api, call, op| api.handle_system(op, call),
+    // health
+    GetHealth {
+        ("GET", "/api/health", Public, NoBody, "200", "Health"),
+    }
+
+    // openapi.json
+    GetOpenapiJson {
+        ("GET", "/api/openapi.json", Viewer),
+    }
+
+    // export
+    PostExportTrajectories {
+        ("POST", "/api/export/trajectories", Operator, Json("TrajectoryFilters"), "200", "#ndjson"),
+    }
+
+    // sandbox
+    GetSandbox {
+        ("GET", "/api/sandbox", Viewer),
+    }
+
+    // workspace owner roots for Managed mode grants
+    GetWorkspaceRoots {
+        ("GET", "/api/workspace/roots", Admin, NoBody, "200", ""),
+        ("PUT", "/api/workspace/roots", Admin, Json("*"), "200", ""),
+    }
+
+    // context
+    GetContext {
+        ("GET", "/api/context", Viewer),
+    }
+
+    // otlp
+    PostOtlpExport {
+        ("POST", "/api/otlp/export", Admin),
+    }
+
+    // readiness
+    GetReadiness {
+        ("GET", "/api/readiness", Viewer),
+    }
+
+    // skills
+    GetSkills {
+        ("GET", "/api/skills", Viewer),
+    }
+
+    // maintenance
+    PostMaintenancePrune {
+        ("POST", "/api/maintenance/prune", Admin),
+    }
+
+    // sections
+    DeleteSectionsSectionId {
+        ("DELETE", "/api/sections/{section_id}", Admin),
+    }
+
+    // tick
+    PostTick {
+        ("POST", "/api/tick", Operator, Json("DispatchTick"), "200", ""),
+    }
+
+    // board
+    GetBoard {
+        ("GET", "/api/board", Viewer ; query ["project"]),
+    }
+
+    // checks
+    GetChecksCard {
+        ("GET", "/api/checks/{card}", Viewer),
+    }
+
+    // stats
+    GetStats {
+        ("GET", "/api/stats", Viewer, NoBody, "200", "StatsReport"; query ["range", "from", "to", "bucket", "project", "provider", "model", "kind", "phase"]),
+    }
+
+    // transfers
+    GetTransfersStats {
+        ("GET", "/api/transfers/stats", Viewer),
+    }
+
+    // effects
+    GetEffectsKey {
+        ("GET", "/api/effects/{key}", Viewer),
+    }
+}
