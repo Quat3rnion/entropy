@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 240" width="360" height="240" role="img" aria-label="A paper plane lifts out of an inbox">
+  <defs>
+    <linearGradient id="tray" x2=".8" y2=".2">
+      <stop stop-color="#b798ff"/>
+      <stop offset="1" stop-color="#8054e5"/>
+    </linearGradient>
+  </defs>
+  <path fill="#9266ec" opacity=".16" d="m49 163 122-61 123 61-123 61Z"/>
+  <path fill="none" stroke="#a889f9" stroke-opacity=".6" stroke-dasharray="4 6" d="m26 163 145 72 145-72-145-72Z"/>
+  <path fill="#38275f" d="m65 124 106-53 106 53-106 53Z"/>
+  <path fill="#684abe" d="m65 124 106-53v40l-66 33Z"/>
+  <path fill="#513791" d="m171 71 106 53-40 20-66-33Z"/>
+  <path fill="none" stroke="#d7c2ff" stroke-width="5" stroke-linejoin="round" d="m65 124 106-53 106 53"/>
+  <path d="M137 146C26 130 45 37 103 47S101 122 84 86C66 48 158 45 198 72" fill="none" stroke="#ab86ff" stroke-width="3" stroke-dasharray="4 8" stroke-linecap="round"/>
+  <path fill="url(#tray)" d="m63 122 108 54v37L63 159Z"/>
+  <path fill="#5f3ab3" d="m171 176 34-17 7 9 28-14 7-16 32-16v37l-108 54Z"/>
+  <path fill="none" stroke="#d4beff" stroke-width="5" stroke-linejoin="round" d="m63 124 108 54 34-17 7 9 28-14 7-16 32-16"/>
+  <path fill="#3a2569" d="m81 146 26 13v6l-26-13Z"/>
+  <path fill="#85fae0" d="m258 151 10-5v6l-10 5Z"/>
+  <g stroke-linejoin="round">
+    <path fill="#8c61e3" d="m139 55 148-36-91 86-8-35Z"/>
+    <path fill="#e7dfff" d="m139 55 148-36-99 51Z"/>
+    <path fill="#553996" d="m196 105 13-27 78-59Z"/>
+    <path fill="#77ebd7" d="m202 75 85-56-26 83Z"/>
+  </g>
+  <path fill="#a781f6" d="m307 77 2 8 8 2-8 2-2 8-2-8-8-2 8-2ZM49 92l2 6 6 2-6 2-2 6-2-6-6-2 6-2Zm74-68 9-5 9 5-9 5Z"/>
+</svg>
