@@ -1143,6 +1143,17 @@ fn generate(f: &Fixture, id: &str, revision: &str) -> (u16, Value) {
     )
 }
 
+/// Every card in the fixture project, to check a refused draft leaks none.
+fn all_cards(f: &Fixture) -> Vec<Value> {
+    let (status, cards) = f.call(
+        "GET",
+        &format!("/api/projects/{}/cards", f.project),
+        Value::Null,
+    );
+    assert_eq!(status, 200);
+    cards.as_array().unwrap().clone()
+}
+
 /// The cards in the fixture project whose ids the plan generation proposes.
 fn generated_cards(f: &Fixture, id: &str) -> Vec<Value> {
     let (status, cards) = f.call(
@@ -1316,6 +1327,36 @@ fn generation_writes_exactly_the_previewed_card_tree() {
     let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
     assert_eq!(status, 200);
     assert_eq!(fetched["generation"]["cards"], json!(previewed));
+}
+
+#[test]
+fn a_draft_on_an_ineligible_plan_leaves_no_backing_card() {
+    let f = Fixture::new("ineligible-draft");
+    let steps = json!([
+        {"id": "step-1", "title": "Close the deck",
+         "description": "Close the deck to winter traffic.", "deps": []}
+    ]);
+    // Draft and approve: the plan is now approved, which is not a draftable
+    // state. A draft request must be refused before any backing card exists.
+    let (id, _) = draft_and_approve(&f, &steps);
+    let all_before = all_cards(&f);
+
+    for _ in 0..3 {
+        let (status, body) = f.call(
+            "POST",
+            &format!("/api/plans/{id}/draft"),
+            json!({"swarm_size": 1}),
+        );
+        assert_eq!(status, 409, "the draft must be refused: {body}");
+    }
+
+    // No retry leaked a "Draft plan:" backing card into the project.
+    let all_after = all_cards(&f);
+    assert_eq!(
+        all_after.len(),
+        all_before.len(),
+        "a refused draft must not create a backing card: {all_after:?}"
+    );
 }
 
 #[test]

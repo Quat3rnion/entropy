@@ -860,6 +860,19 @@ pub(crate) fn draft(
         Vec::new()
     };
 
+    // Reject an undraftable plan state before any setup. begin_plan_draft
+    // enforces this in its transaction too, but checking here first means an
+    // ineligible draft (for example on an already-approved plan) never leaves
+    // an orphan backing card behind on each rejected retry.
+    if !matches!(
+        plan.state,
+        PlanState::Drafting | PlanState::RevisionRequested | PlanState::Rejected
+    ) {
+        return Err(DraftError::Conflict(
+            "This plan is not waiting for a draft.".into(),
+        ));
+    }
+
     // One backing card per launch: every role session links to it, so the
     // slice-1 card-spending ceiling covers the whole swarm. Setup runs
     // before the intent is committed: a transient failure here returns the
