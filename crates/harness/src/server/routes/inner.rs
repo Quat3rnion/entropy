@@ -360,26 +360,6 @@ operations! {
         ("POST", "/api/boards/{slug}/tenant", Operator),
     }
 
-    // schedules
-    GetSchedules {
-        ("GET", "/api/schedules", Viewer),
-    }
-    PostSchedules {
-        ("POST", "/api/schedules", Admin),
-    }
-    PostSchedulesRunDue {
-        ("POST", "/api/schedules/run-due", Admin),
-    }
-    PostSchedulesIdRun {
-        ("POST", "/api/schedules/{id}/run", Admin),
-    }
-    PostSchedulesIdEnable {
-        ("POST", "/api/schedules/{id}/enable", Admin),
-    }
-    DeleteSchedulesId {
-        ("DELETE", "/api/schedules/{id}", Admin),
-    }
-
     // context
     GetContext {
         ("GET", "/api/context", Viewer),

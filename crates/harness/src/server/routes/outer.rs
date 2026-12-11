@@ -667,6 +667,29 @@ group! {
 }
 
 group! {
+    Schedules, |api, call, op| api.handle_schedules(op, call),
+    // schedules
+    GetSchedules {
+        ("GET", "/api/schedules", Viewer),
+    }
+    PostSchedules {
+        ("POST", "/api/schedules", Admin),
+    }
+    PostSchedulesRunDue {
+        ("POST", "/api/schedules/run-due", Admin),
+    }
+    PostSchedulesIdRun {
+        ("POST", "/api/schedules/{id}/run", Admin),
+    }
+    PostSchedulesIdEnable {
+        ("POST", "/api/schedules/{id}/enable", Admin),
+    }
+    DeleteSchedulesId {
+        ("DELETE", "/api/schedules/{id}", Admin),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),
