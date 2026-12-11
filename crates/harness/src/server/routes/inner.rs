@@ -509,28 +509,6 @@ operations! {
         ("DELETE", "/api/model-routes/{key}", Admin),
     }
 
-    // chat
-    GetChatAttachments {
-        ("GET", "/api/chat/attachments", Viewer),
-    }
-    PostChatAttachments {
-        ("POST", "/api/chat/attachments", Operator),
-    }
-    DeleteChatAttachmentsId {
-        ("DELETE", "/api/chat/attachments/{id}", Operator),
-    }
-    PostChat {
-        ("POST", "/api/chat", Operator, Json("ChatRequest"), "200", "ChatResponse"),
-    }
-    PostChatEditorId {
-        ("POST", "/api/chat/editor/{id}", Operator, Json("EditorResult"), "200", "EditorAccepted"),
-    }
-
-    // attachments
-    GetAttachmentsId {
-        ("GET", "/api/attachments/{id}", Viewer),
-    }
-
     // concurrency
     GetConcurrency {
         ("GET", "/api/concurrency", Viewer),

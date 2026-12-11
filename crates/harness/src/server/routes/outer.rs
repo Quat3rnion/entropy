@@ -690,6 +690,31 @@ group! {
 }
 
 group! {
+    Chat, |api, call, op| api.handle_chat(op, call),
+    // chat
+    GetChatAttachments {
+        ("GET", "/api/chat/attachments", Viewer),
+    }
+    PostChatAttachments {
+        ("POST", "/api/chat/attachments", Operator),
+    }
+    DeleteChatAttachmentsId {
+        ("DELETE", "/api/chat/attachments/{id}", Operator),
+    }
+    PostChat {
+        ("POST", "/api/chat", Operator, Json("ChatRequest"), "200", "ChatResponse"),
+    }
+    PostChatEditorId {
+        ("POST", "/api/chat/editor/{id}", Operator, Json("EditorResult"), "200", "EditorAccepted"),
+    }
+
+    // attachments
+    GetAttachmentsId {
+        ("GET", "/api/attachments/{id}", Viewer),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),
