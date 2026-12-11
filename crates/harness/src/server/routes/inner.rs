@@ -533,38 +533,11 @@ operations! {
     }
 
     // agents
-    GetAgentsDefinitionsGlobal {
-        ("GET", "/api/agents/definitions/global", Viewer),
-    }
     PatchAgentsDefinitions {
         ("PATCH", "/api/agents/definitions", Admin, Json("AgentDefinition"), "200", "AgentDefinition"; signed_in; max_body_bytes [MAX_DEFINITION_BYTES]),
     }
-    PostAgentsDefinitionsGlobal {
-        ("POST", "/api/agents/definitions/global", Admin),
-    }
     PostAgentsDefinitionsGlobalCreate {
         ("POST", "/api/agents/definitions/global/create", Operator, Json("AgentDefinition"), "201", "AgentDefinition"; signed_in; max_body_bytes [MAX_DEFINITION_BYTES]),
-    }
-    DeleteAgentsName {
-        ("DELETE", "/api/agents/{name}", Admin),
-    }
-    GetAgents {
-        ("GET", "/api/agents", Viewer),
-    }
-    PatchAgentsPhaseModels {
-        ("PATCH", "/api/agents/phase-models", Operator),
-    }
-    PostAgents {
-        ("POST", "/api/agents", Admin),
-    }
-    GetAgentsGlobal {
-        ("GET", "/api/agents/global", Viewer, NoBody, "200", "OrchestratorDefinition"),
-    }
-    PutAgentsGlobal {
-        ("PUT", "/api/agents/global", Admin),
-    }
-    PostAgentsGlobalReset {
-        ("POST", "/api/agents/global/reset", Admin, NoBody, "200", "OrchestratorDefinition"),
     }
 
     // extensions

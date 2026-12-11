@@ -755,6 +755,38 @@ group! {
 }
 
 group! {
+    Agents, |api, call, op| api.handle_agents(op, call),
+    // agents
+    GetAgentsDefinitionsGlobal {
+        ("GET", "/api/agents/definitions/global", Viewer),
+    }
+    PostAgentsDefinitionsGlobal {
+        ("POST", "/api/agents/definitions/global", Admin),
+    }
+    DeleteAgentsName {
+        ("DELETE", "/api/agents/{name}", Admin),
+    }
+    GetAgents {
+        ("GET", "/api/agents", Viewer),
+    }
+    PatchAgentsPhaseModels {
+        ("PATCH", "/api/agents/phase-models", Operator),
+    }
+    PostAgents {
+        ("POST", "/api/agents", Admin),
+    }
+    GetAgentsGlobal {
+        ("GET", "/api/agents/global", Viewer, NoBody, "200", "OrchestratorDefinition"),
+    }
+    PutAgentsGlobal {
+        ("PUT", "/api/agents/global", Admin),
+    }
+    PostAgentsGlobalReset {
+        ("POST", "/api/agents/global/reset", Admin, NoBody, "200", "OrchestratorDefinition"),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),
