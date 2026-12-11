@@ -346,3 +346,12 @@ the echo confirmation before success, the keyboard path, the override note, the 
 state, a rejected save, and unsaved edits surviving a board poll. The `WRITE` test uses the real scratch controller: it
 switches a project from required/none to off/host through the UI, reads the settings back to prove persistence, and checks
 the read-only row on the Projects page shows the same posture.
+
+## Pairing code (t_d49d563f)
+
+`suites/pairing.cjs` covers the Control Center → Connect a phone section. The section reads nothing from the controller, so
+the tests need no mocks: they check the section renders with the scan code and the address text (which must be exactly the
+page origin, so no token or cookie can ride along), the Copy button puts the address on the clipboard, and the loopback and
+plain-HTTP notes match the origin the browser uses (both show on the scratch controller, which is http on 127.0.0.1). One
+test decodes the rendered code with `zbarimg` and compares it with the expected `entropy-controller:` payload; it skips when
+zbarimg is not installed.

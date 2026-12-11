@@ -5,6 +5,7 @@
   import {onMount, tick} from 'svelte';
   import UpdatesPanel from './UpdatesPanel.svelte';
   import AccessPanel from './AccessPanel.svelte';
+  import PairingPanel from './PairingPanel.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import SchedulesPanel from './SchedulesPanel.svelte';
   import ProfilesPanel from './ProfilesPanel.svelte';
@@ -42,7 +43,7 @@
   import {fireworkAudio} from '../lib/fireworkAudio.js';
   // Every group says whose setting it is.
   const GROUPS = [
-    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['updates', 'Updates'], ['security', 'Security'], ['auth', 'Access'], ['notifications', 'Notifications'], ['messaging', 'Messaging'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['resources', 'Resource guard'], ['lsp', 'Language servers'], ['plugins', 'Plugins']]],
+    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['updates', 'Updates'], ['security', 'Security'], ['pairing', 'Connect a phone'], ['auth', 'Access'], ['notifications', 'Notifications'], ['messaging', 'Messaging'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['resources', 'Resource guard'], ['lsp', 'Language servers'], ['plugins', 'Plugins']]],
     ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Agents are global, and a project can override one by name.', [['providers', 'Providers'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
     ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Project workflow'], ['forge-activity', 'Forge activity'], ['environments', 'Environments'], ['spending', 'Spending limits'], ['profiles', 'Profiles'], ['schedules', 'Schedules']]],
     ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
@@ -146,6 +147,9 @@
 
     {:else if ui.cc === 'auth'}
       <AccessPanel />
+
+    {:else if ui.cc === 'pairing'}
+      <PairingPanel />
 
     {:else if ui.cc === 'schedules'}
       <SchedulesPanel />

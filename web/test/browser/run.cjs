@@ -47,6 +47,7 @@ names.push('sandbox-mode');
 names.push('mcp-secrets');
 names.push('plan-review');
 names.push('pillnav');
+names.push('pairing');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 const unknown = requested.filter(n => !names.includes(n));
 if (unknown.length) { console.error(`unknown browser suites: ${unknown.join(', ')}`); process.exit(2); }
