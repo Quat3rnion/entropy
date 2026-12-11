@@ -30,18 +30,6 @@ operations! {
         ("POST", "/api/resources/tickets/{ticket}/cancel", Admin, NoBody, "200", "ResourceGuardStatus"; signed_in),
     }
 
-    // commands
-    GetCommandsCatalog {
-        ("GET", "/api/commands/catalog", Viewer),
-    }
-    GetCommands {
-        ("GET", "/api/commands", Viewer),
-        ("GET", "/api/commands/{id}", Viewer),
-    }
-    PostCommandsParse {
-        ("POST", "/api/commands/parse", Operator),
-    }
-
     // projects
     GetProjectsProjectRunbooks {
         ("GET", "/api/projects/{project}/runbooks", Viewer),
@@ -269,18 +257,6 @@ operations! {
         ("POST", "/api/export/trajectories", Operator, Json("TrajectoryFilters"), "200", "#ndjson"),
     }
 
-    // checkpoints
-    GetCheckpointsStats {
-        ("GET", "/api/checkpoints/stats", Operator),
-    }
-    GetCheckpoints {
-        ("GET", "/api/checkpoints", Operator),
-    }
-    GetCheckpointsIdDiff {
-        ("GET", "/api/checkpoints/{id}/diff", Operator),
-        ("POST", "/api/checkpoints/{id}/restore", Operator),
-    }
-
     // sessions
     SessionsSessionDraft {
         ("GET", "/api/sessions/{session}/draft", Viewer, NoBody, "200", "ChatDraft" ; query ["project"]),
@@ -358,31 +334,6 @@ operations! {
         ("GET", "/api/readiness", Viewer),
     }
 
-    // permissions
-    GetPermissionsAgentSaved {
-        ("GET", "/api/permissions/{agent}/saved", Viewer),
-    }
-    GetPermissionsPending {
-        ("GET", "/api/permissions/pending", Viewer),
-    }
-    GetPermissionsAgent {
-        ("GET", "/api/permissions/{agent}", Viewer),
-    }
-    PutPermissionsAgent {
-        ("PUT", "/api/permissions/approvals", Admin),
-        ("PUT", "/api/permissions/{agent}", Admin),
-    }
-    PostPermissionsAgentRequest {
-        ("POST", "/api/permissions/approvals/request", Operator),
-        ("POST", "/api/permissions/{agent}/request", Admin),
-    }
-    PostPermissionsApprovalsIdApprove {
-        ("POST", "/api/permissions/approvals/{id}/approve", Operator, Json("Approve"), "200", "ApprovalDecision"),
-    }
-    PostPermissionsApprovalsIdDeny {
-        ("POST", "/api/permissions/approvals/{id}/deny", Operator, NoBody, "200", "ApprovalDecision"),
-    }
-
     // skills
     GetSkills {
         ("GET", "/api/skills", Viewer),
@@ -408,17 +359,6 @@ operations! {
     }
     PutConcurrencyId {
         ("PUT", "/api/concurrency/{id}", Admin),
-    }
-
-    // queue
-    GetQueue {
-        ("GET", "/api/queue", Viewer),
-    }
-    PostQueueDrain {
-        ("POST", "/api/queue/drain", Operator),
-    }
-    DeleteQueueId {
-        ("DELETE", "/api/queue/{id}", Operator),
     }
 
     // maintenance
@@ -455,23 +395,6 @@ operations! {
         ("DELETE", "/api/sections/{section_id}", Admin),
     }
 
-    // fs
-    GetFsRoots {
-        ("GET", "/api/fs/roots", Viewer),
-    }
-    GetFsBrowse {
-        ("GET", "/api/fs/browse", Viewer),
-    }
-    GetFsEnrollment {
-        ("GET", "/api/fs/enrollment", Operator, NoBody, "200", "FolderEnrollment" ; query ["path"]),
-    }
-    GetFsProject {
-        ("GET", "/api/fs/project", Viewer),
-    }
-    GetFsRead {
-        ("GET", "/api/fs/read", Viewer),
-    }
-
     // tick
     PostTick {
         ("POST", "/api/tick", Operator, Json("DispatchTick"), "200", ""),
@@ -492,17 +415,6 @@ operations! {
         ("GET", "/api/stats", Viewer, NoBody, "200", "StatsReport"; query ["range", "from", "to", "bucket", "project", "provider", "model", "kind", "phase"]),
     }
 
-    // messages
-    PostMessagesBroadcast {
-        ("POST", "/api/messages/broadcast", Operator),
-    }
-    GetMessages {
-        ("GET", "/api/messages", Viewer),
-    }
-    GetMessagesThreads {
-        ("GET", "/api/messages/threads", Viewer),
-    }
-
     // transfers
     GetTransfersStats {
         ("GET", "/api/transfers/stats", Viewer),
@@ -511,19 +423,6 @@ operations! {
     // effects
     GetEffectsKey {
         ("GET", "/api/effects/{key}", Viewer),
-    }
-
-    // interactions
-    GetInteractions {
-        ("GET", "/api/interactions", Viewer, NoBody, "200", "Interaction[]" ; query ["project", "card", "session", "state"]),
-    }
-    GetInteractionsId {
-        ("GET", "/api/interactions/{id}", Viewer, NoBody, "200", "Interaction"),
-    }
-    PostInteractionsIdAnswer {
-        ("POST", "/api/interactions/{id}/answer", Operator, Json("InteractionAnswer"), "200", "Interaction"),
-        ("POST", "/api/interactions/{id}/decline", Operator, NoBody, "200", "Interaction"),
-        ("POST", "/api/interactions/{id}/secret", Operator),
     }
 
     // notifications

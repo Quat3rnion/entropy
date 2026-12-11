@@ -14,23 +14,30 @@ use tiny_http::{Header, Method, Response, StatusCode};
 mod agents;
 mod boards;
 mod chat;
+mod checkpoints;
+mod commands;
 mod connected_forge;
 mod event_memory;
 mod extensions;
 mod forge;
+mod fs;
 mod git;
 mod hosts;
+mod interactions;
 mod knowledge;
 mod mcp;
 mod memory;
+mod messages;
 mod messaging_gateway;
 mod openapi;
 mod panel;
+mod permissions;
 mod plans;
 mod plugins;
 mod pricing;
 mod profiles;
 mod providers;
+mod queue;
 mod recipes;
 mod registry;
 mod routes;
@@ -135,7 +142,7 @@ impl Api {
             parts,
             path,
             body,
-            token,
+            ..
         } = *call;
         match operation {
             GetResources | PutResourceSettings | PutResourceCapacity | DeleteResource
@@ -202,45 +209,6 @@ impl Api {
                 },
                 Err(_) => bad("Invalid trajectory export filters."),
             },
-            GetCheckpointsStats => match self.controller.checkpoints.stats() {
-                Ok(stats) => ok(json!(stats)),
-                Err(err) => bad(&err),
-            },
-            GetCheckpoints => {
-                let session = query_param(path, "session");
-                let card = query_param(path, "card");
-                match self
-                    .controller
-                    .checkpoints
-                    .list(session.as_deref(), card.as_deref())
-                {
-                    Ok(rows) => ok(json!(rows)),
-                    Err(err) => bad(&err),
-                }
-            }
-            GetCheckpointsIdDiff => {
-                let verb = method;
-                let id = &parts[2];
-                let checkpoint = match self.controller.checkpoints.get(id) {
-                    Ok(Some(checkpoint)) => checkpoint,
-                    Ok(None) => {
-                        return (404, json!({"error": "Checkpoint not found."}).to_string())
-                    }
-                    Err(err) => return bad(&err),
-                };
-                let force = if verb == "POST" {
-                    match checkpoint_force(body) {
-                        Ok(force) => Some(force),
-                        Err(err) => return bad(&err),
-                    }
-                } else {
-                    None
-                };
-                match self.controller.checkpoint_action(&checkpoint, force) {
-                    Ok(value) => ok(value),
-                    Err(err) => bad(&err),
-                }
-            }
             GetSandbox => ok(json!(crate::sandbox::runtime_for(self.controller.platform))),
             GetWorkspaceRoots => {
                 if method == "PUT" {
@@ -752,13 +720,6 @@ impl Api {
                 }
             }
             GetReadiness => ok(self.controller.readiness()),
-            GetPermissionsAgentSaved => {
-                let agent = &parts[2];
-                match self.controller.permissions.saved(agent) {
-                    Ok(saved) => ok(json!({"agent": agent, "saved": saved})),
-                    Err(err) => bad(&err),
-                }
-            }
             GetSkills => match self
                 .controller
                 .extensions
@@ -830,39 +791,6 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            GetQueue => match self.controller.queue.depths() {
-                Ok(rows) => {
-                    let items: Vec<Value> = rows
-                        .into_iter()
-                        .map(|(provider_id, depth)| {
-                            // Items in drain order, so the operator can
-                            // cancel one with DELETE /api/queue/:id.
-                            let items: Vec<Value> = self
-                                .controller
-                                .queue
-                                .items(&provider_id)
-                                .unwrap_or_default()
-                                .iter()
-                                .map(crate::provider_queue::item_view)
-                                .collect();
-                            json!({"provider_id": provider_id, "depth": depth, "items": items})
-                        })
-                        .collect();
-                    ok(json!(items))
-                }
-                Err(err) => bad(&err.to_string()),
-            },
-            PostQueueDrain => match self.controller.drain_provider_queues() {
-                Ok(report) => ok(report),
-                Err(err) => bad(&err),
-            },
-            DeleteQueueId => {
-                let id = &parts[2];
-                match self.controller.cancel_queue_item(id) {
-                    Ok(removed) => ok(json!({"id": id, "removed": removed})),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
             PostMaintenancePrune => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let days = payload["keep_days"].as_u64().unwrap_or(30).clamp(1, 3650);
@@ -886,38 +814,6 @@ impl Api {
                 };
                 match self.controller.lsp.set_override(&value) {
                     Ok(()) => ok(json!(value)),
-                    Err(err) => bad(&err),
-                }
-            }
-            GetPermissionsPending => {
-                let show_previews = match self.approval_principal_role(token) {
-                    Ok(role) => role.is_some_and(|r| r >= crate::auth::Role::Operator),
-                    Err(refusal) => return refusal,
-                };
-                let agent = query_param(path, "agent");
-                match self.controller.permissions.pending(agent.as_deref()) {
-                    Ok(mut requests) => {
-                        requests.retain(|request| {
-                            // Creation is still reviewed only in the live Chat turn.
-                            request.tool != crate::chat_agent_create::NAME
-                                && (show_previews
-                                    || (request.proposal.is_none()
-                                        && !crate::tool_permissions::requires_approval_preview(
-                                            &request.tool,
-                                        )))
-                        });
-                        ok(json!(requests))
-                    }
-                    Err(err) => bad(&err),
-                }
-            }
-            GetPermissionsAgent => {
-                let agent = &parts[2];
-                match self.controller.permissions.get(agent) {
-                    Ok(mut set) => {
-                        set.order = Some(set.order());
-                        ok(json!(set))
-                    }
                     Err(err) => bad(&err),
                 }
             }
@@ -958,79 +854,6 @@ impl Api {
                     Err(err) => return bad(&err.to_string()),
                 }
                 ok(json!(tools))
-            }
-            PutPermissionsAgent => {
-                let agent = &parts[2];
-                let mut set: crate::tool_permissions::PermissionSet =
-                    match serde_json::from_str(body) {
-                        Ok(set) => set,
-                        Err(err) => return bad(&err.to_string()),
-                    };
-                set.order = Some(set.order());
-                match self.controller.permissions.set(agent, &set) {
-                    Ok(()) => ok(json!(set)),
-                    Err(err) => bad(&err),
-                }
-            }
-            PostPermissionsAgentRequest => {
-                let agent = &parts[2];
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                match self.controller.permissions.request(
-                    agent,
-                    payload["tool"].as_str().unwrap_or(""),
-                    payload["arguments_hash"].as_str().unwrap_or(""),
-                ) {
-                    Ok(request) => (201, serde_json::to_string(&request).unwrap_or_default()),
-                    Err(err) => bad(&err),
-                }
-            }
-            PostPermissionsApprovalsIdApprove => {
-                let id = &parts[3];
-                let role = match self.authorize_approval_decision(id, token, true) {
-                    Ok(role) => role,
-                    Err(refusal) => return refusal,
-                };
-                #[derive(serde::Deserialize, Default)]
-                struct ApprovalInput {
-                    #[serde(default)]
-                    remember: crate::tool_permissions::Remember,
-                    reviewed_hash: Option<String>,
-                }
-                let input: ApprovalInput = if body.trim().is_empty() {
-                    ApprovalInput::default()
-                } else {
-                    match serde_json::from_str(body) {
-                        Ok(input) => input,
-                        Err(err) => return bad(&err.to_string()),
-                    }
-                };
-                match self.controller.permissions.resolve_external(
-                    id,
-                    true,
-                    input.remember,
-                    role,
-                    input.reviewed_hash.as_deref(),
-                ) {
-                    Ok(request) => ok(json!(request)),
-                    Err(err) => bad(&err),
-                }
-            }
-            PostPermissionsApprovalsIdDeny => {
-                let id = &parts[3];
-                let role = match self.authorize_approval_decision(id, token, false) {
-                    Ok(role) => role,
-                    Err(refusal) => return refusal,
-                };
-                match self.controller.permissions.resolve_external(
-                    id,
-                    false,
-                    crate::tool_permissions::Remember::Once,
-                    role,
-                    None,
-                ) {
-                    Ok(request) => ok(json!(request)),
-                    Err(err) => bad(&err),
-                }
             }
             PatchAgentsDefinitions | PatchProjectsProjectAgents => {
                 use crate::agents::{AgentDefinition, AgentScope};
@@ -1148,76 +971,6 @@ impl Api {
                         }
                         ok(self.card_payload(&card))
                     }
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            GetFsRoots => ok(json!(self.controller.explorer.roots())),
-            GetFsBrowse => {
-                let path = query_param_text(path, "path").unwrap_or_default();
-                match self.controller.explorer.browse(&path) {
-                    Ok(entries) => ok(json!(entries)),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            GetFsEnrollment => {
-                let path = query_param_text(path, "path").unwrap_or_default();
-                match self.controller.folder_enrollment(&path) {
-                    Ok(enrollment) => ok(json!(enrollment)),
-                    Err(err) => bad(&err),
-                }
-            }
-            GetFsProject => {
-                let project_id = query_param(path, "project").unwrap_or_default();
-                let rel = query_param_text(path, "path").unwrap_or_default();
-                if self.controller.on_phone()
-                    && !rel.is_empty()
-                    && !crate::policy::canonical_path(&rel)
-                {
-                    return bad("Expected a path in the phone workspace.");
-                }
-                let root = self
-                    .controller
-                    .board
-                    .project(&project_id)
-                    .map_err(|err| err.to_string())
-                    .and_then(|project| self.controller.workspace_root(&project));
-                match root {
-                    Ok(Some(directory)) => {
-                        match self.controller.explorer.list_project(&directory, &rel) {
-                            Ok(entries) => ok(json!(entries)),
-                            Err(err) => bad(&err.to_string()),
-                        }
-                    }
-                    Ok(None) => bad("project has no enrolled directory"),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            GetFsRead => {
-                let project_id = query_param(path, "project").unwrap_or_default();
-                let rel = query_param_text(path, "path").unwrap_or_default();
-                if self.controller.on_phone() && !crate::policy::canonical_path(&rel) {
-                    return bad("Expected a path in the phone workspace.");
-                }
-                let root = self
-                    .controller
-                    .board
-                    .project(&project_id)
-                    .map_err(|err| err.to_string())
-                    .and_then(|project| self.controller.workspace_root(&project));
-                match root {
-                    Ok(Some(directory)) => {
-                        match self
-                            .controller
-                            .explorer
-                            .read_project(&directory, &rel, 65_536)
-                        {
-                            Ok((text, truncated)) => {
-                                ok(json!({"path": rel, "text": text, "truncated": truncated}))
-                            }
-                            Err(err) => bad(&err.to_string()),
-                        }
-                    }
-                    Ok(None) => bad("project has no enrolled directory"),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -1737,36 +1490,10 @@ impl Api {
                     Err(_) => (500, json!({"error":"chat draft unavailable"}).to_string()),
                 }
             }
-            PostMessagesBroadcast => {
-                let payload: Value = match serde_json::from_str(body) {
-                    Ok(value) => value,
-                    Err(err) => return bad(&err.to_string()),
-                };
-                let sender = payload["sender"].as_str().unwrap_or("operator");
-                let channel = payload["channel"].as_str().unwrap_or("broadcast");
-                let message = payload["body"].as_str().unwrap_or("");
-                let project = payload["project"].as_str().unwrap_or("");
-                let recipients: Vec<&str> = payload["recipients"]
-                    .as_array()
-                    .map(|values| values.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                match self.controller.messaging.broadcast(
-                    sender,
-                    project,
-                    channel,
-                    message,
-                    &recipients,
-                ) {
-                    Ok(receipts) => ok(json!(receipts)),
-                    Err(err) => bad(&err),
-                }
-            }
             GetTransfersStats => match self.controller.messaging.transfer_stats() {
                 Ok(stats) => ok(json!(stats)),
                 Err(err) => bad(&err),
             },
-            GetMessages => self.list_messages(path, false),
-            GetMessagesThreads => self.list_messages(path, true),
             GetEffectsKey => {
                 let key = &parts[2];
                 match self.controller.effects.get(key) {
@@ -2045,70 +1772,6 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            GetInteractions => {
-                use crate::interactions::{Filter, State};
-                let state = match query_param(path, "state").as_deref() {
-                    None | Some("pending") => Some(State::Pending),
-                    Some("all") => None,
-                    _ => return bad("state must be pending or all"),
-                };
-                match self.controller.interactions.list(Filter {
-                    project: query_param_text(path, "project").as_deref(),
-                    card: query_param_text(path, "card").as_deref(),
-                    session: query_param_text(path, "session").as_deref(),
-                    state,
-                }) {
-                    Ok(items) => ok(json!(items)),
-                    Err(error) => bad(&error),
-                }
-            }
-            GetInteractionsId => {
-                let id = &parts[2];
-                match self.controller.interactions.get(id) {
-                    Ok(Some(item)) => ok(json!(item)),
-                    Ok(None) => not_found("interaction not found"),
-                    Err(error) => bad(&error),
-                }
-            }
-            PostInteractionsIdAnswer => {
-                let id = &parts[2];
-                let action = &parts[3];
-                let store = &self.controller.interactions;
-                let result = match *action {
-                    "decline" => store.decline(id),
-                    "answer" => {
-                        let payload: Value = parse_json(body);
-                        let Some(answer) = payload.get("answer") else {
-                            return bad("answer is required");
-                        };
-                        let summary = match payload.get("summary") {
-                            None | Some(Value::Null) => None,
-                            Some(Value::String(summary)) => Some(summary.as_str()),
-                            _ => return bad("summary must be text"),
-                        };
-                        store.answer(id, answer.clone(), summary)
-                    }
-                    "secret" => {
-                        let payload = parse_json(body);
-                        let Some(value) = payload["value"].as_str() else {
-                            return bad("secret value is required");
-                        };
-                        store.secret(id, value, &self.controller.secrets)
-                    }
-                    _ => unreachable!(),
-                };
-                match result {
-                    Ok(item) => match self.controller.resume_interaction(&item) {
-                        Ok(()) => ok(json!(item)),
-                        Err(error) => bad(&error),
-                    },
-                    Err(error) if error == "interaction not found" => not_found(&error),
-                    Err(error) if error == "interaction is not pending" => {
-                        (409, json!({"error": error}).to_string())
-                    }
-                    Err(error) => bad(&error),
-                }
-            }
             GetNotifications => {
                 let unread_only = query_param(path, "unread")
                     .map(|value| value == "1" || value == "true")
@@ -2129,46 +1792,6 @@ impl Api {
                 let card_id = &parts[2];
                 let action = &parts[3];
                 self.card_action(card_id, action)
-            }
-            GetCommandsCatalog => {
-                if query_param(path, "project").is_some() {
-                    return self.dispatch_json(Inner::GetCommands, call);
-                }
-                ok(json!(crate::slash_commands::catalog()))
-            }
-            GetCommands => {
-                let project = query_param_text(path, "project");
-                match crate::custom_commands::list(&self.controller, project.as_deref()) {
-                    Ok(commands) if parts.len() == 2 => ok(json!(commands)),
-                    Ok(commands) => {
-                        let name = percent_decode(parts[2]);
-                        let name = name.strip_prefix('/').unwrap_or(&name);
-                        match commands.iter().find(|entry| {
-                            entry.source != crate::custom_commands::Source::Builtin
-                                && entry.name.strip_prefix('/') == Some(name)
-                        }) {
-                            Some(command) => match command.body() {
-                                Ok(body) => ok(json!({"name": command.name, "body": body})),
-                                Err(err) => bad(&err),
-                            },
-                            None => not_found(name),
-                        }
-                    }
-                    Err(err) => bad(&err),
-                }
-            }
-            PostCommandsParse => {
-                let payload: Value = match serde_json::from_str(body) {
-                    Ok(value) => value,
-                    Err(err) => return bad(&err.to_string()),
-                };
-                let input = payload["input"].as_str().unwrap_or("");
-                let command = match crate::slash_commands::parse(input) {
-                    Ok(command) => command,
-                    Err(err) => return bad(&err),
-                };
-                let outcome = crate::slash_commands::evaluate(command, payload["goal"].as_str());
-                ok(json!(outcome))
             }
         }
     }

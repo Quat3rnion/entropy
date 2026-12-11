@@ -912,6 +912,128 @@ group! {
 }
 
 group! {
+    Permissions, |api, call, op| api.handle_permissions(op, call),
+    // permissions
+    GetPermissionsAgentSaved {
+        ("GET", "/api/permissions/{agent}/saved", Viewer),
+    }
+    GetPermissionsPending {
+        ("GET", "/api/permissions/pending", Viewer),
+    }
+    GetPermissionsAgent {
+        ("GET", "/api/permissions/{agent}", Viewer),
+    }
+    PutPermissionsAgent {
+        ("PUT", "/api/permissions/approvals", Admin),
+        ("PUT", "/api/permissions/{agent}", Admin),
+    }
+    PostPermissionsAgentRequest {
+        ("POST", "/api/permissions/approvals/request", Operator),
+        ("POST", "/api/permissions/{agent}/request", Admin),
+    }
+    PostPermissionsApprovalsIdApprove {
+        ("POST", "/api/permissions/approvals/{id}/approve", Operator, Json("Approve"), "200", "ApprovalDecision"),
+    }
+    PostPermissionsApprovalsIdDeny {
+        ("POST", "/api/permissions/approvals/{id}/deny", Operator, NoBody, "200", "ApprovalDecision"),
+    }
+}
+
+group! {
+    Fs, |api, call, op| api.handle_fs(op, call),
+    // fs
+    GetFsRoots {
+        ("GET", "/api/fs/roots", Viewer),
+    }
+    GetFsBrowse {
+        ("GET", "/api/fs/browse", Viewer),
+    }
+    GetFsEnrollment {
+        ("GET", "/api/fs/enrollment", Operator, NoBody, "200", "FolderEnrollment" ; query ["path"]),
+    }
+    GetFsProject {
+        ("GET", "/api/fs/project", Viewer),
+    }
+    GetFsRead {
+        ("GET", "/api/fs/read", Viewer),
+    }
+}
+
+group! {
+    Interactions, |api, call, op| api.handle_interactions(op, call),
+    // interactions
+    GetInteractions {
+        ("GET", "/api/interactions", Viewer, NoBody, "200", "Interaction[]" ; query ["project", "card", "session", "state"]),
+    }
+    GetInteractionsId {
+        ("GET", "/api/interactions/{id}", Viewer, NoBody, "200", "Interaction"),
+    }
+    PostInteractionsIdAnswer {
+        ("POST", "/api/interactions/{id}/answer", Operator, Json("InteractionAnswer"), "200", "Interaction"),
+        ("POST", "/api/interactions/{id}/decline", Operator, NoBody, "200", "Interaction"),
+        ("POST", "/api/interactions/{id}/secret", Operator),
+    }
+}
+
+group! {
+    Messages, |api, call, op| api.handle_messages(op, call),
+    // messages
+    PostMessagesBroadcast {
+        ("POST", "/api/messages/broadcast", Operator),
+    }
+    GetMessages {
+        ("GET", "/api/messages", Viewer),
+    }
+    GetMessagesThreads {
+        ("GET", "/api/messages/threads", Viewer),
+    }
+}
+
+group! {
+    Checkpoints, |api, call, op| api.handle_checkpoints(op, call),
+    // checkpoints
+    GetCheckpointsStats {
+        ("GET", "/api/checkpoints/stats", Operator),
+    }
+    GetCheckpoints {
+        ("GET", "/api/checkpoints", Operator),
+    }
+    GetCheckpointsIdDiff {
+        ("GET", "/api/checkpoints/{id}/diff", Operator),
+        ("POST", "/api/checkpoints/{id}/restore", Operator),
+    }
+}
+
+group! {
+    Queue, |api, call, op| api.handle_queue(op, call),
+    // queue
+    GetQueue {
+        ("GET", "/api/queue", Viewer),
+    }
+    PostQueueDrain {
+        ("POST", "/api/queue/drain", Operator),
+    }
+    DeleteQueueId {
+        ("DELETE", "/api/queue/{id}", Operator),
+    }
+}
+
+group! {
+    Commands, |api, call, op| api.handle_commands(op, call),
+    // commands
+    GetCommandsCatalog {
+        ("GET", "/api/commands/catalog", Viewer),
+    }
+    GetCommands {
+        ("GET", "/api/commands", Viewer),
+        ("GET", "/api/commands/{id}", Viewer),
+    }
+    PostCommandsParse {
+        ("POST", "/api/commands/parse", Operator),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),
