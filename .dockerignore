@@ -18,5 +18,8 @@ sdk/plugin-ts/node_modules
 !web/public/**
 !web/src/
 !web/src/**
+!branding/
+!branding/art/
+!branding/art/*.svg
 crates/desktop/bundle-input
 crates/desktop/gen/android

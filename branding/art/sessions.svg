@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 240" width="360" height="240" role="img" aria-label="Stacked terminal windows waiting for a run">
+  <ellipse cx="180" cy="165" rx="149" ry="50" fill="none" stroke="#9875ee" stroke-dasharray="4 6"/>
+  <path fill="#9563e8" opacity=".16" d="m48 169 129-65 134 65-129 62Z"/>
+  <g transform="translate(76 85) skewY(-16)">
+    <rect width="170" height="111" rx="13" fill="#7045cd" stroke="#b996fe" stroke-width="3"/>
+    <rect x="18" y="17" width="170" height="111" rx="13" fill="#a480fa" stroke="#d8c4ff" stroke-width="3"/>
+    <rect x="36" y="34" width="170" height="111" rx="13" fill="#342354" stroke="#c4a7ff" stroke-width="4"/>
+    <path stroke="#8960ce" stroke-width="2" d="M38 61h166"/>
+    <g fill="#b597fa"><circle cx="54" cy="48" r="4"/><circle cx="68" cy="48" r="4"/><circle cx="82" cy="48" r="4"/></g>
+    <path fill="none" stroke="#79efda" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" d="m65 87 18 15-18 15m34 0h26"/>
+  </g>
+  <path fill="#a27bed" d="m57 104 3 11 11 3-11 3-3 11-3-11-11-3 11-3Zm234-88 2 8 8 2-8 2-2 8-2-8-8-2 8-2Z"/>
+  <path fill="#59caba" d="m66 52 14-7 14 7-14 7Zm227 57 14-7 14 7-14 7Z"/>
+</svg>

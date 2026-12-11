@@ -1,4 +1,5 @@
 <script>
+  import StateArt from './StateArt.svelte';
   // M7.36: every project in one list. One GET /api/projects/summary for the rows; the 7-day cost is one GET /api/stats per project, loaded
   // only when its row is on screen, at most three at a time. Unknown counts stay "unknown"; the archived mark is kept in this browser only.
   import {onMount, untrack} from 'svelte';
@@ -81,8 +82,8 @@
       {#if sumAbsent}<p class="note warn" role="status" data-pj-absent>This controller has no project summary (GET /api/projects/summary answers 404). Names and folders come from the project list; every count is unknown.</p>{/if}
       {#if sumErr}<div class="note bad" role="alert" data-pj-error><p>Could not read the project summary: {sumErr}</p><button type="button" class="btn small" onclick={load}>Retry</button></div>{/if}
       {#if !loaded && !sumErr}<p class="hint" role="status">Loading projects...</p>
-      {:else if loaded && !rows.length}<div class="empty left" data-pj-empty><h3>No projects yet</h3><p>The controller has no project. Create an empty project, enroll a checkout or clone a remote below.</p></div>
-      {:else if loaded && !shown.length}<div class="empty left" data-pj-nomatch><h3>No project matches</h3><p>{show === 'archived' && !archivedCount ? 'No project is archived in this browser.' : 'Change the search or choose All.'}</p>
+      {:else if loaded && !rows.length}<div class="empty left" data-pj-empty><StateArt name="beacon" /><h3>No projects yet</h3><p>The controller has no project. Create an empty project, enroll a checkout or clone a remote below.</p></div>
+      {:else if loaded && !shown.length}<div class="empty left" data-pj-nomatch><StateArt name="search" /><h3>No project matches</h3><p>{show === 'archived' && !archivedCount ? 'No project is archived in this browser.' : 'Change the search or choose All.'}</p>
         {#if q}<button type="button" class="btn small" onclick={() => (q = '')}>Clear the search</button>{/if}</div>
       {:else if loaded}
         <ul class="plain pj-list" aria-label="Projects" bind:this={listEl}>

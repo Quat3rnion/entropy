@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 240" width="360" height="240" role="img" aria-label="A check mark floats above a closed envelope">
+  <path fill="#996bed" opacity=".17" d="m59 174 108-54 132 54-108 52Z"/>
+  <g transform="translate(82 59) skewY(13)">
+    <rect x="-7" y="8" width="196" height="117" rx="12" fill="#7649ca"/>
+    <rect width="196" height="117" rx="12" fill="#a784fa"/>
+    <path fill="#c7adff" d="M3 113 98 41l95 72q-3 4-10 4H13q-7 0-10-4Z"/>
+    <path fill="#7d54c9" d="M0 13h196l-88 68q-10 8-20 0Z"/>
+    <path fill="#e8dcff" d="M0 12Q0 0 12 0h172q12 0 12 12l-88 60q-10 7-20 0Z"/>
+  </g>
+  <circle cx="232" cy="70" r="49" fill="#493080"/>
+  <circle cx="237" cy="64" r="48" fill="#76ead6"/>
+  <path fill="none" stroke="#332452" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" d="m215 65 15 15 30-33"/>
+  <path fill="#9671e6" d="m112 21 3 11 11 3-11 3-3 11-3-11-11-3 11-3ZM51 104l2 8 8 2-8 2-2 8-2-8-8-2 8-2Zm244 27 3 11 11 3-11 3-3 11-3-11-11-3 11-3Z"/>
+  <path fill="#4ec8bb" d="m41 70 14-7 14 7-14 7Zm259-13 10-5 10 5-10 5Z"/>
+</svg>

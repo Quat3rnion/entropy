@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 240" width="360" height="240" role="img" aria-label="A magnifying glass follows a trail of scattered tiles">
+  <path fill="none" stroke="#a881fa" stroke-width="2" stroke-dasharray="4 7" d="M24 141q65 89 123-4t180-47"/>
+  <g fill="#9a76ee">
+    <path d="m37 113 25-13 25 13-25 13Zm48 76 20-10 20 10-20 10ZM256 57l17-9 17 9-17 9Zm38 61 25-13 25 13-25 13Z"/>
+    <path d="m86 41 3 11 11 3-11 3-3 11-3-11-11-3 11-3ZM278 149l2 7 7 2-7 2-2 7-2-7-7-2 7-2Z"/>
+  </g>
+  <path fill="#5e3baa" d="M218 135l67 51c16 13-5 39-21 25l-61-60Z"/>
+  <path fill="#a77dfa" d="M217 134l67 51q8 7 1 15l-78-60Z"/>
+  <circle cx="165" cy="102" r="75" fill="#744bcf"/>
+  <circle cx="173" cy="94" r="75" fill="#d6c2ff"/>
+  <circle cx="173" cy="94" r="59" fill="#6742ba"/>
+  <circle cx="170" cy="98" r="55" fill="#30204f"/>
+  <path fill="none" stroke="#bca1ff" stroke-linecap="round" stroke-width="5" d="M133 82q7-18 25-23"/>
+  <path fill="none" stroke="#79ecda" stroke-width="4" stroke-linejoin="round" stroke-dasharray="8 5" d="m139 101 34-18 34 18-34 18Z"/>
+  <path fill="#55cbbd" d="m50 158 13-7 13 7-13 7Zm216-61 13-7 13 7-13 7Z"/>
+</svg>

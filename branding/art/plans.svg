@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 240" width="360" height="240" role="img" aria-label="A folded map with a route to a flag">
+  <path fill="#936bee" opacity=".16" d="m21 165 159-81 159 81-159 67Z"/>
+  <path fill="#8354db" d="m42 88 92-39 89 36 95-39v113l-95 40-89-37-92 39Z"/>
+  <path fill="#dfceff" d="m42 80 92-39 89 36 95-39v112l-95 40-89-37-92 39Z"/>
+  <path fill="#a580f7" d="m134 41 89 36v113l-89-37Z"/>
+  <path fill="#c2a6ff" d="m223 77 95-39v112l-95 40Z"/>
+  <path fill="none" stroke="#8964da" stroke-width="3" opacity=".6" d="m42 115 92-39 89 36 95-39M42 171l92-39 89 36 95-39M99 56v112m79-108v111m83-110v112"/>
+  <path fill="none" stroke="#38225d" stroke-width="5" stroke-linecap="round" stroke-dasharray="5 10" d="M75 151C70 100 112 96 135 101s31 38 59 44 74-2 76-41"/>
+  <ellipse cx="75" cy="151" rx="14" ry="9" fill="#47307e"/>
+  <ellipse cx="75" cy="150" rx="7" ry="4" fill="#74f1d9"/>
+  <ellipse cx="270" cy="103" rx="16" ry="8" fill="#6541b8"/>
+  <path stroke="#352356" stroke-linecap="round" stroke-width="6" d="M270 102V24"/>
+  <path fill="#53d4c1" d="M273 22q-27-14-55 1v38q28-15 55-1Z"/>
+  <path fill="#9b79ef" d="m68 29 3 11 11 3-11 3-3 11-3-11-11-3 11-3Zm235 148 2 8 8 2-8 2-2 8-2-8-8-2 8-2Z"/>
+</svg>

@@ -1,4 +1,5 @@
 <script>
+  import StateArt from './StateArt.svelte';
   import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
@@ -269,16 +270,16 @@
           <div class="body" data-search-error><div class="note bad" role="alert"><p>Search failed: {foundErr}</p><button type="button" class="btn small" onclick={() => runSearch(searchPath)}>Retry search</button></div></div>
         {:else if searchPath && !found}<div class="body"><p class="hint" role="status">Searching goals and transcripts...</p></div>
         {:else if searchPath && !found.length}
-          <div class="body"><div class="empty left" data-search-empty><h3>No sessions match</h3><p>No goal or transcript in this project contains "{q.trim()}". Change the text, or clear the search to see every session.</p></div></div>
+          <div class="body"><div class="empty left" data-search-empty><StateArt name="search" /><h3>No sessions match</h3><p>No goal or transcript in this project contains "{q.trim()}". Change the text, or clear the search to see every session.</p></div></div>
         {:else if searchPath && !rows.length}
-          <div class="body"><div class="empty left" data-search-empty><h3>No sessions match this filter</h3><p>{found.length} {found.length === 1 ? 'session matches' : 'sessions match'} the search, but the {filter} filter hides {found.length === 1 ? 'it' : 'them'}. Choose All.</p></div></div>
+          <div class="body"><div class="empty left" data-search-empty><StateArt name="search" /><h3>No sessions match this filter</h3><p>{found.length} {found.length === 1 ? 'session matches' : 'sessions match'} the search, but the {filter} filter hides {found.length === 1 ? 'it' : 'them'}. Choose All.</p></div></div>
         {:else}
         <div class="body flush">
           {#if !list && !searchPath}<p class="hint" style="padding:var(--s-4)">Loading sessions...</p>
-          {:else if !searchPath && !list.length}<div class="empty"><h3>No sessions</h3><p>Sessions appear here when an agent run is recorded.</p></div>
-          {:else if !rows.length}<div class="empty"><h3>No session matches</h3><p>Change the search or the filter.</p></div>
+          {:else if !searchPath && !list.length}<div class="empty"><StateArt name="sessions" /><h3>No sessions</h3><p>Sessions appear here when an agent run is recorded.</p></div>
+          {:else if !rows.length}<div class="empty"><StateArt name="search" /><h3>No session matches</h3><p>Change the search or the filter.</p></div>
           {:else}
-            {#if !filtered.length}<div class="empty"><h3>No session in this project</h3><p>{projFilter ? `No session of ${nameOf(projFilter)} matches.` : ''} Clear the project filter or change the search.</p></div>
+            {#if !filtered.length}<div class="empty"><StateArt name="search" /><h3>No session in this project</h3><p>{projFilter ? `No session of ${nameOf(projFilter)} matches.` : ''} Clear the project filter or change the search.</p></div>
             {:else if grouped}
               <div class="sess-groups" data-sess-groups>
                 {#each groups as g (g.project)}
@@ -452,7 +453,7 @@
       <header><h2 id="tc-h">Traces {#if traces}<span class="count">{traces.length}</span>{/if}</h2></header>
       <div class="body">
         {#if !traces}<p class="hint">Loading traces...</p>
-        {:else if !traces.length}<div class="empty"><h3>No traces</h3><p>No session trace has been persisted yet.</p></div>
+        {:else if !traces.length}<div class="empty"><StateArt name="sessions" /><h3>No traces</h3><p>No session trace has been persisted yet.</p></div>
         {:else}<div class="stack tight">{#each traces as t (t.id)}
           <details class="disclosure">
             <summary><code class="state {outcome(t)}">{outcome(t)}</code> <b>{t.goal || t.agent}</b> <span class="faint">{t.agent} | {t.events.length} events | {relTime(t.started_at, ui.now)}</span></summary>

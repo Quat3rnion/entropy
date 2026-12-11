@@ -1,4 +1,5 @@
 <script>
+  import StateArt from './StateArt.svelte';
   import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
   import {onMount, tick} from 'svelte';
@@ -114,7 +115,7 @@
       <section class="panel" aria-labelledby="nl-h">
         <header><h2 id="nl-h">Notes {#if notes}<span class="count">{notes.length}</span>{/if}</h2></header>
         <div class="body">
-          {#if !notes}<p class="hint">Loading notes...</p>{:else if !notes.length}<div class="empty"><h3>No notes</h3><p>{found ? 'No notes match the search.' : 'Add a note on the right.'}</p></div>{/if}
+          {#if !notes}<p class="hint">Loading notes...</p>{:else if !notes.length}<div class="empty"><StateArt name={found ? 'search' : 'plans'} /><h3>No notes</h3><p>{found ? 'No notes match the search.' : 'Add a note on the right.'}</p></div>{/if}
           {#each notes ?? [] as n (n.id)}
             <article class="item-card">
               <header class="between"><b>{n.title}</b><span class="faint xs">{n.source} | {relTime(n.updated_at)} | rev {shortId(n.revision)}</span></header>
@@ -144,7 +145,7 @@
       <section class="panel" aria-labelledby="tl-h">
         <header><h2 id="tl-h">Todos {#if todos}<span class="count">{todos.length}</span>{/if}</h2></header>
         <div class="body">
-          {#if !todos}<p class="hint">Loading todos...</p>{:else if !todos.length}<div class="empty"><h3>No todos</h3></div>{/if}
+          {#if !todos}<p class="hint">Loading todos...</p>{:else if !todos.length}<div class="empty"><StateArt name={found ? 'search' : 'plans'} /><h3>No todos</h3></div>{/if}
           {#each todos ?? [] as t (t.id)}
             {@const st = todoState(t, data.todos ?? [])}
             <article class="item-card todo" data-state={st.state}>
@@ -189,7 +190,7 @@
           </form>
         {/if}
         <div class="body flush">
-          {#if !plans}<p class="hint" style="padding:var(--s-4)">Loading plans...</p>{:else if !plans.length}<div class="empty"><h3>No plans</h3><p>{found ? 'No plans match the search.' : 'Create a plan, then propose it for review.'}</p></div>{/if}
+          {#if !plans}<p class="hint" style="padding:var(--s-4)">Loading plans...</p>{:else if !plans.length}<div class="empty"><StateArt name={found ? 'search' : 'plans'} /><h3>No plans</h3><p>{found ? 'No plans match the search.' : 'Create a plan, then propose it for review.'}</p></div>{/if}
           <ul class="rows">
           {#each plans ?? [] as p (p.id)}
             {@const pr = planChecklist(p.markdown)}

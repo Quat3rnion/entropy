@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 240" width="360" height="240" role="img" aria-label="Three floating board columns and a new card">
+  <defs>
+    <linearGradient id="panel" x2=".2" y2="1">
+      <stop stop-color="#6446a8"/>
+      <stop offset="1" stop-color="#2c214a"/>
+    </linearGradient>
+    <g id="column">
+      <rect x="-6" y="3" width="72" height="118" rx="8" fill="#9167ed"/>
+      <rect width="72" height="118" rx="8" fill="url(#panel)" stroke="#bb9cff" stroke-width="1.5"/>
+      <circle cx="13" cy="14" r="3" fill="#78e7d7"/>
+      <path d="M23 14h21" stroke="#dfd2ff" stroke-width="4" stroke-linecap="round"/>
+      <rect x="9" y="28" width="54" height="30" rx="4" fill="#d9c8ff"/>
+      <path d="M16 38h36m-36 9h22" stroke="#8861d8" stroke-width="3" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <path fill="#9467f1" opacity=".14" d="m26 169 212-106 95 47-212 106Z"/>
+  <path fill="none" stroke="#9970ed" opacity=".55" stroke-dasharray="4 5" d="m12 171 226-113 108 54-226 113Z"/>
+  <g transform="translate(54 105) skewY(-20) scale(1 .87)">
+    <use href="#column"/>
+    <use href="#column" x="86"/>
+    <use href="#column" x="172"/>
+    <rect x="9" y="66" width="54" height="31" rx="4" fill="#a480fc"/>
+    <path stroke="#efe7ff" stroke-width="3" stroke-linecap="round" d="M16 76h22m-22 9h33"/>
+    <rect x="95" y="66" width="54" height="31" rx="4" fill="none" stroke="#b79aff" stroke-dasharray="4 4"/>
+  </g>
+  <g transform="translate(172 155) skewY(-20)">
+    <rect x="-5" y="3" width="75" height="49" rx="7" fill="#368f98"/>
+    <rect width="75" height="49" rx="7" fill="#78efda"/>
+    <path d="M38 14v21M27 24.5h22" stroke="#254054" stroke-width="5" stroke-linecap="round"/>
+  </g>
+  <path fill="#aa83fb" d="m63 36 3 10 10 3-10 3-3 10-3-10-10-3 10-3Zm217 109 2 7 7 2-7 2-2 7-2-7-7-2 7-2ZM112 36l12-6 12 6-12 6Z"/>
+  <path fill="#4bcbbf" d="m30 109 9 5-9 5-9-5Zm279-58 10 5-10 5-10-5Z"/>
+</svg>

@@ -49,6 +49,7 @@ names.push('plan-review');
 names.push('pillnav');
 names.push('pairing');
 names.push('refresh-flash');
+names.push('state-art');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 if (requested.includes('readme')) names.push('readme');
 const unknown = requested.filter(n => !names.includes(n));

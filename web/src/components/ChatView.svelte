@@ -1,4 +1,5 @@
 <script>
+  import StateArt from './StateArt.svelte';
   // Operator console for the orchestrator, over POST /api/chat. The controller parses slash commands, $skills and @tools, applies the actions and answers with
   // {text, commands, skills, tool_calls, actions}. Everything shown comes from those answers, from a session transcript or from /api/usage and /api/tools.
   // This page writes no reply of its own. A plain message goes to the model chosen in the selector (a model route or a direct provider, sent as route_key or
@@ -661,7 +662,7 @@
       {#if sid && histErr}<li class="chat-note"><p class="note bad" role="alert">The transcript could not be read: {histErr}</p></li>{/if}
       {#if sid && history === null && !histErr}<li class="chat-note"><p class="hint">Loading the transcript...</p></li>{/if}
       {#if sid && history && !history.length && !turns.length}<li class="chat-note"><p class="hint">The transcript is empty.</p></li>{/if}
-      {#if !sid && !pendingRestore && !turns.length}<li class="chat-note chat-empty"><p class="hint">No messages yet. Type a message, or start with <code>/help</code>. A model run starts a recorded session so you can guide it.</p>
+      {#if !sid && !pendingRestore && !turns.length}<li class="chat-note chat-empty"><StateArt name="chat" /><p class="hint">No messages yet. Type a message, or start with <code>/help</code>. A model run starts a recorded session so you can guide it.</p>
         <Readiness variant="inline" compact why="Chat answers with a model. Until a usable provider is added, plain messages get an error; slash commands still work." /></li>{/if}
       {#each histRows as m, i (i)}
         <li class="turn hist" data-reverted={m.reverted || undefined}>

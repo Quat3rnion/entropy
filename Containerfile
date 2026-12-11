@@ -3,6 +3,7 @@ WORKDIR /src/web
 COPY web/package*.json web/.npmrc ./
 RUN npm ci --ignore-scripts
 COPY web/ ./
+COPY branding/art/*.svg /src/branding/art/
 RUN npm run build
 
 FROM rust:1.99.1-trixie AS controller

@@ -1,4 +1,5 @@
 <script>
+  import StateArt from './StateArt.svelte';
   // Notifications: records the controller leaves when a run finishes, blocks, fails or asks a question (GET /api/notifications, POST /api/notifications/:id/read).
   // This is an action surface, not a form: the only change is marking one read. Text is shown as plain redacted text.
   import InfoNote from './InfoNote.svelte';
@@ -36,7 +37,7 @@
     <p class="hint">Marking one read changes no card.<InfoNote topic="notifications">The controller leaves notifications for card runs and linked forge items. Marking one read only records that you saw it. Nothing on this page changes a card.</InfoNote></p>
     {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-note-error>{missing ? 'This controller has no notification endpoint (HTTP 404). ' : 'Notifications could not be read. '}{err}</p>
     {:else if !list}<p class="hint">Loading notifications...</p>
-    {:else if !rows.length}<div class="empty left" data-empty><h3>{unread ? 'Nothing unread' : 'No notifications'}</h3><p>{unread ? 'Every notification has been read. Clear Unread only to see them all.' : 'A run that finishes, blocks, fails or asks a question will leave one here.'}</p></div>
+    {:else if !rows.length}<div class="empty left" data-empty><StateArt name={unread ? 'complete' : 'inbox'} /><h3>{unread ? 'Nothing unread' : 'No notifications'}</h3><p>{unread ? 'Every notification has been read. Clear Unread only to see them all.' : 'A run that finishes, blocks, fails or asks a question will leave one here.'}</p></div>
     {:else}
       <ul class="plain stack tight" aria-label="Notifications, newest first">
         {#each rows as n (n.id)}

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 240" width="360" height="240" role="img" aria-label="Two messages cross in orbit">
+  <defs>
+    <linearGradient id="message" x2=".45" y2="1">
+      <stop stop-color="#ede5ff"/>
+      <stop offset="1" stop-color="#b694ff"/>
+    </linearGradient>
+    <path id="bubble" d="M0 16Q0 0 16 0H126Q142 0 142 16V76Q142 92 126 92H58L28 117V92H16Q0 92 0 76Z"/>
+  </defs>
+  <g fill="none" stroke="#9b78ee" opacity=".55" transform="rotate(-20 180 120)">
+    <ellipse cx="180" cy="120" rx="160" ry="60"/>
+    <ellipse cx="180" cy="120" rx="172" ry="73" stroke-dasharray="3 7"/>
+  </g>
+  <g transform="translate(74 34) skewY(15)">
+    <use href="#bubble" x="-9" y="7" fill="#7950d6"/>
+    <use href="#bubble" fill="url(#message)"/>
+    <path d="M26 32h88M26 48h69M26 64h40" fill="none" stroke="#7450be" stroke-linecap="round" stroke-width="7"/>
+  </g>
+  <g transform="translate(291 89) skewY(-15) scale(-.92 .92)">
+    <use href="#bubble" x="9" y="7" fill="#6943b3"/>
+    <use href="#bubble" fill="#352456" stroke="#b593ff" stroke-width="2"/>
+    <g fill="#78efda">
+      <circle cx="42" cy="46" r="8"/><circle cx="71" cy="46" r="8"/><circle cx="100" cy="46" r="8"/>
+    </g>
+  </g>
+  <path fill="#9870ed" d="m253 22 3 11 11 3-11 3-3 11-3-11-11-3 11-3ZM45 96l2 7 7 2-7 2-2 7-2-7-7-2 7-2Zm66 115 12-6 12 6-12 6Z"/>
+  <path fill="#52cdbe" d="m300 65 12-6 12 6-12 6ZM40 174l10-5 10 5-10 5Z"/>
+</svg>

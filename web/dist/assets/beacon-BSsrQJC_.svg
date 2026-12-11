@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 240" width="360" height="240" role="img" aria-label="A beacon lights a path between floating islands">
+  <defs>
+    <linearGradient id="beam">
+      <stop stop-color="#62dccc" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#62dccc" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="stone" x2=".3" y2="1">
+      <stop stop-color="#d5c1ff"/>
+      <stop offset="1" stop-color="#8a60ed"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke="#9873ed" stroke-opacity=".48">
+    <path d="m12 149 163 81 172-86M13 124l162 81 172-86M46 174l141-71 125 63" stroke-dasharray="3 6"/>
+    <ellipse cx="176" cy="141" rx="144" ry="57"/>
+  </g>
+  <g fill="#9873ed">
+    <path d="m60 52 2 8 8 2-8 2-2 8-2-8-8-2 8-2ZM270 102l2 6 6 2-6 2-2 6-2-6-6-2 6-2Z"/>
+    <circle cx="95" cy="40" r="2"/><circle cx="290" cy="163" r="2"/>
+    <path d="m48 155 23-12 23 12v7l-23 12-23-12Zm222-18 23-12 23 12v7l-23 12-23-12Z"/>
+  </g>
+  <path fill="#decfff" d="m48 155 23-12 23 12-23 12Zm222-18 23-12 23 12-23 12Z"/>
+  <path fill="#3c286f" d="m71 167 23-12v7l-23 12Zm222-18 23-12v7l-23 12Z"/>
+  <path fill="#7650d8" d="m71 139 9 5-9 5-9-5Zm222-18 9 5-9 5-9-5Z"/>
+  <path fill="#8661ec" d="m89 149 87-44 87 44v19l-87 44-87-44Z"/>
+  <path fill="#402b7b" d="m176 193 87-44v19l-87 44Z"/>
+  <path fill="url(#stone)" d="m89 149 87-44 87 44-87 44Z"/>
+  <path fill="#533796" d="m111 149 65-33 65 33-65 33Z"/>
+  <path fill="#231938" d="m122 149 54-27 54 27-54 27Z"/>
+  <path fill="#d9c9ff" d="m145 149 11-67 20 10v73Z"/>
+  <path fill="#8052dc" d="m176 165V92l20-10 11 67Z"/>
+  <path fill="#312054" d="m165 129 5 3v14l-5-3Zm18-14 5-3v14l-5 3Z"/>
+  <path fill="#9d77f9" d="m137 76 39-20 39 20v10l-39 20-39-20Z"/>
+  <path fill="#573897" d="m176 96 39-20v10l-39 20Z"/>
+  <path fill="#e4d9ff" d="m137 76 39-20 39 20-39 20Z"/>
+  <path fill="#282043" d="m150 47 26-13 26 13v27l-26 13-26-13Z"/>
+  <path fill="#a5fff1" d="m155 53 18 9v18l-18-9Z"/>
+  <path fill="#4cdbc9" d="m179 62 18-9v18l-18 9Z"/>
+  <path fill="url(#beam)" d="M179 62 331 6v82L179 80Z"/>
+  <path fill="#c2a6ff" d="m144 47 32-31 32 31-32 16Z"/>
+  <path fill="#8656ed" d="m176 16 32 31-32 16Z"/>
+  <path fill="#76ebd9" d="m192 190 20-10v5l-20 10Zm26-13 6-3v5l-6 3Z"/>
+</svg>
