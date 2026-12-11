@@ -9,6 +9,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// The wait budget a test runs with: the same 6 s the production default
+/// uses. Tests that need a different budget pass it explicitly to
+/// `diagnose`; no test touches the process-wide environment any more, so
+/// tests run in parallel never race each other's timeouts.
+const TEST_BUDGET: Duration = Duration::from_secs(6);
+
 /// Python helpers shared by every fake server below: framed message I/O plus
 /// progress, publication, error and log senders. Test-specific code is appended
 /// after this prelude and reads the document URI from the `didOpen` it receives.
@@ -127,7 +133,7 @@ sys.stdin.buffer.read()
         })
         .unwrap();
 
-    let report = diagnose(&settings, &root, document, Some(text)).unwrap();
+    let report = diagnose(&settings, &root, document, Some(text), TEST_BUDGET).unwrap();
     let messages: Value =
         serde_json::from_slice(&fs::read(root.join("wire.json")).unwrap()).unwrap();
     assert_eq!(
@@ -227,11 +233,10 @@ sys.stdin.buffer.read()
 
     // A short, explicit budget: the slow server's real diagnostics arrive at
     // 12 s, far outside it, so the only honest answers are "still indexing"
-    // or a wait long enough to see them.
-    std::env::set_var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS", "2");
-    std::env::set_var("SLOW_LSP_DELAY", "12");
+    // or a wait long enough to see them. The delay is the script's own
+    // default; nothing is set process-wide, so parallel tests cannot race it.
     let started = Instant::now();
-    let report = diagnose(&settings, &root, document, None).unwrap();
+    let report = diagnose(&settings, &root, document, None, Duration::from_secs(2)).unwrap();
     let elapsed = started.elapsed();
 
     let rendered = harness::lsp::render_report(&report);
@@ -289,7 +294,7 @@ sys.stdin.buffer.read()
 "#,
     );
     use_fake(&settings, "rust", &server_a);
-    let first = diagnose(&settings, &root, document, None).unwrap();
+    let first = diagnose(&settings, &root, document, None, TEST_BUDGET).unwrap();
     assert_eq!(first.status, "ok");
     assert!(root.join("marker-a").exists(), "the first server must run");
     assert!(!root.join("marker-b").exists());
@@ -314,7 +319,7 @@ sys.stdin.buffer.read()
     fs::write(&server_b, script).unwrap();
     fs::set_permissions(&server_b, fs::Permissions::from_mode(0o700)).unwrap();
     use_fake(&settings, "rust", &server_b);
-    let second = diagnose(&settings, &root, document, None).unwrap();
+    let second = diagnose(&settings, &root, document, None, TEST_BUDGET).unwrap();
 
     assert_eq!(second.status, "ok");
     assert!(
@@ -347,37 +352,50 @@ send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={})))
 receive()
 did = receive()
 uri = did['params']['textDocument']['uri']
-# The broken version reports a real error.
-publish(uri, [dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
-                   severity=1, message='bad-error', source='fixture')])
-change = receive()  # didChange for the fixed version
-version = change['params']['textDocument']['version']
-# A publication for the OLD version that was already in flight when the edit
-# landed: it arrives immediately after the didChange and must be ignored, not
-# recorded as the edited document's result.
-publish(uri, [dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
-                   severity=1, message='stale-old-version', source='fixture')], version - 1)
-# The server's fresh analysis of the edited version finishes shortly after,
-# published at its real version right after its completed check. Nothing
-# sleeps between the didChange and the first post-edit publication.
-time.sleep(0.5)
-progress('rust-analyzer/flycheck/9', 'begin')
-progress('rust-analyzer/flycheck/9', 'end')
-publish(uri, [], version)
+version = did['params']['textDocument']['version']
+text = did['params']['textDocument'].get('text', '')
+if '"bad"' in text:
+    # The broken version reports a real error.
+    publish(uri, [dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
+                       severity=1, message='bad-error', source='fixture')])
+    change = receive()  # didChange for the fixed version
+    version = change['params']['textDocument']['version']
+    # A publication for the OLD version that was already in flight when the edit
+    # landed: it arrives immediately after the didChange and must be ignored, not
+    # recorded as the edited document's result.
+    publish(uri, [dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
+                       severity=1, message='stale-old-version', source='fixture')], version - 1)
+    # The server's fresh analysis of the edited version finishes shortly after,
+    # published at its real version right after its completed check. Nothing
+    # sleeps between the didChange and the first post-edit publication.
+    time.sleep(0.5)
+    progress('rust-analyzer/flycheck/9', 'begin')
+    progress('rust-analyzer/flycheck/9', 'end')
+    publish(uri, [], version)
+else:
+    # A fresh server -- the cached one was evicted between the two calls --
+    # opened straight onto the fixed version. Its startup check is the only
+    # analysis that ever runs for it, and its clean result is the only
+    # result; the stale error of the old version cannot reappear.
+    progress('rust-analyzer/flycheck/9', 'begin')
+    progress('rust-analyzer/flycheck/9', 'end')
+    publish(uri, [], version)
 sys.stdin.buffer.read()
 "#,
     );
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "rust", &server);
-    // Bounded wait: long enough for the staged post-edit publication, short
-    // enough that a stale row is the only thing an unfixed wait can see.
-    std::env::set_var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS", "2");
+    // Bounded wait: long enough for the staged post-edit publication even
+    // when a slow host delays the fake server, short enough that the wait is
+    // still a proof the stale row cannot satisfy.
+    let budget = Duration::from_secs(4);
 
     let broken = diagnose(
         &settings,
         &root,
         document,
         Some("pub fn a() -> i32 { \"bad\" }\n"),
+        budget,
     )
     .unwrap();
     assert_eq!(broken.status, "ok");
@@ -390,6 +408,7 @@ sys.stdin.buffer.read()
         &root,
         document,
         Some("pub fn a() -> i32 { 1 }\n"),
+        budget,
     )
     .unwrap();
     assert_eq!(
@@ -435,10 +454,9 @@ sys.stdin.buffer.read()
     );
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "rust", &server);
-    std::env::set_var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS", "1");
-    std::env::set_var("P1C_DELAY", "2");
-
-    let report = diagnose(&settings, &root, document, None).unwrap();
+    // The script's own default paces the second check (2 s); the wait budget
+    // is passed per call, so no process-wide setting can race it.
+    let report = diagnose(&settings, &root, document, None, Duration::from_secs(1)).unwrap();
     assert_eq!(
         report.status,
         "pending",
@@ -447,9 +465,12 @@ sys.stdin.buffer.read()
     );
 }
 
-/// P1c: a flycheck that began before an edit must not certify the edited
-/// version's early empty publication: only a check that began at or after the
-/// edit can vouch for it, and an end for an unknown token counts for nothing.
+/// P1c + round-4 P2: a flycheck that began before an edit must not certify
+/// the edited version's early empty publication -- only a check that began
+/// at or after the edit can vouch for it -- and a check-on-save server must
+/// still reach a result for the edited file: the didSave that follows the
+/// didChange starts the new check, so the edited document finally reaches
+/// ok instead of staying pending across every retry.
 #[test]
 fn a_check_begun_before_an_edit_cannot_certify_the_edited_file() {
     let repo = DisposableRepo::new("m38-lsp-p1c-pre");
@@ -460,51 +481,99 @@ fn a_check_begun_before_an_edit_cannot_certify_the_edited_file() {
         &root,
         r#"
 init = receive()
-send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={})))
+# Like rust-analyzer 1.99.1: checks on save, no saved text requested.
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities=dict(
+    textDocumentSync=dict(save=dict())))))
 receive()
 did = receive()
 uri = did['params']['textDocument']['uri']
-# A check begins for the original version and reports a real error.
-progress('rust-analyzer/flycheck/1', 'begin')
-publish(uri, [dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
-                   severity=1, message='bad-error', source='fixture')])
-change = receive()  # didChange for the edited version
-# The pre-edit check ends only AFTER the edit, and an end for an unknown
-# token arrives: neither may vouch for the edited version.
-progress('rust-analyzer/flycheck/1', 'end')
-progress('rust-analyzer/flycheck/never-begun', 'end')
-# An early empty publication for the edited version, before any new check.
-publish(uri, [], change['params']['textDocument']['version'])
+version = did['params']['textDocument']['version']
+text = did['params']['textDocument'].get('text', '')
+if '{ 1 }' in text:
+    # A check begins for the original version and reports a real error.
+    progress('rust-analyzer/flycheck/1', 'begin')
+    publish(uri, [dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
+                       severity=1, message='bad-error', source='fixture')])
+    change = receive()  # didChange for the edited version
+    # The pre-edit check ends only AFTER the edit, and an end for an unknown
+    # token arrives: neither may vouch for the edited version.
+    progress('rust-analyzer/flycheck/1', 'end')
+    progress('rust-analyzer/flycheck/never-begun', 'end')
+    # An early empty publication for the edited version, before any new check.
+    publish(uri, [], change['params']['textDocument']['version'])
+    save = receive()  # didSave: the client reports the change as saved
+    # The save starts the new check for the edited version -- but only after
+    # the first, short wait has already returned pending.
+    time.sleep(3)
+    progress('rust-analyzer/flycheck/2', 'begin')
+    progress('rust-analyzer/flycheck/2', 'end')
+    publish(uri, [], change['params']['textDocument']['version'])
+else:
+    # A fresh server -- the cached one was evicted between the two calls --
+    # opened straight onto the edited version. The early empty publication
+    # is certified by no completed check; the only check that ever runs is
+    # the delayed one below, and its clean result is the only result.
+    publish(uri, [], version)
+    time.sleep(2)
+    progress('rust-analyzer/flycheck/2', 'begin')
+    progress('rust-analyzer/flycheck/2', 'end')
+    publish(uri, [], version)
 sys.stdin.buffer.read()
 "#,
     );
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "rust", &server);
-    std::env::set_var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS", "1");
 
     let broken = diagnose(
         &settings,
         &root,
         document,
         Some("pub fn a() -> i32 { 1 }\n"),
+        Duration::from_secs(1),
     )
     .unwrap();
     assert_eq!(broken.status, "ok");
     assert_eq!(broken.diagnostics[0].message, "bad-error");
 
+    // The edited call sends didChange and its didSave. The save-triggered
+    // check takes 3 s, longer than this budget: the honest first response
+    // is pending, because the early empty publication is certified by no
+    // check that began after the edit.
+    let first = diagnose(
+        &settings,
+        &root,
+        document,
+        Some("pub fn a() -> i32 { 2 }\n"),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(
+        first.status,
+        "pending",
+        "a check that began before the edit must not certify the edited file: {}",
+        harness::lsp::render_report(&first)
+    );
+
+    // The save-triggered check completes in the background. An unchanged
+    // retry reaches the result that check published: the edited document
+    // finally reaches ok, instead of staying pending across every retry.
+    // The budget covers a slow fake server under parallel load; the wait
+    // ends as soon as the completed check's publication arrives.
     let edited = diagnose(
         &settings,
         &root,
         document,
         Some("pub fn a() -> i32 { 2 }\n"),
+        Duration::from_secs(8),
     )
     .unwrap();
     assert_eq!(
         edited.status,
-        "pending",
-        "a check that began before the edit must not certify the edited file: {}",
+        "ok",
+        "a check-on-save server must reach a result for the edited file: {}",
         harness::lsp::render_report(&edited)
     );
+    assert!(edited.diagnostics.is_empty());
 }
 
 /// P2a: a server that never emits flycheck progress (TypeScript, Python, ...)
@@ -530,9 +599,8 @@ sys.stdin.buffer.read()
     );
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "typescript", &server);
-    std::env::set_var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS", "1");
 
-    let report = diagnose(&settings, &root, document, None).unwrap();
+    let report = diagnose(&settings, &root, document, None, Duration::from_secs(1)).unwrap();
     assert_eq!(
         report.status,
         "ok",
@@ -577,15 +645,16 @@ sys.stdin.buffer.read()
     );
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "rust", &server);
-    std::env::set_var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS", "1");
 
     // The first call crashes after an early empty publication: pending.
-    let first = diagnose(&settings, &root, document, None).unwrap();
+    let first = diagnose(&settings, &root, document, None, Duration::from_secs(1)).unwrap();
     assert_eq!(first.status, "pending");
 
     // The server is dead now. An unchanged retry must detect it and respawn a
-    // healthy server rather than waiting on the corpse forever.
-    let second = diagnose(&settings, &root, document, None).unwrap();
+    // healthy server rather than waiting on the corpse forever. The budget
+    // covers a slow replacement start under parallel load; the first call
+    // stays short because its pending state does not depend on the budget.
+    let second = diagnose(&settings, &root, document, None, Duration::from_secs(3)).unwrap();
     assert_eq!(
         second.status,
         "ok",
@@ -617,20 +686,132 @@ while True:
     );
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "rust", &server);
-    std::env::set_var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS", "1");
 
-    let first = diagnose(&settings, &root, document, None);
+    let first = diagnose(&settings, &root, document, None, Duration::from_secs(1));
     assert!(
         first.is_err(),
         "a failed initialize must surface as an error"
     );
-    let _second = diagnose(&settings, &root, document, None);
+    let _second = diagnose(&settings, &root, document, None, Duration::from_secs(1));
 
     let log = fs::read_to_string(root.join("log")).unwrap_or_default();
     assert!(
         !log.contains("didOpen"),
         "a half-initialized server must never receive didOpen: {log}"
     );
+}
+
+/// Round-4 P1: a first open whose text differs from what is on disk is an
+/// edit in everything but name. A workspace check that already completed
+/// for the disk content must not certify the override: the generation moves
+/// on exactly as with didChange, so the override's early empty publication
+/// stays pending instead of reading clean.
+#[test]
+fn a_text_override_is_not_certified_by_a_completed_disk_check() {
+    let repo = DisposableRepo::new("m38-lsp-p1-override");
+    let root = repo.path("p1o");
+    let document = "src/lib.rs";
+    repo.write("p1o/src/lib.rs", "pub fn a() -> i32 { 1 }\n");
+    let server = fake_server(
+        &root,
+        r#"
+# The workspace check for the disk content completes before anything is
+# opened: it analysed "pub fn a() -> i32 { 1 }", not the override. Staged
+# before the handshake response, so the client has recorded it before any
+# didOpen: deterministic, not a race.
+progress('rust-analyzer/flycheck/1', 'begin')
+progress('rust-analyzer/flycheck/1', 'end')
+init = receive()
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={})))
+receive()
+did = receive()  # didOpen carries the override text, which differs from disk
+uri = did['params']['textDocument']['uri']
+# The server's early empty publication for the override: not a result,
+# because no check has run for the override's content.
+publish(uri, [])
+sys.stdin.buffer.read()
+"#,
+    );
+    let settings = LspSettings::open_in_memory().unwrap();
+    use_fake(&settings, "rust", &server);
+
+    let report = diagnose(
+        &settings,
+        &root,
+        document,
+        Some("pub fn a() -> i32 { 2 }\n"),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(
+        report.status,
+        "pending",
+        "a completed disk check must not certify a text override: {}",
+        harness::lsp::render_report(&report)
+    );
+}
+
+/// Round-4 P2: a first open that matches the disk keeps diagnostics the
+/// server already published for that URI. A workspace check can publish
+/// errors for files the server has not seen opened, and for an unedited
+/// file that publication is the only analysis that ever runs; discarding
+/// it on open loses the result and every retry stays pending.
+#[test]
+fn a_first_open_keeps_published_workspace_diagnostics() {
+    let repo = DisposableRepo::new("m38-lsp-p2-keep");
+    let root = repo.path("p2k");
+    let document = "src/lib.rs";
+    repo.write("p2k/src/lib.rs", "pub fn a() -> i32 { 1 }\n");
+    // The document URI exactly as the client will send it.
+    let uri = format!("file://{}", root.join(document).display());
+    let server = root.join("keep-lsp");
+    let script = format!(
+        r#"#!/usr/bin/python3
+import json, os, sys, time
+
+def receive():
+    header = sys.stdin.buffer.readline()
+    name, length = header.split(b':', 1)
+    assert name == b'Content-Length'
+    assert sys.stdin.buffer.readline() == b'\r\n'
+    return json.loads(sys.stdin.buffer.read(int(length)))
+
+def send(message):
+    body = json.dumps(message).encode()
+    sys.stdout.buffer.write(f'Content-Length: {{len(body)}}\r\n\r\n'.encode() + body)
+    sys.stdout.buffer.flush()
+
+init = receive()
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={{}})))
+receive()
+# The workspace check publishes an error for the not-yet-opened file (no
+# version: it predates any open) and does not repeat it on open.
+send(dict(jsonrpc='2.0', method='$/progress',
+          params=dict(token='rust-analyzer/flycheck/1', value=dict(kind='begin'))))
+send(dict(jsonrpc='2.0', method='textDocument/publishDiagnostics', params=dict(
+    uri={uri}, diagnostics=[
+        dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
+             severity=1, message='workspace-error', source='fixture')])))
+did = receive()  # didOpen of the unchanged file
+assert did['method'] == 'textDocument/didOpen'
+sys.stdin.buffer.read()
+"#,
+        uri = json!(uri),
+    );
+    fs::write(&server, script).unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = LspSettings::open_in_memory().unwrap();
+    use_fake(&settings, "rust", &server);
+
+    let report = diagnose(&settings, &root, document, None, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        report.status,
+        "ok",
+        "an unchanged first open must keep the server's published diagnostics: {}",
+        harness::lsp::render_report(&report)
+    );
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(report.diagnostics[0].message, "workspace-error");
 }
 
 /// P2: two concurrent cold calls for the same key must share one server.
@@ -663,11 +844,13 @@ sys.stdin.buffer.read()
     );
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "rust", &server);
-    std::env::set_var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS", "5");
+    // The budget is passed per call: a process-wide setting set by another
+    // test in the same binary cannot change it.
+    let budget = Duration::from_secs(5);
 
     let reports = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..2)
-            .map(|_| scope.spawn(|| diagnose(&settings, &root, document, None).unwrap()))
+            .map(|_| scope.spawn(|| diagnose(&settings, &root, document, None, budget).unwrap()))
             .collect();
         handles
             .into_iter()
@@ -689,6 +872,89 @@ sys.stdin.buffer.read()
         launches.lines().count(),
         1,
         "concurrent cold calls must share one server, got {} launches: {launches}",
+        launches.lines().count()
+    );
+}
+
+/// Round-4 P2: two callers that observed the same dead cached child must
+/// not remove each other's replacement. Each evicts the slot it observed --
+/// by identity, never by key alone -- so exactly one replacement server is
+/// launched for the pair instead of parallel indexers. The second caller is
+/// held until the replacement's handshake is in flight: that is the slot an
+/// unconditional key removal would destroy.
+#[test]
+fn concurrent_callers_do_not_evict_each_others_replacement_server() {
+    let repo = DisposableRepo::new("m38-lsp-p2-evict");
+    let root = repo.path("p2e");
+    let document = "src/lib.rs";
+    repo.write("p2e/src/lib.rs", "pub fn a() -> i32 { 1 }\n");
+    let server = fake_server(
+        &root,
+        r#"
+init = receive()
+# Every launch marks itself, before the handshake can complete.
+with open('launches', 'a') as handle:
+    handle.write('launch\n')
+n = 0
+if os.path.exists('runs'):
+    n = int(open('runs').read())
+open('runs', 'w').write(str(n + 1))
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={})))
+receive()
+did = receive()
+uri = did['params']['textDocument']['uri']
+if n == 0:
+    # The original server: an early empty set, then it dies.
+    publish(uri, [])
+    time.sleep(0.2)
+    os._exit(0)
+# The replacement: a slow handshake, then a clean completed analysis.
+time.sleep(0.5)
+progress('rust-analyzer/flycheck/1', 'begin')
+progress('rust-analyzer/flycheck/1', 'end')
+publish(uri, [])
+sys.stdin.buffer.read()
+"#,
+    );
+    let settings = LspSettings::open_in_memory().unwrap();
+    use_fake(&settings, "rust", &server);
+
+    // The first call opens the document; the server publishes an early empty
+    // set and dies. The call returns pending -- the early empty set is not a
+    // result -- and the dead server stays cached for the next calls to find.
+    let first = diagnose(&settings, &root, document, None, Duration::from_secs(1)).unwrap();
+    assert_eq!(first.status, "pending");
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Both callers now observe the same dead cached child. The second caller
+    // waits until the replacement's launch is marked: by then the replacement
+    // slot is in flight, exactly the slot an unconditional removal would
+    // destroy. Both callers then recover from the one replacement.
+    let reports = std::thread::scope(|scope| {
+        let first_handle = scope
+            .spawn(|| diagnose(&settings, &root, document, None, Duration::from_secs(5)).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("launches").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let second_handle = scope
+            .spawn(|| diagnose(&settings, &root, document, None, Duration::from_secs(5)).unwrap());
+        vec![first_handle.join().unwrap(), second_handle.join().unwrap()]
+    });
+    for report in &reports {
+        assert_eq!(
+            report.status,
+            "ok",
+            "both callers must recover from the dead server: {}",
+            harness::lsp::render_report(report)
+        );
+        assert!(report.diagnostics.is_empty());
+    }
+    let launches = fs::read_to_string(root.join("launches")).unwrap_or_default();
+    assert_eq!(
+        launches.lines().count(),
+        2,
+        "recovery must launch exactly one replacement server, got {} launches: {launches}",
         launches.lines().count()
     );
 }

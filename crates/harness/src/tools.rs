@@ -1185,8 +1185,15 @@ impl Builtin {
                         ));
                     };
                     let text = args["text"].as_str();
-                    let report = crate::lsp::diagnose_in(settings, &ctx.root, path, text, sandbox)
-                        .map_err(|err| ToolError::Workspace(err.to_string()))?;
+                    let report = crate::lsp::diagnose_in(
+                        settings,
+                        &ctx.root,
+                        path,
+                        text,
+                        sandbox,
+                        crate::lsp::diagnostic_wait(),
+                    )
+                    .map_err(|err| ToolError::Workspace(err.to_string()))?;
                     let rendered = format!(
                         "{}{}",
                         report

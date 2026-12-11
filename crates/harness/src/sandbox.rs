@@ -999,23 +999,43 @@ pub(crate) fn reserved_env(name: &str) -> bool {
         )
 }
 
+/// The effective confinement one confined invocation applies: everything the
+/// built `Invocation` decides about the sandboxed run -- the network mode,
+/// the writable and readable mounts, and the environment allowlist. Two
+/// confined plans describe the same confinement only when all of them are
+/// equal, so a cached process may be reused only while the host still
+/// produces the same plan: SSH keys, eligible host roots, profile state and
+/// other host state can change after the process started.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfinedPlan {
+    /// The confined run keeps the host network.
+    pub network: bool,
+    /// Writable mounts, as (sandbox path, host source) pairs.
+    pub writable: BTreeSet<(PathBuf, PathBuf)>,
+    /// Read-only mounts, as (sandbox path, host source) pairs.
+    pub readable: BTreeSet<(PathBuf, PathBuf)>,
+    /// The environment allowlist the confined run sees.
+    pub env: BTreeMap<String, String>,
+}
+
 /// How `Sandbox::spawn` would confine one run right now, computed without
 /// launching anything. A cached process may be reused only while the host
 /// still produces the same plan: SSH keys, eligible host roots and other
 /// host state can change after the process started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpawnPlan {
-    /// The worker sandbox enforces the run.
-    Confined,
+    /// The worker sandbox enforces the run, with this effective confinement.
+    Confined(ConfinedPlan),
     /// The run escapes confinement for this reason.
     Unconfined(String),
 }
 
-/// The outcome of `Sandbox::decide`: the built confined invocation, ready to
-/// spawn, or the unconfined fallback with its canonical root and reason.
+/// The outcome of `Sandbox::decide`: the built confined invocation with its
+/// effective confinement, ready to spawn, or the unconfined fallback with
+/// its canonical root and reason.
 enum SpawnDecision {
     #[cfg(target_os = "linux")]
-    Confined(Invocation),
+    Confined(Invocation, ConfinedPlan),
     Unconfined {
         root: PathBuf,
         reason: String,
@@ -1231,7 +1251,7 @@ impl Sandbox {
     ) -> Result<SpawnPlan, String> {
         Ok(match self.decide(root, program, args, secrets)? {
             #[cfg(target_os = "linux")]
-            SpawnDecision::Confined(_) => SpawnPlan::Confined,
+            SpawnDecision::Confined(_, plan) => SpawnPlan::Confined(plan),
             SpawnDecision::Unconfined { reason, .. } => SpawnPlan::Unconfined(reason),
         })
     }
@@ -1259,8 +1279,9 @@ impl Sandbox {
             #[cfg(target_os = "linux")]
             if status.available {
                 // Building the invocation runs every mount and managed-grant
-                // check without launching anything.
-                let invocation = self.command(
+                // check without launching anything, and records the effective
+                // confinement the invocation applies.
+                let (invocation, plan) = self.command(
                     &bwrap,
                     &status,
                     &root,
@@ -1273,7 +1294,7 @@ impl Sandbox {
                     None,
                     &|path| check_mount(&protected, path),
                 )?;
-                return Ok(SpawnDecision::Confined(invocation));
+                return Ok(SpawnDecision::Confined(invocation, plan));
             }
             let reason = status.reason.unwrap_or_else(|| "bwrap unavailable".into());
             self.decide_unconfined(root, reason)
@@ -1304,7 +1325,7 @@ impl Sandbox {
     ) -> Result<(Child, Option<String>), String> {
         match self.decide(root, program, args, secrets)? {
             #[cfg(target_os = "linux")]
-            SpawnDecision::Confined(invocation) => invocation.spawn().map(|child| (child, None)),
+            SpawnDecision::Confined(invocation, _) => invocation.spawn().map(|child| (child, None)),
             SpawnDecision::Unconfined { root, reason } => {
                 let child = Self::unconfined_command(&root, program, args, "target")
                     .envs(secrets.iter().copied())
@@ -1412,7 +1433,7 @@ impl Sandbox {
             let (bwrap, status) = detect();
             #[cfg(target_os = "linux")]
             if status.available {
-                let invocation = self.command(
+                let (invocation, _) = self.command(
                     &bwrap,
                     &status,
                     &root,
@@ -1590,7 +1611,7 @@ impl Sandbox {
                 "{mode} workspace policy does not mount the workstation home"
             ));
         }
-        self.command(
+        let (invocation, _) = self.command(
             &bwrap,
             &status,
             &root,
@@ -1602,8 +1623,8 @@ impl Sandbox {
             &fds,
             workstation,
             &|path| check_mount(&protected, path),
-        )?
-        .output(cancellation, self.resource_permit.as_deref())
+        )?;
+        invocation.output(cancellation, self.resource_permit.as_deref())
     }
 
     #[cfg(target_os = "linux")]
@@ -1621,7 +1642,7 @@ impl Sandbox {
         inherited_fds: &[std::os::fd::RawFd],
         workstation: Option<&crate::workstation::Run>,
         check_mount: &impl Fn(&Path) -> Result<(), String>,
-    ) -> Result<Invocation, String> {
+    ) -> Result<(Invocation, ConfinedPlan), String> {
         use std::io::{Seek, Write};
         use std::os::fd::{AsRawFd, FromRawFd};
 
@@ -1629,6 +1650,14 @@ impl Sandbox {
         let network = !holds_profile_state
             && !self.settings.network_forbidden()
             && self.settings.sandbox.network == Network::Host;
+        // The summary of the confinement this invocation applies, recorded
+        // while the invocation is built: every decision below reports what
+        // it mounts or exports, so the summary can never drift from the
+        // built command.
+        let mut plan = ConfinedPlan {
+            network,
+            ..Default::default()
+        };
         // Managed workspace enforcement resolves before any mount: the
         // narrowing plan and the host grants are part of the bind layout.
         let policy = self.worker_policy(root, check_mount)?;
@@ -1658,6 +1687,7 @@ impl Sandbox {
             match source.canonicalize() {
                 Ok(source) => {
                     check_mount(&source)?;
+                    plan.readable.insert((dest.to_path_buf(), source.clone()));
                     command.arg("--ro-bind").arg(source).arg(dest);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1729,17 +1759,25 @@ impl Sandbox {
                     .arg("--bind")
                     .arg(workstation.upper().join("opt"))
                     .arg("/opt");
+                // The overlay layers make /usr/local and /opt writable.
+                plan.writable
+                    .insert((local.to_path_buf(), workstation.upper().join("local")));
+                plan.writable
+                    .insert((PathBuf::from("/opt"), workstation.upper().join("opt")));
             }
+            let home_mount = workstation.home_mount();
             command
                 .arg("--bind")
                 .arg(workstation.home())
-                .arg(workstation.home_mount());
+                .arg(home_mount);
+            plan.writable
+                .insert((home_mount.to_path_buf(), workstation.home()));
             // The inbox may contain hard links to the controller's store.
             // Mode bits alone do not stop the mapped owner from using chmod.
-            command
-                .arg("--ro-bind")
-                .arg(workstation.home().join("inbox"))
-                .arg(workstation.home_mount().join("inbox"));
+            let inbox = workstation.home().join("inbox");
+            let inbox_mount = home_mount.join("inbox");
+            command.arg("--ro-bind").arg(&inbox).arg(&inbox_mount);
+            plan.readable.insert((inbox_mount, inbox));
         }
         let cargo_bin = cargo.as_ref().map(|cargo| cargo.join("bin"));
         let program_path = Path::new(program);
@@ -1748,31 +1786,41 @@ impl Sandbox {
             .and_then(|bin| program_path.strip_prefix(bin).ok())
             .map(|suffix| Path::new(CARGO_HOME).join("bin").join(suffix))
             .unwrap_or_else(|| program_path.to_owned());
+        let root_writable = writable_files.is_none() && policy.narrowing.is_none();
         command
-            .arg(if writable_files.is_none() && policy.narrowing.is_none() {
-                "--bind"
-            } else {
-                "--ro-bind"
-            })
+            .arg(if root_writable { "--bind" } else { "--ro-bind" })
             .arg(root)
             .arg(root);
+        let root_mount = (root.to_path_buf(), root.to_path_buf());
+        if root_writable {
+            plan.writable.insert(root_mount);
+        } else {
+            plan.readable.insert(root_mount);
+        }
         let mut sealed_masks: Vec<PathBuf> = Vec::new();
-        if let Some(plan) = &policy.narrowing {
+        if let Some(narrowing) = &policy.narrowing {
             // The narrowed root is read-only. Apply the resolved decisions
             // in order: masks hide denied paths, binds re-materialize the
             // allowed ones. The masks stay writable until every mount point
             // exists; they are sealed read-only just before the chdir.
-            for op in &plan.ops {
+            for op in &narrowing.ops {
                 match op {
                     NarrowOp::Mask(path) => {
                         command.arg("--tmpfs").arg(path);
                         sealed_masks.push(path.clone());
+                        plan.readable.insert((path.clone(), path.clone()));
                     }
                     NarrowOp::Bind { path, write } => {
                         command
                             .arg(if *write { "--bind" } else { "--ro-bind" })
                             .arg(path)
                             .arg(path);
+                        let bind = (path.clone(), path.clone());
+                        if *write {
+                            plan.writable.insert(bind);
+                        } else {
+                            plan.readable.insert(bind);
+                        }
                     }
                 }
             }
@@ -1781,6 +1829,7 @@ impl Sandbox {
             let target_dir = root.join(target);
             if target_dir.exists() {
                 command.arg("--bind").arg(&target_dir).arg(&target_dir);
+                plan.writable.insert((target_dir.clone(), target_dir));
             }
         }
         // Git metadata is controller-owned; worker commands may not plant a
@@ -1791,23 +1840,61 @@ impl Sandbox {
             .is_ok_and(|meta| !meta.file_type().is_symlink())
         {
             command.arg("--ro-bind").arg(&git).arg(&git);
+            plan.readable.insert((git.clone(), git.clone()));
             if let Some((common, metadata)) = linked_git_metadata(root, &git) {
                 check_mount(&common)?;
                 if !metadata.starts_with(&common) {
                     return Err("worktree Git metadata is outside the common Git directory".into());
                 }
                 command.arg("--ro-bind").arg(&common).arg(&common);
+                plan.readable.insert((common.clone(), common.clone()));
             }
         }
         for file in writable_files.into_iter().flatten() {
             command.arg("--bind").arg(file).arg(file);
+            plan.writable.insert((file.clone(), file.clone()));
         }
         for mount in &policy.mounts {
             command
                 .arg(if mount.write { "--bind" } else { "--ro-bind" })
                 .arg(&mount.source)
                 .arg(&mount.target);
+            let bind = (mount.target.clone(), mount.source.clone());
+            if mount.write {
+                plan.writable.insert(bind);
+            } else {
+                plan.readable.insert(bind);
+            }
         }
+        // Record the environment allowlist exactly as the invocation sets
+        // it: the confined run sees only these variables.
+        plan.env.insert(
+            "HOME".to_string(),
+            workstation
+                .and_then(|ws| ws.home_mount().to_str())
+                .unwrap_or("/tmp/home")
+                .to_string(),
+        );
+        plan.env.insert("TMPDIR".to_string(), "/tmp".to_string());
+        plan.env
+            .insert("CARGO_HOME".to_string(), CARGO_HOME.to_string());
+        plan.env
+            .insert("RUSTUP_HOME".to_string(), RUSTUP_HOME.to_string());
+        plan.env
+            .insert("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string());
+        plan.env
+            .insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
+        plan.env.insert(
+            "PATH".to_string(),
+            std::env::join_paths(&path)
+                .map_err(|err| err.to_string())?
+                .to_string_lossy()
+                .into_owned(),
+        );
+        plan.env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            root.join(target).to_string_lossy().into_owned(),
+        );
         command
             .args([
                 "--remount-ro",
@@ -1840,15 +1927,19 @@ impl Sandbox {
             .arg("CARGO_TARGET_DIR")
             .arg(root.join(target));
         if let Some(workstation) = workstation {
-            command
-                .arg("--setenv")
-                .arg("CARGO_HOME")
-                .arg(workstation.home_mount().join(".cargo"));
+            let cargo_home = workstation.home_mount().join(".cargo");
+            plan.env.insert(
+                "CARGO_HOME".to_string(),
+                cargo_home.to_string_lossy().into_owned(),
+            );
+            command.arg("--setenv").arg("CARGO_HOME").arg(cargo_home);
         }
         // The home variables above point at the sandbox's copies of the
         // controller's configured toolchain paths, never at its real home.
         for name in ["LANG", "TERM", "RUSTUP_TOOLCHAIN"] {
             if let Some(value) = std::env::var_os(name) {
+                plan.env
+                    .insert(name.to_string(), value.to_string_lossy().into_owned());
                 command.arg("--setenv").arg(name).arg(value);
             }
         }
@@ -1873,6 +1964,9 @@ impl Sandbox {
                 if reserved_env(name) || name.contains('\0') || value.contains('\0') {
                     return Err("invalid or reserved sandbox environment name/value".into());
                 }
+                // The wrapper below exports the named secrets inside the
+                // sandbox; the confined run sees their values too.
+                plan.env.insert((*name).to_string(), (*value).to_string());
                 write!(file, "--setenv\0ENTROPY_WORKER_VALUE_{index}\0{value}\0")
                     .map_err(|err| err.to_string())?;
             }
@@ -1946,18 +2040,21 @@ impl Sandbox {
             command.arg("--");
         }
         command.arg(program).args(args);
-        Ok(Invocation {
-            command,
-            status_read,
-            status_write,
-            secret_fd,
-            inherited_fds: inherited_fds.to_vec(),
-            network_notice: if network {
-                "host"
-            } else {
-                self.settings.isolated_network_notice(holds_profile_state)
+        Ok((
+            Invocation {
+                command,
+                status_read,
+                status_write,
+                secret_fd,
+                inherited_fds: inherited_fds.to_vec(),
+                network_notice: if network {
+                    "host"
+                } else {
+                    self.settings.isolated_network_notice(holds_profile_state)
+                },
             },
-        })
+            plan,
+        ))
     }
 }
 
