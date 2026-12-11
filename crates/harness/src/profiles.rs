@@ -986,3 +986,49 @@ mod auto_review_identity_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod sandbox_restriction_tests {
+    // t_cec49131: the panel control shows the saved sandbox setting, and the note must not promise
+    // an unconfined run for specialist cards. This pins the override: a non-general profile forces
+    // mode=required and network=none whatever the project saved, and a general profile keeps it.
+    use super::*;
+    use crate::sandbox::{Mode, Network, Policy, ProjectSettings};
+
+    fn profile(id: &str) -> Profile {
+        Profile {
+            id: id.into(),
+            project_id: "project".into(),
+            archived: false,
+            config: ProfileConfig {
+                name: id.into(),
+                ..ProfileConfig::default()
+            },
+        }
+    }
+
+    fn relaxed() -> ProjectSettings {
+        ProjectSettings {
+            sandbox: Policy {
+                mode: Mode::Off,
+                network: Network::Host,
+                ..Policy::default()
+            },
+            ..ProjectSettings::default()
+        }
+    }
+
+    #[test]
+    fn a_general_profile_keeps_the_saved_setting_a_specialist_forces_required_and_none() {
+        let mut general = relaxed();
+        profile(GENERAL).restrict_sandbox(&mut general);
+        assert_eq!(general.sandbox.mode, Mode::Off);
+        assert_eq!(general.sandbox.network, Network::Host);
+        for id in ["specialist-1", "reviewer"] {
+            let mut saved = relaxed();
+            profile(id).restrict_sandbox(&mut saved);
+            assert_eq!(saved.sandbox.mode, Mode::Required, "{id}");
+            assert_eq!(saved.sandbox.network, Network::None, "{id}");
+        }
+    }
+}

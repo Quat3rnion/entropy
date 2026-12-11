@@ -336,3 +336,13 @@ The `m740 providers layout` test covers the restructured page: configured provid
 `suites/pillnav.cjs` covers the segmented pill tab rows. A row whose tabs fit is vertically centered with the track's symmetric 2px and
 no dead bottom gap; a row narrowed until it scrolls carries `.overflowing` (set by `lib/overflow.js`), keeps the 8px overlay-scrollbar
 room (GitHub issue #3) and keeps every label inside the track; the card inspector's wrapped drawer rows keep 2px and wrap into rows.
+
+## Worker sandbox control (t_cec49131)
+
+`suites/sandbox-mode.cjs` covers the worker sandbox control in Control Center → Project workflow. The read-only pass mocks
+`GET`/`PATCH /api/projects/{project}/settings` with a fake that merges a partial `sandbox` object and echoes the merged
+settings back, like the controller: it checks the saved values show in the pickers, one partial PATCH for mode and network,
+the echo confirmation before success, the keyboard path, the override note, the viewer and operator gating, the unavailable
+state, a rejected save, and unsaved edits surviving a board poll. The `WRITE` test uses the real scratch controller: it
+switches a project from required/none to off/host through the UI, reads the settings back to prove persistence, and checks
+the read-only row on the Projects page shows the same posture.

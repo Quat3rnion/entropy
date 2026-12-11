@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {summaryRow, summaryRows, viewRows, costOf, costPath, weekStart, sandboxText, toggleArchived} from '../src/lib/projects.js';
+import {summaryRow, summaryRows, viewRows, costOf, costPath, weekStart, sandboxText, sandboxPosture, SANDBOX_MODES, SANDBOX_NETWORKS, toggleArchived} from '../src/lib/projects.js';
 import {nestSessions, groupSessions, sessionCounts, projectFilterOptions} from '../src/lib/sessions.js';
 import {sanitize} from '../src/lib/prefs.js';
 
@@ -79,6 +79,29 @@ test('m736 sandbox words and archive toggle', () => {
   assert.deepEqual(sandboxText({}), {mode: 'unknown', net: 'network unknown', detail: null});
   assert.deepEqual(sandboxText({mode: 'other', network: 'custom'}), {mode: 'other', net: 'network setting: custom', detail: null});
   assert.deepEqual(toggleArchived(['a'], 'b'), ['a', 'b']); assert.deepEqual(toggleArchived(['a', 'b'], 'a'), ['b']);
+});
+
+test('t_cec49131 sandbox words: the display and the control share one vocabulary', () => {
+  // The option list is the single source: every mode it names renders the same words in the
+  // read-only display (sandboxText) and in the control's picker (ProjectSandbox.svelte).
+  assert.deepEqual(SANDBOX_MODES.map(m => m.value), ['required', 'best_effort', 'off'], 'the order follows the controller Mode enum');
+  assert.deepEqual(SANDBOX_NETWORKS.map(n => n.value), ['none', 'host']);
+  for (const m of SANDBOX_MODES) {
+    const text = sandboxText({mode: m.value, network: 'none'});
+    assert.equal(text.mode, m.label);
+    assert.equal(text.detail, m.detail);
+  }
+});
+
+test('t_cec49131 sandbox posture: a half-reported or unknown posture is null, never a guess', () => {
+  assert.deepEqual(sandboxPosture({sandbox: {mode: 'off', network: 'host', browser_allowlist: []}}), {mode: 'off', network: 'host'});
+  assert.equal(sandboxPosture(null), null);
+  assert.equal(sandboxPosture(undefined), null);
+  assert.equal(sandboxPosture({}), null);
+  assert.equal(sandboxPosture({sandbox: null}), null);
+  assert.equal(sandboxPosture({sandbox: {mode: 'required'}}), null, 'a network-less answer is unknown');
+  assert.equal(sandboxPosture({sandbox: {mode: 'off', network: 'mesh'}}), null);
+  assert.equal(sandboxPosture({sandbox: {mode: 'whatever', network: 'host'}}), null);
 });
 
 const S = (id, project, status = 'completed', updated = '2026-12-01T00:00:00Z', parent_id = null) => ({s: {id, project, status, updated_at: updated, parent_id, agent: 'a', goal: id}, pinned: false, archived: false});

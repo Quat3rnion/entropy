@@ -43,6 +43,7 @@ names.push('titlebar');
 names.push('resources');
 names.push('run-budget');
 names.push('auto-dispatch');
+names.push('sandbox-mode');
 names.push('mcp-secrets');
 names.push('plan-review');
 names.push('pillnav');

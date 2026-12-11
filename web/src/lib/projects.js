@@ -84,16 +84,34 @@ export function viewRows(rows, {q = '', sort = 'activity', show = 'active', arch
   return out;
 }
 
+// Worker sandbox posture (crates/harness/src/sandbox.rs: Mode and Network). One list feeds both the
+// read-only display (sandboxText, Projects page) and the control (ProjectSandbox.svelte, Control
+// Center), so the words cannot drift apart. The values are the controller's snake_case API values;
+// the settings PATCH sends them unchanged. The order follows the controller's Mode enum.
+export const SANDBOX_MODES = [
+  {value: 'required', label: 'Required', detail: 'No unconfined fallback.'},
+  {value: 'best_effort', label: 'Best effort', detail: 'If the sandbox is unavailable, the controller may allow an unconfined run.'},
+  {value: 'off', label: 'Trusted local', detail: 'If the controller allows an unconfined run, it has no filesystem isolation.'},
+];
+export const SANDBOX_NETWORKS = [
+  {value: 'none', label: 'None', detail: 'The worker has no network; host loopback is not reachable.'},
+  {value: 'host', label: 'Host', detail: 'The worker may use the host network.'},
+];
+
+/** The saved posture from one project settings answer: {mode, network}, or null when the controller did not report a usable one. A half-reported posture is unknown. */
+export function sandboxPosture(settings) {
+  const sb = settings && typeof settings === 'object' ? settings.sandbox : null;
+  const mode = sb && SANDBOX_MODES.some(m => m.value === sb.mode) ? sb.mode : null;
+  const network = sb && SANDBOX_NETWORKS.some(n => n.value === sb.network) ? sb.network : null;
+  return mode !== null && network !== null ? {mode, network} : null;
+}
+
 /** Plain words for the sandbox settings, or null when unknown. */
 export function sandboxText(sb) {
   if (!sb) return null;
   const net = sb.offline ? 'offline' : sb.localOnly ? 'local only' : sb.network ? `network setting: ${sb.network}` : 'network unknown';
-  switch (sb.mode) {
-    case 'off': return {mode: 'Trusted local', net, detail: 'If the controller allows an unconfined run, it has no filesystem isolation.'};
-    case 'best_effort': return {mode: 'Best effort', net, detail: 'If the sandbox is unavailable, the controller may allow an unconfined run.'};
-    case 'required': return {mode: 'Required', net, detail: 'No unconfined fallback.'};
-    default: return {mode: sb.mode ?? 'unknown', net, detail: null};
-  }
+  const mode = SANDBOX_MODES.find(m => m.value === sb.mode);
+  return mode ? {mode: mode.label, net, detail: mode.detail} : {mode: sb.mode ?? 'unknown', net, detail: null};
 }
 
 export const toggleArchived = (list, id) => (list.includes(id) ? list.filter(x => x !== id) : [...list, id].slice(-200));
