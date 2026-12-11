@@ -6,6 +6,7 @@
   import Markdown from './Markdown.svelte';
   import OuiChart from './OuiChart.svelte';
   import {badgeTone} from '../lib/openui.js';
+  import {overflowing} from '../lib/overflow.js';
   let {node, ctx} = $props();
   const fid = $derived(`${ctx.uid}-${node.id}`);
   let tab = $state(0);
@@ -35,7 +36,7 @@
 {:else if node.type === 'Tabs'}
   {@const n = node.children.length}
   <div class="oui-tabs" data-oui="Tabs">
-    <div class="seg scroll" role="tablist" aria-label="Tabs">
+    <div class="seg scroll" role="tablist" aria-label="Tabs" use:overflowing>
       {#each node.children as t, i (t.id)}<button type="button" role="tab" id="{fid}-t{i}" aria-selected={tab === i} aria-controls="{fid}-p" tabindex={tab === i ? 0 : -1} onclick={() => (tab = i)} onkeydown={e => tabKey(e, i, n)}>{t.props.label}</button>{/each}
     </div>
     <div class="oui-stack" id="{fid}-p" role="tabpanel" aria-labelledby="{fid}-t{tab}">{#if node.children[tab]}{#each node.children[tab].children as c (c.id)}<Self node={c} {ctx} />{/each}{/if}</div>

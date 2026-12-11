@@ -16,7 +16,9 @@ for (const sel of ['.user-pop', '.info-pop']) {
   });
 }
 
-test('scrolling tab rows leave room under the labels for an overlay scrollbar', () => {
-  assert.match(rule(".seg.scroll[role='tablist']"), /padding-bottom: 8px;/);
+test('tab rows reserve overlay-scrollbar room only while they scroll', () => {
+  assert.match(rule(".seg.scroll[role='tablist'].overflowing"), /padding-bottom: 8px;/);
+  assert.doesNotMatch(css, /^\.seg\.scroll\[role='tablist'\] \{/m, 'a row that fits keeps the track padding, so the pills stay centered (t_6310847e)');
+  assert.match(rule(".drawer .seg.scroll[role='tablist']"), /padding-bottom: 2px;/, 'wrapped drawer rows keep the track padding');
   assert.doesNotMatch(rule('.seg.scroll'), /padding-bottom/, 'toolbar rows keep the height of the input beside them');
 });

@@ -330,3 +330,9 @@ that are not listed, Backspace, the exact saved list), the profile tool rule row
 HTTP status, API path or cipher name in visible text, the warnings kept, and the detail in Details disclosures. `M740_BEFORE=1
 GREP='m740 providers: visible'` saves only the full-page Providers screenshot (used for the before image).
 The `m740 providers layout` test covers the restructured page: configured providers only, the Add provider picker (badges, search, keyboard, Escape), and the setup each entry opens. Other suites open the form with `H.addProvider(t, presetId | 'custom')` from `suites/orchestrator.cjs`.
+
+## Pill tab rows (t_6310847e)
+
+`suites/pillnav.cjs` covers the segmented pill tab rows. A row whose tabs fit is vertically centered with the track's symmetric 2px and
+no dead bottom gap; a row narrowed until it scrolls carries `.overflowing` (set by `lib/overflow.js`), keeps the 8px overlay-scrollbar
+room (GitHub issue #3) and keeps every label inside the track; the card inspector's wrapped drawer rows keep 2px and wrap into rows.

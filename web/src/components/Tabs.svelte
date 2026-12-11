@@ -1,4 +1,5 @@
 <script>
+  import {overflowing} from '../lib/overflow.js';
   // Segmented tab list with roving tabindex. The parent renders the matching tabpanel.
   let {tabs, value = $bindable(), label, idPrefix = 'tab', onchange} = $props();
   function move(e, i) {
@@ -19,7 +20,7 @@
   });
 </script>
 
-<div class="seg scroll" role="tablist" aria-label={label} bind:this={list}>
+<div class="seg scroll" role="tablist" aria-label={label} bind:this={list} use:overflowing>
   {#each tabs as t, i (t.id)}
     <button role="tab" id="{idPrefix}-{t.id}" aria-selected={value === t.id} aria-controls="{idPrefix}-panel"
       tabindex={value === t.id ? 0 : -1} class:on={value === t.id}

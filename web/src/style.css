@@ -187,11 +187,14 @@ kbd { border: 1px solid var(--line-strong); border-radius: var(--r-sm); padding:
     linear-gradient(to right, var(--line-strong), transparent) left / 14px 100% no-repeat scroll,
     linear-gradient(to left, var(--line-strong), transparent) right / 14px 100% no-repeat scroll,
     var(--bg); }
-/* The card inspector is narrow and has many tabs: wrap them into rows, so every tab is visible. */
+/* WebKitGTK draws overlay scrollbars on top of the content (GitHub issue #3): a tab row that really scrolls keeps room under its labels.
+   The room is opt-in (t_6310847e): lib/overflow.js sets .overflowing only while scrollWidth > clientWidth, so a row whose tabs fit keeps
+   the track's symmetric 2px and the pills stay centered. Toolbar rows that sit beside an input keep the input's height, so the room is
+   for tab lists only. */
+.seg.scroll[role='tablist'].overflowing { padding-bottom: 8px; }
+/* The card inspector is narrow and has many tabs: wrap them into rows, so every tab is visible. A wrapped row never scrolls and never
+   takes the scrollbar room; this rule stands after the one above, so it wins for drawer rows at equal specificity. */
 .drawer .seg.scroll[role='tablist'] { display: flex; flex-wrap: wrap; overflow: visible; padding-bottom: 2px; background: var(--bg); }
-/* WebKitGTK draws overlay scrollbars on top of the content (GitHub issue #3): a scrolling tab row keeps room under its labels. Toolbar
-   rows that sit beside an input keep the input's height, so the room is for tab lists only. */
-.seg.scroll[role='tablist'] { padding-bottom: 8px; }
 .seg.fill { display: flex; width: 100%; }
 
 /* Form fields */
