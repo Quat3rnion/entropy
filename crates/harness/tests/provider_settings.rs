@@ -407,6 +407,162 @@ fn x_should_retry_true_keeps_retrying_within_the_budget() {
     );
 }
 
+/// Sign a provider in through a loopback OAuth mock whose model discovery
+/// always answers `503` with the given `x-should-retry` stance, grant it one
+/// retry, then run Test discovery once. Returns the number of discovery
+/// requests that one Test made and the probe result.
+fn oauth_discovery_refusal_probe(should_retry: &'static str) -> (usize, Value) {
+    use harness::auth::Role;
+    use tiny_http::Header;
+    use url::Url;
+
+    let discovery = Arc::new(AtomicUsize::new(0));
+    let sink = discovery.clone();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", server.server_addr());
+    std::thread::spawn(move || {
+        while let Ok(mut request) = server.recv() {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let url = request.url().to_string();
+            if url == "/api/v1/auth/keys" {
+                // The sign-in token exchange; never re-requested by a probe.
+                let _ = request.respond(
+                    Response::from_string(r#"{"key":"mock-oauth-access-token"}"#)
+                        .with_status_code(StatusCode(200)),
+                );
+            } else if url == "/api/v1/models/user" {
+                // Model discovery: a retriable failure that may carry a stance.
+                sink.fetch_add(1, Ordering::SeqCst);
+                let _ = request.respond(
+                    Response::from_string(r#"{"error":"busy"}"#)
+                        .with_status_code(StatusCode(503))
+                        .with_header(Header::from_bytes("x-should-retry", should_retry).unwrap()),
+                );
+            } else {
+                let _ = request.respond(
+                    Response::from_string(format!("unexpected {url}"))
+                        .with_status_code(StatusCode(404)),
+                );
+            }
+        }
+    });
+
+    let dir = Controller::scratch("provider-settings-oauth-refusal");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("models-dev.json"),
+        json!({"openrouter": {"models": {"vendor/fallback-chat": {}}}}).to_string(),
+    )
+    .unwrap();
+    let controller = Controller::open_fixture(&dir, 1).unwrap();
+    controller
+        .auth
+        .set_password("operator", Role::Operator, "oauth-refusal-test")
+        .unwrap();
+    let operator = controller
+        .auth
+        .authenticate("operator", "oauth-refusal-test")
+        .unwrap()
+        .unwrap();
+    let api = Api::new(Arc::new(controller)).with_provider_oauth_mock(&origin);
+
+    let (status, body) = api.handle_with_auth(
+        "POST",
+        "/api/providers/oauth/start",
+        &json!({
+            "preset": "openrouter", "name": "openrouter",
+            "callback_uri": "https://panel.example/api/providers/oauth/callback",
+            "resource": "azure-resource", "project": "cloud-project",
+        })
+        .to_string(),
+        Some(&operator.token),
+    );
+    assert_eq!(status, 200, "{body}");
+    let pending: Value = serde_json::from_str(&body).unwrap();
+    let authorize = Url::parse(pending["authorize_url"].as_str().unwrap()).unwrap();
+    let redirect = authorize
+        .query_pairs()
+        .find(|(key, _)| key == "callback_url")
+        .unwrap()
+        .1;
+    let attempt = format!(
+        "/api/providers/oauth/attempts/{}",
+        pending["id"].as_str().unwrap()
+    );
+    let (status, body) = api.handle_with_auth(
+        "POST",
+        &format!("{attempt}/paste"),
+        &json!({"redirect": format!("{redirect}&code=test")}).to_string(),
+        Some(&operator.token),
+    );
+    assert_eq!(status, 200, "{body}");
+    let signed_in: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(signed_in["status"], "complete", "{signed_in}");
+    let provider_id = signed_in["provider_id"].as_str().unwrap().to_string();
+
+    // Grant one retry, so a retriable failure would be re-sent unless the
+    // provider explicitly refuses the resend.
+    let mut settings = read_provider(&api, &provider_id);
+    assert!(!settings.is_null(), "the signed-in provider must be listed");
+    settings["max_retries"] = json!(1);
+    settings["retry_base_delay_ms"] = json!(5);
+    let (status, body) = api.handle(
+        "PUT",
+        &format!("/api/providers/{provider_id}"),
+        &settings.to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let before = discovery.load(Ordering::SeqCst);
+    let (status, body) = api.handle("POST", &format!("/api/providers/{provider_id}/test"), "");
+    assert_eq!(status, 200, "{body}");
+    let result = parsed(&body);
+    let sent = discovery.load(Ordering::SeqCst) - before;
+    (sent, result)
+}
+
+#[test]
+fn oauth_model_discovery_never_resends_when_x_should_retry_is_false() {
+    // Test/Refresh on a signed-in provider reaches discovery through the
+    // OAuth transport. A 503 that explicitly refuses a resend must end the
+    // probe at one authenticated GET and surface the refusal: a second
+    // request would duplicate a call the provider forbade, and may bill for
+    // it twice.
+    let (sent, result) = oauth_discovery_refusal_probe("false");
+    assert_eq!(
+        result["ok"], false,
+        "a refused discovery must surface the failure: {result}"
+    );
+    assert_eq!(result["status"], 503, "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Model service returned HTTP 503."),
+        "the refusal must surface the provider's own status: {result}"
+    );
+    assert_eq!(
+        sent, 1,
+        "x-should-retry: false must never be re-sent, whatever the budget"
+    );
+}
+
+#[test]
+fn oauth_model_discovery_true_keeps_retrying_within_the_budget() {
+    // The control for the test above: an explicit "may retry" leaves the
+    // existing policy intact — one attempt plus max_retries, then the error.
+    let (sent, result) = oauth_discovery_refusal_probe("true");
+    assert_eq!(
+        result["ok"], false,
+        "a permanently failing endpoint must fail: {result}"
+    );
+    assert_eq!(
+        sent, 2,
+        "x-should-retry: true must keep the existing one-attempt-plus-budget behaviour"
+    );
+}
+
 #[test]
 fn request_timeout_is_enforced_against_a_slow_endpoint() {
     let server = Server::http("127.0.0.1:0").unwrap();

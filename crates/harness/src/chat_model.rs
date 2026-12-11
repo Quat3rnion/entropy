@@ -1255,7 +1255,14 @@ fn probe_inner(
             match request.send() {
                 Ok(response) => {
                     let status = response.status().as_u16();
-                    if attempt < max && (status == 429 || status >= 500) {
+                    // An explicit `x-should-retry: false` ends the probe at
+                    // once, whatever the budget: the refusal is surfaced below
+                    // like any other HTTP failure, and a second authenticated
+                    // GET would duplicate a request the provider forbade.
+                    if attempt < max
+                        && (status == 429 || status >= 500)
+                        && retry_stance(response.headers()) != Some(false)
+                    {
                         attempt += 1;
                         std::thread::sleep(retry_backoff(base, attempt));
                         continue;
