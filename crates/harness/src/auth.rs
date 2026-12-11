@@ -1,5 +1,7 @@
 //! Operator credentials and opaque sessions for a local controller.
 
+pub mod push;
+
 use argon2::{
     password_hash::{Error as PasswordError, PasswordHasher, PasswordVerifier},
     Argon2,
@@ -88,6 +90,7 @@ impl AuthStore {
              );",
         )
         .map_err(storage_error)?;
+        push::ensure_schema(&db)?;
         Ok(Self {
             db: std::sync::Mutex::new(db),
         })
