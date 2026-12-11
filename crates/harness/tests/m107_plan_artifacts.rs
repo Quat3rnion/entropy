@@ -3,6 +3,7 @@
 //! transactional generation of an approved plan. Loopback model only; no Web.
 
 use harness::agents::{AgentDefinition, AgentScope};
+use harness::tool_permissions::{PermissionSet, ToolPermission, ToolRule};
 use harness::{controller::Controller, server::Api};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -219,6 +220,14 @@ fn draft_plan(f: &Fixture) -> (String, Value) {
     assert_eq!(status, 201, "{plan}");
     let id = plan["id"].as_str().unwrap().to_owned();
     (id, plan)
+}
+
+/// One fixture answer that is a tool call: the model asks for the tool with
+/// the given name and JSON arguments.
+fn tool_answer(id: &str, name: &str, arguments: Value) -> Value {
+    json!({"choices":[{"message":{"tool_calls":[{"id":id,"type":"function",
+        "function":{"name":name,"arguments":arguments.to_string()}}]}}],
+        "usage":{"prompt_tokens":1000,"completion_tokens":10}})
 }
 
 fn roles_of(drafted: &Value) -> Vec<String> {
@@ -811,14 +820,18 @@ fn review_transitions_enforce_the_state_machine() {
 fn a_revision_feedback_must_name_a_role() {
     let f = Fixture::new("revise-naming");
     let (id, _) = draft_plan(&f);
-    f.serve(
+    let model = f.serve(
         "plan-model",
         vec![
+            // First draft: builder, fan-out, merge.
             answer("builder draft"),
             answer("critique"),
             answer("criteria"),
             answer("refs"),
             merge_answer("draft one", &[], &[], &[], json!([])),
+            // Revision: the named role (critic) re-runs, then the merge.
+            answer("Winter closure covered."),
+            merge_answer("draft two", &[], &[], &[], json!([])),
         ],
     );
     let (status, drafted) = f.call(
@@ -827,31 +840,66 @@ fn a_revision_feedback_must_name_a_role() {
         json!({"swarm_size": 1}),
     );
     assert_eq!(status, 200, "{drafted}");
+    let ready = drafted["revision"].as_str().unwrap().to_owned();
+
+    // Feedback that names no role is refused at the review call itself:
+    // the decision is not recorded, and the plan stays ready for review,
+    // so the operator can retry. Recording it would brick the plan: every
+    // later draft refuses such a rationale, and review and edit both wait
+    // for ready_for_review.
+    let (status, body) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({
+            "action": "request_revision",
+            "revision": ready,
+            "comment": "Make it better."
+        }),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("names no swarm role"),
+        "{body}"
+    );
+    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
+    assert_eq!(status, 200);
+    assert_eq!(fetched["state"], "ready_for_review");
+    assert!(fetched["review"].is_null());
+
+    // The operator retries with feedback that names a role: accepted, and
+    // the revision re-runs that role into a new revision.
     let (status, revised) = f.call(
         "POST",
         &format!("/api/plans/{id}/review"),
         json!({
             "action": "request_revision",
-            "revision": drafted["revision"],
-            "comment": "Make it better."
+            "revision": ready,
+            "comment": "Critic: cover the winter closure."
         }),
     );
     assert_eq!(status, 200, "{revised}");
-
-    // Feedback that names no role cannot start a revision.
-    let (status, body) = f.call(
+    assert_eq!(revised["state"], "revision_requested");
+    let calls_before = model.calls.load(Ordering::SeqCst);
+    let (status, redrafted) = f.call(
         "POST",
         &format!("/api/plans/{id}/draft"),
         json!({"swarm_size": 1}),
     );
-    assert_eq!(status, 400, "{body}");
-    assert!(body["error"]
-        .as_str()
-        .unwrap()
-        .contains("names no swarm role"));
-    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
-    assert_eq!(status, 200);
-    assert_eq!(fetched["state"], "revision_requested");
+    assert_eq!(status, 200, "{redrafted}");
+    assert_eq!(redrafted["state"], "ready_for_review");
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        calls_before + 2,
+        "only the named role and the merge re-ran"
+    );
+    assert_ne!(
+        redrafted["revision"].as_str().unwrap(),
+        ready,
+        "the revision produced a new revision"
+    );
 }
 
 #[test]
@@ -1505,4 +1553,478 @@ fn preview_is_readable_by_viewers_but_generation_needs_the_operator() {
     );
     assert_eq!(status, 200, "{generated}");
     assert_eq!(count_generated(&owner.token), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Review findings (card t_91ba88ec): revision integrity, feedback
+// validation, extra-role permissions, revision merge input, revision
+// intent across a failed run, and a multibyte role name.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_revision_must_change_the_revision_when_the_steps_change() {
+    let f = Fixture::new("digest");
+    let (id, _) = draft_plan(&f);
+    let steps_one = json!([
+        {"id": "step-a", "title": "Close the deck",
+         "description": "Close the deck to winter traffic.", "deps": []},
+        {"id": "step-b", "title": "Rebuild the deck",
+         "description": "Rebuild the deck.", "deps": ["step-a"]}
+    ]);
+    // The same prose, a different step graph: step-b no longer depends on
+    // step-a. Generation reads the steps, so this must be a new revision.
+    let steps_two = json!([
+        {"id": "step-a", "title": "Close the deck",
+         "description": "Close the deck to winter traffic.", "deps": []},
+        {"id": "step-b", "title": "Rebuild the deck",
+         "description": "Rebuild the deck.", "deps": []}
+    ]);
+    let model = f.serve(
+        "plan-model",
+        vec![
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer("# Final", &[], &[], &[], steps_one),
+            // Revision: the named role re-runs, the merge keeps the prose.
+            answer("critic note"),
+            merge_answer("# Final", &[], &[], &[], steps_two),
+        ],
+    );
+    f.price(&model);
+
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let first = drafted["revision"].as_str().unwrap().to_owned();
+
+    let (status, revised) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({
+            "action": "request_revision",
+            "revision": first,
+            "comment": "Critic: drop the dependency."
+        }),
+    );
+    assert_eq!(status, 200, "{revised}");
+
+    let (status, redrafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{redrafted}");
+    let second = redrafted["revision"].as_str().unwrap().to_owned();
+    assert_ne!(
+        second, first,
+        "a step change kept the same revision: an approved preview could \
+         then generate a different graph than the one reviewed"
+    );
+
+    // Approve the new revision and generate: the written graph is the
+    // previewed one (no dependency edge), bound to the new revision.
+    let (status, approved) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({"action": "approve", "revision": second}),
+    );
+    assert_eq!(status, 200, "{approved}");
+    let (status, graph) = preview(&f, &id);
+    assert_eq!(status, 200, "{graph}");
+    assert_eq!(graph["revision"], json!(second));
+    let edges = graph["edges"].as_array().unwrap();
+    assert!(edges.is_empty(), "{edges:?}");
+    let (status, generated) = generate(&f, &id, &second);
+    assert_eq!(status, 200, "{generated}");
+    assert_eq!(generated_cards(&f, &id).len(), 2);
+}
+
+#[test]
+fn a_denied_extra_role_tool_is_denied() {
+    let f = Fixture::new("denied-extra-tool");
+    let (id, _) = draft_plan(&f);
+    f.controller
+        .agents
+        .create_named(&AgentDefinition {
+            name: "auditor".into(),
+            soul_md: String::new(),
+            system_prompt: "You audit plans for risks.".into(),
+            model: String::new(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: vec!["read".into()],
+            scope: AgentScope::Project(f.project.clone()),
+        })
+        .unwrap();
+    // The stored policy denies read even though the role's allowlist has
+    // it: a denial for a listed tool must still be a denial.
+    f.controller
+        .permissions
+        .set(
+            "auditor",
+            &PermissionSet {
+                default: ToolPermission::Allow,
+                order: None,
+                rules: vec![ToolRule::legacy("read", ToolPermission::Deny)],
+            },
+        )
+        .unwrap();
+    let model = f.serve(
+        "plan-model",
+        vec![
+            // First draft: builder, the fan-out roles (plain text for
+            // every role, whatever order the gate runs them in), merge.
+            answer("draft text"),
+            answer("draft text"),
+            answer("draft text"),
+            answer("draft text"),
+            answer("draft text"),
+            merge_answer("# Final", &[], &[], &[], json!([])),
+            // The revision re-runs the extra role alone - a serial path,
+            // never the fan-out gate - and it asks for a tool its stored
+            // policy denies.
+            tool_answer("call-1", "read", json!({"path": "NOTES.md"})),
+        ],
+    );
+    f.price(&model);
+
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({
+            "swarm_size": 1,
+            "roles": [{"name": "security-audit",
+                       "prompt": "Audit the draft for risks.",
+                       "agent": "auditor"}],
+        }),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let ready = drafted["revision"].as_str().unwrap().to_owned();
+
+    let (status, revised) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({
+            "action": "request_revision",
+            "revision": ready,
+            "comment": "security-audit: rerun the audit with read."
+        }),
+    );
+    assert_eq!(status, 200, "{revised}");
+
+    // The stored denial is enforced on the extra-role run: the run fails
+    // with the denial and the launch stops before the merge.
+    let (status, body) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("denied for agent auditor"),
+        "{body}"
+    );
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        7,
+        "the launch stopped at the denied role: the merge never ran"
+    );
+    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
+    assert_eq!(status, 200);
+    let provenance = fetched["provenance"].as_array().unwrap();
+    assert_eq!(provenance.len(), 7, "{provenance:?}");
+    assert_eq!(provenance[6]["role"], "security-audit");
+    assert_eq!(provenance[6]["outcome"], "failed");
+    assert!(provenance[6]["error"]
+        .as_str()
+        .unwrap()
+        .contains("denied for agent auditor"));
+}
+
+#[test]
+fn a_revision_merge_receives_the_structured_plan() {
+    let f = Fixture::new("revise-structured");
+    let (id, _) = draft_plan(&f);
+    let model = f.serve(
+        "plan-model",
+        vec![
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("Ref: winter standards."),
+            merge_answer(
+                "# Bridge plan",
+                &["Ref: winter standards."],
+                &["The deck passes load test 42."],
+                &[],
+                json!([
+                    {"id": "step-a", "title": "Close the deck",
+                     "description": "Close the deck to winter traffic.", "deps": []},
+                    {"id": "step-b", "title": "Rebuild the deck",
+                     "description": "Rebuild the deck.", "deps": ["step-a"]}
+                ]),
+            ),
+            // Revision: the named role (acceptance) re-runs, then the
+            // merge keeps the references and the step graph.
+            answer("Acceptance criteria strengthened."),
+            merge_answer(
+                "# Bridge plan",
+                &["Ref: winter standards."],
+                &["The deck passes load test 42."],
+                &[],
+                json!([
+                    {"id": "step-a", "title": "Close the deck",
+                     "description": "Close the deck to winter traffic.", "deps": []},
+                    {"id": "step-b", "title": "Rebuild the deck",
+                     "description": "Rebuild the deck.", "deps": ["step-a"]}
+                ]),
+            ),
+        ],
+    );
+    f.price(&model);
+
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let ready = drafted["revision"].as_str().unwrap().to_owned();
+
+    let (status, revised) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({
+            "action": "request_revision",
+            "revision": ready,
+            "comment": "Acceptance: strengthen the criteria."
+        }),
+    );
+    assert_eq!(status, 200, "{revised}");
+
+    let (status, redrafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{redrafted}");
+    assert_eq!(redrafted["state"], "ready_for_review");
+
+    // The revision merge prompt carries the structured plan: the step ids,
+    // the dependency and the references, not only the old markdown.
+    let prompts = model.prompts();
+    let merge_prompt = &prompts[prompts.len() - 1];
+    for expected in [
+        "step-a",
+        "step-b",
+        "deps: step-a",
+        "Ref: winter standards.",
+        "The deck passes load test 42.",
+    ] {
+        assert!(
+            merge_prompt.contains(expected),
+            "the revision merge prompt is missing {expected:?}: {merge_prompt}"
+        );
+    }
+
+    // And the new revision keeps them: the references and the step graph
+    // survive an acceptance-only revision.
+    assert_eq!(
+        redrafted["sections"]["research_refs"],
+        json!(["Ref: winter standards."])
+    );
+    let steps = redrafted["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[1]["deps"], json!(["step-a"]));
+}
+
+#[test]
+fn a_stopped_revision_retry_resumes_the_revision() {
+    let f = Fixture::new("revise-resume");
+    let (id, _) = draft_plan(&f);
+    let model = f.serve(
+        "plan-model",
+        vec![
+            // First draft: builder, fan-out, merge.
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer("draft one", &[], &[], &[], json!([])),
+            // Retry of the revision: the named role (critic), then merge.
+            answer("Winter closure covered."),
+            merge_answer("draft two", &[], &[], &[], json!([])),
+        ],
+    );
+    f.price(&model);
+
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let ready = drafted["revision"].as_str().unwrap().to_owned();
+    let (status, revised) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({
+            "action": "request_revision",
+            "revision": ready,
+            "comment": "Critic: the winter closure needs a traffic plan."
+        }),
+    );
+    assert_eq!(status, 200, "{revised}");
+
+    // The revision launch stops at a zero ceiling: the named role never
+    // reaches a model, and the run is recorded as stopped.
+    let (status, body) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1, "cost_ceiling_usd": 0.0}),
+    );
+    assert_eq!(status, 409, "{body}");
+    let calls_stopped = model.calls.load(Ordering::SeqCst);
+    assert_eq!(calls_stopped, 5, "the ceiling stopped the launch");
+
+    // The revision intent survives the stopped run: the plan waits for a
+    // revision, not for a full draft.
+    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
+    assert_eq!(status, 200);
+    assert_eq!(fetched["state"], "revision_requested");
+    let provenance = fetched["provenance"].as_array().unwrap();
+    assert_eq!(provenance.len(), 6, "{provenance:?}");
+    assert_eq!(provenance[5]["role"], "critic");
+    assert_eq!(provenance[5]["outcome"], "stopped_at_cost_ceiling");
+
+    // The retry resumes the revision: only the named role and the merge
+    // run, into a new revision - not a full swarm.
+    let (status, redrafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{redrafted}");
+    assert_eq!(redrafted["state"], "ready_for_review");
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        calls_stopped + 2,
+        "the retry re-ran the revision, not a full swarm"
+    );
+    assert_ne!(
+        redrafted["revision"].as_str().unwrap(),
+        ready,
+        "the resumed revision produced a new revision"
+    );
+    assert_eq!(
+        roles_of(&redrafted),
+        [
+            "builder",
+            "critic",
+            "acceptance",
+            "researcher",
+            "planner",
+            "critic",
+            "critic",
+            "planner"
+        ]
+    );
+}
+
+#[test]
+fn a_multibyte_role_name_is_matched_safely() {
+    let f = Fixture::new("multibyte-role");
+    let (id, _) = draft_plan(&f);
+    f.controller
+        .agents
+        .create_named(&AgentDefinition {
+            name: "translator".into(),
+            soul_md: String::new(),
+            system_prompt: "You translate plans.".into(),
+            model: String::new(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: vec![],
+            scope: AgentScope::Project(f.project.clone()),
+        })
+        .unwrap();
+    let model = f.serve(
+        "plan-model",
+        vec![
+            // First draft: builder, fan-out (including the extra role),
+            // merge.
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            answer("translation note"),
+            merge_answer("draft one", &[], &[], &[], json!([])),
+            // Revision: the named role (critic) re-runs, then the merge.
+            answer("critic revision note"),
+            merge_answer("draft two", &[], &[], &[], json!([])),
+        ],
+    );
+    f.price(&model);
+
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({
+            "swarm_size": 1,
+            "roles": [{"name": "équipe",
+                       "prompt": "Translate the draft.",
+                       "agent": "translator"}],
+        }),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let ready = drafted["revision"].as_str().unwrap().to_owned();
+
+    // The rationale names critic (a whole word) and touches the multibyte
+    // role name only glued to another word ("xéquipe"), which must not
+    // name it and must not panic the matcher.
+    let (status, revised) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({
+            "action": "request_revision",
+            "revision": ready,
+            "comment": "critic and xéquipe: fix it"
+        }),
+    );
+    assert_eq!(status, 200, "{revised}");
+    assert_eq!(revised["state"], "revision_requested");
+
+    let (status, redrafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{redrafted}");
+    assert_eq!(redrafted["state"], "ready_for_review");
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        8,
+        "only the named role and the merge re-ran"
+    );
+    assert_eq!(
+        roles_of(&redrafted),
+        [
+            "builder",
+            "critic",
+            "acceptance",
+            "researcher",
+            "équipe",
+            "planner",
+            "critic",
+            "planner"
+        ]
+    );
 }

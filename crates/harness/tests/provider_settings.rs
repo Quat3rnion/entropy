@@ -187,6 +187,29 @@ fn provider_settings_reject_bad_headers_timeouts_and_effort() {
 /// A valid OpenAI-style completion body a loopback server can answer with.
 const COMPLETION: &str = r#"{"choices":[{"message":{"content":"pong"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
 
+/// The swarm's coordinating planner must reply with one plan JSON object.
+/// A loopback server that is asked to plan answers with a valid contract so
+/// a draft can complete against a local provider; data roles still get
+/// plain prose (`COMPLETION`).
+fn merge_completion() -> String {
+    let plan = json!({
+        "markdown": "# Drafted plan",
+        "research_refs": [],
+        "stats": [],
+        "acceptance_criteria": [],
+        "steps": []
+    });
+    json!({
+        "choices": [{"message": {"content": plan.to_string()}}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+    })
+    .to_string()
+}
+
+/// The marker in the coordinating planner's prompt: a request carrying it is
+/// the merge, and gets the contract answer.
+const MERGE_MARKER: &str = "Produce the final plan JSON";
+
 /// A local, no-auth, OpenAI-protocol provider pointed at `endpoint`, ready for
 /// the test to tune one request setting.
 fn honour_provider(endpoint: &str) -> ProviderConfig {
@@ -391,7 +414,12 @@ fn a_local_server_without_a_models_endpoint_can_be_fully_configured() {
     let models = models_seen.clone();
     let completions = completions_seen.clone();
     std::thread::spawn(move || {
-        while let Ok(request) = server.recv() {
+        while let Ok(mut request) = server.recv() {
+            // Read the body so the request can be routed by what it asks
+            // for: the coordinating planner's merge gets the plan JSON
+            // contract, a data role still gets plain prose.
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
             if request.url() == "/v1/models" {
                 models.fetch_add(1, Ordering::SeqCst);
                 let _ = request.respond(
@@ -400,8 +428,13 @@ fn a_local_server_without_a_models_endpoint_can_be_fully_configured() {
                 );
             } else {
                 completions.fetch_add(1, Ordering::SeqCst);
-                let _ = request
-                    .respond(Response::from_string(COMPLETION).with_status_code(StatusCode(200)));
+                let reply = if body.contains(MERGE_MARKER) {
+                    merge_completion()
+                } else {
+                    COMPLETION.to_string()
+                };
+                let _ =
+                    request.respond(Response::from_string(reply).with_status_code(StatusCode(200)));
             }
         }
     });
@@ -638,6 +671,9 @@ fn self_signed_completion_server() -> (String, Arc<AtomicUsize>) {
                 Some(path) if path.starts_with("/v1/models") => {
                     (404, r#"{"error":"no models here"}"#.to_string())
                 }
+                // The coordinating planner's merge gets the plan JSON
+                // contract; a data role still gets plain prose.
+                _ if head.contains(MERGE_MARKER) => (200, merge_completion()),
                 _ => (200, COMPLETION.to_string()),
             };
             let response = format!(

@@ -40,6 +40,13 @@ use std::time::Instant;
 pub(crate) struct Role {
     pub agent: AgentDefinition,
     pub prompt: String,
+    /// True when `agent` is a stored identity from the agents registry (an
+    /// operator extra role). A stored identity runs under its stored
+    /// permission policy, like any other run of that agent, so a policy
+    /// denial stays a denial. The synthetic built-in swarm roles are not
+    /// stored: the store denies unknown agents by default and would filter
+    /// out their tools, so they keep the allowlist ceiling alone.
+    pub registered: bool,
 }
 
 /// Why a draft run did not produce a deliverable.
@@ -108,12 +115,20 @@ pub(crate) struct DraftRequest {
 }
 
 impl DraftRequest {
-    /// Parse the draft request body. A missing or empty body is the default
-    /// launch: the four default roles, the default cap, the stored ceiling.
+    /// Parse the draft request body. A missing, empty or null body is the
+    /// default launch: the four default roles, the default cap, the stored
+    /// ceiling. Only a present non-object, non-null body is a bad request.
     pub(crate) fn from_payload(payload: &serde_json::Value) -> Result<Self, String> {
-        let payload = payload
-            .as_object()
-            .ok_or("The draft body must be a JSON object.")?;
+        // A null body is the same request as an empty one: the client had
+        // nothing to say. Only a present non-object, non-null body is wrong.
+        let empty = serde_json::Map::new();
+        let payload = if payload.is_null() {
+            &empty
+        } else {
+            payload
+                .as_object()
+                .ok_or("The draft body must be a JSON object.")?
+        };
         let mut request = DraftRequest::default();
         match payload.get("roles") {
             None | Some(serde_json::Value::Null) => {}
@@ -217,9 +232,11 @@ pub(crate) struct RoleResult {
 /// one AgentLoop runs under the project RunMeter and the provider
 /// ConcurrencyGate, and the final assistant message is captured as the
 /// deliverable. The swarm orchestrator calls this per role; the role's tool
-/// ceiling is its agent identity's tool allowlist, and plan roles are not
-/// permission-checked runs, so the controller's permission store does not
-/// gate them - the launch-time roster does.
+/// ceiling is its agent identity's tool allowlist. A registered identity
+/// (an operator extra role) also runs under its stored permission policy,
+/// like any other run of that agent, so a stored denial is enforced; a
+/// synthetic built-in role has no stored policy and is not permission-
+/// checked, so the launch-time roster is its only gate.
 pub(crate) fn run_role(
     c: &Controller,
     plan: &PlanArtifact,
@@ -260,10 +277,14 @@ pub(crate) fn run_role(
     let route = ProviderAdapter::route_for(&provider);
     // The artifact deliverable is markdown, not the card-plan JSON contract,
     // and a role's tool ceiling is its identity's allowlist: an empty
-    // allowlist grants no tools.
+    // allowlist grants no tools. A registered identity additionally runs
+    // under its stored permission policy; a synthetic built-in role has no
+    // stored policy, and the store's deny-by-default for unknown agents
+    // would filter out its tools.
     let tools = role.agent.tool_allow.clone();
+    let permissions = role.registered.then_some(c.permissions.as_ref());
     let role_tools = |identity: RunIdentity| {
-        RunContext::card(identity, None, false, &[], &tools).restrict_to(&tools)
+        RunContext::card(identity, permissions, false, &[], &tools).restrict_to(&tools)
     };
     let catalogue = role_tools(RunIdentity::new(
         c.platform,

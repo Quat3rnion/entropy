@@ -132,9 +132,11 @@ struct RoleGate {
 }
 
 impl RoleGate {
+    /// A zero limit would deadlock every role run (none could ever start,
+    /// since `0 >= 0` holds forever), so the gate always admits at least one.
     fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
-            limit,
+            limit: limit.max(1),
             in_use: AtomicUsize::new(0),
             cv: Condvar::new(),
             mutex: Mutex::new(()),
@@ -162,6 +164,15 @@ struct RolePermit {
 
 impl Drop for RolePermit {
     fn drop(&mut self) {
+        // The decrement must happen under the gate mutex, ordered against a
+        // waiter's predicate check: a release landing between the check and
+        // the wait would otherwise be a lost wakeup, and the waiter would
+        // hang forever with the whole launch.
+        let _guard = self
+            .gate
+            .mutex
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         self.gate.in_use.fetch_sub(1, Ordering::SeqCst);
         self.gate.cv.notify_one();
     }
@@ -174,6 +185,11 @@ struct SwarmRole {
     label: String,
     agent: AgentDefinition,
     task: String,
+    /// True when `agent` is a stored identity from the agents registry (an
+    /// operator extra role). A stored identity runs under its stored
+    /// permission policy, like any other run of that agent; the synthetic
+    /// built-in roles are not stored and keep the allowlist ceiling alone.
+    registered: bool,
 }
 
 /// The evidence of one role run: the recorded run, its spend, and the
@@ -203,21 +219,25 @@ fn builtin_role(name: &str) -> SwarmRole {
             label: BUILDER.into(),
             agent: builtin_agent(BUILDER, BUILDER_SYSTEM_PROMPT, &[]),
             task: "Draft the plan now.".into(),
+            registered: false,
         },
         CRITIC => SwarmRole {
             label: CRITIC.into(),
             agent: builtin_agent(CRITIC, CRITIC_SYSTEM_PROMPT, &READ_ONLY_TOOLS),
             task: "Critique the builder's draft now.".into(),
+            registered: false,
         },
         ACCEPTANCE => SwarmRole {
             label: ACCEPTANCE.into(),
             agent: builtin_agent(ACCEPTANCE, ACCEPTANCE_SYSTEM_PROMPT, &[]),
             task: "Write the acceptance requirements for this plan now.".into(),
+            registered: false,
         },
         RESEARCHER => SwarmRole {
             label: RESEARCHER.into(),
             agent: builtin_agent(RESEARCHER, RESEARCHER_SYSTEM_PROMPT, &READ_ONLY_TOOLS),
             task: "Gather the references for this plan now.".into(),
+            registered: false,
         },
         _ => unreachable!("builtin role {name}"),
     }
@@ -245,6 +265,7 @@ fn extra_role(
         label: name.into(),
         agent: identity,
         task: prompt.into(),
+        registered: true,
     })
 }
 
@@ -275,27 +296,47 @@ fn named_revision_roles(
 }
 
 /// Whole-word, case-insensitive search: the feedback must name a role, not
-/// contain its letters by accident.
+/// contain its letters by accident. Matching advances on character
+/// boundaries, so a role name with multibyte characters never slices
+/// mid-codepoint.
 fn names_role(rationale_lower: &str, role_lower: &str) -> bool {
     let bytes = rationale_lower.as_bytes();
     let needle = role_lower.as_bytes();
     let mut start = 0;
-    while let Some(offset) = rationale_lower[start..]
-        .find(role_lower)
-        .map(|hit| start + hit)
-    {
+    while start < rationale_lower.len() {
+        let Some(hit) = rationale_lower[start..].find(role_lower) else {
+            break;
+        };
+        let offset = start + hit;
         let before = offset > 0 && bytes[offset - 1].is_ascii_alphanumeric();
         let end = offset + needle.len();
         let after = end < bytes.len() && bytes[end].is_ascii_alphanumeric();
         if !before && !after {
             return true;
         }
-        start = offset + 1;
+        // Advance past the first character of the rejected match: a byte
+        // offset + 1 can land inside a multibyte character.
+        start = rationale_lower[offset..]
+            .char_indices()
+            .nth(1)
+            .map_or(rationale_lower.len(), |(next, _)| offset + next);
     }
     false
 }
 
-fn named_roles(rationale: &str, available: &[String]) -> Vec<String> {
+/// The role names a revision may name: the built-in roles from code and the
+/// plan's recorded extra roles. The review decision and the draft entry
+/// validate the feedback against this one list.
+pub(crate) fn known_revision_roles(plan: &PlanArtifact) -> Vec<String> {
+    ROLE_NAMES
+        .iter()
+        .copied()
+        .chain(plan.roles.iter().map(|role| role.name.as_str()))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn named_roles(rationale: &str, available: &[String]) -> Vec<String> {
     let lowered = rationale.to_lowercase();
     available
         .iter()
@@ -385,6 +426,48 @@ fn merge_prompt(plan: &PlanArtifact, draft: &str, outputs: &[(&str, &str)]) -> S
     )
 }
 
+/// The current plan's structured content as planner data: the references,
+/// statistics, acceptance criteria and steps - with their ids and deps -
+/// that a revision merge must carry into the new revision unless the
+/// feedback names a change. Without it, an acceptance-only revision could
+/// drop a reference, a step id or a dependency that lives only in these
+/// fields.
+fn structured_plan_block(plan: &PlanArtifact) -> String {
+    let list = |items: &[String]| {
+        if items.is_empty() {
+            "- (none)\n".to_owned()
+        } else {
+            items
+                .iter()
+                .map(|item| format!("- {item}\n"))
+                .collect::<String>()
+        }
+    };
+    let mut block = String::new();
+    block.push_str("Research references:\n");
+    block.push_str(&list(&plan.sections.research_refs));
+    block.push_str("Statistics:\n");
+    block.push_str(&list(&plan.sections.stats));
+    block.push_str("Acceptance criteria:\n");
+    block.push_str(&list(&plan.sections.acceptance_criteria));
+    block.push_str("Steps:\n");
+    if plan.steps.is_empty() {
+        block.push_str("- (none)\n");
+    }
+    for step in &plan.steps {
+        let deps = if step.deps.is_empty() {
+            "(none)".to_owned()
+        } else {
+            step.deps.join(", ")
+        };
+        block.push_str(&format!(
+            "- id: {}\n  title: {}\n  description: {}\n  deps: {}\n",
+            step.id, step.title, step.description, deps
+        ));
+    }
+    block
+}
+
 fn revision_merge_prompt(
     plan: &PlanArtifact,
     current: &str,
@@ -395,14 +478,18 @@ fn revision_merge_prompt(
         "Produce a new revision of the plan for the plan \"{}\".\n\n\
          The operator's request:\n{}\n\n\
          The current plan:\n{}\n\n\
+         The current plan's structured content:\n{}\n\
          The operator requested a revision. Their feedback:\n{}\n\n\
          Revise only what the feedback names; keep the rest of the plan \
-         intact.\n\n\
+         intact. The structured content above carries the plan's step ids, \
+         step dependencies and references: the new revision must keep them \
+         unless the feedback asks you to change them.\n\n\
          Re-run role outputs:\n{}
          Produce the final plan JSON for the new revision.",
         plan.title,
         plan.source_prompt,
         clip(current, MERGE_INPUT_BYTES),
+        clip(&structured_plan_block(plan), MERGE_INPUT_BYTES),
         feedback,
         role_outputs_block(outputs)
     )
@@ -602,6 +689,7 @@ fn run_role_evidence(
         &Role {
             agent: role.agent.clone(),
             prompt,
+            registered: role.registered,
         },
         settings,
     );
@@ -649,6 +737,10 @@ fn add_spend(total: &mut SpendSnapshot, spend: SpendSnapshot) {
     total.unpriced_calls += spend.unpriced_calls;
 }
 
+/// Record a failed launch: the run evidence stays durable, and the failure
+/// reason is reported honestly. A revision launch returns the plan to
+/// `revision_requested` so a retry resumes the revision instead of
+/// launching a full swarm.
 fn record_failed(
     c: &Controller,
     plan_id: &str,
@@ -656,10 +748,11 @@ fn record_failed(
     evidence: &[RoleEvidence],
     spend: SpendSnapshot,
     reason: String,
+    revision: bool,
 ) -> Result<PlanArtifact, DraftError> {
     let runs: Vec<DraftRun> = evidence.iter().map(|item| item.run.clone()).collect();
     c.board
-        .fail_plan_draft(plan_id, runs, spend)
+        .fail_plan_draft(plan_id, runs, spend, revision)
         .map_err(conflict)?;
     Err(DraftError::Conflict(reason))
 }
@@ -730,12 +823,7 @@ pub(crate) fn draft(
     };
     let named: Vec<SwarmRole> = if revision {
         let rationale = feedback.clone().unwrap_or_default();
-        let available: Vec<String> = ROLE_NAMES
-            .iter()
-            .copied()
-            .chain(plan.roles.iter().map(|role| role.name.as_str()))
-            .map(str::to_owned)
-            .collect();
+        let available = known_revision_roles(&plan);
         let names = named_roles(&rationale, &available);
         if names.is_empty() {
             return Err(DraftError::Invalid(format!(
@@ -798,6 +886,7 @@ pub(crate) fn draft(
         label: PLANNER_NAME.into(),
         agent: builtin_agent(PLANNER_NAME, PLANNER_SYSTEM_PROMPT, &[]),
         task: String::new(),
+        registered: false,
     };
 
     if revision {
@@ -819,7 +908,7 @@ pub(crate) fn draft(
             let output = item.output.clone();
             evidence.push(item);
             if let Some(reason) = reason {
-                return record_failed(c, plan_id, conflict, &evidence, spend, reason);
+                return record_failed(c, plan_id, conflict, &evidence, spend, reason, revision);
             }
             outputs.push((role.label.clone(), output.unwrap_or_default()));
         }
@@ -841,7 +930,7 @@ pub(crate) fn draft(
         evidence.push(merge);
         return match merge_outcome(reason, text) {
             Ok(merged) => record_completed(c, plan_id, conflict, &evidence, spend, merged),
-            Err(err) => record_failed(c, plan_id, conflict, &evidence, spend, err),
+            Err(err) => record_failed(c, plan_id, conflict, &evidence, spend, err, revision),
         };
     }
 
@@ -856,7 +945,7 @@ pub(crate) fn draft(
             evidence.push(builder_evidence);
             let reason = first_failure(&evidence)
                 .unwrap_or_else(|| "The builder role did not complete.".into());
-            return record_failed(c, plan_id, conflict, &evidence, spend, reason);
+            return record_failed(c, plan_id, conflict, &evidence, spend, reason, revision);
         }
     };
     evidence.push(builder_evidence);
@@ -931,7 +1020,7 @@ pub(crate) fn draft(
         evidence.push(item);
     }
     if let Some(reason) = fanout_failed {
-        return record_failed(c, plan_id, conflict, &evidence, spend, reason);
+        return record_failed(c, plan_id, conflict, &evidence, spend, reason, revision);
     }
 
     // Phase 3: the coordinating planner merges every role output.
@@ -959,6 +1048,6 @@ pub(crate) fn draft(
     evidence.push(merge);
     match merge_outcome(reason, text) {
         Ok(merged) => record_completed(c, plan_id, conflict, &evidence, spend, merged),
-        Err(err) => record_failed(c, plan_id, conflict, &evidence, spend, err),
+        Err(err) => record_failed(c, plan_id, conflict, &evidence, spend, err, revision),
     }
 }

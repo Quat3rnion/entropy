@@ -369,7 +369,8 @@ pub struct PlanArtifact {
     pub source_prompt: String,
     /// The deliverable document.
     pub markdown: String,
-    /// SHA-256 content hash of (title, markdown).
+    /// SHA-256 content hash of the reviewable content: title, markdown,
+    /// sections and steps - everything generation reads.
     pub revision: String,
     pub state: PlanState,
     pub sections: Sections,
@@ -432,8 +433,20 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), BoardError> {
     Ok(())
 }
 
-fn content_digest(content: impl Serialize) -> Result<String, BoardError> {
-    let bytes = serde_json::to_vec(&content).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+/// The revision digest: SHA-256 over every field the review and generation
+/// read - the title, the markdown document, the sections and the steps. A
+/// re-draft that changes steps or sections without changing the markdown
+/// therefore still produces a new revision, and an approved preview can
+/// never generate a graph that differs from the one the operator reviewed.
+/// The tuple fixes the serialization order, so the digest is deterministic.
+fn content_digest(
+    title: &str,
+    markdown: &str,
+    sections: &Sections,
+    steps: &[PlanStep],
+) -> Result<String, BoardError> {
+    let bytes = serde_json::to_vec(&(title, markdown, sections, steps))
+        .map_err(|e| BoardError::Corrupt(e.to_string()))?;
     Ok(Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -642,7 +655,7 @@ impl Board {
             title: title.into(),
             source_prompt: source_prompt.into(),
             markdown: String::new(),
-            revision: content_digest((title, ""))?,
+            revision: content_digest(title, "", &Sections::default(), &[])?,
             state: PlanState::Drafting,
             sections: Sections::default(),
             steps: Vec::new(),
@@ -686,7 +699,8 @@ impl Board {
     }
 
     /// Edit the deliverable while it waits for review. The revision is the
-    /// content hash of the new document; a stale revision is refused.
+    /// content hash of the new document together with the plan's sections
+    /// and steps; a stale revision is refused.
     pub fn edit_plan_markdown(
         &self,
         id: &str,
@@ -705,7 +719,7 @@ impl Board {
             return Err(conflict("Only a plan ready for review can be edited."));
         }
         if plan.markdown != markdown {
-            plan.revision = content_digest((&plan.title, markdown))?;
+            plan.revision = content_digest(&plan.title, markdown, &plan.sections, &plan.steps)?;
             plan.markdown = markdown.into();
             plan.updated_at = Utc::now();
             save(&tx, &plan)?;
@@ -763,7 +777,15 @@ impl Board {
                 "The plan is no longer drafting; this draft was not recorded.",
             ));
         }
-        plan.revision = content_digest((&plan.title, &completion.markdown))?;
+        // The digest covers every field generation reads, so any change to
+        // the merged content - including steps and sections the document
+        // prose does not repeat - produces a new revision.
+        plan.revision = content_digest(
+            &plan.title,
+            &completion.markdown,
+            &completion.sections,
+            &completion.steps,
+        )?;
         plan.markdown = completion.markdown;
         plan.sections = completion.sections;
         plan.steps = completion.steps;
@@ -776,13 +798,18 @@ impl Board {
         Ok(plan)
     }
 
-    /// A draft that did not produce a deliverable. The plan stays in
-    /// `drafting` and every role run is recorded as provenance.
+    /// A draft that did not produce a deliverable: every role run is
+    /// recorded as provenance. A full draft leaves the plan in `drafting`.
+    /// A revision draft that failed returns to `revision_requested`
+    /// instead: the operator's revision intent (the recorded feedback and
+    /// the extra-role roster) survives, so a retry resumes the revision
+    /// instead of launching a full swarm.
     pub fn fail_plan_draft(
         &self,
         id: &str,
         runs: Vec<DraftRun>,
         spend: SpendSnapshot,
+        revision: bool,
     ) -> Result<PlanArtifact, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -796,6 +823,9 @@ impl Board {
         }
         plan.provenance.extend(runs);
         plan.spend = Some(spend);
+        if revision {
+            plan.state = PlanState::RevisionRequested;
+        }
         plan.updated_at = Utc::now();
         save(&tx, &plan)?;
         tx.commit().map_err(board_io)?;
@@ -837,7 +867,22 @@ impl Board {
             }
             ReviewChange::RequestRevision(comment) => {
                 check_comment(&comment, true)?;
-                (ReviewAction::RequestRevision, Some(comment.trim().into()))
+                let comment = comment.trim();
+                // A revision re-runs only the roles the feedback names, and
+                // every later draft refuses a rationale that names none.
+                // Review and edit both wait for ready_for_review, so
+                // recording such a decision would brick the plan: refuse
+                // it here, before the decision is recorded, so the operator
+                // can retry with feedback that names roles.
+                let known = crate::plans_swarm::known_revision_roles(&plan);
+                if crate::plans_swarm::named_roles(comment, &known).is_empty() {
+                    return Err(BoardError::Io(format!(
+                        "The revision feedback names no swarm role. Name the \
+                         roles to re-run: {}.",
+                        known.join(", ")
+                    )));
+                }
+                (ReviewAction::RequestRevision, Some(comment.to_owned()))
             }
         };
         plan.state = match action {
