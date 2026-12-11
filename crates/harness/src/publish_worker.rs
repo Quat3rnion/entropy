@@ -2,7 +2,7 @@
 
 use crate::board::Card;
 use crate::controller::Controller;
-use crate::effect::{effect_key, EffectRecord};
+use crate::effect::{effect_key, EffectBegin, EffectRecord};
 use crate::fixture::DisposableRepo;
 use crate::forge::{
     card_change, log_tail, CardChange, CardContext, ChangeStatus, ForgeError, ForgeOutcome,
@@ -618,6 +618,7 @@ impl Controller {
         self.effects
             .begin(key, &intent.id)
             .map_err(ForgeError::Read)
+            .map(EffectBegin::into_record)
     }
 
     fn observe_effect(

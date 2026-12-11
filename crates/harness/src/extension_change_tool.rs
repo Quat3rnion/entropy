@@ -834,6 +834,7 @@ pub(crate) fn execute(
         .effects
         .begin(&key, &intent)
         .map_err(ToolError::Workspace)?
+        .into_record()
         .intent_id
         != intent
     {

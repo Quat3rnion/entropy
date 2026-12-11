@@ -4,7 +4,7 @@ use harness::agent::{
     AgentLoop, InferenceRouter, ModelResponse, ProjectPolicy, RunOptions, ScriptedModel, ToolCall,
 };
 use harness::board::Board;
-use harness::effect::EffectLedger;
+use harness::effect::{effect_key, EffectLedger};
 use harness::fixture::DisposableRepo;
 use harness::journal::Journal;
 use harness::lifecycle::{Lifecycle, RunState, TerminalKind};
@@ -56,6 +56,53 @@ fn duplicate_tool_effects_are_not_replayed() {
     assert_eq!(steps.len(), 2);
     assert!(steps[0].result.output.contains("pub fn add"));
     assert!(steps[1].result.output.contains("not replayed"));
+}
+
+#[test]
+fn a_pending_effect_from_a_crashed_attempt_is_not_replayed() {
+    let repo = DisposableRepo::new("m10-int-effect-pending");
+    let ctx = context(&repo);
+    let effects = EffectLedger::open_in_memory().unwrap();
+    // A crashed attempt reserved this exact effect key and never recorded
+    // an outcome. The resumed run below uses the same session and attempt
+    // identity, so the ledger finds the Pending record at dispatch time.
+    let arguments = args(&[("path", arg_str("app.rs"))]);
+    let key = effect_key(&[
+        "ephemeral",
+        "attempt-resumed",
+        "read",
+        &arguments.to_string(),
+    ]);
+    effects.begin(&key, "attempt-crashed").unwrap();
+    let responses = vec![
+        ModelResponse::ToolCalls(vec![ToolCall {
+            id: "c1".to_string(),
+            name: "read".to_string(),
+            arguments,
+        }]),
+        ModelResponse::Text("done".into()),
+    ];
+    let loop_ = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(ScriptedModel::new(responses))]),
+        ToolRegistry::builtins(),
+    );
+    let steps = loop_
+        .run_with(
+            "read the file",
+            ProjectPolicy::scripted(),
+            &ctx,
+            RunOptions {
+                effects: Some(&effects),
+                card_attempt: Some("attempt-resumed"),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    // The resumed attempt must not dispatch the effect again: the model
+    // receives the unknown-effect refusal, not the file content.
+    assert!(!steps[0].result.output.contains("pub fn add"));
+    assert!(steps[0].result.output.contains("unknown"));
+    assert!(steps[0].result.output.contains("operator must reconcile"));
 }
 
 #[test]

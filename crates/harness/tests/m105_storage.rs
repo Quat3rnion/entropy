@@ -195,11 +195,19 @@ fn matrix(state: &State, backend: &str) {
     );
 
     assert_eq!(
-        c.effects.begin("key", &intent.id).unwrap().status,
+        c.effects
+            .begin("key", &intent.id)
+            .unwrap()
+            .into_record()
+            .status,
         EffectStatus::Pending
     );
     assert_eq!(
-        c.effects.begin("key", "other").unwrap().intent_id,
+        c.effects
+            .begin("key", "other")
+            .unwrap()
+            .into_record()
+            .intent_id,
         intent.id
     );
     let completed = c.effects.complete("key", "first").unwrap();

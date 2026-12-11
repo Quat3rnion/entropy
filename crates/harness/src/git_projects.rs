@@ -276,7 +276,7 @@ impl crate::controller::Controller {
         let key = effect_key(&["project.initialize_git", directory]);
         let nonce = uuid::Uuid::new_v4();
         let intent = format!("{id}:{nonce}");
-        if self.effects.begin(&key, &intent)?.intent_id != intent {
+        if self.effects.begin(&key, &intent)?.into_record().intent_id != intent {
             return Err("An earlier Git initialization was recorded for this folder. Check its Git state before enrolling; initialization will not be retried.".into());
         }
 
@@ -376,7 +376,7 @@ impl crate::controller::Controller {
             format!("Cannot prepare AGENTS.md: {err}. Enroll without creating guidance.")
         })?;
         let intent = format!("{id}:{}", uuid::Uuid::new_v4());
-        if self.effects.begin(&key, &intent)?.intent_id != intent {
+        if self.effects.begin(&key, &intent)?.into_record().intent_id != intent {
             return Err("An earlier AGENTS.md creation was recorded. Check the folder and enroll without creating guidance; creation will not be retried.".into());
         }
         let write_error = |err: &dyn std::fmt::Display| {

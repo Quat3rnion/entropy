@@ -29,13 +29,32 @@ pub struct EffectRecord {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
+/// The outcome of [`EffectLedger::begin`]: whether this call inserted the
+/// reservation or found an existing record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectBegin {
+    /// The key was free and a new Pending record was inserted.
+    Inserted(EffectRecord),
+    /// The key already had a record; the record is returned unchanged.
+    Existing(EffectRecord),
+}
+
+impl EffectBegin {
+    /// The record, whether this call inserted it or found it.
+    pub fn into_record(self) -> EffectRecord {
+        match self {
+            EffectBegin::Inserted(record) | EffectBegin::Existing(record) => record,
+        }
+    }
+}
+
 crate::store_facade::store_facade! {
 /// Stores effect reservations and outcomes. A pending record does not
 /// authorize replay: check the downstream source of truth before retrying.
 EffectLedger(EffectStorage, SqliteEffectLedger) -> String;
     [in_memory open_in_memory;]
-    /// Reserve the key, or return the existing record without changing it.
-    pub fn begin(&self, key: &str, intent_id: &str) -> Result<EffectRecord, String>;
+    /// Reserve the key, or report the existing record without changing it.
+    pub fn begin(&self, key: &str, intent_id: &str) -> Result<EffectBegin, String>;
     fn finish(&self, key: &str, result_ref: &str, status: &str) -> Result<EffectRecord, String>;
     pub fn get(&self, key: &str) -> Result<Option<EffectRecord>, String>;
 }
@@ -92,18 +111,25 @@ impl SqliteEffectLedger {
         self.conn.lock().map_err(ledger_error)
     }
 
-    fn begin(&self, key: &str, intent_id: &str) -> Result<EffectRecord, String> {
+    fn begin(&self, key: &str, intent_id: &str) -> Result<EffectBegin, String> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(ledger_error)?;
-        tx.execute(
-            "INSERT INTO effect_records (key, intent_id, status, created_at)
-             VALUES (?1, ?2, 'pending', ?3) ON CONFLICT(key) DO NOTHING",
-            params![key, intent_id, Utc::now().to_rfc3339()],
-        )
-        .map_err(ledger_error)?;
+        // A conflicting insert changes no rows, so the row count tells the
+        // two cases apart inside the same transaction.
+        let inserted = tx
+            .execute(
+                "INSERT INTO effect_records (key, intent_id, status, created_at)
+                 VALUES (?1, ?2, 'pending', ?3) ON CONFLICT(key) DO NOTHING",
+                params![key, intent_id, Utc::now().to_rfc3339()],
+            )
+            .map_err(ledger_error)?;
         let record = find_effect(&tx, key)?.ok_or_else(|| unknown_key(key))?;
         tx.commit().map_err(ledger_error)?;
-        Ok(record)
+        Ok(if inserted > 0 {
+            EffectBegin::Inserted(record)
+        } else {
+            EffectBegin::Existing(record)
+        })
     }
 
     fn finish(&self, key: &str, result_ref: &str, status: &str) -> Result<EffectRecord, String> {

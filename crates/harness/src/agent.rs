@@ -5,7 +5,7 @@
 //! hosted inference nor network tools.
 
 use crate::agents::AgentDefinition;
-use crate::effect::{effect_key, EffectLedger, EffectStatus};
+use crate::effect::{effect_key, EffectBegin, EffectLedger, EffectStatus};
 use crate::lifecycle::{Lifecycle, TerminalKind};
 use crate::model_routing::{ModelRouteStore, ModelTarget};
 use crate::provider_config::{AuthStatus, ProviderKind, ProviderStore};
@@ -2925,19 +2925,36 @@ impl AgentLoop {
                                         && !agent_change
                                         && !extension_change
                                 });
-                                let previously_done = match ledger {
+                                // A reserved key can survive a crash: Pending means an
+                                // earlier attempt may already have run the effect. Only
+                                // a fresh insert authorizes a dispatch; a terminal
+                                // record reports its outcome; a Pending record found on
+                                // a resumed attempt is an unknown effect that is never
+                                // replayed.
+                                enum EffectGate {
+                                    /// The key was new; dispatch the tool.
+                                    Dispatch,
+                                    /// A terminal record exists; skip and report it.
+                                    Done(EffectStatus),
+                                    /// A Pending record exists; refuse the effect.
+                                    Unknown,
+                                }
+                                let effect_gate = match ledger {
                                     Some(ledger) => match ledger.begin(&key, &attempt_id) {
-                                        Ok(record) if record.status != EffectStatus::Pending => {
-                                            Some(record.status)
+                                        Ok(EffectBegin::Inserted(_)) => EffectGate::Dispatch,
+                                        Ok(EffectBegin::Existing(record))
+                                            if record.status != EffectStatus::Pending =>
+                                        {
+                                            EffectGate::Done(record.status)
                                         }
-                                        Ok(_) => None,
+                                        Ok(EffectBegin::Existing(_)) => EffectGate::Unknown,
                                         Err(err) => return Err(AgentError::Tool(err)),
                                     },
-                                    None => None,
+                                    None => EffectGate::Dispatch,
                                 };
                                 let mut paths = Default::default();
                                 let mut model_preview = None;
-                                let result = if let Some(status) = previously_done {
+                                let result = if let EffectGate::Done(status) = effect_gate {
                                     emit_trace(
                                         wiring.traces,
                                         &trace_id,
@@ -2949,6 +2966,22 @@ impl AgentLoop {
                                     );
                                     ToolResult {
                                         output: format!("effect already {status:?}; not replayed"),
+                                        log_handle: None,
+                                        revision: None,
+                                    }
+                                } else if let EffectGate::Unknown = effect_gate {
+                                    emit_trace(
+                                        wiring.traces,
+                                        &trace_id,
+                                        &attempt_id,
+                                        &agent_name,
+                                        "effect.unknown",
+                                        "pending record from an earlier attempt; not replayed",
+                                        None,
+                                    );
+                                    ToolResult {
+                                        output: "effect outcome is unknown: an earlier attempt reserved it but recorded no result; it was not replayed, and an operator must reconcile it"
+                                            .to_string(),
                                         log_handle: None,
                                         revision: None,
                                     }

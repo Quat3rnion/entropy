@@ -14,10 +14,10 @@ impl SurrealStorage {
 }
 
 impl EffectStorage for SurrealStorage {
-    fn begin(&self, key: &str, intent_id: &str) -> Result<EffectRecord, String> {
+    fn begin(&self, key: &str, intent_id: &str) -> Result<EffectBegin, String> {
         self.0.transaction(|tx| {
             if let Some(record) = tx.get(TABLE, key)? {
-                return Ok(record);
+                return Ok(EffectBegin::Existing(record));
             }
             let record = EffectRecord {
                 key: key.into(),
@@ -28,7 +28,7 @@ impl EffectStorage for SurrealStorage {
                 completed_at: None,
             };
             tx.create(TABLE, key, &record)?;
-            Ok(record)
+            Ok(EffectBegin::Inserted(record))
         })
     }
 
