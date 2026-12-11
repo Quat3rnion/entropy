@@ -2028,3 +2028,318 @@ fn a_multibyte_role_name_is_matched_safely() {
         ]
     );
 }
+
+#[test]
+fn a_large_reference_set_cannot_push_the_steps_out_of_the_revision_merge() {
+    let f = Fixture::new("revise-big-refs");
+    let (id, _) = draft_plan(&f);
+    // More references than the 24 KiB merge budget: the prose sections
+    // alone overflow it, and the steps must still reach the planner.
+    let refs: Vec<String> = (0..300)
+        .map(|n| {
+            format!(
+                "Ref {n:03}: the winter standards annex for deck closure, \
+                 part {n} of the load-test record, with field notes from \
+                 the survey team."
+            )
+        })
+        .collect();
+    let ref_refs: Vec<&str> = refs.iter().map(String::as_str).collect();
+    let steps = json!([
+        {"id": "step-a", "title": "Close the deck",
+         "description": "Close the deck to winter traffic.", "deps": []},
+        {"id": "step-b", "title": "Rebuild the deck",
+         "description": "Rebuild the deck.", "deps": ["step-a"]}
+    ]);
+    let model = f.serve(
+        "plan-model",
+        vec![
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs gathered"),
+            merge_answer(
+                "# Bridge plan",
+                &ref_refs,
+                &["The deck passes load test 42."],
+                &[],
+                steps.clone(),
+            ),
+            // Revision: the named role (acceptance) re-runs, then the
+            // merge.
+            answer("Acceptance criteria strengthened."),
+            merge_answer(
+                "# Bridge plan",
+                &ref_refs,
+                &["The deck passes load test 42."],
+                &[],
+                steps.clone(),
+            ),
+        ],
+    );
+    f.price(&model);
+
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let ready = drafted["revision"].as_str().unwrap().to_owned();
+
+    let (status, revised) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({
+            "action": "request_revision",
+            "revision": ready,
+            "comment": "Acceptance: strengthen the criteria."
+        }),
+    );
+    assert_eq!(status, 200, "{revised}");
+
+    let (status, redrafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{redrafted}");
+    assert_eq!(redrafted["state"], "ready_for_review");
+
+    // The revision merge prompt carries the step graph in full even
+    // though the references overflow the merge budget: the step ids,
+    // titles and deps are what the planner must keep, and they are never
+    // what the clip drops.
+    let prompts = model.prompts();
+    let merge_prompt = &prompts[prompts.len() - 1];
+    for expected in ["step-a", "step-b", "deps: step-a"] {
+        assert!(
+            merge_prompt.contains(expected),
+            "the revision merge prompt is missing {expected:?} with {} \
+             references",
+            refs.len()
+        );
+    }
+
+    // And the new revision keeps the step graph.
+    let steps = redrafted["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[1]["deps"], json!(["step-a"]));
+}
+
+#[test]
+fn a_revision_that_drops_the_steps_is_refused_and_stays_re_runnable() {
+    let f = Fixture::new("revise-drop-steps");
+    let (id, _) = draft_plan(&f);
+    let steps = json!([
+        {"id": "step-a", "title": "Close the deck",
+         "description": "Close the deck to winter traffic.", "deps": []},
+        {"id": "step-b", "title": "Rebuild the deck",
+         "description": "Rebuild the deck.", "deps": ["step-a"]}
+    ]);
+    let model = f.serve(
+        "plan-model",
+        vec![
+            // First draft: builder, fan-out, merge with a real step graph.
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer(
+                "# Bridge plan",
+                &[],
+                &["The deck passes load test 42."],
+                &[],
+                steps.clone(),
+            ),
+            // The revision: the named role (acceptance) re-runs, then the
+            // merge - and its response omits the steps entirely.
+            answer("Acceptance criteria strengthened."),
+            answer(
+                &json!({
+                    "markdown": "# Bridge plan",
+                    "research_refs": [],
+                    "stats": [],
+                    "acceptance_criteria": ["The deck passes load test 42."]
+                })
+                .to_string(),
+            ),
+            // The retry the refusal must allow: acceptance, then a merge
+            // that keeps the step graph.
+            answer("Acceptance criteria strengthened."),
+            merge_answer(
+                "# Bridge plan",
+                &[],
+                &["The deck passes load test 42."],
+                &[],
+                steps.clone(),
+            ),
+        ],
+    );
+    f.price(&model);
+
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let ready = drafted["revision"].as_str().unwrap().to_owned();
+
+    let (status, revised) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({
+            "action": "request_revision",
+            "revision": ready,
+            "comment": "Acceptance: strengthen the criteria."
+        }),
+    );
+    assert_eq!(status, 200, "{revised}");
+
+    // The revision whose merge response drops the steps is refused, not
+    // accepted as an empty step list: the honest 409 names the failure.
+    let (status, body) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 409, "{body}");
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("no steps"),
+        "the refusal must name the failure: {error}"
+    );
+
+    // The stored step graph is untouched and the plan is still re-runnable
+    // as the same revision.
+    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
+    assert_eq!(status, 200);
+    assert_eq!(fetched["state"], "revision_requested", "{fetched}");
+    let kept = fetched["steps"].as_array().unwrap();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        7,
+        "the refused launch ran the revision roles only"
+    );
+
+    // The retry resumes the revision and completes with the graph kept.
+    let (status, redrafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{redrafted}");
+    assert_eq!(redrafted["state"], "ready_for_review");
+    let steps = redrafted["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[1]["deps"], json!(["step-a"]));
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        9,
+        "the retry re-ran the revision, not a full swarm"
+    );
+}
+
+#[test]
+fn an_early_setup_failure_keeps_the_revision_re_runnable() {
+    let f = Fixture::new("revise-setup-failure");
+    let (id, _) = draft_plan(&f);
+    let model = f.serve(
+        "plan-model",
+        vec![
+            // First draft: builder, fan-out, merge.
+            answer("builder draft"),
+            answer("critique"),
+            answer("criteria"),
+            answer("refs"),
+            merge_answer("draft one", &[], &[], &[], json!([])),
+            // The retry of the revision: the named role (critic), then the
+            // merge.
+            answer("Winter closure covered."),
+            merge_answer("draft two", &[], &[], &[], json!([])),
+        ],
+    );
+    f.price(&model);
+
+    let (status, drafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{drafted}");
+    let ready = drafted["revision"].as_str().unwrap().to_owned();
+
+    let (status, revised) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/review"),
+        json!({
+            "action": "request_revision",
+            "revision": ready,
+            "comment": "Critic: the winter closure needs a traffic plan."
+        }),
+    );
+    assert_eq!(status, 200, "{revised}");
+
+    // A transient write failure in launch setup: the cards table is gone
+    // while the backing card is created.
+    f.controller
+        .board
+        .conn_for_events()
+        .unwrap()
+        .execute_batch("ALTER TABLE cards RENAME TO cards_offline;")
+        .unwrap();
+    let (status, body) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        5,
+        "the failed launch reached no model"
+    );
+
+    // The setup failure did not commit Drafting: the revision intent -
+    // the recorded feedback and roster - is still there, and the plan is
+    // still re-runnable as the same revision.
+    let (status, fetched) = f.call("GET", &format!("/api/plans/{id}"), Value::Null);
+    assert_eq!(status, 200);
+    assert_eq!(fetched["state"], "revision_requested", "{fetched}");
+    let provenance = fetched["provenance"].as_array().unwrap();
+    assert_eq!(provenance.len(), 5, "{provenance:?}");
+
+    // Restore the table: the retry resumes the revision, not a full swarm.
+    f.controller
+        .board
+        .conn_for_events()
+        .unwrap()
+        .execute_batch("ALTER TABLE cards_offline RENAME TO cards;")
+        .unwrap();
+    let (status, redrafted) = f.call(
+        "POST",
+        &format!("/api/plans/{id}/draft"),
+        json!({"swarm_size": 1}),
+    );
+    assert_eq!(status, 200, "{redrafted}");
+    assert_eq!(redrafted["state"], "ready_for_review");
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        7,
+        "the retry re-ran the revision, not a full swarm"
+    );
+    assert_eq!(
+        roles_of(&redrafted),
+        [
+            "builder",
+            "critic",
+            "acceptance",
+            "researcher",
+            "planner",
+            "critic",
+            "planner"
+        ]
+    );
+}

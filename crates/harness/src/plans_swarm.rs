@@ -432,7 +432,23 @@ fn merge_prompt(plan: &PlanArtifact, draft: &str, outputs: &[(&str, &str)]) -> S
 /// feedback names a change. Without it, an acceptance-only revision could
 /// drop a reference, a step id or a dependency that lives only in these
 /// fields.
+///
+/// The two halves carry separate budgets. The prose sections clip at the
+/// ordinary merge budget; the steps are delivered in full whatever the
+/// sections weigh, so a plan with large references can never push the step
+/// graph out of the planner's view. The steps are still redacted like any
+/// other prompt data; only the size limit is dropped.
 fn structured_plan_block(plan: &PlanArtifact) -> String {
+    format!(
+        "{}{}",
+        clip(&structured_sections_block(plan), MERGE_INPUT_BYTES),
+        crate::traces::TraceStore::redact(&structured_steps_block(plan))
+    )
+}
+
+/// The prose half of the structured plan: the references, statistics and
+/// acceptance criteria, one entry per line.
+fn structured_sections_block(plan: &PlanArtifact) -> String {
     let list = |items: &[String]| {
         if items.is_empty() {
             "- (none)\n".to_owned()
@@ -450,6 +466,13 @@ fn structured_plan_block(plan: &PlanArtifact) -> String {
     block.push_str(&list(&plan.sections.stats));
     block.push_str("Acceptance criteria:\n");
     block.push_str(&list(&plan.sections.acceptance_criteria));
+    block
+}
+
+/// The step half of the structured plan: every step with its id, title,
+/// description and deps. This is the part a revision must never lose.
+fn structured_steps_block(plan: &PlanArtifact) -> String {
+    let mut block = String::new();
     block.push_str("Steps:\n");
     if plan.steps.is_empty() {
         block.push_str("- (none)\n");
@@ -489,7 +512,7 @@ fn revision_merge_prompt(
         plan.title,
         plan.source_prompt,
         clip(current, MERGE_INPUT_BYTES),
-        clip(&structured_plan_block(plan), MERGE_INPUT_BYTES),
+        structured_plan_block(plan),
         feedback,
         role_outputs_block(outputs)
     )
@@ -837,25 +860,12 @@ pub(crate) fn draft(
         Vec::new()
     };
 
-    // Persist the intent before the first effect. A full draft records the
-    // extra-role roster it was launched with; a revision reuses the recorded
-    // one.
-    let roster: Vec<PlanRole> = request
-        .roles
-        .iter()
-        .map(|extra| PlanRole {
-            name: extra.name.clone(),
-            prompt: extra.prompt.clone(),
-            agent: extra.agent.clone(),
-        })
-        .collect();
-    let plan = c
-        .board
-        .begin_plan_draft(plan_id, if revision { None } else { Some(&roster) })
-        .map_err(conflict)?;
-
     // One backing card per launch: every role session links to it, so the
-    // slice-1 card-spending ceiling covers the whole swarm.
+    // slice-1 card-spending ceiling covers the whole swarm. Setup runs
+    // before the intent is committed: a transient failure here returns the
+    // error with the plan untouched, so a revision retry still finds the
+    // plan in revision_requested and resumes the revision, instead of a
+    // Drafting plan a retry would run as a full swarm.
     let card = match c.board.create_card(
         &plan.project_id,
         &format!("Draft plan: {}", plan.title),
@@ -879,6 +889,23 @@ pub(crate) fn draft(
             return Err(conflict(err));
         }
     }
+
+    // Persist the intent before the first model call. A full draft records
+    // the extra-role roster it was launched with; a revision reuses the
+    // recorded one.
+    let roster: Vec<PlanRole> = request
+        .roles
+        .iter()
+        .map(|extra| PlanRole {
+            name: extra.name.clone(),
+            prompt: extra.prompt.clone(),
+            agent: extra.agent.clone(),
+        })
+        .collect();
+    let plan = c
+        .board
+        .begin_plan_draft(plan_id, if revision { None } else { Some(&roster) })
+        .map_err(conflict)?;
 
     let mut evidence: Vec<RoleEvidence> = Vec::new();
     let mut spend = SpendSnapshot::default();
@@ -928,7 +955,28 @@ pub(crate) fn draft(
         let reason = merge.run.error.clone();
         let text = merge.output.clone();
         evidence.push(merge);
+        // A revision must never drop the stored step graph by accident:
+        // the merge prompt carries the steps in full, so an empty or
+        // missing step list in the response is a contract failure, not a
+        // plan with no steps. Refuse it - the same recovery as any failed
+        // revision returns the plan to revision_requested with the
+        // feedback and roster intact, so the operator can retry.
         return match merge_outcome(reason, text) {
+            Ok(merged) if merged.steps.is_empty() && !plan.steps.is_empty() => record_failed(
+                c,
+                plan_id,
+                conflict,
+                &evidence,
+                spend,
+                format!(
+                    "The revision merge returned no steps while the plan \
+                         has {} step(s); the stored step graph was not \
+                         replaced. Repeat the revision with feedback that \
+                         keeps the steps or names the change.",
+                    plan.steps.len()
+                ),
+                revision,
+            ),
             Ok(merged) => record_completed(c, plan_id, conflict, &evidence, spend, merged),
             Err(err) => record_failed(c, plan_id, conflict, &evidence, spend, err, revision),
         };
