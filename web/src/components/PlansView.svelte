@@ -4,18 +4,23 @@
   // the Knowledge plans tab; the edit/approve/reject state machine follows CardPlan: every write
   // carries the revision this panel last saw, a stale one surfaces the controller's 409 and the
   // server copy is adopted instead of overwritten. Mutations are Operator-gated by the route hints.
+  // The final slice adds the card-graph preview: the proposed tree renders as a ghost graph (the
+  // board's GraphView, nothing written), and generation carries the reviewed revision the preview
+  // showed, exactly like the optimistic-revision contract everywhere else in this view.
   import NoProject from './NoProject.svelte';
   import InfoNote from './InfoNote.svelte';
   import Markdown from './Markdown.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
+  import GraphView from './GraphView.svelte';
   import {onMount, tick} from 'svelte';
   import {ui, need, submit} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {redactText, shortId, relTime, clock} from '../lib/format.js';
   import {
     stateLabel, actionLabel, outcomeLabel, canDraft, canEdit, canDecide, lockReason,
-    createProblem, decisionProblem, ceilingPayload, spendText, ceilingText, isConflict
+    createProblem, decisionProblem, ceilingPayload, spendText, ceilingText, isConflict,
+    canGenerate, cardGraphCards
   } from '../lib/planReview.js';
 
   let plans = $state(null); // null: not loaded yet; array: the controller's list, full artifacts included
@@ -29,6 +34,14 @@
   let error = $state('');
   let heading = $state();
   let loadSeq = 0;
+  // The card-graph preview (final slice). `graph` is the controller's preview payload for the
+  // selected plan or null; it carries the revision it was computed from, and generation sends
+  // exactly that revision, so a plan that moved on is refused by the controller like every
+  // other optimistic-revision write in this view.
+  let graph = $state(null);
+  let graphError = $state('');
+  let graphBusy = $state(false);
+  let generating = $state(false);
   // The reviewer the controller will record: the signed-in principal, or "operator" while sign-in is off.
   const reviewer = $derived(ui.auth.required ? ui.auth.principal?.name ?? '' : 'operator');
   const P = () => enc(ui.project);
@@ -48,7 +61,7 @@
       plansError = e.message;
     }
   }
-  $effect(() => { ui.project; selPlan = ''; editing = false; rationale = ''; error = ''; plans = null; plansError = ''; load(); });
+  $effect(() => { ui.project; selPlan = ''; editing = false; rationale = ''; error = ''; clearGraph(); plans = null; plansError = ''; load(); });
   onMount(() => { const t = setInterval(() => { if (!document.hidden && !ui.busy) load(); }, 5000); return () => clearInterval(t); });
 
   const plan = $derived((plans ?? []).find(p => p.id === selPlan) ?? null);
@@ -57,9 +70,18 @@
   const draftNeed = $derived(plan ? need('POST', `/plans/${enc(plan.id)}/draft`) : '');
   const editNeed = $derived(plan ? need('POST', `/plans/${enc(plan.id)}/edit`) : '');
   const reviewNeed = $derived(plan ? need('POST', `/plans/${enc(plan.id)}/review`) : '');
+  const generateNeed = $derived(plan ? need('POST', `/plans/${enc(plan.id)}/generate`) : '');
   const approveProblem = $derived(plan ? decisionProblem('approve', rationale) : '');
   const rejectProblem = $derived(plan ? decisionProblem('reject', rationale) : '');
   const reviseProblem = $derived(plan ? decisionProblem('request_revision', rationale) : '');
+
+  // The preview belongs to the selected plan only while it was fetched for it. A preview whose
+  // revision is no longer the plan's current one is stale: generation carries the reviewed
+  // revision and the controller refuses it, so the panel says so before the click.
+  const previewed = $derived(!!(graph && plan && graph.plan_id === plan.id));
+  const ghostCards = $derived(previewed ? cardGraphCards(graph) : []);
+  const graphStale = $derived(previewed && !!plan && !!graph.revision && graph.revision !== plan.revision);
+  function clearGraph() { graph = null; graphError = ''; graphBusy = false; }
 
   // Replace one plan in the loaded list with the controller's answer (or add one the list never
   // held, like a plan this tab just created). The list is only as fresh as the last read or write.
@@ -166,6 +188,53 @@
     }, action === 'approve' ? 'Plan approved.' : action === 'reject' ? 'Plan rejected.' : 'Revision requested.', current.title);
     if (!ok) { error = ui.failure; await load(); }
   }
+
+  // The card-graph preview is a read: it renders the proposed tree and writes nothing. A refusal
+  // (a cycle or invalid steps, 400) shows the controller's reason unchanged.
+  async function previewCards() {
+    const current = plan;
+    if (!current || graphBusy) return;
+    graphBusy = true; graphError = '';
+    try {
+      const g = await api(`/plans/${enc(current.id)}/card-graph`);
+      if (selPlan === current.id) graph = g;
+    } catch (e) {
+      if (selPlan === current.id) { graph = null; graphError = e.message; }
+    }
+    graphBusy = false;
+  }
+
+  // Generation writes the previewed tree, bound to the revision the preview showed — the
+  // reviewed revision, exactly like the edit and review paths above. A 409 means the plan is
+  // no longer the one this preview reviewed: adopt the server copy and say so.
+  async function generateCards() {
+    const current = plan;
+    if (!current || !previewed || generating || ui.busy || generateNeed || !canGenerate(current.state)) return;
+    generating = true;
+    const reviewed = graph.revision;
+    const ok = await submit(async () => {
+      try {
+        const updated = await post(`/plans/${enc(current.id)}/generate`, {revision: reviewed}, 30000);
+        adopt(updated);
+        clearGraph();
+        await focusHeading();
+        return updated;
+      } catch (e) {
+        if (isConflict(e)) {
+          const fresh = await api(`/plans/${enc(current.id)}`).catch(() => null);
+          if (fresh) adopt(fresh);
+          clearGraph();
+          throw new Error('The controller refused generation: this plan is no longer the one the preview reviewed. The current plan is shown; preview the card graph again before generating.', {cause: e});
+        }
+        throw e;
+      }
+    }, 'Card generation complete. The plan cards are drafts on the board; promoting any of them is an explicit move.', current.title);
+    generating = false;
+    if (!ok) error = ui.failure;
+    else error = '';
+  }
+
+  function openBoard() { ui.view = 'board'; }
 </script>
 
 {#if !ui.project}
@@ -197,7 +266,7 @@
           {:else if !plans.length}<div class="empty" data-plans-empty><h3>No plans</h3><p>Nothing exists for this project yet. Create a plan to have the planning agents draft one.</p></div>{/if}
           <ul class="rows">
             {#each plans ?? [] as p (p.id)}
-              <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={() => { selPlan = p.id; editing = false; rationale = ''; error = ''; }}>
+              <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={() => { selPlan = p.id; editing = false; rationale = ''; error = ''; clearGraph(); }}>
                 <span class="grow"><span class="title truncate block">{p.title}</span>
                   <span class="sub">rev {shortId(p.revision)} | updated {relTime(p.updated_at)}</span></span>
                 <span class="pill" data-plan={p.state}>{stateLabel(p.state)}</span>
@@ -281,6 +350,58 @@
                     {#if step.deps?.length}<p class="sub">Depends on: {step.deps.join(', ')}</p>{/if}</li>
                 {/each}</ol>
               {:else}<p class="hint">No steps recorded.</p>{/if}
+
+              <h3 id="cg-h">Card graph</h3>
+              <p class="hint">One card per step and one dependency per step dependency. The preview reads the plan and writes nothing; generation writes the whole tree only after you confirm it, and every card lands as a draft.</p>
+
+              {#if plan.generation}
+                <div class="note info" data-plan-generated>
+                  <b>Generated.</b> {plan.generation.cards.length} cards from reviewed revision <code>{shortId(plan.generation.revision)}</code> on <time datetime={plan.generation.at} title={clock(plan.generation.at)}>{relTime(plan.generation.at)}</time>. Generating again changes nothing: the controller reuses the same card ids.
+                  {#if plan.generation.cards.length}
+                    <ul class="plain">{#each plan.generation.cards as id (id)}<li><code class="wrap-any">{id}</code></li>{/each}</ul>
+                  {:else}<p class="hint">The plan has no steps, so no card ids were recorded.</p>{/if}
+                  <button class="btn small" onclick={openBoard}>Open the board</button>
+                </div>
+              {/if}
+
+              {#if graphError}<p class="note bad" role="alert" data-cardgraph-error>The controller refused the preview: {graphError}</p>{/if}
+
+              {#if graphBusy}
+                <p class="note info" role="status" data-cardgraph-busy>Reading the proposed card graph...</p>
+              {:else if !plan.steps?.length}
+                <p class="hint" data-cardgraph-empty>This plan records no steps, so generating cards would write nothing.</p>
+              {:else if previewed}
+                {#if graphStale}
+                  <p class="note warn" role="status" data-cardgraph-stale>This preview was computed from revision <code>{shortId(graph.revision)}</code>, but the plan is now at <code>{shortId(plan.revision)}</code>. Generation carries the reviewed revision and the controller refuses a stale one; preview again first.</p>
+                {/if}
+                <div data-cardgraph>
+                  <GraphView cards={ghostCards} all={ghostCards} ghost />
+                </div>
+                {#if plan.generation}
+                  <p class="hint">These are the cards already on the board, computed from revision <code>{shortId(graph.revision)}</code>.</p>
+                {:else}
+                  <p class="hint">Computed from revision <code>{shortId(graph.revision)}</code>: exactly what generation writes. None of these cards exists yet.</p>
+                {/if}
+                {#if canGenerate(plan.state)}
+                  <div class="cluster">
+                    <button class="btn primary" disabled={ui.busy || generating || !!generateNeed} onclick={generateCards}>Confirm &amp; generate</button>
+                    {#if plan.generation}<span class="hint">The cards already exist: generating again is a no-op.</span>{/if}
+                    <RoleNeed need={generateNeed} what="generating the plan cards" />
+                  </div>
+                  <p class="hint">Generation writes the previewed tree in one step and records it on the plan. Moving a card from Draft to Ready stays an explicit operator move.</p>
+                {:else}
+                  <p class="hint">Card generation unlocks when the plan is approved.</p>
+                {/if}
+              {:else}
+                <div class="cluster">
+                  <button class="btn small" disabled={ui.busy || graphBusy} onclick={previewCards}>Preview card graph</button>
+                  {#if canGenerate(plan.state)}
+                    <span class="hint">Generation unlocks after a preview: it writes exactly what the preview shows.</span>
+                  {:else}
+                    <span class="hint">Card generation unlocks when the plan is approved.</span>
+                  {/if}
+                </div>
+              {/if}
             </div>
           </section>
 

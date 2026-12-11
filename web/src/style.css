@@ -552,7 +552,7 @@ details.disclosure.flat > summary { padding-left: 14px; }
 .graph .node:hover .nbox { fill: var(--surface-2); }
 .graph .node.sel .nbox { stroke: var(--accent); stroke-width: 3; }
 .graph .node:focus-visible { outline: none; } .graph .node:focus-visible .nbox { stroke: var(--focus); stroke-width: 3.5; }
-.graph .node.missing .nbox { stroke-dasharray: 5 4; fill: transparent; } .graph .node.missing { cursor: default; }
+.graph .node.missing .nbox, .graph .node.ghost .nbox { stroke-dasharray: 5 4; fill: transparent; } .graph .node.missing, .graph .node.ghost { cursor: default; }
 .graph .node.archived { opacity: 0.62; }
 .graph .mark .solid { fill: var(--tone, var(--muted)); } .graph .mark .hollow { fill: none; stroke: var(--tone, var(--muted)); stroke-width: 2; }
 .graph .mark .dashed { stroke-dasharray: 3 2; } .graph .mark .dotted { stroke-dasharray: 1 2; }

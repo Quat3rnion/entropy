@@ -1,9 +1,11 @@
 <script>
   // Dependency graph: cards are nodes, each dependency is a connector from the parent to the card. SVG and Svelte only.
+  // `ghost` renders proposed cards that do not exist yet (the plan card-graph preview): dashed boxes, no card
+  // selection, and a "not created yet" label. The board never passes it, so board behaviour is unchanged.
   import InfoNote from './InfoNote.svelte';
   import {ui, selectCard} from '../lib/store.svelte.js';
   import {graphLayout, fitScale, shortId, NODE} from '../lib/format.js';
-  let {cards, all} = $props();
+  let {cards, all, ghost = false} = $props();
   const g = $derived(graphLayout(cards, all));
   let view = $state({x: 0, y: 0, k: 1}), box = $state(), size = $state({width: 800, height: 420}), fitted = $state(''), panning = null, focusId = $state('');
   const sig = $derived(g.nodes.map(n => n.id).join('|') + g.width + g.height);
@@ -47,7 +49,7 @@
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div class="graph-box" bind:this={box} bind:clientWidth={size.width} bind:clientHeight={size.height} role="group" aria-label="Dependency graph. Arrow keys pan." tabindex="0"
       onwheel={wheel} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up} onkeydown={key}>
-      <svg class="graph" width="100%" height="100%" role="img" aria-label="Dependency graph with {g.nodes.length} cards and {g.edges.length} dependencies">
+      <svg class="graph" width="100%" height="100%" role="img" aria-label={ghost ? `Proposed card graph with ${g.nodes.length} cards and ${g.edges.length} dependencies` : `Dependency graph with ${g.nodes.length} cards and ${g.edges.length} dependencies`}>
         <defs>
           <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--text-2)" /></marker>
           <marker id="arrow-hot" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--accent)" /></marker>
@@ -59,9 +61,10 @@
               marker-end={e.cycle ? 'url(#arrow-bad)' : touching.has(e.from + '>' + e.to) ? 'url(#arrow-hot)' : 'url(#arrow)'} fill="none"><title>{nameOf(e.from)} blocks {nameOf(e.to)}{e.cycle ? ' (closes a cycle)' : ''}</title></path>
           {/each}
           {#each g.nodes as n (n.id)}
-            <g class="node" class:sel={n.id === selected} class:missing={n.missing} class:archived={n.card?.status === 'archived'} data-node={n.id} data-status={n.card?.status ?? 'unknown'} transform="translate({n.x} {n.y})"
-              role="button" tabindex={n.card ? 0 : -1} aria-disabled={n.missing || undefined} aria-label={n.card ? `${n.card.title}, status ${n.card.status}, priority ${n.card.priority}. Press Enter to inspect.` : `Missing card ${n.id}`}
-              onclick={() => n.card && selectCard(n.card.id)} onkeydown={e => nodeKey(e, n)}>
+            <g class="node" class:sel={n.id === selected} class:missing={n.missing} class:ghost={ghost && !n.missing} class:archived={n.card?.status === 'archived'} data-node={n.id} data-status={ghost ? 'proposed' : (n.card?.status ?? 'unknown')} transform="translate({n.x} {n.y})"
+              role={ghost && !n.missing ? undefined : 'button'} tabindex={ghost && !n.missing ? -1 : (n.card ? 0 : -1)} aria-disabled={ghost && !n.missing ? true : (n.missing || undefined)}
+              aria-label={ghost && !n.missing ? `Proposed card ${n.card?.title ?? n.id}.` : (n.card ? `${n.card.title}, status ${n.card.status}, priority ${n.card.priority}. Press Enter to inspect.` : `Missing card ${n.id}`)}
+              onclick={ghost && !n.missing ? undefined : () => n.card && selectCard(n.card.id)} onkeydown={e => { if (!(ghost && !n.missing)) nodeKey(e, n); }}>
               <rect width={n.w} height={n.h} rx="8" class="nbox" />
               <g class="mark" transform="translate(14 {n.h / 2})" aria-hidden="true">
                 {#if n.missing}<circle r="6" class="hollow dashed" />
@@ -72,8 +75,8 @@
                 {:else}<circle r="6" class="solid" />{/if}
               </g>
               <text x="30" y="24" class="t-title">{n.title}</text>
-              <text x="30" y="44" class="t-sub">{n.card ? `${n.card.status} | P${n.card.priority > 0 ? '+' : ''}${n.card.priority}` : 'not in the loaded cards'}</text>
-              <title>{n.card ? `${n.card.title} (${n.card.status}, priority ${n.card.priority})` : n.id}</title>
+              <text x="30" y="44" class="t-sub">{ghost && !n.missing ? 'proposed' : (n.card ? `${n.card.status} | P${n.card.priority > 0 ? '+' : ''}${n.card.priority}` : 'not in the loaded cards')}</text>
+              <title>{ghost && !n.missing ? `Proposed card: ${n.card?.title ?? n.id}` : (n.card ? `${n.card.title} (${n.card.status}, priority ${n.card.priority})` : n.id)}</title>
             </g>
           {/each}
         </g>

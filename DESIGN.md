@@ -62,10 +62,10 @@ Groups, and where a new view goes:
 
 | Group | Views | A new view goes here when it is about... |
 | --- | --- | --- |
-| Work | Board, Chat, Queue, Activity, Projects | Cards and their flow: planning, dispatching, talking to the orchestrator, watching events, and the list of every project |
+| Work | Board, Plans, Chat, Queue, Activity, Projects | Cards and their flow: planning (including the plan artifacts agents draft for operator review), dispatching, talking to the orchestrator, watching events, and the list of every project |
 | Automation | Recipes, Hosts, Skills | Reusable workflows, host runbooks, health checks and instructions |
 | Code | Files, Git, GitLab | The project's checkout, its history and its forge |
-| Intelligence | Knowledge, Memory, MCP servers, Plugins, Plans | What agents know and which services they can use, and the plan artifacts agents draft for operator review |
+| Intelligence | Knowledge, Memory, MCP servers, Plugins | What agents know and which services they can use |
 | Ops | Sessions, Conversations, Workstations, Stats, Control Center | Running sessions, agent messages, agent workstations, usage statistics and cost, and configuration of the controller and the browser |
 
 - Within a group, order views from the most used to the least used. Control
@@ -662,17 +662,26 @@ blur. Use it for every destructive action. Use a `Dialog` when the operator
 must read what will change first.
 
 **Plan review (ultra-plan mode, card t_91ba88ec).** `PlansView.svelte` is the
-Intelligence view for plan artifacts (`GET/POST /api/projects/:id/plans`,
-`GET /api/plans/:id`, `POST /api/plans/:id/{draft,edit,review}`). It follows
+Work view for plan artifacts (`GET/POST /api/projects/:id/plans`,
+`GET /api/plans/:id`, `POST /api/plans/:id/{draft,edit,review}`,
+`GET /api/plans/:id/card-graph`, `POST /api/plans/:id/generate`). It follows
 the Knowledge plans tab: a two-column list and detail, honest loading, empty
 and error states, and the Markdown deliverable with its sections, steps,
 provenance and spend. The five states (`drafting`, `ready_for_review`,
 `approved`, `rejected`, `revision_requested`) show as labelled pills. Every
 write carries the revision the panel last saw; a 409 shows the controller
 conflict and adopts the server copy. Decisions (approve, reject, request
-revision) are Operator-gated by the route hints, reject and request revision
-need a recorded reason, and the reviewer comes from the signed-in principal,
-never from the request body. The pure rules live in `lib/planReview.js`.
+revision) and card generation are Operator-gated by the route hints; reject
+and request revision need a recorded reason, and the reviewer comes from the
+signed-in principal, never from the request body. The card-graph preview
+renders an approved plan's steps as a ghost graph — the board's `GraphView`
+with its `ghost` mode: dashed nodes labelled "proposed", nothing written —
+and generation writes exactly the previewed tree, bound to the revision the
+preview showed; a stale one is refused with a 409 and adopts the server copy.
+After generation the plan records the created card ids and links to the board;
+re-running generation is a documented no-op (the controller reuses the same
+ids). A plan without steps says generation would write nothing. The pure
+rules and the graph adapter live in `lib/planReview.js`.
 
 ## 4. Interaction rules
 

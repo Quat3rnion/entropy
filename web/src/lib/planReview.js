@@ -97,3 +97,35 @@ export function ceilingText(ceiling) {
 // A 409 from the optimistic-revision contract: the plan moved on since this panel last
 // read it. The view then adopts the server copy instead of overwriting it.
 export const isConflict = error => error?.status === 409;
+
+// ---- Card-graph preview (final slice of t_91ba88ec) ----
+
+// Generation needs an approved plan, mirroring generate_plan_cards in
+// crates/harness/src/board/plans.rs ("Only an approved plan generates cards.").
+// The controller still decides; this gate only keeps the panel honest.
+export const canGenerate = state => state === 'approved';
+
+// Adapt the GET /api/plans/{id}/card-graph payload to the input graphLayout consumes:
+// one ghost card per proposed node, never a real board card. An edge {card, depends_on}
+// reads "card depends on depends_on", so a node's dependencies are the depends_on values
+// of the edges naming it. The synthetic created_at keeps step order inside a layout layer
+// (graphLayout sorts same-priority nodes by created_at); generated cards all carry the
+// neutral default priority, so nothing else orders them. Malformed nodes and edges are
+// dropped; an edge whose target is not a node is kept for graphLayout's missing-node
+// handling rather than hidden (the controller validates deps, so it should not happen).
+export function cardGraphCards(graph) {
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  const edges = Array.isArray(graph?.edges) ? graph.edges : [];
+  return nodes
+    .filter(n => n && typeof n.id === 'string' && n.id)
+    .map((n, i) => ({
+      id: n.id,
+      title: String(n.title ?? ''),
+      status: String(n.status ?? 'draft'),
+      priority: Number.isFinite(n.priority) ? n.priority : 0,
+      created_at: new Date(i * 1000).toISOString(),
+      dependencies: edges
+        .filter(e => e && e.card === n.id && typeof e.depends_on === 'string' && e.depends_on)
+        .map(e => e.depends_on)
+    }));
+}

@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   PLAN_STATES, stateLabel, actionLabel, outcomeLabel,
   canDraft, canEdit, canDecide, lockReason,
-  createProblem, decisionProblem, ceilingPayload, spendText, ceilingText, isConflict
+  createProblem, decisionProblem, ceilingPayload, spendText, ceilingText, isConflict,
+  canGenerate, cardGraphCards
 } from '../src/lib/planReview.js';
+import {graphLayout} from '../src/lib/format.js';
 
 test('every plan state has an honest label and an unknown state renders as itself', () => {
   assert.deepEqual(Object.keys(PLAN_STATES), ['drafting', 'ready_for_review', 'approved', 'rejected', 'revision_requested']);
@@ -76,4 +78,55 @@ test('only a 409 is a revision conflict', () => {
   assert.equal(isConflict({status: 409}), true);
   assert.equal(isConflict({status: 400}), false);
   assert.equal(isConflict(new Error('no status')), false);
+});
+
+// ---- Card-graph preview (final slice of t_91ba88ec) ----
+
+test('card generation is enabled only for an approved plan', () => {
+  assert.equal(canGenerate('approved'), true);
+  for (const state of ['drafting', 'ready_for_review', 'rejected', 'revision_requested', 'some_future_state']) {
+    assert.equal(canGenerate(state), false, state);
+  }
+});
+
+test('the card-graph adapter turns the preview payload into ghost cards graphLayout can draw', () => {
+  const graph = {
+    plan_id: 'plan-1', revision: 'r'.repeat(64), state: 'approved',
+    nodes: [
+      {id: 'card-a', step_id: 's1', title: 'First', body: 'b', priority: 0, status: 'draft'},
+      {id: 'card-b', step_id: 's2', title: 'Second', body: 'b', priority: 0, status: 'draft'},
+      {id: 'card-c', step_id: 's3', title: 'Third', body: 'b', priority: 0, status: 'draft'}
+    ],
+    edges: [{card: 'card-b', depends_on: 'card-a'}, {card: 'card-c', depends_on: 'card-a'}, {card: 'card-c', depends_on: 'card-b'}]
+  };
+  const cards = cardGraphCards(graph);
+  assert.equal(cards.length, 3);
+  assert.deepEqual(cards.map(c => c.id), ['card-a', 'card-b', 'card-c'], 'the step order is kept');
+  assert.deepEqual(cards[0].dependencies, []);
+  assert.deepEqual(cards[1].dependencies, ['card-a'], 'an edge {card, depends_on} is a dependency OF card');
+  assert.deepEqual(cards[2].dependencies, ['card-a', 'card-b']);
+  for (const c of cards) {
+    assert.equal(c.status, 'draft');
+    assert.equal(c.priority, 0);
+    assert.equal(typeof c.created_at, 'string');
+  }
+  // The board layout consumes the result: dependencies sit before dependents, nothing is missing or cyclic.
+  const g = graphLayout(cards, cards);
+  assert.deepEqual(g.missing, []);
+  assert.deepEqual(g.cycleIds, []);
+  assert.equal(g.edges.length, 3);
+  const x = new Map(g.nodes.map(n => [n.id, n.x]));
+  assert.ok(x.get('card-a') < x.get('card-b') && x.get('card-b') < x.get('card-c'), 'the layout must place dependencies first');
+});
+
+test('the card-graph adapter is defensive and keeps unknown dependency targets visible', () => {
+  assert.deepEqual(cardGraphCards(null), []);
+  assert.deepEqual(cardGraphCards(undefined), []);
+  assert.deepEqual(cardGraphCards({nodes: 'nope', edges: 5}), []);
+  const cards = cardGraphCards({
+    nodes: [{id: 'card-a', title: 'A', status: 'draft', priority: 0}],
+    edges: [{card: 'card-a', depends_on: 'card-x'}, {card: 'ghost', depends_on: 'card-a'}, null, {card: 'card-a'}]
+  });
+  assert.equal(cards.length, 1);
+  assert.deepEqual(cards[0].dependencies, ['card-x'], 'an unknown target stays for graphLayout missing-node handling');
 });
