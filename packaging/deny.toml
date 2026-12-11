@@ -7,9 +7,6 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "Only the desktop notification stack requires the unmaintained standalone zvariant crate. Replace or update that stack in t_53cfbfee.", expiry = "2027-02-03" },
   { id = "RUSTSEC-2026-0371", reason = "Only the desktop notification stack requires the unmaintained standalone zbus_names crate. Replace or update that stack in t_53cfbfee.", expiry = "2027-02-03" },
   { id = "RUSTSEC-2026-0372", reason = "Only the desktop notification stack requires the unmaintained standalone zvariant_derive crate. Replace or update that stack in t_53cfbfee.", expiry = "2027-02-03" },
-  # cargo-deny does not expire yank exceptions. The workflow policy check
-  # enforces the matching entry in dependency-yank-exceptions.toml.
-  { crate = "pin-project-lite@0.2.18", reason = "Every older release is yanked. Version 0.2.19 clears the cooldown on 2026-12-09." },
 ]
 
 [licenses]
