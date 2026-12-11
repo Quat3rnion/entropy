@@ -2,6 +2,7 @@
   // Providers in Control Center. A key typed here is sent once to the controller, which encrypts it (AES-256-GCM) and never returns it; this page
   // then shows only that a credential is present. An environment variable NAME or a credential file PATH can be stored instead.
   import InfoNote from './InfoNote.svelte';
+  import PanelSkeleton from './PanelSkeleton.svelte';
   import ErrorDetails from './ErrorDetails.svelte';
   import {onMount} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -160,10 +161,10 @@
     <div class="body">
       {#if err && missing}<div class="note warn" role="status" data-providers-absent><p>This controller cannot manage providers. Update the controller to add and test providers here.</p><ErrorDetails detail={plainError(err).detail} /></div>
       {:else if err}{@const pe = plainError(err)}<div class="note bad" role="alert" data-providers-error><p>Could not read the providers. {pe.text}</p><div class="cluster"><button type="button" class="btn small" onclick={load}>Retry</button><ErrorDetails detail={pe.detail} /></div></div>
-      {:else if !list}<p class="hint">Loading providers...</p>
+      {:else if !list}<PanelSkeleton label="Loading providers..." />
       {:else if !list.length}<div class="empty left" data-providers-empty><h3>No providers yet</h3><p>Press Add provider to sign in to a provider or to store an API key. Agents and chat use the providers listed here.</p></div>
       {:else}
-        <ul class="plain stack tight" aria-label="Providers">
+        <ul class="plain divided-list" aria-label="Providers">
           {#each list as p (p.id)}
             {@const a = auth[p.id]}{@const dm = discoveredModels(p.models)}{@const info = a?.status ? authInfo(a.status) : null}{@const t = tests[p.id]}{@const putNeed = need('PUT', `/providers/${enc(p.id)}`)}{@const testNeed = need('POST', `/providers/${enc(p.id)}/test`)}{@const refreshNeed = need('POST', `/providers/${enc(p.id)}/models/refresh`)}
             <li class="item-card" data-provider={p.id}>

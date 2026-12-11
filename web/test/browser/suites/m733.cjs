@@ -101,6 +101,22 @@ const waitQuery = async (t, st, fn, what) => { for (let i = 0; i < 40; i++) { if
 const tile = (t, k) => t.page.locator(`[data-tile=${k}]`);
 
 module.exports = suite('m733', [
+  {name: 'Panel polish: a Stats poll keeps the current summary and refresh control stable', viewports: ['mobile'], needs: ['project'], fn: async t => {
+    await t.page.clock.install();
+    const st = mock(t);
+    await open(t); await ready(t);
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    await fake(t.page).route(['GET /api/stats'], async r => { await pending; return json(r, st.fx); });
+    const request = t.page.waitForRequest(r => new URL(r.url()).pathname === '/api/stats', {timeout: 3500});
+    await t.page.clock.fastForward(60000);
+    await request;
+    try {
+      assert.equal(await t.page.locator('[data-stats-refresh]').innerText(), 'Refresh');
+      assert.ok(await t.page.locator('[data-stats-summary]').isVisible());
+      assert.equal(await t.page.locator('[data-skeleton]').count(), 0);
+    } finally { release(); }
+  }},
   {name: 'm733 subscription usage shows an API-equivalent estimate separately from cost', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = mock(t), {totals, by_model, by_provider, by_project, by_kind, by_agent, series, series_by_model, heatmap} = st.fx;
     totals.api_equivalent_cost = 4.5;

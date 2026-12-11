@@ -4,6 +4,21 @@ const SETTINGS = ['Health', 'Security', 'Project location', 'Project workflow', 
 const heading = {board: 'Cards', chat: 'Chat', queue: 'Dispatch plan', activity: 'Event feed', projects: 'All projects', recipes: 'Recipes', hosts: 'Hosts', git: 'Git', gitlab: 'GitLab', knowledge: 'Project knowledge', plans: 'Plans', memory: 'Agent memory', skills: 'Skills', mcp: 'MCP servers', plugins: 'Plugins', sessions: 'Sessions', conversations: 'Conversations', workstations: 'Workstations', stats: 'Statistics', settings: 'Control Center'};
 
 module.exports = suite('views', [
+  {name: 'Panel polish: activity rows are keyboard disclosures with flat separators', viewports: ['desktop', 'laptop', 'mobile'], needs: ['cards'], fn: async t => {
+    await t.open({view: 'activity'});
+    const first = t.page.locator('.feed > li > details').first();
+    const summary = first.locator(':scope > summary');
+    await summary.press('Enter');
+    await first.getByRole('button', {name: 'Open card'}).waitFor();
+    await t.shot(`activity-${t.vpName}.png`);
+    await summary.press('Space');
+    const job = t.page.locator('[aria-labelledby=jobs-h] details.disclosure').first();
+    await job.locator(':scope > summary').focus();
+    await job.evaluate(e => e.scrollIntoView({block: 'center'}));
+    await t.shot(`jobs-${t.vpName}.png`);
+    assert.equal(await job.evaluate(e => getComputedStyle(e).borderRightWidth), '0px');
+    assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }},
   {name: 'every view loads, has its heading and raises no console or page errors', viewports: ['desktop', 'tablet', 'mobile'], needs: ['project'], fn: async t => {
     await t.open();
     for (const v of VIEWS) {

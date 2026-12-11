@@ -1,5 +1,6 @@
 <script>
   import StateArt from './StateArt.svelte';
+  import PanelSkeleton from './PanelSkeleton.svelte';
   import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
@@ -276,7 +277,8 @@
           <div class="body"><div class="empty left" data-search-empty><StateArt name="search" /><h3>No sessions match this filter</h3><p>{found.length} {found.length === 1 ? 'session matches' : 'sessions match'} the search, but the {filter} filter hides {found.length === 1 ? 'it' : 'them'}. Choose All.</p></div></div>
         {:else}
         <div class="body flush">
-          {#if !list && !searchPath}<p class="hint" style="padding:var(--s-4)">Loading sessions...</p>
+          {#if !list && !searchPath}
+            {#if !listErr}<PanelSkeleton label="Loading sessions..." />{/if}
           {:else if !searchPath && !list.length}<div class="empty"><StateArt name="sessions" /><h3>No sessions</h3><p>Sessions appear here when an agent run is recorded.</p></div>
           {:else if !rows.length}<div class="empty"><StateArt name="search" /><h3>No session matches</h3><p>Change the search or the filter.</p></div>
           {:else}
@@ -353,7 +355,8 @@
               {#if live(sel)}<span class="faint small">Live: refreshes every 3 seconds. Markdown is rendered safely; secrets are redacted.</span>{:else}<span class="faint small">Markdown is rendered safely; secrets are redacted.</span>{/if}</header>
             <div class="body flush">
               {#if trErr}<p class="note bad" role="alert" style="margin:var(--s-3)">{trErr}</p>{/if}
-              {#if !transcript}<p class="hint" style="padding:var(--s-4)">Loading transcript...</p>
+              {#if !transcript}
+                {#if !trErr}<PanelSkeleton label="Loading transcript..." />{/if}
               {:else if !transcript.length}<p class="hint" style="padding:var(--s-4)">The transcript is empty.</p>
               {:else}
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -481,7 +484,7 @@
       <div class="body flush">
         <p class="hint pad-note"><InfoNote topic="runs">Worker runs report liveness through heartbeats. The list is re-read from the controller every 3 seconds.</InfoNote></p>
         {#if runsErr}<p class="note bad" role="alert" style="margin:var(--s-3)">{runsErr}</p>{/if}
-        {#if !runs && !runsErr}<p class="hint" style="padding:var(--s-4)">Loading runs...</p>
+        {#if !runs && !runsErr}<PanelSkeleton label="Loading runs..." />
         {:else if runs && !shownRuns.length}<div class="empty"><h3>No runs</h3><p>{runs.length ? 'No run belongs to a card in this project. Choose All runs to see the rest.' : 'No worker run has been recorded.'}</p></div>
         {:else if runs}
           <ul class="rows">

@@ -31,6 +31,24 @@ const focused = t => t.page.evaluate(() => { const e = document.activeElement; r
 async function tabTo(t, re, max = 60) { for (let i = 0; i < max; i++) { if (re.test(await focused(t))) return; await t.page.keyboard.press('Tab'); } throw new Error('focus never reached ' + re + ' (now: ' + await focused(t) + ')'); }
 
 module.exports = suite('m730', [
+  {name: 'Panel polish: waiting for access exposes only the initial loading status', viewports: ['desktop', 'mobile'], fn: async t => {
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    await fake(t.page).route(['GET /api/auth/state'], async r => {
+      await pending;
+      return json(r, STATE({principal: null}));
+    });
+    await t.page.goto(BASE);
+    const status = t.page.locator('[data-auth-loading] [role=status]');
+    try {
+      await status.waitFor({timeout: 3000});
+      assert.match(await status.innerText(), /Connecting to the controller/);
+      assert.equal(await t.page.locator('.rail, main, [data-signin]').count(), 0);
+      await noOverflow(t);
+    } finally { release(); }
+    await gate(t).waitFor();
+    assert.equal(await status.count(), 0);
+  }},
   {name: 'm730 gate: sign-in on and nobody signed in shows only the sign-in screen; it fits 360px; keyboard; a wrong password shows the controller refusal inline', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     let signedIn = false; const logins = [];
     await mockState(t, () => STATE({principal: signedIn ? {id: 'p1', name: 'ana', role: 'admin'} : null}));

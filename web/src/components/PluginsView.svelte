@@ -1,4 +1,5 @@
 <script>
+  import PanelSkeleton from './PanelSkeleton.svelte';
   // Plugins: sandboxed Lua hook code with capability grants (GET/POST /api/plugins, POST /:id/enable and /disable, PUT /:id/config, DELETE /:id, GET receipts, POST /api/plugins/emit).
   // An installed plugin is only a PROPOSAL: not trusted, not running, no SDK access. The operator grants capabilities one by one in a dialog that explains each. This page never
   // runs plugin code; the controller does. The SDK is documented in docs/plugin-api.md.
@@ -116,10 +117,10 @@
         </section>
       {/if}
       {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-list-error>{missing ? 'This controller has no plugin endpoint (HTTP 404). ' : 'Plugins could not be read. '}{err}</p>
-      {:else if !list}<p class="hint">Loading plugins...</p>
+      {:else if !list}<PanelSkeleton label="Loading plugins..." />
       {:else if !list.length}<div class="empty left" data-empty><h3>No plugins</h3><p>Install one to react to agent events. A new plugin is only a proposal until you grant it capabilities.</p></div>
       {:else}
-        <ul class="plain stack tight" aria-label="Plugins">
+        <ul class="plain divided-list" aria-label="Plugins">
           {#each list as p (p.manifest.id)}
             {@const id = p.manifest.id}{@const st = pluginStatus(p)}{@const sc = pluginScope(p)}{@const granted = grantedCaps(p)}{@const rc = receipts[id]}
             <li class="item-card" data-plugin={id} data-status={p.status}>

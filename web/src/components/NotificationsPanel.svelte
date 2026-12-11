@@ -39,7 +39,7 @@
     {:else if !list}<p class="hint">Loading notifications...</p>
     {:else if !rows.length}<div class="empty left" data-empty><StateArt name={unread ? 'complete' : 'inbox'} /><h3>{unread ? 'Nothing unread' : 'No notifications'}</h3><p>{unread ? 'Every notification has been read. Clear Unread only to see them all.' : 'A run that finishes, blocks, fails or asks a question will leave one here.'}</p></div>
     {:else}
-      <ul class="plain stack tight" aria-label="Notifications, newest first">
+      <ul class="plain divided-list" aria-label="Notifications, newest first">
         {#each rows as n (n.id)}
           <li class="item-card" class:unread={!n.read} data-note={n.id} data-read={String(n.read)} data-kind={n.kind}>
             <div class="between"><b data-note-title>{redactText(n.title)}</b>

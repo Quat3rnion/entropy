@@ -62,6 +62,70 @@ async function openSessionsAll(t) {
 }
 
 module.exports = suite('m736', [
+  {name: 'Panel polish: project rows, actions and touch targets', viewports: ['desktop', 'laptop', 'mobile'], needs: ['project'], fn: async t => {
+    const P = t.data.projectId;
+    await fakeProjects(t, {summary: SUMMARY(P).slice(0, 2)});
+    await openView(t);
+    await t.page.locator('[data-project-row]').first().locator('[data-pj-cost]:not([data-state=loading])').waitFor();
+    await t.shot(`projects-${t.vpName}.png`);
+    await noOverflow(t);
+    const target = row(t, P).locator('.pj-chip').first();
+    const minimum = t.vp.width <= 760 ? 40 : 28;
+    assert.ok((await target.boundingBox()).height >= minimum, 'status filters need a full action target');
+    assert.equal(await row(t, P).evaluate(e => getComputedStyle(e).borderRightWidth), '0px');
+    assert.ok(await row(t, P).evaluate(e => parseFloat(getComputedStyle(e).borderLeftWidth) > 0), 'current project has a leading marker');
+    await row(t, P).getByRole('button', {name: 'Open board', exact: true}).focus();
+    await t.page.keyboard.press('Tab');
+    assert.ok(await row(t, P).getByRole('button', {name: 'Repository map'}).evaluate(e => e.matches(':focus-visible')));
+    await row(t, P).locator('[data-pj-cost]:not([data-state=loading])').waitFor();
+    await t.shot(`actions-${t.vpName}.png`);
+  }},
+  {name: 'Panel polish: a failed initial session read replaces the placeholder with an error', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    await t.open();
+    await fake(t.page).route(['GET /api/sessions'], r => json(r, {error: 'Session store unavailable'}, 500));
+    await t.go('sessions');
+    const list = t.page.locator('[aria-labelledby="sl-h"]');
+    assert.match(await list.getByRole('alert').innerText(), /Session store unavailable/);
+    assert.equal(await list.locator('[data-skeleton]').count(), 0);
+    assert.doesNotMatch(await list.innerText(), /Loading sessions|No sessions/);
+  }},
+  {name: 'Panel polish: initial session skeleton never replaces content on a poll', viewports: ['desktop', 'laptop', 'mobile'], needs: ['project'], fn: async t => {
+    await t.open();
+    if (t.vpName === 'laptop') {
+      await t.page.getByRole('group', {name: 'Theme', exact: true}).getByRole('button', {name: 'Light'}).click();
+      await t.page.emulateMedia({reducedMotion: 'reduce'});
+    }
+    let release, polls = 0;
+    const pending = new Promise(resolve => { release = resolve; });
+    await fake(t.page).route(['GET /api/sessions'], async r => {
+      polls++;
+      if (polls === 1) await pending;
+      return json(r, [SS('ses-first', `Session read ${polls}`, 'completed', t.data.projectId)]);
+    });
+    await t.openRail();
+    await t.page.locator('#view-sessions').click();
+    const list = t.page.locator('[aria-labelledby="sl-h"]');
+    await list.getByText('Loading sessions...').waitFor();
+    if (t.vp.width <= 760) await t.page.locator('.rail').waitFor({state: 'hidden'});
+    const skeleton = list.locator('[data-skeleton][role=status]');
+    if (t.vpName === 'laptop') assert.equal(await skeleton.evaluate(e => e.getAnimations({subtree: true}).length), 0);
+    await skeleton.evaluate(e => Promise.all(e.getAnimations({subtree: true}).map(a => a.finished)));
+    await t.shot(`loading-${t.vpName}.png`);
+    release();
+    await list.getByText('Session read 1').waitFor({timeout: 3000});
+    await t.shot(`sessions-${t.vpName}.png`);
+    assert.equal(await skeleton.count(), 0);
+    await list.evaluate(e => {
+      e.dataset.flashes = '0';
+      new MutationObserver(records => {
+        for (const r of records) for (const n of r.addedNodes)
+          if (n.matches?.('[data-skeleton]') || n.querySelector?.('[data-skeleton]')) e.dataset.flashes = '1';
+      }).observe(e, {childList: true, subtree: true});
+    });
+    await list.getByText('Session read 2').waitFor({timeout: 5500});
+    assert.equal(await list.getAttribute('data-flashes'), '0');
+    await noOverflow(t);
+  }},
   {name: 'm736 trusted local: configured mode does not promise isolation', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
     const P = t.data.projectId;
     await fakeProjects(t, {summary: [ROW(P, 'Local checkout', {sandbox: {mode: 'off', network: 'none', offline: false, local_only: false}})]});

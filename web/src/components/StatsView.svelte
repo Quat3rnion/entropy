@@ -1,4 +1,5 @@
 <script>
+  import PanelSkeleton from './PanelSkeleton.svelte';
   // Usage statistics (M7.33): requests, tokens, cache, cost, speed and tools over a range, for one project or all. Reads GET /api/stats
   // (and /api/projects, /api/providers); the filters live in the address, so a view can be shared and reloaded. Unknown is shown as
   // "unknown" with the count of unpriced requests, never as 0. Prices and overrides are the Prices panel at the end.
@@ -40,9 +41,9 @@
   });
   onDestroy(() => { if (typeof location === 'undefined') return; const url = new URL(location.href); url.search = clearStatsSearch(location.search).toString(); history.replaceState(history.state, '', url); });
 
-  async function load() {
+  async function load({background = false} = {}) {
     const q = statsQuery($state.snapshot(filters)); if (!q) return;
-    const t = ++token; loading = true;
+    const t = ++token; loading = !background;
     try {
       const d = await api('/stats' + q, {timeout: 30000});
       if (t !== token) return;
@@ -57,7 +58,7 @@
   $effect(() => { JSON.stringify(filters); untrack(load); });
   onMount(() => {
     api('/providers').then(p => { providers = Array.isArray(p) ? p : []; }, e => { providersError = e.status === 404 ? 'this controller has no providers endpoint (404)' : e.message; });
-    const id = setInterval(() => { if (!document.hidden && !absent && !ui.busy) load(); }, POLL_MS);
+    const id = setInterval(() => { if (!document.hidden && !absent && !ui.busy && !loading) load({background: true}); }, POLL_MS);
     return () => clearInterval(id);
   });
 
@@ -169,7 +170,7 @@
 
   {#if absent}<p class="note warn" role="status" data-stats-absent>This controller has no statistics endpoint (404). Statistics need a newer controller; the Prices panel below says whether pricing is there.</p>
   {:else if err}<div class="note bad" role="alert" data-stats-error><p>Statistics could not be read: {err}</p><button class="btn small" onclick={load}>Retry</button></div>
-  {:else if !data}<p class="hint" data-stats-loading>Reading statistics...</p>
+  {:else if !data}<div data-stats-loading><PanelSkeleton label="Reading statistics..." /></div>
   {/if}
 
   {#if data && T}

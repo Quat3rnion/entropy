@@ -196,7 +196,7 @@
       {#if globalErr}<p class="note bad" role="alert">{globalErr.includes('(404)') ? 'This controller has no global agent endpoint (HTTP 404). ' : 'Global agents could not be read. '}{globalErr}</p>
       {:else if !globals}<p class="hint">Loading...</p>
       {:else if !globals.length}<div class="empty left"><h3>No global agents</h3><p>Add one so every project can use it.</p></div>
-      {:else}<ul class="plain stack tight" aria-label="Global agents">{#each globals as d (d.name)}{@render card(d, 'global', 'global')}{/each}</ul>{/if}
+      {:else}<ul class="plain divided-list" aria-label="Global agents">{#each globals as d (d.name)}{@render card(d, 'global', 'global')}{/each}</ul>{/if}
     </div>
   </section>
 
@@ -213,13 +213,13 @@
       {:else}
         <h3 class="eyebrow">Defined in {projectLabel(pid)} {#if groups.overrides.length + groups.projectOnly.length}<span class="count">{groups.overrides.length + groups.projectOnly.length}</span>{/if}</h3>
         {#if !groups.overrides.length && !groups.projectOnly.length}<p class="hint">This project defines no agent of its own.</p>{/if}
-        <ul class="plain stack tight" aria-label="Project agents">
+        <ul class="plain divided-list" aria-label="Project agents">
           {#each groups.overrides as d (d.name)}{@render card(d, 'project', 'override')}{/each}
           {#each groups.projectOnly as d (d.name)}{@render card(d, 'project', 'project')}{/each}
         </ul>
         <h3 class="eyebrow">Inherited from global {#if groups.inherited.length}<span class="count">{groups.inherited.length}</span>{/if}</h3>
         {#if !groups.inherited.length}<p class="hint">{groups.overridden.length ? 'Every global agent is overridden in this project.' : 'No global agent is inherited.'}</p>{/if}
-        <ul class="plain stack tight" aria-label="Inherited agents">{#each groups.inherited as d (d.name)}{@render card(d, 'global', 'inherited')}{/each}</ul>
+        <ul class="plain divided-list" aria-label="Inherited agents">{#each groups.inherited as d (d.name)}{@render card(d, 'global', 'inherited')}{/each}</ul>
       {/if}
     </div>
   </section>

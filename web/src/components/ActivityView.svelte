@@ -1,5 +1,6 @@
 <script>
   import InfoNote from './InfoNote.svelte';
+  import PanelSkeleton from './PanelSkeleton.svelte';
   import NoProject from './NoProject.svelte';
   import {onMount} from 'svelte';
   import EventGroups from './EventGroups.svelte';
@@ -52,7 +53,9 @@
       </div></header>
     <FilterBar shown={target.length} />
     <div class="body flush">
-      {#if !loaded}<p class="hint" style="padding: var(--s-4)">Loading activity...</p>
+      {#if !loaded}
+        {#if !ui.board && ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>
+        {:else}<PanelSkeleton label="Loading activity..." />{/if}
       {:else if !feed.length}<div class="empty"><h2>No activity</h2><p>No event matches. Non-draft cards that match the filters have no {phase === 'all' ? '' : PHASE_LABEL[phase] ?? phase} events.</p></div>
       {:else}
         <ul class="feed" aria-label="Events, newest first">
@@ -82,14 +85,14 @@
   <section class="panel" aria-labelledby="jobs-h">
     <header><span class="cluster"><h2 id="jobs-h">Job cards {#if loaded}<span class="count">{loaded.length}</span>{/if}</h2><InfoNote topic="job cards">Newest card activity first. Expand a card for its events, grouped by phase.</InfoNote></span></header>
     <div class="body">
-      {#if !loaded}<p class="hint">Loading...</p>
+      {#if !loaded}<p class="hint">{!ui.board && ui.boardErrors.length ? 'Job cards unavailable.' : 'Loading...'}</p>
       {:else if !loaded.length}<p class="hint">No non-draft cards match the filters.</p>
       {:else}
-        <div class="stack tight">
+        <div class="divided-list">
           {#each loaded as r (r.card.id)}
             <details class="disclosure">
               <summary>
-                <StatusMark status={r.card.status} /><b class="truncate" style="max-width:100%">{r.card.title}</b>
+                <StatusMark status={r.card.status} /><b class="wrap-any">{r.card.title}</b>
                 <span class="faint small">{r.events ? `${r.events.length} events` : 'events unavailable'} | {relTime(lastAt(r), ui.now)}</span>
               </summary>
               <div class="dbody">

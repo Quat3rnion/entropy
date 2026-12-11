@@ -1,6 +1,7 @@
 <script>
   import {onMount, tick, untrack} from 'svelte';
   import Rail from './components/Rail.svelte';
+  import PanelSkeleton from './components/PanelSkeleton.svelte';
   import Header from './components/Header.svelte';
   import JobStrip from './components/JobStrip.svelte';
   import HealthFooter from './components/HealthFooter.svelte';
@@ -128,7 +129,7 @@
   <WindowControls base />
 {/if}
 {#if gate === 'signin'}<SignIn />
-{:else if gate === 'loading'}<p class="boot-note muted" role="status" data-auth-loading>Connecting to the controller…</p>
+{:else if gate === 'loading'}<div class="boot-note" data-auth-loading><PanelSkeleton label="Connecting to the controller…" /></div>
 {:else}
 <a class="skip" href="#main" inert={railSheet || cardSheet}>Skip to content</a>
 <a class="skip skip2" inert={railSheet || cardSheet} href="#workspace" onclick={e => { e.preventDefault(); focusProjects(); }}>Skip to projects</a>

@@ -1,5 +1,6 @@
 <script>
   import StateArt from './StateArt.svelte';
+  import PanelSkeleton from './PanelSkeleton.svelte';
   // Ultra-plan mode (card t_91ba88ec), slice 3: the plan review surface. A plan artifact is a
   // Markdown deliverable the planning agents draft for the operator. The list and the detail follow
   // the Knowledge plans tab; the edit/approve/reject state machine follows CardPlan: every write
@@ -263,7 +264,7 @@
         {/if}
         <div class="body flush">
           {#if plansError}<p class="note bad" role="alert" data-plans-error>Plans: {plansError}</p>
-          {:else if plans === null}<p class="hint" style="padding:var(--s-4)">Loading plans...</p>
+          {:else if plans === null}<PanelSkeleton label="Loading plans..." />
           {:else if !plans.length}<div class="empty" data-plans-empty><StateArt name="plans" /><h3>No plans</h3><p>Nothing exists for this project yet. Create a plan to have the planning agents draft one.</p></div>{/if}
           <ul class="rows">
             {#each plans ?? [] as p (p.id)}
