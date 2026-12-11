@@ -691,44 +691,6 @@ operations! {
         ("GET", "/api/stats", Viewer, NoBody, "200", "StatsReport"; query ["range", "from", "to", "bucket", "project", "provider", "model", "kind", "phase"]),
     }
 
-    // pricing
-    GetPricing {
-        ("GET", "/api/pricing", Viewer),
-    }
-    GetPricingLookup {
-        ("GET", "/api/pricing/lookup", Viewer),
-    }
-    PutPricingOverrides {
-        ("PUT", "/api/pricing/overrides", Admin, Json("PriceOverride"), "200", "PriceOverride"),
-    }
-    DeletePricingOverrides {
-        ("DELETE", "/api/pricing/overrides", Admin),
-    }
-    PostPricingRefresh {
-        ("POST", "/api/pricing/refresh", Admin),
-    }
-
-    // usage
-    GetUsage {
-        ("GET", "/api/usage", Viewer, NoBody, "200", "UsageReport"; query ["session", "agent"]),
-    }
-    GetUsageExport {
-        ("GET", "/api/usage/export", Viewer),
-    }
-
-    // traces
-    GetTraces {
-        ("GET", "/api/traces", Viewer),
-    }
-    GetTracesTraceId {
-        ("GET", "/api/traces/{trace_id}", Viewer),
-    }
-    GetTracesTraceIdExportJsonl {
-        ("GET", "/api/traces/{trace_id}/export/jsonl", Viewer),
-        ("GET", "/api/traces/{trace_id}/export/markdown", Viewer),
-        ("GET", "/api/traces/{trace_id}/export/md", Viewer),
-    }
-
     // messages
     PostMessagesBroadcast {
         ("POST", "/api/messages/broadcast", Operator),
