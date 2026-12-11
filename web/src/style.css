@@ -422,22 +422,30 @@ details.disclosure.flat > summary { padding-left: 14px; }
 
 /* Control Center */
 .cc { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: var(--s-4); align-items: start; }
-.cc-nav { position: sticky; top: calc(var(--chrome-h) + var(--s-4)); display: flex; flex-direction: column; gap: var(--s-3); }
-.cc-search { min-width: 0; padding: var(--s-1); }
+.cc-nav { position: sticky; top: calc(var(--chrome-h) + var(--s-4)); display: flex; flex-direction: column; gap: var(--s-2); }
+.cc-search { min-width: 0; padding: var(--s-1); flex: none; }
 .cc-search input { width: 100%; }
+.cc-results { display: grid; gap: var(--s-4); overflow-y: auto; scrollbar-width: thin; scroll-padding-block: var(--s-2); padding: var(--s-1); }
+.cc-context { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-1) var(--s-3); min-height: var(--ctl); color: var(--text-2); }
+.cc-context strong { color: var(--text); font-size: var(--fs-title); }
+.cc-context > .cluster { min-width: 0; }
+.cc-divider { border-top: 1px solid var(--line-soft); padding-top: var(--gap-block); }
+#cc-panel :is(.cc-fields, [data-access]) .field > :is(legend, span:first-child) { color: var(--text); font-weight: 600; }
+#cc-panel [data-theme-settings] .seg { align-self: start; }
 @media (min-width: 901px) {
-  .cc-nav { max-height: calc(100dvh - var(--chrome-h) - var(--foot-h) - var(--s-6)); overflow-y: auto; scrollbar-width: thin; scroll-padding-top: var(--chrome-h); }
-  .cc-search { position: sticky; top: 0; z-index: var(--z-sticky); background: var(--bg); }
+  .cc-nav { max-height: calc(100dvh - var(--chrome-h) - var(--foot-h) - var(--s-6)); }
 }
 .cc-nav .group { display: flex; flex-direction: column; gap: 2px; }
 .cc-nav .group > .gh { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-1); padding: 0 var(--s-2); margin-bottom: 2px; } .scope-badge { font-size: 0.6875rem; padding: 0 6px; }
 .cc-nav button { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); min-height: var(--ctl-bar); padding: 0 var(--s-3); border: 1px solid transparent; border-radius: var(--r-md); background: transparent; color: var(--text-2); font-size: var(--fs-sm); text-align: left; cursor: pointer; }
 .cc-nav button:hover { background: var(--surface-2); color: var(--text); }
-.cc-nav button[aria-current='page'] { background: var(--accent-soft); color: var(--text); border-color: var(--accent); }
+.cc-nav button[aria-current='page'] { background: var(--accent-soft); color: var(--text); border-color: var(--accent); font-weight: 600; }
 /* Narrow: the nav keeps its groups. Each group is a labelled block, its entries wrap in rows, and blocks are separated by a rule. */
 @media (max-width: 900px) {
   .cc { grid-template-columns: minmax(0, 1fr); }
   .cc-nav { position: static; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; border: 1px solid var(--line-soft); border-radius: var(--r-card); background: var(--surface); }
+  .cc-results { max-height: 25dvh; gap: 0; padding: 0; }
+  .cc-results:not(:empty) { border-top: 1px solid var(--line-soft); }
   .cc-nav .group { flex-direction: row; flex-wrap: wrap; align-items: center; gap: var(--s-1); padding: var(--s-2) var(--s-3); min-width: 0; }
   .cc-nav .group + .group { border-top: 1px solid var(--line-soft); }
   .cc-nav .group > .gh { flex: 1 1 100%; padding: 0; margin: 0; }

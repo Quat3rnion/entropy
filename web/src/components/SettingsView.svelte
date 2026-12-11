@@ -41,6 +41,7 @@
 
   import {PUBLISH_POLICIES} from '../lib/review.js';
   import {fireworkAudio} from '../lib/fireworkAudio.js';
+  import SettingsActions from './SettingsActions.svelte';
   // Every group says whose setting it is.
   const GROUPS = [
     ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['updates', 'Updates'], ['security', 'Security'], ['pairing', 'Connect a phone'], ['auth', 'Access'], ['notifications', 'Notifications'], ['messaging', 'Messaging'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['resources', 'Resource guard'], ['lsp', 'Language servers'], ['plugins', 'Plugins']]],
@@ -50,19 +51,47 @@
   ];
   // Sections whose changes need the admin role while sign-in is on (lib/auth.js mirrors the controller's table).
   const ADMIN_CC = ['providers', 'agents', 'permissions', 'lsp', 'schedules'];
+  // Index setting names too: panels are mounted on demand, so DOM search misses them.
+  const workflowTopics = [
+    ['run-budget-settings', 'run budget turns minutes cost'],
+    ['repo-map-settings', 'repository map budget tokens']
+  ];
+  const topics = {
+    health: 'latency polling thresholds', updates: 'version release', security: 'trust connection log redaction',
+    pairing: 'mobile QR', auth: 'sign-in login password users roles owner', notifications: 'inbox unread',
+    messaging: 'channels', usage: 'tokens cost prices export session', runtime: 'workers concurrency',
+    resources: 'memory CPU disk', lsp: 'LSP diagnostics', plugins: 'extensions',
+    providers: 'API keys OAuth model catalog', agents: 'models skills', permissions: 'allow deny ask rules',
+    location: 'directory repository SSH', project: `publication policy review sandbox plan mode ${workflowTopics.map(([, words]) => words).join(' ')}`,
+    'forge-activity': 'feed', environments: 'variables', spending: 'daily cost limits', profiles: 'memory skills',
+    schedules: 'interval daily prompt', display: 'theme dark light density compact chat fireworks sounds volume',
+    receipts: 'history actions'
+  };
+  const activeGroup = $derived(GROUPS.find(g => g[3].some(([id]) => id === ui.cc)));
+  const scope = $derived(['providers', 'permissions'].includes(ui.cc) ? 'Global' : activeGroup?.[1]);
+  const access = $derived.by(() => {
+    const auth = ui.auth;
+    if (auth.error || auth.absent) return 'Role unavailable';
+    if (auth.status === 'loading') return 'Checking access…';
+    if (auth.principal) return `Role: ${auth.principal.role}${auth.required ? '' : ' · Sign-in optional'}`;
+    return auth.required ? 'Not signed in' : 'Sign-in not required';
+  });
   let query = $state(''), search = $state();
   const terms = $derived(query.trim().toLowerCase().split(/\s+/));
   const matches = $derived(GROUPS.map(([name, scope, why, items]) => [
     name, scope, why, items.filter(([id, label]) => terms.every(term =>
-      `${name} ${scope} ${label} ${id}`.toLowerCase().includes(term)))
+      `${name} ${scope} ${label} ${id} ${topics[id] ?? ''}`.toLowerCase().includes(term)))
   ]).filter(([, , , items]) => items.length));
-  function clearSearch() { query = ''; search.focus(); }
+  function findSetting() { search.focus(); search.select(); search.scrollIntoView({block: 'nearest'}); }
+  function clearSearch() { query = ''; findSetting(); }
   async function chooseSection(id) {
     ui.cc = id;
     await tick();
     if (id === 'updates') document.getElementById('updates-heading')?.focus();
-    else if (query.trim() || matchMedia('(max-width: 900px)').matches) {
-      const panel = document.getElementById('cc-panel');
+    else {
+      const target = id === 'project' && query.trim() && workflowTopics.find(([, words]) =>
+        terms.some(term => words.includes(term)) && terms.every(term => `project workflow ${words}`.includes(term)));
+      const panel = (target && document.getElementById(target[0])) || document.getElementById('cc-panel');
       panel?.focus({preventScroll: true});
       panel?.scrollIntoView({block: 'start'});
     }
@@ -87,15 +116,21 @@
   const settingsPath = $derived(`/projects/${enc(ui.project)}/settings`);
   const currentPolicy = $derived(ui.settings?.publish_policy);
   const policyNeed = $derived(need('PATCH', settingsPath));
-  let policyChoice = $state('');
-  $effect(() => { ui.project; policyChoice = currentPolicy ?? ''; });
+  let policyChoice = $state(''), policyError = $state(''), savingPolicy = $state(false), savedPolicy = $state(false);
+  function resetPolicy() { policyChoice = currentPolicy ?? ''; policyError = ''; savedPolicy = false; }
+  $effect(() => { ui.project; resetPolicy(); });
   async function savePolicy() {
-    if (policyNeed || !PUBLISH_POLICIES[policyChoice] || policyChoice === currentPolicy) return;
+    if (ui.busy || policyNeed || !PUBLISH_POLICIES[policyChoice] || policyChoice === currentPolicy) return;
     const path = settingsPath, publish_policy = policyChoice;
-    await submit(async () => {
+    savingPolicy = true; policyError = '';
+    const ok = await submit(async () => {
       await api(path, {method: 'PATCH', body: JSON.stringify({publish_policy})});
       await refreshBoard();
     }, 'Publication policy saved.', projectLabel(ui.project));
+    savingPolicy = false;
+    if (path !== settingsPath) return;
+    savedPolicy = ok;
+    if (!ok) policyError = `Policy not saved. ${ui.failure}`;
   }
   let relocate = $state('');
   let enrollment = $state();
@@ -110,20 +145,33 @@
   <div class="cc">
     <nav class="cc-nav" aria-label="Control Center sections">
       <div class="cc-search">
-        <input type="search" aria-label="Search Control Center" placeholder="Search settings" bind:this={search} bind:value={query} onkeydown={searchKey} autocomplete="off" />
+        <input type="search" aria-label="Search Control Center" aria-controls="cc-results" placeholder="Find a setting or section" bind:this={search} bind:value={query} onkeydown={searchKey} autocomplete="off" />
         {#if query.trim()}<div class="between"><span class="small" role="status">{matches.length ? `Matches: ${matches.reduce((count, g) => count + g[3].length, 0)}` : 'No matching sections.'}</span>
           <button class="btn small ghost" onclick={clearSearch}>Clear</button></div>{/if}
       </div>
-      {#each matches as [name, scope, why, items] (name)}
-        <div class="group" data-group={name}><div class="gh"><span class="eyebrow">{name}</span><span class="badge plain scope-badge" data-scope-badge title={why}>{scope}</span></div>
-          {#each items as [id, label] (id)}
-            <button aria-current={ui.cc === id ? 'page' : undefined} onclick={() => chooseSection(id)}>{label}{#if id === 'receipts' && ui.receipts.length}<span class="count">{ui.receipts.length}</span>{:else if id === 'notifications' && unread}<span class="count" data-unread>{unread}</span>{/if}</button>
-          {/each}
-        </div>
-      {/each}
+      <div class="cc-results" id="cc-results">
+        {#each matches as [name, scope, why, items] (name)}
+          <div class="group" data-group={name}><div class="gh"><span class="eyebrow">{name}</span><span class="badge plain scope-badge" data-scope-badge title={why}>{scope}</span></div>
+            {#each items as [id, label] (id)}
+              <button aria-current={ui.cc === id ? 'page' : undefined} onclick={() => chooseSection(id)}>{label}{#if id === 'receipts' && ui.receipts.length}<span class="count">{ui.receipts.length}</span>{:else if id === 'notifications' && unread}<span class="count" data-unread>{unread}</span>{/if}</button>
+            {/each}
+          </div>
+        {/each}
+      </div>
     </nav>
 
     <div class="stack" id="cc-panel" tabindex="-1">
+    {#if activeGroup}
+      <div class="cc-context" data-cc-context>
+        <div class="cluster">
+          <strong>{activeGroup[3].find(([id]) => id === ui.cc)?.[1]}</strong>
+          <span class="badge plain">{scope}</span>
+          {#if scope === 'Project' || scope === 'Global and project'}<span class="small wrap-any">{ui.project ? projectLabel(ui.project) : 'No project selected'}</span>{/if}
+          {#if scope !== 'Browser only'}<span class="small">{access}</span>{/if}
+        </div>
+        <button class="btn small ghost" onclick={findSetting}>Find setting</button>
+      </div>
+    {/if}
     {#if ADMIN_CC.includes(ui.cc) && need('PUT', '/projects/id/settings')}<p class="note info slim" role="status" data-role-banner>Signed in as <b>{ui.auth.principal?.name}</b> ({ui.auth.principal?.role}). You can read this section. Changes that need the admin role are disabled.<RoleNeed need={need('PUT', '/projects/id/settings')} what="changes in this section" /></p>{/if}
     {#if ui.cc === 'health'}
       <section class="panel" aria-labelledby="h-h">
@@ -136,9 +184,14 @@
             <dt>Round trip</dt><dd>{ui.health?.ms != null ? `${ui.health.ms} ms` : 'not measured'} <span class="faint">measured by this browser</span></dd>
             <dt>Checked</dt><dd>{ui.health?.at ? relTime(new Date(ui.health.at).toISOString(), ui.now) : 'not yet'}</dd>
             <dt>Board refreshed</dt><dd>{ui.loadedAt ? relTime(new Date(ui.loadedAt).toISOString(), ui.now) : 'not yet'}</dd>
+          </dl>
+          <details class="disclosure">
+            <summary>Polling and warning thresholds</summary>
+            <dl class="kv">
             <dt>Polling</dt><dd>The board polls every 5 seconds while the tab is visible. Chat and live card runs read a stream.</dd>
             <dt>Thresholds</dt><dd>Round trip: amber from {THRESHOLDS.latencyMs[0]} ms, red from {THRESHOLDS.latencyMs[1]} ms. Board age: amber from {THRESHOLDS.boardAgeS[0]} s, red from {THRESHOLDS.boardAgeS[1]} s. These are interface thresholds, not controller policy.</dd>
-          </dl>
+            </dl>
+          </details>
         </div>
       </section>
 
@@ -248,7 +301,7 @@
       <SshNote />
 
     {:else if ui.cc === 'project'}
-      <section class="panel" aria-labelledby="p-h">
+      <section class="panel cc-fields" aria-labelledby="p-h">
         <header><h2 id="p-h">Publication policy</h2></header>
         <div class="body">
           {#if !ui.project}<p class="hint">Open a project to read its policy.</p>
@@ -257,15 +310,17 @@
               <dt>Enforced by</dt><dd>{ui.settings.enforced_by ?? 'Unavailable'}</dd><dt>Project ID</dt><dd><code>{ui.project}</code></dd></dl>
             {#if policyNeed}<p class="hint">Only admins can change this policy.<RoleNeed need={policyNeed} what="changing publication policy" /></p>
             {:else}
-              <form class="form" onsubmit={e => { e.preventDefault(); savePolicy(); }}>
+              <form class="form cc-divider" onsubmit={e => { e.preventDefault(); savePolicy(); }}>
                 <label class="field"><span>Publication mode</span>
-                  <select bind:value={policyChoice} disabled={ui.busy}>
+                  <select class="narrow" bind:value={policyChoice} disabled={ui.busy} onchange={() => { policyError = ''; savedPolicy = false; }}>
                     {#each Object.entries(PUBLISH_POLICIES) as [key, policy] (key)}
                       <option value={key}>{policy.label}</option>
                     {/each}
                   </select>
                 </label>
-                <div><button class="btn" disabled={ui.busy || !PUBLISH_POLICIES[policyChoice] || policyChoice === currentPolicy}>Save publication policy</button></div>
+                {#if policyChoice !== currentPolicy}<p class="hint">{PUBLISH_POLICIES[policyChoice]?.detail}</p>{/if}
+                <SettingsActions label="Save publication policy" dirty={policyChoice !== currentPolicy} invalid={!PUBLISH_POLICIES[policyChoice]}
+                  saving={savingPolicy} saved={savedPolicy} error={policyError} reset={resetPolicy} />
               </form>
             {/if}
           {:else}<p class="hint err">Publication policy unavailable.</p>{/if}
@@ -321,10 +376,11 @@
       </section>
 
     {:else}
-      <section class="panel" aria-labelledby="d-h">
-        <header><h2 id="d-h">Display</h2></header>
+      <section class="panel cc-fields" aria-labelledby="d-h">
+        <header><h2 id="d-h">Appearance and behavior</h2><span class="hint">Saved in this browser.<InfoNote topic="display settings">Every theme uses the same geometry. Changes apply immediately.</InfoNote></span></header>
         <div class="body">
           <ThemeSettings part="choice" />
+          <div class="split cc-divider">
           <fieldset class="field"><legend>Row density</legend>
             <div class="cluster"><label class="check"><input type="radio" name="dens" value="compact" bind:group={ui.density}> Compact</label>
               <label class="check"><input type="radio" name="dens" value="comfortable" bind:group={ui.density}> Comfortable</label></div></fieldset>
@@ -332,6 +388,8 @@
             <div class="cluster"><label class="check"><input type="radio" name="chat-dens" value="comfy" bind:group={ui.chatDensity}> Comfy</label>
               <label class="check"><input type="radio" name="chat-dens" value="compact" bind:group={ui.chatDensity}> Compact</label>
               <InfoNote topic="chat density">Comfy shows each message as a block with its own header. Compact shows one line per message, <code>HH:MM nick&gt; text</code>, like an IRC client, so about twice as many messages fit on the screen. It applies to the chat, card transcripts and the Sessions transcript, together with Zen.</InfoNote></div></fieldset>
+          </div>
+          <div class="stack tight cc-divider">
           <div class="cluster"><label class="check"><input type="checkbox" bind:checked={ui.reopenChat}> Reopen the last chat per project</label>
             <InfoNote topic="reopening chats">When you return to Chat, show the last recorded session you viewed in this project. This does not start a run.</InfoNote></div>
           <div class="cluster" data-celebrate-setting><label class="check"><input type="checkbox" bind:checked={ui.celebrate}> Celebrate completed cards</label>
@@ -345,7 +403,7 @@
               {/if}
             </div>
           {/if}
-          <p class="hint">Saved in this browser.<InfoNote topic="display settings">Every theme uses the same geometry. The choices are saved in this browser.</InfoNote></p>
+          </div>
         </div>
       </section>
       <ThemeSettings part="custom" />

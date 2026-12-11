@@ -25,7 +25,7 @@ const reviewOf = policy => ({
   publish_policy: policy, publish_requested: null, manual_rework: false,
 });
 
-async function mock(t, {role = 'operator', policy = 'patch_only'} = {}) {
+async function mock(t, {role = 'operator', policy = 'patch_only', refuse = false} = {}) {
   const fixture = t.data.cards.find(c => c.status === 'review');
   if (!fixture) throw new Skip('needs a seeded review card');
   const card = {...fixture}, state = reviewOf(policy), calls = [], settingsWrites = [];
@@ -34,6 +34,7 @@ async function mock(t, {role = 'operator', policy = 'patch_only'} = {}) {
   await fake(t.page).route(['GET /api/projects/{project}/settings', 'PATCH /api/projects/{project}/settings'], async r => {
     if (r.request().method() === 'PATCH') {
       settingsWrites.push(r.request().postDataJSON());
+      if (refuse) return json(r, {error: 'Policy locked'}, 403);
       state.publish_policy = settingsWrites.at(-1).publish_policy;
     }
     return json(r, {project_id: card.project_id, publish_policy: state.publish_policy, enforced_by: 'controller', auto_triage: false, auto_review_profile: null});
@@ -130,9 +131,25 @@ module.exports = suite('m779', [
     const {settingsWrites} = await mock(t, {role: 'admin'}), r = await settings(t);
     await r.getByText('patch_only', {exact: true}).waitFor();
     await r.getByRole('combobox', {name: 'Publication mode'}).selectOption('approval');
+    assert.match(await r.innerText(), /Unsaved changes/);
+    await r.getByRole('button', {name: 'Reset'}).click();
+    assert.equal(await r.getByRole('combobox', {name: 'Publication mode'}).inputValue(), 'patch_only');
+    await r.getByRole('combobox', {name: 'Publication mode'}).selectOption('approval');
     await r.getByRole('button', {name: 'Save publication policy'}).click();
     await r.getByText('approval', {exact: true}).waitFor();
+    await r.getByText('Saved', {exact: true}).waitFor();
     assert.deepEqual(settingsWrites, [{publish_policy: 'approval'}]);
+  }},
+  {name: 'm779 refused publication mode preserves the choice and shows an inline error', needs: ['cards'], allowResourceErrors: true, fn: async t => {
+    await mock(t, {role: 'admin', refuse: true});
+    const r = await settings(t), mode = r.getByRole('combobox', {name: 'Publication mode'});
+    await mode.selectOption('approval');
+    await r.getByRole('button', {name: 'Save publication policy'}).click();
+    await r.getByRole('alert').waitFor({timeout: 2500});
+    assert.match(await r.getByRole('alert').innerText(), /Policy not saved.*Policy locked/);
+    assert.equal(await mode.inputValue(), 'approval');
+    await r.getByRole('button', {name: 'Reset'}).click();
+    assert.equal(await r.getByRole('alert').count(), 0);
   }},
   {name: 'm779 operator can read publication mode but cannot change it', needs: ['cards'], fn: async t => {
     const {settingsWrites} = await mock(t), r = await settings(t);

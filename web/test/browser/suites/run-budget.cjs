@@ -31,7 +31,7 @@ async function openSettings(t, {role = 'admin', settings = {}} = {}) {
 }
 
 module.exports = suite('run-budget', [
-  {name: 'run budget shows the 200 turn default and saves a time and cost limit', needs: ['project'], viewports: ['desktop', 'mobile'], fn: async t => {
+  {name: 'run budget shows the 200 turn default and saves a time and cost limit', needs: ['project'], viewports: ['desktop', 'laptop', 'mobile'], fn: async t => {
     const {region, turns, minutes, cost, save, writes} = await openSettings(t);
     await turns.waitFor({timeout: 3000});
     assert.equal(await turns.inputValue(), '200');
@@ -41,13 +41,26 @@ module.exports = suite('run-budget', [
     await region.getByRole('button', {name: 'About the run budget'}).waitFor();
     await turns.fill('0');
     assert.ok(await save.isDisabled());
+    assert.equal(await turns.getAttribute('aria-invalid'), 'true');
+    assert.match(await region.innerText(), /1 to 10,000/);
+    await turns.fill('40');
+    await minutes.fill('45');
+    await cost.fill('1.005');
+    assert.ok(await save.isDisabled());
+    assert.equal(await cost.getAttribute('aria-invalid'), 'true');
+    await region.getByRole('button', {name: 'Reset'}).click();
+    assert.equal(await turns.inputValue(), '200');
+    assert.equal(await cost.inputValue(), '');
     await turns.fill('40');
     await minutes.fill('45');
     await cost.fill('5.5');
     assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await save.scrollIntoViewIfNeeded();
     await t.shot(`run-budget-${t.vpName}.png`);
+    assert.match(await region.innerText(), /Unsaved changes/);
     await save.click();
     await t.page.getByText(/Run budget saved\./).waitFor();
+    await region.getByText('Saved', {exact: true}).waitFor();
     assert.deepEqual(writes, [{max_turns: 40, max_minutes: 45, max_cost_usd: 5.5}]);
     assert.ok(await save.isDisabled());
     await minutes.fill('');

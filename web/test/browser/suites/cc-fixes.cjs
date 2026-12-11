@@ -25,6 +25,54 @@ function fakeProviders(t) {
 }
 
 module.exports = suite('cc-fixes', [
+  {name: 'Control Center workspace: find settings by task, identify scope and return to search', viewports: ['desktop', 'laptop', 'mobile'], needs: ['project'], fn: async t => {
+    await signedIn(t, 'operator');
+    await t.open({view: 'settings'});
+    await panel(t).getByRole('heading', {name: 'Controller health'}).waitFor();
+    await t.shot(`center-${t.vpName}.png`);
+    const thresholds = panel(t).getByText('Polling and warning thresholds');
+    await thresholds.press('Enter');
+    assert.ok(await panel(t).getByText('Thresholds', {exact: true}).isVisible());
+    await thresholds.press('Space');
+    assert.ok(await panel(t).getByText('Thresholds', {exact: true}).isHidden());
+    await nav(t).getByRole('button', {name: 'Display', exact: true}).click();
+    await panel(t).locator('[data-theme-now]').waitFor();
+    await t.shot(`display-${t.vpName}.png`);
+    const search = nav(t).getByRole('searchbox');
+    await search.fill('theme density');
+    await t.shot(`find-${t.vpName}.png`);
+    assert.equal(await nav(t).locator('.group button').count(), 1);
+    await search.press('Enter');
+    assert.match(await panel(t).locator('[data-cc-context]').innerText(), /Browser only/);
+    await panel(t).getByRole('button', {name: 'Find setting'}).press('Enter');
+    assert.ok(await search.evaluate(e => e === document.activeElement));
+    await search.press('Escape');
+    assert.equal(await nav(t).locator('.group').count(), 4);
+    await search.fill('password');
+    await search.press('Enter');
+    await panel(t).locator('[data-access]').waitFor();
+    assert.match(await panel(t).locator('[data-cc-context]').innerText(), /Global[\s\S]*operator/i);
+    await search.fill('run budget');
+    await search.press('Enter');
+    assert.equal(await t.page.evaluate(() => document.activeElement.id), 'run-budget-settings');
+    await t.page.keyboard.press('Tab');
+    assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'About the run budget');
+    await search.fill('repository map');
+    await search.press('Enter');
+    assert.equal(await t.page.evaluate(() => document.activeElement.id), 'repo-map-settings');
+    if (t.vp.width <= 760) await t.openRail();
+    await t.page.getByRole('group', {name: 'Theme', exact: true}).last().getByRole('button', {name: 'Light'}).click();
+    if (t.vp.width <= 760) {
+      await t.page.keyboard.press('Escape');
+      await t.page.locator('.rail').waitFor({state: 'hidden'});
+    }
+    await search.fill('display');
+    await search.press('Enter');
+    await panel(t).locator('[data-theme-now]').waitFor();
+    assert.equal(await t.page.evaluate(() => document.documentElement.dataset.theme), 'light');
+    await t.shot(`display-light-${t.vpName}.png`);
+    await noOverflow(t);
+  }},
   {name: 'CC-3: an Operator with sign-in on sees provider Edit, Enable, Test and Refresh models disabled with the reason; an Admin can use them', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     for (const role of ['operator', 'admin']) {
       await signedIn(t, role); fakeProviders(t); await cc(t, 'Providers');

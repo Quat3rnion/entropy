@@ -91,9 +91,15 @@ module.exports = suite('m785', [
       const save = region.getByRole('button', {name: 'Save map budget'});
       await budget.fill('8001');
       assert.ok(await save.isDisabled());
+      assert.equal(await budget.getAttribute('aria-invalid'), 'true');
+      assert.match(await region.innerText(), /0 to 8,000/);
+      await region.getByRole('button', {name: 'Reset'}).click();
+      assert.equal(await budget.inputValue(), '');
       await budget.fill('250');
+      assert.match(await region.innerText(), /Unsaved changes/);
       await save.click({timeout: 5000});
       await t.page.getByText(/Repository map budget saved\./).waitFor();
+      await region.getByText('Saved', {exact: true}).waitFor();
       await budget.fill('');
       await save.click({timeout: 5000});
       let timeout;
