@@ -265,7 +265,7 @@ class CardRunService : Service() {
     }
     val launch = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
     val notice = NotificationCompat.Builder(this, channel)
-      .setSmallIcon(android.R.drawable.ic_popup_sync)
+      .setSmallIcon(R.drawable.ic_notification)
       .setContentTitle("Entropy is running a card")
       .setContentText("This phone will keep the controller running until the card run ends.")
       .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)

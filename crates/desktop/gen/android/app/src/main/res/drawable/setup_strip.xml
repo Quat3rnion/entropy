@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Persistent "Not encrypted" strip background (warn tint); the accent bar and text are added in code. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/entropy_warn_bg" />
+</shape>

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Entropy dark palette, taken from web/src/style.css :root[data-theme='dark'] (Entropy Night). -->
+<resources>
+    <color name="entropy_bg">#0d0a14</color>
+    <color name="entropy_surface">#15111f</color>
+    <color name="entropy_surface2">#1e182b</color>
+    <color name="entropy_line">#2e2643</color>
+    <color name="entropy_line_soft">#231c33</color>
+    <color name="entropy_line_strong">#706390</color>
+    <color name="entropy_text">#ece8f5</color>
+    <color name="entropy_text2">#a79dbd</color>
+    <color name="entropy_muted">#8b81a2</color>
+    <color name="entropy_accent">#b69cff</color>
+    <color name="entropy_on_accent">#160d2c</color>
+    <color name="entropy_accent_soft">#24b69cff</color>
+    <color name="entropy_focus">#d4c4ff</color>
+    <color name="entropy_ok">#3ddc97</color>
+    <color name="entropy_warn">#f5b544</color>
+    <color name="entropy_bad">#ff6b7a</color>
+    <color name="entropy_info">#6cb8f5</color>
+    <color name="entropy_warn_bg">#1af5b544</color>
+    <color name="entropy_warn_line">#8cf5b544</color>
+    <color name="black">#ff000000</color>
+    <color name="white">#ffffffff</color>
+</resources>

@@ -1,4 +1,61 @@
 <resources>
     <string name="app_name">"Entropy"</string>
     <string name="main_activity_title">"Entropy"</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_title">Entropy</string>
+    <string name="onboarding_subtitle">Where do you want to run Entropy?</string>
+    <string name="mode_phone_title">Run on this phone</string>
+    <string name="mode_phone_desc">Run the controller locally. No server needed.</string>
+    <string name="mode_connect_title">Connect to a controller</string>
+    <string name="mode_connect_desc">Use an Entropy controller on your network or the internet.</string>
+
+    <!-- Connect screen -->
+    <string name="connect_back">Back</string>
+    <string name="connect_title">Connect to a controller</string>
+    <string name="connect_address_label">Controller address</string>
+    <string name="connect_address_hint">entropy.example:8443</string>
+    <string name="connect_help">Enter a URL, hostname, or IP address with an optional port.</string>
+    <string name="connect_check">Check address</string>
+    <string name="connect_connect">Connect</string>
+    <string name="saved_title">Saved controllers</string>
+    <string name="saved_empty">No saved controllers yet.</string>
+    <string name="saved_rename">Rename</string>
+    <string name="saved_remove">Remove</string>
+    <string name="saved_remove_confirm">Remove this controller from the list? It will not be deleted on the server.</string>
+
+    <!-- Probe result -->
+    <string name="probe_checking">Checking the address…</string>
+    <string name="probe_reachable">Controller found</string>
+    <string name="probe_version">Version</string>
+    <string name="probe_version_unknown">unknown</string>
+    <string name="probe_encrypted">Encrypted (HTTPS)</string>
+    <string name="probe_not_encrypted">Not encrypted (HTTP)</string>
+    <string name="probe_signin_needed">Sign-in needed</string>
+    <string name="probe_signin_not_needed">Sign-in not needed</string>
+    <string name="probe_signin_unknown">Sign-in state unknown</string>
+
+    <!-- Probe errors -->
+    <string name="err_dns">No server could be found at that address.</string>
+    <string name="err_refused">The server refused the connection.</string>
+    <string name="err_timeout">The server did not answer in time.</string>
+    <string name="err_tls">The secure connection failed.</string>
+    <string name="err_network">Could not reach the server.</string>
+    <string name="err_not_entropy">That address is not an Entropy controller.</string>
+    <string name="err_invalid_address">Use a full URL, a host, or host:port, without credentials, a query, or a fragment.</string>
+
+    <!-- Top bar and menu -->
+    <string name="menu_switch">Switch controller</string>
+    <string name="menu_saved">Saved controllers</string>
+    <string name="menu_updates">App updates</string>
+    <string name="menu_updates_available">App update available</string>
+    <string name="not_encrypted_strip">Not encrypted</string>
+    <string name="panel_phone">This phone</string>
+    <string name="topbar_menu">Controller menu</string>
+
+    <!-- Unencrypted confirmation -->
+    <string name="unencrypted_title">Not encrypted</string>
+    <string name="unencrypted_message">This controller uses HTTP. Others on the network may read or change your data, including your sign-in details.</string>
+    <string name="unencrypted_confirm">Connect anyway</string>
+    <string name="unencrypted_cancel">Cancel</string>
 </resources>

@@ -235,8 +235,16 @@ passwords. Run a debug build for local tests; it does not use those keys.
 ## Use Entropy on Android
 
 On first start, select **Run on this phone** or **Connect to a controller**.
-To change modes, open **Controller settings**. Use an HTTPS URL for a
-remote controller.
+To change modes, open **Controller menu** and select **Switch controller**.
+For a remote controller, enter a URL or an address such as `192.168.1.10:8080`.
+Select **Check address**. Without a scheme, the app tries HTTPS first and
+can fall back to HTTP. Enter `https://` explicitly to require encryption.
+Check the address and connection status before you select **Connect**.
+
+If you see **Not encrypted**, other users on the network can read or change
+the traffic, including sign-in data. Use HTTPS whenever possible. The app
+asks for confirmation before the first HTTP connection to an origin.
+Use **Saved controllers** to reopen, rename or remove an address.
 
 Local mode runs a controller in the app's private storage. Add a remote
 model provider; the app does not run models on the phone. A card run can

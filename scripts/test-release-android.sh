@@ -87,8 +87,8 @@ import xml.etree.ElementTree as ET
 
 nodes = list(ET.parse(sys.argv[1]).iter("node"))
 target = sys.argv[2].casefold()
-node = next((n for n in nodes if target in (
-    n.get("text", "").casefold(), n.get("class", "").casefold()
+node = next((n for n in nodes if n.get("enabled") == "true" and target in (
+    n.get("text", "").casefold(), n.get("class", "").casefold(), n.get("content-desc", "").casefold()
 )), None)
 if node is None:
     raise SystemExit("Missing UI control: " + sys.argv[2])
@@ -107,14 +107,21 @@ for ((i=0; i<100; i++)); do
 done
 "$adb" shell run-as "$package" test -s cache/phone-smoke.json
 dump
-tap 'CONTROLLER SETTINGS'
+tap 'Controller menu'
 dump
-tap 'Connect to a controller'
+tap 'Saved controllers'
 dump
 tap android.widget.EditText
 "$adb" shell input text "http://10.0.2.2:$port"
 dump
-tap Connect
+tap 'Check address'
+for ((i=0; i<10; i++)); do
+  dump
+  if grep -Eq 'text="Connect"[^>]*enabled="true"' "$scratch/ui.xml"; then break; fi
+done
+tap 'Connect'
+dump
+tap 'Connect anyway'
 for ((i=0; i<10; i++)); do
   dump
   if grep -q 'No project open. Go to the project list' "$scratch/ui.xml"; then break; fi

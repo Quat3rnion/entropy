@@ -1,10 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Entropy light palette, taken from web/src/style.css :root[data-theme='light']. -->
 <resources>
-    <color name="purple_200">#FFBB86FC</color>
-    <color name="purple_500">#FF6200EE</color>
-    <color name="purple_700">#FF3700B3</color>
-    <color name="teal_200">#FF03DAC5</color>
-    <color name="teal_700">#FF018786</color>
-    <color name="black">#FF000000</color>
-    <color name="white">#FFFFFFFF</color>
+    <color name="entropy_bg">#f6f4fb</color>
+    <color name="entropy_surface">#ffffff</color>
+    <color name="entropy_surface2">#f0ecf8</color>
+    <color name="entropy_line">#ddd5ec</color>
+    <color name="entropy_line_soft">#ebe6f4</color>
+    <color name="entropy_line_strong">#8e83a7</color>
+    <color name="entropy_text">#1b1430</color>
+    <color name="entropy_text2">#5b5070</color>
+    <color name="entropy_muted">#6c6283</color>
+    <color name="entropy_accent">#5b2bb5</color>
+    <color name="entropy_on_accent">#ffffff</color>
+    <color name="entropy_accent_soft">#175b2bb5</color>
+    <color name="entropy_focus">#5b2bb5</color>
+    <color name="entropy_ok">#0f7a4f</color>
+    <color name="entropy_warn">#a35f00</color>
+    <color name="entropy_bad">#c2283b</color>
+    <color name="entropy_info">#1f74bd</color>
+    <color name="entropy_warn_bg">#14b5730a</color>
+    <color name="entropy_warn_line">#8ca35f00</color>
+    <color name="black">#ff000000</color>
+    <color name="white">#ffffffff</color>
 </resources>
