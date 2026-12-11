@@ -125,11 +125,25 @@ fn run(
     let controller = Controller::open_for_platform(&dir, capacity, platform)
         .map_err(|err| format!("Cannot open controller state {}: {err}", dir.display()))?;
     let pricing = controller.pricing.clone();
+    // Advertise the controller where the server starts listening. An mDNS
+    // failure is a warning, never a stop: the controller serves on without
+    // discovery.
+    let mdns = match harness::mdns::start(addr, address) {
+        Ok(responder) => responder,
+        Err(error) => {
+            eprintln!("mDNS advertisement is off: {error}");
+            None
+        }
+    };
     #[cfg(unix)]
     {
         let pricing = pricing.clone();
+        let mdns = mdns.clone();
         std::thread::spawn(move || {
             if signals.forever().next().is_some() {
+                if let Some(responder) = mdns {
+                    responder.stop();
+                }
                 pricing.shutdown();
                 std::process::exit(0);
             }
@@ -179,6 +193,9 @@ fn run(
         io::stdout().flush()?;
     }
     let result = Arc::new(api).serve_bound(server);
+    if let Some(responder) = mdns {
+        responder.stop();
+    }
     pricing.shutdown();
     result?;
     Ok(())

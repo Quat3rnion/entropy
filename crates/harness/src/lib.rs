@@ -81,6 +81,7 @@ pub mod lifecycle;
 pub mod lsp;
 pub mod mcp_runtime;
 pub mod mcp_secrets;
+pub mod mdns;
 pub mod memory;
 pub mod memory_graph;
 pub mod messaging;

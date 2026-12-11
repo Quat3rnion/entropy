@@ -22,6 +22,7 @@ impl Api {
                     "sandbox_warmup": self.controller.sandbox_warmup_status(),
                     "storage": self.controller.storage_health,
                     "event_log": self.controller.event_log.health(),
+                    "version": env!("CARGO_PKG_VERSION"),
                 });
                 if self.controller.on_phone() {
                     health["platform"] = json!("android_local");

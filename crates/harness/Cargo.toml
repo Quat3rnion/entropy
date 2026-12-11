@@ -32,6 +32,9 @@ url.workspace = true
 rusqlite.workspace = true
 tiny_http.workspace = true
 percent-encoding = "2.3.2"
+# LAN discovery (crates/harness/src/mdns.rs). The synchronous API needs no
+# async runtime; the default async and logging features stay off.
+mdns-sd = { version = "0.22.1", default-features = false }
 shlex = "2.0.1"
 toml = "1.2.3"
 httpdate = "1.0.3"

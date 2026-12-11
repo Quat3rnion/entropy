@@ -1735,13 +1735,17 @@
               "durability"
             ],
             "type": "object"
+          },
+          "version": {
+            "type": "string"
           }
         },
         "required": [
           "sandbox_warmup",
           "status",
           "storage",
-          "event_log"
+          "event_log",
+          "version"
         ],
         "type": "object"
       },

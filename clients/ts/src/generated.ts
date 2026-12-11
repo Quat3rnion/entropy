@@ -23613,6 +23613,7 @@ export interface components {
                 durability: string;
                 warning?: string;
             };
+            version: string;
         };
         Inject: {
             /**

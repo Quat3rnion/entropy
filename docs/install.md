@@ -267,6 +267,21 @@ controller to use shell, checks, browser, Docker or SSH tools.
    `POST /api/cards/:id/ready`. Creating or viewing a card never starts it.
 4. Set `ENTROPY_CAPACITY` to the number of concurrent runs (default 2).
 
+## Advertise on the local network
+
+The controller can announce itself on the local network with mDNS as the
+service `_entropy._tcp.local.`. Clients on the same network find the host
+name, the listen port, and the controller version. An announcement never
+carries a token, a user name, or project data.
+
+The controller advertises only when `ENTROPY_LISTEN` binds a non-loopback
+address. Set `ENTROPY_MDNS=1` to force an advertisement on a loopback
+listen address, or `ENTROPY_MDNS=0` to turn the advertisement off. Set
+`ENTROPY_MDNS_NAME` to name the instance instead of the host name. The TXT
+records carry `path=/`, the scheme of `ENTROPY_PUBLIC_URL` when you set it,
+and the controller version. A failed advertisement logs a warning; the
+controller keeps running.
+
 ## Provider configuration
 
 Inference routing is explicit per run. The scripted adapter is for tests; the
