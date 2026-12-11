@@ -787,6 +787,131 @@ group! {
 }
 
 group! {
+    Plugins, |api, call, op| api.handle_plugins(op, call),
+    // plugins
+    GetPlugins {
+        ("GET", "/api/plugins", Viewer),
+    }
+    PostPluginsInstall {
+        ("POST", "/api/plugins/install", Admin, Json("PluginInstall"), "201", "PluginRecord"),
+    }
+    PostPlugins {
+        ("POST", "/api/plugins", Admin),
+    }
+    PostPluginsIdEnable {
+        ("POST", "/api/plugins/{id}/enable", Admin, Json("PluginEnable"), "200", "PluginRecord"),
+    }
+    PostPluginsIdDisable {
+        ("POST", "/api/plugins/{id}/disable", Admin),
+    }
+    PutPluginsIdConfig {
+        ("PUT", "/api/plugins/{id}/config", Admin),
+    }
+    DeletePluginsId {
+        ("DELETE", "/api/plugins/{id}", Admin),
+    }
+    PostPluginsIdUi {
+        ("POST", "/api/plugins/{id}/ui", Admin, Json("PluginPanelCall"), "200", "PluginPanelResult"),
+    }
+    GetPluginsIdReceipts {
+        ("GET", "/api/plugins/{id}/receipts", Viewer),
+    }
+    GetPluginsIdStorage {
+        ("GET", "/api/plugins/{id}/storage", Admin),
+    }
+    PutPluginsIdStorage {
+        ("PUT", "/api/plugins/{id}/storage", Admin),
+    }
+    PostPluginsIdCall {
+        ("POST", "/api/plugins/{id}/call", Admin),
+    }
+    GetPluginsReceipts {
+        ("GET", "/api/plugins/receipts", Viewer),
+    }
+    PostPluginsEmit {
+        ("POST", "/api/plugins/emit", Admin),
+    }
+}
+
+group! {
+    Extensions, |api, call, op| api.handle_extensions(op, call),
+    // extensions
+    GetExtensions {
+        ("GET", "/api/extensions", Viewer),
+    }
+    PostExtensions {
+        ("POST", "/api/extensions", Admin),
+    }
+    PutExtensionsIdConfig {
+        ("PUT", "/api/extensions/{id}/config", Admin),
+    }
+    PostExtensionsIdInstall {
+        ("POST", "/api/extensions/{id}/install", Admin),
+    }
+    PostExtensionsIdEnable {
+        ("POST", "/api/extensions/{id}/enable", Admin),
+    }
+    PostExtensionsIdTest {
+        ("POST", "/api/extensions/{id}/test", Admin),
+    }
+    DeleteExtensionsId {
+        ("DELETE", "/api/extensions/{id}", Admin),
+    }
+}
+
+group! {
+    Mcp, |api, call, op| api.handle_mcp(op, call),
+    // mcp
+    GetMcp {
+        ("GET", "/api/mcp", Viewer),
+    }
+    PostMcpIdConnect {
+        ("POST", "/api/mcp/{id}/connect", Admin),
+    }
+    PutMcpIdAccess {
+        ("PUT", "/api/mcp/{id}/access", Admin),
+    }
+    GetMcpIdSecret {
+        ("GET", "/api/mcp/{id}/secret", Viewer, NoBody, "200", "McpSecretStatus"),
+    }
+    PutMcpIdSecret {
+        ("PUT", "/api/mcp/{id}/secret", Admin, Json("McpSecretPut"), "200", "McpSecretStatus"; max_body_bytes [crate::mcp_secrets::MAX_MCP_SECRET_BODY_BYTES]),
+    }
+    PostMcpIdSecretRotate {
+        ("POST", "/api/mcp/{id}/secret/rotate", Admin, Json("McpSecretRotate"), "200", "McpSecretStatus"; max_body_bytes [crate::mcp_secrets::MAX_MCP_SECRET_BODY_BYTES]),
+    }
+    DeleteMcpIdSecret {
+        ("DELETE", "/api/mcp/{id}/secret", Admin, NoBody, "200", "McpSecretStatus"),
+    }
+}
+
+group! {
+    Registry, |api, call, op| api.handle_registry(op, call),
+    // registry
+    GetRegistryStats {
+        ("GET", "/api/registry/stats", Viewer),
+    }
+    GetRegistrySearch {
+        ("GET", "/api/registry/search", Viewer),
+    }
+    PostRegistrySync {
+        ("POST", "/api/registry/sync", Admin),
+    }
+    GetRegistrySkillsPreview {
+        ("GET", "/api/registry/skills/preview", Viewer),
+    }
+    PostRegistrySkillsImport {
+        ("POST", "/api/registry/skills/import", Admin),
+    }
+    GetRegistryMcpDetail {
+        ("GET", "/api/registry/mcp/detail", Viewer),
+    }
+    PostRegistryMcpImport {
+        ("POST", "/api/registry/mcp/import", Admin),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),

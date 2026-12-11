@@ -378,9 +378,9 @@ mod inner;
 mod outer;
 pub(super) use inner::Inner;
 pub(super) use outer::{
-    Agents, Auth, Authenticated, BestOf, Boards, Chat, Environment, EventMemory, Forge, Git, Hosts,
-    Knowledge, Memory, Plans, Pricing, Profiles, Providers, Recipes, Review, Runs, Schedules,
-    Sessions, SkillsHub,
+    Agents, Auth, Authenticated, BestOf, Boards, Chat, Environment, EventMemory, Extensions, Forge,
+    Git, Hosts, Knowledge, Mcp, Memory, Plans, Plugins, Pricing, Profiles, Providers, Recipes,
+    Registry, Review, Runs, Schedules, Sessions, SkillsHub,
 };
 
 // The Strict-cookie auth helpers used the raw path; normal JSON routes
@@ -502,6 +502,10 @@ fn ordinary() -> impl Iterator<Item = &'static Route> {
         Boards::ROUTES,
         Runs::ROUTES,
         Agents::ROUTES,
+        Plugins::ROUTES,
+        Extensions::ROUTES,
+        Mcp::ROUTES,
+        Registry::ROUTES,
     ]
     .into_iter()
     .flatten()
