@@ -5,10 +5,19 @@
 //! cache. The controller decides trust; a server is only started for a
 //! language whose operator enabled it, and never installed implicitly.
 //!
-//! Honest states: `ok` (diagnostics received), `pending` (none arrived inside
-//! the wait), `unavailable` (no server for this language or disabled) and
+//! One server process is kept alive per (workspace, language) and reused
+//! across calls until it idles out, so a slow first analysis (rust-analyzer's
+//! cargo check) progresses between calls instead of restarting from zero on
+//! every request. Server->client requests (workDoneProgress, diagnostic
+//! refresh) are answered so the server never stalls waiting for us.
+//!
+//! Honest states: `ok` (diagnostics received, or the server finished its
+//! analysis and published an empty set), `pending` (analysis had not
+//! finished inside the wait: still indexing, retry later) and error states
+//! for `unavailable` (no server for this language or disabled) and
 //! `failed` (server could not start or died). The tool never reports "clean"
-//! just because nothing arrived.
+//! just because nothing arrived: an empty publication before the server's
+//! background check finishes is not a result.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,13 +25,26 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use url::Url;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(45);
+/// Default wait for one diagnostics call. Slow hosts can raise it with
+/// `ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS`; the wait is honest either way.
 const DIAGNOSTIC_WAIT: Duration = Duration::from_secs(6);
+/// A cached server that sees no call for this long is shut down.
+const SERVER_IDLE_TTL: Duration = Duration::from_secs(60);
+/// Cap on cached servers, so a long-lived controller does not accumulate one
+/// process per workspace it ever touched.
+const MAX_CACHED_SERVERS: usize = 4;
+const REAPER_INTERVAL: Duration = Duration::from_secs(5);
+/// rust-analyzer reports its background check (cargo check) as work-done
+/// progress under this token prefix; the matching `end` means the analysis
+/// finished and the published set is a result, not an early empty set.
+const FLYCHECK_PROGRESS_PREFIX: &str = "rust-analyzer/flycheck/";
 const MAX_DIAGNOSTICS: usize = 100;
 const FRAME_CAP: usize = 8 * 1024 * 1024;
 
@@ -432,31 +454,81 @@ fn severity_name(severity: Option<i64>) -> &'static str {
     }
 }
 
-fn framed_send(stdin: &mut ChildStdin, value: &Value) -> Result<(), LspError> {
+fn framed_send(stdin: &Mutex<ChildStdin>, value: &Value) -> Result<(), LspError> {
     let body = serde_json::to_string(value).map_err(|e| LspError::Protocol(e.to_string()))?;
+    let mut stdin = stdin
+        .lock()
+        .map_err(|_| LspError::Protocol("the server input lock is poisoned".to_string()))?;
     write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len())
         .and_then(|_| stdin.flush())
         .map_err(|e| LspError::Protocol(format!("server closed its input: {e}")))
 }
 
+/// What the reader thread has learned from one server: the latest published
+/// diagnostics per URI, and whether the server's background check (rust-analyzer's
+/// flycheck) finished since it last started. The wait in `diagnose_in` trusts
+/// `flycheck_complete` before calling an empty publication a result.
+#[derive(Debug, Default)]
+struct AnalysisState {
+    inner: Mutex<AnalysisInner>,
+}
+
+#[derive(Debug, Default)]
+struct AnalysisInner {
+    diagnostics: HashMap<String, Vec<DiagnosticRow>>,
+    flycheck_complete: bool,
+}
+
+impl AnalysisState {
+    fn record(&self, uri: &str, rows: Vec<DiagnosticRow>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.diagnostics.insert(uri.to_string(), rows);
+        }
+    }
+
+    /// A background check started: any earlier completion is stale.
+    fn flycheck_begin(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.flycheck_complete = false;
+        }
+    }
+
+    fn flycheck_end(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.flycheck_complete = true;
+        }
+    }
+
+    /// The latest publication for one URI, if the server ever published one.
+    fn snapshot(&self, uri: &str) -> Option<Vec<DiagnosticRow>> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.diagnostics.get(uri).cloned())
+    }
+
+    fn flycheck_complete(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| guard.flycheck_complete)
+            .unwrap_or(false)
+    }
+}
+
 struct ServerProcess {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Arc<Mutex<ChildStdin>>,
     reader: Receiver<Value>,
-    next_id: u64,
     unconfined: Option<String>,
 }
 
 impl Drop for ServerProcess {
     fn drop(&mut self) {
         let _ = framed_send(
-            &mut self.stdin,
+            &self.stdin,
             &json!({"jsonrpc": "2.0", "id": 999_999, "method": "shutdown", "params": null}),
         );
-        let _ = framed_send(
-            &mut self.stdin,
-            &json!({"jsonrpc": "2.0", "method": "exit"}),
-        );
+        let _ = framed_send(&self.stdin, &json!({"jsonrpc": "2.0", "method": "exit"}));
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -468,7 +540,7 @@ impl ServerProcess {
         args: &[String],
         root: &Path,
         sandbox: &crate::sandbox::Sandbox,
-    ) -> Result<(Self, Arc<Mutex<HashMap<String, Vec<DiagnosticRow>>>>), LspError> {
+    ) -> Result<(Self, Arc<AnalysisState>), LspError> {
         let (mut child, unconfined) = sandbox
             .spawn(root, &executable.to_string_lossy(), args, &[])
             .map_err(LspError::Spawn)?;
@@ -480,27 +552,32 @@ impl ServerProcess {
             LspError::Spawn("the server closed stdout before startup".to_string())
         })?;
         let (tx, rx) = mpsc::channel();
-        let cache: Arc<Mutex<HashMap<String, Vec<DiagnosticRow>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let cache_sink = cache.clone();
-        std::thread::spawn(move || reader_loop(stdout, tx, cache_sink));
+        let state: Arc<AnalysisState> = Arc::new(AnalysisState::default());
+        let stdin = Arc::new(Mutex::new(stdin));
+        let reader_stdin = Arc::clone(&stdin);
+        let reader_state = Arc::clone(&state);
+        std::thread::spawn(move || reader_loop(stdout, tx, reader_stdin, reader_state));
         Ok((
             Self {
                 child,
                 stdin,
                 reader: rx,
-                next_id: 1,
                 unconfined,
             },
-            cache,
+            state,
         ))
     }
 
-    fn rpc(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, LspError> {
-        self.next_id += 1;
-        let id = self.next_id;
+    fn rpc(
+        &self,
+        next_id: &AtomicU64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, LspError> {
+        let id = next_id.fetch_add(1, Ordering::SeqCst) + 1;
         framed_send(
-            &mut self.stdin,
+            &self.stdin,
             &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
         )?;
         let deadline = Instant::now() + timeout;
@@ -520,7 +597,7 @@ impl ServerProcess {
                         }
                         return Ok(message["result"].clone());
                     }
-                    // Notifications and other responses stay with the reader.
+                    // Responses to earlier requests stay with the reader's queue.
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(LspError::Timeout(method.to_string()));
@@ -534,20 +611,23 @@ impl ServerProcess {
         }
     }
 
-    fn notify(&mut self, method: &str, params: Value) -> Result<(), LspError> {
+    fn notify(&self, method: &str, params: Value) -> Result<(), LspError> {
         framed_send(
-            &mut self.stdin,
+            &self.stdin,
             &json!({"jsonrpc": "2.0", "method": method, "params": params}),
         )
     }
 }
 
-/// Parse framed messages off the wire, collect publishDiagnostics into the
-/// cache, and forward every other message to the RPC channel.
+/// Parse framed messages off the wire. Publications land in the shared state,
+/// flycheck progress updates the completion flag, server->client requests are
+/// answered immediately so a server never stalls waiting for this minimal
+/// client, and only responses to our own requests travel the channel.
 fn reader_loop(
     stdout: std::process::ChildStdout,
-    tx: mpsc::Sender<Value>,
-    cache: Arc<Mutex<HashMap<String, Vec<DiagnosticRow>>>>,
+    responses: mpsc::Sender<Value>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    state: Arc<AnalysisState>,
 ) {
     let mut reader = BufReader::new(stdout);
     loop {
@@ -607,22 +687,38 @@ fn reader_loop(
                     }
                 })
                 .collect();
-            if let Ok(mut guard) = cache.lock() {
-                guard.insert(uri.to_string(), rows);
+            state.record(uri, rows);
+            continue;
+        }
+        if message["method"] == "$/progress" {
+            // rust-analyzer reports its background check as progress under
+            // its flycheck token prefix; only the matching end makes a
+            // publication a result.
+            let token = message["params"]["token"].as_str().unwrap_or("");
+            if token.starts_with(FLYCHECK_PROGRESS_PREFIX) {
+                match message["params"]["value"]["kind"].as_str() {
+                    Some("begin") => state.flycheck_begin(),
+                    Some("end") => state.flycheck_end(),
+                    _ => {}
+                }
             }
             continue;
         }
-        // Server->client requests must be answered or the server stalls; the
-        // minimal client acknowledges capabilities requests politely.
         if message.get("id").is_some() && message.get("method").is_some() {
-            if tx.send(message).is_err() {
+            // Server->client request (window/workDoneProgress/create,
+            // client/registerCapability, workspace/diagnostic/refresh, ...):
+            // acknowledge with an empty result so the server keeps moving.
+            let id = message["id"].clone();
+            let _ = framed_send(&stdin, &json!({"jsonrpc": "2.0", "id": id, "result": null}));
+            continue;
+        }
+        if message.get("id").is_some() {
+            // A response to one of our requests.
+            if responses.send(message).is_err() {
                 return;
             }
-            continue;
         }
-        if tx.send(message).is_err() {
-            return;
-        }
+        // Anything else (plain notifications we do not model) is dropped.
     }
 }
 
@@ -632,9 +728,10 @@ fn file_url(path: &Path) -> Result<Url, LspError> {
     Url::from_file_path(absolute).map_err(|()| error())
 }
 
-/// Diagnose one file: start a server for the language, open the document with
-/// its current text, wait a bounded interval for publishDiagnostics, and
-/// report honestly.
+/// Diagnose one file with the language server for its language. One server
+/// process is kept alive per (workspace, language) so a slow first analysis
+/// progresses across calls instead of restarting from zero; the wait for a
+/// publication is bounded and honest about unfinished analysis.
 pub fn diagnose(
     settings: &LspSettings,
     root: &Path,
@@ -648,6 +745,115 @@ pub fn diagnose(
         text,
         &crate::sandbox::Sandbox::default(),
     )
+}
+
+/// Per-call wait for diagnostics, configurable for slow hosts. An invalid or
+/// missing value falls back to the default; the wait stays honest either way.
+fn diagnostic_wait() -> Duration {
+    std::env::var("ENTROPY_LSP_DIAGNOSTIC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DIAGNOSTIC_WAIT)
+}
+
+fn now_ms() -> u64 {
+    UNIX_EPOCH
+        .elapsed()
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// A live server process kept for one (workspace, language) pair.
+struct CachedServer {
+    process: Mutex<ServerProcess>,
+    next_id: AtomicU64,
+    state: Arc<AnalysisState>,
+    /// uri -> (text last synced to the server, next version to use)
+    synced: Mutex<HashMap<String, (String, i32)>>,
+    /// Millis since the UNIX epoch of the last call that used this server.
+    last_used: AtomicU64,
+}
+
+type ServerKey = (PathBuf, String);
+type ServerCache = Arc<Mutex<HashMap<ServerKey, Arc<CachedServer>>>>;
+
+/// The process cache, created on first use. A lazy reaper shuts down servers
+/// that idle out; entries still in use are only dropped once their last call
+/// returns, because `ServerProcess::drop` is what kills the child.
+fn server_cache() -> ServerCache {
+    static CACHE: OnceLock<ServerCache> = OnceLock::new();
+    Arc::clone(CACHE.get_or_init(|| {
+        let cache: ServerCache = Arc::new(Mutex::new(HashMap::new()));
+        let reaper = Arc::clone(&cache);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(REAPER_INTERVAL);
+            let cutoff = now_ms().saturating_sub(SERVER_IDLE_TTL.as_millis() as u64);
+            reaper
+                .lock()
+                .unwrap()
+                .retain(|_, server| server.last_used.load(Ordering::SeqCst) >= cutoff);
+        });
+        cache
+    }))
+}
+
+/// Hand out the cached server for a key, or start a fresh one. The bool says
+/// whether this call got a brand-new process (and must initialize it).
+fn acquire_server(
+    key: ServerKey,
+    executable: &Path,
+    args: &[String],
+    root: &Path,
+    sandbox: &crate::sandbox::Sandbox,
+) -> Result<(Arc<CachedServer>, bool), LspError> {
+    let cache = server_cache();
+    {
+        let mut map = cache.lock().unwrap();
+        if let Some(server) = map.get(&key).cloned() {
+            let idle = now_ms().saturating_sub(server.last_used.load(Ordering::SeqCst));
+            if idle < SERVER_IDLE_TTL.as_millis() as u64 {
+                server.last_used.store(now_ms(), Ordering::SeqCst);
+                return Ok((server, false));
+            }
+            map.remove(&key);
+        }
+    }
+    let (process, state) = ServerProcess::spawn(executable, args, root, sandbox)?;
+    let server = Arc::new(CachedServer {
+        process: Mutex::new(process),
+        next_id: AtomicU64::new(0),
+        state,
+        synced: Mutex::new(HashMap::new()),
+        last_used: AtomicU64::new(now_ms()),
+    });
+    let mut map = cache.lock().unwrap();
+    map.insert(key, Arc::clone(&server));
+    if map.len() > MAX_CACHED_SERVERS {
+        // Evict the least recently used entries until the cap holds; the
+        // entry just acquired was touched last and survives.
+        let mut order: Vec<(u64, ServerKey)> = map
+            .iter()
+            .map(|(key, server)| (server.last_used.load(Ordering::SeqCst), key.clone()))
+            .collect();
+        order.sort();
+        for (_, key) in order.iter().take(map.len() - MAX_CACHED_SERVERS) {
+            map.remove(key);
+        }
+    }
+    Ok((server, true))
+}
+
+/// Errors that mean a cached server is gone; the caller must retry it fresh.
+fn indicates_dead_server(error: &LspError) -> bool {
+    match error {
+        LspError::Protocol(message) => {
+            message == "the language server stopped responding"
+                || message.starts_with("server closed its input")
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn diagnose_in(
@@ -691,91 +897,174 @@ pub(crate) fn diagnose_in(
     };
     let uri = file_url(&absolute)?;
     let root_uri = file_url(root)?;
-    let (mut process, cache) = ServerProcess::spawn(&executable, &server.args, root, sandbox)?;
-    process
-        .rpc(
-            "initialize",
-            json!({
-                "processId": null,
-                "capabilities": {
-                    "textDocument": {"synchronization": {"didSave": false}},
-                },
-                "workspaceFolders": [{
-                    "uri": root_uri.as_str(),
-                    "name": root.file_name().and_then(|name| name.to_str()).unwrap_or("workspace"),
-                }],
-                "rootUri": root_uri.as_str(),
-            }),
-            INIT_TIMEOUT,
-        )
-        .map_err(|err| match err {
-            LspError::Timeout(_) => LspError::Timeout(format!(
-                "{} did not initialize within {} seconds (check its prerequisite: {})",
-                server.command,
-                INIT_TIMEOUT.as_secs(),
-                if server.prerequisite.is_empty() {
-                    "none documented"
-                } else {
-                    &server.prerequisite
-                }
-            )),
-            other => other,
-        })?;
-    process.notify("initialized", json!({}))?;
-    process.notify(
-        "textDocument/didOpen",
-        json!(DidOpenTextDocumentParams {
-            text_document: TextDocumentItem {
-                uri: uri.as_str(),
-                language_id: language,
-                version: 1,
-                text: &content,
-            },
-        }),
-    )?;
-    // Servers often publish an empty set first and real diagnostics after
-    // analysis; keep polling until something non-empty arrives or the wait
-    // expires, then report the last known set.
-    let deadline = Instant::now() + DIAGNOSTIC_WAIT;
-    let mut received = false;
-    let mut rows = Vec::new();
+    let key = (
+        root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+        language.to_string(),
+    );
+    let mut attempt = 0;
     loop {
-        if Instant::now() >= deadline {
-            break;
+        attempt += 1;
+        let (cached, fresh) =
+            acquire_server(key.clone(), &executable, &server.args, root, sandbox)?;
+        let result = diagnose_with_server(
+            &cached,
+            fresh,
+            &server,
+            root,
+            root_uri.as_str(),
+            relative_path,
+            uri.as_str(),
+            language,
+            &content,
+        );
+        match result {
+            Ok(report) => return Ok(report),
+            Err(err) if !fresh && attempt == 1 && indicates_dead_server(&err) => {
+                // The cached server died between calls: drop it and retry once.
+                server_cache().lock().unwrap().remove(&key);
+            }
+            Err(err) => return Err(err),
         }
-        if let Ok(guard) = cache.lock() {
-            if let Some(cached) = guard.get(uri.as_str()) {
-                received = true;
-                rows = cached.clone();
-                if !cached.is_empty() {
-                    break;
-                }
+    }
+}
+
+/// One call against a cached server: initialize when fresh, sync the document
+/// only when its text changed, then wait honestly for a publication that is a
+/// result.
+#[allow(clippy::too_many_arguments)]
+fn diagnose_with_server(
+    cached: &CachedServer,
+    fresh: bool,
+    config: &LanguageServer,
+    root: &Path,
+    root_uri: &str,
+    relative_path: &str,
+    uri: &str,
+    language: &str,
+    content: &str,
+) -> Result<DiagnosticReport, LspError> {
+    let process = cached
+        .process
+        .lock()
+        .map_err(|_| LspError::Protocol("the server state lock is poisoned".to_string()))?;
+    if fresh {
+        process
+            .rpc(
+                &cached.next_id,
+                "initialize",
+                json!({
+                    "processId": null,
+                    "capabilities": {
+                        "textDocument": {"synchronization": {"didSave": false}},
+                        // Declaring this lets rust-analyzer report its
+                        // background check, which is how an empty
+                        // publication becomes distinguishable from unfinished
+                        // analysis.
+                        "window": {"workDoneProgress": true},
+                    },
+                    "workspaceFolders": [{
+                        "uri": root_uri,
+                        "name": root.file_name().and_then(|name| name.to_str()).unwrap_or("workspace"),
+                    }],
+                    "rootUri": root_uri,
+                }),
+                INIT_TIMEOUT,
+            )
+            .map_err(|err| match err {
+                LspError::Timeout(_) => LspError::Timeout(format!(
+                    "{} did not initialize within {} seconds (check its prerequisite: {})",
+                    config.command,
+                    INIT_TIMEOUT.as_secs(),
+                    if config.prerequisite.is_empty() {
+                        "none documented"
+                    } else {
+                        &config.prerequisite
+                    }
+                )),
+                other => other,
+            })?;
+        process.notify("initialized", json!({}))?;
+    }
+    // Open the document once and re-send only when its text changed: an
+    // unchanged file must not re-trigger analysis on a server that is still
+    // working through its first check.
+    {
+        let mut synced = cached
+            .synced
+            .lock()
+            .map_err(|_| LspError::Protocol("the sync state lock is poisoned".to_string()))?;
+        match synced.get(uri) {
+            None => {
+                process.notify(
+                    "textDocument/didOpen",
+                    json!(DidOpenTextDocumentParams {
+                        text_document: TextDocumentItem {
+                            uri,
+                            language_id: language,
+                            version: 1,
+                            text: content,
+                        },
+                    }),
+                )?;
+                synced.insert(uri.to_string(), (content.to_string(), 2));
+            }
+            Some((last, version)) if last == content => {}
+            Some((_, version)) => {
+                let next = *version;
+                process.notify(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": {"uri": uri, "version": next},
+                        "contentChanges": [{"text": content}],
+                    }),
+                )?;
+                // A changed file invalidates the previous completion locally;
+                // the server's next flycheck end is what counts again.
+                cached.state.flycheck_begin();
+                synced.insert(uri.to_string(), (content.to_string(), next + 1));
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    let status = if received { "ok" } else { "pending" };
+    // Servers often publish an empty set before their analysis finishes. An
+    // empty publication is a result only once the server's background check
+    // has completed; before that the honest answer is "still indexing".
+    let budget = diagnostic_wait();
+    let deadline = Instant::now() + budget;
+    let (received, mut rows) = loop {
+        if let Some(published) = cached.state.snapshot(uri) {
+            if !published.is_empty() || cached.state.flycheck_complete() {
+                break (true, published);
+            }
+        }
+        if Instant::now() >= deadline {
+            break (false, Vec::new());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let unconfined = process.unconfined.clone();
+    drop(process);
     rows.truncate(MAX_DIAGNOSTICS);
+    let status = if received { "ok" } else { "pending" };
     let hint = (!received).then(|| {
         format!(
-            "no diagnostics arrived within {} seconds; the server may still be indexing, or it needs {}",
-            DIAGNOSTIC_WAIT.as_secs(),
-            if server.prerequisite.is_empty() {
-                "project context".to_string()
+            "still indexing: the server had not finished analysing this file within {} seconds; retry shortly, an empty result is not yet known{}",
+            budget.as_secs(),
+            if config.prerequisite.is_empty() {
+                String::new()
             } else {
-                server.prerequisite.clone()
+                format!(" (it needs {})", config.prerequisite)
             }
         )
     });
     Ok(DiagnosticReport {
         language: language.to_string(),
-        server: server.command,
+        server: config.command.clone(),
         path: relative_path.to_string(),
         status: status.to_string(),
         diagnostics: rows,
         error: None,
         hint,
-        unconfined: process.unconfined.clone(),
+        unconfined,
     })
 }
 

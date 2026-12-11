@@ -47,8 +47,10 @@ fn context_without_lsp(repo: &DisposableRepo) -> ToolContext<'_> {
 }
 
 fn await_diagnostics(mut read: impl FnMut() -> String, ready: impl Fn(&str) -> bool) -> String {
-    // The tool starts rust-analyzer per request and waits 6 seconds for
-    // diagnostics. An early empty publication can precede cargo check.
+    // The first analysis of a cold host takes longer than one bounded wait,
+    // and an early empty publication is not a result. Retry the tool until
+    // it reports real diagnostics; the cached server keeps its analysis in
+    // flight between attempts instead of restarting from zero.
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let output = read();
