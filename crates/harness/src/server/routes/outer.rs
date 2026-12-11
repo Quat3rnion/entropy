@@ -1180,6 +1180,137 @@ group! {
 }
 
 group! {
+    Cards, |api, call, op| api.handle_cards(op, call),
+    // cards
+    GetCardsCardRecipe {
+        ("GET", "/api/cards/{card}/recipe", Viewer),
+    }
+    GetCardsCardEnvironment {
+        ("GET", "/api/cards/{card}/environment", Viewer),
+        ("PUT", "/api/cards/{card}/environment", Operator),
+    }
+    GetCardsCardTranscript {
+        ("GET", "/api/cards/{card}/transcript", Viewer),
+    }
+    PostCardsCardRelease {
+        ("POST", "/api/cards/{card}/release", Operator),
+    }
+    PostCardsCardAutoRun {
+        ("POST", "/api/cards/{card}/auto-run", Operator),
+    }
+    PatchCardsCardPlan {
+        ("PATCH", "/api/cards/{card}/plan", Operator),
+    }
+    PostCardsCardPlanApprove {
+        ("POST", "/api/cards/{card}/plan/approve", Operator),
+        ("POST", "/api/cards/{card}/plan/reject", Operator),
+    }
+    PostCardsCardSchedule {
+        ("POST", "/api/cards/{card}/schedule", Operator),
+    }
+    GetCardsCardWorktree {
+        ("GET", "/api/cards/{card}/worktree", Viewer),
+    }
+    DeleteCardsCardWorktree {
+        ("DELETE", "/api/cards/{card}/worktree", Operator),
+    }
+    PostCardsCardMove {
+        ("POST", "/api/cards/{card}/move", Operator),
+    }
+    GetCardsCard {
+        ("GET", "/api/cards/{card}", Viewer, NoBody, "200", "Card"),
+    }
+    PutCardsCardProfile {
+        ("PUT", "/api/cards/{card}/profile", Operator),
+    }
+    GetCardsCardPublish {
+        ("GET", "/api/cards/{card}/publish", Viewer),
+    }
+    PostCardsCardPublishRetry {
+        ("POST", "/api/cards/{card}/publish/retry", Operator),
+        ("POST", "/api/cards/{card}/publish/abandon", Operator),
+    }
+    PostCardsCardInspect {
+        ("POST", "/api/cards/{card}/inspect", Operator),
+    }
+    GetCardsCardEvents {
+        ("GET", "/api/cards/{card}/events", Viewer),
+    }
+    GetCardsCardAttempts {
+        ("GET", "/api/cards/{card}/attempts", Viewer),
+    }
+    GetCardsCardWorkspace {
+        ("GET", "/api/cards/{card}/workspace", Viewer),
+    }
+    GetCardsCardChildren {
+        ("GET", "/api/cards/{card}/children", Viewer),
+    }
+    PostCardsCardChildren {
+        ("POST", "/api/cards/{card}/children", Operator),
+    }
+    GetCardsCardBudget {
+        ("GET", "/api/cards/{card}/budget", Viewer),
+    }
+    GetCardsIdSpending {
+        ("GET", "/api/cards/{id}/spending", Viewer, NoBody, "200", "SpendingView"),
+        ("PUT", "/api/cards/{id}/spending", Operator),
+    }
+    PostCardsIdSpendingResume {
+        ("POST", "/api/cards/{id}/spending/resume", Operator),
+    }
+    GetCardsCardPatch {
+        ("GET", "/api/cards/{card}/patch", Viewer),
+    }
+    PostCardsTriage {
+        ("POST", "/api/cards/triage", Operator),
+    }
+    PostCardsCardSpecify {
+        ("POST", "/api/cards/{card}/specify", Operator),
+    }
+    PostCardsCardBlock {
+        ("POST", "/api/cards/{card}/block", Operator),
+    }
+    PostCardsCardUnblock {
+        ("POST", "/api/cards/{card}/unblock", Operator),
+    }
+    PostCardsCardChanges {
+        ("POST", "/api/cards/{card}/changes", Operator),
+    }
+    PostCardsCardReopenReview {
+        ("POST", "/api/cards/{card}/reopen-review", Operator),
+    }
+    PostCardsCardArchive {
+        ("POST", "/api/cards/{card}/archive", Operator),
+    }
+    PostCardsCardComplete {
+        ("POST", "/api/cards/{card}/complete", Operator),
+    }
+    PostCardsCardContract {
+        ("POST", "/api/cards/{card}/contract", Operator),
+    }
+    PostCardsCardLink {
+        ("POST", "/api/cards/{card}/link", Operator),
+    }
+    PostCardsCardUnlink {
+        ("POST", "/api/cards/{card}/unlink", Operator),
+    }
+    GetCardsCardExecution {
+        ("GET", "/api/cards/{card}/execution", Viewer),
+    }
+    PutCardsCardExecution {
+        ("PUT", "/api/cards/{card}/execution", Operator),
+    }
+    PostCardsCardReady {
+        ("POST", "/api/cards/{card}/ready", Operator),
+        ("POST", "/api/cards/{card}/pause", Operator),
+        ("POST", "/api/cards/{card}/cancel", Operator),
+        ("POST", "/api/cards/{card}/resume", Operator),
+        ("POST", "/api/cards/{card}/review", Operator),
+        ("POST", "/api/cards/{card}/done", Operator),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),

@@ -378,7 +378,7 @@ mod inner;
 mod outer;
 pub(super) use inner::Inner;
 pub(super) use outer::{
-    Agents, Auth, Authenticated, BestOf, Boards, Chat, Checkpoints, Commands, Compaction,
+    Agents, Auth, Authenticated, BestOf, Boards, Cards, Chat, Checkpoints, Commands, Compaction,
     Concurrency, Environment, EventMemory, Extensions, Forge, Fs, Git, Hosts, Interactions,
     Knowledge, Lsp, Mcp, Memory, Messages, ModelRoutes, Notifications, Permissions, Plans, Plugins,
     Pricing, Profiles, Projects, Providers, Queue, Recipes, Registry, Review, Runs, Schedules,
@@ -522,6 +522,7 @@ fn ordinary() -> impl Iterator<Item = &'static Route> {
         Compaction::ROUTES,
         Tools::ROUTES,
         Projects::ROUTES,
+        Cards::ROUTES,
     ]
     .into_iter()
     .flatten()
