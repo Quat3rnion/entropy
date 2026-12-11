@@ -1,5 +1,9 @@
 /target/
 /web/node_modules/
+/clients/ts/node_modules/
+/clients/ts/dist/
+/sdk/plugin-ts/node_modules/
+/tools/ci/node_modules/
 /build-target/
 /out/
 /scratch/
