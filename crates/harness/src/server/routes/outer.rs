@@ -1106,6 +1106,80 @@ group! {
 }
 
 group! {
+    Projects, |api, call, op| api.handle_projects(op, call),
+    // projects
+    GetProjectsProjectRunbooks {
+        ("GET", "/api/projects/{project}/runbooks", Viewer),
+    }
+    PostProjects {
+        ("POST", "/api/projects", Operator, Json("NewProject"), "201", "Project"),
+    }
+    GetProjectsSummary {
+        ("GET", "/api/projects/summary", Viewer),
+    }
+    GetProjectsProjectGoals {
+        ("GET", "/api/projects/{project}/goals", Viewer),
+    }
+    PostProjectsProjectGoals {
+        ("POST", "/api/projects/{project}/goals", Operator),
+    }
+    GetProjectsProjectRepoMap {
+        ("GET", "/api/projects/{project}/repo-map", Viewer),
+    }
+    GetProjects {
+        ("GET", "/api/projects", Viewer, NoBody, "200", "Project[]"),
+    }
+    GetProjectsProjectContext {
+        ("GET", "/api/projects/{project}/context", Viewer),
+    }
+    GetProjectsProjectStalled {
+        ("GET", "/api/projects/{project}/stalled", Viewer),
+    }
+    GetProjectsProjectAgents {
+        ("GET", "/api/projects/{project}/agents", Viewer),
+    }
+    PostProjectsProjectAgents {
+        ("POST", "/api/projects/{project}/agents", Operator),
+    }
+    GetProjectsProjectSections {
+        ("GET", "/api/projects/{project}/sections", Viewer),
+    }
+    PostProjectsProjectSections {
+        ("POST", "/api/projects/{project}/sections", Operator),
+    }
+    PostProjectsClone {
+        ("POST", "/api/projects/clone", Operator),
+    }
+    PostProjectsProjectLocation {
+        ("POST", "/api/projects/{project}/location", Operator, Json("ProjectLocation"), "200", "Project"),
+    }
+    GetProjectsProjectGitRemotes {
+        ("GET", "/api/projects/{project}/git/remotes", Viewer, NoBody, "200", "ProjectGitRemotes"),
+    }
+    GetProjectsProjectCards {
+        ("GET", "/api/projects/{project}/cards", Viewer, NoBody, "200", "Card[]"),
+    }
+    PostProjectsProjectCards {
+        ("POST", "/api/projects/{project}/cards", Operator, Json("NewCard"), "201", "Card"),
+    }
+    GetProjectsProjectSettings {
+        ("GET", "/api/projects/{project}/settings", Viewer, NoBody, "200", "ProjectSettings"),
+        ("PUT", "/api/projects/{project}/settings", Admin, Json("ProjectSettingsPut"), "200", "ProjectSettings"),
+        ("PATCH", "/api/projects/{project}/settings", Admin, Json("ProjectSettingsPatch"), "200", "ProjectSettings"),
+    }
+    GetProjectsIdSpending {
+        ("GET", "/api/projects/{id}/spending", Viewer),
+        ("PUT", "/api/projects/{id}/spending", Operator),
+    }
+    GetProjectsIdSpendingCards {
+        ("GET", "/api/projects/{id}/spending/cards", Viewer),
+    }
+    GetProjectsIdSpendingChat {
+        ("GET", "/api/projects/{id}/spending/chat", Viewer),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),
