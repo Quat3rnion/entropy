@@ -343,23 +343,6 @@ operations! {
         ("POST", "/api/compaction/shake", Operator),
     }
 
-    // boards
-    GetBoards {
-        ("GET", "/api/boards", Viewer),
-    }
-    PostBoards {
-        ("POST", "/api/boards", Operator),
-    }
-    GetBoardsCurrent {
-        ("GET", "/api/boards/current", Viewer),
-    }
-    PostBoardsSlugCurrent {
-        ("POST", "/api/boards/{slug}/current", Operator),
-    }
-    PostBoardsSlugTenant {
-        ("POST", "/api/boards/{slug}/tenant", Operator),
-    }
-
     // context
     GetContext {
         ("GET", "/api/context", Viewer),
@@ -663,23 +646,6 @@ operations! {
     // transfers
     GetTransfersStats {
         ("GET", "/api/transfers/stats", Viewer),
-    }
-
-    // runs
-    GetRuns {
-        ("GET", "/api/runs", Viewer),
-    }
-    GetRunsRunId {
-        ("GET", "/api/runs/{run_id}", Viewer),
-    }
-    PostRunsRunIdHeartbeat {
-        ("POST", "/api/runs/{run_id}/heartbeat", Operator),
-    }
-    PostRunsRunIdTerminal {
-        ("POST", "/api/runs/{run_id}/terminal", Operator),
-    }
-    PostRunsReclaim {
-        ("POST", "/api/runs/reclaim", Operator, Json("*"), "200", "ReclaimResult"),
     }
 
     // effects

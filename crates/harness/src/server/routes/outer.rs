@@ -715,6 +715,46 @@ group! {
 }
 
 group! {
+    Boards, |api, call, op| api.handle_boards(op, call),
+    // boards
+    GetBoards {
+        ("GET", "/api/boards", Viewer),
+    }
+    PostBoards {
+        ("POST", "/api/boards", Operator),
+    }
+    GetBoardsCurrent {
+        ("GET", "/api/boards/current", Viewer),
+    }
+    PostBoardsSlugCurrent {
+        ("POST", "/api/boards/{slug}/current", Operator),
+    }
+    PostBoardsSlugTenant {
+        ("POST", "/api/boards/{slug}/tenant", Operator),
+    }
+}
+
+group! {
+    Runs, |api, call, op| api.handle_runs(op, call),
+    // runs
+    GetRuns {
+        ("GET", "/api/runs", Viewer),
+    }
+    GetRunsRunId {
+        ("GET", "/api/runs/{run_id}", Viewer),
+    }
+    PostRunsRunIdHeartbeat {
+        ("POST", "/api/runs/{run_id}/heartbeat", Operator),
+    }
+    PostRunsRunIdTerminal {
+        ("POST", "/api/runs/{run_id}/terminal", Operator),
+    }
+    PostRunsReclaim {
+        ("POST", "/api/runs/reclaim", Operator, Json("*"), "200", "ReclaimResult"),
+    }
+}
+
+group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
         ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),
