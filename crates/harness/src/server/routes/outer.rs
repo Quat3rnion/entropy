@@ -1070,6 +1070,24 @@ group! {
 
 group! {
     Notifications, |api, call, op| api.handle_notifications(op, call),
+    PushCreate {
+        ("POST","/api/push/registrations",Viewer,Json("PushCreate"),"200","PushRegistration"; signed_in; max_body_bytes [32]),
+    }
+    PushGet {
+        ("GET","/api/push/registrations/{id}",Viewer,NoBody,"200","PushRegistration"; signed_in; max_body_bytes [0]),
+    }
+    PushInbox {
+        ("GET","/api/push/registrations/{id}/notifications",Viewer,NoBody,"200","PushNotice[]"; signed_in; max_body_bytes [0]),
+    }
+    PushBind {
+        ("PUT","/api/push/registrations/{id}/binding",Viewer,Json("PushBinding"),"200","PushRegistration"; signed_in; max_body_bytes [512]),
+    }
+    PushMutes {
+        ("PUT","/api/push/registrations/{id}/mutes",Viewer,Json("PushMutes"),"200","PushRegistration"; signed_in; max_body_bytes [32768]),
+    }
+    PushDelete {
+        ("DELETE","/api/push/registrations/{id}",Viewer,NoBody,"200","PushRevoked"; signed_in; max_body_bytes [0]),
+    }
     // notifications
     GetNotifications {
         ("GET", "/api/notifications", Viewer),

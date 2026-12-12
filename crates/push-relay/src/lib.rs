@@ -3,7 +3,7 @@
 //! The relay never trusts a registration until the install proves possession
 //! of its push token:
 //!
-//! 1. The client enrolls its own FCM token with a controller id, a
+//! 1. The client enrolls its FCM token or UnifiedPush endpoint with a controller id, a
 //!    registration id, a random client nonce and a separate initiation
 //!    secret, and receives a random pending id.
 //! 2. The relay sends a challenge ONLY through [`Delivery`] to the
@@ -23,13 +23,14 @@
 //! Limits are part of the contract: request bodies and fields are bounded,
 //! per-source request rates are capped, pending registrations and
 //! capabilities expire, challenges are single use, and bindings that the
-//! transport reports as unregistered are pruned. Stored FCM tokens are
+//! transport reports as unregistered are pruned. Tokens and endpoints are
 //! encrypted with the external relay key, never kept in the clear.
 
 use std::collections::BTreeMap;
 
 pub mod fcm;
 pub mod relay;
+pub mod unifiedpush;
 
 /// Result of one delivery attempt through a transport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,5 +51,8 @@ pub enum DeliveryError {
 /// data map is fixed per message kind by the relay; adapters must not add
 /// fields.
 pub trait Delivery: Send + Sync {
+    fn accepts(&self, _token: &str) -> bool {
+        true
+    }
     fn send(&self, token: &str, data: &BTreeMap<String, String>) -> Result<(), DeliveryError>;
 }

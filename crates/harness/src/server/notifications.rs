@@ -9,6 +9,9 @@ impl Api {
         use crate::server::routes::Notifications::*;
         let routes::Call { parts, path, .. } = *call;
         match operation {
+            PushCreate | PushGet | PushBind | PushMutes | PushDelete | PushInbox => {
+                self.push_registration(operation, call)
+            }
             GetNotifications => {
                 let unread_only = query_param(path, "unread")
                     .map(|value| value == "1" || value == "true")

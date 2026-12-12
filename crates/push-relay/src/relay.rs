@@ -2,7 +2,7 @@
 //!
 //! The relay speaks a small JSON protocol over HTTP:
 //!
-//! * `POST /v1/enroll` — a client enrolls its own FCM token for one
+//! * `POST /v1/enroll` — a client enrolls its own push destination for one
 //!   `(controller_id, registration_id)` pair. The relay creates a random
 //!   pending id, stores the token encrypted with the external relay key and
 //!   sends a challenge ONLY through [`Delivery`] to that token.
@@ -166,7 +166,7 @@ pub enum PairLookup {
     Pending {
         binding_id: String,
         client_nonce: Vec<u8>,
-        token: String,
+        target: Target,
         initiation_hash: Vec<u8>,
     },
     /// An activated binding; a new install cannot replace it with a token.
@@ -177,8 +177,7 @@ pub struct NewBinding {
     pub binding_id: String,
     pub controller_id: String,
     pub registration_id: String,
-    /// Plaintext FCM token; encrypted before it reaches the database.
-    pub token: String,
+    pub target: Target,
     pub client_nonce: Vec<u8>,
     pub initiation_secret: Vec<u8>,
     pub challenge: Vec<u8>,
@@ -201,9 +200,29 @@ pub enum CompleteOutcome {
     BadSecret,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    #[default]
+    Fcm,
+    UnifiedPush,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Target {
+    transport: Transport,
+    token: String,
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Target([redacted])")
+    }
+}
+
 #[derive(Debug)]
 pub enum WakeOutcome {
-    Wakeable { binding_id: String, token: String },
+    Wakeable { binding_id: String, target: Target },
     Unknown,
     Revoked,
     Expired,
@@ -268,7 +287,7 @@ fn is_constraint_violation(error: &rusqlite::Error) -> bool {
 }
 
 /// The relay's own SQLite state, separate from every harness database.
-/// FCM tokens are encrypted at rest with the external relay key (AES-256-GCM,
+/// Push destinations are encrypted at rest with the external relay key (AES-256-GCM,
 /// random 12-byte nonce per write); hashes and capabilities are one-way.
 pub struct Store {
     conn: Mutex<rusqlite::Connection>,
@@ -327,11 +346,18 @@ impl Store {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn encrypt_token(&self, token: &str) -> Result<Vec<u8>, StoreError> {
+    fn encrypt_token(&self, target: &Target) -> Result<Vec<u8>, StoreError> {
+        // Existing FCM rows are UTF-8. An invalid UTF-8 tag binds the new
+        // transport inside the ciphertext and makes old binaries fail closed.
+        let mut plaintext = Vec::new();
+        if target.transport == Transport::UnifiedPush {
+            plaintext.push(0xff);
+        }
+        plaintext.extend_from_slice(target.token.as_bytes());
         let nonce = Nonce::<Aes256Gcm>::try_generate().map_err(|_| StoreError::Crypto)?;
         let ciphertext = self
             .cipher
-            .encrypt(&nonce, token.as_bytes())
+            .encrypt(&nonce, plaintext.as_slice())
             .map_err(|_| StoreError::Crypto)?;
         let mut blob = Vec::with_capacity(NONCE_BYTES + ciphertext.len());
         blob.extend_from_slice(nonce.as_slice());
@@ -339,7 +365,7 @@ impl Store {
         Ok(blob)
     }
 
-    fn decrypt_token(&self, blob: &[u8]) -> Result<String, StoreError> {
+    fn decrypt_token(&self, blob: &[u8]) -> Result<Target, StoreError> {
         if blob.len() < NONCE_BYTES + TAG_BYTES {
             return Err(StoreError::Crypto);
         }
@@ -349,7 +375,16 @@ impl Store {
             .cipher
             .decrypt(nonce, ciphertext)
             .map_err(|_| StoreError::Crypto)?;
-        String::from_utf8(plaintext).map_err(|_| StoreError::Crypto)
+        let (transport, bytes) = match plaintext.strip_prefix(&[0xff]) {
+            Some(bytes) => (Transport::UnifiedPush, bytes),
+            None => (Transport::Fcm, plaintext.as_slice()),
+        };
+        Ok(Target {
+            transport,
+            token: std::str::from_utf8(bytes)
+                .map_err(|_| StoreError::Crypto)?
+                .into(),
+        })
     }
 
     /// Look up one registration pair. Expired pending rows and revoked rows
@@ -385,7 +420,7 @@ impl Store {
             Some(record) => Ok(PairLookup::Pending {
                 binding_id: record.binding_id,
                 client_nonce: record.client_nonce,
-                token: self.decrypt_token(&record.token_enc)?,
+                target: self.decrypt_token(&record.token_enc)?,
                 initiation_hash: record.initiation_hash,
             }),
         }
@@ -393,7 +428,7 @@ impl Store {
 
     pub fn insert_pending(&self, binding: NewBinding) -> Result<(), StoreError> {
         let conn = self.lock();
-        let token_enc = self.encrypt_token(&binding.token)?;
+        let token_enc = self.encrypt_token(&binding.target)?;
         let initiation_hash = sha256(&binding.initiation_secret);
         let challenge_hash = sha256(&binding.challenge);
         let expires_at = binding.now.saturating_add(binding.pending_ttl_secs);
@@ -537,10 +572,10 @@ impl Store {
         if !ct_eq(&expected, capability) {
             return Ok(WakeOutcome::BadCapability);
         }
-        let token = self.decrypt_token(&record.token_enc)?;
+        let target = self.decrypt_token(&record.token_enc)?;
         Ok(WakeOutcome::Wakeable {
             binding_id: record.binding_id,
-            token,
+            target,
         })
     }
 
@@ -689,6 +724,8 @@ struct EnrollRequest {
     controller_id: String,
     registration_id: String,
     token: String,
+    #[serde(default)]
+    transport: Transport,
     /// Base64 of at least 16 random bytes; echoed in the challenge.
     client_nonce: String,
     /// Base64 of at least 16 random bytes; presented again at completion.
@@ -808,13 +845,23 @@ fn read_body(request: &mut tiny_http::Request, max_bytes: usize) -> std::io::Res
 /// transport and the limits; `handle` serves one request and responds.
 pub struct RelayHttp {
     store: Store,
-    delivery: Arc<dyn Delivery>,
+    fcm: Option<Arc<dyn Delivery>>,
+    unifiedpush: Option<Arc<dyn Delivery>>,
     config: RelayConfig,
     rate: RateLimiter,
 }
 
 impl RelayHttp {
     pub fn new(store: Store, delivery: Arc<dyn Delivery>, config: RelayConfig) -> Self {
+        Self::with_transports(store, Some(delivery), None, config)
+    }
+
+    pub fn with_transports(
+        store: Store,
+        fcm: Option<Arc<dyn Delivery>>,
+        unifiedpush: Option<Arc<dyn Delivery>>,
+        config: RelayConfig,
+    ) -> Self {
         let rate = RateLimiter::new(
             config.rate_limit_max,
             config.rate_limit_window_secs,
@@ -822,10 +869,26 @@ impl RelayHttp {
         );
         Self {
             store,
-            delivery,
+            fcm,
+            unifiedpush,
             config,
             rate,
         }
+    }
+
+    fn delivery(&self, target: &Target) -> Option<&dyn Delivery> {
+        match target.transport {
+            Transport::Fcm if crate::fcm::valid_token(&target.token) => self.fcm.as_deref(),
+            Transport::Fcm => None,
+            Transport::UnifiedPush => self.unifiedpush.as_deref(),
+        }
+        .filter(|adapter| adapter.accepts(&target.token))
+    }
+
+    fn send(&self, target: &Target, data: &BTreeMap<String, String>) -> Result<(), DeliveryError> {
+        self.delivery(target)
+            .ok_or(DeliveryError::Rejected)?
+            .send(&target.token, data)
     }
 
     pub fn handle(&self, request: tiny_http::Request) -> std::io::Result<()> {
@@ -878,7 +941,14 @@ impl RelayHttp {
         };
         if !valid_identifier(&enroll.controller_id, MAX_ID_LEN)
             || !valid_identifier(&enroll.registration_id, MAX_ID_LEN)
-            || !valid_identifier(&enroll.token, MAX_TOKEN_LEN)
+            || !valid_identifier(
+                &enroll.token,
+                if enroll.transport == Transport::Fcm {
+                    MAX_TOKEN_LEN
+                } else {
+                    4096
+                },
+            )
         {
             return respond_error(request, 400, "bad_request");
         }
@@ -895,6 +965,13 @@ impl RelayHttp {
             return respond_error(request, 400, "bad_request");
         };
 
+        let target = Target {
+            transport: enroll.transport,
+            token: enroll.token.clone(),
+        };
+        if self.delivery(&target).is_none() {
+            return respond_error(request, 400, "bad_request");
+        }
         if let Err(error) = self.store.purge_expired(now) {
             return respond_store_error(request, error);
         }
@@ -902,9 +979,14 @@ impl RelayHttp {
             .store
             .lookup_pair(&enroll.controller_id, &enroll.registration_id, now)
         {
-            Ok(PairLookup::Absent) => {
-                self.create_pending(request, &enroll, client_nonce, initiation_secret, now)
-            }
+            Ok(PairLookup::Absent) => self.create_pending(
+                request,
+                &enroll,
+                target,
+                client_nonce,
+                initiation_secret,
+                now,
+            ),
             Ok(PairLookup::Active { .. }) => {
                 // Another install may never replace a live binding with a token.
                 respond_error(request, 409, "registration_conflict")
@@ -912,7 +994,7 @@ impl RelayHttp {
             Ok(PairLookup::Pending {
                 binding_id,
                 client_nonce: stored_nonce,
-                token,
+                target: stored_target,
                 initiation_hash,
             }) => {
                 // A retry must prove the full original initiation material:
@@ -920,7 +1002,7 @@ impl RelayHttp {
                 // travels on the push channel, so its proof is what stops an
                 // observer from resetting the pending.
                 if stored_nonce != client_nonce
-                    || token != enroll.token
+                    || stored_target != target
                     || !ct_eq(&sha256(&initiation_secret), &initiation_hash)
                 {
                     return respond_error(request, 409, "registration_conflict");
@@ -930,7 +1012,7 @@ impl RelayHttp {
                 match self.store.reset_challenge(&binding_id, &challenge) {
                     Ok(true) => self.deliver_challenge(
                         request,
-                        &token,
+                        &stored_target,
                         &binding_id,
                         &client_nonce,
                         &challenge,
@@ -947,6 +1029,7 @@ impl RelayHttp {
         &self,
         request: tiny_http::Request,
         enroll: &EnrollRequest,
+        target: Target,
         client_nonce: Vec<u8>,
         initiation_secret: Vec<u8>,
         now: i64,
@@ -957,7 +1040,7 @@ impl RelayHttp {
             binding_id: binding_id.clone(),
             controller_id: enroll.controller_id.clone(),
             registration_id: enroll.registration_id.clone(),
-            token: enroll.token.clone(),
+            target: target.clone(),
             client_nonce: client_nonce.clone(),
             initiation_secret,
             challenge: challenge.clone(),
@@ -965,13 +1048,9 @@ impl RelayHttp {
             pending_ttl_secs: i64::try_from(self.config.pending_ttl_secs).unwrap_or(i64::MAX),
         };
         match self.store.insert_pending(binding) {
-            Ok(()) => self.deliver_challenge(
-                request,
-                &enroll.token,
-                &binding_id,
-                &client_nonce,
-                &challenge,
-            ),
+            Ok(()) => {
+                self.deliver_challenge(request, &target, &binding_id, &client_nonce, &challenge)
+            }
             Err(StoreError::Conflict) => respond_error(request, 409, "registration_conflict"),
             Err(error) => respond_store_error(request, error),
         }
@@ -980,7 +1059,7 @@ impl RelayHttp {
     fn deliver_challenge(
         &self,
         request: tiny_http::Request,
-        token: &str,
+        target: &Target,
         pending_id: &str,
         client_nonce: &[u8],
         challenge: &[u8],
@@ -990,7 +1069,7 @@ impl RelayHttp {
         data.insert("pending_id".to_string(), pending_id.to_string());
         data.insert("nonce".to_string(), STANDARD.encode(client_nonce));
         data.insert("challenge".to_string(), STANDARD.encode(challenge));
-        match self.delivery.send(token, &data) {
+        match self.send(target, &data) {
             Ok(()) => {
                 let response = PendingIdResponse {
                     pending_id: pending_id.to_string(),
@@ -1116,11 +1195,11 @@ impl RelayHttp {
             .store
             .wake(&wake.controller_id, &wake.registration_id, &capability, now)
         {
-            Ok(WakeOutcome::Wakeable { binding_id, token }) => {
+            Ok(WakeOutcome::Wakeable { binding_id, target }) => {
                 let mut data = BTreeMap::new();
                 data.insert("kind".to_string(), "wake".to_string());
                 data.insert("binding_id".to_string(), binding_id.clone());
-                match self.delivery.send(&token, &data) {
+                match self.send(&target, &data) {
                     Ok(()) => {
                         let response = DeliveredResponse { delivered: true };
                         respond_json(

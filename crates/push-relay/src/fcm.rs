@@ -207,8 +207,18 @@ impl Fcm {
     }
 }
 
+pub(crate) fn valid_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+}
+
 impl Delivery for Fcm {
     fn send(&self, token: &str, data: &BTreeMap<String, String>) -> Result<(), DeliveryError> {
+        if !valid_token(token) {
+            return Err(DeliveryError::Rejected);
+        }
         let access_token = self.access_token()?;
         let message = serde_json::json!({
             "message": {

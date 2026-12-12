@@ -18,3 +18,4 @@ uuid.workspace = true
 # Used by the FCM adapter in src/fcm.rs; the relay core never talks to a provider.
 reqwest = { workspace = true, features = ["rustls"] }
 ring.workspace = true
+tokio = { version = "1.54.1", features = ["net"] }

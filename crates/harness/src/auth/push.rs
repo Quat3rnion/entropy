@@ -59,6 +59,12 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<(), String> {
              REFERENCES auth_push_registrations (id) ON DELETE CASCADE,
              project_id TEXT NOT NULL,
              PRIMARY KEY (registration_id, project_id)
+         );
+         CREATE TABLE IF NOT EXISTS auth_push_bindings (
+             registration_id TEXT PRIMARY KEY REFERENCES auth_push_registrations(id) ON DELETE CASCADE,
+             encrypted TEXT NOT NULL,
+             visible_since TEXT NOT NULL,
+             cursor TEXT NOT NULL
          );",
     )
     .map_err(storage_error)?;
@@ -72,6 +78,147 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<(), String> {
 }
 
 impl AuthStore {
+    pub(crate) fn push_bound(&self, id: &str) -> Result<bool, String> {
+        self.conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM auth_push_bindings WHERE registration_id=?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(storage_error)
+    }
+
+    pub(crate) fn bind_push(
+        &self,
+        token: &str,
+        id: &str,
+        origin: &str,
+        encrypted: &str,
+        expiry: DateTime<Utc>,
+    ) -> Result<bool, String> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let now = Utc::now();
+        let Some(reg) = Self::active_registration(&tx, token, id)? else {
+            return Ok(false);
+        };
+        if reg.endpoint != origin || expiry <= now {
+            return Ok(false);
+        }
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO auth_push_bindings (registration_id,encrypted,visible_since,cursor) VALUES (?1,?2,?3,?3)",
+                params![id, encrypted, now.to_rfc3339()],
+            )
+            .map_err(storage_error)?;
+        if inserted == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE auth_push_registrations SET expires_at=?1 WHERE id=?2",
+            params![expiry.min(now + MAX_REGISTRATION_TTL).to_rfc3339(), id],
+        )
+        .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(true)
+    }
+
+    pub(crate) fn push_cursors(
+        &self,
+        origin: &str,
+    ) -> Result<Vec<(String, DateTime<Utc>)>, String> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT registration_id,cursor FROM auth_push_bindings
+             JOIN auth_push_registrations ON id=registration_id
+             WHERE endpoint=?1 AND expires_at>?2
+             AND controller_id=(SELECT value FROM auth_settings WHERE key='controller_id')",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![origin, Utc::now().to_rfc3339()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(storage_error)?;
+        rows.map(|r| {
+            let (id, time) = r.map_err(storage_error)?;
+            Ok((id, parse_timestamp(&time)?))
+        })
+        .collect()
+    }
+
+    /// Read the eligible inbox under the same auth lock that protects logout
+    /// and preference changes. The dispatch cursor does not consume the inbox.
+    pub(crate) fn push_inbox<T>(
+        &self,
+        token: &str,
+        id: &str,
+        origin: &str,
+        read: impl FnOnce(DateTime<Utc>, Vec<String>) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        let conn = self.conn();
+        let Some(reg) = Self::active_registration(&conn, token, id)? else {
+            return Ok(None);
+        };
+        if reg.endpoint != origin {
+            return Ok(None);
+        }
+        let since: Option<String> = conn
+            .query_row(
+                "SELECT visible_since FROM auth_push_bindings WHERE registration_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let Some(since) = since else { return Ok(None) };
+        let result = read(parse_timestamp(&since)?, reg.muted_projects)?;
+        Ok((reg.expires_at > Utc::now()).then_some(result))
+    }
+
+    /// Commit the observation before sending. The short, bounded delivery runs
+    /// under the auth lock so logout, mute and revoke cannot race past it.
+    pub(crate) fn visit_push(
+        &self,
+        id: &str,
+        origin: &str,
+        after: DateTime<Utc>,
+        until: DateTime<Utc>,
+        visit: impl FnOnce(&PushRegistration, &str) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let conn = self.conn();
+        let Some(reg) = Self::read_registration(&conn, id)? else {
+            return Ok(());
+        };
+        if reg.endpoint != origin || reg.expires_at <= Utc::now() || until <= after {
+            return Ok(());
+        }
+        if conn
+            .execute(
+                "UPDATE auth_push_bindings SET cursor=?1 WHERE registration_id=?2 AND cursor=?3",
+                params![until.to_rfc3339(), id, after.to_rfc3339()],
+            )
+            .map_err(storage_error)?
+            == 0
+        {
+            return Ok(());
+        }
+        let encrypted: String = conn
+            .query_row(
+                "SELECT encrypted FROM auth_push_bindings WHERE registration_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(storage_error)?;
+        if visit(&reg, &encrypted)? {
+            conn.execute("DELETE FROM auth_push_registrations WHERE id=?1", [id])
+                .map_err(storage_error)?;
+        }
+        Ok(())
+    }
     /// The stable random identity of this controller. Generated once when
     /// the store is created; every other controller has its own.
     pub fn controller_id(&self) -> Result<String, String> {
@@ -221,8 +368,12 @@ impl AuthStore {
         }
         let mut conn = self.conn();
         require_session(&conn, session_token)?;
-        if Self::active_registration(&conn, session_token, registration_id)?.is_none() {
+        let Some(current) = Self::active_registration(&conn, session_token, registration_id)?
+        else {
             return Ok(None);
+        };
+        if current.muted_projects.iter().eq(unique.iter()) {
+            return Ok(Some(current));
         }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -239,6 +390,12 @@ impl AuthStore {
             )
             .map_err(storage_error)?;
         }
+        // Never replay a muted event when preferences change.
+        tx.execute(
+            "UPDATE auth_push_bindings SET cursor=?1,visible_since=?1 WHERE registration_id=?2",
+            params![Utc::now().to_rfc3339(), registration_id],
+        )
+        .map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
         Self::read_registration(&conn, registration_id)?
             .ok_or_else(|| "The registration could not be read back after muting.".to_string())

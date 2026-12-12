@@ -2,6 +2,8 @@
 use entropy_push_relay::{
     fcm::Fcm,
     relay::{RelayConfig, RelayHttp, Store},
+    unifiedpush::UnifiedPush,
+    Delivery,
 };
 use std::{env, fs, net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -24,13 +26,24 @@ fn main() -> Result<(), String> {
         .map_err(|_| "Cannot read relay key.")?
         .try_into()
         .map_err(|_| "The relay key must contain exactly 32 raw bytes.")?;
-    let account = fs::read(required_path("ENTROPY_RELAY_FIREBASE_FILE")?)
-        .map_err(|_| "Cannot read Firebase service account.")?;
-    let fcm = Fcm::from_service_account(&account)
-        .map_err(|_| "Cannot initialize Firebase. Check the service account.")?;
+    let push = match env::var("ENTROPY_RELAY_UNIFIEDPUSH_ORIGINS") {
+        Ok(s) if !s.is_empty() => Some(Arc::new(UnifiedPush::new(&s)?) as Arc<dyn Delivery>),
+        Ok(_) | Err(env::VarError::NotPresent) => None,
+        Err(_) => return Err("Invalid UnifiedPush origins.".into()),
+    };
+    let fcm = if env::var_os("ENTROPY_RELAY_FIREBASE_FILE").is_some() || push.is_none() {
+        let account = fs::read(required_path("ENTROPY_RELAY_FIREBASE_FILE")?)
+            .map_err(|_| "Cannot read Firebase service account.")?;
+        Some(Arc::new(
+            Fcm::from_service_account(&account)
+                .map_err(|_| "Cannot initialize Firebase. Check the service account.")?,
+        ) as Arc<dyn Delivery>)
+    } else {
+        None
+    };
     let store = Store::open(&required_path("ENTROPY_RELAY_DB")?, &key)
         .map_err(|_| "Cannot open relay database.")?;
-    let relay = RelayHttp::new(store, Arc::new(fcm), RelayConfig::default());
+    let relay = RelayHttp::with_transports(store, fcm, push, RelayConfig::default());
     let server = tiny_http::Server::http(address).map_err(|_| "Cannot bind relay listener.")?;
     eprintln!("Relay listening on {}", server.server_addr());
     std::thread::scope(|scope| {

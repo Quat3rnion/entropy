@@ -84,6 +84,7 @@ impl Delivery for FakeDelivery {
 pub struct TestRelay {
     pub base_url: String,
     pub delivery: Arc<FakeDelivery>,
+    pub unifiedpush: Arc<FakeDelivery>,
     pub client: reqwest::blocking::Client,
 }
 
@@ -93,7 +94,13 @@ impl TestRelay {
     /// test that issues one request from inside a delivery hook.
     pub fn spawn(config: RelayConfig, store: Store) -> Self {
         let delivery = FakeDelivery::new();
-        let relay = Arc::new(RelayHttp::new(store, delivery.clone(), config));
+        let unifiedpush = FakeDelivery::new();
+        let relay = Arc::new(RelayHttp::with_transports(
+            store,
+            Some(delivery.clone()),
+            Some(unifiedpush.clone()),
+            config,
+        ));
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind relay"));
         let addr = server.server_addr();
         for _ in 0..4 {
@@ -110,6 +117,7 @@ impl TestRelay {
         Self {
             base_url: format!("http://{addr}"),
             delivery,
+            unifiedpush,
             client: reqwest::blocking::Client::builder()
                 .no_proxy()
                 .build()

@@ -43,6 +43,7 @@ mod pricing;
 mod profiles;
 mod projects;
 mod providers;
+mod push;
 mod queue;
 mod recipes;
 mod registry;
@@ -81,6 +82,7 @@ pub use openapi::{document as openapi_document, excluded_operations as openapi_e
 
 pub struct Api {
     pub controller: Arc<Controller>,
+    push_relay: Option<push::Relay>,
     require_auth: bool,
     panel: Option<panel::Panel>,
     local_origin: Option<std::net::SocketAddr>,
@@ -101,6 +103,9 @@ impl Api {
             .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         Self {
+            push_relay: std::env::var("ENTROPY_PUSH_RELAY_ORIGIN")
+                .ok()
+                .and_then(|s| push::Relay::new(&s)),
             controller,
             require_auth,
             panel: None,
@@ -1237,7 +1242,12 @@ impl Api {
             }
             PostAuthLogout => {
                 if let Some(token) = token {
-                    let _ = auth.revoke(token);
+                    if auth.revoke(token).is_err() {
+                        return (
+                            500,
+                            json!({"error":"Could not revoke the session."}).to_string(),
+                        );
+                    }
                 }
                 ok(json!({"signed_out": true}))
             }
@@ -1551,6 +1561,17 @@ impl Api {
 
     /// Serve on a socket that has already been bound, including an OS-assigned port.
     pub fn serve_bound(self: &Arc<Self>, server: tiny_http::Server) -> Result<(), String> {
+        if self.push_relay.is_some() {
+            let api = Arc::downgrade(self);
+            std::thread::spawn(move || loop {
+                let Some(api) = api.upgrade() else { break };
+                if api.dispatch_push().is_err() {
+                    eprintln!("Push dispatch could not finish.");
+                }
+                drop(api);
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            });
+        }
         // The first agent run shares this warmup. Health never waits for it.
         let warmup = self.controller.clone();
         std::thread::spawn(move || warmup.prepare_worker_sandbox());
@@ -1990,7 +2011,8 @@ impl Api {
         if matches!(route.trim_matches('/'), "api/updates" | "api/updates/check") {
             response = response.with_header(http_header("Cache-Control", "no-store"));
         }
-        if route == "/api/phone/git-credential"
+        if route.trim_matches('/').starts_with("api/push/")
+            || route == "/api/phone/git-credential"
             || route.trim_matches('/') == "api/providers/oauth/callback"
             || route.starts_with("/api/providers/oauth/")
             || route.trim_matches('/').starts_with("api/messaging")

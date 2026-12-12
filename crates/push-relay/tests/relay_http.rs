@@ -20,6 +20,55 @@ fn sorted_keys(map: &std::collections::BTreeMap<String, String>) -> Vec<String> 
 }
 
 #[test]
+fn omitted_transport_never_sends_an_endpoint_to_fcm() {
+    let relay = TestRelay::spawn_default(RelayConfig::default());
+    let client = TestClient::new("ctl", "reg", "https://push.example/secret", 1);
+    assert_eq!(client.enroll(&relay).0, 400);
+    assert!(relay.delivery.attempts().is_empty());
+}
+
+#[test]
+fn unifiedpush_retries_and_wakes_only_its_exact_endpoint() {
+    let relay = TestRelay::spawn_default(RelayConfig::default());
+    let endpoint = "https://push.example/a?secret=b";
+    let client = TestClient::new("ctl", "reg", endpoint, 1);
+    let mut enroll = client.enroll_body();
+    enroll["transport"] = "unifiedpush".into();
+    let (code, pending) = relay.post("/v1/enroll", enroll.clone());
+    assert_eq!(code, 200);
+    let mut other = enroll.clone();
+    other["token"] = "https://push.example/a?secret=c".into();
+    assert_eq!(relay.post("/v1/enroll", other).0, 409);
+    assert_eq!(relay.post("/v1/enroll", enroll), (200, pending.clone()));
+    let messages = relay.unifiedpush.sends();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].0, endpoint);
+    assert_eq!(
+        sorted_keys(&messages[1].1),
+        ["challenge", "kind", "nonce", "pending_id"]
+    );
+    let (code, caps) = relay.post(
+        "/v1/enroll/complete",
+        serde_json::json!({
+            "pending_id":pending["pending_id"], "challenge":messages[1].1["challenge"],
+            "initiation_secret":client.initiation_secret
+        }),
+    );
+    assert_eq!(code, 200);
+    let (code, _) = relay.post(
+        "/v1/wake",
+        serde_json::json!({
+            "controller_id":"ctl","registration_id":"reg","capability":caps["send_capability"]
+        }),
+    );
+    assert_eq!(code, 200);
+    let messages = relay.unifiedpush.sends();
+    assert_eq!(messages[2].0, endpoint);
+    assert_eq!(sorted_keys(&messages[2].1), ["binding_id", "kind"]);
+    assert!(relay.delivery.attempts().is_empty());
+}
+
+#[test]
 fn browser_preflight_is_credential_free_and_excludes_controller_wakes() {
     let relay = TestRelay::spawn_default(RelayConfig::default());
     for path in [
