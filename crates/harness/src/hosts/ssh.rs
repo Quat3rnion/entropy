@@ -2,17 +2,26 @@
 //! is a registered host, and a caller cannot supply SSH options or shell text.
 
 use super::{error, Host};
+#[cfg(unix)]
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::Serialize;
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 const LIMIT: usize = 32 * 1024;
+#[cfg(unix)]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(unix)]
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Serialize)]
@@ -37,13 +46,19 @@ impl Output {
 }
 
 pub(super) fn private_dir(path: &Path) -> Result<(), String> {
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+    match crate::owner_only::create_dir(path, false) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(error(err)),
     }
     let meta = path.symlink_metadata().map_err(error)?;
-    if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != uid() {
+    #[cfg(unix)]
+    let private = meta.is_dir() && meta.mode() & 0o077 == 0 && meta.uid() == uid();
+    #[cfg(windows)]
+    let private = meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && crate::owner_only::is_owner_only(path).map_err(error)?;
+    if !private {
         return Err(
             "SSH state folders must be private, owned by the controller, and not symlinks.".into(),
         );
@@ -51,6 +66,7 @@ pub(super) fn private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn uid() -> u32 {
     // This application supports its SSH runner on Unix hosts.
     std::fs::metadata("/proc/self")
@@ -66,18 +82,26 @@ pub(super) fn key_file(dir: &Path, reference: &str) -> Result<PathBuf, String> {
     let meta = path
         .symlink_metadata()
         .map_err(|_| "SSH key is not installed on the controller.")?;
-    if !meta.is_file()
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != uid()
-        || meta.nlink() != 1
-        || meta.len() == 0
-        || meta.len() > 64 * 1024
-    {
+    #[cfg(unix)]
+    let private = meta.is_file()
+        && meta.mode() & 0o077 == 0
+        && meta.uid() == uid()
+        && meta.nlink() == 1
+        && meta.len() != 0
+        && meta.len() <= 64 * 1024;
+    #[cfg(windows)]
+    let private = meta.is_file()
+        && !meta.file_type().is_symlink()
+        && crate::owner_only::is_owner_only(&path).map_err(error)?
+        && meta.len() != 0
+        && meta.len() <= 64 * 1024;
+    if !private {
         return Err("SSH key must be a private controller-owned file, not a link.".into());
     }
     Ok(path)
 }
 
+#[cfg(unix)]
 fn command(program: &str) -> Command {
     let mut command = Command::new(program);
     command.env_clear().env("LC_ALL", "C");
@@ -102,6 +126,7 @@ fn command(program: &str) -> Command {
     command
 }
 
+#[cfg(unix)]
 fn capture(
     command: &mut Command,
     timeout: Duration,
@@ -180,40 +205,49 @@ fn capture(
 }
 
 pub(super) fn scan(host: &Host) -> Result<(String, String), String> {
-    let output = capture(
-        command("/usr/bin/ssh-keyscan").args([
-            "-T",
-            "5",
-            "-t",
-            "ed25519",
-            "-p",
-            &host.port.to_string(),
-            &host.address,
-        ]),
-        CONNECT_TIMEOUT,
-        &|| Ok(()),
-    )?;
-    let mut lines = output.stdout.lines().filter(|line| !line.starts_with('#'));
-    let key = lines.next().and_then(|line| {
-        let mut parts = line.split_ascii_whitespace();
-        parts.next()?;
-        let kind = parts.next()?;
-        let key = parts.next()?;
-        (kind == "ssh-ed25519" && parts.next().is_none()).then_some(key)
-    });
-    if let Some(key) =
-        key.filter(|_| output.success() && !output.truncated && lines.next().is_none())
+    #[cfg(windows)]
     {
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(key)
-            .map_err(|_| "Invalid SSH host key.")?;
-        const HEADER: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
-        if raw.len() == HEADER.len() + 32 && raw.starts_with(HEADER) {
-            let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(&raw)));
-            return Ok((format!("ssh-ed25519 {key}"), fingerprint));
-        }
+        let _ = host;
+        return Err("SSH host scans are not available on Windows yet.".into());
     }
-    Err("Could not read one Ed25519 host key from the configured SSH address.".into())
+    #[cfg(unix)]
+    {
+        let output = capture(
+            command("/usr/bin/ssh-keyscan").args([
+                "-T",
+                "5",
+                "-t",
+                "ed25519",
+                "-p",
+                &host.port.to_string(),
+                &host.address,
+            ]),
+            CONNECT_TIMEOUT,
+            &|| Ok(()),
+        )?;
+        let mut lines = output.stdout.lines().filter(|line| !line.starts_with('#'));
+        let key = lines.next().and_then(|line| {
+            let mut parts = line.split_ascii_whitespace();
+            parts.next()?;
+            let kind = parts.next()?;
+            let key = parts.next()?;
+            (kind == "ssh-ed25519" && parts.next().is_none()).then_some(key)
+        });
+        if let Some(key) =
+            key.filter(|_| output.success() && !output.truncated && lines.next().is_none())
+        {
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(key)
+                .map_err(|_| "Invalid SSH host key.")?;
+            const HEADER: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
+            if raw.len() == HEADER.len() + 32 && raw.starts_with(HEADER) {
+                let fingerprint =
+                    format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(&raw)));
+                return Ok((format!("ssh-ed25519 {key}"), fingerprint));
+            }
+        }
+        Err("Could not read one Ed25519 host key from the configured SSH address.".into())
+    }
 }
 
 pub(super) fn run(
@@ -224,74 +258,82 @@ pub(super) fn run(
     mutating: bool,
     heartbeat: &dyn Fn() -> Result<(), String>,
 ) -> Result<Output, String> {
-    fn config_path(path: &Path) -> Result<String, String> {
-        path.to_str()
-            .filter(|path| {
-                !path
-                    .bytes()
-                    .any(|b| matches!(b, b'"' | b'\\' | b'%' | b'$') || b.is_ascii_control())
-            })
-            .map(|path| format!("\"{path}\""))
-            .ok_or_else(|| "Unsupported SSH state path.".into())
+    #[cfg(windows)]
+    {
+        let _ = (host, key, known_hosts, argv, mutating, heartbeat);
+        return Err("SSH runs are not available on Windows yet.".into());
     }
-    // OpenSSH executes the remote command via the remote login shell. Quote
-    // each argument as a literal; no agent input is used to construct argv.
-    let remote = format!(
-        "LC_ALL=C {}",
-        shlex::try_join(argv.iter().map(String::as_str))
-            .map_err(|_| "Invalid runbook argument.")?
-    );
-    capture(
-        command("/usr/bin/ssh").args([
-            "-F",
-            "/dev/null",
-            "-n",
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "GlobalKnownHostsFile=/dev/null",
-            "-o",
-            &format!("UserKnownHostsFile={}", config_path(known_hosts)?),
-            "-o",
-            &format!("IdentityFile={}", config_path(key)?),
-            "-o",
-            &format!("HostKeyAlias={}", host.id),
-            "-o",
-            "HostKeyAlgorithms=ssh-ed25519",
-            "-o",
-            "UpdateHostKeys=no",
-            "-o",
-            "IdentityAgent=none",
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "ForwardAgent=no",
-            "-o",
-            "ClearAllForwardings=yes",
-            "-o",
-            "ConnectTimeout=5",
-            "-o",
-            "ServerAliveInterval=5",
-            "-o",
-            "ServerAliveCountMax=2",
-            "-l",
-            &host.user,
-            "-p",
-            &host.port.to_string(),
-            "--",
-            &host.address,
-            &remote,
-        ]),
-        if mutating {
-            OPERATION_TIMEOUT
-        } else {
-            CONNECT_TIMEOUT
-        },
-        heartbeat,
-    )
+    #[cfg(unix)]
+    {
+        fn config_path(path: &Path) -> Result<String, String> {
+            path.to_str()
+                .filter(|path| {
+                    !path
+                        .bytes()
+                        .any(|b| matches!(b, b'"' | b'\\' | b'%' | b'$') || b.is_ascii_control())
+                })
+                .map(|path| format!("\"{path}\""))
+                .ok_or_else(|| "Unsupported SSH state path.".into())
+        }
+        // OpenSSH executes the remote command via the remote login shell. Quote
+        // each argument as a literal; no agent input is used to construct argv.
+        let remote = format!(
+            "LC_ALL=C {}",
+            shlex::try_join(argv.iter().map(String::as_str))
+                .map_err(|_| "Invalid runbook argument.")?
+        );
+        capture(
+            command("/usr/bin/ssh").args([
+                "-F",
+                "/dev/null",
+                "-n",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "GlobalKnownHostsFile=/dev/null",
+                "-o",
+                &format!("UserKnownHostsFile={}", config_path(known_hosts)?),
+                "-o",
+                &format!("IdentityFile={}", config_path(key)?),
+                "-o",
+                &format!("HostKeyAlias={}", host.id),
+                "-o",
+                "HostKeyAlgorithms=ssh-ed25519",
+                "-o",
+                "UpdateHostKeys=no",
+                "-o",
+                "IdentityAgent=none",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "ForwardAgent=no",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "-o",
+                "ServerAliveInterval=5",
+                "-o",
+                "ServerAliveCountMax=2",
+                "-l",
+                &host.user,
+                "-p",
+                &host.port.to_string(),
+                "--",
+                &host.address,
+                &remote,
+            ]),
+            if mutating {
+                OPERATION_TIMEOUT
+            } else {
+                CONNECT_TIMEOUT
+            },
+            heartbeat,
+        )
+    }
 }
 
 pub(super) fn redact(output: &str) -> String {

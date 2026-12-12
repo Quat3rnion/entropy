@@ -3,22 +3,34 @@
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+#[cfg(unix)]
 use rustix::fs::{self as at, AtFlags, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+#[cfg(unix)]
+use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
+#[cfg(unix)]
 use uuid::Uuid;
 
+#[cfg(unix)]
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
+#[cfg(unix)]
 const TREE_LIMIT: u64 = 64 * 1024 * 1024;
+#[cfg(unix)]
 const DIFF_LIMIT: usize = 192 * 1024;
 const KEEP_DAYS: i64 = 7;
 const KEEP_COUNT: u32 = 200;
@@ -26,6 +38,13 @@ const KEEP_COUNT: u32 = 200;
 type Result<T> = std::result::Result<T, String>;
 fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
+}
+
+/// W6 gives Windows checkpoints their own fd strategy; until then every
+/// capture, preview, restore, and redo refuses with this clear message.
+#[cfg(windows)]
+fn windows_unavailable<T>() -> Result<T> {
+    Err("Workspace checkpoints are not available on Windows yet.".into())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -55,6 +74,7 @@ pub struct Checkpoint {
     pub terminal_state_id: Option<String>,
     #[serde(skip)]
     pub(crate) root: PathBuf,
+    #[cfg(unix)]
     #[serde(skip)]
     after: Option<String>,
 }
@@ -119,11 +139,13 @@ impl Plan {
     }
 }
 
+#[cfg(unix)]
 struct Capture {
     tree: String,
     skipped: BTreeSet<String>,
 }
 
+#[cfg(unix)]
 impl Capture {
     fn skipped(&self, path: &str) -> bool {
         self.skipped.contains(path)
@@ -133,6 +155,7 @@ impl Capture {
     }
 }
 
+#[cfg(unix)]
 struct Pending {
     id: String,
     before: Capture,
@@ -161,11 +184,7 @@ const COLUMNS: &str =
 impl Checkpoints {
     pub fn open(state: &Path) -> Result<Self> {
         let dir = state.join("snapshots");
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(error)?;
+        crate::owner_only::create_dir(&dir, true).map_err(error)?;
         let dir = dir.canonicalize().map_err(error)?;
         let conn = Connection::open(dir.join("checkpoints.db")).map_err(error)?;
         conn.execute_batch(
@@ -207,6 +226,19 @@ impl Checkpoints {
         self.lease(format!("workspace:{}", root.display()))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn capture_tool<T>(
+        &self,
+        _scope: RunScope<'_>,
+        _root: &Path,
+        _step: usize,
+        _tool: &str,
+        _run: impl FnOnce() -> T,
+    ) -> Result<T> {
+        windows_unavailable()
+    }
+
+    #[cfg(unix)]
     pub(crate) fn capture_tool<T>(
         &self,
         scope: RunScope<'_>,
@@ -323,6 +355,7 @@ impl Checkpoints {
             tool: row.get(8)?,
             changed,
             root: PathBuf::from(row.get::<_, String>(10)?),
+            #[cfg(unix)]
             after: row.get(11)?,
             terminal_state_id: row.get(12)?,
         })
@@ -364,6 +397,7 @@ impl Checkpoints {
             .map_err(error)
     }
 
+    #[cfg(unix)]
     fn plan(&self, rows: &[Checkpoint]) -> Result<Plan> {
         let Some(first) = rows.last() else {
             return Ok(Plan::default());
@@ -424,10 +458,26 @@ impl Checkpoints {
             params![selected.attempt_id, selected.id])
     }
 
+    #[cfg(windows)]
+    pub(crate) fn card_preview(&self, _selected: &Checkpoint) -> Result<Preview> {
+        windows_unavailable()
+    }
+
+    #[cfg(unix)]
     pub(crate) fn card_preview(&self, selected: &Checkpoint) -> Result<Preview> {
         self.preview(Some(selected), self.card_rows(selected)?)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn preview(
+        &self,
+        _checkpoint: Option<&Checkpoint>,
+        _rows: Vec<Checkpoint>,
+    ) -> Result<Preview> {
+        windows_unavailable()
+    }
+
+    #[cfg(unix)]
     pub(crate) fn preview(
         &self,
         checkpoint: Option<&Checkpoint>,
@@ -458,6 +508,16 @@ impl Checkpoints {
         })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn restore(
+        &self,
+        _rows: Vec<Checkpoint>,
+        _force: bool,
+    ) -> Result<(RestoreReport, Plan)> {
+        windows_unavailable()
+    }
+
+    #[cfg(unix)]
     pub(crate) fn restore(
         &self,
         rows: Vec<Checkpoint>,
@@ -491,6 +551,12 @@ impl Checkpoints {
         Ok((report, reverse))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn redo(&self, _plan: &Plan, _force: bool) -> Result<RestoreReport> {
+        windows_unavailable()
+    }
+
+    #[cfg(unix)]
     pub(crate) fn redo(&self, plan: &Plan, force: bool) -> Result<RestoreReport> {
         let mut report = RestoreReport::default();
         if !plan.changes.is_empty() {
@@ -506,6 +572,7 @@ impl Checkpoints {
         Ok(report)
     }
 
+    #[cfg(unix)]
     fn apply(&self, plan: &Plan, force: bool, dry: bool) -> Result<(RestoreReport, Plan)> {
         let mut report = RestoreReport::default();
         let mut redo = Plan {
@@ -727,6 +794,7 @@ impl Repo {
         Ok(out.stdout)
     }
 
+    #[cfg(unix)]
     fn init(&self) -> Result<()> {
         if !self.dir.join("HEAD").exists() {
             // Explicit work-tree and no template: init only touches the state dir.
@@ -745,6 +813,7 @@ impl Repo {
         .map_err(error)
     }
 
+    #[cfg(unix)]
     fn verify_root(&self) -> Result<()> {
         if fs::canonicalize(&self.root).map_err(error)? != self.root {
             return Err("The checkpoint workspace moved.".into());
@@ -752,6 +821,7 @@ impl Repo {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn capture(&self) -> Result<Capture> {
         let index = self.dir.join("index");
         match fs::remove_file(&index) {
@@ -822,6 +892,7 @@ impl Repo {
         Ok(Capture { tree, skipped })
     }
 
+    #[cfg(unix)]
     fn pin(&self, id: &str, point: &str, tree: &str) -> Result<()> {
         self.run(
             [
@@ -846,6 +917,7 @@ impl Repo {
         .map(|_| ())
     }
 
+    #[cfg(unix)]
     fn tree(&self, oid: &str) -> Result<BTreeMap<String, Blob>> {
         let out = self.run(["ls-tree", "-r", "-z", oid], None)?;
         let mut rows = BTreeMap::new();
@@ -863,6 +935,7 @@ impl Repo {
         Ok(rows)
     }
 
+    #[cfg(unix)]
     fn changes(&self, before: &Capture, after: &Capture) -> Result<Vec<String>> {
         if before.tree == after.tree {
             return Ok(Vec::new());
@@ -879,6 +952,7 @@ impl Repo {
             .collect())
     }
 
+    #[cfg(unix)]
     fn diff(&self, current: &str, target: &str) -> Result<(String, bool)> {
         let mut child = self
             .git()
@@ -916,6 +990,7 @@ impl Repo {
         Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
     }
 
+    #[cfg(unix)]
     fn check_redo_objects(&self, plan: &Plan) -> Result<()> {
         let wants = plan
             .changes
@@ -942,6 +1017,7 @@ impl Repo {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn current(&self, root: &OwnedFd, path: &str) -> Result<Option<Blob>> {
         let (parent, name) = match parent_at(root, path, false) {
             Ok(value) => value,
@@ -1000,6 +1076,7 @@ impl Repo {
         }))
     }
 
+    #[cfg(unix)]
     fn write(&self, root: &OwnedFd, path: &str, blob: Option<&Blob>) -> Result<()> {
         let (parent, name) = parent_at(root, path, blob.is_some()).map_err(error)?;
         let Some(blob) = blob else {
@@ -1032,11 +1109,13 @@ impl Repo {
     }
 }
 
+#[cfg(unix)]
 const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+#[cfg(unix)]
 fn parent_at<'a>(
     root: &OwnedFd,
     path: &'a str,

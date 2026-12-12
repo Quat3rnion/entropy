@@ -217,3 +217,31 @@ jobs:
       - name: Show disk use after tests
         if: always()
         run: df -h /
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        # The default target on this runner is x86_64-pc-windows-msvc.
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build the Windows server and desktop app
+        run: |
+          cargo build --locked -p entropy-server
+          cargo build --locked -p entropy-desktop --features native
+      - name: Test the Windows owner-only helper
+        run: cargo test --locked -p harness --test windows_owner_only
+      - name: Test the Windows worker execution path
+        run: cargo test --locked -p harness --test windows_exec

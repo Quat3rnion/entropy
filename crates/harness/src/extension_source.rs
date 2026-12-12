@@ -168,14 +168,39 @@ pub(crate) fn fetch_skill_md(
     }
 }
 
+/// Open the final component without following a symlink or Windows reparse point.
+pub(crate) fn open_skill_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let file = options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::other(
+                "Cannot read a skill through a reparse point.",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    options.open(path)
+}
+
 /// Read one SKILL.md from a checkout root: a regular file, no symlink
 /// following, capped at the reviewed size limit.
 fn read_skill_md(root: &Path) -> Result<String, String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(root.join("SKILL.md"))
+    let file = open_skill_file(&root.join("SKILL.md"))
         .map_err(|_| "The repository has no readable SKILL.md at its root.".to_string())?;
     if !file
         .metadata()
