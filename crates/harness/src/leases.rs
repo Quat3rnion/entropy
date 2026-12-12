@@ -200,17 +200,44 @@ impl LeaseRegistry {
     }
 
     fn process_alive(pid: u32) -> bool {
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::{
+                Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE},
+                System::Threading::{
+                    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                },
+            };
+            // PID 0 is never a process here; treat it as alive, as the Unix
+            // probe does for the same conservative handoff rule.
+            if pid == 0 {
+                return true;
+            }
+            // Only a missing PID or confirmed exit permits handoff. A
+            // reused PID or insufficient access must retain the lease.
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+            }
+            let mut code = 0u32;
+            let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+            unsafe { CloseHandle(handle) };
+            ok == 0 || code == STILL_ACTIVE as u32
         }
-        const ESRCH: i32 = 3; // Linux: no such process.
-        let Ok(pid @ 1..) = i32::try_from(pid) else {
-            return true;
-        };
-        // SAFETY: A positive PID selects one process, and signal zero only
-        // probes it. A permission error or reused PID must block handoff.
-        (unsafe { kill(pid, 0) }) == 0
-            || std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+        #[cfg(not(windows))]
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const ESRCH: i32 = 3; // Linux: no such process.
+            let Ok(pid @ 1..) = i32::try_from(pid) else {
+                return true;
+            };
+            // SAFETY: A positive PID selects one process, and signal zero only
+            // probes it. A permission error or reused PID must block handoff.
+            (unsafe { kill(pid, 0) }) == 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+        }
     }
 
     /// Revoke the current token and retain its fence, including across reopen
