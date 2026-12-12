@@ -837,7 +837,31 @@ async fn agent_change_approval_directs_the_operator_to_the_exact_preview() {
     app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
         .await;
     assert_eq!(app.asks.len(), 1);
-    assert!(app.notice.contains("Review the exact agent change"));
+    assert!(app.notice.contains("Review the exact change"));
+}
+
+#[tokio::test]
+async fn extension_change_approval_routes_to_control_center_without_allow_once() {
+    let mut app = fixture(display(&[]));
+    app.page = Page::Inbox;
+    app.asks.push(Ask::Approval {
+        id: "approval".into(),
+        name: "skill_add".into(),
+        arguments: json!({"skill":"deploy","markdown":"# Deploy"}),
+        resources: vec![],
+        remember_project: false,
+    });
+    let screen = text(&draw(&app, 60, 24));
+    assert!(screen.contains("Review in Control Center > Permissions."));
+    assert!(!screen.contains("Approve once"));
+    app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+        .await;
+    assert_eq!(app.asks.len(), 1);
+    assert!(app.notice.contains("Review the exact change"));
+    app.key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+        .await;
+    assert_eq!(app.asks.len(), 1);
+    assert!(app.notice.contains("Review the exact change"));
 }
 
 #[tokio::test]

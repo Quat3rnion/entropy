@@ -707,10 +707,9 @@ impl App {
         }
         let result = match (self.asks.get(self.ask), action) {
             (Some(Ask::Approval { name, .. }), 'a' | 'A')
-                if matches!(name.as_str(), "agent_edit" | "agent_delete") =>
+                if harness::tool_permissions::requires_approval_preview(name) =>
             {
-                self.notice =
-                    "Review the exact agent change in Control Center > Permissions.".into();
+                self.notice = "Review the exact change in Control Center > Permissions.".into();
                 return;
             }
             (Some(Ask::Approval { id, .. }), 'a' | 'd') => {

@@ -251,7 +251,22 @@ impl Controller {
         capacity: usize,
         platform: crate::platform::PlatformCapabilities,
     ) -> Result<Self, String> {
-        Self::open_inner(dir, capacity, false, platform, event_recording())
+        Self::open_inner(dir, capacity, false, platform, event_recording(), false)
+    }
+
+    /// Open for inspection or offline runs without the startup side effects:
+    /// no recovery sweep that can mark live sessions unknown or append restart
+    /// messages, and no network pricing refresh. Read-only CLI commands and
+    /// `bugfix --offline` use this so a fresh instance never mutates live state.
+    pub fn open_quiet(dir: &Path, capacity: usize) -> Result<Self, String> {
+        Self::open_inner(
+            dir,
+            capacity,
+            false,
+            Default::default(),
+            event_recording(),
+            true,
+        )
     }
 
     /// Integration-test fixture: preserve custom local catalogs but never
@@ -259,7 +274,7 @@ impl Controller {
     #[doc(hidden)]
     pub fn open_fixture(dir: &Path, capacity: usize) -> Result<Self, String> {
         Self::seed_fixture_catalog(dir)?;
-        Self::open_inner(dir, capacity, true, Default::default(), false)
+        Self::open_inner(dir, capacity, true, Default::default(), false, false)
     }
 
     /// Exercise the release transport against a local test server only.
@@ -280,7 +295,7 @@ impl Controller {
     #[doc(hidden)]
     pub fn open_event_memory_fixture(dir: &Path, capacity: usize) -> Result<Self, String> {
         Self::seed_fixture_catalog(dir)?;
-        Self::open_inner(dir, capacity, true, Default::default(), true)
+        Self::open_inner(dir, capacity, true, Default::default(), true, false)
     }
 
     #[cfg(feature = "test-platform")]
@@ -291,7 +306,7 @@ impl Controller {
         platform: crate::platform::Platform,
     ) -> Result<Self, String> {
         Self::seed_fixture_catalog(dir)?;
-        Self::open_inner(dir, capacity, true, platform.into(), false)
+        Self::open_inner(dir, capacity, true, platform.into(), false, false)
     }
 
     /// Seed a local catalog before spawning a controller process in a test.
@@ -319,6 +334,7 @@ impl Controller {
         fixture: bool,
         platform: crate::platform::PlatformCapabilities,
         event_recording: bool,
+        quiet: bool,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let phone = platform.app_private();
@@ -506,16 +522,18 @@ impl Controller {
             .sessions
             .bind_child_cards(controller.board.clone(), controller.usage.clone());
         controller.board.bind_child_sessions(&controller.sessions);
-        crate::card_run_lifecycle::reconcile(&controller)?;
-        controller.reconcile_orphan_sessions();
-        crate::goals::recover(&controller.schedules)?;
-        crate::best_of::recover(&controller)?;
-        if phone {
-            controller.phone_runs.activity(Some(true));
-        } else {
-            crate::hosts::recover(&controller)?;
+        if !quiet {
+            crate::card_run_lifecycle::reconcile(&controller)?;
+            controller.reconcile_orphan_sessions();
+            crate::goals::recover(&controller.schedules)?;
+            crate::best_of::recover(&controller)?;
+            if phone {
+                controller.phone_runs.activity(Some(true));
+            } else {
+                crate::hosts::recover(&controller)?;
+            }
+            controller.pricing.refresh_if_stale();
         }
-        controller.pricing.refresh_if_stale();
         Ok(controller)
     }
 

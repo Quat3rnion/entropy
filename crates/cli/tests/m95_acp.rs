@@ -268,6 +268,99 @@ fn acp_displays_legacy_tool_text_without_changing_structured_input() {
     }
 }
 
+#[test]
+fn acp_exact_preview_approval_offers_only_deny_and_points_to_control_center() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_entropy-cli"));
+    command
+        .env("ENTROPY_URL", format!("http://{}", server.server_addr()))
+        .env("ENTROPY_ACP_PROJECT", "p")
+        .env_remove("ENTROPY_TOKEN")
+        .env_remove("ENTROPY_ACP_PROFILE")
+        .env_remove("ENTROPY_ACP_PROVIDER");
+    let args = json!({"skill":"deploy","markdown":"# Deploy"});
+    let fixture = std::thread::spawn(move || {
+        let session = json!({"id":"s","project":"p","agent":"client","goal":"test","profile_id":"general","status":"completed"});
+        let mut stream = String::new();
+        for (event, data) in [
+            ("session_started", json!({"session_id":"s"})),
+            (
+                "tool_call",
+                json!({"id":"skill-1","name":"skill_create","arguments":args}),
+            ),
+            (
+                "approval",
+                json!({"id":"skill-1","request_id":"req-skill","name":"skill_create","arguments":args,"resources":[]}),
+            ),
+            ("done", json!({"text":"","session_id":"s"})),
+        ] {
+            stream.push_str(&format!("event: {event}\ndata: {data}\n\n"));
+        }
+        for path in [
+            "/api/projects",
+            "/api/sessions",
+            "/api/chat/stream",
+            "/api/permissions/approvals/req-skill/deny",
+            "/api/sessions/s",
+        ] {
+            let req = server.recv_timeout(WAIT).unwrap().unwrap();
+            assert_eq!(req.url(), path);
+            let (content_type, body) = match path {
+                "/api/projects" => (
+                    "application/json",
+                    json!([{"id":"p","name":"test"}]).to_string(),
+                ),
+                "/api/chat/stream" => ("text/event-stream", std::mem::take(&mut stream)),
+                "/api/permissions/approvals/req-skill/deny" => ("application/json", "{}".into()),
+                _ => ("application/json", session.to_string()),
+            };
+            req.respond(
+                Response::from_string(body).with_header(
+                    tiny_http::Header::from_bytes("Content-Type", content_type).unwrap(),
+                ),
+            )
+            .unwrap();
+        }
+    });
+    let cwd = std::env::current_dir().unwrap();
+    let (mut peer, id) = Peer::connect(&mut command, &cwd, json!({}));
+    peer.prompt(3, &id, "add a skill");
+    let mut chunks = String::new();
+    let mut saw_permission = false;
+    loop {
+        let message = peer.recv();
+        if message.get("method").is_none() && message.get("id").is_some() {
+            assert_eq!(message["result"]["stopReason"], "end_turn", "{message}");
+            break;
+        }
+        match message["method"].as_str() {
+            Some("session/request_permission") => {
+                saw_permission = true;
+                let options = message["params"]["options"].as_array().unwrap().clone();
+                assert!(
+                    !options.iter().any(|option| option["kind"] == "allow_once"),
+                    "an exact-preview approval must not offer Allow once: {options:?}"
+                );
+                assert!(
+                    options.iter().any(|option| option["kind"] == "reject_once"),
+                    "deny must stay available: {options:?}"
+                );
+                peer.send(json!({"id":message["id"],"result":{"outcome":{"outcome":"selected","optionId":"deny"}}}));
+            }
+            Some("session/update") => {
+                let update = &message["params"]["update"];
+                if update["sessionUpdate"] == "agent_message_chunk" {
+                    chunks.push_str(update["content"]["text"].as_str().unwrap());
+                }
+            }
+            other => panic!("unexpected message {other:?}: {message}"),
+        }
+    }
+    fixture.join().unwrap();
+    assert!(saw_permission, "the controller asked for a decision");
+    assert!(chunks.contains("Control Center"), "{chunks}");
+}
+
 fn provider() -> (String, mpsc::Receiver<(Value, Request)>) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let url = format!("http://{}", server.server_addr());

@@ -373,8 +373,40 @@ impl Bridge {
                 ChatEvent::Approval(approval) => {
                     let call =
                         updates.start(&approval.id, &approval.name, approval.arguments.clone())?;
-                    let title =
-                        format!("Allow {}?", tool_title(&approval.name, &approval.arguments));
+                    // An exact-preview approval binds to a reviewed hash the
+                    // client cannot produce, so "Allow once" here is unusable.
+                    // Route it to the Control Center; keep Deny working.
+                    let exact_preview =
+                        harness::tool_permissions::requires_approval_preview(&approval.name);
+                    let title = if exact_preview {
+                        format!(
+                            "Review {} in Control Center?",
+                            tool_title(&approval.name, &approval.arguments)
+                        )
+                    } else {
+                        format!("Allow {}?", tool_title(&approval.name, &approval.arguments))
+                    };
+                    let mut options = vec![PermissionOption::new(
+                        "deny",
+                        "Deny",
+                        PermissionOptionKind::RejectOnce,
+                    )];
+                    if !exact_preview {
+                        options.insert(
+                            0,
+                            PermissionOption::new(
+                                "allow",
+                                "Allow once",
+                                PermissionOptionKind::AllowOnce,
+                            ),
+                        );
+                    }
+                    if exact_preview {
+                        updates.chunk(
+                            "This change needs its exact preview: review it in Control Center > Permissions.\n".to_string(),
+                            false,
+                        )?;
+                    }
                     let permission = cx.send_request(RequestPermissionRequest::new(
                         id.clone(),
                         ToolCallUpdate::new(
@@ -383,14 +415,7 @@ impl Bridge {
                                 .title(title)
                                 .content(vec![tool_content(&approval.arguments.to_string())]),
                         ),
-                        vec![
-                            PermissionOption::new(
-                                "allow",
-                                "Allow once",
-                                PermissionOptionKind::AllowOnce,
-                            ),
-                            PermissionOption::new("deny", "Deny", PermissionOptionKind::RejectOnce),
-                        ],
+                        options,
                     ));
                     tokio::select! {
                         biased;

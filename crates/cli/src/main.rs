@@ -484,7 +484,7 @@ fn main() {
         }
         Cmd::Version => println!("entropy {}", env!("CARGO_PKG_VERSION")),
         Cmd::Agents { dir } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             let agents = controller.agents.list().unwrap_or_default();
             let global = controller.agents.global().ok();
             println!(
@@ -493,7 +493,7 @@ fn main() {
             );
         }
         Cmd::Sessions { dir, project } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             let sessions = controller
                 .sessions
                 .list(project.as_deref())
@@ -527,7 +527,7 @@ fn main() {
             export,
             format,
         } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             if let Some(id) = export {
                 let result = match format.as_deref().unwrap_or("jsonl") {
                     "markdown" => controller.traces.export_markdown(&id),
@@ -553,7 +553,7 @@ fn main() {
             session,
             agent,
         } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             let summary = if let Some(id) = session {
                 controller.usage.summary_for_session(&id)
             } else if let Some(id) = agent {
@@ -590,7 +590,7 @@ fn main() {
             }
         }
         Cmd::Providers => {
-            let controller = open(
+            let controller = open_readonly(
                 &PathBuf::from(
                     std::env::var("ENTROPY_STATE_DIR")
                         .unwrap_or_else(|_| "/var/lib/entropy".to_string()),
@@ -641,7 +641,7 @@ fn main() {
             }
         }
         Cmd::Extensions { dir, scope } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             match controller.extensions.list(scope.as_deref(), None) {
                 Ok(records) => println!("{}", serde_json::to_string(&records).unwrap_or_default()),
                 Err(err) => {
@@ -670,7 +670,7 @@ fn main() {
             println!("{}", serde_json::to_string(&roots).unwrap_or_default());
         }
         Cmd::FsProject { dir, project, path } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             match controller.board.project(&project) {
                 Ok(p) => match p.directory {
                     Some(root) => match controller
@@ -697,7 +697,7 @@ fn main() {
             }
         }
         Cmd::FsBrowse { dir, path } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             match controller.explorer.browse(&path) {
                 Ok(entries) => println!("{}", serde_json::to_string(&entries).unwrap_or_default()),
                 Err(err) => {
@@ -707,7 +707,7 @@ fn main() {
             }
         }
         Cmd::FsRead { dir, project, path } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             match controller.board.project(&project) {
                 Ok(p) => match p.directory {
                     Some(root) => match controller.explorer.read_project(
@@ -841,7 +841,7 @@ fn main() {
             }
         }
         Cmd::Notes { dir, project } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             println!(
                 "{}",
                 serde_json::to_string(&controller.knowledge.notes(&project).unwrap_or_default())
@@ -854,7 +854,11 @@ fn main() {
             plan,
             ready,
         } => {
-            let controller = open(&dir, 1);
+            if ready && plan.is_none() {
+                eprintln!("error: --ready requires --plan");
+                std::process::exit(1);
+            }
+            let controller = open_readonly(&dir, 1);
             let todos = if ready {
                 controller
                     .knowledge
@@ -871,7 +875,7 @@ fn main() {
             }
         }
         Cmd::Plans { dir, project } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             println!(
                 "{}",
                 serde_json::to_string(&controller.knowledge.plans(&project).unwrap_or_default())
@@ -914,7 +918,7 @@ fn main() {
             kind,
             owner,
         } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             match controller.knowledge.artifacts(&project, &kind, &owner) {
                 Ok(artifacts) => {
                     println!("{}", serde_json::to_string(&artifacts).unwrap_or_default())
@@ -930,7 +934,7 @@ fn main() {
             project,
             query,
         } => {
-            let controller = open(&dir, 1);
+            let controller = open_readonly(&dir, 1);
             match controller.knowledge.search(&project, &query) {
                 Ok(found) => println!("{found}"),
                 Err(err) => {
@@ -980,6 +984,24 @@ fn open(dir: &PathBuf, capacity: usize) -> harness::controller::Controller {
         .unwrap_or_else(|err| panic!("cannot open controller state {}: {err}", dir.display()))
 }
 
+/// Open for a read/list command: no restart recovery and no network pricing,
+/// so inspection never mutates live state.
+fn open_readonly(dir: &PathBuf, capacity: usize) -> harness::controller::Controller {
+    harness::controller::Controller::open_quiet(dir, capacity)
+        .unwrap_or_else(|err| panic!("cannot open controller state {}: {err}", dir.display()))
+}
+
+/// Open for a `bugfix` run. With `--offline` the controller must never contact
+/// the network, so pricing is opened without a refresh; both the initial open
+/// and the resume open use this so cold startup cannot refresh pricing.
+fn bugfix_open(dir: &PathBuf, offline: bool) -> Result<harness::controller::Controller, String> {
+    if offline {
+        harness::controller::Controller::open_quiet(dir, 1)
+    } else {
+        harness::controller::Controller::open(dir, 1)
+    }
+}
+
 fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let repo = DisposableRepo::new("m3-5-cli");
@@ -987,7 +1009,7 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
     repo.git_ok(&["add", "app.rs"]);
     repo.git_ok(&["commit", "-q", "-m", "reproducible bug baseline"]);
 
-    let controller = harness::controller::Controller::open(dir, 1)?;
+    let controller = bugfix_open(dir, offline)?;
     let project = controller
         .board
         .create_project("bugfix")
@@ -1004,7 +1026,7 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
     println!("DISCONNECT client; controller stops before dispatch");
     drop(controller);
 
-    let controller = harness::controller::Controller::open(dir, 1)?;
+    let controller = bugfix_open(dir, offline)?;
     let tick = controller.tick_external(&project.id)?;
     println!("RESUME reserved={:?}", tick.reserved);
 

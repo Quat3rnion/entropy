@@ -14,7 +14,11 @@ use uuid::Uuid;
 const APPROVAL_COLUMNS: &str =
     "id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources, once_only, proposal";
 
-pub(crate) fn requires_approval_preview(tool: &str) -> bool {
+/// True when a tool's approval binds to an exact reviewed preview: an
+/// approval without that preview's hash cannot approve it. CLI clients use
+/// this to route such asks to the Control Center instead of offering an
+/// unusable "Allow once".
+pub fn requires_approval_preview(tool: &str) -> bool {
     crate::agent_change_tool::is_tool(tool) || crate::extension_change_tool::is_tool(tool)
 }
 
