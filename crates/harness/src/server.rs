@@ -52,6 +52,7 @@ mod routes;
 mod runs;
 mod schedules;
 mod sessions;
+mod settings;
 mod skills_hub;
 mod system;
 pub(crate) mod tool_catalogue;
@@ -99,6 +100,9 @@ impl Api {
     pub fn new(controller: Arc<Controller>) -> Self {
         controller
             .dispatch_owner
+            .get_or_init(|| Arc::downgrade(&controller));
+        controller
+            .naming_owner
             .get_or_init(|| Arc::downgrade(&controller));
         let require_auth = std::env::var("ENTROPY_REQUIRE_AUTH")
             .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
@@ -2208,6 +2212,11 @@ fn apply_project_settings(
         payload
             .entry("auto_dispatch")
             .or_insert_with(|| json!(settings.auto_dispatch));
+        // Naming stays opt-out: a replacement keeps the saved choice unless
+        // the request explicitly changes it.
+        payload
+            .entry("session_naming_enabled")
+            .or_insert_with(|| json!(settings.session_naming_enabled));
         payload
             .entry("max_turns")
             .or_insert_with(|| json!(settings.max_turns));

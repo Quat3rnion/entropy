@@ -42,7 +42,7 @@
   import {runs as zenRuns, callStats, toolRuns} from '../lib/zen.js';
   import ToolGroup from './ToolGroup.svelte';
   import {api, post, enc} from '../lib/api.js';
-  import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
+  import {relTime, clock, shortId, usageStats, pct, num, sessionLabel, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
   import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
   import StalledMark from './StalledMark.svelte';
 
@@ -204,16 +204,17 @@
 </script>
 
 {#snippet srow(r)}
+  {@const label = sessionLabel(r.s)}
   <li class="rowitem" class:on={ui.session === r.s.id} class:sub-child={r.depth > 0} style={r.depth > 0 ? `--depth:${r.depth}` : undefined} data-session-row={r.s.id} data-depth={r.depth}>
     <button class="rowbtn" aria-pressed={ui.session === r.s.id} onclick={() => (ui.session = r.s.id)}>
-      <span class="grow"><span class="title truncate block">{#if r.pinned}<span class="pinmark" title="Pinned in this browser">Pinned</span>{' '}{/if}{#if r.subagent}<span class="badge plain" data-subagent-badge>subagent</span>{' '}{/if}{r.s.goal || '(no goal)'}</span>
+      <span class="grow"><span class="title truncate block">{#if r.pinned}<span class="pinmark" title="Pinned in this browser">Pinned</span>{' '}{/if}{#if r.subagent}<span class="badge plain" data-subagent-badge>subagent</span>{' '}{/if}{label}</span>
         <span class="sub truncate">{r.s.agent} | {r.s.project ? nameOf(r.s.project) : 'no project'} | {relTime(r.s.updated_at, ui.now)}{#if r.children} | {r.children} {r.children === 1 ? 'subagent' : 'subagents'}{/if}</span>
         {#if canReconcile(r.s)}<span class="sub warn-t" data-unknown-sub>Outcome unknown: open it to reconcile.</span>{/if}</span>
       <span class="badge" data-session={r.s.status} title={canReconcile(r.s) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{r.s.status}</span>
     </button>
     <span class="acts">
-      {#if !r.archived}<button class="btn small ghost pin" aria-pressed={r.pinned} aria-label="{r.pinned ? 'Unpin' : 'Pin'} session {r.s.goal || r.s.agent}" title="Saved in this browser only" onclick={() => togglePin(r.s.id)}>{r.pinned ? 'Unpin' : 'Pin'}</button>{/if}
-      <button class="btn small ghost" aria-label="{r.archived ? 'Restore' : 'Archive'} session {r.s.goal || r.s.agent}" title="Saved in this browser only" onclick={() => toggleArchive(r.s.id)}>{r.archived ? 'Restore' : 'Archive'}</button>
+      {#if !r.archived}<button class="btn small ghost pin" aria-pressed={r.pinned} aria-label="{r.pinned ? 'Unpin' : 'Pin'} session {label}" title="Saved in this browser only" onclick={() => togglePin(r.s.id)}>{r.pinned ? 'Unpin' : 'Pin'}</button>{/if}
+      <button class="btn small ghost" aria-label="{r.archived ? 'Restore' : 'Archive'} session {label}" title="Saved in this browser only" onclick={() => toggleArchive(r.s.id)}>{r.archived ? 'Restore' : 'Archive'}</button>
     </span>
   </li>
 {/snippet}
@@ -266,7 +267,7 @@
         {/if}
         <div class="toolbar">
           <div class="sess-search">
-            <label class="search"><span class="sr">Search sessions</span><input id="sess-q" type="search" bind:value={q} placeholder={searchable ? 'Search goals and transcripts' : 'Search goal, agent, id, status'} autocomplete="off" aria-describedby="sess-q-hint"></label>
+            <label class="search"><span class="sr">Search sessions</span><input id="sess-q" type="search" bind:value={q} placeholder={searchable ? 'Search titles, goals and transcripts' : 'Search title, goal, agent, id, status'} autocomplete="off" aria-describedby="sess-q-hint"></label>
             {#if q}<button type="button" class="btn small" onclick={clearSearch}>Clear search</button>{/if}
           </div>
           <div class="seg scroll" role="group" aria-label="Session filter">
@@ -282,7 +283,7 @@
               <button type="button" aria-pressed={ui.sessionsGrouped} onclick={() => (ui.sessionsGrouped = true)}>By project</button>
               <button type="button" aria-pressed={!ui.sessionsGrouped} onclick={() => (ui.sessionsGrouped = false)}>Flat</button></div></div>
           </div>{/if}
-          <p id="sess-q-hint" class="hint xs" class:warn-t={!!searchNote} style="flex-basis:100%" data-search-hint aria-live="polite">{#if searchPath}Showing the controller's matches in goals and transcripts of this project. Clear the search to see every session.{:else if searchNote}{searchNote}{:else if searchable}Typing searches goals and transcripts of this project on the controller.{:else}Choose scope "This project" to search transcripts too.{/if}</p>
+          <p id="sess-q-hint" class="hint xs" class:warn-t={!!searchNote} style="flex-basis:100%" data-search-hint aria-live="polite">{#if searchPath}Showing the controller's matches in goals and transcripts, including session titles. Clear the search to see every session.{:else if searchNote}{searchNote}{:else if searchable}Typing searches goals and transcripts of this project, including session titles.{:else}Choose scope "This project" to search transcripts too.{/if}</p>
           <p class="faint xs" style="flex-basis:100%">Pin and archive marks are saved in this browser only. The controller has no pin or archive endpoint, so the sessions themselves do not change.</p>
         </div>
         {#if listErr}<p class="note bad" role="alert" style="margin:var(--s-3)">{listErr}</p>{/if}
@@ -290,7 +291,7 @@
           <div class="body" data-search-error><div class="note bad" role="alert"><p>Search failed: {foundErr}</p><button type="button" class="btn small" onclick={() => runSearch(searchPath)}>Retry search</button></div></div>
         {:else if searchPath && !found}<div class="body"><p class="hint" role="status">Searching goals and transcripts...</p></div>
         {:else if searchPath && !found.length}
-          <div class="body"><div class="empty left" data-search-empty><StateArt name="search" /><h3>No sessions match</h3><p>No goal or transcript in this project contains "{q.trim()}". Change the text, or clear the search to see every session.</p></div></div>
+          <div class="body"><div class="empty left" data-search-empty><StateArt name="search" /><h3>No sessions match</h3><p>No title, goal or transcript in this project contains "{q.trim()}". Change the text, or clear the search to see every session.</p></div></div>
         {:else if searchPath && !rows.length}
           <div class="body"><div class="empty left" data-search-empty><StateArt name="search" /><h3>No sessions match this filter</h3><p>{found.length} {found.length === 1 ? 'session matches' : 'sessions match'} the search, but the {filter} filter hides {found.length === 1 ? 'it' : 'them'}. Choose All.</p></div></div>
         {:else}
@@ -332,12 +333,13 @@
             <header>
               <div class="usage-cue">
                 <UsageRing share={usage ? stats?.cacheShare : null} />
-                <div style="min-width:0"><h2 id="sd-h" tabindex="-1" class="truncate">{sel.goal || sel.agent}</h2>
+                <div style="min-width:0"><h2 id="sd-h" tabindex="-1" class="truncate">{sessionLabel(sel)}</h2>
                   <p class="sub">{sel.agent} | <code>{shortId(sel.id)}</code> | started {relTime(sel.created_at, ui.now)} | updated {relTime(sel.updated_at, ui.now)}</p></div>
               </div>
               <span class="badge" data-session={sel.status} data-detail-status title={canReconcile(sel) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{sel.status}</span>
             </header>
             <div class="body">
+              {#if sel.title && sel.goal && sel.goal !== sel.title}<p class="wrap-any"><b>Goal:</b> {sel.goal}</p>{/if}
               {#if parentOf}<div class="note info slim cluster" role="status" data-child-session>Subagent transcript: read-only. Guide the subagent here while it runs.
                 <button type="button" class="btn small" data-open-parent onclick={() => (ui.session = parentOf)}>Open the parent session</button>
                 <button type="button" class="btn small" data-open-parent-chat onclick={() => { ui.chatOpenSession = parentOf; if (sel.project !== ui.project) openProject(sel.project); ui.view = 'chat'; }}>Open the parent chat</button></div>{/if}

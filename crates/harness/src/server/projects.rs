@@ -383,6 +383,7 @@ impl Api {
                     "plan_mode": settings.plan_mode,
                     "auto_triage": settings.auto_triage,
                     "auto_dispatch": settings.auto_dispatch,
+                    "session_naming_enabled": settings.session_naming_enabled,
                     "max_turns": settings.max_turns,
                     "unlimited_run_budget": settings.unlimited_run_budget,
                     "max_minutes": settings.max_minutes,

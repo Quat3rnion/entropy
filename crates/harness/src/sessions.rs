@@ -81,6 +81,10 @@ pub struct Session {
     #[serde(default = "crate::profiles::general_id")]
     pub profile_id: String,
     pub goal: String,
+    /// Operator-visible name, set once by the naming model. Never overwrites
+    /// `goal`, and absent for sessions saved before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub status: SessionStatus,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -168,6 +172,7 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
         fn inject(&self, session_id: &str, kind: InjectionKind, text: &str) -> Result<Injection, SessionError>;
         fn update_queue(&self, session_id: &str, id: &str, text: Option<&str>, before: Option<Option<&str>>, cancel: bool) -> Result<(), SessionError>;
     ]
+    pub fn set_title(&self, id: &str, title: &str) -> Result<(), SessionError>;
     fn create_session(&self, agent: &str, project: &str, goal: &str, profile: &str, kind: NewSession<'_>) -> Result<(Session, Option<i64>), SessionError>;
     pub fn get(&self, id: &str) -> Result<Option<Session>, SessionError>;
     pub(crate) fn chat_draft(&self, id: &str, project: &str) -> Result<Option<String>, SessionError>;
@@ -854,6 +859,18 @@ impl SqliteSessionRegistry {
             conn.execute("ALTER TABLE sessions ADD COLUMN parent_id TEXT", [])
                 .map_err(|e| SessionError::Io(e.to_string()))?;
         }
+        if conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('sessions') WHERE name='title'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?
+            == 0
+        {
+            conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT", [])
+                .map_err(|e| SessionError::Io(e.to_string()))?;
+        }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS sessions_parent ON sessions (parent_id)",
             [],
@@ -883,6 +900,7 @@ impl SqliteSessionRegistry {
             project: row.get(2)?,
             profile_id: row.get(9)?,
             goal: row.get(3)?,
+            title: row.get(10)?,
             status: match status.as_str() {
                 "running" => SessionStatus::Running,
                 "waiting" => SessionStatus::Waiting,
@@ -1019,6 +1037,7 @@ impl SqliteSessionRegistry {
             project: project.to_string(),
             profile_id: profile.into(),
             goal: goal.to_string(),
+            title: None,
             status: SessionStatus::Running,
             created_at: now,
             updated_at: now,
@@ -1060,12 +1079,29 @@ impl SqliteSessionRegistry {
         Ok((session, index))
     }
 
+    /// Set the title only while it is still absent; never overwrite.
+    fn set_title(&self, id: &str, title: &str) -> Result<(), SessionError> {
+        let changed = self
+            .lock()?
+            .execute(
+                "UPDATE sessions SET title = ?1 WHERE id = ?2 AND title IS NULL",
+                params![title, id],
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        if changed == 0 {
+            return Err(SessionError::Io(
+                "Session not found or already titled.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn get(&self, id: &str) -> Result<Option<Session>, SessionError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
                 "SELECT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
-                        s.parent_id, c.card_id, s.profile_id
+                        s.parent_id, c.card_id, s.profile_id, s.title
                  FROM sessions s LEFT JOIN card_sessions c ON c.session_id = s.id WHERE s.id = ?1",
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
@@ -1123,7 +1159,7 @@ impl SqliteSessionRegistry {
         let mut stmt = conn
             .prepare(
                 "SELECT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
-                        s.parent_id, c.card_id, s.profile_id
+                        s.parent_id, c.card_id, s.profile_id, s.title
                  FROM sessions s LEFT JOIN card_sessions c ON c.session_id = s.id",
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
@@ -2036,10 +2072,10 @@ impl SqliteSessionRegistry {
         let mut stmt = conn
             .prepare(
                 "SELECT DISTINCT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
-                                 s.parent_id, c.card_id, s.profile_id
+                                 s.parent_id, c.card_id, s.profile_id, s.title
                  FROM sessions s LEFT JOIN transcript t ON t.session_id = s.id
                  LEFT JOIN card_sessions c ON c.session_id = s.id
-                 WHERE s.project = ?1 AND (s.goal LIKE ?2 OR t.text LIKE ?2)
+                 WHERE s.project = ?1 AND (s.title LIKE ?2 OR s.goal LIKE ?2 OR t.text LIKE ?2)
                  ORDER BY s.updated_at DESC",
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;

@@ -102,7 +102,9 @@
   const modelSel = $derived(modelOpts.find(o => o.value === ui.chatModel[ui.project])?.value ?? '');
   const disabledCount = $derived((providers ?? []).filter(p => !p.enabled).length);
   const ready = $derived(readinessView(ui.readiness));
-  const sessionChoices = $derived(sessionOptions(sessions));
+  // Only the labels follow the shared poll. Replacing the active session would also refresh draft and profile state.
+  const polledTitles = $derived(new Map((ui.sessions ?? []).filter(s => s.project === ui.project && s.title).map(s => [s.id, s.title])));
+  const sessionChoices = $derived(sessionOptions(sessions?.map(s => polledTitles.has(s.id) ? {...s, title: polledTitles.get(s.id)} : s)));
   const sel = $derived((sessions ?? []).find(s => s.id === sid));
   // M773: a sessionless chat that called a subagent is recorded from then on in the parent session the controller made (subagent_started's
   // parent_session). Later turns, Stop and the child links use it. On return,
@@ -110,6 +112,7 @@
   let recorded = $state('');
   const bound = $derived(sid ? '' : recorded);
   const eff = $derived(sid || bound);
+  const sessionName = $derived(polledTitles.get(eff) || (sid ? sel?.title || sel?.goal || sel?.agent || shortId(sid) : bound ? `recorded ${shortId(bound)}` : 'not recorded'));
   const reviewerSession = $derived(isReviewerSession(eff));
   let profiles = $state(null), profileError = $state(null), profileOpen = $state(false), profilePrompt = $state(null);
   let draftProfile = $state(''), sessionProfiles = $state({}), switchError = $state('');
@@ -634,8 +637,8 @@
     <header class="c-head">
       <h2 id="ch-h">Chat</h2>
       <span class="c-proj" data-context="project"><span class="truncate">{projectLabel(ui.project)}</span> <code class="faint">{shortId(ui.project)}</code></span>
-      <ChatPop label="Session" bind:open={sessOpen} side="down" align="end" btnLabel="Session: {sid ? (sel?.goal || shortId(sid)) : bound ? `recorded ${shortId(bound)}` : 'not recorded'}. Change" title={eff ? `Recorded in session ${eff}` : 'Messages are kept only in this browser tab'} data-session-pop>
-        {#snippet button()}<span class="cpop-k" data-sess-key>Session</span><span class="truncate cpop-v" data-session-label data-bound={bound || undefined}>{sid ? (sel?.goal || shortId(sid)) : bound ? `recorded ${shortId(bound)}` : 'not recorded'}</span>{/snippet}
+      <ChatPop label="Session" bind:open={sessOpen} side="down" align="end" btnLabel="Session: {sessionName}. Change" title={eff ? `Recorded in session ${eff}` : 'Messages are kept only in this browser tab'} data-session-pop>
+        {#snippet button()}<span class="cpop-k" data-sess-key>Session</span><span class="truncate cpop-v" data-session-label data-bound={bound || undefined}>{sessionName}</span>{/snippet}
         <!-- The actions come first: the session list opens under the search field and must not cover them. -->
         <div class="cluster"><button type="button" class="btn small" disabled={newChatDisabled} onclick={newChat}>New chat</button>
           <button type="button" class="btn small" disabled={starting} onclick={async () => { await startSession(); sessOpen = false; }}>Start recorded session</button>

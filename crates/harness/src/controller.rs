@@ -187,6 +187,11 @@ pub struct Controller {
     /// provider slot) is never started a second time.
     pub(crate) schedule_firings: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub lsp: Arc<LspSettings>,
+    /// Controller naming-model setting and background title runner state.
+    pub session_naming: Arc<crate::session_naming::Store>,
+    // Set by the served API so background naming can reach the controller;
+    // standalone callers never name sessions.
+    pub(crate) naming_owner: std::sync::OnceLock<std::sync::Weak<Self>>,
     pub registry: Arc<RegistryIndex>,
     pub forge: Arc<ForgeStore>,
     pub(crate) forge_credentials: crate::forge_credentials::ForgeCredentials,
@@ -489,6 +494,11 @@ impl Controller {
             schedule_firings: Default::default(),
             plugins: Arc::new(plugin_store),
             lsp: Arc::new(LspSettings::open(&dir.join("lsp.db")).map_err(|e| e.to_string())?),
+            session_naming: Arc::new(
+                crate::session_naming::Store::open(&dir.join("session-naming.db"))
+                    .map_err(|e| e.to_string())?,
+            ),
+            naming_owner: std::sync::OnceLock::new(),
             registry: Arc::new(RegistryIndex::open(
                 &dir.join("registry.db"),
                 RegistryEndpoints::default(),
@@ -2694,6 +2704,31 @@ impl Controller {
         self.targets_for_route(project_id, key)
     }
 
+    /// Queue the background title naming for a first operator chat turn.
+    /// Every unmet condition skips silently: chat never waits on naming.
+    fn maybe_spawn_session_naming(&self, session_id: &str, excerpt: &str) {
+        if self.naming_owner.get().is_none() {
+            return;
+        }
+        let Ok(Some(session)) = self.sessions.get(session_id) else {
+            return;
+        };
+        if session.title.is_some()
+            || session.parent_id.is_some()
+            || session.card_id.is_some()
+            || session.is_auto_review()
+        {
+            return;
+        }
+        let Ok(settings) = self.board.project_settings(&session.project) else {
+            return;
+        };
+        if !settings.session_naming_enabled || self.session_naming.get().model.is_none() {
+            return;
+        }
+        crate::session_naming::spawn(self, session_id, excerpt);
+    }
+
     /// Provider for an agent's card run: routes keyed by the card, then the
     /// agent's name, then the project, then the first usable provider.
     pub(crate) fn agent_provider(
@@ -3314,6 +3349,7 @@ impl Controller {
         let mut transcript = session_id
             .and_then(|id| self.sessions.transcript(id).ok())
             .unwrap_or_default();
+        let first_user_turn = !transcript.iter().any(|entry| entry.role == "user");
         transcript.retain(|entry| !entry.reverted && entry.role != crate::harness_notice::ROLE);
         if let Some(id) = session_id {
             response.message_index = Some(
@@ -3333,6 +3369,11 @@ impl Controller {
                 self.sessions
                     .append(id, "system", &format!("custom command: {}", file.name))
                     .map_err(|err| err.to_string())?;
+            }
+            if first_user_turn && kind == UsageKind::Chat && editor.is_none() && !is_command {
+                if let Some(text) = native_input {
+                    self.maybe_spawn_session_naming(id, text);
+                }
             }
         }
 

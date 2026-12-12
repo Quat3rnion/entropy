@@ -237,7 +237,7 @@ impl SessionStorage for SurrealStorage {
             let session = Session {
                 id: kind.new_id(), parent_id: parent.map(|(id, ..)| id.into()),
                 card_id: card.map(str::to_owned), agent: agent.into(), project: project.into(),
-                profile_id: profile.into(), goal: goal.into(), status: SessionStatus::Running,
+                profile_id: profile.into(), goal: goal.into(), title: None, status: SessionStatus::Running,
                 created_at: now, updated_at: now,
             };
             let seq = tx.next(SESSION).map_err(SessionError::Io)?;
@@ -296,6 +296,25 @@ impl SessionStorage for SurrealStorage {
             )
             .map_err(SessionError::Io)?;
             Ok(true)
+        })
+    }
+
+    fn set_title(&self, id: &str, title: &str) -> Result<(), SessionError> {
+        self.db.transaction(|tx| {
+            let mut session: Session = tx
+                .get(SESSION, id)
+                .map_err(SessionError::Io)?
+                .ok_or_else(|| SessionError::NotFound(id.into()))?;
+            if session.title.is_some() {
+                return Ok(());
+            }
+            session.title = Some(title.to_string());
+            tx.exec(
+                "UPDATE ONLY type::record('entropy_session', $id) SET data=$data RETURN NONE",
+                json!({"id":id,"data":session}),
+            )
+            .map_err(SessionError::Io)?;
+            Ok(())
         })
     }
 
@@ -956,7 +975,8 @@ impl SessionStorage for SurrealStorage {
                 "LET $matches = (SELECT VALUE sid FROM entropy_transcript
                  WHERE project=$project AND string::matches(text,<regex>$pattern) GROUP BY sid);
              SELECT VALUE data FROM entropy_session WHERE data.project=$project
-                 AND (data.id IN $matches OR string::matches(data.goal,<regex>$pattern))
+                 AND (data.id IN $matches OR string::matches(data.goal,<regex>$pattern)
+                      OR string::matches(data.title ?? '',<regex>$pattern))
                  ORDER BY updated DESC, seq;",
                 json!({"project":project,"pattern":pattern}),
             )

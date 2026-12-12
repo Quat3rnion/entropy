@@ -23304,6 +23304,84 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/settings/session-naming": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET settings/session-naming */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                "2XX": {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": unknown;
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        /** PUT settings/session-naming */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                "2XX": {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": unknown;
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/skills": {
         parameters: {
             query?: never;
@@ -25354,6 +25432,8 @@ export interface components {
             max_minutes?: number | null;
             /** @description Model turns one card run may use. Defaults to 200. Chat has no turn limit. */
             max_turns?: number;
+            /** @description Whether new untitled operator chats are named by the configured naming model. Defaults to true, also for projects saved before this setting existed. */
+            session_naming_enabled?: boolean;
             /** @description Whether card runs ignore their turn, time and run cost limits. Defaults to false. */
             unlimited_run_budget?: boolean;
         } & {
@@ -25372,6 +25452,8 @@ export interface components {
             max_minutes?: number | null;
             /** @description Model turns one card run may use. Omit to keep the saved value. */
             max_turns?: number;
+            /** @description Set to false to opt this project out of automatic chat naming. Omit to keep the saved value. */
+            session_naming_enabled?: boolean;
             /** @description Whether card runs ignore their saved limits. Omit to keep the current mode. */
             unlimited_run_budget?: boolean;
         } & {
@@ -25390,6 +25472,8 @@ export interface components {
             max_minutes?: number | null;
             /** @description Model turns one card run may use. Omit to keep the current value. */
             max_turns?: number;
+            /** @description Set to false to opt this project out of automatic chat naming. Omit to keep the current value. */
+            session_naming_enabled?: boolean;
             /** @description Whether card runs ignore their saved limits. Omit to keep the current mode. */
             unlimited_run_budget?: boolean;
         } & {
@@ -25591,8 +25675,17 @@ export interface components {
             project: string;
             /** @enum {string} */
             status: "running" | "waiting" | "stopped" | "completed" | "failed" | "unknown";
+            /** @description Operator-visible name set once by the naming model. Absent until a title exists. */
+            title?: string | null;
             /** Format: date-time */
             updated_at: string;
+        };
+        SessionNamingSettings: {
+            /** @description The small model used to name new chats. Null disables automatic naming. */
+            model: null | {
+                model: string;
+                provider_id: string;
+            };
         };
         SpendingView: {
             spend: {

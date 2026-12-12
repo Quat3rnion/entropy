@@ -512,6 +512,10 @@ pub struct ProjectSettings {
     /// The background sweep starts every Ready card while capacity allows.
     /// On by default, also for projects saved before this setting existed.
     pub auto_dispatch: bool,
+    /// New untitled operator chats get a title from the configured naming
+    /// model. Opt-out: on by default, also for projects saved before this
+    /// setting existed.
+    pub session_naming_enabled: bool,
     /// Ignore the saved turn, time and cost limits for task card runs.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unlimited_run_budget: bool,
@@ -550,6 +554,7 @@ impl Default for ProjectSettings {
             plan_mode: false,
             auto_triage: true,
             auto_dispatch: true,
+            session_naming_enabled: true,
             unlimited_run_budget: false,
             max_turns: Self::DEFAULT_MAX_TURNS,
             max_minutes: None,

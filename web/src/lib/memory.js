@@ -39,7 +39,7 @@ export function scopeLabel(scope, ctx = {}, shortId = x => String(x).slice(0, 8)
   if (!scope || scope.type === 'global') return 'global';
   if (scope.type === 'project') { const p = (ctx.projects ?? []).find(x => x.id === scope.id); return `project ${p?.name || shortId(scope.id)}`; }
   if (scope.type === 'agent') return `agent ${scope.id}`;
-  const s = (ctx.sessions ?? []).find(x => x.id === scope.id); return `session ${s?.goal || s?.agent || shortId(scope.id)}`;
+  const s = (ctx.sessions ?? []).find(x => x.id === scope.id); return `session ${s?.title || s?.goal || s?.agent || shortId(scope.id)}`;
 }
 
 // ---- query strings ----
@@ -83,12 +83,12 @@ export function scopeOptions({projects = [], agents = [], sessions = []} = {}, s
   const out = [{value: 'global', label: 'global', sub: 'every project and agent'}];
   for (const p of projects) out.push({value: `project:${p.id}`, label: `project ${p.name || shortId(p.id)}`, sub: shortId(p.id)});
   const seen = new Set(); for (const a of agents) { if (seen.has(a.name)) continue; seen.add(a.name); out.push({value: `agent:${a.name}`, label: `agent ${a.name}`, sub: 'agent name'}); }
-  for (const s of sessions) out.push({value: `session:${s.id}`, label: `session ${s.goal || s.agent || shortId(s.id)}`, sub: `${s.agent ?? ''} | ${shortId(s.id)}`});
+  for (const s of sessions) out.push({value: `session:${s.id}`, label: `session ${s.title || s.goal || s.agent || shortId(s.id)}`, sub: `${s.agent ?? ''} | ${shortId(s.id)}`, ...(s.title ? {keywords: s.goal} : {})});
   return out;
 }
 // Where an entry was learned from: loaded sessions and cards of the open project. A source an entry already has is kept as it is.
 export function sourceOptions({sessions = [], cards = []} = {}, shortId = x => String(x).slice(0, 8)) {
-  return [...sessions.map(s => ({value: `session:${s.id}`, label: `session ${s.goal || s.agent || shortId(s.id)}`, sub: shortId(s.id)})),
+  return [...sessions.map(s => ({value: `session:${s.id}`, label: `session ${s.title || s.goal || s.agent || shortId(s.id)}`, sub: shortId(s.id), ...(s.title ? {keywords: s.goal} : {})})),
     ...cards.map(c => ({value: `card:${c.id}`, label: `card ${c.title}`, sub: shortId(c.id)}))];
 }
 

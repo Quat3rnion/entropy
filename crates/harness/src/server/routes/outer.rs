@@ -1140,6 +1140,17 @@ group! {
 }
 
 group! {
+    SessionNaming, |api, call, op| api.handle_session_naming(op, call),
+    // settings
+    GetSessionNaming {
+        ("GET", "/api/settings/session-naming", Viewer),
+    }
+    PutSessionNaming {
+        ("PUT", "/api/settings/session-naming", Admin),
+    }
+}
+
+group! {
     Compaction, |api, call, op| api.handle_compaction(op, call),
     // compaction
     PostCompaction {

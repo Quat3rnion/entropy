@@ -51,6 +51,16 @@ test('project list carries location fields from the controller and not from the 
 
 import {filterOptions, projectOptions, cardOptions, sessionOptions, runOptions, agentOptions, recipientOptions, planOptions, sessionRows} from '../src/lib/format.js';
 
+test('session search and choices match both the display title and the underlying goal', () => {
+  const sessions = [{id: 's', title: 'Review indexing', goal: 'Operator chat', agent: 'worker'}];
+  const choices = sessionOptions(sessions);
+  assert.equal(choices[0].label, 'Review indexing');
+  for (const q of ['indexing', 'Operator']) {
+    assert.equal(filterOptions(choices, q).length, 1);
+    assert.equal(sessionRows(sessions, {q}).length, 1);
+  }
+});
+
 test('option filters match every typed word against label, sub, id and keywords', () => {
   const o = cardOptions([{id: 'card-aaaa1111', title: 'Fix parser', status: 'ready'}, {id: 'card-bbbb2222', title: 'Docs', status: 'done'}]);
   assert.deepEqual(filterOptions(o, 'parser').map(x => x.value), ['card-aaaa1111']);

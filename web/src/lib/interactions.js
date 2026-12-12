@@ -203,7 +203,7 @@ export function inboxRows(rows, {cards = [], sessions = []} = {}) {
     .map(r => {
       const c = r.card_id ? (cards.find(x => x.id === r.card_id) ?? null) : null, s = r.session_id ? (sessions.find(x => x.id === r.session_id) ?? null) : null;
       return {id: r.id, kind: r.kind, title: titleOf(r), agent: r.agent, at: r.created_at,
-        card: r.card_id ? {id: r.card_id, title: str(c?.title)} : null, session: r.session_id ? {id: r.session_id, label: str(s?.goal || s?.agent)} : null,
+        card: r.card_id ? {id: r.card_id, title: str(c?.title)} : null, session: r.session_id ? {id: r.session_id, label: str(s?.title || s?.goal || s?.agent)} : null,
         target: r.card_id ? 'card' : r.session_id ? 'session' : 'chat'};
     });
 }

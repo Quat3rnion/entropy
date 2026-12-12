@@ -24,6 +24,7 @@ names.push('m740');
 names.push('m799');
 names.push('m798');
 names.push('chat-restore');
+names.push('session-naming');
 names.push('agent-change');
 names.push('agent-policy');
 names.push('extension-approval');

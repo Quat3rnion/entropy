@@ -142,6 +142,7 @@ pub mod scheduler;
 pub mod secret_store;
 pub mod sections;
 pub mod server;
+pub mod session_naming;
 pub mod sessions;
 pub mod skills;
 mod skills_hub;

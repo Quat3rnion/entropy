@@ -269,7 +269,7 @@ export const liveSession = s => s?.status === 'running' || s?.status === 'waitin
 export function sessionMatches(s, q) {
   const needle = String(q ?? '').trim().toLowerCase();
   if (!needle) return true;
-  return `${s.goal ?? ''} ${s.agent ?? ''} ${s.id ?? ''} ${s.status ?? ''} ${s.project ?? ''}`.toLowerCase().includes(needle);
+  return `${s.title ?? ''} ${s.goal ?? ''} ${s.agent ?? ''} ${s.id ?? ''} ${s.status ?? ''} ${s.project ?? ''}`.toLowerCase().includes(needle);
 }
 
 // filter: all | live | pinned | archived. Pins and archive marks are browser preferences.
@@ -320,7 +320,7 @@ export function activeJobs({cards = [], sessions = [], runs = []} = {}) {
   }
   // An open run whose card is not loaded (no project open, or a card of another project) is not listed: this page cannot tell whether
   // its card still runs, and the chip could open only a card outside the open project (SH-1, SH-2).
-  for (const s of sessions.filter(liveSession)) jobs.push({key: 'ses-' + s.id, kind: 'session', id: s.id, label: s.goal || s.agent, sub: `${s.agent} ${s.status}`, heartbeat: null, orphan: false, live: true});
+  for (const s of sessions.filter(liveSession)) jobs.push({key: 'ses-' + s.id, kind: 'session', id: s.id, label: sessionLabel(s), sub: `${s.agent} ${s.status}`, heartbeat: null, orphan: false, live: true});
   return jobs;
 }
 
@@ -414,7 +414,8 @@ export function filterOptions(options, query) {
 
 export const projectOptions = rows => (rows ?? []).map(p => ({value: p.id, label: p.name || shortId(p.id), sub: `${shortId(p.id)}${p.directory ? ' | ' + shortPath(p.directory, 34) : ' | no directory'}`, keywords: `${p.directory ?? ''} ${p.git_url ?? ''}`}));
 export const cardOptions = cards => (cards ?? []).map(c => ({value: c.id, label: c.title, sub: `${shortId(c.id)} | ${c.status}`, keywords: c.status}));
-export const sessionOptions = list => (list ?? []).map(s => ({value: s.id, label: s.goal || s.agent || shortId(s.id), sub: `${s.agent} | ${s.status} | ${shortId(s.id)}`, keywords: `${s.agent} ${s.status}`}));
+export const sessionLabel = s => s.title || s.goal || s.agent || shortId(s.id);
+export const sessionOptions = list => (list ?? []).map(s => ({value: s.id, label: sessionLabel(s), sub: `${s.agent} | ${s.status} | ${shortId(s.id)}`, keywords: `${s.goal ?? ''} ${s.agent} ${s.status}`}));
 export function runOptions(runs, cards = []) {
   const title = id => cards.find(c => c.id === id)?.title;
   return (runs ?? []).map(r => ({value: r.id, label: title(r.card_id) ?? `card ${shortId(r.card_id)}`, sub: `worker ${r.worker} | ${r.terminal ? r.state + ', ' + r.terminal : r.state} | ${shortId(r.id)}`, keywords: `${r.worker} ${r.state} ${r.terminal ?? ''}`}));

@@ -477,6 +477,18 @@ impl Client {
         self.get(&["resources"]).await
     }
 
+    pub async fn session_naming(&self) -> Result<Value, Error> {
+        self.get(&["settings", "session-naming"]).await
+    }
+
+    pub async fn set_session_naming(&self, settings: &Value) -> Result<Value, Error> {
+        self.request(Method::PUT, &["settings", "session-naming"], Some(settings))
+            .await?
+            .json()
+            .await
+            .map_err(|_| Error::Wire("expected naming settings"))
+    }
+
     pub async fn set_resource_guard(&self, settings: &Value) -> Result<Value, Error> {
         self.resource_write(Method::PUT, &["resources", "settings"], Some(settings))
             .await

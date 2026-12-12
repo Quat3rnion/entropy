@@ -15,6 +15,7 @@
   import ResourcesPanel from './ResourcesPanel.svelte';
   import LspPanel from './LspPanel.svelte';
   import ProvidersView from './ProvidersView.svelte';
+  import SessionNaming from './SessionNaming.svelte';
   import AgentsView from './AgentsView.svelte';
   import PermissionsView from './PermissionsView.svelte';
   import UsageRing from './UsageRing.svelte';
@@ -45,7 +46,7 @@
   // Every group says whose setting it is.
   const GROUPS = [
     ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['updates', 'Updates'], ['security', 'Security'], ['pairing', 'Connect a phone'], ['auth', 'Access'], ['notifications', 'Notifications'], ['messaging', 'Messaging'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['resources', 'Resource guard'], ['lsp', 'Language servers'], ['plugins', 'Plugins']]],
-    ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Agents are global, and a project can override one by name.', [['providers', 'Providers'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
+    ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Projects can override agents and opt out of automatic names.', [['providers', 'Providers'], ['naming', 'Session naming'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
     ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Project workflow'], ['forge-activity', 'Forge activity'], ['environments', 'Environments'], ['spending', 'Spending limits'], ['profiles', 'Profiles'], ['schedules', 'Schedules']]],
     ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
   ];
@@ -62,6 +63,7 @@
     messaging: 'channels', usage: 'tokens cost prices export session', runtime: 'workers concurrency',
     resources: 'memory CPU disk', lsp: 'LSP diagnostics', plugins: 'extensions',
     providers: 'API keys OAuth model catalog', agents: 'models skills', permissions: 'allow deny ask rules',
+    naming: 'automatic chat session names titles small model provider project',
     location: 'directory repository SSH', project: `publication policy review sandbox plan mode ${workflowTopics.map(([, words]) => words).join(' ')}`,
     'forge-activity': 'feed', environments: 'variables', spending: 'daily cost limits', profiles: 'memory skills',
     schedules: 'interval daily prompt', display: 'theme dark light density compact chat fireworks sounds volume',
@@ -349,6 +351,9 @@
 
     {:else if ui.cc === 'providers'}
       <ProvidersView />
+
+    {:else if ui.cc === 'naming'}
+      <SessionNaming />
 
     {:else if ui.cc === 'usage'}
       <section class="panel" aria-labelledby="u-h">

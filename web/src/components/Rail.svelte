@@ -122,7 +122,7 @@
           {#each railSessions as s (s.id)}
             <li><button class="rail-item two" aria-current={s.id === ui.session && ui.view === 'sessions' ? 'true' : undefined} onclick={() => openSession(s.id)} data-session={s.status}>
               <span class="shape" aria-hidden="true"></span>
-              <span class="grow"><span class="truncate block">{#if ui.pinned.includes(s.id)}<span class="pinmark" title="Pinned in this browser">Pinned</span>{' '}{/if}{s.goal || s.agent}</span><span class="faint xs">{s.agent} | {s.status} | {relTime(s.updated_at, ui.now)}</span></span>
+              <span class="grow"><span class="truncate block">{#if ui.pinned.includes(s.id)}<span class="pinmark" title="Pinned in this browser">Pinned</span>{' '}{/if}{s.title || s.goal || s.agent}</span><span class="faint xs">{s.agent} | {s.status} | {relTime(s.updated_at, ui.now)}</span></span>
             </button></li>
           {/each}
         </ul>

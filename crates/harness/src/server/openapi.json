@@ -3172,6 +3172,10 @@
             "minimum": 1,
             "type": "integer"
           },
+          "session_naming_enabled": {
+            "description": "Whether new untitled operator chats are named by the configured naming model. Defaults to true, also for projects saved before this setting existed.",
+            "type": "boolean"
+          },
           "unlimited_run_budget": {
             "description": "Whether card runs ignore their turn, time and run cost limits. Defaults to false.",
             "type": "boolean"
@@ -3225,6 +3229,10 @@
             "minimum": 1,
             "type": "integer"
           },
+          "session_naming_enabled": {
+            "description": "Set to false to opt this project out of automatic chat naming. Omit to keep the saved value.",
+            "type": "boolean"
+          },
           "unlimited_run_budget": {
             "description": "Whether card runs ignore their saved limits. Omit to keep the current mode.",
             "type": "boolean"
@@ -3273,6 +3281,10 @@
             "maximum": 10000,
             "minimum": 1,
             "type": "integer"
+          },
+          "session_naming_enabled": {
+            "description": "Set to false to opt this project out of automatic chat naming. Omit to keep the current value.",
+            "type": "boolean"
           },
           "unlimited_run_budget": {
             "description": "Whether card runs ignore their saved limits. Omit to keep the current mode.",
@@ -4012,6 +4024,13 @@
             ],
             "type": "string"
           },
+          "title": {
+            "description": "Operator-visible name set once by the naming model. Absent until a title exists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "updated_at": {
             "format": "date-time",
             "type": "string"
@@ -4026,6 +4045,39 @@
           "status",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "SessionNamingSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "description": "The small model used to name new chats. Null disables automatic naming.",
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "model": {
+                    "type": "string"
+                  },
+                  "provider_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "provider_id",
+                  "model"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "model"
         ],
         "type": "object"
       },
@@ -26016,6 +26068,70 @@
         "summary": "GET sessions/{session}/transcript",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/api/settings/session-naming": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET settings/session-naming",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "PUT settings/session-naming",
+        "tags": [
+          "settings"
         ]
       }
     },
