@@ -488,25 +488,30 @@ impl Api {
             GetCardsCardExecution => {
                 let card_id = &parts[2];
                 match self.controller.overrides.get(card_id) {
-                    Ok(Some(override_)) => ok(json!(override_)),
-                    Ok(None) => ok(json!({"card_id": card_id, "revision": 0})),
+                    Ok(Some(override_)) => ok(execution_payload(&override_)),
+                    Ok(None) => {
+                        ok(json!({"card_id": card_id, "revision": 0, "unlimited_run_budget": null}))
+                    }
                     Err(err) => bad(&err.to_string()),
                 }
             }
             PutCardsCardExecution => {
                 let card_id = &parts[2];
-                let payload: Value = match serde_json::from_str(body) {
+                let mut payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
                 };
-                let plan_mode =
-                    match serde_json::from_value::<Option<bool>>(payload["plan_mode"].clone()) {
-                        Ok(mode) => mode,
-                        Err(_) => return bad("plan_mode must be true, false or null"),
-                    };
                 let previous = match self.controller.overrides.get(card_id) {
                     Ok(row) => row,
                     Err(err) => return bad(&err.to_string()),
+                };
+                let expected = payload["revision"].as_u64().unwrap_or(0);
+                let unlimited_run_budget = match payload.get("unlimited_run_budget") {
+                    None => previous.as_ref().and_then(|row| row.unlimited_run_budget),
+                    Some(value) => match serde_json::from_value::<Option<bool>>(value.clone()) {
+                        Ok(mode) => mode,
+                        Err(_) => return bad("unlimited_run_budget must be true, false or null"),
+                    },
                 };
                 let target = |key: &str, saved| match payload.get(key) {
                     Some(value) => serde_json::from_value::<
@@ -544,6 +549,20 @@ impl Api {
                         return bad(&err);
                     }
                 }
+                // Changing the budget mode alone must not replace other overrides.
+                if payload.get("unlimited_run_budget").is_some() {
+                    if let (Some(row), Some(fields)) = (&previous, payload.as_object_mut()) {
+                        if let Value::Object(mut saved) = json!(row) {
+                            saved.append(fields);
+                            *fields = saved;
+                        }
+                    }
+                }
+                let plan_mode =
+                    match serde_json::from_value::<Option<bool>>(payload["plan_mode"].clone()) {
+                        Ok(mode) => mode,
+                        Err(_) => return bad("plan_mode must be true, false or null"),
+                    };
                 let override_ = crate::overrides::ExecutionOverride {
                     card_id: card_id.to_string(),
                     model: payload["model"].as_str().map(str::to_string),
@@ -572,11 +591,14 @@ impl Api {
                     planner_model,
                     editor_model,
                     auto_max_attempts: payload["auto_max_attempts"].as_u64().unwrap_or(3) as u32,
-                    max_turns: payload["max_turns"].as_u64().map(|turns| turns as u32),
+                    max_turns: match payload.get("max_turns") {
+                        Some(value) => value.as_u64().map(|turns| turns as u32),
+                        None => previous.as_ref().and_then(|row| row.max_turns),
+                    },
+                    unlimited_run_budget,
                     base_branch: payload["base_branch"].as_str().map(str::to_string),
                     revision: 0,
                 };
-                let expected = payload["revision"].as_u64().unwrap_or(0);
                 let agent = self.controller.agents.global().unwrap_or_else(|_| {
                     crate::agents::AgentDefinition {
                         name: "worker".to_string(),
@@ -590,7 +612,7 @@ impl Api {
                     }
                 });
                 match self.controller.overrides.set(&override_, expected, &agent) {
-                    Ok(saved) => ok(json!(saved)),
+                    Ok(saved) => ok(execution_payload(&saved)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -601,4 +623,12 @@ impl Api {
             }
         }
     }
+}
+
+fn execution_payload(row: &crate::overrides::ExecutionOverride) -> Value {
+    // The API advertises support even when the row inherits the project
+    // mode. Internal snapshots omit an inherited field for compatibility.
+    let mut payload = json!(row);
+    payload["unlimited_run_budget"] = json!(row.unlimited_run_budget);
+    payload
 }

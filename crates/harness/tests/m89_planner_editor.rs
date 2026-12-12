@@ -188,8 +188,44 @@ fn tool(req: Request, name: &str, arguments: Value) {
 }
 
 #[test]
+fn stop_interrupts_an_unlimited_card_while_waiting_for_the_model() {
+    for unlimited in [false, true] {
+        let f = Fixture::new();
+        let (status, saved) = f.api(
+            "PUT",
+            &f.card_path("/execution"),
+            json!({"unlimited_run_budget":unlimited}),
+            None,
+        );
+        assert_eq!(status, 200, "{saved}");
+        assert_eq!(saved["unlimited_run_budget"], unlimited);
+        let job = f.start("/auto-run", json!({}));
+        let (_, _held_request) = f.next();
+        let (status, stopped) = f.api("POST", &f.card_path("/cancel"), json!({}), None);
+        assert_eq!(status, 200, "{stopped}");
+        assert_eq!(stopped["status"], "canceled", "{stopped}");
+        // The running request can lose its reservation when Cancel releases it.
+        // The durable card, not that request's response, is the terminal state.
+        job.join().unwrap();
+        let (_, card) = f.api("GET", &f.card_path(""), Value::Null, None);
+        assert_eq!(card["status"], "canceled", "{card}");
+        assert!(f.requests.try_recv().is_err());
+    }
+}
+
+#[test]
 fn a_read_only_planner_hands_its_plan_to_the_editor() {
     let f = Fixture::new();
+    assert_eq!(
+        f.api(
+            "PATCH",
+            &format!("/api/projects/{}/settings", f.project),
+            json!({"max_turns":1,"max_cost_usd":0.01,"unlimited_run_budget":true}),
+            None
+        )
+        .0,
+        200
+    );
     f.configure(false, true);
     let job = f.start("/auto-run", json!({}));
     let (body, request) = f.next();
@@ -473,6 +509,16 @@ fn both_phases_wait_their_turn_and_a_route_can_fail_over() {
 fn planner_cost_counts_against_the_editor_before_it_can_call() {
     use harness::pricing::{PriceOverride, Rates};
     let f = Fixture::new();
+    assert_eq!(
+        f.api(
+            "PATCH",
+            &format!("/api/projects/{}/settings", f.project),
+            json!({"unlimited_run_budget":true}),
+            None
+        )
+        .0,
+        200
+    );
     f.configure(false, true);
     for model in ["planner-model", "editor-model"] {
         f.controller

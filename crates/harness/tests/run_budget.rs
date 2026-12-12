@@ -130,6 +130,16 @@ impl Fixture {
             .map(|block| block.reason.clone())
             .unwrap_or_default()
     }
+
+    fn execution(&self, method: &str, body: Value, expected: u16) -> Value {
+        let (status, text) = self.api.handle(
+            method,
+            &format!("/api/cards/{}/execution", self.card),
+            &body.to_string(),
+        );
+        assert_eq!(status, expected, "{text}");
+        serde_json::from_str(&text).unwrap()
+    }
 }
 
 fn tool(prompt_tokens: u64, id: &str) -> Value {
@@ -155,6 +165,7 @@ fn tools(count: usize, prompt_tokens: u64) -> Vec<Value> {
 fn run_budget_settings_have_defaults_ranges_and_zero_means_unset() {
     let f = Fixture::new();
     let current = f.settings("GET", Value::Null, 200);
+    assert_eq!(current.get("unlimited_run_budget"), Some(&json!(false)));
     assert_eq!(current["max_turns"], 200, "{current}");
     assert_eq!(current["max_minutes"], Value::Null);
     assert_eq!(current["max_cost_usd"], Value::Null);
@@ -192,9 +203,93 @@ fn run_budget_settings_have_defaults_ranges_and_zero_means_unset() {
     }
     assert_eq!(f.settings("GET", Value::Null, 200)["max_turns"], 40);
 
+    f.settings("PATCH", json!({"unlimited_run_budget":true}), 200);
     // A full replacement that omits the budget keeps the saved budget.
     f.settings("PUT", json!({"plan_mode": false}), 200);
     assert_eq!(f.settings("GET", Value::Null, 200)["max_turns"], 40);
+    let dir = f.api.controller.dir.clone();
+    let project = f.project.clone();
+    drop(f);
+    let reopened = Controller::open_fixture(&dir, 1).unwrap();
+    let settings = reopened.board.project_settings(&project).unwrap();
+    assert!(settings.unlimited_run_budget);
+    assert_eq!(settings.max_turns, 40);
+}
+
+#[test]
+fn execution_budget_round_trips_without_replacing_other_settings() {
+    let f = Fixture::new();
+    let initial = f.execution("GET", Value::Null, 200);
+    assert_eq!(initial.get("unlimited_run_budget"), Some(&Value::Null));
+    let row = f.execution(
+        "PUT",
+        json!({"revision":0,"max_turns":7,"worktree":true,"auto_max_attempts":2}),
+        200,
+    );
+    let unlimited = f.execution(
+        "PUT",
+        json!({"revision":1,"unlimited_run_budget":true}),
+        200,
+    );
+    let mut expected = row;
+    expected["revision"] = json!(2);
+    expected["unlimited_run_budget"] = json!(true);
+    assert_eq!(unlimited, expected);
+    assert_eq!(f.execution("GET", Value::Null, 200), expected);
+    f.execution(
+        "PUT",
+        json!({"revision":1,"unlimited_run_budget":false}),
+        400,
+    );
+    f.execution(
+        "PUT",
+        json!({"revision":2,"unlimited_run_budget":"false"}),
+        400,
+    );
+    let preserved = f.execution("PUT", json!({"revision":2,"max_turns":8}), 200);
+    assert_eq!(preserved["unlimited_run_budget"], true);
+    let inherited = f.execution(
+        "PUT",
+        json!({"revision":3,"unlimited_run_budget":null}),
+        200,
+    );
+    assert_eq!(inherited.get("unlimited_run_budget"), Some(&Value::Null));
+    assert_eq!(inherited["max_turns"], 8);
+}
+
+#[test]
+fn card_run_chooses_unlimited_or_saved_limits() {
+    for (project, card, limited) in [
+        (true, None, false),
+        (false, Some(true), false),
+        (true, Some(false), true),
+    ] {
+        let mut f = Fixture::new();
+        let calls = f.provider(tools(3, 2));
+        f.prices();
+        let settings = f.settings(
+            "PATCH",
+            json!({"unlimited_run_budget":project,"max_turns":2,"max_minutes":1,"max_cost_usd":1}),
+            200,
+        );
+        assert_eq!(settings["unlimited_run_budget"], project);
+        assert_eq!(f.settings("GET", Value::Null, 200), settings);
+        if let Some(mode) = card {
+            f.execution(
+                "PUT",
+                json!({"unlimited_run_budget":mode,"max_turns":1}),
+                200,
+            );
+        }
+        let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+        if limited {
+            assert!(out.error.unwrap().contains("1 model turns (card limit)"));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert_ne!(out.status, "failed", "{out:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+        }
+    }
 }
 
 #[test]
@@ -284,7 +379,11 @@ fn a_scheduled_prompt_uses_the_project_run_budget() {
     use harness::scheduler::ScheduleKind;
     let mut f = Fixture::new();
     let calls = f.provider(tools(30, 1));
-    f.settings("PATCH", json!({"max_turns": 3}), 200);
+    f.settings(
+        "PATCH",
+        json!({"max_turns": 3, "unlimited_run_budget":true}),
+        200,
+    );
     let schedule = f
         .api
         .controller

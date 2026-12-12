@@ -198,7 +198,7 @@ module.exports = suite('git', [
     const card = C(t), calls = []; const br = [{name: 'main', current: true, head: 'a', upstream: null, ahead: 0, behind: 0, last_commit_subject: 's', last_commit_at: at, last_commit_author: 'a', worktree: '/srv'}, {name: 'dev', current: false, head: 'b', upstream: null, ahead: 0, behind: 0, last_commit_subject: 's', last_commit_at: at, last_commit_author: 'a', worktree: null}, {name: `entropy/${card.id}`, current: false, head: 'c', upstream: null, ahead: 0, behind: 0, last_commit_subject: 's', last_commit_at: at, last_commit_author: 'w', worktree: '/arboretum/wt-card'}];
     await fake(t.page).route(['GET /api/git/branches', 'POST /api/git/branches'], r => json(r, br)); await withDir(t);
     await fake(t.page).route(['GET /api/cards/{card}/execution', 'PUT /api/cards/{card}/execution', 'DELETE /api/cards/{card}/worktree', 'GET /api/cards/{card}/worktree'], r => { const req = r.request(), u = req.url(); calls.push({m: req.method(), u: u.split('/api')[1], body: req.postData() ? JSON.parse(req.postData()) : null});
-      if (/execution/.test(u)) return req.method() === 'GET' ? json(r, {card_id: card.id, model: 'm-1', provider: null, skills: ['review'], tool_allow: ['read'], credential_scope: null, worktree: false, base_branch: null, revision: 4}) : json(r, {...JSON.parse(req.postData()), card_id: card.id, revision: 5});
+      if (/execution/.test(u)) return req.method() === 'GET' ? json(r, {card_id: card.id, model: 'm-1', provider: null, skills: ['review'], tool_allow: ['read'], credential_scope: null, worktree: false, base_branch: null, max_turns: 73, unlimited_run_budget: true, revision: 4}) : json(r, {...JSON.parse(req.postData()), card_id: card.id, revision: 5});
       if (req.method() === 'DELETE') return json(r, {error: 'the worktree has 2 uncommitted file(s); commit or stash them, or pass force'}, 400);
       return json(r, {card_id: card.id, path: '/arboretum/wt-card', branch: `entropy/${card.id}`, base_branch: 'main', existing: true}); }, {url: new RegExp(`/api/cards/${card.id}/(worktree|execution)(\\?.*)?$`)});
     await t.open(); await t.openDrawer(card.title); await t.inspect('Workspace'); const w = t.page.locator('[data-card-worktree]'); await w.locator('[data-worktree]').waitFor();
@@ -206,8 +206,15 @@ module.exports = suite('git', [
     await w.locator('[data-worktree-show]').click(); await w.locator('[data-worktree-base]').waitFor(); assert.equal(await w.locator('[data-worktree-base]').innerText(), 'main');
     await w.getByRole('button', {name: 'Remove worktree'}).click(); assert.equal(calls.filter(c => c.m === 'DELETE').length, 0); await w.getByRole('button', {name: 'Confirm remove'}).click(); await w.locator('[data-worktree-remove-error]').waitFor();
     assert.match(await w.locator('[data-worktree-remove-error]').innerText(), /Not removed\.[\s\S]*2 uncommitted file[\s\S]*Commit or stash the 2 files[\s\S]*does not force/); assert.ok(calls.filter(c => c.m === 'DELETE').every(c => !/force/.test(c.u)), 'force was sent'); await t.shot('git-worktree-dirty.png');
-    await w.locator('[data-override-worktree]').check(); await pick(t, 'Base branch', /^dev/); await w.locator('[data-override-save]').click(); await t.page.waitForTimeout(400); const put = calls.find(c => c.m === 'PUT');
-    assert.deepEqual(put.body, {model: 'm-1', provider: null, skills: ['review'], tool_allow: ['read'], credential_scope: null, worktree: true, base_branch: 'dev', revision: 4}); assert.ok(!br.slice(0, 2).some(b => b.name === `entropy/${card.id}`));
+    await w.locator('[data-override-worktree]').check();
+    const branch = t.combo('Base branch');
+    await branch.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await t.page.waitForTimeout(150);
+    await branch.click(); await branch.fill('dev');
+    await t.page.getByRole('option', {name: /^dev/}).waitFor({timeout: 2000});
+    await branch.press('Enter');
+    await w.locator('[data-override-save]').click(); await w.getByText('Saved.', {exact: true}).waitFor(); const put = calls.find(c => c.m === 'PUT');
+    assert.deepEqual(put.body, {model: 'm-1', provider: null, skills: ['review'], tool_allow: ['read'], credential_scope: null, worktree: true, base_branch: 'dev', max_turns: 73, unlimited_run_budget: true, revision: 4}); assert.ok(!br.slice(0, 2).some(b => b.name === `entropy/${card.id}`));
   }},
 
   // ================= real controller =================

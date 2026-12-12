@@ -400,6 +400,54 @@
         ],
         "type": "object"
       },
+      "CardExecution": {
+        "additionalProperties": true,
+        "properties": {
+          "card_id": {
+            "type": "string"
+          },
+          "max_turns": {
+            "type": "integer"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "unlimited_run_budget": {
+            "description": "Null inherits the project mode. False uses saved limits. Older controllers omit this field.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "card_id",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "CardExecutionPut": {
+        "additionalProperties": true,
+        "properties": {
+          "max_turns": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "unlimited_run_budget": {
+            "description": "True disables turn, time and run cost limits. False uses saved limits. Null inherits the project mode. Omit to keep the saved mode.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "CatalogueTool": {
         "properties": {
           "description": {
@@ -2953,6 +3001,10 @@
             "maximum": 10000,
             "minimum": 1,
             "type": "integer"
+          },
+          "unlimited_run_budget": {
+            "description": "Whether card runs ignore their turn, time and run cost limits. Defaults to false.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -3002,6 +3054,10 @@
             "maximum": 10000,
             "minimum": 1,
             "type": "integer"
+          },
+          "unlimited_run_budget": {
+            "description": "Whether card runs ignore their saved limits. Omit to keep the current mode.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -3047,6 +3103,10 @@
             "maximum": 10000,
             "minimum": 1,
             "type": "integer"
+          },
+          "unlimited_run_budget": {
+            "description": "Whether card runs ignore their saved limits. Omit to keep the current mode.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -6268,10 +6328,12 @@
           }
         ],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/CardExecution"
+                }
               }
             },
             "description": "Successful controller response."
@@ -6306,16 +6368,20 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/CardExecutionPut"
+              }
             }
           },
-          "required": false
+          "required": true
         },
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/CardExecution"
+                }
               }
             },
             "description": "Successful controller response."

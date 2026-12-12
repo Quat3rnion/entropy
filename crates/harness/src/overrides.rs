@@ -38,6 +38,9 @@ pub struct ExecutionOverride {
     /// other card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// None inherits the project mode. A finite turn override stays saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlimited_run_budget: Option<bool>,
     /// Base branch for the worktree. Empty means the checkout's HEAD.
     /// Default: main when it exists, else the current HEAD.
     pub base_branch: Option<String>,
@@ -110,6 +113,7 @@ impl OverrideStore {
             ("planner_model", "TEXT"),
             ("editor_model", "TEXT"),
             ("max_turns", "INTEGER"),
+            ("unlimited_run_budget", "INTEGER"),
         ];
         if columns
             .iter()
@@ -221,14 +225,14 @@ impl OverrideStore {
                 .map_err(|e| OverrideError::Io(e.to_string()))
         };
         conn.execute(
-            "INSERT INTO execution_overrides (card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision, plan_mode, planner_model, editor_model, max_turns)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "INSERT INTO execution_overrides (card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision, plan_mode, planner_model, editor_model, max_turns, unlimited_run_budget)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(card_id) DO UPDATE SET model=excluded.model, provider=excluded.provider,
                skills=excluded.skills, tool_allow=excluded.tool_allow,
                credential_scope=excluded.credential_scope, worktree=excluded.worktree,
                base_branch=excluded.base_branch, auto_run=excluded.auto_run,
                auto_max_attempts=excluded.auto_max_attempts, revision=excluded.revision, plan_mode=excluded.plan_mode,
-               planner_model=excluded.planner_model, editor_model=excluded.editor_model, max_turns=excluded.max_turns",
+               planner_model=excluded.planner_model, editor_model=excluded.editor_model, max_turns=excluded.max_turns, unlimited_run_budget=excluded.unlimited_run_budget",
             params![
                 saved.card_id,
                 saved.model,
@@ -245,6 +249,7 @@ impl OverrideStore {
                 encode_target(&saved.planner_model)?,
                 encode_target(&saved.editor_model)?,
                 saved.max_turns.map(|turns| turns as i64),
+                saved.unlimited_run_budget,
             ],
         )
         .map_err(|e| OverrideError::Io(e.to_string()))?;
@@ -256,7 +261,7 @@ impl OverrideStore {
         card_id: &str,
     ) -> Result<Option<ExecutionOverride>, OverrideError> {
         conn.query_row(
-            "SELECT card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision, plan_mode, planner_model, editor_model, max_turns
+            "SELECT card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision, plan_mode, planner_model, editor_model, max_turns, unlimited_run_budget
              FROM execution_overrides WHERE card_id = ?1",
             params![card_id],
             |row| {
@@ -285,6 +290,7 @@ impl OverrideStore {
                     auto_run: row.get::<_, i64>(8)? != 0,
                     auto_max_attempts: row.get::<_, i64>(9)? as u32,
                     max_turns: row.get::<_, Option<i64>>(14)?.map(|turns| turns as u32),
+                    unlimited_run_budget: row.get(15)?,
                     revision: revision as u64,
                     plan_mode: row.get(11)?,
                     planner_model: target(12)?,

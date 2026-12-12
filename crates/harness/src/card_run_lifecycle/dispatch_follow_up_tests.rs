@@ -139,6 +139,7 @@ fn dependent_split_waits_for_intact_prerequisite_in_selected_local_base() {
                 editor_model: None,
                 auto_max_attempts: 3,
                 max_turns: None,
+                unlimited_run_budget: None,
                 base_branch: Some("selected-base".into()),
                 revision: 0,
             },

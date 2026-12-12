@@ -25,6 +25,19 @@ pub struct RunBudget {
 }
 
 impl RunBudget {
+    /// Unlimited card runs have no meter or project deadline. Other run
+    /// types that reuse the finite settings do not inherit this card mode.
+    pub(crate) fn for_card(
+        settings: &ProjectSettings,
+        row: Option<&crate::overrides::ExecutionOverride>,
+    ) -> Option<Self> {
+        let unlimited = row
+            .and_then(|r| r.unlimited_run_budget)
+            .unwrap_or(settings.unlimited_run_budget);
+        (!unlimited)
+            .then(|| Self::from_settings(settings).with_card_turns(row.and_then(|r| r.max_turns)))
+    }
+
     pub(crate) fn from_settings(settings: &ProjectSettings) -> Self {
         Self {
             max_turns: settings.max_turns.max(1) as usize,

@@ -36,7 +36,7 @@ async function mock(t, role = 'operator', running = false) {
       const patch = r.request().postDataJSON();
       calls.push(patch); execution = {...patch, revision:2};
     }
-    return json(r, execution);
+    return json(r, {card_id: r.params.card, ...execution});
   }, {url: `${path}/execution`});
   if (running) {
     await fake(t.page).route(['GET /api/cards/{card}/transcript'], r => json(r, {

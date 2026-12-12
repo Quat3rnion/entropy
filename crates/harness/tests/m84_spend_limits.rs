@@ -361,6 +361,7 @@ fn in_flight_intent_is_unpriced_even_with_a_tariff() {
                 editor_model: None,
                 auto_max_attempts: 3,
                 max_turns: None,
+                unlimited_run_budget: Some(true),
                 base_branch: None,
                 revision: 0,
             },

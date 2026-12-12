@@ -24,7 +24,7 @@ pub(super) fn deadline(
     card: &str,
     assignment: Option<&crate::delegation::AssignmentRecord>,
     started: Instant,
-    settings: &crate::sandbox::ProjectSettings,
+    budget: Option<crate::run_budget::RunBudget>,
 ) -> Result<Option<crate::subagents::Deadline>, String> {
     let delegated = assignment
         .map(|child| crate::delegation::prepare_budget(c, card, child))
@@ -34,7 +34,7 @@ pub(super) fn deadline(
         .map(crate::subagents::Deadline::card_budget);
     Ok(crate::subagents::Deadline::earliest(
         delegated,
-        crate::run_budget::RunBudget::from_settings(settings).deadline(started),
+        budget.and_then(|budget| budget.deadline(started)),
     ))
 }
 
@@ -105,6 +105,29 @@ mod tests {
     use super::*;
     use crate::board::{BlockKind, CardStatus};
     use crate::spending::CardLimit;
+
+    #[test]
+    fn unlimited_card_has_no_time_stop_after_the_saved_minutes_elapse() {
+        let c = Controller::open_fixture(&Controller::scratch("unlimited-deadline"), 1).unwrap();
+        let mut settings = crate::sandbox::ProjectSettings {
+            max_minutes: Some(1),
+            ..Default::default()
+        };
+        let started = Instant::now() - std::time::Duration::from_secs(61);
+        let effective = |settings: &crate::sandbox::ProjectSettings| {
+            deadline(
+                &c,
+                "card",
+                None,
+                started,
+                crate::run_budget::RunBudget::for_card(settings, None),
+            )
+            .unwrap()
+        };
+        assert!(effective(&settings).unwrap().reached());
+        settings.unlimited_run_budget = true;
+        assert!(effective(&settings).is_none());
+    }
 
     #[test]
     fn admission_consumes_a_durable_grant_for_one_request_only() {

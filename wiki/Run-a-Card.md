@@ -27,6 +27,10 @@ A Todo card becomes Ready when its dependencies are done, and auto-dispatch then
 
 Each project has a run budget for card runs. Open **Settings**, then **Project workflow**, then **Run budget**. When sign-in is on, you need the Admin or Owner role to change it.
 
+Select **Unlimited card runs** and save to remove the turn, time and cost limits for each new card run. The controller keeps your saved limits. Clear the checkbox to use them again.
+
+To change one card, open **Overview > Advanced options > Card run budget**. Select **Inherit project**, **Unlimited** or **Use saved limits**. Then select **Save card run budget**. You can still stop an unlimited run. Separate spending limits and the failed-attempt limit still apply.
+
 - **Model turns**: the most model turns that one card run can use. The default is 200.
 - **Minutes**: the most time that one card run can take. Leave it blank to not use it.
 - **Cost (USD)**: the most recorded spend that one card run can reach. Leave it blank to not use it.
@@ -35,7 +39,7 @@ A card run stops when it reaches the first limit that you set. The block reason 
 
 The cost limit uses the recorded spend of the attempt. If a model has no price, its cost is unknown. The controller does not count that cost as zero. It stops a run that has a cost limit and says that the model has no price. Add a price for the model, or remove the cost limit.
 
-The run budget applies to card runs, scheduled prompts, and recipe steps. Subagents of a card run share the turn count and the deadline of the run. Chat has no turn, time, or cost limit; use **Stop** to end a chat turn. Subagents that a chat starts have no limit. Goals keep their own heartbeat limit. The project spending limits are a separate control and still apply to chat and card runs.
+The card budget also applies to recipe cards. Subagents share the turn count and deadline of the card run. Scheduled prompts still use the saved limits. Chat has no turn, time, or cost limit; use **Stop** to end a chat turn. Subagents that a chat starts have no limit. Goals keep their own heartbeat limit. The project spending limits are a separate control and still apply to chat and card runs.
 
 ## Restore a workstation
 

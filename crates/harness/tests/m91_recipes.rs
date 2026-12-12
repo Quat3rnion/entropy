@@ -609,9 +609,70 @@ fn chat_and_schedule_start_new_cards_and_edited_schedules_refuse_to_run() {
 }
 
 #[test]
+fn unlimited_recipe_card_can_continue_after_a_tool_turn() {
+    let f = Fixture::new();
+    f.controller
+        .permissions
+        .set(
+            "orchestrator",
+            &harness::tool_permissions::PermissionSet::new(
+                harness::tool_permissions::ToolPermission::Allow,
+            ),
+        )
+        .unwrap();
+    let requests = f.provider_answer(|body, _| {
+        if body["messages"].as_array().unwrap().iter().any(|message| message["role"] == "tool") {
+            json!({"content":"Done"})
+        } else {
+            json!({"tool_calls":[{"id":"glob","type":"function","function":{"name":"glob","arguments":"{\"pattern\":\"*\"}"}}]})
+        }
+    });
+    f.write(
+        "example",
+        &RECIPE.replace("[parameters.item]", "tools = ['glob']\n[parameters.item]"),
+    );
+    let settings = format!("/api/projects/{}/settings", f.project);
+    assert_eq!(
+        f.call(
+            "PATCH",
+            &settings,
+            json!({"max_turns":1,"max_cost_usd":0.01})
+        )
+        .0,
+        200
+    );
+    let (status, created) = f.call(
+        "POST",
+        &f.recipes("/example/run"),
+        json!({"parameters":{"item":"test"},"start":false}),
+    );
+    assert_eq!(status, 201, "{created}");
+    let card = created["card"]["id"].as_str().unwrap();
+    assert_eq!(
+        f.call(
+            "PUT",
+            &format!("/api/cards/{card}/execution"),
+            json!({"unlimited_run_budget":true})
+        )
+        .0,
+        200
+    );
+    let (status, result) = f.call("POST", &format!("/api/cards/{card}/auto-run"), json!({}));
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["status"], "review", "{result}");
+    assert_eq!(requests.try_iter().count(), 2);
+}
+
+#[test]
 fn pinned_budget_pauses_without_a_model_call_or_resume_grant() {
     let f = Fixture::new();
     let requests = f.provider();
+    let path = format!("/api/projects/{}/settings", f.project);
+    assert_eq!(
+        f.call("PATCH", &path, json!({"unlimited_run_budget":true}))
+            .0,
+        200
+    );
     f.write("example", &format!("{RECIPE}\n[budget]\nlimit_usd = 0.0\n"));
     let (status, run) = f.call(
         "POST",

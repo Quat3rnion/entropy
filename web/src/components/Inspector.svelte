@@ -16,6 +16,7 @@
   import CardPublication from './CardPublication.svelte';
   import {publicationLabel} from '../lib/publication.js';
   import CardWorktree from './CardWorktree.svelte';
+  import CardRunBudget from './CardRunBudget.svelte';
   import EnvironmentSelection from './EnvironmentSelection.svelte';
   import Markdown from './Markdown.svelte';
   import ContractPanel from './ContractPanel.svelte';
@@ -165,6 +166,7 @@
             <details class="disclosure">
               <summary>Advanced options</summary>
               <div class="dbody stack">
+                <CardRunBudget {card} />
                 {#if card.owner_profile}<CardProfile {card} locked={bestOfActive || launching === card.id} />{/if}
                 <h3>Spending limit</h3>
                 <SpendingForm id={card.id} name={card.title} />

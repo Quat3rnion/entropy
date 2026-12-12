@@ -690,6 +690,15 @@ fn card_run_shows_nested_child_without_replacing_the_main_transcript() {
 
 #[test]
 fn card_subagents_share_the_turn_budget_of_their_parent_run() {
+    card_subagent_budget(false);
+}
+
+#[test]
+fn unlimited_card_subagents_continue_past_the_saved_turn_limit() {
+    card_subagent_budget(true);
+}
+
+fn card_subagent_budget(unlimited: bool) {
     use harness::card_run::{run_card, CardRunPolicy};
     use harness::fixture::DisposableRepo;
     let parent_requests = Arc::new(AtomicUsize::new(0));
@@ -717,7 +726,7 @@ fn card_subagents_share_the_turn_budget_of_their_parent_run() {
     let (status, body) = f.api.handle(
         "PATCH",
         &format!("/api/projects/{}/settings", f.project),
-        &json!({"max_turns": 3}).to_string(),
+        &json!({"max_turns": 3, "unlimited_run_budget":unlimited}).to_string(),
     );
     assert_eq!(status, 200, "{body}");
     let card = f
@@ -726,6 +735,11 @@ fn card_subagents_share_the_turn_budget_of_their_parent_run() {
         .create_card(&f.project, "Run tasks", "", 3, &[])
         .unwrap();
     let outcome = run_card(&f.controller, &card.id, &CardRunPolicy::default()).unwrap();
+    if unlimited {
+        assert_eq!(outcome.error, None, "{outcome:?}");
+        assert_eq!(parent_requests.load(Ordering::SeqCst), 3);
+        return;
+    }
     // Parent turn 1 and 2 plus the first child's turn use the 3 turns of the
     // run. The second child and the parent's third turn are over the limit.
     assert!(

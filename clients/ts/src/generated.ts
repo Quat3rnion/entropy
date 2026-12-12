@@ -2440,12 +2440,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["CardExecution"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -2469,19 +2469,19 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CardExecutionPut"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["CardExecution"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -23222,6 +23222,23 @@ export interface components {
             status: "draft" | "ready" | "running" | "plan_ready" | "paused" | "blocked" | "review" | "done" | "canceled" | "triage" | "todo" | "archived";
             title: string;
         };
+        CardExecution: {
+            card_id: string;
+            max_turns?: number;
+            revision: number;
+            /** @description Null inherits the project mode. False uses saved limits. Older controllers omit this field. */
+            unlimited_run_budget?: boolean | null;
+        } & {
+            [key: string]: unknown;
+        };
+        CardExecutionPut: {
+            max_turns?: number | null;
+            revision?: number;
+            /** @description True disables turn, time and run cost limits. False uses saved limits. Null inherits the project mode. Omit to keep the saved mode. */
+            unlimited_run_budget?: boolean | null;
+        } & {
+            [key: string]: unknown;
+        };
         CatalogueTool: {
             description: string;
             input_schema: {
@@ -23940,6 +23957,8 @@ export interface components {
             max_minutes?: number | null;
             /** @description Model turns one card run may use. Defaults to 200. Chat has no turn limit. */
             max_turns?: number;
+            /** @description Whether card runs ignore their turn, time and run cost limits. Defaults to false. */
+            unlimited_run_budget?: boolean;
         } & {
             [key: string]: unknown;
         };
@@ -23956,6 +23975,8 @@ export interface components {
             max_minutes?: number | null;
             /** @description Model turns one card run may use. Omit to keep the saved value. */
             max_turns?: number;
+            /** @description Whether card runs ignore their saved limits. Omit to keep the current mode. */
+            unlimited_run_budget?: boolean;
         } & {
             [key: string]: unknown;
         };
@@ -23972,6 +23993,8 @@ export interface components {
             max_minutes?: number | null;
             /** @description Model turns one card run may use. Omit to keep the current value. */
             max_turns?: number;
+            /** @description Whether card runs ignore their saved limits. Omit to keep the current mode. */
+            unlimited_run_budget?: boolean;
         } & {
             [key: string]: unknown;
         };

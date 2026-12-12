@@ -2400,22 +2400,18 @@ fn run_card_inner(
     };
     let automatic_plan = phases.is_some() && !planning && active_plan.is_none();
     let budget_started = std::time::Instant::now();
+    let budget = crate::run_budget::RunBudget::for_card(&settings, override_.as_ref());
     let deadline = match super::admission::deadline(
         controller,
         card_id,
         assignment.as_ref(),
         budget_started,
-        &settings,
+        budget,
     ) {
         Ok(deadline) => deadline,
         Err(err) => return before_model_failure(controller, &card, &worker, &err),
     };
-    // The project's run budget. The planner and editor phases share its turns.
-    // A per-card override raises only this card's turn limit.
-    let run_meter = crate::run_budget::RunMeter::new(
-        crate::run_budget::RunBudget::from_settings(&settings)
-            .with_card_turns(override_.as_ref().and_then(|row| row.max_turns)),
-    );
+    let run_meter = budget.map(crate::run_budget::RunMeter::new);
     let workspace = Arc::new(crate::workspace::Workspace::new(directory.clone()));
     if let Some(fence) = checkout
         .as_ref()
@@ -2843,8 +2839,10 @@ fn run_card_inner(
                             scope_id: card.id.clone(),
                         })
                         .with_cancellation(cancellation.clone())
-                        .with_run_meter(run_meter.clone())
                         .with_inline_queue_provider(inline_queue_provider.as_deref());
+                    if let Some(meter) = run_meter.clone() {
+                        adapter = adapter.with_run_meter(meter);
+                    }
                     if let Some(binding) = autonomous_binding.clone() {
                         let board = controller.board.clone();
                         let sessions = controller.sessions.clone();
@@ -3055,7 +3053,7 @@ fn run_card_inner(
         observer: Some(&observer),
         card_budget: assignment.as_ref().map(|_| (&controller.budgets, card_id)),
         deadline,
-        run_meter: Some(run_meter.clone()),
+        run_meter: run_meter.clone(),
         environment: environment.as_ref(),
         ..RunOptions::default()
     };

@@ -631,9 +631,10 @@ impl Runtime<'_> {
         let worker = self.worker.id.clone();
         let attempt = self.worker.attempt_id.clone();
         // Each recipe step uses the project's run budget, like a card run.
-        let budget = crate::run_budget::RunBudget::from_settings(&settings);
-        let meter = crate::run_budget::RunMeter::new(budget);
-        let deadline = budget.deadline(std::time::Instant::now());
+        let row = self.c.overrides.get(&self.card.id).map_err(error)?;
+        let budget = crate::run_budget::RunBudget::for_card(&settings, row.as_ref());
+        let meter = budget.map(crate::run_budget::RunMeter::new);
+        let deadline = budget.and_then(|budget| budget.deadline(std::time::Instant::now()));
         let cancellation = cancellation.with_deadline(deadline);
         let mut adapter = ProviderAdapter::new_admitted(provider, credential, schemas, None)
             .with_failover(
@@ -647,7 +648,6 @@ impl Runtime<'_> {
                 fallbacks,
             )
             .with_cancellation(cancellation)
-            .with_run_meter(meter.clone())
             .with_send_validation(move || {
                 crate::chat_tools::live_project_inference(&board, &project, &settings)?;
                 if !lifecycle.get(&worker).map_err(error)?.is_some_and(|run| {
@@ -659,6 +659,9 @@ impl Runtime<'_> {
                 }
                 Ok(())
             });
+        if let Some(meter) = meter.clone() {
+            adapter = adapter.with_run_meter(meter);
+        }
         if let Some(stream) = self.stream.cloned() {
             adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
         }
@@ -694,7 +697,7 @@ impl Runtime<'_> {
             observer: Some(&observer),
             environment: scope.environment,
             deadline,
-            run_meter: Some(meter),
+            run_meter: meter,
             ..Default::default()
         };
         self.set(id, json!({"state":"running","session":session.id}))?;

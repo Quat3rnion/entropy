@@ -384,6 +384,7 @@ impl Api {
                     "auto_triage": settings.auto_triage,
                     "auto_dispatch": settings.auto_dispatch,
                     "max_turns": settings.max_turns,
+                    "unlimited_run_budget": settings.unlimited_run_budget,
                     "max_minutes": settings.max_minutes,
                     "max_cost_usd": settings.max_cost_usd,
                     "auto_review_profile": settings.auto_review_profile,

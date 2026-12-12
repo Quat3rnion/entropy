@@ -44,6 +44,7 @@ fn overrides_pin_model_narrow_tools_and_reject_widening() {
             editor_model: None,
             auto_max_attempts: 3,
             max_turns: Some(400),
+            unlimited_run_budget: Some(true),
             base_branch: None,
             revision: 0,
         };
@@ -71,6 +72,7 @@ fn overrides_pin_model_narrow_tools_and_reject_widening() {
         let row = reopened.get("card-1").unwrap().unwrap();
         assert_eq!(row.credential_scope, Some("publisher-narrow".to_string()));
         assert_eq!(row.max_turns, Some(400));
+        assert_eq!(row.unlimited_run_budget, Some(true));
     }
     std::fs::remove_file(&path).ok();
 }
@@ -115,6 +117,7 @@ fn a_pre_worktree_override_keeps_its_values_through_phase_migration() {
     assert_eq!(row.model.as_deref(), Some("old-model"));
     assert_eq!(row.revision, 4);
     assert_eq!(row.auto_max_attempts, 3);
+    assert_eq!(row.unlimited_run_budget, None);
     assert_eq!(row.planner_model, None);
     assert_eq!(row.editor_model, None);
     drop(store);

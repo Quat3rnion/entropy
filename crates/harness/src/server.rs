@@ -2166,6 +2166,9 @@ fn apply_project_settings(
             .or_insert_with(|| json!(settings.auto_triage));
         // The same holds for auto-dispatch and the run budget.
         payload
+            .entry("unlimited_run_budget")
+            .or_insert_with(|| json!(settings.unlimited_run_budget));
+        payload
             .entry("auto_dispatch")
             .or_insert_with(|| json!(settings.auto_dispatch));
         payload

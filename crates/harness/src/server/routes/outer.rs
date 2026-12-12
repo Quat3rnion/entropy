@@ -1304,10 +1304,10 @@ group! {
         ("POST", "/api/cards/{card}/unlink", Operator),
     }
     GetCardsCardExecution {
-        ("GET", "/api/cards/{card}/execution", Viewer),
+        ("GET", "/api/cards/{card}/execution", Viewer, NoBody, "200", "CardExecution"),
     }
     PutCardsCardExecution {
-        ("PUT", "/api/cards/{card}/execution", Operator),
+        ("PUT", "/api/cards/{card}/execution", Operator, Json("CardExecutionPut"), "200", "CardExecution"),
     }
     PostCardsCardReady {
         ("POST", "/api/cards/{card}/ready", Operator),
