@@ -225,7 +225,7 @@ mod conpty {
                 InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
                 UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
                 CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
             },
             IO::OVERLAPPED,
         },
@@ -468,6 +468,10 @@ mod conpty {
             let env_wide = crate::windows_terminal::process_env_block(&environment);
             let mut info = STARTUPINFOEXW::default();
             info.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            // Explicit null standard handles prevent Windows from copying
+            // the controller's redirected streams over the ConPTY console.
+            // bInheritHandles=false alone does not suppress this copy.
+            info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
             info.lpAttributeList = list;
             let mut pi = PROCESS_INFORMATION::default();
             let created = unsafe {
