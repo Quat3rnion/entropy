@@ -50,7 +50,7 @@ impl Fixture {
 
     fn provider_with_status(&mut self, replies: Vec<(u16, Value)>) -> Arc<AtomicUsize> {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let provider = self
+        let mut provider = self
             .api
             .controller
             .providers
@@ -63,6 +63,10 @@ impl Fixture {
                 ProviderProtocol::OpenAI,
             )
             .unwrap();
+        // These fixtures exercise the retry path, so the budget is stated
+        // explicitly; an unset policy means one attempt.
+        provider.max_retries = Some(4);
+        self.api.controller.providers.upsert(&provider).unwrap();
         self.provider = provider.id;
         self.api
             .controller

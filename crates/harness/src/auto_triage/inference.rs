@@ -888,7 +888,7 @@ mod tests {
         server: &Server,
         kind: ProviderKind,
     ) -> crate::provider_config::ProviderConfig {
-        let provider = c
+        let mut provider = c
             .providers
             .create(
                 "triage fixture",
@@ -898,6 +898,11 @@ mod tests {
                 AuthSource::None,
             )
             .unwrap();
+        // The review-retry tests exercise the retry path, so the fixture
+        // states the retry budget it relies on; an unset policy means one
+        // attempt.
+        provider.max_retries = Some(4);
+        c.providers.upsert(&provider).unwrap();
         c.routes
             .upsert(&ModelRoute {
                 key: "orchestrator".into(),

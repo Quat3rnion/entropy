@@ -4309,7 +4309,7 @@ mod restart_tests {
             } else {
                 (format!("{origin}/{name}"), AuthSource::None)
             };
-            let provider = c
+            let mut provider = c
                 .providers
                 .create(
                     name,
@@ -4323,6 +4323,11 @@ mod restart_tests {
                     auth.clone(),
                 )
                 .unwrap();
+            // The restart tests exercise the retry path, so the fixture
+            // states the retry budget it relies on; an unset policy means one
+            // attempt.
+            provider.max_retries = Some(4);
+            c.providers.upsert(&provider).unwrap();
             if auth.oauth_preset().is_some() {
                 c.providers
                     .install_oauth_tokens(

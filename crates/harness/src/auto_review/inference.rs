@@ -879,7 +879,7 @@ mod tests {
                 )
                 .unwrap();
             let (_, _, fingerprint) = c.auto_review_identity(&project.id, &profile.id).unwrap();
-            let provider = c
+            let mut provider = c
                 .providers
                 .create(
                     "Reviewer fixture",
@@ -889,6 +889,11 @@ mod tests {
                     AuthSource::None,
                 )
                 .unwrap();
+            // The review-retry tests exercise the retry path, so the fixture
+            // states the retry budget it relies on; an unset policy means one
+            // attempt.
+            provider.max_retries = Some(4);
+            c.providers.upsert(&provider).unwrap();
             c.routes
                 .upsert(&ModelRoute {
                     key: agent.name.clone(),

@@ -45,6 +45,9 @@ impl Fixture {
             .id;
         let mut catalog_entry = controller.providers.get(&provider).unwrap().unwrap();
         catalog_entry.models = vec!["editor-model".into(), "profile-planner".into()];
+        // The resume tests exercise the retry path, so the fixture states
+        // the retry budget explicitly; an unset policy means one attempt.
+        catalog_entry.max_retries = Some(4);
         controller.providers.upsert(&catalog_entry).unwrap();
         controller
             .routes
@@ -393,9 +396,12 @@ fn guidance_remains_live_and_the_smaller_editor_window_gets_only_the_plan() {
     provider
         .context_windows
         .insert("planner-model".into(), 100_000);
+    // The editor runs on a smaller window: its request must stay inside
+    // that window while it receives only the plan.
+    let editor_window: usize = 16_000;
     provider
         .context_windows
-        .insert("editor-model".into(), 14_000);
+        .insert("editor-model".into(), u64::try_from(editor_window).unwrap());
     f.controller.providers.upsert(&provider).unwrap();
     let large = "PlannerOnly".repeat(6000);
     std::fs::write(f.repo.path("planner-notes.txt"), &large).unwrap();
@@ -428,10 +434,12 @@ fn guidance_remains_live_and_the_smaller_editor_window_gets_only_the_plan() {
     assert_eq!(body["model"], "editor-model");
     assert!(last(&body).contains("Use subtraction"));
     assert!(!body.to_string().contains("PlannerOnly"));
-    // The card schema and the worker Entropy rule grew with the chat tools
-    // feature; 14k keeps the test's margin over the request size while the
-    // editor still gets only the plan.
-    assert!(body.to_string().chars().count() / 4 + 4096 < 14_000);
+    // The editor request must fit the editor's actual context window with a
+    // safety margin while the editor still gets only the plan. The card
+    // schema and the worker Entropy rule grew with the chat tools and
+    // coordination features; the request measured 40,495 chars on
+    // 2026-12-12.
+    assert!(body.to_string().chars().count() / 4 + 4096 < editor_window);
     f.inject(&session, "steer", "Use the approved API.");
     let (body, req2) = f.next();
     drop(req);
@@ -450,7 +458,7 @@ fn guidance_remains_live_and_the_smaller_editor_window_gets_only_the_plan() {
         None,
     );
     assert_eq!(status, 200, "{context}");
-    assert_eq!(context["window"], 14_000);
+    assert_eq!(context["window"], editor_window);
     assert_eq!(context["model"], "editor-model");
 }
 
