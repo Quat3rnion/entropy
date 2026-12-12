@@ -92,11 +92,7 @@ fn mode_off_runs_commands_through_a_persistent_terminal_session() {
     let first = call(
         &fx,
         "managed_shell",
-        json!(format!(
-            "New-Item -ItemType Directory -Force -Path '{}' | Out-Null; Set-Location -LiteralPath '{}'; Write-Output 'marker-one'",
-            sub.display(),
-            sub.display()
-        )),
+        json!("Set-Location -LiteralPath '.\\nested' -ErrorAction Stop; Write-Output 'marker-one'"),
     )
     .expect("Mode::Off runs the worker unconfined");
     assert!(first.contains("marker-one"), "output was: {first}");
@@ -110,11 +106,14 @@ fn mode_off_runs_commands_through_a_persistent_terminal_session() {
     let second = call(
         &fx,
         "managed_shell",
-        json!("Write-Output ('cwd=' + (Get-Location).ProviderPath)"),
+        json!(format!(
+            "if ((Get-Location).ProviderPath -eq '{}') {{ Write-Output 'cwd-restored' }} else {{ Write-Output (Get-Location).ProviderPath }}",
+            sub.to_string_lossy().replace('\'', "''")
+        )),
     )
     .expect("the session stays open for the next command");
     assert!(
-        second.contains(&sub.to_string_lossy().into_owned()),
+        second.contains("cwd-restored"),
         "the session did not persist the cwd: {second}"
     );
     // And the management tool sees the session the commands created.
