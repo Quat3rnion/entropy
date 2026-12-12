@@ -159,6 +159,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Install the verified NSIS compiler
+        run: bash scripts/ci-install-nsis.sh
       - name: Build the NSIS installer
         run: bash scripts/release-windows.sh out
       - name: Verify install and uninstall

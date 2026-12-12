@@ -260,6 +260,8 @@ jobs:
       - name: Test Windows SSH client process containment
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         run: cargo test --locked -p harness --test windows_ssh
+      - name: Install the verified NSIS compiler
+        run: bash scripts/ci-install-nsis.sh
       - name: Stage the Windows installer from the test build
         env:
           ENTROPY_WINDOWS_SKIP_BUILD: '1'
