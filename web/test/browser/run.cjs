@@ -49,6 +49,7 @@ names.push('plan-review');
 names.push('pillnav');
 names.push('pairing');
 names.push('push');
+names.push('auth-polling');
 names.push('refresh-flash');
 names.push('state-art');
 names.push('acp');

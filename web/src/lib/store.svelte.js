@@ -563,11 +563,14 @@ export async function refreshRuns() {
   try { ui.runs = await api('/runs'); } catch { /* keep the last list; the Runs tab shows its own error */ }
 }
 
-let timer, clockTimer;
+let timer, clockTimer, pollGen = 0;
 export function startPolling() {
   stopPolling();
+  const gen = pollGen; // the stop above retired every earlier loop; this generation is ours alone
   const loop = async () => {
+    if (gen !== pollGen) return;
     if (!document.hidden && !ui.busy) await Promise.all([refreshHealth(), refreshBoard(), refreshDetail(), refreshSessions(), refreshProjects(), refreshUsage(), refreshRuns(), refreshAgents(), refreshReadiness()]);
+    if (gen !== pollGen) return; // a stop during the refreshes must not reschedule the timer
     timer = setTimeout(loop, 5000);
   };
   timer = setTimeout(loop, 5000);
@@ -577,7 +580,7 @@ export function startPolling() {
   refreshHealth(); refreshSessions(); refreshProjects(); refreshUsage(); refreshRuns(); refreshAgents(); refreshReadiness();
   return stopPolling;
 }
-export function stopPolling() { clearTimeout(timer); clearInterval(clockTimer); }
+export function stopPolling() { pollGen++; clearTimeout(timer); clearInterval(clockTimer); }
 
 export function togglePin(id) { ui.pinned = toggleIn(ui.pinned, id); }
 export function toggleArchive(id) {
