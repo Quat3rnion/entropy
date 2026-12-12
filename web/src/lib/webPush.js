@@ -63,6 +63,10 @@ export async function enablePush() {
 }
 export const readPush = () => client.status();
 export const mutePush = projects => exclusive(() => client.mute(projects));
+// Boolean only: the panel offers a cleanup retry without disclosing installation details.
+export const pendingPush = () => client.pending().catch(() => false);
+// A replacement may have enrolled in another tab since the panel loaded.
+export const retryPendingPush = () => exclusive(() => client.retryPending());
 async function unsubscribe() {
   const reg = await navigator.serviceWorker?.getRegistration(scope);
   if (reg?.scope === scope) {
@@ -75,12 +79,13 @@ async function unsubscribe() {
 export async function disablePush() {
   if (!globalThis.indexedDB || !navigator.locks) return;
   await exclusive(async () => {
-    if (!await env.read()) return;
+    if (!await env.read() && !(await env.readPending()).length) return;
     try { await client.disable(); }
     finally { await unsubscribe(); }
   });
 }
 
-// A remote outage must not prevent sign-out. The controller invalidates
-// the session, and the local record is removed before remote revocation.
+// A remote outage must not prevent sign-out. The controller invalidates the
+// session and the local record goes at once; a removal that failed offline
+// stays queued (per panel base) until a later attempt has both remotes confirm.
 export const clearPush = () => disablePush().catch(() => {});

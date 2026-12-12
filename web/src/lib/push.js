@@ -16,20 +16,38 @@ function transport({base, pin, request}) {
       redirect:'error', referrerPolicy:'no-referrer', cache:'no-store', signal:AbortSignal.timeout(12000),
       ...(payload && {headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)})
     });
-    if (!response.ok) throw new Error('Push request failed.');
-    return method === 'DELETE' ? null : response.json();
+    if (!response.ok) { const error = new Error('Push request failed.'); error.response = response; throw error; }
+    const result = await response.json();
+    // A confirmed removal always carries {"revoked":true}; any other 200 body fails closed.
+    if (method === 'DELETE') requireMatch(result?.revoked === true);
+    return method === 'DELETE' ? null : result;
   }
-  return {
-    create: () => send(root, 'same-origin', 'POST', {}),
-    controller(row, suffix = '', method = 'GET', payload) {
-      requireMatch(row.base === base && validId(row.registration_id));
-      return send(`${root}/${row.registration_id}${suffix}`, 'same-origin', method, payload);
-    },
-    relay(row, endpoint, payload) {
-      requireMatch(trusted(pin) && row.relay_origin === pin);
-      return send(`${pin}/v1/${endpoint}`, 'omit', 'POST', payload);
-    }
+  // A removal repeats only after a crash lost its success flag. The controller then answers 404 and the
+  // relay 409 already_revoked; those exact bodies are verified terminal absence, so the tracked removal
+  // completes. Any other failure (403 invalid_capability, 5xx, network) stays a failure.
+  const gone = async (error, status, code) => {
+    const response = error?.response;
+    if (response?.status !== status) return false;
+    try { return (await response.json())?.error === code; } catch { return false; }
   };
+  function controller(row, suffix = '', method = 'GET', payload) {
+    requireMatch(row.base === base && validId(row.registration_id));
+    return send(`${root}/${row.registration_id}${suffix}`, 'same-origin', method, payload);
+  }
+  function relay(row, endpoint, payload) {
+    requireMatch(trusted(pin) && row.relay_origin === pin);
+    return send(`${pin}/v1/${endpoint}`, 'omit', 'POST', payload);
+  }
+  async function removeController(row) {
+    try { return await controller(row, '', 'DELETE'); }
+    catch (error) { if (await gone(error, 404, 'Registration not found.')) return null; throw error; }
+  }
+  async function revokeBinding(row) {
+    try { return await relay(row, 'revoke', {binding_id:row.binding_id, capability:row.revoke_capability})
+      .then(result => requireMatch(result?.revoked === true)); }
+    catch (error) { if (await gone(error, 409, 'already_revoked')) return null; throw error; }
+  }
+  return {create: () => send(root, 'same-origin', 'POST', {}), controller, relay, removeController, revokeBinding};
 }
 
 function verify(row, metadata, pin) {
@@ -61,15 +79,31 @@ async function prove(env, relay, row, token) {
 }
 
 export function pushClient(env) {
-  const {create, controller, relay} = transport(env);
-  async function remove(row) {
-    const jobs = [controller(row, '', 'DELETE')];
-    if (row.binding_id) jobs.push(relay(row, 'revoke', {binding_id:row.binding_id, capability:row.revoke_capability})
-      .then(result => requireMatch(result.revoked === true)));
-    const results = await Promise.allSettled(jobs);
-    requireMatch(results.every(r => r.status === 'fulfilled'));
+  const {create, controller, relay, removeController, revokeBinding} = transport(env);
+  const queued = async () => (await env.readPending()) ?? [];
+  // Each outcome is persisted in its own storage transaction: a retry runs only the operations still outstanding.
+  async function mark(entry, field) {
+    entry[field] = true;
+    await env.markPending(entry, field);
+  }
+  async function finish(entry) {
+    // Both remotes are attempted independently: a failed or timed-out controller call must not skip the revoke.
+    const attempts = [entry.controller_done ? null : removeController(entry), entry.binding_id && !entry.relay_done ? revokeBinding(entry) : null];
+    const results = await Promise.allSettled(attempts.map(a => a ?? Promise.resolve(null)));
+    const marks = [];
+    if (results[0].status === 'fulfilled' && attempts[0]) marks.push(mark(entry, 'controller_done'));
+    if (results[1].status === 'fulfilled' && attempts[1]) marks.push(mark(entry, 'relay_done'));
+    await Promise.allSettled(marks);
+    if (entry.controller_done && (!entry.binding_id || entry.relay_done)) { await env.dropPending(entry); return; }
+    // Fail closed: report the first failure; the entry stays queued with its confirmed outcomes for a retry.
+    const failure = results.find(r => r.status === 'rejected');
+    throw failure ? failure.reason : new Error('Push removal incomplete.');
+  }
+  async function retryPending() {
+    for (const kept of await queued()) await finish(kept);
   }
   return {
+    retryPending,
     async enable() {
       requireMatch(trusted(env.pin) && !await env.read());
       const {controller_id, registration_id, relay_origin, active} = await create();
@@ -87,7 +121,7 @@ export function pushClient(env) {
         await env.write({...row, active:true, expires_at:Math.min(expires_at, result.expires_at)});
         return confirmed;
       } catch (error) {
-        await remove(row).catch(() => {});
+        await Promise.allSettled([removeController(row), ...(row.binding_id ? [revokeBinding(row)] : [])]);
         throw error;
       }
     },
@@ -104,10 +138,12 @@ export function pushClient(env) {
     },
     async disable() {
       const row = await env.read();
-      if (!row) return;
-      await env.write(null);
-      await remove(row);
-    }
+      if (!row) return retryPending();
+      await env.deactivate(row); // one transaction: queue the cleanup and clear the local record together
+      await finish(row);
+    },
+    // Boolean only: the panel offers a retry without disclosing installation details.
+    async pending() { return (await queued()).length > 0; }
   };
 }
 

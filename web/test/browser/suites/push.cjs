@@ -1,4 +1,5 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
 
 module.exports = suite('push', [
   {name:'Linux desktop CSP has no Web Push channel',viewports:['desktop'],noWaitRows:true,fn:async t => {
@@ -24,6 +25,49 @@ module.exports = suite('push', [
     assert.match(await t.page.locator('.panel:has(#nt-h)').innerText(), /does not support Web Push/);
     assert.equal(await t.page.getByRole('button', {name: 'Enable push'}).count(), 0);
     assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }},
+  {name: 'Push: a reloaded pending cleanup offers a details-free retry', viewports: ['desktop'], noWaitRows: true, fn: async t => {
+    const {page} = t;
+    const base = t.BASE + 'api'; // apiBase(import.meta.url) of the production bundle
+    let deletes = 0;
+    await page.addInitScript(([key, base]) => new Promise((resolve, reject) => {
+      const open = indexedDB.open('entropy-push', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('installs');
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('installs', 'readwrite');
+        tx.objectStore('installs').put([{controller_id: 'controller', registration_id: 'reloaded-reg', relay_origin: 'https://relay.invalid',
+          base, sender: '123', active: true, expires_at: 2100000000}], key);
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => reject(tx.error);
+      };
+      open.onerror = () => reject(open.error);
+    }), [`${base}#pending`, base]);
+    await controller(page, 'push').route(['DELETE /api/push/registrations/{id}'], r => {
+      deletes++;
+      return r.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({revoked: true})});
+    }, {url: '**/api/push/registrations/reloaded-reg'});
+    await t.open({view: 'settings'});
+    await page.locator('.cc-nav').getByRole('button', {name: /^Notifications/}).click();
+    await page.getByText('Checking push settings…').waitFor({state: 'hidden'});
+    const section = page.locator('section[aria-labelledby="push-title"]');
+    const retry = section.getByRole('button', {name: 'Retry pending cleanup'});
+    await retry.waitFor({timeout: 5000});
+    assert.ok(!(await section.innerText()).includes('reloaded-reg'), 'the pending cleanup must not disclose installation details');
+    await t.shot(`push-retry-${t.vp.width}.png`);
+    await retry.press('Enter');
+    for (let i = 0; i < 50 && deletes < 1; i++) await page.waitForTimeout(100);
+    assert.equal(deletes, 1, 'the retry must remove exactly the one pending registration');
+    await retry.waitFor({state: 'hidden', timeout: 5000});
+    assert.ok(!(await section.innerText()).includes('reloaded-reg'), 'a finished cleanup must not disclose installation details');
+    assert.equal(await page.evaluate(key => new Promise(res => {
+      const open = indexedDB.open('entropy-push', 1);
+      open.onsuccess = () => {
+        const db = open.result;
+        const rq = db.transaction('installs').objectStore('installs').get(key);
+        rq.onsuccess = () => { res(rq.result ?? null); db.close(); };
+      };
+    }), `${base}#pending`), null, 'the confirmed cleanup must leave no pending record');
   }},
   // Run on a loopback build with the public placeholders in web/README.md.
   ...process.env.PUSH_FIXTURE === '1' ? [{

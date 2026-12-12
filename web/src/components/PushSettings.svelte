@@ -2,9 +2,9 @@
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import {ui} from '../lib/store.svelte.js';
-  import {pushReason, readPush, enablePush, disablePush, mutePush} from '../lib/webPush.js';
+  import {pushReason, readPush, enablePush, disablePush, mutePush, pendingPush, retryPendingPush} from '../lib/webPush.js';
 
-  let current = $state(null), muted = $state([]), busy = $state(''), error = $state(''), stale = $state(false);
+  let current = $state(null), muted = $state([]), busy = $state(''), error = $state(''), stale = $state(false), cleanup = $state(false);
   const reason = $derived.by(() => { ui.now; return pushReason(ui.auth.principal); });
   const options = $derived((ui.projects ?? []).map(p => ({value:p.id, label:p.name || 'Unnamed project'})));
   const expired = $derived(current && current.expires_at <= ui.now / 1000);
@@ -14,10 +14,12 @@
     error = '';
     busy = action;
     try {
-      if (action === 'Checking') current = await readPush();
+      if (action === 'Checking') { current = await readPush(); cleanup = await pendingPush(); }
       if (action === 'Enabling') current = await enablePush();
       if (action === 'Saving') current = await mutePush([...muted]);
       if (action === 'Disabling') { await disablePush(); current = null; }
+      // A reloaded pending cleanup retries the confirmed removal; only a fully confirmed cleanup clears it.
+      if (action === 'Retrying') { await retryPendingPush(); cleanup = await pendingPush(); current = await readPush(); }
       muted = current?.muted_projects ?? [];
       stale = false;
     } catch {
@@ -28,13 +30,15 @@
         current = null;
         stale = true;
         error = 'Could not confirm removal from the controller and relay.';
+      } else if (action === 'Retrying') {
+        error = 'Could not confirm removal from the controller and relay.';
       } else if (action === 'Saving') error = 'Could not save the muted projects. Try again.';
       else error = 'Could not enable push. Check notification permission and the controller’s relay configuration.';
     } finally { busy = ''; }
   }
   onMount(() => {
     if (globalThis.indexedDB && navigator.locks) run('Checking');
-    const refresh = () => { if (!busy && current && !changed) run('Checking'); };
+    const refresh = () => { if (!busy && (current || cleanup) && !changed) run('Checking'); };
     window.addEventListener('focus', refresh);
     return () => window.removeEventListener('focus', refresh);
   });
@@ -45,16 +49,19 @@
     <h3 id="push-title">Push on this device</h3>
     {#if current || stale}
       <button class="btn small" disabled={!!busy} onclick={() => run('Disabling')}>Disable push</button>
+    {:else if cleanup}
+      <button class="btn small" disabled={!!busy} onclick={() => run('Retrying')}>Retry pending cleanup</button>
     {:else if !reason}
       <button class="btn small" disabled={!!busy} onclick={() => run('Enabling')}>Enable push</button>
     {/if}
   </div>
   <p class="hint" role="status">
-    {#if busy}{busy} push settings…
+    {#if busy}{busy === 'Retrying' ? 'Retrying pending cleanup…' : `${busy} push settings…`}
     {:else if reason}{reason}
     {:else if expired}Push expired. Disable push and enable it again.
     {:else if current}Enabled until {new Date(current.expires_at * 1000).toLocaleString()}. Signing out turns push off.
-    {:else if !stale}Get alerts for this sign-in. Firebase and the trusted relay receive this device’s push token.
+    {:else if cleanup}The previous removal is not confirmed. Retry the cleanup to finish it; nothing else on this device changes.
+    {:else if !stale}Get alerts for this sign-in. Firebase and the trusted relay receive this device's push token.
     {/if}
   </p>
   {#if current && !expired && !reason}
