@@ -377,8 +377,79 @@ pub(super) fn current_request(
         )
         .optional()
         .map_err(board_io)?;
-    if read(db, id)?.is_some_and(|p| p.state == State::Abandoned) {
+    // A terminal success or an abandonment resolved the request. Active,
+    // failed and closed publications still own the card.
+    if read(db, id)?.is_some_and(|p| {
+        matches!(
+            p.state,
+            State::Abandoned | State::Merged | State::SecondaryPublished
+        )
+    }) {
         return Ok(None);
     }
     row.as_deref().map(review::decode).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Policy;
+
+    fn done_card_with(state: State) -> (Board, Card) {
+        let board = Board::open_in_memory().unwrap();
+        let project = board.create_project("Work").unwrap();
+        let card = board
+            .create_card(&project.id, "Published", "", 1, &[])
+            .unwrap();
+        let db = board.lock().unwrap();
+        db.execute(
+            "INSERT INTO attempts VALUES ('att-1', ?1, 'finished', ?2)",
+            params![
+                card.id.clone(),
+                json!({"finished_at": "2026-01-01T00:00:00Z"}).to_string()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE cards SET status='done' WHERE id=?1",
+            [card.id.clone()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO events (at, card_id, kind, detail)
+             VALUES ('2026-01-01T00:00:00Z', ?1, 'review.publish_requested', ?2)",
+            params![card.id, json!({"attempt_id": "att-1"}).to_string()],
+        )
+        .unwrap();
+        let mut row = Publication::requested(
+            &card,
+            "att-1",
+            &"a".repeat(40),
+            &json!({"regression": "passed"}),
+            Policy::AutoMerge,
+            None,
+        );
+        row.state = state;
+        write(&db, &card, &row).unwrap();
+        drop(db);
+        (board, card)
+    }
+
+    #[test]
+    fn successful_publication_allows_reopen_while_pending_guards_stay() {
+        for state in [State::Merged, State::SecondaryPublished] {
+            let (board, card) = done_card_with(state);
+            let reopened = board.move_card_status(&card.id, CardStatus::Ready);
+            assert!(
+                reopened.is_ok(),
+                "{state:?} must not block reopening: {reopened:?}"
+            );
+            assert_eq!(reopened.unwrap().status, CardStatus::Ready);
+        }
+        for state in [State::DraftOpen, State::Failed, State::Closed] {
+            let (board, card) = done_card_with(state);
+            let blocked = board.move_card_status(&card.id, CardStatus::Ready);
+            assert!(blocked.is_err(), "{state:?} still owns the card");
+        }
+    }
 }

@@ -200,10 +200,10 @@ impl Board {
                 LIMIT ?2
              ), completed AS (
                 SELECT r.id,
-                       CASE WHEN json_extract(h.metadata_json,'$.publication.state')='merged'
+                       CASE WHEN json_extract(h.metadata_json,'$.publication.state') IN ('merged','secondary_published')
                             THEN json_extract(h.metadata_json,'$.publication.attempt_id')
                             ELSE json_extract(h.metadata_json,'$.review.attempt_id') END attempt,
-                       CASE WHEN json_extract(h.metadata_json,'$.publication.state')='merged'
+                       CASE WHEN json_extract(h.metadata_json,'$.publication.state') IN ('merged','secondary_published')
                             THEN json_extract(h.metadata_json,'$.publication.candidate_revision')
                             ELSE json_extract(h.metadata_json,'$.review.candidate_revision') END revision
                 FROM related r LEFT JOIN cards c ON c.id=r.id
@@ -1145,6 +1145,81 @@ mod tests {
         }
         board.mark_running(id).unwrap();
         board.complete_card(id, "Complete", "{}").unwrap();
+    }
+
+    #[test]
+    fn split_prerequisites_read_secondary_published_evidence() {
+        let board = Arc::new(Board::open_in_memory().unwrap());
+        let project = board.create_project("Work").unwrap();
+        let source = board
+            .create_card(&project.id, "Source", "", 1, &[])
+            .unwrap();
+        let prereq = board
+            .create_card(&project.id, "Prerequisite", "", 1, &[])
+            .unwrap();
+        let dependent = board
+            .create_card(&project.id, "Dependent", "", 1, &[])
+            .unwrap();
+        let revision = "a".repeat(40);
+        let base = "b".repeat(40);
+        let db = board.lock().unwrap();
+        db.execute(
+            "INSERT INTO auto_triage_children VALUES (?1, ?2, 1), (?3, ?2, 2)",
+            params![dependent.id, source.id, prereq.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO deps VALUES (?1, ?2)",
+            params![dependent.id, prereq.id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE cards SET status='done' WHERE id=?1",
+            [prereq.id.clone()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO attempts VALUES ('att-secondary', ?1, 'finished', '{}')",
+            [prereq.id.clone()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO review_candidates VALUES ('att-secondary', '{}', ?1, ?2)",
+            params![
+                revision,
+                serde_json::json!({"regression": "passed", "base_revision": base}).to_string()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO card_handoffs VALUES (?1, 'Published to the secondary', ?2, '2026-01-01T00:00:00Z')",
+            params![
+                prereq.id,
+                serde_json::json!({
+                    "checks_passed": ["regression", "base"],
+                    "publication": {
+                        "state": "secondary_published",
+                        "attempt_id": "att-secondary",
+                        "candidate_revision": revision,
+                        "base_revision": base
+                    }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        drop(db);
+        // The exact verified commit is readable evidence: the dependent is gated
+        // by the local integration proof, not left waiting on missing evidence.
+        assert_eq!(
+            board.split_prerequisites(&dependent.id).unwrap(),
+            [SplitPrerequisite {
+                card_id: prereq.id.clone(),
+                attempt_id: Some("att-secondary".into()),
+                revision: Some(revision),
+                base: Some(base),
+            }]
+        );
     }
 
     #[test]
