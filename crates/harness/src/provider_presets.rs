@@ -100,7 +100,7 @@ const GEMINI_CLI_URL: &str = "https://cloudcode-pa.googleapis.com";
 
 #[rustfmt::skip]
 static CATALOG: &[Entry] = &[
-    Entry("openai", "OpenAI", OpenAI, "https://api.openai.com", BEARER, true),
+    Entry("openai", "OpenAI", OpenAI, "https://api.openai.com/v1", BEARER, true),
     Entry("deepseek", "DeepSeek", OpenAI, "https://api.deepseek.com", BEARER, true),
     Entry("kimi", "Moonshot Kimi", OpenAI, "https://api.moonshot.ai/v1", BEARER, true),
     Entry("zai", "Z.ai", OpenAI, "https://api.z.ai/api/paas/v4", BEARER, true),
@@ -123,8 +123,8 @@ static CATALOG: &[Entry] = &[
     Entry("zai-messages", "Z.ai (Messages)", Anthropic, "https://api.z.ai/api/anthropic", BEARER, true),
     Entry("zai-china-messages", "Z.ai China (Messages)", Anthropic, "https://open.bigmodel.cn/api/anthropic", BEARER, true),
     Entry("minimax-messages", "MiniMax (Messages)", Anthropic, "https://api.minimax.io/anthropic", BEARER, true),
-    Entry("openrouter-messages", "OpenRouter (Messages)", Anthropic, "https://openrouter.ai/api/v1/messages", BEARER, true),
-    Entry("ark-messages", "Volcengine Ark (Messages)", Anthropic, "https://ark.cn-beijing.volces.com/api/compatible/v1/messages", BEARER, true),
+    Entry("openrouter-messages", "OpenRouter (Messages)", Anthropic, "https://openrouter.ai/api", BEARER, true),
+    Entry("ark-messages", "Volcengine Ark (Messages)", Anthropic, "https://ark.cn-beijing.volces.com/api/compatible", BEARER, true),
 
     Entry("gemini", "Google Gemini", Gemini, "https://generativelanguage.googleapis.com", Key("x-goog-api-key"), true),
     Entry("gemini-cli", "Gemini CLI (Code Assist)", Gemini, GEMINI_CLI_URL, OAuth, true),

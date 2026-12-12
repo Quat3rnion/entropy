@@ -6,7 +6,7 @@ use harness::provider_presets::{get, oauth_flows, presets, AuthFlow, WireKind};
 fn lookup_is_exact_and_returns_an_owned_preset() {
     let mut openai = get("openai").expect("OpenAI preset");
     assert_eq!(openai.kind, WireKind::OpenAI);
-    assert_eq!(openai.base_url, "https://api.openai.com");
+    assert_eq!(openai.base_url, "https://api.openai.com/v1");
     assert!(openai.verified);
     assert!(presets().contains(&openai));
     assert_eq!(
@@ -27,7 +27,7 @@ fn roster_has_unique_ids_and_exact_verified_base_urls() {
 
     #[rustfmt::skip]
     let required = [
-        ("openai", OpenAI, "https://api.openai.com"),
+        ("openai", OpenAI, "https://api.openai.com/v1"),
         ("deepseek", OpenAI, "https://api.deepseek.com"),
         ("kimi", OpenAI, "https://api.moonshot.ai/v1"),
         ("zai", OpenAI, "https://api.z.ai/api/paas/v4"),
@@ -49,8 +49,8 @@ fn roster_has_unique_ids_and_exact_verified_base_urls() {
         ("zai-messages", Anthropic, "https://api.z.ai/api/anthropic"),
         ("zai-china-messages", Anthropic, "https://open.bigmodel.cn/api/anthropic"),
         ("minimax-messages", Anthropic, "https://api.minimax.io/anthropic"),
-        ("openrouter-messages", Anthropic, "https://openrouter.ai/api/v1/messages"),
-        ("ark-messages", Anthropic, "https://ark.cn-beijing.volces.com/api/compatible/v1/messages"),
+        ("openrouter-messages", Anthropic, "https://openrouter.ai/api"),
+        ("ark-messages", Anthropic, "https://ark.cn-beijing.volces.com/api/compatible"),
         ("gemini", Gemini, "https://generativelanguage.googleapis.com"),
         ("gemini-cli", Gemini, "https://cloudcode-pa.googleapis.com"),
         ("bedrock-native", Bedrock, "https://bedrock-runtime.us-east-1.amazonaws.com"),

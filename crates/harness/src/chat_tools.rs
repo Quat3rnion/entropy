@@ -243,7 +243,24 @@ fn request_status_error(
 }
 
 const ERROR_SNIPPET_BYTES: usize = 4096;
-pub(crate) const MAX_RETRIES: u32 = 4;
+
+/// The retry policy saved on one provider: extra attempts after the first and
+/// the first backoff step. Unset means one attempt, the same reading every
+/// other request path uses.
+#[derive(Clone, Copy)]
+struct RetryPolicy {
+    max: u32,
+    base: Duration,
+}
+
+impl RetryPolicy {
+    fn of(provider: &ProviderConfig) -> Self {
+        Self {
+            max: provider.max_retries.unwrap_or(0),
+            base: Duration::from_millis(provider.retry_base_delay_ms.unwrap_or(500)),
+        }
+    }
+}
 
 fn redact_error(data: &[u8], secret: Option<&str>) -> String {
     let text = String::from_utf8_lossy(&data[..data.len().min(ERROR_SNIPPET_BYTES)]);
@@ -269,23 +286,22 @@ fn stream_failure(error: &Value, data: &str, secret: Option<&str>) -> ChatModelE
     }
 }
 
-fn retry_delay(retry: u32, retry_after: Option<Duration>) -> Duration {
-    let base = 500 * (1 << retry);
-    let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) * base / (256 * 4);
+fn retry_delay(retry: u32, retry_after: Option<Duration>, policy: RetryPolicy) -> Duration {
+    let backoff = crate::chat_model::retry_backoff(policy.base, retry + 1);
     let requested = retry_after.unwrap_or_default();
-    requested.max(Duration::from_millis(base + jitter))
+    requested.max(backoff)
 }
 
-fn transient_delay(error: &ChatModelError, retry: u32) -> Option<Duration> {
-    if retry >= MAX_RETRIES {
+fn transient_delay(error: &ChatModelError, retry: u32, policy: RetryPolicy) -> Option<Duration> {
+    if retry >= policy.max {
         return None;
     }
     match error {
-        ChatModelError::NotSent => Some(retry_delay(retry, None)),
+        ChatModelError::NotSent => Some(retry_delay(retry, None, policy)),
         ChatModelError::Transient { retry_after, .. }
             if retry_after.is_none_or(|delay| delay <= crate::chat_model::MAX_RETRY_AFTER) =>
         {
-            Some(retry_delay(retry, *retry_after))
+            Some(retry_delay(retry, *retry_after, policy))
         }
         _ => None,
     }
@@ -609,8 +625,8 @@ impl ModelOnlyTurn {
                 Ok(turn) => break turn,
                 Err(error @ ChatModelError::NotSent) => {
                     settle_unsent().map_err(|_| ModelOnlyRequestError::Accounting)?;
-                    let delay =
-                        transient_delay(&error, retries).ok_or(ModelOnlyRequestError::NotSent)?;
+                    let delay = transient_delay(&error, retries, RetryPolicy::of(provider))
+                        .ok_or(ModelOnlyRequestError::NotSent)?;
                     drop(permit);
                     std::thread::sleep(delay);
                     permit = wait_provider_slot(gate, Some(queue), provider, || {
@@ -865,8 +881,28 @@ pub(crate) mod provider_recovery_tests {
         });
     }
 
+    fn recovery_policy_fixture(
+        max_retries: Option<u32>,
+        retry_base_delay_ms: Option<u64>,
+    ) -> ProviderConfig {
+        let mut provider = ProviderStore::open_in_memory()
+            .unwrap()
+            .create(
+                "fixture",
+                ProviderKind::Local,
+                "model",
+                None,
+                crate::provider_config::AuthSource::None,
+            )
+            .unwrap();
+        provider.max_retries = max_retries;
+        provider.retry_base_delay_ms = retry_base_delay_ms;
+        provider
+    }
+
     #[test]
     fn provider_recovery_honors_retry_after_or_skips_retry() {
+        let policy = RetryPolicy::of(&recovery_policy_fixture(Some(4), Some(500)));
         for (seconds, expected) in [(39, Some(39)), (60, Some(60)), (121, None)] {
             let error = ChatModelError::Transient {
                 message: "fixture throttle".into(),
@@ -874,15 +910,33 @@ pub(crate) mod provider_recovery_tests {
                 rejected_before_inference: true,
             };
             assert_eq!(
-                transient_delay(&error, 0),
+                transient_delay(&error, 0, policy),
                 expected.map(Duration::from_secs)
             );
         }
-        for retry in 0..MAX_RETRIES {
-            let base = Duration::from_millis(500 << retry);
-            assert!((base..=base * 5 / 4).contains(&retry_delay(retry, None)));
-        }
-        assert!(transient_delay(&ChatModelError::NotSent, MAX_RETRIES).is_none());
+        // The saved base delay and retry count decide when a connector
+        // failure is re-sent: one attempt per step, doubling, then stop.
+        let policy = RetryPolicy::of(&recovery_policy_fixture(Some(2), Some(7)));
+        assert_eq!(
+            transient_delay(&ChatModelError::NotSent, 0, policy),
+            Some(Duration::from_millis(7))
+        );
+        assert_eq!(
+            transient_delay(&ChatModelError::NotSent, 1, policy),
+            Some(Duration::from_millis(14))
+        );
+        assert_eq!(transient_delay(&ChatModelError::NotSent, 2, policy), None);
+        // An unknown outcome is never re-sent, whatever the budget.
+        let budget = RetryPolicy::of(&recovery_policy_fixture(Some(4), Some(500)));
+        assert!(transient_delay(&ChatModelError::Unknown, 0, budget).is_none());
+        assert!(transient_delay(
+            &ChatModelError::GatewayRetryAfter {
+                retry_after: Duration::from_secs(1)
+            },
+            0,
+            budget
+        )
+        .is_none());
     }
 
     #[test]
@@ -909,7 +963,7 @@ pub(crate) mod provider_recovery_tests {
         // Reserve this port without listening. The first connect must fail
         // until the fixture starts listening on the same socket.
         let (socket, endpoint) = paused_listener();
-        let provider = ProviderStore::open_in_memory()
+        let mut provider = ProviderStore::open_in_memory()
             .unwrap()
             .create(
                 "fixture",
@@ -919,6 +973,11 @@ pub(crate) mod provider_recovery_tests {
                 crate::provider_config::AuthSource::None,
             )
             .unwrap();
+        // One configured retry: the durable path only re-sends a refused
+        // connection under the provider's saved policy. The base delay must
+        // outlast the fixture's 200 ms listener start.
+        provider.max_retries = Some(1);
+        provider.retry_base_delay_ms = Some(300);
         let turn = ModelOnlyTurn::new(true, &provider).unwrap();
         let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
         let permit = gate.try_acquire_owned(&provider.id).unwrap();
@@ -954,6 +1013,74 @@ pub(crate) mod provider_recovery_tests {
             assert_eq!(reply.text.as_deref(), Some("ready"));
             listener.join().unwrap();
         });
+    }
+
+    /// The saved retry policy decides how many requests one turn sends: zero
+    /// retries is exactly one request, N retries are one attempt plus N
+    /// re-sends, and an unknown-outcome failure is never re-sent at any count.
+    #[test]
+    fn adapter_retry_requests_follow_the_saved_provider_policy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (status, max_retries, expected) in [
+            (429u16, Some(0u32), 1usize),
+            (429, Some(2), 3),
+            // 502 is an unknown outcome: the request may have run.
+            (502, Some(2), 1),
+        ] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", server.server_addr());
+            let providers = Arc::new(ProviderStore::open_in_memory().unwrap());
+            let mut provider = providers
+                .create(
+                    "fixture",
+                    ProviderKind::Local,
+                    "model",
+                    Some(&endpoint),
+                    crate::provider_config::AuthSource::None,
+                )
+                .unwrap();
+            provider.max_retries = max_retries;
+            provider.retry_base_delay_ms = Some(5);
+            let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
+            let permit = gate.try_acquire_owned(&provider.id).unwrap();
+            let adapter = ProviderAdapter::new(provider.clone(), None, vec![], None)
+                .with_fixed_target(
+                    permit,
+                    providers.clone(),
+                    gate.clone(),
+                    Arc::new(crate::provider_queue::ProviderQueue::open_in_memory().unwrap()),
+                    true,
+                )
+                .with_send_validation(|| Ok(()));
+            let served = Arc::new(AtomicUsize::new(0));
+            let counter = served.clone();
+            std::thread::spawn(move || {
+                while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(30)) {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let mut body = String::new();
+                    let _ = request.as_reader().read_to_string(&mut body);
+                    let mut response =
+                        tiny_http::Response::from_string(r#"{"error":{"message":"slow down"}}"#)
+                            .with_status_code(tiny_http::StatusCode(status));
+                    if status == 429 {
+                        response = response.with_header(
+                            tiny_http::Header::from_bytes("retry-after", "0").unwrap(),
+                        );
+                    }
+                    let _ = request.respond(response);
+                }
+            });
+            let result = adapter.infer(&[ModelMessage::User("hello".into())]);
+            assert!(
+                result.is_err(),
+                "a permanently failing endpoint must fail: {result:?}"
+            );
+            assert_eq!(
+                served.load(Ordering::SeqCst),
+                expected,
+                "status {status}, max_retries {max_retries:?}"
+            );
+        }
     }
 }
 
@@ -2704,10 +2831,11 @@ impl ModelAdapter for ProviderAdapter {
                         record.errors += 1;
                         record.sample.latency_ms += latency;
                     }
+                    let policy = RetryPolicy::of(&active.provider);
                     if let Some(delay) = self
                         .validate_send
                         .as_ref()
-                        .and_then(|_| transient_delay(&error, retries))
+                        .and_then(|_| transient_delay(&error, retries, policy))
                         .filter(|delay| *delay <= retry_budget)
                     {
                         drop(active.permit.take());
