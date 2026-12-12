@@ -202,14 +202,85 @@ module.exports = suite('explorer', [
     await dragTo(t, c.id, 'paused'); await t.page.waitForFunction(id => !!document.querySelector(`.k-col[data-status="paused"] [data-card="${id}"]`), c.id, {timeout: 3000}); assert.equal(await col(t, 'ready').locator(`[data-card="${c.id}"]`).count(), 0, 'card is still in the old column');
     assert.match(await card(t, c.id).getAttribute('aria-label'), /moving/); assert.deepEqual(reqs.map(r => r.b), [{status: 'paused'}]); assert.ok(reqs[0].u.includes(c.id)); await t.shot('ex-kanban-optimistic.png'); release(); await t.page.locator('.note.ok', {hasText: `Moved "${c.title}" to paused.`}).waitFor();
   }},
-  {name: 'kanban drag: a refused move goes back to its column and shows the controller error and a rejected receipt (mocked 400)', boardMode: 'kanban', needs: ['cards'], allowResourceErrors: true, fn: async t => {
-    const c = readyCard(t); await mockMove(t, r => json(r, {error: 'invalid transition Ready -> Running'}, 400)); await t.open(); await card(t, c.id).waitFor(); await dragTo(t, c.id, 'running');
-    const bad = t.page.locator('.note.bad[role=alert]', {hasText: 'invalid transition'}); await bad.waitFor(); const txt = await bad.innerText(); assert.match(txt, /invalid transition Ready -> Running/); assert.ok(!/\/cards\/|\(400\)/.test(txt), 'BD-4: path or status in the message'); await bad.locator('summary').click(); assert.match(await bad.locator('code').innerText(), /\/move answered HTTP 400/); assert.equal(await t.page.locator('.note.ok').count(), 0);
+  {name: 'kanban drag: Running requests a real run and keeps the controller refusal and receipt (mocked 400)', boardMode: 'kanban', needs: ['cards'], allowResourceErrors: true, fn: async t => {
+    const c = readyCard(t), reqs = moveReq(t), runs = [];
+    await fake(t.page).route(['POST /api/cards/{card}/auto-run'], r => {
+      runs.push([r.params.card, r.request().postDataJSON()]);
+      return json(r, {error: 'No free checkout'}, 400);
+    });
+    await mockMove(t, r => json(r, {error: 'Unexpected move'}, 400));
+    await t.open(); await card(t, c.id).waitFor(); await dragTo(t, c.id, 'running');
+    const bad = t.page.locator('.note.bad[role=alert]'); await bad.waitFor();
+    assert.deepEqual(reqs, []); assert.deepEqual(runs, [[c.id, {max_attempts: 3}]]);
+    const txt = await bad.innerText(); assert.match(txt, /No free checkout/); assert.ok(!/\/cards\/|\(400\)/.test(txt), 'BD-4: path or status in the message'); await bad.locator('summary').click(); assert.match(await bad.locator('code').innerText(), /\/auto-run answered HTTP 400/); assert.equal(await t.page.locator('.note.ok').count(), 0);
     await t.page.waitForFunction(id => !!document.querySelector(`.k-col[data-status="ready"] [data-card="${id}"]`), c.id, {timeout: 4000}); assert.equal(await col(t, 'running').locator(`[data-card="${c.id}"]`).count(), 0);
-    await t.shot('ex-kanban-rollback.png'); await t.go('settings'); await t.page.locator('.cc-nav').getByRole('button', {name: /action log/}).click(); assert.match(await t.page.locator('#cc-panel').innerText(), /rejected[\s\S]*invalid transition Ready -> Running/);
+    await t.shot('ex-kanban-rollback.png'); await t.go('settings'); await t.page.locator('.cc-nav').getByRole('button', {name: /action log/}).click(); assert.match(await t.page.locator('#cc-panel').innerText(), /rejected[\s\S]*No free checkout/);
+  }},
+  {name: 'kanban: a pending run guards just its card while polling and other moves continue', boardMode: 'kanban', needs: ['cards'], fn: async t => {
+    const c = readyCard(t), other = t.data.cards.find(row => row.status === 'triage'), runs = [], moves = moveReq(t);
+    if (!other) throw new Skip('no triage card');
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    await fake(t.page).route(['POST /api/cards/{card}/auto-run'], async r => {
+      runs.push(r.params.card);
+      await gate;
+      return json(r, {card_id: c.id, status: 'review', card_state: 'review', steps: 1, checks: {}, error: null, steps_summary: []});
+    });
+    await mockMove(t, r => json(r, {...other, ...cardMoves.todo}));
+    const dropRight = async id => {
+      await card(t, id).press('Space');
+      await t.page.keyboard.press('ArrowRight');
+      await t.page.keyboard.press('Enter');
+    };
+    await t.open();
+    try {
+      await dropRight(c.id);
+      await card(t, c.id).getByText('moving...').waitFor();
+      await dropRight(c.id);
+      await dropRight(other.id);
+      await t.page.locator('.note.ok', {hasText: 'to todo.'}).waitFor({timeout: 2500});
+      assert.deepEqual(moves.map(r => r.b), [{status: 'todo'}]);
+      await card(t, c.id).click();
+      assert.ok(await t.page.locator('[data-autorun-go]').isDisabled());
+      await t.page.waitForRequest(r => new URL(r.url()).pathname === '/api/board', {timeout: 7500});
+      assert.deepEqual(runs, [c.id]);
+      assert.equal(await card(t, c.id).getAttribute('data-status'), 'ready');
+    } finally { release(); }
+    await t.page.locator('.note.ok', {hasText: 'Run landed on review'}).waitFor();
+    await card(t, c.id).getByText('moving...').waitFor({state: 'hidden'});
+    assert.ok(await t.page.locator('[data-autorun-go]').isEnabled());
   }},
   {name: 'kanban drag: dropping on the same status sends nothing', boardMode: 'kanban', needs: ['cards'], fn: async t => {
     const c = readyCard(t), reqs = moveReq(t); await t.open(); await card(t, c.id).waitFor(); await dragTo(t, c.id, 'ready'); await t.page.waitForTimeout(400); assert.equal(reqs.length, 0); assert.match(await t.page.locator('.note.ok, .note.info').first().innerText().catch(() => ''), /already in ready|^$/);
+  }},
+  {name: 'kanban drag: Triage to Todo uses the operator move without a specification', boardMode: 'kanban', needs: ['cards'], fn: async t => {
+    const c = t.data.cards.find(c => c.status === 'triage'), reqs = moveReq(t);
+    if (!c) throw new Skip('no triage card');
+    await mockMove(t, r => json(r, {...c, ...cardMoves.todo}));
+    await t.open(); await card(t, c.id).waitFor(); await dragTo(t, c.id, 'todo');
+    await t.page.locator('.note.ok', {hasText: 'to todo.'}).waitFor();
+    assert.deepEqual(reqs.map(r => r.b), [{status: 'todo'}]);
+  }},
+  {name: 'kanban keyboard: Review requests the current run, cancel needs confirmation, Plan ready needs a plan', boardMode: 'kanban', needs: ['running'], fn: async t => {
+    const c = t.data.cards.find(c => c.status === 'running'), reqs = moveReq(t), reviews = [];
+    await fake(t.page).route(['POST /api/cards/{card}/review'], r => {
+      reviews.push(r.params.card);
+      return json(r, {...c, ...cardMoves.review});
+    });
+    await t.open();
+    async function drop(steps) {
+      await card(t, c.id).press('Space');
+      for (let i = 0; i < steps; i++) await t.page.keyboard.press('ArrowRight');
+      await t.page.keyboard.press('Enter');
+    }
+    await drop(1);
+    await t.page.getByRole('alert').filter({hasText: 'requires a proposed plan'}).waitFor();
+    let message;
+    t.page.once('dialog', d => { message = d.message(); return d.dismiss(); });
+    await drop(6); assert.match(message, /to canceled/);
+    await drop(4);
+    await t.page.locator('.note.ok', {hasText: 'Requested review'}).waitFor();
+    assert.deepEqual(reviews, [c.id]); assert.deepEqual(reqs, []);
   }},
   {name: 'kanban keyboard: Space picks a card up, Right and Left choose the column, Space drops; Escape cancels without a request', boardMode: 'kanban', viewports: ['desktop', 'mobile'], needs: ['cards'], allowResourceErrors: true, fn: async t => {
     const c = readyCard(t), reqs = moveReq(t); await mockMove(t, r => json(r, {...c, ...cardMoves.paused})); await t.open(); const k = card(t, c.id); await k.focus();
@@ -218,9 +289,20 @@ module.exports = suite('explorer', [
     await k.focus(); await t.page.keyboard.press('Space'); await t.page.keyboard.press('ArrowRight'); await t.page.keyboard.press('ArrowRight'); assert.match(await t.page.locator('.k-wrap [role=status]').innerText(), /Target column Plan ready, status plan_ready/); await t.page.keyboard.press('ArrowRight'); assert.match(await t.page.locator('.k-wrap [role=status]').innerText(), /status paused/); await t.page.keyboard.press('Space');
     await t.page.waitForFunction(() => true); await t.page.locator('.note.ok, .note.bad').first().waitFor(); assert.deepEqual(reqs.map(r => r.b), [{status: 'paused'}]); await t.shot(`ex-kanban-keyboard-${t.vpName}.png`);
   }},
-  {name: 'kanban keyboard: a move to a status the controller does not allow says so while choosing and shows the refusal after', boardMode: 'kanban', needs: ['cards'], allowResourceErrors: true, fn: async t => {
+  ...['running', 'ready'].map(status => ({name: `kanban keyboard: Done opens the completion handoff from ${status} without writing a status`, boardMode: 'kanban', viewports: ['desktop', 'mobile'], needs: ['running'], fn: async t => {
+    const c = status === 'ready' ? readyCard(t) : t.data.cards.find(c => c.status === status), reqs = moveReq(t);
+    await t.open(); await card(t, c.id).press('Space');
+    for (let i = 0; i < (status === 'ready' ? 6 : 5); i++) await t.page.keyboard.press('ArrowRight');
+    assert.match(await t.page.locator('.k-wrap [role=status]').innerText(), /handoff/);
+    await t.page.keyboard.press('Enter');
+    await t.page.locator('[aria-label="Complete"] textarea:focus').waitFor({timeout: 3000});
+    assert.ok(await t.page.getByRole('button', {name: 'Complete card', exact: true}).isDisabled());
+    assert.deepEqual(reqs, []);
+    await t.shot(`ex-kanban-complete-${status}-${t.vpName}.png`);
+  }})),
+  {name: 'kanban keyboard: idle targets show no lifecycle warning and a controller refusal rolls back', boardMode: 'kanban', needs: ['cards'], allowResourceErrors: true, fn: async t => {
     const c = readyCard(t); await mockMove(t, r => json(r, {error: 'invalid transition Ready -> Triage'}, 400)); await t.open(); const k = card(t, c.id); await k.focus(); await t.page.keyboard.press('Space');
-    for (let i = 0; i < 4; i++) await t.page.keyboard.press('ArrowLeft'); assert.match(await t.page.locator('.k-wrap [role=status]').innerText(), /The controller may refuse this move/); await t.page.keyboard.press('Enter'); const refused = t.page.locator('.note.bad[role=alert]', {hasText: 'invalid transition'}); await refused.waitFor(); assert.match(await refused.innerText(), /invalid transition/);
+    for (let i = 0; i < 4; i++) await t.page.keyboard.press('ArrowLeft'); assert.doesNotMatch(await t.page.locator('.k-wrap [role=status]').innerText(), /may refuse/); await t.page.keyboard.press('Enter'); const refused = t.page.locator('.note.bad[role=alert]', {hasText: 'invalid transition'}); await refused.waitFor(); assert.match(await refused.innerText(), /invalid transition/);
     await t.page.waitForFunction(id => !!document.querySelector(`.k-col[data-status="ready"] [data-card="${id}"]`), c.id, {timeout: 4000});
   }},
   {name: 'kanban keyboard: Enter opens the inspector and arrow keys move between cards in a column', boardMode: 'kanban', needs: ['cards'], fn: async t => {
@@ -228,10 +310,10 @@ module.exports = suite('explorer', [
     const cards = t.page.locator('.k-cards').nth(multi).locator('[data-card]'); await cards.first().focus(); await t.page.keyboard.press('ArrowDown'); assert.equal(await t.page.evaluate(() => document.activeElement.dataset.card), await cards.nth(1).getAttribute('data-card'));
     await t.page.keyboard.press('Enter'); await t.page.getByRole('complementary', {name: 'Card inspector'}).waitFor();
   }},
-  {name: 'inspector: "Move to a section" is the non-drag alternative; it warns about moves the controller will probably refuse (mocked)', boardMode: 'kanban', needs: ['cards'], allowResourceErrors: true, fn: async t => {
+  {name: 'inspector: "Move to a section" describes target actions without predicting refusal (mocked)', boardMode: 'kanban', needs: ['cards'], allowResourceErrors: true, fn: async t => {
     const c = readyCard(t), reqs = moveReq(t); await mockMove(t, r => json(r, {...c, ...cardMoves.paused})); await t.open(); await card(t, c.id).click(); await t.inspect(/^Workflow/);
     const sec = t.page.locator('#insp-panel [aria-label="Move"]'); const go = sec.getByRole('button', {name: 'Move card'}); assert.ok(await go.isDisabled()); const cb = sec.getByRole('combobox', {name: 'Section'}); await cb.click(); await cb.fill('done'); await t.page.keyboard.press('Enter');
-    assert.match(await sec.innerText(), /probably refused/); await cb.click(); await cb.fill('paused'); await t.page.keyboard.press('Enter'); assert.match(await sec.innerText(), /a transition the controller accepts/); await go.click(); await t.page.locator('.note.ok').first().waitFor(); assert.deepEqual(reqs.map(r => r.b), [{status: 'paused'}]);
+    assert.match(await sec.innerText(), /handoff/); await cb.click(); await cb.fill('paused'); await t.page.keyboard.press('Enter'); assert.match(await sec.innerText(), /Move to paused/); await go.click(); await t.page.locator('.note.ok').first().waitFor(); assert.deepEqual(reqs.map(r => r.b), [{status: 'paused'}]);
   }},
   {name: 'section manager: explains the status mapping, offers to save the defaults, and has no id field', boardMode: 'kanban', needs: ['project'], fn: async t => {
     await t.open(); const sm = t.page.getByLabel('Sections', {exact: true}); await sm.locator('summary').click();
@@ -259,7 +341,7 @@ module.exports = suite('explorer', [
     const mk = async title => { const id = (await api('POST', `/projects/${P}/cards`, {title, body: '', priority: 0, dependencies: []})).id; await api('POST', `/cards/${id}/ready`); return id; };
     const a = await mk(uniq('Drag me')), b = await mk(uniq('Key me')), reqs = moveReq(t); await t.open(); await card(t, a).waitFor();
     await dragTo(t, a, 'paused'); await t.page.locator('.note.ok', {hasText: 'to paused.'}).waitFor(); assert.equal((await api('GET', `/cards/${a}`)).status, 'paused'); assert.equal(await col(t, 'paused').locator(`[data-card="${a}"]`).count(), 1);
-    await t.page.getByRole('button', {name: 'Dismiss'}).first().click(); await dragTo(t, a, 'review'); await t.page.locator('.note.bad[role=alert]').waitFor(); assert.match(await t.page.locator('.note.bad').innerText(), /invalid transition Paused -> Review/); assert.equal((await api('GET', `/cards/${a}`)).status, 'paused');
+    await t.page.getByRole('button', {name: 'Dismiss'}).first().click(); await dragTo(t, a, 'review'); await t.page.locator('.note.bad[role=alert]').waitFor(); assert.match(await t.page.locator('.note.bad').innerText(), /Review requires a running attempt/); assert.equal((await api('GET', `/cards/${a}`)).status, 'paused');
     await t.page.waitForFunction(id => !!document.querySelector(`.k-col[data-status="paused"] [data-card="${id}"]`), a, {timeout: 5000}); await t.page.getByRole('button', {name: 'Dismiss'}).first().click();
     const kb = card(t, b); await kb.focus(); await t.page.keyboard.press('Space');
     const statuses = await t.page.locator('.k-col').evaluateAll(cols => cols.map(col => col.dataset.status));
@@ -268,7 +350,7 @@ module.exports = suite('explorer', [
     for (let i = 0; i < steps; i++) await t.page.keyboard.press('ArrowRight');
     assert.match(await t.page.locator('.k-wrap [role=status]').innerText(), /status paused/);
     await t.page.keyboard.press('Space'); await t.page.locator('.note.ok', {hasText: 'to paused.'}).waitFor();
-    assert.equal((await api('GET', `/cards/${b}`)).status, 'paused'); assert.deepEqual(reqs.map(r => r.b.status), ['paused', 'review', 'paused']); await t.shot('ex-kanban-moved.png');
+    assert.equal((await api('GET', `/cards/${b}`)).status, 'paused'); assert.deepEqual(reqs.map(r => r.b.status), ['paused', 'paused']); await t.shot('ex-kanban-moved.png');
   }},
   // ================= Graph =================
   {name: 'graph: the Board / List / Graph switch is a saved preference and the graph draws one node per visible card', boardMode: 'graph', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {

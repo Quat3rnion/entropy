@@ -14,6 +14,7 @@ pub(crate) mod agent_writes;
 pub(crate) mod auto_triage;
 pub(crate) mod best_of;
 mod delegation;
+mod operator_moves;
 pub mod plan;
 pub mod plans;
 mod publication;
@@ -195,7 +196,7 @@ mod move_hint_tests {
     use std::sync::Arc;
 
     #[test]
-    fn each_card_move_hint_matches_the_board_transition() {
+    fn workflow_hints_match_the_phase_transitions() {
         use CardStatus::*;
         let statuses = [
             Draft, Ready, Running, PlanReady, Paused, Blocked, Review, Done, Canceled, Triage,
@@ -225,7 +226,7 @@ mod move_hint_tests {
                     .contains(&json!(to));
                 assert_eq!(
                     accepted,
-                    board.move_card_status(&card.id, to).is_ok(),
+                    board.transition(&card.id, to, "card.moved").is_ok(),
                     "{from:?} -> {to:?}"
                 );
                 fixture.insert(from.as_str().into(), json!({
@@ -1549,12 +1550,6 @@ impl Board {
         self.transition(id, CardStatus::Running, "card.dispatched")
     }
 
-    /// Move a card into a custom section's canonical status. The same
-    /// transition policy applies as for every other lifecycle operation.
-    pub fn move_card_status(&self, id: &str, status: CardStatus) -> Result<Card, BoardError> {
-        self.transition(id, status, "card.moved")
-    }
-
     pub(crate) fn move_goal_card(&self, id: &str, status: CardStatus) -> Result<Card, BoardError> {
         self.transition_checked(id, status, "card.moved", true)
     }
@@ -1670,6 +1665,18 @@ impl Board {
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
         best_of::require_idle(&tx, id)?;
+        Self::force_block_in(&tx, &mut card, kind, reason)?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
+    }
+
+    fn force_block_in(
+        tx: &Connection,
+        card: &mut Card,
+        kind: BlockKind,
+        reason: &str,
+    ) -> Result<(), BoardError> {
+        let id = card.id.as_str();
         let previous: Option<u32> = tx
             .query_row(
                 "SELECT count FROM blocks WHERE card_id = ?1 AND kind = ?2 AND reason = ?3",
@@ -1705,10 +1712,9 @@ impl Board {
         )
         .map_err(board_io)?;
         if card.status != CardStatus::Blocked {
-            Self::move_card(&tx, &mut card, CardStatus::Blocked, "card.blocked", &detail)?;
+            Self::move_card(tx, card, CardStatus::Blocked, "card.blocked", &detail)?;
         }
-        tx.commit().map_err(board_io)?;
-        Ok(card)
+        Ok(())
     }
 
     pub fn unblock_card(&self, id: &str) -> Result<Card, BoardError> {

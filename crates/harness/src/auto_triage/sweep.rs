@@ -19,7 +19,7 @@ impl Controller {
                 .board
                 .project_settings(&project.id)
                 .map_err(|err| err.to_string())?
-                .auto_triage
+                .auto_triage_enabled()
             {
                 continue;
             }
@@ -169,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn default_on_project_triages_once_and_opted_out_project_does_not_contact_model() {
+    fn enabling_dispatch_triages_existing_idea_once_and_leaves_manual_project_alone() {
         let controller =
             Controller::open_fixture(&Controller::scratch("auto-triage-sweep"), 1).unwrap();
         let enabled = controller.board.create_project("Automatic").unwrap();
@@ -180,9 +180,15 @@ mod tests {
                 &manual.id,
                 &ProjectSettings {
                     auto_triage: false,
+                    auto_dispatch: false,
                     ..Default::default()
                 },
             )
+            .unwrap();
+        let mut settings = controller.board.project_settings(&manual.id).unwrap();
+        controller
+            .board
+            .set_project_settings(&enabled.id, &settings)
             .unwrap();
         let source = controller
             .board
@@ -191,6 +197,16 @@ mod tests {
         let untouched = controller
             .board
             .create_triage_card(&manual.id, "Manual intake", "Leave in triage", 0)
+            .unwrap();
+        controller.sweep_auto_triage().unwrap();
+        assert_eq!(
+            controller.board.card(&source.id).unwrap().status,
+            CardStatus::Triage
+        );
+        settings.auto_dispatch = true;
+        controller
+            .board
+            .set_project_settings(&enabled.id, &settings)
             .unwrap();
         let server = Server::http("127.0.0.1:0").unwrap();
         let provider = controller
@@ -221,7 +237,7 @@ mod tests {
                 let request = server
                     .recv_timeout(Duration::from_secs(4))
                     .unwrap()
-                    .expect("the default-enabled card needs one planner request");
+                    .expect("enabling dispatch must schedule the pending idea");
                 let text = json!({
                     "kind": "single",
                     "specification": {

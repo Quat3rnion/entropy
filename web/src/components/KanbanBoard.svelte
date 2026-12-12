@@ -13,7 +13,8 @@
   import ContextMeter from './ContextMeter.svelte';
   import SpendMark from './SpendMark.svelte';
   import {ui, selectCard, moveCard, cardContextOf, cardSpendingOf} from '../lib/store.svelte.js';
-  import {buildColumns, likelyMove, shortId, closesDependency} from '../lib/format.js';
+  import {buildColumns, shortId, closesDependency} from '../lib/format.js';
+  import {moveTarget} from '../lib/boardText.js';
   let {cards, byId} = $props();
   const built = $derived(buildColumns(ui.sections ?? [], cards, {showArchived: ui.filters.showArchived || ui.filters.status.includes('archived')}));
   const cols = $derived(built.columns);
@@ -33,7 +34,6 @@
   const openDeps = c => c.dependencies.filter(d => !closesDependency(byId.get(d)?.status)).length;
   // The card in hand: dragged with the pointer or picked up with the keyboard. Columns show the likely result before the drop.
   const held = $derived(drag ?? (grab ? cards.find(c => c.id === grab.id) ?? null : null));
-  const refused = col => !!held && held.status !== col.section.status && !likelyMove(held, col.section.status);
 
   function dragStart(e, card) { drag = card; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', card.id); }
   function dragEnd() { drag = null; over = ''; }
@@ -47,14 +47,24 @@
       live = 'Move canceled.';
       return;
     }
-    const ok = await moveCard(card.id, col.section.status, card.title);
-    live = ok ? ui.notice : ui.failure;
+    const target = moveTarget(card, col.section.status);
+    const ok = await moveCard(card, col.section.status);
+    live = ok ? (target.action === 'workflow' ? target.hint : ui.notice) : ui.failure;
   }
 
   function cardKey(e, card, ci) {
     if (grab && grab.id === card.id) {
-      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); grab.col = Math.max(0, Math.min(cols.length - 1, grab.col + (e.key === 'ArrowRight' ? 1 : -1))); over = cols[grab.col].section.id; live = `Target column ${cols[grab.col].section.name}, status ${cols[grab.col].section.status}.${likelyMove(card, cols[grab.col].section.status) ? '' : ' The controller may refuse this move.'}`; }
-      else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); const col = cols[grab.col]; const id = card.id; grab = null; over = ''; place(card, col).then(() => queueMicrotask(() => document.querySelector(`[data-card="${id}"]`)?.focus())); }
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        e.preventDefault(); grab.col = Math.max(0, Math.min(cols.length - 1, grab.col + (e.key === 'ArrowRight' ? 1 : -1)));
+        const {section} = cols[grab.col]; over = section.id;
+        board?.children[grab.col]?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+        live = `Target column ${section.name}, status ${section.status}. ${moveTarget(card, section.status).hint}`;
+      }
+      else if (e.key === ' ' || e.key === 'Enter') {
+        e.preventDefault(); const col = cols[grab.col]; const id = card.id; grab = null; over = '';
+        const restore = moveTarget(card, col.section.status).action === 'move';
+        place(card, col).then(() => { if (restore && document.activeElement === document.body) document.querySelector(`[data-card="${id}"]`)?.focus(); });
+      }
       else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); grab = null; over = ''; live = 'Move cancelled.'; }
       return;
     }
@@ -71,11 +81,11 @@
   <p class="sr" role="status" aria-live="assertive">{live}</p>
   <div class="kanban" class:more-left={more.left} class:more-right={more.right} role="group" aria-label="Kanban board" ondragover={edge} {@attach overflowCue}>
     {#each cols as col, ci (col.section.id)}
-      <section class="k-col" class:over={over === col.section.id} class:hint-ok={held && likelyMove(held, col.section.status)} class:hint-no={refused(col)}
-        data-section={col.section.id} data-status={col.section.status} aria-label="{col.section.name}, status {col.section.status}, {col.cards.length} cards" ondragover={e => allow(e, col)} ondragleave={() => { if (over === col.section.id) over = ''; }} ondrop={e => drop(e, col)}>
+      {@const target = held && moveTarget(held, col.section.status)}
+      <section class="k-col" class:over={over === col.section.id} class:hint-ok={target && !['same', 'blocked'].includes(target.action)} class:hint-no={target?.action === 'blocked'}
+        data-section={col.section.id} data-status={col.section.status} aria-label="{col.section.name}, status {col.section.status}, {col.cards.length} cards" ondragover={e => allow(e, col)} ondragleave={e => { if (over === col.section.id && !e.currentTarget.contains(e.relatedTarget)) over = ''; }} ondrop={e => drop(e, col)}>
         <header class="k-head"><span class="badge plain" data-status={col.section.status}><span class="shape" aria-hidden="true"></span>{col.section.name}</span><span class="count">{col.cards.length}</span></header>
         {#if !built.usingDefaults}<p class="k-map xs faint">status {col.section.status}{#if col.shares} | cards show in {col.shares.name}{/if}</p>{/if}
-        {#if over === col.section.id && refused(col)}<p class="k-refuse xs" data-refuse-hint>The controller may refuse this move.</p>{/if}
         <ul class="k-cards plain">
           {#each col.cards as card (card.id)}
             <li><button class="k-card" class:grabbed={grab?.id === card.id} class:dragging={drag?.id === card.id} class:secondary={card.status === 'archived'} draggable="true" data-card={card.id} data-status={card.status}
@@ -91,6 +101,8 @@
             </button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}</li>
           {:else}<li class="k-empty faint small">No cards</li>{/each}
         </ul>
+        {#if over === col.section.id && target?.action === 'blocked'}<p class="k-refuse xs" data-refuse-hint>{target.hint}</p>
+        {:else if over === col.section.id && target && !['same', 'move'].includes(target.action)}<p class="hint xs">{target.hint}</p>{/if}
       </section>
     {/each}
     {#if built.unmapped.length}

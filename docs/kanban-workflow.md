@@ -23,9 +23,10 @@ archive a card and create a remediation child linked to it.
 
 ## Automatic project workflow
 
-Automatic triage is on by default. To opt out for a project, clear
-**Enable automatic triage** in Control Center and save. An existing saved
-off setting stays off. A triage pass can specify one card, split larger work
+Auto-dispatch includes automatic triage, even if the project previously
+disabled triage. To stop both, turn off auto-dispatch, then clear
+**Enable automatic triage** in Control Center and save. You can also run
+triage without auto-dispatch. A triage pass can specify one card, split larger work
 into linked Todo cards, or ask the operator for clarification. The pass
 cannot edit the checkout or use worker tools.
 A split keeps its source card as a tracker; the child cards wait only for
@@ -125,8 +126,7 @@ until the operator publishes or reconciles them.
 No approved reviewer is needed. Without one, a finished card goes to Review
 for a human. With an approved reviewer and `auto_triage` on, a triaged card
 (single or child provenance) still uses the autonomous path and its reviewer
-flow, as before. Manual cards always go to a human reviewer. Automatic triage
-runs only when `auto_triage` is on.
+flow, as before. Manual cards always go to a human reviewer.
 
 The per-card execution override `auto_run` is a legacy opt-in for projects
 that keep auto-dispatch off. With auto-dispatch on, the new sweep also starts

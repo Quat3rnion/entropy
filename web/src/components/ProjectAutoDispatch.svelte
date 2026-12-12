@@ -41,7 +41,8 @@
       <p class="note warn" role="status">Auto-dispatch is unavailable. The controller did not report this setting.</p>
     {:else}
       <form class="form" onsubmit={save}>
-        <label class="check"><input type="checkbox" bind:checked={enabled} {disabled} onchange={() => { message = error = ''; }}> Start Ready cards automatically</label>
+        <label class="check"><input type="checkbox" bind:checked={enabled} {disabled} aria-describedby="dispatch-triage" onchange={() => { message = error = ''; }}> Start Ready cards automatically</label>
+        <p class="hint" id="dispatch-triage">Auto-dispatch also turns on automatic triage.</p>
         <div class="cluster">
           <button class="btn" disabled={disabled || enabled === current}>{saving ? 'Saving…' : 'Save auto-dispatch'}</button>
           <RoleNeed need={role} what="changing auto-dispatch" />

@@ -144,7 +144,9 @@ impl Api {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
                 };
-                let status = parse_card_status(payload["status"].as_str().unwrap_or("ready"));
+                let Ok(status) = serde_json::from_value(payload["status"].clone()) else {
+                    return bad("Select a valid destination status.");
+                };
                 match self
                     .controller
                     .board
@@ -152,6 +154,12 @@ impl Api {
                     .and_then(|card| self.controller.end_moved_card(card))
                 {
                     Ok(card) => {
+                        if status == crate::board::CardStatus::Archived {
+                            if let Err(error) = self.controller.queue.remove_target("card", card_id)
+                            {
+                                return bad(&error);
+                            }
+                        }
                         if matches!(
                             status,
                             crate::board::CardStatus::Paused

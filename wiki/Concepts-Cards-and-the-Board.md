@@ -15,15 +15,14 @@ A dependency can prevent a card from becoming eligible. A `done` or `archived` p
 
 ## Automatic triage and review
 
-Automatic triage is on by default. An existing saved off setting stays
-off. An administrator can configure one project in **Control Center >
-Publication policy**.
+Auto-dispatch includes automatic triage. To change these settings for
+the open project, go to **Control Center > Project workflow**.
 
 1. In **Adversarial reviewer**, select an active specialist with a named
    agent and save it. Use a reviewer different from the implementation
    agent. Configure a model or route for the reviewer.
-2. In **Automatic triage**, clear **Enable automatic triage** and save to
-   opt out. When enabled, the planner can specify one Todo, create linked
+2. To stop automatic triage, first turn off **Auto-dispatch**. Then clear
+   **Enable automatic triage** and save. When enabled, the planner can specify one Todo, create linked
    Todos, or request clarification. It does not edit files.
 3. Open the card's **Overview** to see the triage result and any linked
    cards. Open **Workflow** to see the review record and follow-up work.

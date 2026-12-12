@@ -2,7 +2,8 @@ import {api, post, put, del, readAll, enc, onUnauthorized, keepDetail} from './a
 import {initialAuth, authReduce, roleOf, needOf, credentials} from './auth.js';
 import * as prefs from './prefs.js';
 import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard} from './format.js';
-import {moveRefusalText} from './boardText.js';
+import {moveRefusalText, moveTarget} from './boardText.js';
+import {attemptsPayload, autoRunView, DEFAULT_ATTEMPTS} from './autorun.js';
 import {readinessTarget} from './catalog.js';
 import {cardContexts} from './context.js';
 import * as themes from './themes.js';
@@ -29,7 +30,7 @@ export const ui = $state({
   board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '', session: '',
   projects: null, projectsError: '',
-  sections: null, sectionsError: '', moving: {}, chat: {}, chatHistory: {}, chatModel: {},
+  sections: null, sectionsError: '', moving: {}, workflowTarget: '', chat: {}, chatHistory: {}, chatModel: {},
   cardList: null, cardsError: '', forgeLinks: null, forgeLinksError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
   stalled: null, stalledError: '', stalledAbsent: false, cardCtx: null, cardCtxError: '', transcriptRev: 0, convoFocus: null,
@@ -270,6 +271,7 @@ export async function refreshDetail() {
 }
 
 export function selectCard(id, tab) {
+  ui.workflowTarget = '';
   ui.selected = id; ui.detail = null; if (tab) ui.tab = tab; else if (!id) ui.tab = 'overview';
   if (typeof location !== 'undefined' && new URL(location.href).searchParams.has('card')) {
     const url = new URL(location.href);
@@ -466,12 +468,40 @@ const patchStatus = (id, status) => {
 };
 // Optimistic move: show the card in the new status at once, call the controller, and roll back with its error when it refuses.
 // After success the lists are read again, because the controller may place the card elsewhere (an unblock restores the source phase).
-export async function moveCard(id, status, title = '') {
+export async function moveCard(card, status) {
+  const {id, title, status: before} = card;
   if (ui.moving[id] || ui.busy) return false;
-  const before = (ui.board?.cards ?? ui.cardList ?? []).find(c => c.id === id)?.status;
   if (!before || before === status) return false;
-  ui.moving[id] = true; patchStatus(id, status);
+  const {action, hint} = moveTarget(card, status);
+  if (action === 'blocked') { ui.notice = ''; ui.failure = hint; return false; }
+  if (action === 'workflow') {
+    if (ui.selected !== id || ui.tab !== 'workflow') selectCard(id, 'workflow');
+    ui.workflowTarget = status;
+    return true;
+  }
   const label = title || (ui.board?.cards ?? []).find(c => c.id === id)?.title || shortId(id);
+  // A run can take minutes and may finish in Review or Blocked. Never paint an unreserved Running card.
+  if (action === 'run') {
+    ui.moving[id] = true;
+    try {
+      return await submit(async () => {
+        const outcome = await post(`/cards/${enc(id)}/auto-run`, attemptsPayload(DEFAULT_ATTEMPTS), 600000);
+        const view = autoRunView(outcome);
+        if (!view || view.role === 'alert') throw new Error(view?.error || view?.text || 'The controller did not report the run outcome.');
+        return view;
+      }, view => `${label}: ${view.title}. ${view.error || view.text}`, label, {concurrent: true});
+    } finally {
+      delete ui.moving[id];
+      ui.transcriptRev++;
+      await reload();
+    }
+  }
+  if (action === 'review') return submit(async () => {
+    const r = await post(`/cards/${enc(id)}/review`);
+    await reload();
+    return r;
+  }, r => `Requested review for "${label}". It is now ${r.status}.`, label);
+  ui.moving[id] = true; patchStatus(id, status);
   const ok = await submit(async () => {
     try { const r = await post(`/cards/${enc(id)}/move`, {status}); await reload(); return r; }
     // A refusal reads in status names; the raw error (API path, HTTP code) stays on `cause`.

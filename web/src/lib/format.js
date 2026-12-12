@@ -579,9 +579,6 @@ export function buildColumns(sections, cards, {showArchived = false} = {}) {
   return {columns, unmapped, usingDefaults};
 }
 
-// An absent hint does not mean the controller accepts the move.
-export const likelyMove = (card, to) => card?.status !== to && (card?.allowed_moves ?? []).includes(to);
-
 export const nextSectionPosition = sections => (sections ?? []).reduce((m, s) => Math.max(m, s.position), -1) + 1;
 export const sectionOptions = columns => columns.map(c => ({value: c.section.id, label: c.section.name, sub: `status ${c.section.status}${c.shares ? ` (cards show in ${c.shares.name})` : ''}`}));
 

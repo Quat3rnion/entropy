@@ -298,7 +298,7 @@ impl Board {
             || source.recipe.is_some()
             || source.plan.is_some()
             || Self::card_in(&tx, &source.id)? != *source
-            || !Self::read_project_configuration(&tx, &source.project_id)?.1.auto_triage
+            || !Self::read_project_configuration(&tx, &source.project_id)?.1.auto_triage_enabled()
             || tx
                 .query_row(
                     "SELECT EXISTS (
@@ -374,7 +374,7 @@ impl Board {
         let Some(fence) = fence else {
             return Ok(false);
         };
-        Ok(expected.auto_triage
+        Ok(expected.auto_triage_enabled()
             && Self::read_project_configuration(&tx, &source.project_id)?.1 == *expected
             && unchanged_source(&tx, source, fence)?)
     }
@@ -446,7 +446,7 @@ impl Board {
             || !unchanged_source(&tx, source, fence)?
             || !Self::read_project_configuration(&tx, &source.project_id)?
                 .1
-                .auto_triage;
+                .auto_triage_enabled();
         let (output, kind, detail) = if stale {
             (
                 ApplyResult::Stale,
@@ -811,6 +811,7 @@ mod tests {
                 project,
                 &ProjectSettings {
                     auto_triage: enabled,
+                    auto_dispatch: false,
                     ..ProjectSettings::default()
                 },
             )
@@ -880,6 +881,51 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn dispatch_does_not_triage_a_recurrent_failure_with_released_attempts() {
+        let board = Arc::new(Board::open_in_memory().unwrap());
+        let project = board.create_project("Work").unwrap().id;
+        board
+            .set_project_settings(
+                &project,
+                &ProjectSettings {
+                    auto_triage: false,
+                    auto_dispatch: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let source = board
+            .create_card(&project, "Work item", "", 0, &[])
+            .unwrap();
+        board.ready(&source.id).unwrap();
+        let dispatcher = Dispatcher::new(board.clone(), 1);
+        for expected in [CardStatus::Blocked, CardStatus::Triage] {
+            let attempt = dispatcher.dispatch(&project).unwrap().pop().unwrap();
+            assert_eq!(
+                board
+                    .finish_card_run(&attempt.id, "Unavailable", Some("Unavailable"), None)
+                    .unwrap(),
+                expected
+            );
+            if expected == CardStatus::Blocked {
+                board.unblock_card(&source.id).unwrap();
+            }
+        }
+        let events = board.events(&source.id).unwrap();
+        assert_eq!(events.last().unwrap().kind, "block.recurrence_triage");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "attempt.released")
+                .count(),
+            2
+        );
+        let current = board.card(&source.id).unwrap();
+        assert!(board.claim_auto_triage(&current).unwrap().is_none());
+        assert_eq!(board.events(&source.id).unwrap(), events);
     }
 
     #[test]

@@ -51,7 +51,7 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
         .board
         .project_settings(project)
         .map_err(|_| Unavailable("The triage project settings could not be read."))?;
-    if !settings.auto_triage {
+    if !settings.auto_triage_enabled() {
         return Err(Denied("This project no longer allows automatic triage."));
     }
     let restricted = settings.offline || settings.local_only;
@@ -291,8 +291,9 @@ mod tests {
         let (c, card) = fixture();
         let server = Server::http("127.0.0.1:0").unwrap();
         route(&c, &card, &server, ProviderKind::Local);
-        let settings = |auto_triage| crate::sandbox::ProjectSettings {
-            auto_triage,
+        let settings = |auto_dispatch| crate::sandbox::ProjectSettings {
+            auto_triage: false,
+            auto_dispatch,
             offline: true,
             ..Default::default()
         };

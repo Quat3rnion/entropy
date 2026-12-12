@@ -105,16 +105,16 @@ module.exports = suite('board-ui', [
     assert.equal(await card.getAttribute('aria-current'), 'true'); assert.equal(await card.getAttribute('aria-selected'), null);
   }},
   {name: 'BD-4: a refused move reads in status names, without the API path or HTTP code', boardMode: 'kanban', needs: ['cards'], fn: async t => {
-    fake(t.page).route(['POST /api/cards/{card}/move'], r => json(r, {error: 'invalid transition Ready -> Done'}, 400));
+    await fake(t.page).route(['POST /api/cards/{card}/move'], r => json(r, {error: 'Checkout held'}, 400));
     await t.open(); const card = t.page.locator('.k-card[data-status=ready]').first();
-    if (!(await card.count()) || !(await t.page.locator('.k-col[data-status=done]').count())) { const e = new Error('no ready card or done column'); e.skip = true; throw e; }
+    if (!(await card.count()) || !(await t.page.locator('.k-col[data-status=paused]').count())) { const e = new Error('no ready card or paused column'); e.skip = true; throw e; }
     const title = (await card.locator('.k-title').innerText()).trim();
     await card.focus(); await t.page.keyboard.press('Space');
-    for (let i = 0; i < 12; i++) { if (await t.page.locator('.k-col.over[data-status=done]').count()) break; await t.page.keyboard.press('ArrowRight'); }
+    for (let i = 0; i < 12; i++) { if (await t.page.locator('.k-col.over[data-status=paused]').count()) break; await t.page.keyboard.press('ArrowRight'); }
     await t.page.keyboard.press('Space');
     const msg = t.page.getByText(/The controller refused to move/).first(); await msg.waitFor();
     const text = await msg.innerText();
-    assert.match(text, /from ready to done: invalid transition Ready -> Done/); assert.ok(text.includes(title.split('\n')[0].slice(0, 20)));
+    assert.match(text, /from ready to paused: Checkout held/); assert.ok(text.includes(title.split('\n')[0].slice(0, 20)));
     assert.doesNotMatch(text, /\/cards\/|\(400\)/);
   }, allowErrors: true},
   {name: 'BD-11/13: the queue marks cards that cannot be reserved as not eligible, not waiting', needs: ['cards'], fn: async t => {

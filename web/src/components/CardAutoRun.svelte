@@ -16,7 +16,7 @@
   const problem = $derived(attemptsProblem(attempts));
 
   async function run() {
-    if (problem || running) return; const id = card.id; running = true; onrunning?.(id, true); err = ''; view = null; notice = '';
+    if (problem || running || ui.moving[card.id]) return; const id = card.id; running = true; onrunning?.(id, true); err = ''; view = null; notice = '';
     const ok = await submit(async () => {
       const r = await post(`/cards/${enc(id)}/auto-run`, attemptsPayload(attempts), 600000);
       if (id !== card.id) return r;
@@ -42,7 +42,7 @@
     <label class="field autorun-field" for="ar-{uid}"><span>Max attempts</span>
       <input id="ar-{uid}" type="number" min="1" max={MAX_ATTEMPTS} step="1" inputmode="numeric" bind:value={attempts} disabled={running}
         aria-invalid={problem ? 'true' : undefined} aria-describedby="ah-{uid}{problem ? ` ae-${uid}` : ''}" data-autorun-attempts></label>
-    <button type="submit" class="btn" disabled={ui.busy || running || !!problem} data-autorun-go>{running ? 'Running...' : 'Run automatically'}</button>
+    <button type="submit" class="btn" disabled={ui.busy || ui.moving[card.id] || running || !!problem} data-autorun-go>{running ? 'Running...' : 'Run automatically'}</button>
   </form>
   {#if problem}<p class="hint bad-t xs" id="ae-{uid}" data-problem>{problem}</p>{/if}
   <p class="hint xs">Failed runs in a row before the controller stops.<InfoNote topic="automatic runs" id="ah-{uid}" data-autorun-note>The controller runs the agent, verifies the result and moves the card to review, or blocks it. After this many failed runs in a row, it stops retrying.</InfoNote></p>

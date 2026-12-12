@@ -6,10 +6,11 @@
   let {project} = $props();
   const path = $derived(`/projects/${enc(project)}/settings`);
   const role = $derived(need('PATCH', path));
-  const current = $derived(ui.settings?.auto_triage);
-  let enabled = $derived(current);
+  const implied = $derived(ui.settings?.auto_dispatch === true);
+  const current = $derived(implied || ui.settings?.auto_triage);
+  let enabled = $derived(ui.settings?.auto_triage);
   let saving = $state(false), message = $state(''), error = $state('');
-  const disabled = $derived(saving || ui.busy || !!role);
+  const disabled = $derived(implied || saving || ui.busy || !!role);
 
   async function save(event) {
     event.preventDefault();
@@ -39,9 +40,9 @@
     {:else if typeof current !== 'boolean'}
       <p class="note warn" role="status">Automatic triage is unavailable. The controller did not report this setting.</p>
     {:else}
-      <p class="hint" id="auto-triage-help">Automatic triage is on by default. To turn it off for this project, uncheck the box and save. The controller plans cards in triage. Workers still need an approved reviewer, and project policies still apply.</p>
+      <p class="hint" id="auto-triage-help">{#if implied}Auto-dispatch includes automatic triage. Turn off auto-dispatch to change this setting.{:else}Automatic triage is on by default. To turn it off for this project, uncheck the box and save.{/if} The controller plans cards in triage. Project policies still apply.</p>
       <form class="form" onsubmit={save}>
-        <label class="check"><input type="checkbox" bind:checked={enabled} {disabled} aria-describedby="auto-triage-help" onchange={() => { message = error = ''; }}> Enable automatic triage</label>
+        <label class="check"><input type="checkbox" checked={implied || enabled} {disabled} aria-describedby="auto-triage-help" onchange={e => { enabled = e.currentTarget.checked; message = error = ''; }}> Enable automatic triage</label>
         <div class="cluster">
           <button class="btn" disabled={disabled || enabled === current}>{saving ? 'Saving…' : 'Save automatic triage'}</button>
           <RoleNeed need={role} what="changing automatic triage" />

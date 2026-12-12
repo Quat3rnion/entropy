@@ -12,7 +12,8 @@
   import {ui, cardChoices, cardAction, workflow, dispatchTick, moveCard, need} from '../lib/store.svelte.js';
   import {checkState} from '../lib/checks.js';
   import {statusActions, activeBlock, blockHistory, nextBlock, unblockTarget, openParentsOf, BLOCK_KINDS, BLOCK_RECURRENCE_LIMIT,
-    contractFrom, completionMetadata, buildColumns, sectionOptions, likelyMove, missingChecks, recipientOptions, relTime, shortId} from '../lib/format.js';
+    contractFrom, completionMetadata, buildColumns, sectionOptions, missingChecks, recipientOptions, relTime, shortId} from '../lib/format.js';
+  import {moveTarget} from '../lib/boardText.js';
   let {card, events, checks} = $props();
 
   const cards = $derived(cardChoices());
@@ -47,7 +48,20 @@
   let moveTo = $state('');
   const cols = $derived(buildColumns(ui.sections ?? [], [], {showArchived: true}).columns);
   const moveSection = $derived(cols.find(c => c.section.id === moveTo)?.section ?? null);
-  const doMove = () => moveCard(card.id, moveSection.status, card.title);
+  const targetAction = $derived(moveSection && moveTarget(card, moveSection.status));
+  const doMove = () => moveCard(card, moveSection.status);
+  let handoff = $state(null), reviewPanel = $state(null), completionBlocker = $state(null), completingFrom = $state('');
+  const completionHold = $derived(publicationOwns ? 'Publication controls this card. Check Publish for its status.'
+    : card.status === 'plan_ready' ? 'Approve or reject the plan in Overview before completing this card.' : '');
+  $effect(() => {
+    if (ui.workflowTarget !== 'done') return;
+    completingFrom = card.status;
+    const field = completionHold ? completionBlocker : handoff ?? (card.status === 'review' ? reviewPanel : null);
+    if (!field) return;
+    field.focus();
+    field.scrollIntoView({block: 'center'});
+    ui.workflowTarget = '';
+  });
   const closeMove = $derived(['canceled', 'archived'].includes(moveSection?.status));
   const preview = $derived(nextBlock(kind, reason.trim(), history));
   const target = $derived(unblockTarget(block?.sourcePhase, openParents.length));
@@ -81,11 +95,10 @@
   <section class="stack tight" aria-label="Move">
     <div class="cluster"><h3>Move to a section</h3><InfoNote topic="moving to a section">Same as dragging the card on the Kanban board. The controller enforces the workflow and answers with the status it applied.</InfoNote></div>
     <Combo label="Section" bind:value={moveTo} options={sectionOptions(cols)} empty="No section exists." placeholder="Search sections" />
-    {#if moveSection}<p class="note" class:warn={!likelyMove(card, moveSection.status) && card.status !== moveSection.status}>
-      {card.status === moveSection.status ? `Already in ${moveSection.status}.` : likelyMove(card, moveSection.status) ? `${card.status} to ${moveSection.status} is a transition the controller accepts.` : `${card.status} to ${moveSection.status} is probably refused. You may still try it; the controller's error is shown.`}</p>{/if}
+    {#if targetAction}<p class="note" class:warn={targetAction.action === 'blocked'}>{targetAction.hint}</p>{/if}
     <div>{#if closeMove}
       {#key moveSection.status}<ConfirmButton label="Move card" confirmLabel="Confirm move to {moveSection.status}" disabled={ui.busy || moveSection.status === card.status} onconfirm={doMove} small />{/key}
-    {:else}<button class="btn small" disabled={ui.busy || !moveSection || moveSection.status === card.status} onclick={doMove}>Move card</button>{/if}</div>
+    {:else}<button class="btn small" disabled={ui.busy || !moveSection || moveSection.status === card.status || targetAction?.action === 'blocked'} onclick={doMove}>Move card</button>{/if}</div>
   </section>
 
   <section class="stack tight" aria-label="Block state">
@@ -157,7 +170,7 @@
   {/if}
 
   {#if hasReview}
-    <section class="stack tight" aria-label="Review">
+    <section class="stack tight" aria-label="Review" tabindex="-1" bind:this={reviewPanel}>
       <h3>Review</h3>
       <CardReview {card} bind:review />
       {#if legacyReview && actions.includes('changes')}
@@ -175,11 +188,13 @@
     </section>
   {/if}
 
-  {#if actions.includes('complete') && (card.status !== 'review' || legacyReview)}
+  {#if completingFrom === card.status && completionHold}
+    <p class="note warn" tabindex="-1" bind:this={completionBlocker}>{completionHold}</p>
+  {:else if !completionHold && (actions.includes('complete') || completingFrom === card.status) && (card.status !== 'review' || legacyReview)}
     <section class="stack tight" aria-label="Complete">
       <h3>Complete this card</h3>
       <form class="form" onsubmit={e => { e.preventDefault(); complete(); }}>
-        <label class="field"><span>Summary (handoff for dependent cards)</span><textarea rows="3" required bind:value={summary}></textarea></label>
+        <label class="field"><span>Summary (handoff for dependent cards)</span><textarea rows="3" required bind:this={handoff} bind:value={summary}></textarea></label>
         <label class="field"><span>Changed files (one per line)</span><textarea rows="2" bind:value={files}></textarea></label>
         <label class="field"><span>Verification</span><textarea rows="2" bind:value={verification}></textarea></label>
         <label class="field"><span>Residual risk</span><input bind:value={risk}></label>

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readFileSync} from 'node:fs';
 const moveCards = JSON.parse(readFileSync(new URL('./fixtures/controller-card-moves.json', import.meta.url)));
-import {DEFAULT_SECTIONS, buildColumns, likelyMove, nextSectionPosition, sectionOptions, graphLayout, fitScale, encPath, unsafePath, joinPath, parentPath,
+import {moveTarget} from '../src/lib/boardText.js';
+import {DEFAULT_SECTIONS, buildColumns, nextSectionPosition, sectionOptions, graphLayout, fitScale, encPath, unsafePath, joinPath, parentPath,
   humanSize, treeRows, crumbsOf, pickerCrumbs, looksBinary, maskedCount, STATUSES} from '../src/lib/format.js';
 import {sanitize, DEFAULTS} from '../src/lib/prefs.js';
 
@@ -25,15 +26,18 @@ test('custom sections become columns in position order and every card lands some
   const total = b.columns.reduce((n, c) => n + c.cards.length, 0) + b.unmapped.length; assert.equal(total, 4);
 });
 
-test('move hints mirror the controller and options describe the status', () => {
-  for (const card of Object.values(moveCards)) for (const to of STATUSES) {
-    assert.equal(likelyMove(card, to), card.status !== to && card.allowed_moves.includes(to), `${card.status} -> ${to}`);
-  }
-  assert.equal(likelyMove({status: 'draft'}, 'ready'), false);
-  assert.ok(likelyMove(moveCards.ready, 'paused') && likelyMove(moveCards.blocked, 'ready') && likelyMove(moveCards.done, 'archived'));
-  // board.rs `transition` lets a plan_ready card be canceled and nothing else; the kanban hint must agree.
-  assert.ok(likelyMove(moveCards.plan_ready, 'canceled')); assert.ok(!likelyMove(moveCards.plan_ready, 'ready') && !likelyMove(moveCards.plan_ready, 'running'));
-  assert.ok(!likelyMove(moveCards.triage, 'todo') && !likelyMove(moveCards.ready, 'ready') && !likelyMove(moveCards.ready, 'done') && !likelyMove(moveCards.archived, 'ready'));
+test('operator moves route to real actions independently of legacy lifecycle hints', () => {
+  assert.equal(moveTarget(moveCards.triage, 'todo').action, 'move');
+  assert.equal(moveTarget(moveCards.ready, 'ready').action, 'same');
+  assert.equal(moveTarget(moveCards.ready, 'running').action, 'run');
+  assert.equal(moveTarget(moveCards.running, 'review').action, 'review');
+  assert.equal(moveTarget(moveCards.running, 'done').action, 'workflow');
+  assert.match(moveTarget(moveCards.plan_ready, 'running').hint, /Approve the plan/);
+  assert.match(moveTarget(moveCards.ready, 'plan_ready').hint, /requires a proposed plan/);
+  assert.equal(moveTarget({status:'canceled', plan:{state:'ready', draft:{}}}, 'plan_ready').action, 'move');
+});
+
+test('section options describe the status', () => {
   assert.equal(nextSectionPosition([]), 0); assert.equal(nextSectionPosition([{position: 4}, {position: 1}]), 5);
   const cols = buildColumns([{id: 's', name: 'N', status: 'review', position: 0}], []).columns; assert.deepEqual(sectionOptions(cols), [{value: 's', label: 'N', sub: 'status review'}]);
 });

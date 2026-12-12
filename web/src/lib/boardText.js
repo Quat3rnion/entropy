@@ -1,6 +1,25 @@
 // Plain text for the board, Inspector, Queue and Activity views.
 import {shortId, redactText, BLOCK_KINDS} from './format.js';
 
+// Operator moves are not the lifecycle transitions advertised in allowed_moves.
+export function moveTarget(card, status) {
+  if (card.status === status) return {action: 'same', hint: `Already in ${status}.`};
+  if (status === 'plan_ready') {
+    if (card.plan?.state === 'ready' && card.plan.draft != null) return {action: 'move', hint: 'Return the proposed plan for approval.'};
+    return {action: 'blocked', hint: 'Plan ready requires a proposed plan. Run the card with plan mode on.'};
+  }
+  if (status === 'running') {
+    if (card.status === 'plan_ready') return {action: 'blocked', hint: 'Approve the plan in Overview before starting a run.'};
+    return {action: 'run', hint: 'Start a run for this card.'};
+  }
+  if (status === 'done') return {action: 'workflow', hint: 'Open the completion handoff, checks and any required review.'};
+  if (status === 'review') {
+    if (card.status !== 'running') return {action: 'blocked', hint: 'Review requires a running attempt. Run the card first.'};
+    return {action: 'review', hint: 'Request review for the current run.'};
+  }
+  return {action: 'move', hint: `Move to ${status}.`};
+}
+
 // GET /api/runs/{run_id} takes the run id. An attempt row has only the attempt id, so find its run in the run list.
 export const runForAttempt = (runs, attemptId) => (attemptId && Array.isArray(runs) ? runs.find(r => r?.attempt_id === attemptId) ?? null : null);
 

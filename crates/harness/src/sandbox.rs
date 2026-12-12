@@ -576,6 +576,10 @@ impl WorkstationSettings {
 }
 
 impl ProjectSettings {
+    pub(crate) fn auto_triage_enabled(&self) -> bool {
+        self.auto_triage || self.auto_dispatch
+    }
+
     pub const DEFAULT_MAX_TURNS: u32 = 200;
     pub const MAX_TURNS_CEILING: u32 = 10_000;
     pub const MAX_MINUTES_CEILING: u32 = 10_080;

@@ -39,6 +39,13 @@ async function openSettings(t, {role = 'admin', settings, patch} = {}) {
 }
 
 module.exports = suite('auto-triage', [
+  {name: 'automatic triage stays on while auto-dispatch is enabled', needs: ['project'], viewports: ['desktop', 'mobile'], fn: async t => {
+    const {region, choice, save, writes} = await openSettings(t, {settings: () => ({auto_dispatch: true, auto_triage: false})});
+    await choice.waitFor(); assert.ok(await choice.isChecked()); assert.ok(await choice.isDisabled());
+    assert.ok(await save.isDisabled()); assert.deepEqual(writes, []);
+    assert.match(await region.innerText(), /turn off auto-dispatch/i);
+    await choice.scrollIntoViewIfNeeded(); await t.shot(`auto-triage-dispatch-${t.vpName}.png`);
+  }},
   {name: 'project reviewer only saves or clears an explicit eligible specialist by keyboard', needs: ['project'], viewports: ['desktop', 'mobile'], fn: async t => {
     await reviewerProfiles(t);
     const {writes} = await openSettings(t);
