@@ -74,14 +74,13 @@ fn unconfined_command_runs_through_powershell() {
 fn closing_the_job_kills_the_whole_tree() {
     let root = temp_root("job");
     let pidfile = root.join("child.pid");
-    // The worker spawns a sleeper child and records its PID. The child is a
-    // descendant of the job member, so it shares the job.
-    let script = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 120' -PassThru -NoNewWindow; $p.Id | Out-File -FilePath '{}' -NoNewline -Encoding ascii",
-        pidfile.display()
-    );
-    let (mut child, mut job) = spawn_script(&root, &script).expect("spawn the worker");
+    // Let the descendant report its own readiness. Keep the parent alive
+    // until job close so shell teardown cannot race the liveness check.
+    let script = "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -LiteralPath child.pid -NoNewline -Encoding ascii; Start-Sleep -Seconds 120' -NoNewWindow -Wait";
+    let (mut child, mut job) = spawn_script(&root, script).expect("spawn the worker");
     let pid = wait_for_pid(&pidfile);
+    assert_ne!(pid, child.id());
+    assert!(child.try_wait().unwrap().is_none(), "worker exited early");
     assert!(
         process_alive(pid),
         "child {pid} should be alive before the close"
@@ -90,12 +89,12 @@ fn closing_the_job_kills_the_whole_tree() {
     // do on the worker path.
     job.close();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while process_alive(pid) {
+    while process_alive(pid) || child.try_wait().unwrap().is_none() {
         assert!(
             Instant::now() < deadline,
-            "child {pid} survived the job close"
+            "worker or child {pid} survived the job close"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = child.wait();
+    std::fs::remove_dir_all(root).unwrap();
 }
