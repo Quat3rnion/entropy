@@ -3,7 +3,9 @@ package software.lumina.entropy
 import android.app.AlertDialog
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.webkit.CookieManager
 import android.widget.Toast
@@ -247,8 +249,11 @@ internal class AndroidPush private constructor(private val app: Context) {
     val nm = app.getSystemService(NotificationManager::class.java) ?: return
     if (!nm.areNotificationsEnabled()) return
     if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel("entropy","Entropy",NotificationManager.IMPORTANCE_DEFAULT))
+    // Tapping an alert always opens the local main activity; push payloads never steer navigation.
+    val launch = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
     nm.notify(id,1, NotificationCompat.Builder(app,"entropy").setSmallIcon(R.drawable.ic_notification)
-      .setContentTitle(title).setContentText(body).setVisibility(NotificationCompat.VISIBILITY_PRIVATE).build())
+      .setContentTitle(title).setContentText(body).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setContentIntent(launch).setAutoCancel(true).build())
     prefs.edit().putStringSet("shown",seen + id).apply()
   }
   private fun projects(a: MainActivity) {

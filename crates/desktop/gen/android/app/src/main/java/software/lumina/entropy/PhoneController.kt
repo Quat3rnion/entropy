@@ -176,6 +176,8 @@ internal object PhoneController {
     }
     val panel = File(context.filesDir, "panel-${BuildConfig.VERSION_CODE}")
     extract(context, "entropy-panel", panel)
+    // The new bundle is on disk; retire panels left by obsolete versions.
+    retireObsoletePanels(context.filesDir, panel.name)
     val state = File(context.filesDir, "controller").apply { mkdirs() }
     val scratch = File(state, "scratch").apply { mkdirs() }
     val token = UUID.randomUUID().toString() + UUID.randomUUID().toString()
@@ -251,6 +253,25 @@ private fun removeIfPresent(file: File) {
     android.system.Os.remove(file.absolutePath)
   } catch (error: android.system.ErrnoException) {
     if (error.errno != android.system.OsConstants.ENOENT) throw error
+  }
+}
+
+internal fun retireObsoletePanels(dir: File, current: String) {
+  val versioned = Regex("panel-[0-9]+")
+  val root = dir.canonicalFile
+  if (!versioned.matches(current)) return
+  val active = root.resolve(current)
+  val index = active.resolve("index.html")
+  if (index.canonicalFile != index || !index.isFile || index.length() == 0L) return
+  // File.deleteRecursively follows directory links. Unlink them instead.
+  fun remove(file: File) {
+    if (file.canonicalFile == file && file.isDirectory) file.listFiles()?.forEach(::remove)
+    file.delete()
+  }
+  root.listFiles()?.forEach { file ->
+    if (file != active && versioned.matches(file.name) && file.canonicalFile == file && file.isDirectory) {
+      remove(file)
+    }
   }
 }
 
