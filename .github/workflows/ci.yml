@@ -238,6 +238,7 @@ jobs:
             ~/.cargo/git/db
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
       - name: Build the Windows server and desktop app
+        id: windows_build
         run: |
           cargo build --locked -p entropy-server
           cargo build --locked -p entropy-desktop --features native
@@ -246,8 +247,10 @@ jobs:
       - name: Test the Windows worker execution path
         run: cargo test --locked -p harness --test windows_exec
       - name: Test the Windows ConPTY terminal sessions
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         timeout-minutes: 15
         run: cargo test --locked -p harness --test windows_terminal
       - name: Test the Windows terminal tool surface
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         timeout-minutes: 15
         run: cargo test --locked -p harness --test windows_terminal_tool

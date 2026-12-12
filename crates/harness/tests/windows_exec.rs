@@ -38,7 +38,7 @@ fn process_alive(pid: u32) -> bool {
 
 /// Poll until the worker's child has recorded its PID, so the test never
 /// inspects a process that has not started yet.
-fn wait_for_pid(pidfile: &Path) -> u32 {
+fn wait_for_pid(pidfile: &Path, child: &mut std::process::Child) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Ok(text) = std::fs::read_to_string(pidfile) {
@@ -46,12 +46,40 @@ fn wait_for_pid(pidfile: &Path) -> u32 {
                 return pid;
             }
         }
+        if let Some(status) = child.try_wait().unwrap() {
+            use std::io::Read;
+            let mut stderr = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .take(4096)
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!("PowerShell exited before child readiness ({status}): {stderr}");
+        }
         assert!(
             Instant::now() < deadline,
-            "the child PID file never appeared"
+            "no child readiness at {} (worker PID {})",
+            pidfile.display(),
+            child.id()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+// Run a second copy of this test binary under the worker. No second shell,
+// nested quoting or PowerShell startup profile is involved in readiness.
+#[test]
+fn job_descendant() {
+    let Some(path) = std::env::var_os("ENTROPY_TEST_CHILD_PID_FILE") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let ready = path.with_extension("ready");
+    std::fs::write(&ready, std::process::id().to_string()).unwrap();
+    std::fs::rename(ready, path).unwrap();
+    std::thread::sleep(Duration::from_secs(120));
 }
 
 #[test]
@@ -76,9 +104,14 @@ fn closing_the_job_kills_the_whole_tree() {
     let pidfile = root.join("child.pid");
     // Let the descendant report its own readiness. Keep the parent alive
     // until job close so shell teardown cannot race the liveness check.
-    let script = "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -LiteralPath child.pid -NoNewline -Encoding ascii; Start-Sleep -Seconds 120' -NoNewWindow -Wait";
-    let (mut child, mut job) = spawn_script(&root, script).expect("spawn the worker");
-    let pid = wait_for_pid(&pidfile);
+    let escape = |p: &Path| p.to_str().unwrap().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $env:ENTROPY_TEST_CHILD_PID_FILE='{}'; & '{}' --exact job_descendant --nocapture; exit $LASTEXITCODE\n",
+        escape(&pidfile),
+        escape(&std::env::current_exe().unwrap())
+    );
+    let (mut child, mut job) = spawn_script(&root, &script).expect("spawn the worker");
+    let pid = wait_for_pid(&pidfile, &mut child);
     assert_ne!(pid, child.id());
     assert!(child.try_wait().unwrap().is_none(), "worker exited early");
     assert!(
