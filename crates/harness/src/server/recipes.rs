@@ -124,9 +124,20 @@ impl Api {
                             .as_object_mut()
                             .and_then(|obj| obj.remove("parameters")),
                     )?;
+                    let hash = payload["hash"]
+                        .as_str()
+                        .ok_or("Scheduling needs the recipe hash you reviewed.")?;
                     let kind = serde_json::from_value(payload["kind"].clone())
                         .map_err(|err| err.to_string())?;
-                    recipes::schedule(c, project, name, input, kind)
+                    // Bind the schedule to the exact revision the caller reviewed.
+                    let snapshot = recipes::prepare(c, project, name, input)?;
+                    if hash != snapshot.pin.hash {
+                        return Ok((
+                            409,
+                            json!({"error":"The recipe changed. Reload it before creating a schedule."}),
+                        ));
+                    }
+                    recipes::schedule_prepared(c, project, &snapshot, kind)
                         .map(|schedule| (201, json!(schedule)))
                 }
             }

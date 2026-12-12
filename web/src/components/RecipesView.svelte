@@ -78,7 +78,7 @@
     if (form.problem || !Number.isInteger(interval) || interval < 1 || role) return;
     const base = path;
     act(async () => {
-      await post(`${base}/${enc(name)}/schedule`, {parameters: form.parameters, kind: {type: 'interval', seconds: interval}});
+      await post(`${base}/${enc(name)}/schedule`, {parameters: form.parameters, kind: {type: 'interval', seconds: interval}, hash: detail.hash});
       if (base === path) await load(base);
     }, 'Recipe schedule created.');
   }

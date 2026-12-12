@@ -27,6 +27,14 @@ async function mock(t, role = 'operator') {
     calls.push(r.request().postDataJSON());
     return json(r, {card, outcome:{status:'review'}}, 201);
   }, {url: `${base}/inspect/run`});
+  await fake(t.page).route(['POST /api/projects/{project}/recipes/{name}/schedule'], r => {
+    calls.push(r.request().postDataJSON());
+    return json(r, {
+      id:'sch-recipe-test', project_id:card.project_id, enabled:true,
+      target:{type:'recipe', name:recipe.name, parameters:{item:'report', target:'test.internal', key:'ops-key'}, fingerprint:hash, recipe_agents:['orchestrator']},
+      kind:{type:'interval', seconds:3600}, next_at:'2026-12-12T00:00:00Z', last_at:null
+    }, 201);
+  }, {url: `${base}/inspect/schedule`});
   await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**/api/cards/${card.id}`});
   await fake(t.page).route(['GET /api/cards/{card}/recipe'], r => json(r, {pin:card.recipe, progress:[
     {id:'prompt', kind:'step', evidence:{state:'passed', output:'Fixture result'}},
@@ -65,6 +73,21 @@ module.exports = suite('m791', [
     assert.match(await run.innerText(), new RegExp(hash));
     assert.equal(await run.locator('[data-recipe-step="check:missing"] .state').innerText(), 'not_run');
     assert.match(await run.locator('[data-recipe-step="check:print"]').innerText(), /Exit code: 0/);
+    await noOverflow(t);
+  }},
+  {name:'m791 scheduling sends the displayed recipe hash so a stale review cannot be scheduled', needs:['cards'], fn:async t => {
+    const {calls} = await mock(t);
+    await t.open({view:'recipes'});
+    await pick(t, 'Recipe', 'inspect');
+    await t.page.getByRole('textbox', {name:'item'}).fill('report');
+    await pick(t, 'target', 'test.internal');
+    await pick(t, 'key', 'ops-key');
+    await t.page.getByRole('button', {name:'Schedule recipe', exact:true}).click();
+    await t.page.getByText('Recipe schedule created.', {exact:false}).waitFor();
+    assert.deepEqual(calls, [
+      'references',
+      {parameters:{item:'report', key:'ops-key', target:'test.internal'}, kind:{type:'interval', seconds:3600}, hash}
+    ]);
     await noOverflow(t);
   }},
   {name:'m791 viewer can view recipes but cannot run, edit, or load secret references', needs:['cards'], fn:async t => {

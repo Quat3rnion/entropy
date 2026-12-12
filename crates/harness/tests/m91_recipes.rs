@@ -110,11 +110,12 @@ fn a_recipe_waits_while_a_card_owns_the_same_checkout() {
         .recv_timeout(std::time::Duration::from_secs(60))
         .unwrap()
         .unwrap();
+    let hash = f.reviewed_hash();
     let (status, schedule) = f.call(
         "POST",
         &f.recipes("/example/schedule"),
         json!({
-            "parameters":{"item":"scheduled"}, "kind":{"type":"interval","seconds":60}
+            "parameters":{"item":"scheduled"}, "kind":{"type":"interval","seconds":60}, "hash":hash
         }),
     );
     assert_eq!(status, 201, "{schedule}");
@@ -233,6 +234,13 @@ impl Fixture {
 
     fn recipes(&self, path: &str) -> String {
         format!("/api/projects/{}/recipes{path}", self.project)
+    }
+
+    /// The hash a client would display for the recipe as it is right now.
+    fn reviewed_hash(&self) -> String {
+        let (status, detail) = self.call("GET", &self.recipes("/example"), json!(null));
+        assert_eq!(status, 200);
+        detail["hash"].as_str().unwrap().to_owned()
     }
 
     fn write(&self, name: &str, source: &str) {
@@ -581,11 +589,12 @@ fn chat_and_schedule_start_new_cards_and_edited_schedules_refuse_to_run() {
     assert!(response.error.is_none(), "{response:?}");
     assert!(response.text.contains("review"), "{response:?}");
     assert!(requests.try_recv().unwrap().contains("Inspect chat"));
+    let hash = f.reviewed_hash();
     let (status, schedule) = f.call(
         "POST",
         &f.recipes("/example/schedule"),
         json!({
-            "parameters":{"item":"schedule"}, "kind":{"type":"interval","seconds":1}
+            "parameters":{"item":"schedule"}, "kind":{"type":"interval","seconds":1}, "hash":hash
         }),
     );
     assert_eq!(status, 201, "{schedule}");
@@ -606,6 +615,64 @@ fn chat_and_schedule_start_new_cards_and_edited_schedules_refuse_to_run() {
     assert_eq!(report["ok"], false);
     assert!(report["detail"].as_str().unwrap().contains("changed"));
     assert_eq!(requests.try_iter().count(), 0);
+}
+
+#[test]
+fn scheduling_requires_the_reviewed_hash_and_never_creates_a_schedule_without_it() {
+    let f = Fixture::new();
+    f.write("example", RECIPE);
+    let (status, detail) = f.call("GET", &f.recipes("/example"), json!(null));
+    assert_eq!(status, 200, "{detail}");
+    let hash = detail["hash"].as_str().unwrap().to_owned();
+    let schedule_path = f.recipes("/example/schedule");
+    // A request without the reviewed hash is rejected and creates nothing.
+    let (status, body) = f.call(
+        "POST",
+        &schedule_path,
+        json!({"parameters":{"item":"scheduled"},"kind":{"type":"interval","seconds":60}}),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        f.call("GET", &f.recipes("/schedules"), json!(null))
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    // A stale hash is rejected and creates nothing.
+    f.write("example", &RECIPE.replace("version = 1", "version = 2"));
+    let (status, body) = f.call(
+        "POST",
+        &schedule_path,
+        json!({"parameters":{"item":"scheduled"},"kind":{"type":"interval","seconds":60},"hash":hash}),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        f.call("GET", &f.recipes("/schedules"), json!(null))
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    // The hash the client currently displays creates the schedule.
+    let (status, detail) = f.call("GET", &f.recipes("/example"), json!(null));
+    assert_eq!(status, 200, "{detail}");
+    let (status, schedule) = f.call(
+        "POST",
+        &schedule_path,
+        json!({"parameters":{"item":"scheduled"},"kind":{"type":"interval","seconds":60},"hash":detail["hash"]}),
+    );
+    assert_eq!(status, 201, "{schedule}");
+    assert_eq!(
+        f.call("GET", &f.recipes("/schedules"), json!(null))
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

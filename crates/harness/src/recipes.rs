@@ -955,14 +955,24 @@ pub(crate) fn schedule(
     input: Values,
     kind: crate::scheduler::ScheduleKind,
 ) -> Result<crate::scheduler::Schedule, String> {
+    schedule_prepared(c, project, &prepare(c, project, name, input)?, kind)
+}
+
+/// Create a schedule from an already reviewed snapshot. The caller must have
+/// checked that the snapshot matches the revision the user reviewed.
+pub(crate) fn schedule_prepared(
+    c: &Controller,
+    project: &str,
+    snapshot: &Snapshot,
+    kind: crate::scheduler::ScheduleKind,
+) -> Result<crate::scheduler::Schedule, String> {
     if matches!(
         kind,
         crate::scheduler::ScheduleKind::Interval { seconds: 0 }
     ) {
         return Err("A recipe schedule needs a positive interval".into());
     }
-    let snapshot = prepare(c, project, name, input)?;
-    let fingerprint = fingerprint(&snapshot)?;
+    let fingerprint = fingerprint(snapshot)?;
     c.agents.with_definition_bindings(|| {
         // Record the reviewed agent bindings on the schedule so deletion
         // checks never need to reload the recipe file.
@@ -976,8 +986,8 @@ pub(crate) fn schedule(
         })?;
         c.schedules.create_recipe(
             project,
-            name,
-            snapshot.pin.parameters,
+            snapshot.pin.name.as_str(),
+            snapshot.pin.parameters.clone(),
             fingerprint,
             recipe_agents,
             kind,
