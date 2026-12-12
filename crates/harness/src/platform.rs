@@ -21,6 +21,7 @@ enum Kind {
     AppImage,
     Android,
     Container,
+    Windows,
     Other,
 }
 
@@ -37,8 +38,20 @@ pub enum WorkerSandbox {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellFamily {
+    /// A POSIX shell (`/bin/sh`, `/bin/bash`) runs worker commands.
     Managed,
+    /// Windows PowerShell runs worker commands (milestone W2 of the port).
+    PowerShell,
     Unavailable,
+}
+
+impl ShellFamily {
+    /// Whether the controller can start a shell for worker commands. The
+    /// refusal paths check for `Unavailable`; everything else can run a
+    /// command, just through a different shell.
+    pub fn runs_commands(self) -> bool {
+        matches!(self, Self::Managed | Self::PowerShell)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +100,7 @@ impl PlatformCapabilities {
             "linux" if appimage() => Kind::AppImage,
             "linux" if container() => Kind::Container,
             "linux" => Kind::Linux,
+            "windows" => Kind::Windows,
             _ => Kind::Other,
         })
     }
@@ -94,7 +108,7 @@ impl PlatformCapabilities {
     pub fn worker_sandbox(self) -> WorkerSandbox {
         match self.0 {
             Kind::Flatpak => WorkerSandbox::RemoteController,
-            Kind::Android | Kind::Other => WorkerSandbox::Unsupported,
+            Kind::Android | Kind::Windows | Kind::Other => WorkerSandbox::Unsupported,
             Kind::Linux | Kind::AppImage | Kind::Container => WorkerSandbox::Bubblewrap,
         }
     }
@@ -103,6 +117,8 @@ impl PlatformCapabilities {
     pub fn shell_family(self) -> ShellFamily {
         if self.app_private() {
             ShellFamily::Unavailable
+        } else if self.0 == Kind::Windows {
+            ShellFamily::PowerShell
         } else {
             ShellFamily::Managed
         }
@@ -151,7 +167,7 @@ impl PlatformCapabilities {
     }
 
     pub(crate) fn allows_tool(self, name: &str) -> bool {
-        self.shell_family() == ShellFamily::Managed
+        self.shell_family().runs_commands()
             || crate::board_tools::WriteTool::find(name).is_some()
             || crate::working_context::is_tool(name)
             || matches!(
@@ -306,7 +322,7 @@ mod tests {
     #[test]
     fn platform_capability_table() {
         use Git::{Bundled, System};
-        use ShellFamily::{Managed, Unavailable};
+        use ShellFamily::{Managed, PowerShell, Unavailable};
         use WorkerSandbox::{Bubblewrap, RemoteController, Unsupported};
 
         for (platform, sandbox, shell, git, docker, private, portals) in [
@@ -347,6 +363,15 @@ mod tests {
                 false,
                 false,
             ),
+            (
+                Kind::Windows,
+                Unsupported,
+                PowerShell,
+                System,
+                true,
+                false,
+                false,
+            ),
         ] {
             let capabilities = PlatformCapabilities::for_test(platform);
             assert_eq!(capabilities.worker_sandbox(), sandbox, "{platform:?}");
@@ -366,6 +391,7 @@ mod tests {
             ("linux", false, true, true, Kind::AppImage),
             ("linux", false, false, true, Kind::Container),
             ("linux", false, false, false, Kind::Linux),
+            ("windows", false, false, false, Kind::Windows),
         ] {
             assert_eq!(
                 PlatformCapabilities::classify(os, || flatpak, || appimage, || container),

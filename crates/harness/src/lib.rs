@@ -90,9 +90,28 @@ pub mod notifications;
 pub mod orchestrator;
 pub mod otlp;
 pub mod overrides;
+pub(crate) mod owner_only;
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_owner_only.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod owner_only_seam {
+    pub use crate::owner_only::{
+        create_dir, create_private, current_user_sid, is_owner_only, open_private,
+    };
+}
 pub(crate) mod plans;
 pub(crate) mod plans_swarm;
 pub mod platform;
+#[cfg(windows)]
+pub(crate) mod windows_exec;
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_exec.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_exec_seam {
+    pub use crate::windows_exec::{run_unconfined, spawn_script, Job};
+}
 pub mod plugin_api;
 mod plugin_package;
 mod plugin_runtime;

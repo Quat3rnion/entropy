@@ -4144,9 +4144,7 @@ impl ToolRegistry {
                 .map(|(_, id)| id.as_str());
             let formatter = fmt
                 .as_ref()
-                .filter(|_| {
-                    ctx.services.platform.shell_family() == crate::platform::ShellFamily::Managed
-                })
+                .filter(|_| ctx.services.platform.shell_family().runs_commands())
                 .map(|(settings, notices)| crate::formatters::Formatter {
                     settings,
                     sandbox: &sandbox,

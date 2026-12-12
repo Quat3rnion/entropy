@@ -1,0 +1,101 @@
+//! Windows-only checks for the W2 worker execution path: an unconfined
+//! (`Mode::Off`) command runs through PowerShell, and closing its Job object
+//! kills the whole process tree. These run on the ci.yml windows-latest job;
+//! they only compile here (`cargo check --tests --target x86_64-pc-windows-gnu`).
+#![cfg(windows)]
+
+use harness::windows_exec_seam::{run_unconfined, spawn_script};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, STILL_ACTIVE},
+    System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+};
+
+fn temp_root(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-windows-exec-{name}-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("create the temp root");
+    root
+}
+
+/// Whether a process is still running: `OpenProcess` must succeed and report
+/// `STILL_ACTIVE`. A terminated or vanished process fails one of those.
+fn process_alive(pid: u32) -> bool {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    ok != 0 && code == STILL_ACTIVE as u32
+}
+
+/// Poll until the worker's child has recorded its PID, so the test never
+/// inspects a process that has not started yet.
+fn wait_for_pid(pidfile: &Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(pidfile) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the child PID file never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn unconfined_command_runs_through_powershell() {
+    let root = temp_root("run");
+    let (output, unconfined, interrupted) = run_unconfined(
+        &root,
+        "sh",
+        &["-c", "Write-Output 'entropy-w2-hello'; exit 7"],
+    )
+    .expect("the unconfined PowerShell path runs the command");
+    assert!(interrupted.is_none(), "the command was not cancelled");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("entropy-w2-hello"), "stdout was: {stdout}");
+    assert_eq!(output.status.code(), Some(7));
+    assert!(unconfined.is_some(), "the run reports why it is unconfined");
+}
+
+#[test]
+fn closing_the_job_kills_the_whole_tree() {
+    let root = temp_root("job");
+    let pidfile = root.join("child.pid");
+    // The worker spawns a sleeper child and records its PID. The child is a
+    // descendant of the job member, so it shares the job.
+    let script = format!(
+        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 120' -PassThru -NoNewWindow; $p.Id | Out-File -FilePath '{}' -NoNewline -Encoding ascii",
+        pidfile.display()
+    );
+    let (mut child, mut job) = spawn_script(&root, &script).expect("spawn the worker");
+    let pid = wait_for_pid(&pidfile);
+    assert!(
+        process_alive(pid),
+        "child {pid} should be alive before the close"
+    );
+    // Closing the job ends the whole tree, exactly as stop, timeout and cancel
+    // do on the worker path.
+    job.close();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while process_alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "child {pid} survived the job close"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.wait();
+}

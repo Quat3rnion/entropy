@@ -19,8 +19,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
@@ -450,14 +449,13 @@ impl Store {
             || uuid.to_string(),
             |pin| crate::types::revision_of(pin.fingerprint.as_bytes()),
         );
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.known_hosts.join(format!("{key}.lock")))
-            .map_err(error)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        let file = crate::owner_only::open_private(
+            &self.known_hosts.join(format!("{key}.lock")),
+            &mut options,
+        )
+        .map_err(error)?;
         file.try_lock()
             .map_err(|_| "Another operation is in progress for this host.")?;
         Ok(file)
@@ -481,11 +479,9 @@ impl Store {
         if std::fs::read_to_string(&known_hosts).ok().as_deref() != Some(&text) {
             let staging = self.known_hosts.join(format!(".{}", Uuid::new_v4()));
             let result = (|| {
-                let mut file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&staging)?;
+                let mut options = std::fs::OpenOptions::new();
+                options.create_new(true).write(true);
+                let mut file = crate::owner_only::create_private(&staging, &mut options)?;
                 file.write_all(text.as_bytes())?;
                 file.sync_all()?;
                 std::fs::rename(&staging, &known_hosts)
