@@ -481,6 +481,58 @@ fn agents_can_create_and_manage_schedules() {
 }
 
 #[test]
+fn manual_schedule_run_requires_the_controller_tool_loop() {
+    use harness::tools::{ToolContext, ToolEgress, ToolRegistry, ToolServices};
+    use std::path::PathBuf;
+
+    let registry = ToolRegistry::builtins();
+    let store = Arc::new(ScheduleStore::open_in_memory().unwrap());
+    let ctx = ToolContext {
+        root: PathBuf::from("/arboretum/entropy-schedule-tool"),
+        workspace: Arc::new(harness::workspace::Workspace::new(PathBuf::from(
+            "/arboretum/entropy-schedule-tool",
+        ))),
+        card_id: "card-1".to_string(),
+        owner: "worker".to_string(),
+        services: ToolServices {
+            schedules: Some(store.clone()),
+            project: Some("demo".to_string()),
+            ..ToolServices::default()
+        },
+        board: None,
+        journal: None,
+    };
+    let egress = ToolEgress {
+        policy: harness::tools::NetworkPolicy::Offline,
+    };
+    let created = registry
+        .call(
+            "schedule",
+            &json!({
+                "action":"create",
+                "target":{"type":"prompt","text":"manual run probe"},
+                "kind":{"type":"interval","seconds":3600}
+            }),
+            &ctx,
+            &egress,
+        )
+        .map(|result| result.output)
+        .unwrap();
+    let id = parsed(&created)["id"].as_str().unwrap().to_string();
+    let before = store.get(&id).unwrap().unwrap();
+    let err = registry
+        .call("schedule", &json!({"action":"run","id":id}), &ctx, &egress)
+        .unwrap_err();
+    assert!(err.to_string().contains("tool loop"), "{err}");
+    let after = store.get(&id).unwrap().unwrap();
+    assert_eq!(
+        after.next_at, before.next_at,
+        "a manual run must not advance the schedule without dispatching"
+    );
+    assert_eq!(after.last_at, before.last_at);
+}
+
+#[test]
 fn schedules_can_be_created_from_a_card_and_run_through_the_api() {
     let controller =
         Arc::new(Controller::open_fixture(&Controller::scratch("m30-api"), 1).unwrap());

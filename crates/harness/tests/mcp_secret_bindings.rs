@@ -441,6 +441,119 @@ fn a_retargeted_binding_fails_closed_until_it_is_set_again() {
 }
 
 #[test]
+fn mcp_servers_are_matched_by_exact_scope_and_ambiguous_names_fail_closed() {
+    let (base, _sink) = serve_mcp();
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("mcp-scope-tool"), 1).unwrap());
+    let register = |name: &str, scope: ExtensionScope, access: Value| {
+        let record = controller
+            .extensions
+            .add_catalog(
+                ExtensionKind::Mcp,
+                name,
+                "test",
+                scope,
+                json!({"url": format!("{base}/mcp"), "access": access}),
+            )
+            .unwrap();
+        controller
+            .extensions
+            .install(&record.id, true, "reviewed fixture")
+            .unwrap();
+        controller.extensions.set_enabled(&record.id, true).unwrap();
+    };
+    register(
+        "dup-fixture",
+        ExtensionScope::User,
+        json!({"look": "read_only"}),
+    );
+    register(
+        "dup-fixture",
+        ExtensionScope::Project("proj-scope".into()),
+        json!({}),
+    );
+
+    let registry = ToolRegistry::builtins();
+    let egress = ToolEgress {
+        policy: NetworkPolicy::Online,
+    };
+    let ctx = ToolContext {
+        root: PathBuf::from("/arboretum/entropy-mcp-scope-fixture"),
+        workspace: Arc::new(Workspace::new(PathBuf::from(
+            "/arboretum/entropy-mcp-scope-fixture",
+        ))),
+        card_id: "card-1".to_string(),
+        owner: "worker".to_string(),
+        services: ToolServices {
+            extensions: Some(controller.extensions.clone()),
+            secrets: Some(controller.secrets.clone()),
+            project: Some("proj-scope".to_string()),
+            ..ToolServices::default()
+        },
+        board: None,
+        journal: None,
+    };
+    let listed = registry
+        .call("mcp", &json!({"action":"list"}), &ctx, &egress)
+        .unwrap();
+    let entries = parsed(&listed.output)
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(entries.len(), 2, "{}", listed.output);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["scope"] == "user" && entry["tools"] == json!(["look"])),
+        "list must expose the exact scoped identity: {}",
+        listed.output
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["scope"] == "project:proj-scope" && entry["tools"] == json!([])),
+        "{}",
+        listed.output
+    );
+
+    let ambiguous = registry
+        .call(
+            "mcp",
+            &json!({"action":"call","server":"dup-fixture","tool":"look","arguments":{}}),
+            &ctx,
+            &egress,
+        )
+        .unwrap_err();
+    assert!(
+        ambiguous.to_string().contains("scope"),
+        "an ambiguous name must fail closed: {ambiguous}"
+    );
+
+    let scoped = registry
+        .call(
+            "mcp",
+            &json!({"action":"call","server":"dup-fixture","scope":"user","tool":"look","arguments":{}}),
+            &ctx,
+            &egress,
+        )
+        .unwrap();
+    assert!(scoped.output.contains("look-ok"), "{}", scoped.output);
+
+    let other_scope = registry
+        .call(
+            "mcp",
+            &json!({"action":"call","server":"dup-fixture","scope":"project:proj-scope","tool":"look","arguments":{}}),
+            &ctx,
+            &egress,
+        )
+        .unwrap_err();
+    assert!(
+        other_scope.to_string().contains("read-only"),
+        "the scoped call must select the exact record: {other_scope}"
+    );
+}
+
+#[test]
 fn the_agent_call_path_delivers_the_binding_and_refuses_a_stale_one() {
     let (base, sink) = serve_mcp();
     let controller =

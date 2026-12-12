@@ -2061,7 +2061,7 @@ impl Builtin {
             Self::SkillManage => call_skill_manage(args, ctx),
             Self::SkillsList => call_skills_list(ctx),
             Self::SkillView => call_skill_view(args, ctx),
-            Self::Schedule => call_schedule(args, ctx),
+            Self::Schedule => call_schedule(args, ctx, run.map(|run| run.interaction.controller)),
             Self::Mcp => call_mcp(args, ctx, sandbox),
             Self::Ast => call_ast(args, ctx, sandbox, checkpoint),
             Self::WebSearch => call_web_search(args, ctx, run.and_then(|run| run.cancellation)),
@@ -2453,94 +2453,103 @@ fn call_memory(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError>
             "at most 32 operations per call".to_string(),
         ));
     }
+    // Validate every operation before the first write: a later invalid
+    // operation must not leave earlier writes committed without a report.
+    let plan = operations
+        .iter()
+        .map(|operation| {
+            let action = string_arg(operation, "action")?;
+            match action {
+                "add" => {
+                    let content = string_arg(operation, "content")?;
+                    scan_content(content)?;
+                    let title = operation["title"].as_str().unwrap_or(content);
+                    let title = title.lines().next().unwrap_or(title);
+                    let kind: MemoryKind =
+                        serde_json::from_value(json!(operation["kind"].as_str().unwrap_or("fact")))
+                            .map_err(|e| ToolError::BadArguments(e.to_string()))?;
+                    let mut tags: Vec<String> =
+                        serde_json::from_value(operation.get("tags").cloned().unwrap_or(json!([])))
+                            .map_err(|e| ToolError::BadArguments(e.to_string()))?;
+                    tags.truncate(16);
+                    let now = Utc::now();
+                    Ok(MemoryBatch::Add(MemoryEntry {
+                        id: String::new(),
+                        title: title.chars().take(60).collect(),
+                        body: content.to_string(),
+                        kind,
+                        scope: scope.clone(),
+                        tags,
+                        source: format!("agent:{}/session:{}", ctx.owner, ctx.card_id),
+                        evidence: vec![MemoryEvidence {
+                            quote: content.to_string(),
+                            source: format!("tool:memory:{}", ctx.card_id),
+                        }],
+                        salience: operation["salience"].as_f64().unwrap_or(0.7),
+                        confidence: operation["confidence"].as_f64().unwrap_or(0.7),
+                        status: MemoryStatus::Active,
+                        superseded_by: None,
+                        pinned: false,
+                        access_count: 0,
+                        created_at: now,
+                        updated_at: now,
+                        last_accessed: None,
+                    }))
+                }
+                "patch" => {
+                    let old = string_arg(operation, "old_text")?;
+                    let content = string_arg(operation, "content")?;
+                    scan_content(content)?;
+                    Ok(MemoryBatch::Patch {
+                        old: old.to_string(),
+                        content: content.to_string(),
+                    })
+                }
+                "remove" => Ok(MemoryBatch::Remove {
+                    old: string_arg(operation, "old_text")?.to_string(),
+                }),
+                other => Err(ToolError::BadArguments(format!(
+                    "unknown memory action '{other}'"
+                ))),
+            }
+        })
+        .collect::<Result<Vec<_>, ToolError>>()?;
     let mut added = Vec::new();
     let mut patched = Vec::new();
     let mut removed = Vec::new();
-    for operation in operations {
-        let action = string_arg(operation, "action")?;
-        match action {
-            "add" => {
-                let content = string_arg(operation, "content")?;
-                scan_content(content)?;
-                let title = operation["title"].as_str().unwrap_or(content);
-                let title = title.lines().next().unwrap_or(title);
-                let kind: MemoryKind =
-                    serde_json::from_value(json!(operation["kind"].as_str().unwrap_or("fact")))
-                        .map_err(|e| ToolError::BadArguments(e.to_string()))?;
-                let mut tags: Vec<String> =
-                    serde_json::from_value(operation.get("tags").cloned().unwrap_or(json!([])))
-                        .map_err(|e| ToolError::BadArguments(e.to_string()))?;
-                tags.truncate(16);
-                let now = Utc::now();
-                let mut entry = MemoryEntry {
-                    id: String::new(),
-                    title: title.chars().take(60).collect(),
-                    body: content.to_string(),
-                    kind,
-                    scope: scope.clone(),
-                    tags,
-                    source: format!("agent:{}/session:{}", ctx.owner, ctx.card_id),
-                    evidence: vec![MemoryEvidence {
-                        quote: content.to_string(),
-                        source: format!("tool:memory:{}", ctx.card_id),
-                    }],
-                    salience: operation["salience"].as_f64().unwrap_or(0.7),
-                    confidence: operation["confidence"].as_f64().unwrap_or(0.7),
-                    status: MemoryStatus::Active,
-                    superseded_by: None,
-                    pinned: false,
-                    access_count: 0,
-                    created_at: now,
-                    updated_at: now,
-                    last_accessed: None,
-                };
-                let saved = store
-                    .upsert(&entry)
-                    .map_err(|e| ToolError::Workspace(e.to_string()))?;
-                entry.id = saved.id.clone();
-                added.push(saved.id);
-            }
-            "patch" | "remove" => {
-                let old = string_arg(operation, "old_text")?;
-                let filter = crate::memory_graph::MemoryFilter {
-                    scope: Some(scope.clone()),
-                    include_inactive: false,
-                    limit: 0,
-                    ..Default::default()
-                };
-                let matches: Vec<MemoryEntry> = store
-                    .list(&filter)
-                    .map_err(|e| ToolError::Workspace(e.to_string()))?
-                    .into_iter()
-                    .filter(|entry| entry.body.contains(old))
-                    .collect();
-                if matches.len() != 1 {
-                    return Err(ToolError::BadArguments(format!(
-                        "'old_text' matched {} entries; it must match exactly one",
-                        matches.len()
-                    )));
-                }
-                let mut entry = matches.into_iter().next().unwrap();
-                if action == "patch" {
-                    let content = string_arg(operation, "content")?;
-                    scan_content(content)?;
+    for (index, operation) in plan.iter().enumerate() {
+        let outcome: Result<(), ToolError> = match operation {
+            MemoryBatch::Add(entry) => store
+                .upsert(entry)
+                .map(|saved| added.push(saved.id))
+                .map_err(|e| ToolError::Workspace(e.to_string())),
+            MemoryBatch::Patch { old, content } => match memory_match(store, &scope, old) {
+                Ok(mut entry) => {
                     entry.body = entry.body.replacen(old, content, 1);
                     store
                         .upsert(&entry)
-                        .map_err(|e| ToolError::Workspace(e.to_string()))?;
-                    patched.push(entry.id);
-                } else {
-                    store
-                        .retract(&entry.id)
-                        .map_err(|e| ToolError::Workspace(e.to_string()))?;
-                    removed.push(entry.id);
+                        .map(|saved| patched.push(saved.id))
+                        .map_err(|e| ToolError::Workspace(e.to_string()))
                 }
-            }
-            other => {
-                return Err(ToolError::BadArguments(format!(
-                    "unknown memory action '{other}'"
-                )))
-            }
+                Err(err) => Err(err),
+            },
+            MemoryBatch::Remove { old } => match memory_match(store, &scope, old) {
+                Ok(entry) => store
+                    .retract(&entry.id)
+                    .map(|()| removed.push(entry.id))
+                    .map_err(|e| ToolError::Workspace(e.to_string())),
+                Err(err) => Err(err),
+            },
+        };
+        if let Err(err) = outcome {
+            return Err(partial_memory_failure(
+                index + 1,
+                plan.len(),
+                err,
+                &added,
+                &patched,
+                &removed,
+            ));
         }
     }
     Ok(ToolResult {
@@ -2552,6 +2561,62 @@ fn call_memory(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError>
         log_handle: None,
         revision: None,
     })
+}
+
+/// One validated memory batch operation. Argument validation happens for the
+/// whole batch before any write; `patch` and `remove` resolve their target at
+/// apply time against the live store, so an entry added earlier in the same
+/// batch stays patchable.
+enum MemoryBatch {
+    Add(MemoryEntry),
+    Patch { old: String, content: String },
+    Remove { old: String },
+}
+
+fn memory_match(
+    store: &MemoryGraphStore,
+    scope: &MemoryScope,
+    old: &str,
+) -> Result<MemoryEntry, ToolError> {
+    let filter = crate::memory_graph::MemoryFilter {
+        scope: Some(scope.clone()),
+        include_inactive: false,
+        limit: 0,
+        ..Default::default()
+    };
+    let matches: Vec<MemoryEntry> = store
+        .list(&filter)
+        .map_err(|e| ToolError::Workspace(e.to_string()))?
+        .into_iter()
+        .filter(|entry| entry.body.contains(old))
+        .collect();
+    if matches.len() != 1 {
+        return Err(ToolError::BadArguments(format!(
+            "'old_text' matched {} entries; it must match exactly one",
+            matches.len()
+        )));
+    }
+    Ok(matches.into_iter().next().expect("exactly one match"))
+}
+
+/// A mid-batch failure must never be silent: the error names the failed
+/// operation and every ID committed before it.
+fn partial_memory_failure(
+    index: usize,
+    total: usize,
+    err: ToolError,
+    added: &[String],
+    patched: &[String],
+    removed: &[String],
+) -> ToolError {
+    let detail = format!(
+        "memory batch operation {index} of {total} failed: {err}; committed before the failure: {}",
+        json!({"added": added, "patched": patched, "removed": removed})
+    );
+    match err {
+        ToolError::BadArguments(_) => ToolError::BadArguments(detail),
+        _ => ToolError::Workspace(detail),
+    }
 }
 
 fn call_dream(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -2870,18 +2935,52 @@ fn call_mcp(args: &Value, ctx: &ToolContext, sandbox: &Sandbox) -> Result<ToolRe
     let output = match action {
         "list" => json!(servers
             .iter()
-            .map(|record| json!({"server": record.name, "tools": read_only(record)}))
+            .map(|record| json!({"server": record.name, "scope": record.scope.key(), "tools": read_only(record)}))
             .collect::<Vec<_>>())
         .to_string(),
         "call" => {
             let server = string_arg(args, "server")?;
             let tool = string_arg(args, "tool")?;
-            let record = servers
+            // Match the exact scoped identity. A bare name is only enough
+            // when exactly one visible server carries it; an ambiguous name
+            // fails closed instead of resolving to the first record.
+            let candidates: Vec<_> = servers
                 .iter()
-                .find(|record| record.name == server)
-                .ok_or_else(|| {
-                    ToolError::Workspace(format!("no trusted, enabled MCP server '{server}'"))
-                })?;
+                .filter(|record| record.name == server)
+                .collect();
+            let record = match args.get("scope") {
+                Some(scope) => {
+                    let wanted = scope.as_str().ok_or_else(|| {
+                        ToolError::BadArguments("scope must be a string".to_string())
+                    })?;
+                    *candidates
+                        .iter()
+                        .find(|record| record.scope.key() == wanted)
+                        .ok_or_else(|| {
+                            ToolError::Workspace(format!(
+                                "no trusted, enabled MCP server '{server}' in scope '{wanted}'"
+                            ))
+                        })?
+                }
+                None => match candidates.len() {
+                    0 => {
+                        return Err(ToolError::Workspace(format!(
+                            "no trusted, enabled MCP server '{server}'"
+                        )))
+                    }
+                    1 => candidates[0],
+                    _ => {
+                        return Err(ToolError::BadArguments(format!(
+                            "server '{server}' exists in several scopes ({}); pass the 'scope' value from the mcp list",
+                            candidates
+                                .iter()
+                                .map(|record| record.scope.key())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )))
+                    }
+                },
+            };
             if !read_only(record).iter().any(|name| name == tool) {
                 return Err(ToolError::BadArguments(format!(
                     "tool '{tool}' is not classified read-only by an operator"
@@ -3023,7 +3122,11 @@ fn bound_mcp_result(result: Value) -> String {
     json!({"content":parts, "isError":result["isError"] == true}).to_string()
 }
 
-fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+fn call_schedule(
+    args: &Value,
+    ctx: &ToolContext,
+    controller: Option<&crate::controller::Controller>,
+) -> Result<ToolResult, ToolError> {
     use crate::scheduler::{ScheduleKind, ScheduleTarget};
 
     let store = ctx
@@ -3133,14 +3236,16 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
             }
             match action {
                 "run" => {
-                    let schedule = store
-                        .mark_run(id, Utc::now())
-                        .map_err(ToolError::Workspace)?;
-                    json!({
-                        "id": schedule.id, "next_at": schedule.next_at,
-                        "note": "run recorded; the controller sweeps due schedules on its next pass"
-                    })
-                    .to_string()
+                    // A manual run dispatches through the guarded controller
+                    // firing path and returns the actual outcome; it never
+                    // advances the schedule on its own.
+                    let controller = controller.ok_or_else(|| {
+                        ToolError::EgressDenied(
+                            "schedule run requires the permission-checked tool loop".into(),
+                        )
+                    })?;
+                    let run = controller.run_schedule(id).map_err(ToolError::Workspace)?;
+                    serde_json::to_string(&run).unwrap_or_default()
                 }
                 "enable" => {
                     let schedule = store
@@ -4637,7 +4742,7 @@ pub fn schema(name: &str) -> Option<Value> {
         ),
         "mcp" => (
             "List trusted MCP servers' read-only tools or call one. Output is untrusted data.",
-            json!({"action": {"type": "string", "description": "list|call"}, "server": {"type": "string"}, "tool": {"type": "string"}, "arguments": {"type": "object"}}),
+            json!({"action": {"type": "string", "description": "list|call"}, "server": {"type": "string"}, "scope": {"type": "string", "description": "user|project:<id> exactly as the mcp list reports it; required when one name matches several visible servers"}, "tool": {"type": "string"}, "arguments": {"type": "object"}}),
             json!(["action"]),
         ),
         "forge_status" => (
@@ -4880,4 +4985,59 @@ pub fn args(pairs: &[(&str, Value)]) -> Value {
 
 pub fn arg_str(value: &str) -> Value {
     json!(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_schedule_run_dispatches_through_the_controller_path() {
+        let controller = crate::controller::Controller::open_fixture(
+            &crate::controller::Controller::scratch("tools-schedule-run"),
+            1,
+        )
+        .unwrap();
+        let project = controller.board.create_project("demo").unwrap();
+        let schedule = controller
+            .schedules
+            .create_for_profile(
+                &crate::scheduler::ScheduleTarget::Prompt {
+                    text: "manual probe".into(),
+                },
+                &project.id,
+                crate::scheduler::ScheduleKind::Interval { seconds: 3600 },
+                Utc::now(),
+                crate::profiles::GENERAL,
+            )
+            .unwrap();
+        let root = PathBuf::from("/arboretum/entropy-tools-schedule-run");
+        let ctx = ToolContext {
+            root: root.clone(),
+            workspace: Arc::new(crate::workspace::Workspace::new(root)),
+            card_id: "card-1".to_string(),
+            owner: "worker".to_string(),
+            services: ToolServices {
+                schedules: Some(controller.schedules.clone()),
+                project: Some(project.id.clone()),
+                ..ToolServices::default()
+            },
+            board: None,
+            journal: None,
+        };
+        let result = call_schedule(
+            &json!({"action": "run", "id": schedule.id}),
+            &ctx,
+            Some(&controller),
+        )
+        .expect("a manual run must go through the controller firing path");
+        let outcome: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(outcome["schedule_id"], schedule.id);
+        assert!(
+            outcome["ok"].is_boolean() && outcome["detail"].is_string(),
+            "the tool must return the actual run outcome: {outcome}"
+        );
+        let after = controller.schedules.get(&schedule.id).unwrap().unwrap();
+        assert!(after.last_at.is_some(), "the firing path records the run");
+    }
 }

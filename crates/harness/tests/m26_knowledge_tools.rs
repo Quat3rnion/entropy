@@ -174,6 +174,78 @@ fn memory_tool_rejects_invisible_text_and_ambiguous_patches() {
 }
 
 #[test]
+fn memory_batch_validates_every_operation_before_committing() {
+    let repo = DisposableRepo::new("m26-memory-atomic");
+    let store = Arc::new(MemoryGraphStore::open_in_memory().unwrap());
+    let ctx = context(
+        &repo,
+        ToolServices {
+            memory: Some(store.clone()),
+            ..ToolServices::default()
+        },
+    );
+    let registry = ToolRegistry::builtins();
+    let egress = ToolEgress {
+        policy: harness::tools::NetworkPolicy::Offline,
+    };
+    let err = registry
+        .call(
+            "memory",
+            &json!({"target":"memory","operations":[
+                {"action":"add","content":"a valid first fact"},
+                {"action":"patch","old_text":"valid","content":"hidden\u{200b}replacement"}
+            ]}),
+            &ctx,
+            &egress,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("invisible"), "{err}");
+    assert!(
+        store.list(&MemoryFilter::default()).unwrap().is_empty(),
+        "an invalid later operation must not leave the earlier add committed"
+    );
+}
+
+#[test]
+fn memory_batch_reports_committed_ids_when_a_later_operation_fails() {
+    let repo = DisposableRepo::new("m26-memory-partial");
+    let store = Arc::new(MemoryGraphStore::open_in_memory().unwrap());
+    let ctx = context(
+        &repo,
+        ToolServices {
+            memory: Some(store.clone()),
+            ..ToolServices::default()
+        },
+    );
+    let registry = ToolRegistry::builtins();
+    let egress = ToolEgress {
+        policy: harness::tools::NetworkPolicy::Offline,
+    };
+    let err = registry
+        .call(
+            "memory",
+            &json!({"target":"memory","operations":[
+                {"action":"add","content":"unique batch marker text"},
+                {"action":"remove","old_text":"absent-marker-text"}
+            ]}),
+            &ctx,
+            &egress,
+        )
+        .unwrap_err();
+    let entries = store.list(&MemoryFilter::default()).unwrap();
+    assert_eq!(entries.len(), 1, "the add committed before the failure");
+    let message = err.to_string();
+    assert!(
+        message.contains(&entries[0].id),
+        "the failure must name the committed entry: {message}"
+    );
+    assert!(
+        message.contains("committed before the failure"),
+        "{message}"
+    );
+}
+
+#[test]
 fn agent_loop_can_call_the_memory_tool() {
     let repo = DisposableRepo::new("m26-loop-memory");
     let store = Arc::new(MemoryGraphStore::open_in_memory().unwrap());
