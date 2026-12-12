@@ -741,6 +741,15 @@ struct RevokedResponse {
     revoked: bool,
 }
 
+// Install endpoints use explicit one-time proofs or capabilities, never
+// ambient browser credentials. Controller-only wake requests do not use CORS.
+fn install_endpoint(request: &tiny_http::Request) -> bool {
+    matches!(
+        request.url().split('?').next(),
+        Some("/v1/enroll" | "/v1/enroll/complete" | "/v1/revoke")
+    )
+}
+
 fn respond_json(
     request: tiny_http::Request,
     status: u16,
@@ -753,6 +762,19 @@ fn respond_json(
                 .expect("static header"),
         )
         .with_status_code(status);
+    if install_endpoint(&request) {
+        response = response
+            .with_header(
+                "Access-Control-Allow-Origin: *"
+                    .parse::<tiny_http::Header>()
+                    .unwrap(),
+            )
+            .with_header(
+                "Cache-Control: no-store"
+                    .parse::<tiny_http::Header>()
+                    .unwrap(),
+            );
+    }
     if let Some(secs) = retry_after_secs {
         response = response.with_header(
             tiny_http::Header::from_bytes(&b"Retry-After"[..], secs.to_string().as_bytes())
@@ -820,6 +842,18 @@ impl RelayHttp {
                 r#"{"error":"rate_limited"}"#,
                 Some(retry_after),
             );
+        }
+        if request.method() == &tiny_http::Method::Options && install_endpoint(&request) {
+            let mut response = tiny_http::Response::empty(204);
+            for field in [
+                "Access-Control-Allow-Origin: *",
+                "Access-Control-Allow-Methods: POST",
+                "Access-Control-Allow-Headers: Content-Type",
+                "Access-Control-Max-Age: 600",
+            ] {
+                response = response.with_header(field.parse::<tiny_http::Header>().unwrap());
+            }
+            return request.respond(response);
         }
         if request.method() != &tiny_http::Method::Post {
             return respond_error(request, 405, "method_not_allowed");

@@ -20,6 +20,53 @@ fn sorted_keys(map: &std::collections::BTreeMap<String, String>) -> Vec<String> 
 }
 
 #[test]
+fn browser_preflight_is_credential_free_and_excludes_controller_wakes() {
+    let relay = TestRelay::spawn_default(RelayConfig::default());
+    for path in [
+        "/v1/enroll",
+        "/v1/enroll/complete",
+        "/v1/revoke",
+        "/v1/wake",
+    ] {
+        let url = format!("{}{path}", relay.base_url);
+        let preflight = relay
+            .client
+            .request(reqwest::Method::OPTIONS, &url)
+            .header("Origin", "https://panel.example")
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "content-type")
+            .send()
+            .unwrap();
+        let post = relay
+            .client
+            .post(&url)
+            .header("Origin", "https://panel.example")
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .unwrap();
+        if path == "/v1/wake" {
+            assert_eq!(preflight.status(), 405);
+            assert!(!post.headers().contains_key("access-control-allow-origin"));
+            continue;
+        }
+        assert_eq!(preflight.status(), 204);
+        assert_eq!(preflight.headers()["access-control-allow-methods"], "POST");
+        assert_eq!(
+            preflight.headers()["access-control-allow-headers"],
+            "Content-Type"
+        );
+        for response in [preflight, post] {
+            assert_eq!(response.headers()["access-control-allow-origin"], "*");
+            assert!(!response
+                .headers()
+                .contains_key("access-control-allow-credentials"));
+        }
+    }
+    assert_eq!(relay.delivery.send_count(), 0);
+}
+
+#[test]
 fn enroll_complete_wake_is_opaque_and_leaks_nothing() {
     let relay = TestRelay::spawn_default(RelayConfig::default());
     let client = TestClient::new("ctl-1", "reg-1", "fcm-token-alpha", 1);
