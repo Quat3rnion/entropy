@@ -1,4 +1,6 @@
 import java.util.Properties
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -14,12 +16,31 @@ val tauriProperties = Properties().apply {
     }
 }
 
+// Supply the public client config from outside the checkout. Never use service-account JSON.
+val firebaseConfig = providers.environmentVariable("ENTROPY_ANDROID_FIREBASE_CONFIG").orNull?.let {
+    JsonSlurper().parse(file(it)) as Map<*, *>
+}
+val relayPin = providers.environmentVariable("ENTROPY_ANDROID_PUSH_RELAY_ORIGIN").orNull ?: ""
+
 android {
     compileSdk = 36
     buildToolsVersion = "36.0.0"
     ndkVersion = "29.0.14206865"
     namespace = "software.lumina.entropy"
     defaultConfig {
+        buildConfigField("String", "PUSH_RELAY_ORIGIN", JsonOutput.toJson(relayPin))
+        manifestPlaceholders["firebaseMessagingEnabled"] = (firebaseConfig != null).toString()
+        firebaseConfig?.let { config ->
+            val project = config["project_info"] as Map<*, *>
+            val client = (config["client"] as List<*>).filterIsInstance<Map<*, *>>().first {
+                val info = it["client_info"] as Map<*, *>
+                (info["android_client_info"] as Map<*, *>)["package_name"] == "software.lumina.entropy"
+            }
+            resValue("string", "google_app_id", (client["client_info"] as Map<*, *>)["mobilesdk_app_id"] as String)
+            resValue("string", "google_api_key", ((client["api_key"] as List<*>).first() as Map<*, *>)["current_key"] as String)
+            resValue("string", "gcm_defaultSenderId", project["project_number"] as String)
+            resValue("string", "project_id", project["project_id"] as String)
+        }
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "software.lumina.entropy"
         minSdk = 24
@@ -57,7 +78,11 @@ android {
         targetCompatibility = JavaVersion.VERSION_1_8
     }
     buildFeatures {
+        resValues = true
         buildConfig = true
+    }
+    sourceSets.getByName("main").apply {
+        java.srcDir(if (firebaseConfig != null) "src/firebase/java" else "src/noFirebase/java")
     }
     // The controller and Git are PIE executables, not loaded libraries.
     packaging.jniLibs.useLegacyPackaging = true
@@ -77,6 +102,7 @@ rust {
 }
 
 dependencies {
+    if (firebaseConfig != null) implementation("com.google.firebase:firebase-messaging:24.1.2")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.google.zxing:core:3.5.4")
     implementation("androidx.webkit:webkit:1.14.0")
@@ -88,5 +114,6 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.1.4")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")
 }
+
 
 apply(from = file("tauri.build.gradle.kts"))

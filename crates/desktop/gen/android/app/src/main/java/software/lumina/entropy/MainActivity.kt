@@ -349,7 +349,10 @@ class MainActivity : TauriActivity() {
       .setPositiveButton(R.string.saved_remove) { _, _ ->
         val saved = SavedControllers.load(preferences)
         SavedControllers.remove(saved, entry.origin)
-        if (entry.origin == preferences.getString("url", null)) preferences.edit().remove("url").apply()
+        if (entry.origin == preferences.getString("url", null)) {
+          AndroidPush.get(this).disable()
+          preferences.edit().remove("url").apply()
+        }
         SavedControllers.store(preferences, saved)
         connectScreen?.renderSaved(saved, activeOrigin())
       }
@@ -384,6 +387,9 @@ class MainActivity : TauriActivity() {
       .setOnMenuItemClickListener { showConnect(); true }
     popup.menu.add(0, MENU_UPDATES, 2, if (updateBadge) R.string.menu_updates_available else R.string.menu_updates)
       .setOnMenuItemClickListener { showAppUpdates(); true }
+    popup.menu.add("Push notifications").setOnMenuItemClickListener {
+      AndroidPush.get(this).menu(this,activeOrigin()); true
+    }
     popup.show()
   }
 
@@ -489,6 +495,7 @@ class MainActivity : TauriActivity() {
     root.getChildAt(0).layoutParams = FrameLayout.LayoutParams(-2, -2, Gravity.CENTER)
     setupBack.isEnabled = false
     val previous = controller
+    AndroidPush.get(this).disable()
     closePanel()
     controller = null
     phoneToken = null
@@ -823,6 +830,9 @@ class MainActivity : TauriActivity() {
     val base = controller ?: return
     // Web sign-in can change the session cookie without a page navigation.
     refreshUpdateState()
+    val push = AndroidPush.get(this)
+    push.observedSession()
+    if (push.configured()) { initialized = false; schedulePoll(); return }
     val endpoint = URI("${base.scheme}://${base.rawAuthority}${base.rawPath.trimEnd('/')}/api/notifications")
     val cookie = CookieManager.getInstance().getCookie(endpoint.toString())
       ?.split(';')?.map(String::trim)?.filter {
@@ -848,6 +858,7 @@ class MainActivity : TauriActivity() {
       }
       handler.post {
         if (!active || panel !== current) return@post
+        if (push.configured()) { schedulePoll(); return@post }
         if (lastCookie != cookie) {
           lastCookie = cookie
           seen.clear()
