@@ -524,6 +524,8 @@ impl Terminal {
         cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<(WorkerOutput, String), String> {
         let root = root.canonicalize().map_err(error)?;
+        #[cfg(windows)]
+        let root = powershell_root(&root)?;
         let root = root.as_path();
         #[cfg(target_os = "linux")]
         let _home_guard = workstation
@@ -963,6 +965,23 @@ fn invoke(
         ""
     };
     Ok((worker, Some(state), notice.into()))
+}
+
+/// PowerShell's filesystem provider expects a drive or UNC working directory,
+/// not the verbatim prefix returned by Windows canonicalization. Only change
+/// the spelling when the ordinary path resolves to the same workspace.
+#[cfg(windows)]
+fn powershell_root(canonical: &Path) -> Result<PathBuf, String> {
+    let path = canonical.to_str().ok_or("non-Unicode terminal workspace")?;
+    let ordinary = if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{share}"))
+    } else {
+        PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path))
+    };
+    if !ordinary.is_absolute() || ordinary.canonicalize().map_err(error)? != canonical {
+        return Err("workspace cannot be represented as a PowerShell path".into());
+    }
+    Ok(ordinary)
 }
 
 /// The Windows session runs one command inside a ConPTY pseudoconsole under
