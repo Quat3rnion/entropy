@@ -216,7 +216,8 @@ fn open_transport(
         .map(|(name, value)| (*name, value.as_str()))
         .collect::<Vec<_>>();
     let (mut child, unconfined) = if let Some((sandbox, root)) = worker {
-        sandbox.spawn(root, command, &args, &secrets)?
+        let (child, plan) = sandbox.spawn(root, command, &args, &secrets)?;
+        (child, plan.unconfined_reason().map(str::to_string))
     } else {
         // An explicit operator connection probe is not a worker invocation.
         let scratch = crate::types::scratch_root().join("mcp");

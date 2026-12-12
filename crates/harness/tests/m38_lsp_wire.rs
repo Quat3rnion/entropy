@@ -403,6 +403,7 @@ sys.stdin.buffer.read()
 
     // Fix the error and re-run: neither the stale error of the broken version
     // nor a late publication for the old version may be reported.
+    repo.write("p1b/src/lib.rs", "pub fn a() -> i32 { 1 }\n");
     let fixed = diagnose(
         &settings,
         &root,
@@ -535,6 +536,12 @@ sys.stdin.buffer.read()
     assert_eq!(broken.status, "ok");
     assert_eq!(broken.diagnostics[0].message, "bad-error");
 
+    // The edit lands on disk, like a real edit: the text the caller passes
+    // matches the disk, so the didSave the change path sends is valid and
+    // the save-triggered check still runs. (A caller-supplied text that
+    // differs from the disk suppresses didSave -- round-5 P1b: a save would
+    // start a disk analysis that cannot certify the override.)
+    repo.write("p1c-pre/src/lib.rs", "pub fn a() -> i32 { 2 }\n");
     // The edited call sends didChange and its didSave. The save-triggered
     // check takes 3 s, longer than this budget: the honest first response
     // is pending, because the early empty publication is certified by no
@@ -751,13 +758,357 @@ sys.stdin.buffer.read()
     );
 }
 
-/// Round-4 P2: a first open that matches the disk keeps diagnostics the
-/// server already published for that URI. A workspace check can publish
-/// errors for files the server has not seen opened, and for an unedited
-/// file that publication is the only analysis that ever runs; discarding
-/// it on open loses the result and every retry stays pending.
 #[test]
-fn a_first_open_keeps_published_workspace_diagnostics() {
+fn another_files_disk_check_does_not_certify_an_unsaved_override() {
+    let repo = DisposableRepo::new("m38-cross-file-check");
+    let root = repo.path("workspace");
+    repo.write("workspace/a.rs", "fn a() {}");
+    repo.write("workspace/b.rs", "fn b() {}");
+    let server = fake_server(
+        &root,
+        r#"
+init = receive()
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={})))
+receive()
+while True:
+    doc = receive()['params']['textDocument']
+    if doc['uri'].endswith('/b.rs'):
+        progress('rust-analyzer/flycheck/b', 'begin')
+        progress('rust-analyzer/flycheck/b', 'end')
+    publish(doc['uri'], [])
+"#,
+    );
+    let settings = LspSettings::open_in_memory().unwrap();
+    use_fake(&settings, "rust", &server);
+    let check_a = || {
+        diagnose(
+            &settings,
+            &root,
+            "a.rs",
+            Some("fn broken("),
+            Duration::from_millis(200),
+        )
+        .unwrap()
+        .status
+    };
+    assert_eq!(check_a(), "pending");
+    assert_eq!(
+        diagnose(&settings, &root, "b.rs", None, TEST_BUDGET)
+            .unwrap()
+            .status,
+        "ok"
+    );
+    assert_eq!(
+        check_a(),
+        "pending",
+        "a disk check for B cannot certify unsaved A"
+    );
+}
+
+/// Round-5 P1b: `textDocument/didSave` claims the document is on disk and
+/// safe to re-check, so a save-triggered analysis runs on the disk bytes.
+/// When the caller's text override differs from disk, that claim is false:
+/// the notification is suppressed, and the disk check that a save would
+/// start cannot certify the override's early empty publication. The honest
+/// answer for the override stays pending.
+#[test]
+fn a_text_override_change_does_not_send_did_save() {
+    // The fixture is content-aware: a trim under the parallel suite can
+    // evict this test's idle cached server between the calls, and then the
+    // change lands on a fresh server as a first open instead of a
+    // didChange. The replay branch keeps that run honest (pending), and the
+    // test retries until a run actually exercises the change path.
+    let fixture = r#"
+init = receive()
+# Checks on save, like rust-analyzer 1.99.1: no saved text requested.
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities=dict(
+    textDocumentSync=dict(save=dict())))))
+receive()
+did = receive()
+uri = did['params']['textDocument']['uri']
+version = did['params']['textDocument']['version']
+text = did['params']['textDocument'].get('text', '')
+if '{ 2 }' in text:
+    # Replay: a fresh server opened directly onto the override text. The
+    # early empty publication is certified by no check; the call stays
+    # pending and the test retries the scenario.
+    publish(uri, [])
+    sys.stdin.buffer.read()
+else:
+    # The disk text opens; its completed check is the result, so the second
+    # call reaches the change path.
+    progress('rust-analyzer/flycheck/1', 'begin')
+    progress('rust-analyzer/flycheck/1', 'end')
+    publish(uri, [], version)
+    change = receive()  # didChange for the caller's override text
+    note(change['method'])
+    # A client that sends didSave here starts the disk check below; a client
+    # that suppresses it (the override is not on disk) leaves us blocked.
+    save = receive()
+    note(save['method'])
+    progress('rust-analyzer/flycheck/2', 'begin')
+    progress('rust-analyzer/flycheck/2', 'end')
+    publish(uri, [], change['params']['textDocument']['version'])
+    sys.stdin.buffer.read()
+"#;
+    let settings = LspSettings::open_in_memory().unwrap();
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        assert!(
+            attempt <= 8,
+            "the cached server kept getting evicted between the calls"
+        );
+        let repo = DisposableRepo::new("m38-lsp-p1b-save");
+        let root = repo.path("p1bs");
+        let document = "src/lib.rs";
+        repo.write("p1bs/src/lib.rs", "pub fn a() -> i32 { 1 }\n");
+        let server = fake_server(&root, fixture);
+        use_fake(&settings, "rust", &server);
+
+        let first = diagnose(&settings, &root, document, None, TEST_BUDGET).unwrap();
+        assert_eq!(
+            first.status,
+            "ok",
+            "the open must reach its result: {}",
+            harness::lsp::render_report(&first)
+        );
+
+        // Now change the text through a caller-supplied override that
+        // differs from the disk: the edit path must not claim a save.
+        let second = diagnose(
+            &settings,
+            &root,
+            document,
+            Some("pub fn a() -> i32 { 2 }\n"),
+            Duration::from_secs(4),
+        )
+        .unwrap();
+        assert_eq!(
+            second.status,
+            "pending",
+            "a disk check started by didSave must not certify an override: {}",
+            harness::lsp::render_report(&second)
+        );
+        let log = fs::read_to_string(root.join("log")).unwrap_or_default();
+        if !log.contains("didChange") {
+            // Evicted between the calls: the change became a first open on a
+            // fresh server. Run the scenario again from a clean fixture.
+            continue;
+        }
+        assert!(
+            !log.contains("didSave"),
+            "a text override that differs from disk must not send didSave: {log}"
+        );
+        break;
+    }
+}
+
+/// Round-5 P1c: a first open asks for a fresh analysis. A publication that
+/// predates the open analysed the disk content from before the file may
+/// have changed and must not satisfy the wait -- even an empty set from a
+/// completed workspace check. The result is the server's post-open
+/// analysis, not the stale workspace row.
+#[test]
+fn a_first_open_waits_for_the_post_open_analysis() {
+    let repo = DisposableRepo::new("m38-lsp-p1c-fresh");
+    let root = repo.path("p1cf");
+    repo.write("p1cf/src/a.rs", "pub fn a() -> i32 { 1 }\n");
+    repo.write("p1cf/src/b.rs", "pub fn b() -> i32 { 1 }\n");
+    // The document URIs exactly as the client will send them.
+    let uri_a = format!("file://{}", root.join("src/a.rs").display());
+    let uri_b = format!("file://{}", root.join("src/b.rs").display());
+    let server = root.join("fresh-lsp");
+    let script = format!(
+        r#"#!/usr/bin/python3
+import json, os, sys, time
+
+def receive():
+    header = sys.stdin.buffer.readline()
+    name, length = header.split(b':', 1)
+    assert name == b'Content-Length'
+    assert sys.stdin.buffer.readline() == b'\r\n'
+    return json.loads(sys.stdin.buffer.read(int(length)))
+
+def send(message):
+    body = json.dumps(message).encode()
+    sys.stdout.buffer.write(f'Content-Length: {{len(body)}}\r\n\r\n'.encode() + body)
+    sys.stdout.buffer.flush()
+
+def progress(token, kind):
+    send(dict(jsonrpc='2.0', method='$/progress',
+              params=dict(token=token, value=dict(kind=kind))))
+
+# The workspace check for the disk content completes before anything is
+# opened and publishes empty results for both files: stale by the time any
+# file is diagnosed (either file may change on disk since). Staged before
+# the handshake response so the client has recorded them before any didOpen:
+# deterministic, not a race.
+progress('rust-analyzer/flycheck/1', 'begin')
+progress('rust-analyzer/flycheck/1', 'end')
+send(dict(jsonrpc='2.0', method='textDocument/publishDiagnostics',
+          params=dict(uri={uri_a}, diagnostics=[])))
+send(dict(jsonrpc='2.0', method='textDocument/publishDiagnostics',
+          params=dict(uri={uri_b}, diagnostics=[])))
+init = receive()
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={{}})))
+receive()
+# Answer whichever open arrives first. a.rs gets no publication at all: the
+# honest answer is pending, never the stale clean result of the workspace
+# check. A b.rs open -- on this server or on a replacement after a trim --
+# is answered with the server's fresh post-open analysis: a completed check
+# and its clean publication are the result.
+while True:
+    message = receive()
+    if message.get('method') != 'textDocument/didOpen':
+        continue
+    uri = message['params']['textDocument']['uri']
+    version = message['params']['textDocument']['version']
+    if uri.endswith('a.rs'):
+        continue
+    progress('rust-analyzer/flycheck/2', 'begin')
+    progress('rust-analyzer/flycheck/2', 'end')
+    send(dict(jsonrpc='2.0', method='textDocument/publishDiagnostics',
+              params=dict(uri=uri, version=version, diagnostics=[])))
+    break
+sys.stdin.buffer.read()
+"#,
+        uri_a = json!(uri_a),
+        uri_b = json!(uri_b),
+    );
+    fs::write(&server, script).unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = LspSettings::open_in_memory().unwrap();
+    use_fake(&settings, "rust", &server);
+
+    // a.rs: the stale workspace publication predates the open and must not
+    // certify it; no post-open analysis arrives, so the call stays pending.
+    let stale = diagnose(&settings, &root, "src/a.rs", None, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        stale.status,
+        "pending",
+        "a pre-open publication must not certify a first open: {}",
+        harness::lsp::render_report(&stale)
+    );
+
+    // b.rs: the same stale publication predates its open, but the server's
+    // post-open analysis arrives and is the result.
+    let fresh = diagnose(&settings, &root, "src/b.rs", None, Duration::from_secs(3)).unwrap();
+    assert_eq!(
+        fresh.status,
+        "ok",
+        "the post-open analysis must answer a first open: {}",
+        harness::lsp::render_report(&fresh)
+    );
+    assert!(fresh.diagnostics.is_empty());
+}
+
+/// Round-5 P2: the LSP specification puts the saved text of a didSave
+/// notification at `params.text`, a sibling of `textDocument` -- not inside
+/// `textDocument`. A server that asked for the text must find it where the
+/// protocol says it is.
+#[test]
+fn did_save_with_text_carries_the_text_beside_text_document() {
+    // Content-aware like the P1b fixture: a trim between the calls turns the
+    // change into a first open on a fresh server; the replay branch keeps
+    // that run honest (pending) and the test retries.
+    let fixture = r#"
+init = receive()
+# Asks for the saved text: includeText.
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities=dict(
+    textDocumentSync=dict(save=dict(includeText=True))))))
+receive()
+did = receive()
+uri = did['params']['textDocument']['uri']
+version = did['params']['textDocument']['version']
+text = did['params']['textDocument'].get('text', '')
+if '{ 2 }' in text:
+    # Replay: a fresh server opened directly onto the edited text. The early
+    # empty publication is not a result; the call stays pending.
+    publish(uri, [])
+    sys.stdin.buffer.read()
+else:
+    # The disk text opens; its completed check is the result, so the second
+    # call reaches the save path.
+    progress('rust-analyzer/flycheck/1', 'begin')
+    progress('rust-analyzer/flycheck/1', 'end')
+    publish(uri, [], version)
+    change = receive()  # didChange: the caller's edit, which matches the disk
+    note(change['method'])
+    save = receive()  # didSave: the text must sit beside textDocument
+    with open('save-params.json', 'w') as handle:
+        json.dump(save['params'], handle)
+    note(save['method'])
+    progress('rust-analyzer/flycheck/2', 'begin')
+    progress('rust-analyzer/flycheck/2', 'end')
+    publish(uri, [], change['params']['textDocument']['version'])
+    sys.stdin.buffer.read()
+"#;
+    let settings = LspSettings::open_in_memory().unwrap();
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        assert!(
+            attempt <= 8,
+            "the cached server kept getting evicted between the calls"
+        );
+        let repo = DisposableRepo::new("m38-lsp-p2-savetext");
+        let root = repo.path("p2st");
+        let document = "src/lib.rs";
+        repo.write("p2st/src/lib.rs", "pub fn a() -> i32 { 1 }\n");
+        let server = fake_server(&root, fixture);
+        use_fake(&settings, "rust", &server);
+
+        let first = diagnose(&settings, &root, document, None, TEST_BUDGET).unwrap();
+        assert_eq!(
+            first.status,
+            "ok",
+            "the open must reach its result: {}",
+            harness::lsp::render_report(&first)
+        );
+
+        // The caller's edit matches the disk: write the disk to the edited
+        // text first, then pass the same text -- the edit path reads the
+        // disk to tell an override apart from a save, and matching text
+        // keeps didSave valid.
+        repo.write("p2st/src/lib.rs", "pub fn a() -> i32 { 2 }\n");
+        let second = diagnose(
+            &settings,
+            &root,
+            document,
+            Some("pub fn a() -> i32 { 2 }\n"),
+            Duration::from_secs(4),
+        )
+        .unwrap();
+        if second.status != "ok" {
+            // Evicted between the calls: the edit became a first open on a
+            // fresh server. Run the scenario again from a clean fixture.
+            continue;
+        }
+        let params: Value =
+            serde_json::from_slice(&fs::read(root.join("save-params.json")).unwrap()).unwrap();
+        assert_eq!(
+            params.get("text"),
+            Some(&json!("pub fn a() -> i32 { 2 }\n")),
+            "the saved text must be a sibling of textDocument: {params:?}"
+        );
+        assert!(
+            params["textDocument"].get("text").is_none(),
+            "the text must not sit inside textDocument: {params:?}"
+        );
+        break;
+    }
+}
+
+/// Round-5 P1c, superseding round-4's keep-on-open: a first open asks for a
+/// fresh analysis. A workspace publication that predates the open analysed
+/// content that may have changed on disk since, so it is dropped with the
+/// open; the result is the server's post-open analysis of the file. (An
+/// error the server publishes for a file it has not opened is not a result
+/// the caller can keep: the file may be fixed on disk by now, and reporting
+/// it would be the same stale-clean defect in the other direction.)
+#[test]
+fn a_first_open_is_answered_by_the_post_open_analysis() {
     let repo = DisposableRepo::new("m38-lsp-p2-keep");
     let root = repo.path("p2k");
     let document = "src/lib.rs";
@@ -781,19 +1132,33 @@ def send(message):
     sys.stdout.buffer.write(f'Content-Length: {{len(body)}}\r\n\r\n'.encode() + body)
     sys.stdout.buffer.flush()
 
-init = receive()
-send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={{}})))
-receive()
 # The workspace check publishes an error for the not-yet-opened file (no
-# version: it predates any open) and does not repeat it on open.
+# version: it predates any open). Staged before the handshake response so
+# the client has recorded it before any didOpen: deterministic, not a race.
 send(dict(jsonrpc='2.0', method='$/progress',
           params=dict(token='rust-analyzer/flycheck/1', value=dict(kind='begin'))))
 send(dict(jsonrpc='2.0', method='textDocument/publishDiagnostics', params=dict(
     uri={uri}, diagnostics=[
         dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
              severity=1, message='workspace-error', source='fixture')])))
+progress_end = dict(jsonrpc='2.0', method='$/progress',
+                    params=dict(token='rust-analyzer/flycheck/1', value=dict(kind='end')))
+send(progress_end)
+init = receive()
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={{}})))
+receive()
 did = receive()  # didOpen of the unchanged file
 assert did['method'] == 'textDocument/didOpen'
+uri = did['params']['textDocument']['uri']
+version = did['params']['textDocument']['version']
+# The server's fresh analysis of the opened file, after the open: a
+# completed check and its clean publication are the result.
+send(dict(jsonrpc='2.0', method='$/progress',
+          params=dict(token='rust-analyzer/flycheck/2', value=dict(kind='begin'))))
+send(dict(jsonrpc='2.0', method='$/progress',
+          params=dict(token='rust-analyzer/flycheck/2', value=dict(kind='end'))))
+send(dict(jsonrpc='2.0', method='textDocument/publishDiagnostics', params=dict(
+    uri=uri, version=version, diagnostics=[])))
 sys.stdin.buffer.read()
 "#,
         uri = json!(uri),
@@ -803,15 +1168,18 @@ sys.stdin.buffer.read()
     let settings = LspSettings::open_in_memory().unwrap();
     use_fake(&settings, "rust", &server);
 
-    let report = diagnose(&settings, &root, document, None, Duration::from_secs(1)).unwrap();
+    let report = diagnose(&settings, &root, document, None, Duration::from_secs(2)).unwrap();
     assert_eq!(
         report.status,
         "ok",
-        "an unchanged first open must keep the server's published diagnostics: {}",
+        "the post-open analysis must answer a first open: {}",
         harness::lsp::render_report(&report)
     );
-    assert_eq!(report.diagnostics.len(), 1);
-    assert_eq!(report.diagnostics[0].message, "workspace-error");
+    assert!(
+        report.diagnostics.is_empty(),
+        "the pre-open workspace error must not survive the open: {:?}",
+        report.diagnostics
+    );
 }
 
 /// P2: two concurrent cold calls for the same key must share one server.
@@ -876,6 +1244,64 @@ sys.stdin.buffer.read()
     );
 }
 
+#[test]
+fn cache_pressure_does_not_replace_an_active_server() {
+    let repo = DisposableRepo::new("m38-active-cache");
+    let root = repo.path("active");
+    repo.write("active/main.py", "x = 1");
+    repo.write("active/hold", "");
+    let settings = LspSettings::open_in_memory().unwrap();
+    let server = fake_server(
+        &root,
+        r#"
+init = receive()
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={})))
+receive()
+uri = receive()['params']['textDocument']['uri']
+note('opened')
+while os.path.exists('hold') and not os.path.exists('release'):
+    time.sleep(0.01)
+publish(uri, [])
+sys.stdin.buffer.read()
+"#,
+    );
+    use_fake(&settings, "python", &server);
+    std::thread::scope(|scope| {
+        let active = scope.spawn(|| {
+            diagnose(&settings, &root, "main.py", None, Duration::from_secs(60)).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !root.join("log").exists() {
+            assert!(Instant::now() < deadline, "active server never opened");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for i in 0..4 {
+            repo.write(&format!("other{i}/main.py"), "y = 1");
+            let other = repo.path(&format!("other{i}"));
+            let exe = other.join("fake-lsp");
+            fs::copy(&server, &exe).unwrap();
+            let other_settings = LspSettings::open_in_memory().unwrap();
+            use_fake(&other_settings, "python", &exe);
+            assert_eq!(
+                diagnose(&other_settings, &other, "main.py", None, TEST_BUDGET)
+                    .unwrap()
+                    .status,
+                "ok"
+            );
+        }
+        let concurrent =
+            scope.spawn(|| diagnose(&settings, &root, "main.py", None, TEST_BUDGET).unwrap());
+        fs::write(root.join("release"), "").unwrap();
+        assert_eq!(active.join().unwrap().status, "ok");
+        assert_eq!(concurrent.join().unwrap().status, "ok");
+    });
+    assert_eq!(
+        fs::read_to_string(root.join("log")).unwrap(),
+        "opened\n",
+        "cache pressure launched a second server"
+    );
+}
+
 /// Round-4 P2: two callers that observed the same dead cached child must
 /// not remove each other's replacement. Each evicts the slot it observed --
 /// by identity, never by key alone -- so exactly one replacement server is
@@ -899,6 +1325,10 @@ n = 0
 if os.path.exists('runs'):
     n = int(open('runs').read())
 open('runs', 'w').write(str(n + 1))
+if n > 0:
+    # Keep the replacement handshake open until the test starts the second caller.
+    while not os.path.exists('release'):
+        time.sleep(0.01)
 send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={})))
 receive()
 did = receive()
@@ -934,11 +1364,18 @@ sys.stdin.buffer.read()
         let first_handle = scope
             .spawn(|| diagnose(&settings, &root, document, None, Duration::from_secs(5)).unwrap());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !root.join("launches").exists() && Instant::now() < deadline {
+        while fs::read_to_string(root.join("launches"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+            < 2
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         let second_handle = scope
             .spawn(|| diagnose(&settings, &root, document, None, Duration::from_secs(5)).unwrap());
+        fs::write(root.join("release"), "").unwrap();
         vec![first_handle.join().unwrap(), second_handle.join().unwrap()]
     });
     for report in &reports {

@@ -539,13 +539,11 @@ impl AnalysisState {
     /// The client sent a version of one document (didOpen or didChange):
     /// record the version it carries, so a late publication for an older
     /// version is dropped instead of satisfying a wait for the new one.
-    /// Only an edit (`clear`) also drops diagnostics already published for
-    /// the URI: a first open whose text matches the disk keeps them,
-    /// because a workspace check can publish diagnostics for files the
-    /// server has not seen opened, and for an unedited file that
-    /// publication is the only analysis that ever runs. Called BEFORE the
-    /// sync goes on the wire, so a publication the reader records after
-    /// this point always belongs to the new version.
+    /// `clear` also drops diagnostics already published for the URI: every
+    /// sync asks for a fresh analysis, and a publication from before the
+    /// sync was analysed against content that may have changed since. Called
+    /// BEFORE the sync goes on the wire, so a publication the reader records
+    /// after this point always belongs to the new version.
     fn begin_sync(&self, uri: &str, version: i32, clear: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             if clear {
@@ -618,15 +616,22 @@ impl Drop for ServerProcess {
 }
 
 impl ServerProcess {
+    /// Spawn the server under the sandbox and return it together with the
+    /// analysis state and the confinement plan the spawn actually used. The
+    /// plan comes from the spawn itself (`Sandbox::spawn` records it while
+    /// building the invocation), never from a re-derivation after the fact:
+    /// host state can move on right after the child started, and the cache
+    /// must record the plan the child really runs under.
     fn spawn(
         executable: &Path,
         args: &[String],
         root: &Path,
         sandbox: &crate::sandbox::Sandbox,
-    ) -> Result<(Self, Arc<AnalysisState>), LspError> {
-        let (mut child, unconfined) = sandbox
+    ) -> Result<(Self, Arc<AnalysisState>, crate::sandbox::SpawnPlan), LspError> {
+        let (mut child, plan) = sandbox
             .spawn(root, &executable.to_string_lossy(), args, &[])
             .map_err(LspError::Spawn)?;
+        let unconfined = plan.unconfined_reason().map(str::to_string);
         let stdin = child
             .stdin
             .take()
@@ -648,6 +653,7 @@ impl ServerProcess {
                 unconfined,
             },
             state,
+            plan,
         ))
     }
 
@@ -869,11 +875,12 @@ fn now_ms() -> u64 {
 /// executable the process was spawned with; a call whose fingerprint differs
 /// must never reuse it, so a stricter sandbox or a changed executable always
 /// gets a freshly admitted process instead of a looser cached one. `plan`
-/// records the confinement the process actually got: host state can change
-/// after spawn (an imported SSH key, a revoked eligible host root, a
-/// changed confinement policy), so every cache hit re-runs the admission
-/// decision and reuses the server only while the decision still produces
-/// the same plan.
+/// records the confinement the process actually got: `Sandbox::spawn` returns
+/// the plan it used to build the child, so it cannot drift from what the child
+/// runs under, however fast host state moves afterwards (an imported SSH key,
+/// a revoked eligible host root, profile state appearing). Every cache hit
+/// re-runs the admission decision and reuses the server only while the
+/// decision still produces the same plan.
 struct CachedServer {
     policy: String,
     plan: crate::sandbox::SpawnPlan,
@@ -1051,9 +1058,10 @@ fn server_cache() -> ServerCache {
                     entry.fail();
                     false
                 } else {
-                    entry
-                        .ready_last_used()
-                        .is_some_and(|last| last >= idle_cutoff)
+                    Arc::strong_count(entry) > 1
+                        || entry
+                            .ready_last_used()
+                            .is_some_and(|last| last >= idle_cutoff)
                 }
             });
         });
@@ -1077,6 +1085,7 @@ fn acquire_server(
 ) -> Result<ServerAcquisition, LspError> {
     let cache = server_cache();
     let fingerprint = spawn_fingerprint(sandbox, executable);
+    let capacity_deadline = Instant::now() + INIT_TIMEOUT;
     loop {
         // Claim the key: an existing slot, or a fresh in-flight slot that
         // this call must initialize.
@@ -1085,8 +1094,36 @@ fn acquire_server(
             if let Some(entry) = map.get(&key).cloned() {
                 entry
             } else {
+                // Reserve capacity before spawning. A caller (including a
+                // handshake waiter) owns an entry reference until it returns.
+                // Only the map can hand out such a reference, so checking
+                // its count under the map lock cannot race an acquisition.
+                let retired = if map.len() >= MAX_CACHED_SERVERS {
+                    let victim = map
+                        .iter()
+                        .filter(|(_, e)| Arc::strong_count(e) == 1)
+                        .filter_map(|(k, e)| e.ready_last_used().map(|last| (last, k.clone())))
+                        .min();
+                    let Some((_, victim)) = victim else {
+                        // Never wait while holding the map or a slot. Active
+                        // calls can finish, and retries can acquire their key.
+                        drop(map);
+                        if Instant::now() >= capacity_deadline {
+                            return Err(LspError::Timeout(
+                                "all language servers are busy; retry shortly".into(),
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    };
+                    map.remove(&victim)
+                } else {
+                    None
+                };
                 let entry = Arc::new(ServerEntry::new());
                 map.insert(key.clone(), entry.clone());
+                drop(map);
+                drop(retired);
                 return Ok(ServerAcquisition::Spawn(entry));
             }
         };
@@ -1098,7 +1135,6 @@ fn acquire_server(
                 guard = entry.completed.wait(guard).unwrap();
             }
             if let Handshake::Ready(server) = &*guard {
-                let idle = now_ms().saturating_sub(server.last_used.load(Ordering::SeqCst));
                 // Reuse only a server spawned under the same sandbox policy
                 // and executable, and while the host still admits the run the
                 // same way it was admitted at spawn: host state (an imported
@@ -1107,7 +1143,6 @@ fn acquire_server(
                 // slot and falls through to a fresh spawn, which applies the
                 // refusal.
                 let admitted = server.policy == fingerprint
-                    && idle < SERVER_IDLE_TTL.as_millis() as u64
                     && sandbox
                         .admission(root, &executable.to_string_lossy(), args, &[])
                         .is_ok_and(|plan| plan == server.plan);
@@ -1126,6 +1161,20 @@ fn acquire_server(
         // initializer.
         let mut map = cache.lock().unwrap();
         if map.get(&key).is_some_and(|held| Arc::ptr_eq(held, &entry)) {
+            // This call and the map hold two references. An older admitted
+            // call may finish, but a changed policy must neither inherit its
+            // child nor displace it while it still owns the slot.
+            if Arc::strong_count(&entry) > 2 {
+                drop(map);
+                drop(entry);
+                if Instant::now() >= capacity_deadline {
+                    return Err(LspError::Timeout(
+                        "the language server is busy; retry shortly".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
             map.remove(&key);
         }
     }
@@ -1135,34 +1184,9 @@ fn acquire_server(
 /// handshake. The server is visible to waiters only once the handshake
 /// succeeded; on failure the caller fails the slot, so the process is dropped
 /// (killed) instead of lingering half-initialized for the next call.
-/// The plan a just-spawned server carries: the admission decision recomputed
-/// right after the spawn, through the same `admission` the cache-hit path
-/// uses. A host flip inside that window can only misrecord a plan no later
-/// admission matches (a real confined plan always carries its environment
-/// allowlist), so the next caller evicts the slot; a misrecord can never
-/// certify a looser reuse.
-fn recorded_plan(
-    process: &ServerProcess,
-    sandbox: &crate::sandbox::Sandbox,
-    executable: &Path,
-    args: &[String],
-    root: &Path,
-) -> crate::sandbox::SpawnPlan {
-    match process.unconfined.as_deref() {
-        Some(reason) => crate::sandbox::SpawnPlan::Unconfined(reason.to_string()),
-        None => match sandbox.admission(root, &executable.to_string_lossy(), args, &[]) {
-            Ok(crate::sandbox::SpawnPlan::Confined(plan)) => {
-                crate::sandbox::SpawnPlan::Confined(plan)
-            }
-            _ => crate::sandbox::SpawnPlan::Confined(crate::sandbox::ConfinedPlan::default()),
-        },
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn spawn_and_initialize(
     entry: &Arc<ServerEntry>,
-    key: ServerKey,
     executable: &Path,
     args: &[String],
     config: &LanguageServer,
@@ -1170,9 +1194,10 @@ fn spawn_and_initialize(
     root_uri: &str,
     sandbox: &crate::sandbox::Sandbox,
 ) -> Result<Arc<CachedServer>, LspError> {
-    let (process, state) = ServerProcess::spawn(executable, args, root, sandbox)?;
-    // Record the confinement the process got; see `recorded_plan`.
-    let plan = recorded_plan(&process, sandbox, executable, args, root);
+    let (process, state, plan) = ServerProcess::spawn(executable, args, root, sandbox)?;
+    // `plan` is the confinement the spawn itself used to build the child, so
+    // it cannot drift from what the child runs under, however fast host state
+    // moves afterwards.
     let next_id = AtomicU64::new(0);
     let initialized = process
         .rpc(
@@ -1221,28 +1246,7 @@ fn spawn_and_initialize(
         last_used: AtomicU64::new(now_ms()),
     });
     entry.complete(Arc::clone(&cached));
-    trim_cache(&key);
     Ok(cached)
-}
-
-/// Keep the cache within its cap after a successful handshake. The slot that
-/// just completed was touched last, so it is the last to be evicted; slots
-/// still initializing are never trimmed.
-fn trim_cache(completed: &ServerKey) {
-    let cache = server_cache();
-    let mut map = cache.lock().unwrap();
-    if map.len() <= MAX_CACHED_SERVERS {
-        return;
-    }
-    let mut order: Vec<(u64, ServerKey)> = map
-        .iter()
-        .filter(|(key, _)| *key != completed)
-        .filter_map(|(key, entry)| entry.ready_last_used().map(|last| (last, key.clone())))
-        .collect();
-    order.sort();
-    for (_, key) in order.iter().take(map.len() - MAX_CACHED_SERVERS) {
-        map.remove(&key);
-    }
 }
 
 /// Errors that mean a cached server is gone; the caller must retry it fresh.
@@ -1351,7 +1355,6 @@ pub(crate) fn diagnose_in(
                 // half-initialized for the next call to reuse.
                 match spawn_and_initialize(
                     &entry,
-                    key.clone(),
                     &executable,
                     &server.args,
                     &server,
@@ -1417,23 +1420,30 @@ fn diagnose_with_server(
             .map_err(|_| LspError::Protocol("the sync state lock is poisoned".to_string()))?;
         match synced.get(uri) {
             None => {
-                // A first open carries the document's first version. When the
-                // caller's text differs from the disk, a workspace check that
-                // already completed for the disk content must not certify it:
-                // treat the open as an edit -- advance the generation and drop
-                // anything published for this URI, exactly as didChange does.
-                // When the text matches the disk, the startup check may count:
-                // keep any publication the server already made for this URI,
-                // because a workspace check can publish diagnostics for files
-                // it has not seen opened, and for an unedited file that
-                // publication is the only analysis that ever runs. In both
-                // cases record the version BEFORE the document goes on the
-                // wire, so a publication the reader records afterwards always
-                // belongs to this version.
+                // A first open carries the document's first version, and it
+                // asks for a fresh analysis: nothing recorded before the open
+                // may be treated as a result. The caller's text may differ
+                // from the disk (an edit in everything but name), and even
+                // text matching the disk may have been published for by a
+                // workspace check whose content has since changed on disk.
+                // Both cases drop everything published for this URI and wait
+                // for the server's post-open analysis; the version is
+                // recorded BEFORE the document goes on the wire, so a
+                // publication the reader records afterwards always belongs
+                // to this version.
                 if override_differs_from_disk {
                     cached.state.begin_edit(uri, 1);
                 } else {
-                    cached.state.begin_sync(uri, 1, false);
+                    // A disk-matching open is not an edit: the generation does
+                    // not move, so the server's workspace check remains the
+                    // analysis that can vouch for an empty publication. The
+                    // completion state is deliberately NOT reset here:
+                    // rust-analyzer 1.99.1 runs no flycheck for an unedited
+                    // file and publishes its per-document analysis right
+                    // after the open (probe: an empty set for a clean file,
+                    // no flycheck token), so resetting it would leave clean
+                    // files pending forever.
+                    cached.state.begin_sync(uri, 1, true);
                 }
                 process.notify(
                     "textDocument/didOpen",
@@ -1483,19 +1493,32 @@ fn diagnose_with_server(
                 // begins, and a clean edited file stays pending across every
                 // retry. Send it exactly when the server's initialize result
                 // asked for it, carrying the text when it asked for that too.
-                match cached.did_save {
-                    DidSave::Off => {}
-                    DidSave::WithoutText => {
-                        process.notify(
-                            "textDocument/didSave",
-                            json!({"textDocument": {"uri": uri}}),
-                        )?;
-                    }
-                    DidSave::WithText => {
-                        process.notify(
-                            "textDocument/didSave",
-                            json!({"textDocument": {"uri": uri, "text": content}}),
-                        )?;
+                // The notification is only valid while the text under
+                // analysis is what is on disk: a caller-supplied override
+                // that differs from disk makes the save claim false, and the
+                // save-triggered check would run on the disk bytes while its
+                // completion could certify the override's early empty
+                // publication. Suppress it in that case; the wait stays
+                // honest until an analysis of the override itself arrives.
+                if !override_differs_from_disk {
+                    match cached.did_save {
+                        DidSave::Off => {}
+                        DidSave::WithoutText => {
+                            process.notify(
+                                "textDocument/didSave",
+                                json!({"textDocument": {"uri": uri}}),
+                            )?;
+                        }
+                        DidSave::WithText => {
+                            // The LSP specification puts the saved text at
+                            // params.text, a sibling of textDocument -- not
+                            // inside textDocument, where a server would not
+                            // find it.
+                            process.notify(
+                                "textDocument/didSave",
+                                json!({"textDocument": {"uri": uri}, "text": content}),
+                            )?;
+                        }
                     }
                 }
                 synced.insert(uri.to_string(), (content.to_string(), next + 1));
@@ -1511,8 +1534,11 @@ fn diagnose_with_server(
     let deadline = Instant::now() + budget;
     let (received, mut rows) = loop {
         if let Some(published) = cached.state.snapshot(uri) {
-            let is_result =
-                !published.is_empty() || !awaits_flycheck || cached.state.flycheck_complete();
+            // A workspace flycheck reads disk, even if a different file
+            // triggered it after this document's override was synced.
+            let is_result = !published.is_empty()
+                || !awaits_flycheck
+                || (!override_differs_from_disk && cached.state.flycheck_complete());
             if is_result {
                 break (true, published);
             }
@@ -1630,7 +1656,7 @@ pub fn render_report(report: &DiagnosticReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_server, now_ms, recorded_plan, spawn_fingerprint, CachedServer, DidSave, LspError,
+        acquire_server, now_ms, spawn_fingerprint, CachedServer, DidSave, LspError,
         ServerAcquisition, ServerKey, ServerProcess,
     };
     use crate::fixture::DisposableRepo;
@@ -1661,13 +1687,12 @@ mod tests {
 
         // First call: no SSH keys yet, the unconfined run is admitted; the
         // call claims the in-flight slot. Stand in for the caller's spawn
-        // and record the admission the process actually got.
+        // and record the plan the spawn actually used.
         let entry = match acquire_server(key.clone(), exe, &[], &root, &sandbox).unwrap() {
             ServerAcquisition::Spawn(entry) => entry,
             ServerAcquisition::Reuse(..) => panic!("the first call must claim a fresh slot"),
         };
-        let (process, analysis) = ServerProcess::spawn(exe, &[], &root, &sandbox).unwrap();
-        let plan = recorded_plan(&process, &sandbox, exe, &[], &root);
+        let (process, analysis, plan) = ServerProcess::spawn(exe, &[], &root, &sandbox).unwrap();
         let server = Arc::new(CachedServer {
             policy: spawn_fingerprint(&sandbox, exe),
             plan,
@@ -1678,6 +1703,7 @@ mod tests {
             last_used: AtomicU64::new(now_ms()),
         });
         entry.complete(Arc::clone(&server));
+        drop(entry);
 
         // An unchanged host state reuses the cached server.
         match acquire_server(key.clone(), exe, &[], &root, &sandbox).unwrap() {
@@ -1737,15 +1763,15 @@ mod tests {
         assert!(plan_now.network, "host-network policy keeps host network");
 
         // Claim the slot and stand in for the caller's spawn, recording the
-        // admission the process actually got exactly as production does.
+        // plan the spawn actually used exactly as production does.
         let entry = match acquire_server(key.clone(), exe, &[], &root, &sandbox).unwrap() {
             ServerAcquisition::Spawn(entry) => entry,
             ServerAcquisition::Reuse(..) => panic!("the first call must claim a fresh slot"),
         };
-        let (process, analysis) = ServerProcess::spawn(exe, &[], &root, &sandbox).unwrap();
+        let (process, analysis, plan) = ServerProcess::spawn(exe, &[], &root, &sandbox).unwrap();
         let server = Arc::new(CachedServer {
             policy: spawn_fingerprint(&sandbox, exe),
-            plan: recorded_plan(&process, &sandbox, exe, &[], &root),
+            plan,
             did_save: DidSave::Off,
             process: Mutex::new(process),
             state: analysis,
@@ -1753,6 +1779,7 @@ mod tests {
             last_used: AtomicU64::new(now_ms()),
         });
         entry.complete(Arc::clone(&server));
+        drop(entry);
 
         // Profile state appears: a fresh spawn would now run without host
         // network. The cache hit must not serve the old child: the changed
@@ -1774,6 +1801,43 @@ mod tests {
                     other => panic!("the confined fixture must stay confined: {other:?}"),
                 }
             }
+        }
+    }
+
+    /// Round-5 P1a: the recorded plan is the confinement the spawn actually
+    /// used, not a re-derived guess. Profile state appearing right after a
+    /// confined host-network spawn must not relabel the child: a re-derived
+    /// admission would now report isolated networking, and a future isolated
+    /// admission would then match the mislabeled plan and reuse the
+    /// host-network child under a confinement it never got.
+    #[test]
+    fn a_spawn_records_its_plan_before_host_state_can_relabel_it() {
+        let repo = DisposableRepo::new("m38-lsp-p1a-window");
+        let state = repo.path("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let root = repo.path("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.state_dir = Some(state.clone());
+        // The reviewer's scenario starts from a confined server WITH host
+        // networking; the default policy isolates the network, so opt in.
+        sandbox.settings.sandbox.network = Network::Host;
+        let exe = Path::new("/bin/true");
+
+        // The spawn runs now and records the confinement it used: host
+        // networking.
+        let (_process, _analysis, plan) = ServerProcess::spawn(exe, &[], &root, &sandbox).unwrap();
+        // Host state flips in the window right after the spawn: a
+        // re-derived admission would now report isolated networking for a
+        // fresh run, but the child already runs with host networking. The
+        // recorded plan must still say what the spawn used.
+        std::fs::create_dir_all(state.join("profile-memory")).unwrap();
+        match &plan {
+            SpawnPlan::Confined(confined) => assert!(
+                confined.network,
+                "the child got host network at spawn; the recorded plan must say so"
+            ),
+            other => panic!("the confined fixture must confine the run: {other:?}"),
         }
     }
 

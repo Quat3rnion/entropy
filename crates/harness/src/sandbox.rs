@@ -1038,6 +1038,18 @@ pub enum SpawnPlan {
     Unconfined(String),
 }
 
+impl SpawnPlan {
+    /// The reason this run escapes confinement, when it does. The companion
+    /// callers that only report an unconfined run use it; a confined run
+    /// carries its confinement in the `Confined` variant instead.
+    pub fn unconfined_reason(&self) -> Option<&str> {
+        match self {
+            SpawnPlan::Confined(_) => None,
+            SpawnPlan::Unconfined(reason) => Some(reason),
+        }
+    }
+}
+
 /// The outcome of `Sandbox::decide`: the built confined invocation with its
 /// effective confinement, ready to spawn, or the unconfined fallback with
 /// its canonical root and reason.
@@ -1324,16 +1336,23 @@ impl Sandbox {
         })
     }
 
+    /// Spawn one run and report the plan it actually used: the confinement
+    /// recorded while the invocation was built, or the reason the run escapes
+    /// confinement. The plan describes the child that was launched, not a
+    /// later re-derivation: host state can move on right after the spawn, and
+    /// a cache that records the plan must record this one.
     pub fn spawn(
         &self,
         root: &Path,
         program: &str,
         args: &[String],
         secrets: &[(&str, &str)],
-    ) -> Result<(Child, Option<String>), String> {
+    ) -> Result<(Child, SpawnPlan), String> {
         match self.decide(root, program, args, secrets)? {
             #[cfg(target_os = "linux")]
-            SpawnDecision::Confined(invocation, _) => invocation.spawn().map(|child| (child, None)),
+            SpawnDecision::Confined(invocation, plan) => invocation
+                .spawn()
+                .map(|child| (child, SpawnPlan::Confined(plan))),
             SpawnDecision::Unconfined { root, reason } => {
                 let child = Self::unconfined_command(&root, program, args, "target")
                     .envs(secrets.iter().copied())
@@ -1342,7 +1361,7 @@ impl Sandbox {
                     .stderr(Stdio::null())
                     .spawn()
                     .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
-                Ok((child, Some(reason)))
+                Ok((child, SpawnPlan::Unconfined(reason)))
             }
         }
     }

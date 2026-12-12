@@ -285,8 +285,8 @@ pub fn run_prompt_turn(
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
-    let (mut child, unconfined) =
-        sandbox.spawn(checkout, &record.command, &record.args, &secrets)?;
+    let (mut child, plan) = sandbox.spawn(checkout, &record.command, &record.args, &secrets)?;
+    let unconfined = plan.unconfined_reason().map(str::to_string);
     let stdin = child
         .stdin
         .take()
