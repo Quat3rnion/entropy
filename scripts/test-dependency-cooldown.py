@@ -46,6 +46,49 @@ class CooldownTest(unittest.TestCase):
         self.assertEqual(len(check_versions({allowed: datetime.fromisoformat("2026-12-05T03:00:00Z")},
                                             set(), open_url, now=expires)), 1)
 
+    def test_release_waiver_covers_exact_serde_versions_and_rejects_others(self):
+        serde = ("cargo", "serde", "1.0.230")
+        core = ("cargo", "serde_core", "1.0.230")
+        derive = ("cargo", "serde_derive", "1.0.230")
+        wrong_version = ("cargo", "serde", "1.0.231")
+        unrelated = ("cargo", "unrelated", "1.0.0")
+        introduced = datetime(2026, 12, 12, 12, tzinfo=timezone.utc)
+        responses = {
+            f"https://crates.io/api/v1/crates/{name}/{version}": {
+                "version": {"created_at": "2026-12-08T22:29:31Z", "yanked": False}}
+            for _, name, version in (serde, core, derive, wrong_version, unrelated)
+        }
+        open_url = Mock(side_effect=lambda request, **_: io.BytesIO(json.dumps(responses[request.full_url]).encode()))
+        packages = dict.fromkeys((serde, core, derive, wrong_version, unrelated), introduced)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            failures = check_versions(packages, set(), open_url)
+        reported = "\n".join(failures)
+        self.assertEqual(len(failures), 2)
+        self.assertIn("serde@1.0.231", reported)
+        self.assertIn("unrelated@1.0.0", reported)
+        for _, name, version in (serde, core, derive):
+            self.assertNotIn(f"{name}@{version}", reported)
+        self.assertEqual(output.getvalue().count("release waiver"), 3)
+
+    def test_release_waiver_is_bounded_to_the_release_introductions(self):
+        core = ("cargo", "serde_core", "1.0.230")
+        introduced = datetime(2026, 12, 16, tzinfo=timezone.utc)
+        response = {"version": {"created_at": "2026-12-14T00:00:00Z", "yanked": False}}
+        open_url = Mock(side_effect=lambda request, **_: io.BytesIO(json.dumps(response).encode()))
+        failures = check_versions({core: introduced}, set(), open_url)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("serde_core@1.0.230", failures[0])
+
+    def test_release_waiver_does_not_bypass_the_yank_policy(self):
+        serde = ("cargo", "serde", "1.0.230")
+        introduced = datetime(2026, 12, 12, 12, tzinfo=timezone.utc)
+        response = {"version": {"created_at": "2026-12-08T22:29:31Z", "yanked": True}}
+        open_url = Mock(side_effect=lambda request, **_: io.BytesIO(json.dumps(response).encode()))
+        failures = check_versions({serde: introduced}, set(), open_url)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("is yanked", failures[0])
+
     def test_patch_requires_cargo_deny_evidence_and_same_release_provenance(self):
         patch = ("cargo", "engine", "2.0.1")
         companion = ("cargo", "engine-core", "2.0.1")
