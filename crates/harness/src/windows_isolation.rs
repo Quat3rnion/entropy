@@ -49,12 +49,8 @@ use windows_sys::Win32::{
 
 use crate::windows_exec::Job;
 
-/// Well-known INTERNET_CLIENT capability SID. With it the container has a
-/// network endpoint; with no capability at all it has no network, including
-/// loopback. PRIVATE_NETWORK is not needed: workers are clients, nothing
-/// outside connects into them.
-const INTERNET_CLIENT_SID: &str =
-    "S-1-15-31-4168801171-2495441163-4144765868-3249255639-2656388886-2746522636-2847786350";
+/// WinCapabilityInternetClientSid. Windows enforces loopback separately.
+const INTERNET_CLIENT_SID: &str = "S-1-15-3-1";
 
 fn wide(text: &str) -> Vec<u16> {
     OsStrExt::encode_wide(Path::new(text).as_os_str())
@@ -435,36 +431,6 @@ fn revoke_grant(item: &GrantItem, sid: &[u8]) {
             let _ = revoke_aces(&item.path, sid);
         }
     }
-}
-
-/// The least-privilege system directories the interpreter chain needs: the
-/// launch program's own directory, System32 and the .NET CLR directory.
-/// Worker tools outside these stay unavailable to the container — least
-/// privilege, and a tool that is not granted fails closed instead of running
-/// with broader access than the run needs.
-pub(crate) fn system_grants(program: &str) -> Vec<GrantItem> {
-    let mut items = Vec::new();
-    if let Some(dir) = Path::new(program).parent() {
-        if !dir.as_os_str().is_empty() {
-            items.push(GrantItem::allow(dir.to_path_buf(), false, Walk::Top));
-        }
-    }
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        let root = PathBuf::from(root);
-        for dir in [
-            root.join("System32"),
-            // Windows PowerShell resolves as a relative name through App
-            // Paths; its modules load at runtime, so its directory needs the
-            // grant even though the parent of the bare name is empty.
-            root.join("System32/WindowsPowerShell/v1.0"),
-            root.join("Microsoft.NET/Framework64/v4.0.30319"),
-        ] {
-            if dir.is_dir() && !items.iter().any(|item| item.path == dir) {
-                items.push(GrantItem::allow(dir, false, Walk::Top));
-            }
-        }
-    }
-    items
 }
 
 /// Quote one command-line argument with the Windows rules, for the raw
@@ -860,7 +826,7 @@ impl ConfinedWorker {
             }
             capabilities.push(SID_AND_ATTRIBUTES {
                 Sid: client.as_ptr() as PSID,
-                Attributes: 0,
+                Attributes: windows_sys::Win32::System::SystemServices::SE_GROUP_ENABLED as u32,
             });
         }
         let mut security = windows_sys::Win32::Security::SECURITY_CAPABILITIES {
@@ -960,7 +926,9 @@ impl ConfinedWorker {
                 std::ptr::null(),
                 std::ptr::null(),
                 TRUE,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
                 block.as_ptr().cast(),
                 root_wide.as_ptr(),
                 (&mut startup as *mut STARTUPINFOEXW).cast(),
@@ -982,7 +950,9 @@ impl ConfinedWorker {
             CloseHandle(pipes[0].0);
             CloseHandle(pipes[1].1);
             CloseHandle(pipes[2].1);
-            CloseHandle(info.hThread);
+            if ok != 0 {
+                CloseHandle(info.hThread);
+            }
         }
         if let Some(err) = launch_error {
             // The child never started: the parent's pipe ends die with the
@@ -1059,21 +1029,6 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    /// Run the probe child to completion and require a clean exit. Dropping
-    /// the child cleans the grants and the profile up.
-    pub(crate) fn probe(mut self) -> Result<(), String> {
-        let mut child = self.child.take().expect("the worker child");
-        let status = child
-            .wait()
-            .map_err(|err| format!("probe cannot run: {err}"))?;
-        drop(child);
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("probe exited with {status}"))
-        }
-    }
-
     /// Feed the script (when there is one), run to completion, and report
     /// the output and the interruption reason. The collector closes the
     /// job; dropping the child then revokes the exact grants and deletes

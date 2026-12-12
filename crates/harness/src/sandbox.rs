@@ -807,20 +807,46 @@ fn probe_windows(path: PathBuf) -> (PathBuf, Runtime) {
                 value.to_string_lossy().into_owned(),
             ));
         }
+        // A batch desktop can start cmd.exe but fail to initialize PowerShell.
+        // Probe the worker shell with a disposable profile and redirected stdin.
+        let private = std::env::temp_dir().join(format!("entropy-probe-{}", uuid::Uuid::new_v4()));
+        let home = private.join("home");
+        for (name, dir) in [
+            ("USERPROFILE", home.clone()),
+            ("HOME", home.clone()),
+            ("APPDATA", home.join("AppData")),
+            ("LOCALAPPDATA", home.join("AppData/Local")),
+            ("TEMP", private.clone()),
+            ("TMP", private.clone()),
+        ] {
+            env.push((name.into(), dir.to_string_lossy().into_owned()));
+        }
         let worker = crate::windows_isolation::ConfinedWorker::new(
-            "cmd.exe".to_string(),
-            vec!["/c".to_string(), "exit 0".to_string()],
-            None,
-            std::env::temp_dir(),
+            crate::windows_exec::powershell_program().to_string(),
+            ["-NoProfile", "-NonInteractive", "-Command", "-"]
+                .map(String::from)
+                .into(),
+            Some("[Console]::Out.Write('entropy-ready'); exit 0\r\n".into()),
+            private.clone(),
             env,
-            crate::windows_isolation::system_grants("cmd.exe"),
+            vec![crate::windows_isolation::GrantItem::allow(
+                private.clone(),
+                true,
+                crate::windows_isolation::Walk::None,
+            )],
             false,
             "probe",
-            None,
-            None,
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+            Some(private),
         );
-        let worker = worker.launch()?;
-        worker.probe()
+        let result = worker.launch()?.output(None, None)?;
+        if !result.output.status.success() || result.output.stdout != b"entropy-ready" {
+            return Err(format!(
+                "confined PowerShell readiness probe failed ({})",
+                result.output.status
+            ));
+        }
+        Ok(())
     })();
     let runtime = match result {
         Ok(()) => Runtime {
@@ -2769,7 +2795,7 @@ impl Sandbox {
         target: &str,
         check_mount: &impl Fn(&Path) -> Result<(), String>,
     ) -> Result<(crate::windows_isolation::ConfinedWorker, ConfinedPlan), String> {
-        use crate::windows_isolation::{system_grants, ConfinedWorker, GrantItem, Walk};
+        use crate::windows_isolation::{ConfinedWorker, GrantItem, Walk};
         // The command line is UTF-16; arguments that are not valid UTF-8 go
         // over lossily, exactly as the shell translation already requires.
         let args: Vec<String> = args
@@ -2810,29 +2836,26 @@ impl Sandbox {
                 None,
             ),
         };
+        // A read-only invocation never writes, whatever the caller listed.
+        // The spawn and output entry points express this as
+        // `read_only.then_some(&[])`; applying the same downgrade here keeps
+        // every entry point honest, including the ones that do not convert.
+        let writable_files = if self.read_only {
+            const NO_FILES: &[PathBuf] = &[];
+            Some(NO_FILES)
+        } else {
+            writable_files
+        };
         let root_writable = writable_files.is_none() && policy.narrowing.is_none();
         let private =
             std::env::temp_dir().join(format!("entropy-container-{}", uuid::Uuid::new_v4()));
         let home = private.join("home");
         // Every grant names this launch's unique container SID, so no later
         // or concurrent run inherits it and cleanup revokes exactly these.
-        // The system grants are the least-privilege interpreter chain: the
-        // launch program's directory, System32 and the CLR. Worker tools
-        // outside them are not granted; they fail closed instead of running
-        // with broader access than the run needs.
+        // Windows already grants packaged applications access to system
+        // binaries. Never rewrite system or caller-selected executable ACLs.
         let mut grants: Vec<GrantItem> = Vec::new();
-        let launch_program = launch
-            .first()
-            .cloned()
-            .expect("the launch always has a program");
-        for item in system_grants(&launch_program) {
-            if !grants
-                .iter()
-                .any(|granted: &GrantItem| granted.path == item.path)
-            {
-                grants.push(item);
-            }
-        }
+        grants.push(GrantItem::allow(private.clone(), true, Walk::None));
         if policy.narrowing.is_none() {
             // Git metadata stays read-only inside the root, so the worker can
             // commit but cannot plant a future hook.

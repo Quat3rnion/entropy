@@ -282,6 +282,8 @@ jobs:
       - name: Test Windows AppContainer isolation
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         timeout-minutes: 10
+        env:
+          ENTROPY_TEST_INTERNET_ENDPOINT: github.com:443
         run: cargo test --locked -p harness --test windows_isolation -- --nocapture
       - name: Test Windows WSL2 capability and worker policy
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}

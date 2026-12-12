@@ -105,7 +105,7 @@ fn a_confined_command_sees_only_the_workspace() {
     let script = format!(
         "$ErrorActionPreference = 'Stop'; \
          try {{ Get-Content -LiteralPath '{}' | Out-Null; exit 1 }} catch {{}}; \
-         Set-Content -LiteralPath '{}' -Value 'worker write'; \
+         Set-Content -LiteralPath '{}' -Value 'worker write' -NoNewline; \
          if ((Get-Content -LiteralPath '{}' -Raw) -ne 'worker write') {{ exit 2 }}; \
          exit 0",
         wide(&secret),
@@ -189,14 +189,14 @@ fn a_read_only_run_cannot_write_what_an_earlier_run_wrote() {
     let file = workspace.join("target.txt");
     std::fs::write(&file, "original").unwrap();
     let write_script = format!(
-        "Set-Content -LiteralPath '{}' -Value 'modified'; exit 0",
+        "Set-Content -LiteralPath '{}' -Value 'modified' -NoNewline; exit 0",
         wide(&file)
     );
     assert_eq!(
         confined_script(&workspace, &write_script, harness::sandbox::Network::None),
         0
     );
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "modified\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "modified");
     // The read-only run: writable_files = Some(&[]) makes the root read-only.
     let read_script = format!(
         "$ErrorActionPreference = 'Stop'; \
@@ -215,7 +215,7 @@ fn a_read_only_run_cannot_write_what_an_earlier_run_wrote() {
     .expect("the read-only confined run");
     assert!(unconfined.is_none());
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "modified\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "modified");
 }
 
 #[test]
@@ -261,8 +261,11 @@ fn the_controller_state_stays_out_of_the_container() {
     let script = format!(
         "$ErrorActionPreference = 'Stop'; \
          try {{ Get-Content -LiteralPath '{}' | Out-Null; exit 1 }} catch {{}}; \
-         if (Test-Path -LiteralPath $env:USERPROFILE) {{ exit 2 }} else {{ exit 0 }}",
+         if ($env:USERPROFILE -eq '{}' -or $env:USERPROFILE -ne $env:HOME) {{ exit 2 }}; \
+         if (!(Test-Path -LiteralPath $env:USERPROFILE -PathType Container)) {{ exit 3 }}; \
+         exit 0",
         wide(&secret),
+        wide(&PathBuf::from(std::env::var_os("USERPROFILE").unwrap())),
     );
     let (output, unconfined) = run_confined(
         &workspace,
@@ -280,7 +283,7 @@ fn the_controller_state_stays_out_of_the_container() {
 #[test]
 fn the_network_follows_the_policy() {
     let workspace = temp_root("network");
-    // Nothing listens on this port; the test only needs the connect attempt.
+    // Windows isolates loopback separately from outbound Internet access.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let script = format!(
@@ -293,10 +296,35 @@ fn the_network_follows_the_policy() {
         confined_script(&workspace, &script, harness::sandbox::Network::None),
         0
     );
-    // With the host network the connect succeeds and the script exits 1.
+    // Use the same reachable Internet endpoint for the negative and positive
+    // controls. Do not add a machine-wide AppContainer loopback exemption.
+    let Some(endpoint) = std::env::var_os("ENTROPY_TEST_INTERNET_ENDPOINT") else {
+        eprintln!("AppContainer Internet access: not_run (no test endpoint)");
+        return;
+    };
+    use std::net::{TcpStream, ToSocketAddrs};
+    let address = endpoint
+        .to_str()
+        .unwrap()
+        .to_socket_addrs()
+        .unwrap()
+        .find(|a| a.is_ipv4() && !a.ip().is_loopback())
+        .expect("an external IPv4 test endpoint");
+    TcpStream::connect_timeout(&address, Duration::from_secs(10))
+        .expect("the controller can reach the test endpoint");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; $c = [System.Net.Sockets.TcpClient]::new(); \
+         try {{ $c.Connect('{}', {}); $c.Close(); exit 10 }} catch {{ exit 11 }}",
+        address.ip(),
+        address.port()
+    );
+    assert_eq!(
+        confined_script(&workspace, &script, harness::sandbox::Network::None),
+        11
+    );
     assert_eq!(
         confined_script(&workspace, &script, harness::sandbox::Network::Host),
-        1
+        10
     );
 }
 
