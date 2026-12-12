@@ -32,6 +32,13 @@ final class InstallInbox {
         }
         return session;
     }
+    /** True when persisted push state must be dropped: the controller or login no longer
+     * matches, or its persisted deadline (pending registration or active binding) passed. */
+    static boolean stale(String storedBase, String selectedBase, String storedSession, String currentSession, long expiresAt, long now) {
+        return storedBase == null || selectedBase == null || !storedBase.equals(selectedBase)
+            || !java.util.Objects.equals(storedSession, currentSession)
+            || expiresAt <= now;
+    }
     static String fingerprint(String cookie) {
         try {
             byte[] hash = MessageDigest.getInstance("SHA-256").digest(cookie.getBytes(StandardCharsets.UTF_8));

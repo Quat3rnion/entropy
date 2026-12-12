@@ -122,9 +122,12 @@ internal class AndroidPush private constructor(private val app: Context) {
         synchronized(this) {
           check(current(gen) && base == selectedBase() && cookie(base) == session)
           prefs.edit().putString("controller",meta.getString("controller_id")).apply()
-          val e = machine.start(scope()!!, meta.getString("registration_id"), meta.getLong("expires_at")) ?: error("expired")
+          val expiresAt = meta.getLong("expires_at")
+          val e = machine.start(scope()!!, meta.getString("registration_id"), expiresAt) ?: error("expired")
           enrollment = e
-          prefs.edit().putString("reg",e.registration).apply()
+          // Persist the pending deadline too: an unanswered challenge must still expire
+          // so observedSession clears the state and foreground polling resumes.
+          prefs.edit().putString("reg",e.registration).putLong("expires",expiresAt).apply()
           if (provider == "fcm") FirebaseTransport.token { token -> address(gen,provider,token) }
           else AndroidDistributor.register(app, prefs, distributor)
         }
@@ -216,9 +219,8 @@ internal class AndroidPush private constructor(private val app: Context) {
   @Synchronized fun observedSession() {
     if (!prefs.contains("base")) return
     val base = selectedBase()
-    if (prefs.getString("base",null) != base || base == null ||
-        cookie(base)?.let(InstallInbox::fingerprint) != prefs.getString("session",null) ||
-        prefs.getLong("expires",Long.MAX_VALUE) <= now) disable()
+    if (InstallInbox.stale(prefs.getString("base",null), base, prefs.getString("session",null),
+        base?.let { cookie(it) }?.let(InstallInbox::fingerprint), prefs.getLong("expires",Long.MAX_VALUE), now)) disable()
   }
   @Synchronized fun disable() {
     val base = prefs.getString("base",null) ?: return
