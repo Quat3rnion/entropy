@@ -21,6 +21,9 @@ pub const MAX_REGISTRATION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60
 /// The most project ids one registration may mute.
 pub const MAX_MUTED_PROJECTS: usize = 256;
 
+// Reserved local target; cannot equal a configured HTTPS relay origin.
+pub(crate) const FOREGROUND: &str = "local:foreground";
+
 /// One install's push registration. Never carries a session token, a
 /// session hash, a principal or a provider credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +62,10 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<(), String> {
              REFERENCES auth_push_registrations (id) ON DELETE CASCADE,
              project_id TEXT NOT NULL,
              PRIMARY KEY (registration_id, project_id)
+         );
+         CREATE TABLE IF NOT EXISTS auth_foreground_cutoffs (
+             registration_id TEXT PRIMARY KEY REFERENCES auth_push_registrations(id) ON DELETE CASCADE,
+             visible_since TEXT NOT NULL
          );
          CREATE TABLE IF NOT EXISTS auth_push_bindings (
              registration_id TEXT PRIMARY KEY REFERENCES auth_push_registrations(id) ON DELETE CASCADE,
@@ -104,7 +111,7 @@ impl AuthStore {
         let Some(reg) = Self::active_registration(&tx, token, id)? else {
             return Ok(false);
         };
-        if reg.endpoint != origin || expiry <= now {
+        if reg.endpoint == FOREGROUND || reg.endpoint != origin || expiry <= now {
             return Ok(false);
         }
         let inserted = tx
@@ -176,6 +183,36 @@ impl AuthStore {
             .map_err(storage_error)?;
         let Some(since) = since else { return Ok(None) };
         let result = read(parse_timestamp(&since)?, reg.muted_projects)?;
+        Ok((reg.expires_at > Utc::now()).then_some(result))
+    }
+
+    pub(crate) fn foreground_inbox<T>(
+        &self,
+        token: &str,
+        id: &str,
+        read: impl FnOnce(DateTime<Utc>, &PushRegistration) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        let conn = self.conn();
+        let Some(reg) = Self::active_registration(&conn, token, id)? else {
+            return Ok(None);
+        };
+        if reg.endpoint != FOREGROUND {
+            return Ok(None);
+        }
+        let cutoff: Option<String> = conn
+            .query_row(
+                "SELECT visible_since FROM auth_foreground_cutoffs WHERE registration_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let since = cutoff
+            .as_deref()
+            .map(parse_timestamp)
+            .transpose()?
+            .unwrap_or(reg.created_at);
+        let result = read(since, &reg)?;
         Ok((reg.expires_at > Utc::now()).then_some(result))
     }
 
@@ -331,13 +368,28 @@ impl AuthStore {
     /// revoke it, and revocation also removes an expired row so cleanup
     /// never strands one. The result says whether a row was removed.
     pub fn revoke_push(&self, session_token: &str, registration_id: &str) -> Result<bool, String> {
+        self.revoke_registration(session_token, registration_id, false)
+    }
+
+    pub(crate) fn revoke_registration(
+        &self,
+        session_token: &str,
+        registration_id: &str,
+        foreground: bool,
+    ) -> Result<bool, String> {
         let conn = self.conn();
         require_session(&conn, session_token)?;
         let removed = conn
             .execute(
                 "DELETE FROM auth_push_registrations
-                 WHERE id = ?1 AND session_token_hash = ?2",
-                params![registration_id, token_hash(session_token).as_slice()],
+                 WHERE id = ?1 AND session_token_hash = ?2 AND (endpoint = ?3) = ?4
+                 AND controller_id=(SELECT value FROM auth_settings WHERE key='controller_id')",
+                params![
+                    registration_id,
+                    token_hash(session_token).as_slice(),
+                    FOREGROUND,
+                    foreground
+                ],
             )
             .map_err(storage_error)?;
         Ok(removed == 1)
@@ -391,6 +443,10 @@ impl AuthStore {
             .map_err(storage_error)?;
         }
         // Never replay a muted event when preferences change.
+        if current.endpoint == FOREGROUND {
+            tx.execute("INSERT OR REPLACE INTO auth_foreground_cutoffs(registration_id,visible_since) VALUES (?1,?2)",
+                params![registration_id,Utc::now().to_rfc3339()]).map_err(storage_error)?;
+        }
         tx.execute(
             "UPDATE auth_push_bindings SET cursor=?1,visible_since=?1 WHERE registration_id=?2",
             params![Utc::now().to_rfc3339(), registration_id],
@@ -411,12 +467,15 @@ impl AuthStore {
             .prepare(
                 "SELECT id, controller_id, endpoint, created_at, expires_at
                  FROM auth_push_registrations
-                 WHERE expires_at > ?1
+                 WHERE expires_at > ?1 AND endpoint != ?2
                  ORDER BY created_at, id",
             )
             .map_err(storage_error)?;
         let rows = stmt
-            .query_map([Utc::now().to_rfc3339()], read_registration_row)
+            .query_map(
+                params![Utc::now().to_rfc3339(), FOREGROUND],
+                read_registration_row,
+            )
             .map_err(storage_error)?;
         let mut registrations = Vec::new();
         for row in rows {
@@ -435,7 +494,8 @@ impl AuthStore {
             .query_row(
                 "SELECT id, controller_id, endpoint, created_at, expires_at
                  FROM auth_push_registrations
-                 WHERE id = ?1 AND session_token_hash = ?2 AND expires_at > ?3",
+                 WHERE id = ?1 AND session_token_hash = ?2 AND expires_at > ?3
+                 AND controller_id=(SELECT value FROM auth_settings WHERE key='controller_id')",
                 params![
                     registration_id,
                     token_hash(session_token).as_slice(),

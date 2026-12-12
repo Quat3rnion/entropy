@@ -1,6 +1,7 @@
 //! The install enrolls directly with the relay. Only its scoped send capability
 //! enters the controller, encrypted under the controller's private key.
 use super::{bad, not_found, ok, routes, Api};
+use crate::auth::push::{PushRegistration, FOREGROUND};
 use crate::notifications::eligibility::select_eligible;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Utc};
@@ -83,12 +84,58 @@ impl Api {
             .ok_or_else(|| (401, json!({"error":"Sign in required."}).to_string()))?;
         let id = call.parts.get(3).copied().unwrap_or("");
         let auth = &self.controller.auth;
-        if matches!(op, PushDelete) {
-            return if auth.revoke_push(token, id).map_err(internal)? {
+        if matches!(op, PushDelete | ForegroundDelete) {
+            return if auth
+                .revoke_registration(token, id, matches!(op, ForegroundDelete))
+                .map_err(internal)?
+            {
                 Ok(ok(json!({"revoked":true})))
             } else {
                 Err(missing())
             };
+        }
+        let metadata = |r: &PushRegistration| {
+            json!({"registration_id":r.id,"controller_id":r.controller_id,
+            "expires_at":r.expires_at.timestamp(),"muted_projects":r.muted_projects})
+        };
+        let eligible = |after, muted: Vec<String>| {
+            let mut notices = self.controller.notifications.since(after)?;
+            notices.retain(|n| !n.read);
+            select_eligible(
+                &self.controller.board,
+                &notices,
+                after,
+                &muted.into_iter().collect(),
+            )
+            .map_err(|e| e.to_string())
+        };
+        match op {
+            ForegroundCreate => {
+                serde_json::from_str::<Create>(call.body).map_err(|_| invalid())?;
+                let reg = auth
+                    .register_push(token, FOREGROUND, Some(Duration::from_secs(86400)))
+                    .map_err(internal)?;
+                return Ok(ok(metadata(&reg)));
+            }
+            ForegroundInbox => {
+                let result = auth.foreground_inbox(token,id,|after,r| {
+                    Ok(json!({"registration":metadata(r),"notifications":eligible(after,r.muted_projects.clone())?}))
+                }).map_err(internal)?.ok_or_else(missing)?;
+                return Ok(ok(result));
+            }
+            ForegroundMutes => {
+                auth.push_registration(token, id)
+                    .map_err(internal)?
+                    .filter(|r| r.endpoint == FOREGROUND)
+                    .ok_or_else(missing)?;
+                let m: Mutes = serde_json::from_str(call.body).map_err(|_| invalid())?;
+                let reg = auth
+                    .set_push_mutes(token, id, &m.muted_projects)
+                    .map_err(|_| invalid())?
+                    .ok_or_else(missing)?;
+                return Ok(ok(metadata(&reg)));
+            }
+            _ => {}
         }
         let relay = self.push_relay.as_ref().ok_or_else(|| {
             (
@@ -98,17 +145,7 @@ impl Api {
         })?;
         if matches!(op, PushInbox) {
             let eligible = auth
-                .push_inbox(token, id, &relay.origin, |after, muted| {
-                    let mut notices = self.controller.notifications.since(after)?;
-                    notices.retain(|n| !n.read);
-                    select_eligible(
-                        &self.controller.board,
-                        &notices,
-                        after,
-                        &muted.into_iter().collect(),
-                    )
-                    .map_err(|e| e.to_string())
-                })
+                .push_inbox(token, id, &relay.origin, eligible)
                 .map_err(internal)?
                 .ok_or_else(missing)?;
             return Ok(ok(json!(eligible)));
@@ -219,6 +256,130 @@ mod tests {
     use crate::{auth::Role, controller::Controller, notifications::NotificationKind};
     use serde_json::Value;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn foreground_install_needs_no_relay_and_is_not_a_delivery_binding() {
+        let c = Arc::new(Controller::open_fixture(&Controller::scratch("foreground"), 1).unwrap());
+        let api = Api::new(c.clone());
+        c.auth.set_password("owner", Role::Viewer, "pw").unwrap();
+        let login = || c.auth.authenticate("owner", "pw").unwrap().unwrap().token;
+        let (a, b) = (login(), login());
+        let call = |token: &str, method: &str, path: &str, body: &str, expected| {
+            let (status, data) = api.handle_with_auth(method, path, body, Some(token));
+            assert_eq!(status, expected, "{method} {path}: {data}");
+            serde_json::from_str::<Value>(&data).unwrap()
+        };
+        let base = "/api/foreground/registrations";
+        let r = call(&a, "POST", base, "{}", 200);
+        let id = r["registration_id"].as_str().unwrap();
+        let path = format!("{base}/{id}");
+        let inbox = format!("{path}/notifications");
+        let project = c.board.create_project("private").unwrap();
+        let card = c
+            .board
+            .create_card(&project.id, "action", "", 0, &[])
+            .unwrap();
+        let emit = || {
+            c.notifications
+                .append(
+                    NotificationKind::Question,
+                    "private",
+                    "body",
+                    Some(&card.id),
+                    None,
+                )
+                .unwrap()
+        };
+        let first_notice = emit();
+        assert_eq!(
+            call(&a, "GET", &inbox, "", 200)["notifications"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        c.notifications.mark_read(&first_notice.id).unwrap();
+        assert_eq!(call(&a, "GET", &inbox, "", 200)["notifications"], json!([]));
+        call(&b, "GET", &inbox, "", 404);
+        call(&b, "DELETE", &path, "", 404);
+        let prefs = json!({"muted_projects":[project.id]}).to_string();
+        call(&a, "PUT", &format!("{path}/mutes"), &prefs, 200);
+        emit();
+        assert_eq!(call(&a, "GET", &inbox, "", 200)["notifications"], json!([]));
+        call(
+            &a,
+            "PUT",
+            &format!("{path}/mutes"),
+            r#"{"muted_projects":[]}"#,
+            200,
+        );
+        assert_eq!(call(&a, "GET", &inbox, "", 200)["notifications"], json!([]));
+        assert!(!c.auth.push_bound(id).unwrap());
+        assert!(!c
+            .auth
+            .bind_push(
+                &a,
+                id,
+                FOREGROUND,
+                "not-a-capability",
+                Utc::now() + Duration::from_secs(60)
+            )
+            .unwrap());
+        assert!(c.auth.active_push_registrations().unwrap().is_empty());
+        let expired = c
+            .auth
+            .register_push(&a, FOREGROUND, Some(Duration::ZERO))
+            .unwrap();
+        call(
+            &a,
+            "GET",
+            &format!("{base}/{}/notifications", expired.id),
+            "",
+            404,
+        );
+        let other = Arc::new(
+            Controller::open_fixture(&Controller::scratch("foreground-other"), 1).unwrap(),
+        );
+        other
+            .auth
+            .set_password("owner", Role::Viewer, "pw")
+            .unwrap();
+        let token = other
+            .auth
+            .authenticate("owner", "pw")
+            .unwrap()
+            .unwrap()
+            .token;
+        assert_ne!(other.auth.controller_id().unwrap(), r["controller_id"]);
+        assert_eq!(
+            Api::new(other)
+                .handle_with_auth("GET", &inbox, "", Some(&token))
+                .0,
+            404
+        );
+        call(
+            &a,
+            "DELETE",
+            &format!("/api/push/registrations/{id}"),
+            "",
+            404,
+        );
+        call(&a, "DELETE", &path, "", 200);
+        call(&a, "GET", &inbox, "", 404);
+        let active = call(&a, "POST", base, "{}", 200);
+        call(&a, "POST", "/api/auth/logout", "{}", 200);
+        call(
+            &a,
+            "GET",
+            &format!(
+                "{base}/{}/notifications",
+                active["registration_id"].as_str().unwrap()
+            ),
+            "",
+            401,
+        );
+        call(&a, "POST", base, "{}", 401);
+    }
 
     #[test]
     fn relay_origin_requires_verified_https_and_cannot_include_credentials_or_paths() {

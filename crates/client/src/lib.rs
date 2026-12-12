@@ -164,6 +164,20 @@ pub struct Notification {
     pub read: bool,
 }
 
+#[derive(Clone, Deserialize)]
+pub struct ForegroundRegistration {
+    pub controller_id: String,
+    pub registration_id: String,
+    pub expires_at: i64,
+    pub muted_projects: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ForegroundInbox {
+    pub registration: ForegroundRegistration,
+    pub notifications: Vec<Notification>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Guidance {
@@ -417,6 +431,42 @@ impl Client {
 
     pub async fn projects(&self) -> Result<Vec<Project>, Error> {
         self.get(&["projects"]).await
+    }
+
+    pub async fn enable_foreground(&self) -> Result<ForegroundRegistration, Error> {
+        self.post(&["foreground", "registrations"], &json!({}))
+            .await
+    }
+
+    pub async fn foreground_inbox(&self, id: &str) -> Result<ForegroundInbox, Error> {
+        self.get(&["foreground", "registrations", id, "notifications"])
+            .await
+    }
+
+    pub async fn foreground_mutes(
+        &self,
+        id: &str,
+        projects: &[String],
+    ) -> Result<ForegroundRegistration, Error> {
+        self.request(
+            Method::PUT,
+            &["foreground", "registrations", id, "mutes"],
+            Some(&json!({"muted_projects": projects})),
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|_| Error::Wire("expected registration"))
+    }
+
+    pub async fn disable_foreground(&self, id: &str) -> Result<(), Error> {
+        self.request(
+            Method::DELETE,
+            &["foreground", "registrations", id],
+            None::<&Value>,
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn access(&self) -> Result<Access, Error> {

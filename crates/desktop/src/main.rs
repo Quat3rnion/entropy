@@ -5,6 +5,10 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+mod foreground;
+#[cfg(target_os = "linux")]
+mod foreground_guard;
+#[cfg(target_os = "linux")]
 mod local;
 
 #[cfg(target_os = "linux")]
@@ -18,33 +22,28 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod linux {
     use crate::local::Local;
-    use entropy_client::{Auth, Client};
     use entropy_desktop::{
         window_bridge::{self, Edge, Load, Message, TitleBar, WindowCommand},
-        Config, NotificationBackoff,
+        Config,
     };
     use gtk::{gdk, prelude::*};
     use harness::platform::{PlatformCapabilities, WorkerSandbox};
     use javascriptcore::ValueExt;
     use std::{
         cell::{Cell, RefCell},
-        collections::HashSet,
         error::Error,
         fs, io,
         os::unix::fs::DirBuilderExt,
         path::Path,
         rc::Rc,
         sync::{Arc, Mutex},
-        time::{Duration, Instant},
     };
     use tauri::{
-        image::Image,
         menu::{Menu, MenuItem},
         tray::TrayIconBuilder,
         window::WindowBuilder,
         Manager, WindowEvent,
     };
-    use tauri_plugin_notification::NotificationExt;
     use url::Url;
     use webkit2gtk::LoadEvent;
     use webkit2gtk::{
@@ -54,22 +53,6 @@ mod linux {
         UserContentManager, UserContentManagerExt, UserScript, UserScriptInjectionTime, WebContext,
         WebContextExt, WebView, WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
     };
-
-    struct Poll {
-        running: bool,
-        due: Instant,
-        backoff: NotificationBackoff,
-        cookie: Option<String>,
-        initialized: bool,
-        seen: HashSet<String>,
-    }
-
-    impl Poll {
-        fn finish(&mut self, success: bool) {
-            self.running = false;
-            self.due = Instant::now() + self.backoff.after_result(success);
-        }
-    }
 
     /// What the window bridge may do to the native window.
     trait WindowHost {
@@ -381,6 +364,10 @@ mod linux {
                     content.pack_start(&banner, false, false, 8);
                     banner.show();
                 }
+                if let Some(cookies) = context.cookie_manager() {
+                    let controls = crate::foreground::controls(app.handle().clone(), config.clone(), cookies, local, portals);
+                    content.pack_start(&controls, false, false, 0);
+                }
                 content.pack_start(&view, true, true, 0);
                 content.show();
                 view.show();
@@ -396,15 +383,12 @@ mod linux {
                         }
                     }
                 });
-                let tray = if portals {
-                    None
-                } else {
+                if !portals {
                     let open = MenuItem::with_id(app, "open", "Open Entropy", true, None::<&str>)?;
-                    let count = MenuItem::with_id(app, "unread", "Unread: unavailable", false, None::<&str>)?;
                     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-                    let menu = Menu::with_items(app, &[&open, &count, &quit])?;
-                    let tray = TrayIconBuilder::with_id("entropy")
-                        .icon(icon(false))
+                    let menu = Menu::with_items(app, &[&open, &quit])?;
+                    TrayIconBuilder::with_id("entropy")
+                        .icon(tauri::include_image!("icons/tray.png"))
                         .menu(&menu)
                         .tooltip("Entropy")
                         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -418,112 +402,6 @@ mod linux {
                             _ => {}
                         })
                         .build(app)?;
-                    Some((count, tray))
-                };
-                if let Some(cookies) = context.cookie_manager() {
-                    let mut api_url = config.url().clone();
-                    {
-                        let mut segments = api_url
-                            .path_segments_mut()
-                            .map_err(|_| io::Error::other("Invalid panel URL."))?;
-                        segments.pop_if_empty().push("api").push("notifications");
-                    }
-                    let app = app.handle().clone();
-                    // Keep polling on the native side. No Tauri IPC is exposed
-                    // to the remote panel and the cookie never reaches JS.
-                    let state = Arc::new(Mutex::new(Poll {
-                        running: false,
-                        due: Instant::now(),
-                        backoff: NotificationBackoff::default(),
-                        cookie: None,
-                        initialized: false,
-                        seen: HashSet::new(),
-                    }));
-                    glib::timeout_add_local(Duration::from_secs(1), move || {
-                        let state = state.clone();
-                        {
-                            let mut state = state.lock().expect("notification lock");
-                            if state.running || state.due > Instant::now() {
-                                return glib::ControlFlow::Continue;
-                            }
-                            state.running = true;
-                        }
-                        let (app, config, tray) = (app.clone(), config.clone(), tray.clone());
-                        cookies.cookies(
-                            api_url.as_str(),
-                            None::<&gio::Cancellable>,
-                            move |result| {
-                                let Ok(cookies) = result else {
-                                    state.lock().expect("notification lock").finish(false);
-                                    return;
-                                };
-                                let token = cookies.into_iter().find_map(|mut cookie| {
-                                    if cookie.name().as_deref() == Some("entropy_session") {
-                                        cookie.value().map(|value| value.to_string())
-                                    } else {
-                                        None
-                                    }
-                                });
-                                tauri::async_runtime::spawn(async move {
-                                    let auth =
-                                        token.as_deref().map_or(Auth::None, Auth::SessionCookie);
-                                    let client = if local {
-                                        Client::loopback(config.url().as_str(), auth)
-                                    } else {
-                                        Client::new(config.url().as_str(), auth)
-                                    };
-                                    let notices = match client {
-                                        Ok(client) => client.notifications().await.ok(),
-                                        Err(_) => None,
-                                    };
-                                    let mut state = state.lock().expect("notification lock");
-                                    state.finish(notices.is_some());
-                                    if state.cookie != token {
-                                        state.cookie = token;
-                                        state.seen.clear();
-                                        state.initialized = false;
-                                    }
-                                    let Some(notices) = notices else {
-                                        drop(state);
-                                        if let Some((count, tray)) = tray {
-                                            let _ = count.set_text("Unread: unavailable");
-                                            let _ = tray.set_icon(Some(icon(false)));
-                                            let _ = tray.set_title(None::<&str>);
-                                        }
-                                        return;
-                                    };
-                                    let unread =
-                                        notices.iter().filter(|notice| !notice.read).count();
-                                    let baseline = !state.initialized;
-                                    state.initialized = true;
-                                    let new = notices
-                                        .into_iter()
-                                        .filter(|notice| {
-                                            state.seen.insert(notice.id.clone())
-                                                && !notice.read
-                                                && !baseline
-                                        })
-                                        .collect::<Vec<_>>();
-                                    drop(state);
-                                    if let Some((count, tray)) = tray {
-                                        let _ = count.set_text(format!("Unread: {unread}"));
-                                        let _ = tray.set_title(Some(unread.to_string()));
-                                        let _ = tray.set_tooltip(Some(format!("Entropy · {unread} unread")));
-                                        let _ = tray.set_icon(Some(icon(unread != 0)));
-                                    }
-                                    for notice in new {
-                                        if portals {
-                                            portal_notification(&notice);
-                                        } else {
-                                            let _ = app.notification().builder()
-                                                .title(notice.title).body(notice.body).show();
-                                        }
-                                    }
-                                });
-                            },
-                        );
-                        glib::ControlFlow::Continue
-                    });
                 }
                 Ok(())
             })
@@ -635,28 +513,6 @@ mod linux {
         result
     }
 
-    fn portal_notification(notice: &entropy_client::Notification) {
-        let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
-        else {
-            return;
-        };
-        let fields = glib::VariantDict::new(None);
-        fields.insert("title", notice.title.as_str());
-        fields.insert("body", notice.body.as_str());
-        let args = glib::Variant::tuple_from_iter([notice.id.to_variant(), fields.end()]);
-        let _ = connection.call_sync(
-            Some("org.freedesktop.portal.Desktop"),
-            "/org/freedesktop/portal/desktop",
-            "org.freedesktop.portal.Notification",
-            "AddNotification",
-            Some(&args),
-            None,
-            gio::DBusCallFlags::NONE,
-            3000,
-            None::<&gio::Cancellable>,
-        );
-    }
-
     fn choose(bundled: bool, sandbox: WorkerSandbox) -> Option<Choice> {
         let dialog = gtk::Dialog::builder()
             .title("Set up Entropy")
@@ -703,23 +559,10 @@ mod linux {
         choice
     }
 
-    fn icon(unread: bool) -> Image<'static> {
-        let logo = tauri::include_image!("icons/tray.png");
-        if !unread {
-            return logo;
-        }
-        let mut rgba = logo.rgba().to_vec();
-        for row in rgba.chunks_exact_mut(24 * 4).take(7) {
-            for pixel in row[17 * 4..].chunks_exact_mut(4) {
-                pixel.copy_from_slice(&[245, 181, 68, 255]);
-            }
-        }
-        Image::new_owned(rgba, 24, 24)
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::time::Duration;
         use tiny_http::{Header, Response, Server};
 
         // The page tries every way around the bridge: replacing it, posting
@@ -903,6 +746,8 @@ parent.postMessage('child-ran:' + typeof window.webkit?.messageHandlers?.entropy
             );
             assert!(!bar.borrow().active());
             server.join().unwrap();
+            crate::foreground::tests::foreground_control_uses_webkit_session_and_only_scoped_counts(
+            );
         }
     }
 }

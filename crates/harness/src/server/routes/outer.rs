@@ -1078,6 +1078,18 @@ group! {
 
 group! {
     Notifications, |api, call, op| api.handle_notifications(op, call),
+    ForegroundCreate {
+        ("POST","/api/foreground/registrations",Viewer,Json("PushCreate"),"200","ForegroundRegistration"; signed_in; max_body_bytes [32]),
+    }
+    ForegroundInbox {
+        ("GET","/api/foreground/registrations/{id}/notifications",Viewer,NoBody,"200","ForegroundInbox"; signed_in; max_body_bytes [0]),
+    }
+    ForegroundMutes {
+        ("PUT","/api/foreground/registrations/{id}/mutes",Viewer,Json("PushMutes"),"200","ForegroundRegistration"; signed_in; max_body_bytes [32768]),
+    }
+    ForegroundDelete {
+        ("DELETE","/api/foreground/registrations/{id}",Viewer,NoBody,"200","PushRevoked"; signed_in; max_body_bytes [0]),
+    }
     PushCreate {
         ("POST","/api/push/registrations",Viewer,Json("PushCreate"),"200","PushRegistration"; signed_in; max_body_bytes [32]),
     }

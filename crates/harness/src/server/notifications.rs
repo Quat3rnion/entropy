@@ -9,7 +9,8 @@ impl Api {
         use crate::server::routes::Notifications::*;
         let routes::Call { parts, path, .. } = *call;
         match operation {
-            PushCreate | PushGet | PushBind | PushMutes | PushDelete | PushInbox => {
+            ForegroundCreate | ForegroundInbox | ForegroundMutes | ForegroundDelete
+            | PushCreate | PushGet | PushBind | PushMutes | PushDelete | PushInbox => {
                 self.push_registration(operation, call)
             }
             GetNotifications => {

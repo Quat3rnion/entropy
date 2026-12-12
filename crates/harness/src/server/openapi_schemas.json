@@ -5,6 +5,8 @@
   "AcpPrompt": {"type":"object","additionalProperties":false,"required":["agent","prompt"],"properties":{"agent":{"type":"string"},"prompt":{"type":"string"},"profile_id":{"type":"string"},"session_id":{"type":"string"}}},
   "AcpAccepted": {"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}},
   "PushNotice": {"type":"object","required":["id","at","kind","title","body","card_id","session_id","read"],"properties":{"id":{"type":"string"},"at":{"type":"string","format":"date-time"},"kind":{"type":"string","enum":["question","blocked","failed"]},"title":{"type":"string"},"body":{"type":"string"},"card_id":{"type":"string"},"session_id":{"type":["string","null"]},"read":{"type":"boolean"}}},
+  "ForegroundRegistration": {"type":"object","required":["registration_id","controller_id","expires_at","muted_projects"],"properties":{"registration_id":{"type":"string"},"controller_id":{"type":"string"},"expires_at":{"type":"integer","format":"int64"},"muted_projects":{"type":"array","items":{"type":"string"}}}},
+  "ForegroundInbox": {"type":"object","required":["registration","notifications"],"properties":{"registration":{"$ref":"#/components/schemas/ForegroundRegistration"},"notifications":{"type":"array","items":{"$ref":"#/components/schemas/PushNotice"}}}},
   "PushCreate": {"type":"object","additionalProperties":false},
   "PushMutes": {"type":"object","additionalProperties":false,"required":["muted_projects"],"properties":{"muted_projects":{"type":"array","items":{"type":"string"}}}},
   "PushBinding": {"type":"object","additionalProperties":false,"required":["send_capability","expires_at"],"properties":{"send_capability":{"type":"string","writeOnly":true},"expires_at":{"type":"integer","format":"int64"}}},
