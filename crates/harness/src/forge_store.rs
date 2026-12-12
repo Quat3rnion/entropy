@@ -82,6 +82,8 @@ pub struct ForgeSettings {
 #[derive(Debug)]
 pub struct ForgeStore {
     conn: Mutex<Connection>,
+    /// Serialize secret attachment and removal of its owning registry entry.
+    pub(crate) upstream_changes: Mutex<()>,
 }
 
 impl ForgeStore {
@@ -111,6 +113,7 @@ impl ForgeStore {
         upstreams::initialize(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            upstream_changes: Mutex::new(()),
         })
     }
 
@@ -123,7 +126,9 @@ impl ForgeStore {
     }
 
     pub fn link(&self, link: &ForgeLink) -> Result<ForgeLink, String> {
-        if link.gitlab_project.starts_with(CONNECTED_KEY_PREFIX) {
+        if link.gitlab_project.starts_with(CONNECTED_KEY_PREFIX)
+            || link.gitlab_project.starts_with("upstream:")
+        {
             return Err("This project key is reserved for connected forge links.".into());
         }
         self.store_link(link, false)
@@ -131,6 +136,10 @@ impl ForgeStore {
 
     pub(crate) fn link_connected(&self, link: &ForgeLink) -> Result<ForgeLink, String> {
         self.store_link(link, true)
+    }
+
+    pub(crate) fn link_secondary_item(&self, link: &ForgeLink) -> Result<ForgeLink, String> {
+        self.store_link(link, false)
     }
 
     fn store_link(&self, link: &ForgeLink, connected: bool) -> Result<ForgeLink, String> {
@@ -166,7 +175,7 @@ impl ForgeStore {
             updated
         ];
         let conn = self.lock()?;
-        if connected {
+        if connected || stored.gitlab_project.starts_with("upstream:") {
             return conn.query_row(
                 &format!("{write} RETURNING id, card_id, project_id, kind, gitlab_project, iid, web_url, title, state, created_at, updated_at"),
                 args,

@@ -230,7 +230,7 @@
     "required": ["repository_key"],
     "additionalProperties": false,
     "properties": {
-      "repository_key": {"type": "string", "minLength": 1, "description": "Copy the repository key from the project forge source. Removing the token affects all projects on the same configured instance."}
+      "repository_key": {"type": "string", "minLength": 1, "description": "Copy the repository key from the project forge source. Connected instance tokens are shared; secondary upstream tokens belong to one project and repository."}
     }
   },
   "GitLabCredentialStatus": {
@@ -272,10 +272,20 @@
       "labels": {"type": "array", "items": {"type": "string"}}
     }
   },
+  "ForgeUpstreamPage": {
+    "type": "object", "required": ["items", "next"],
+    "properties": {
+      "items": {"type": "array", "items": {"type": "object", "required": ["iid", "title", "state", "web_url"], "properties": {
+        "iid": {"type": "integer", "minimum": 1}, "title": {"type": "string"}, "state": {"type": "string"}, "web_url": {"type": "string", "format": "uri"}
+      }}},
+      "next": {"type": ["integer", "null"]}
+    }
+  },
   "ForgeLinkInput": {
     "type": "object",
     "required": ["kind", "iid"],
     "properties": {
+      "upstream_id": {"type": "string", "description": "Select a secondary registered for the card's project. Send only upstream_id, repository_key, kind and iid."},
       "forge": {"type": "string", "enum": ["gitlab", "github", "forgejo", "gitea", "codeberg"], "default": "gitlab"},
       "kind": {"type": "string", "enum": ["issue", "merge_request"], "description": "Use merge_request for a pull request."},
       "iid": {"type": "integer", "minimum": 1},

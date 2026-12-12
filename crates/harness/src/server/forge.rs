@@ -199,7 +199,7 @@ impl Api {
                 self.read_connected_forge(parts[2], parts[5], path)
             }
             ProjectsProjectForgeConnectedCredential => {
-                self.connected_forge_credential(parts[2], method, path, body)
+                self.connected_forge_credential(parts[2], method, path, body, None)
             }
             ProjectsProjectForgeGitlabCredential => self.project_forge_credential(
                 crate::forge::ForgeKind::GitLab,
@@ -293,6 +293,26 @@ impl Api {
                     Err(err) => upstream_error(err),
                 }
             }
+            UpstreamCredential => {
+                self.connected_forge_credential(parts[2], method, path, body, Some(parts[5]))
+            }
+            UpstreamItems => {
+                let page = match query_param(path, "page") {
+                    None => 1,
+                    Some(raw) => match raw.parse::<u64>() {
+                        Ok(n) if n > 0 => n,
+                        _ => return bad("Use a positive page number."),
+                    },
+                };
+                let kind = if parts[6] == "issues" {
+                    crate::forge_store::ForgeLinkKind::Issue
+                } else {
+                    crate::forge_store::ForgeLinkKind::MergeRequest
+                };
+                self.controller
+                    .secondary_items(parts[2], parts[5], kind, page)
+                    .map_or_else(upstream_error, ok)
+            }
             DeleteProjectsProjectForgeUpstreamId => {
                 let project_id = &parts[2];
                 let id = &parts[5];
@@ -321,7 +341,7 @@ impl Api {
 
 /// Map a refused upstream operation onto its HTTP status: policy errors are
 /// 400, taken identities are 409, and absent projects or upstreams are 404.
-fn upstream_error(err: crate::forge_upstreams::UpstreamError) -> (u16, String) {
+pub(super) fn upstream_error(err: crate::forge_upstreams::UpstreamError) -> (u16, String) {
     use crate::forge_upstreams::UpstreamError;
     match err {
         UpstreamError::Invalid(err) => bad(&err),

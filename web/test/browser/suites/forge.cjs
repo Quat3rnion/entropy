@@ -67,6 +67,8 @@ const OK_TOKEN = {username: 'ana', name: 'Ana Admin'};
 const cred = '/api/projects/{project}/forge/gitlab/credential';
 const credOps = [`GET ${cred}`, `PUT ${cred}`, `POST ${cred}/remove`];
 async function panelAuth(t, role, required = true) {
+  await fake(t.page).json('GET /api/projects/{project}/forge/gitlab/legacy-token',
+    {present: false, state: null, stale: false, identity: null, created_at: null, updated_at: null});
   const hints = require('../../fixtures/controller-route-hints.json').roles[role].hints;
   await fake(t.page).json('GET /api/auth/state', {required, has_users: true, env_forced: false, principal: {id: role, name: role, role}, route_hints: hints});
 }
@@ -238,7 +240,7 @@ module.exports = suite('forge', [
   }},
   {name: 'gitlab links: a sync the controller refuses shows its error; with no links Sync is off and the empty state says how to make one', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeForge(t, {settings: CONFIGURED, token: OK_TOKEN}); await gl(t); await t.page.locator('#gl-links').click(); await t.page.locator('[data-no-links]').waitFor(); assert.ok(await t.page.locator('[data-sync]').isDisabled());
-    st.links.push({id: 'flnk-x', card_id: C(t).id, project_id: P(t), kind: 'issue', gitlab_project: '42', iid: 1, web_url: '', title: 'x', state: 'opened', created_at: at, updated_at: at}); st.token = 'no token: set GITLAB_TOKEN on the controller host'; await t.page.getByRole('button', {name: 'Refresh'}).last().click(); await t.page.locator('[data-link]').waitFor();
+    st.links.push({id: 'flnk-x', card_id: C(t).id, project_id: P(t), kind: 'issue', gitlab_project: '42', iid: 1, web_url: '', title: 'x', state: 'opened', created_at: at, updated_at: at}); st.token = 'no token: set GITLAB_TOKEN on the controller host'; await t.page.locator('[data-forge-links]').getByRole('button', {name: 'Refresh'}).click(); await t.page.locator('[data-link]').waitFor();
     await t.page.locator('[data-sync]').click(); await t.page.locator('[data-sync-error]').waitFor(); assert.match(await t.page.locator('[data-sync-error]').innerText(), /Sync stopped\.[\s\S]*no token: set GITLAB_TOKEN on the controller host/);
   }},
 

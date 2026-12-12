@@ -20,6 +20,8 @@ test('connected links use the stored provider, not a guess from the link URL', (
   }
   assert.equal(linkProvider({web_url: 'https://github.com/example/app/issues/1'}), 'GitHub');
   assert.equal(linkProvider({gitlab_project: '42'}), 'GitLab');
+  assert.equal(linkProvider({gitlab_project: 'upstream:github:enterprise.example/group/app'}), 'GitHub');
+  assert.equal(linkProvider({gitlab_project: 'upstream:gitlab:github.com/group/app', web_url: 'https://github.com/group/app'}), 'GitLab');
   assert.equal(connectedName('constructor'), '');
 });
 test('queries go out raw and skip empty values', () => {

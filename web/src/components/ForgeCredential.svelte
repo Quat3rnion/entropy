@@ -6,13 +6,14 @@
   import {ui, need} from '../lib/store.svelte.js';
 
   // The parent keys this component by principal and project (also the repository for a connected forge).
-  let {project, source = null, github = false, onchange, onsettled} = $props();
-  const path = $derived(`/projects/${enc(project)}/forge/${source ? 'connected' : github ? 'github' : 'gitlab'}/credential`);
+  let {project, source = null, upstream = null, github = false, onchange, onsettled, onstatus} = $props();
+  const path = $derived(`/projects/${enc(project)}/forge/${upstream ? `upstreams/${enc(upstream.id)}` : source ? 'connected' : github ? 'github' : 'gitlab'}/credential`);
   const uid = $props.id();
   let stored = $state(null), busy = $state(false), editing = $state(false), error = $state('');
   let input = $state(), hasInput = $state(false), live = true;
   let origin = $state('');
-  const current = (p, key, principal) => live && p === ui.project && p === project && key === (source?.repository_key ?? origin)
+  const binding = $derived(upstream?.repository_key ?? source?.repository_key ?? origin);
+  const current = (p, key, principal) => live && p === ui.project && p === project && key === binding
     && (!source || ui.auth.required) && principal && principal === ui.auth.principal?.id && ['admin', 'owner'].includes(ui.auth.principal?.role);
   function clear() {
     if (input) input.value = '';
@@ -20,6 +21,15 @@
   }
   onDestroy(() => { live = false; clear(); onsettled?.(); });
   function accept(status, key) {
+    if (upstream) {
+      if (status?.id !== upstream.id || status.repository_key !== key || typeof status.credential_stored !== 'boolean') {
+        stored = null; error = 'The controller did not confirm the token status for this upstream.';
+        return;
+      }
+      stored = status.credential_stored;
+      onstatus(stored);
+      return;
+    }
     if ((source ? !sameRepository(status, key) : !credentialOrigin(status?.origin) || (github && status.origin !== 'https://github.com') || (key && key !== status.origin)) || typeof status?.stored !== 'boolean') {
       stored = null; error = 'The controller did not confirm the token status for this project. Refresh the status before making changes.';
       return;
@@ -29,7 +39,7 @@
   }
   async function read() {
     if (!source) origin = '';
-    const p = project, key = source?.repository_key ?? origin, principal = ui.auth.principal?.id;
+    const p = project, key = binding, principal = ui.auth.principal?.id;
     if (!current(p, key, principal) || need('GET', path, {signedIn: true})) return;
     clear(); busy = true; stored = null; error = '';
     try {
@@ -51,7 +61,7 @@
     editing = true; await tick(); input?.focus();
   }
   async function change(remove) {
-    const p = project, key = source?.repository_key ?? origin, principal = ui.auth.principal?.id, route = remove ? `${path}/remove` : path;
+    const p = project, key = binding, principal = ui.auth.principal?.id, route = remove ? `${path}/remove` : path;
     const method = remove ? 'POST' : 'PUT';
     if (!current(p, key, principal) || need(method, route, {signedIn: true}) || busy || stored === null || (remove ? !stored : !editing || !input?.value)) return;
     busy = true; error = '';
@@ -61,7 +71,7 @@
       const pending = fetch('/api' + route, {
         method, cache: 'no-store', redirect: 'error', credentials: 'same-origin',
         headers: {'Content-Type': 'application/json'}, signal: AbortSignal.timeout(30000),
-        body: JSON.stringify({[source ? 'repository_key' : 'origin']: key, ...(!remove && {token: input.value})}),
+        body: JSON.stringify({[source || upstream ? 'repository_key' : 'origin']: key, ...(!remove && {token: input.value})}),
       });
       clear(); onchange();
       const res = await pending;
@@ -76,8 +86,9 @@
 </script>
 
 <section class="stack tight" aria-labelledby="{uid}-title">
-  <h3 id="{uid}-title">{source ? 'Instance token' : 'Personal access token'}</h3>
-  {#if source}<p class="hint">The controller encrypts this token. All projects using {connectedName(source.forge)} at <strong>{source.instance}</strong> share it.</p>
+  <h3 id="{uid}-title">{upstream ? 'Upstream token' : source ? 'Instance token' : 'Personal access token'}</h3>
+  {#if upstream}<p class="hint">This token applies only to this project and upstream. Verify the host and repository before saving.</p>
+  {:else if source}<p class="hint">The controller encrypts this token. All projects using {connectedName(source.forge)} at <strong>{source.instance}</strong> share it.</p>
   {:else if github}<p class="hint">The controller stores this token for this Entropy project at <strong>https://github.com</strong>. Saving does not contact GitHub.</p>
   {:else}<p class="hint">Use a GitLab token with the <code>api</code> scope. The controller stores it for this Entropy project{#if origin} at <strong>{origin}</strong>{/if}. Saving does not contact GitLab. Select <b>Test connection</b> to check the account.</p>{/if}
   {#if busy}<p class="hint" role="status">Reading or updating token status...</p>

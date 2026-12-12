@@ -10,7 +10,11 @@ export const sameRepository = (reply, key) => typeof key === 'string' && key.len
 export function credentialOrigin(value) {
   try { const u = new URL(value); return u.protocol === 'https:' && u.origin === value; } catch { return false; }
 }
-export const linkProvider = link => connectedName(link.forge) || (link.web_url?.startsWith('https://github.com/') ? 'GitHub' : 'GitLab');
+export function linkProvider(link) {
+  if (link.gitlab_project?.startsWith('upstream:github:')) return 'GitHub';
+  if (link.gitlab_project?.startsWith('upstream:gitlab:')) return 'GitLab';
+  return connectedName(link.forge) || (link.web_url?.startsWith('https://github.com/') ? 'GitHub' : 'GitLab');
+}
 
 export const KINDS = [{value: 'issue', label: 'Issue'}, {value: 'merge_request', label: 'Merge request'}];
 export const ISSUE_STATES = ['opened', 'closed', 'all'];

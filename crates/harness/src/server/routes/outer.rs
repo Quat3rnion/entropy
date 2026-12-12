@@ -344,6 +344,15 @@ group! {
     DeleteProjectsProjectForgeUpstreamId {
         ("DELETE", "/api/projects/{project}/forge/upstreams/{id}", Operator, NoBody, "200", "ForgeUpstreamDeleted"),
     }
+    UpstreamCredential {
+        ("GET", "/api/projects/{project}/forge/upstreams/{id}/credential", Admin, NoBody, "200", "ForgeUpstream"; signed_in; max_body_bytes [0]),
+        ("PUT", "/api/projects/{project}/forge/upstreams/{id}/credential", Admin, Json("ForgeCredentialSave"), "200", "ForgeUpstream"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+        ("POST", "/api/projects/{project}/forge/upstreams/{id}/credential/remove", Admin, Json("ForgeCredentialRemove"), "200", "ForgeUpstream"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+    }
+    UpstreamItems {
+        ("GET", "/api/projects/{project}/forge/upstreams/{id}/issues", Viewer, NoBody, "200", "ForgeUpstreamPage"; query ["page"]),
+        ("GET", "/api/projects/{project}/forge/upstreams/{id}/pulls", Viewer, NoBody, "200", "ForgeUpstreamPage"; query ["page"]),
+    }
     PostProjectsProjectForgeSync {
         ("POST", "/api/projects/{project}/forge/sync", Operator),
     }

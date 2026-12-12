@@ -41,6 +41,26 @@ impl GitHub {
             .map(Self)
     }
 
+    pub(crate) fn secondary_pat(host: &str, token: &str) -> Result<Self, ForgeError> {
+        if host == "github.com" {
+            return Self::stored_pat(token);
+        }
+        let base = Url::parse(&format!("https://{host}/api/v3/")).map_err(|_| invalid_path())?;
+        if base.origin().ascii_serialization() != format!("https://{host}") {
+            return Err(invalid_path());
+        }
+        #[cfg(test)]
+        let base = if host
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+        {
+            Url::parse(&format!("http://{host}/api/v3/")).unwrap()
+        } else {
+            base
+        };
+        Pat::new(base, token).map(Transport::Pat).map(Self)
+    }
+
     pub(crate) fn as_host_cli(&self) -> Option<&GhCli> {
         match &self.0 {
             Transport::Host(cli) => Some(cli),
@@ -124,7 +144,7 @@ impl Pat {
             return Err(invalid_path());
         }
         let mut url = self.base.clone();
-        url.set_path(endpoint);
+        url.set_path(&format!("{}{endpoint}", self.base.path()));
         url.set_query(query);
         let response = self
             .client

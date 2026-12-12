@@ -1,11 +1,13 @@
-//! Operator-managed secondary forge upstreams (slice 1).
+//! Operator-managed secondary forge upstreams.
 //!
 //! A project keeps one PRIMARY forge: the derived enrolled-origin path, which
 //! is never stored. Secondaries are stored records scoped to one project,
 //! identified by (platform, canonical host, repository). The `/forge/source`
 //! response keeps its `{github, connected}` keys byte-identical and adds
-//! `secondaries` listing them. Slice 1 supports github and gitlab only; it
-//! reads `credential_stored` but never writes a credential.
+//! `secondaries` listing them. The registry supports GitHub and GitLab; it
+//! exposes credentials only through project- and identity-bound consumers.
+
+mod access;
 
 use crate::board::Project;
 use crate::controller::Controller;
@@ -121,7 +123,17 @@ fn canonical_host(raw: &str) -> Result<String, UpstreamError> {
         Some((name, port)) => (name, Some(port)),
         None => (rest, None),
     };
-    if name.is_empty() || !name.split('.').all(crate::forge::safe_part) {
+    if name.len() > 253
+        || !name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
         return Err(invalid());
     }
     let mut host = name.to_string();
@@ -134,6 +146,13 @@ fn canonical_host(raw: &str) -> Result<String, UpstreamError> {
         if parsed != default_port {
             host = format!("{name}:{parsed}");
         }
+    }
+    let web = format!("https://{host}");
+    if url::Url::parse(&web)
+        .ok()
+        .is_none_or(|u| u.origin().ascii_serialization() != web)
+    {
+        return Err(invalid());
     }
     Ok(host)
 }
@@ -273,9 +292,21 @@ impl Controller {
         project_id: &str,
         id: &str,
     ) -> Result<(), UpstreamError> {
-        self.board
-            .project(project_id)
-            .map_err(|_| UpstreamError::Missing("The project does not exist.".into()))?;
+        let _lock = self
+            .forge
+            .upstream_changes
+            .lock()
+            .map_err(|e| UpstreamError::Invalid(e.to_string()))?;
+        let row = self.secondary(project_id, id)?;
+        if self
+            .forge_credentials
+            .present_bound(&row.platform, &credential_binding(project_id, &row.key()?))
+            .map_err(|e| UpstreamError::Invalid(e.to_string()))?
+        {
+            return Err(UpstreamError::Conflict(
+                "Remove the upstream token before deleting the upstream.".into(),
+            ));
+        }
         if self
             .forge
             .delete_project_upstream(project_id, id)
@@ -313,12 +344,10 @@ impl Controller {
         let roles = stored_roles(&row.role)?;
         let key = repository_key(platform, &row.host, &row.repository);
         let binding = credential_binding(project_id, &key);
-        // Slice 1 has no credential write path; this only reports presence.
         let stored = self
             .forge_credentials
-            .resolve_bound(platform.as_str(), &binding)
-            .map_err(|err| err.to_string())?
-            .is_some();
+            .present_bound(platform.as_str(), &binding)
+            .map_err(|err| err.to_string())?;
         Ok(json!({
             "id": row.id,
             "platform": platform.as_str(),

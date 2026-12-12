@@ -191,44 +191,47 @@ impl Api {
         method: &str,
         path: &str,
         body: &str,
+        upstream: Option<&str>,
     ) -> (u16, String) {
-        let change = || -> Result<Value, String> {
-            if path.contains('?') {
-                return Err("No query parameters are accepted for forge credentials.".into());
+        if path.contains('?') {
+            return bad("No query parameters are accepted for forge credentials.");
+        }
+        let (save, remove);
+        let op = match method {
+            "GET" if body.is_empty() => CredentialOp::Status,
+            "PUT" => {
+                save = match serde_json::from_str::<SaveCredential>(body) {
+                    Ok(v) => v,
+                    Err(_) => return bad("Expected a repository key and a forge API token."),
+                };
+                CredentialOp::Save {
+                    repository_key: &save.repository_key,
+                    token: &save.token,
+                }
             }
-            let instances = self.connected_forge_instances()?;
-            let controller = &self.controller;
-            match method {
-                "GET" if body.is_empty() => {
-                    controller.connected_forge_credential(project, &instances, CredentialOp::Status)
+            "POST" => {
+                remove = match serde_json::from_str::<RemoveCredential>(body) {
+                    Ok(v) => v,
+                    Err(_) => return bad("Expected a repository key."),
+                };
+                CredentialOp::Remove {
+                    repository_key: &remove.repository_key,
                 }
-                "PUT" => {
-                    let input: SaveCredential = serde_json::from_str(body)
-                        .map_err(|_| "Expected a repository key and a forge API token.")?;
-                    controller.connected_forge_credential(
-                        project,
-                        &instances,
-                        CredentialOp::Save {
-                            repository_key: &input.repository_key,
-                            token: &input.token,
-                        },
-                    )
-                }
-                "POST" => {
-                    let input: RemoveCredential =
-                        serde_json::from_str(body).map_err(|_| "Expected a repository key.")?;
-                    controller.connected_forge_credential(
-                        project,
-                        &instances,
-                        CredentialOp::Remove {
-                            repository_key: &input.repository_key,
-                        },
-                    )
-                }
-                _ => Err("No request body is accepted for forge credential status.".into()),
             }
+            _ => return bad("No request body is accepted for forge credential status."),
         };
-        change().map_or_else(|err| bad(&err), ok)
+        if let Some(id) = upstream {
+            return self
+                .controller
+                .secondary_credential(project, id, op)
+                .map_or_else(super::forge::upstream_error, ok);
+        }
+        self.connected_forge_instances()
+            .and_then(|instances| {
+                self.controller
+                    .connected_forge_credential(project, &instances, op)
+            })
+            .map_or_else(|err| bad(&err), ok)
     }
 
     pub(super) fn connected_forge_instances(&self) -> Result<Cow<'_, ForgeInstances>, String> {
@@ -286,12 +289,43 @@ impl Api {
             let payload: Value =
                 serde_json::from_str(body).map_err(|_| "Expected a forge item.")?;
             let fields = payload.as_object().ok_or("Expected a forge item.")?;
+            if payload["repository_key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("upstream:"))
+                && !fields.contains_key("upstream_id")
+            {
+                return Err("Choose the registered upstream for this repository.".into());
+            }
             let provider = Provider::parse(fields.get("forge"))?;
             let kind = payload["kind"]
                 .as_str()
                 .and_then(ForgeLinkKind::parse)
                 .ok_or("kind must be issue or merge_request")?;
             let iid = payload["iid"].as_u64().unwrap_or(0);
+            if let Some(id) = fields.get("upstream_id") {
+                if import
+                    || fields.keys().any(|key| {
+                        !matches!(
+                            key.as_str(),
+                            "upstream_id" | "repository_key" | "kind" | "iid"
+                        )
+                    })
+                {
+                    return Err("Unexpected secondary upstream action or field.".into());
+                }
+                return self
+                    .controller
+                    .link_secondary(
+                        card,
+                        id.as_str().ok_or("Choose an upstream.")?,
+                        payload["repository_key"]
+                            .as_str()
+                            .ok_or("Choose a repository.")?,
+                        kind,
+                        iid,
+                    )
+                    .map(|link| api_link(&link));
+            }
             let gitlab_project = payload["gitlab_project"].as_str().unwrap_or("");
             let project = payload["project_id"].as_str().unwrap_or("");
             let gitlab_origin = fields

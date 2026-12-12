@@ -307,13 +307,21 @@ impl Controller {
             }
             let mut seen = std::collections::HashSet::new();
             for link in self.forge.links_for_project(&project.id)? {
-                let Some(item) = Item::from_link(&link) else {
-                    continue;
+                let (item, secondary) = if link.gitlab_project.starts_with("upstream:") {
+                    let Some((row, item)) = self.secondary_link_target(&link)? else {
+                        continue;
+                    };
+                    (item, Some(row))
+                } else {
+                    let Some(item) = Item::from_link(&link) else {
+                        continue;
+                    };
+                    (item, None)
                 };
                 if !seen.insert((link.card_id.clone(), item.key())) {
                     continue;
                 }
-                self.poll_forge_item(&project, &link, &item, &settings, now)?;
+                self.poll_forge_item(&project, &link, &item, &settings, now, secondary.as_ref())?;
             }
         }
         Ok(())
@@ -326,6 +334,7 @@ impl Controller {
         item: &Item,
         settings: &FeedSettings,
         now: DateTime<Utc>,
+        secondary: Option<&crate::forge_store::upstreams::StoredUpstream>,
     ) -> Result<(), String> {
         let row = self
             .forge
@@ -333,7 +342,11 @@ impl Controller {
         if now < row.next_at || self.forge.feed_rate_limited(&item.host, now)? {
             return Ok(());
         }
-        let observed = feed_reader(self, project, item).and_then(|reader| {
+        let reader = match secondary {
+            Some(row) => self.secondary_reader(row),
+            None => feed_reader(self, project, item),
+        };
+        let observed = reader.and_then(|reader| {
             reader
                 .poll(item, row.since)
                 .map(|observed| (reader, observed))

@@ -15,6 +15,95 @@ fn source_path(project: &str) -> String {
     format!("/api/projects/{project}/forge/source")
 }
 
+#[test]
+fn secondary_credential_requires_admin_and_exact_project_identity() {
+    let c = Controller::open_fixture(&Controller::scratch("secondary-credential"), 1).unwrap();
+    let p = c.board.create_project("One").unwrap();
+    let q = c.board.create_project("Two").unwrap();
+    let admin = c
+        .auth
+        .setup_owner("owner", "fixture-pass")
+        .unwrap()
+        .unwrap();
+    let api = Api::new(Arc::new(c));
+    let row = |p: &str| {
+        call_with(
+            &api,
+            "POST",
+            &upstream_path(p),
+            add("github", "github.com", "org/repo", json!(["mirror"])),
+            Some(&admin.token),
+        )
+        .1
+    };
+    let a = row(&p.id);
+    let b = row(&q.id);
+    let base = format!("{}/{}", upstream_path(&p.id), a["id"].as_str().unwrap());
+    let path = format!("{base}/credential");
+    let request =
+        |method, path: &str, body| call_with(&api, method, path, body, Some(&admin.token));
+    let write = json!({"repository_key":a["repository_key"], "token":"offline-fixture-pat"});
+    assert_eq!(request("PUT", &path, write.clone()).0, 200);
+    assert_eq!(request("DELETE", &base, Value::Null).0, 409);
+    assert_eq!(
+        request("GET", &path, Value::Null).1["credential_stored"],
+        true
+    );
+    assert!(!request("GET", &path, Value::Null)
+        .1
+        .to_string()
+        .contains("offline-fixture"));
+    assert_ne!(call(&api, "PUT", &path, write.clone()).0, 200);
+    assert_eq!(
+        request(
+            "PUT",
+            &format!(
+                "{}/{}/credential",
+                upstream_path(&q.id),
+                a["id"].as_str().unwrap()
+            ),
+            write
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        request(
+            "GET",
+            &format!(
+                "{}/{}/credential",
+                upstream_path(&q.id),
+                b["id"].as_str().unwrap()
+            ),
+            Value::Null
+        )
+        .1["credential_stored"],
+        false
+    );
+    assert_eq!(
+        request(
+            "POST",
+            &format!("{path}/remove"),
+            json!({"repository_key":"wrong"})
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        request(
+            "POST",
+            &format!("{path}/remove"),
+            json!({"repository_key":a["repository_key"]})
+        )
+        .1["credential_stored"],
+        false
+    );
+    assert_eq!(
+        request("GET", &format!("{base}/issues"), Value::Null).0,
+        400
+    );
+}
+
 /// Call the API without a session token and parse the JSON reply.
 fn call(api: &Api, method: &str, path: &str, body: Value) -> (u16, Value) {
     call_with(api, method, path, body, None)
@@ -323,6 +412,20 @@ fn writes_need_the_operator_role() {
     let (status, added) = call_with(&api, "POST", &path, body, Some(operator.token.as_str()));
     assert_eq!(status, 201);
     let id = added["id"].as_str().unwrap().to_string();
+    let credential_path = format!("{path}/{id}/credential");
+    for token in [&operator.token, &viewer.token] {
+        assert_eq!(
+            call_with(
+                &api,
+                "PUT",
+                &credential_path,
+                json!({"repository_key":added["repository_key"],"token":"fixture-secret"}),
+                Some(token)
+            )
+            .0,
+            403
+        );
+    }
     let (status, _) = call_with(
         &api,
         "DELETE",

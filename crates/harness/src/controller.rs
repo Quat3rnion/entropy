@@ -1986,7 +1986,9 @@ impl Controller {
         iid: u64,
         origin: Option<&str>,
     ) -> Result<ForgeLink, String> {
-        if gitlab_project.starts_with(crate::forge_store::CONNECTED_KEY_PREFIX) {
+        if gitlab_project.starts_with(crate::forge_store::CONNECTED_KEY_PREFIX)
+            || gitlab_project.starts_with("upstream:")
+        {
             return Err("This project key is reserved for connected forge links.".into());
         }
         let card = self.board.card(card_id).map_err(|err| err.to_string())?;
@@ -2061,7 +2063,9 @@ impl Controller {
         iid: u64,
         origin: Option<&str>,
     ) -> Result<(crate::board::Card, ForgeLink), String> {
-        if gitlab_project.starts_with(crate::forge_store::CONNECTED_KEY_PREFIX) {
+        if gitlab_project.starts_with(crate::forge_store::CONNECTED_KEY_PREFIX)
+            || gitlab_project.starts_with("upstream:")
+        {
             return Err("This project key is reserved for connected forge links.".into());
         }
         let client = self.gitlab_client(project_id, None)?;
@@ -2137,6 +2141,7 @@ impl Controller {
                 !link.id.starts_with("flnk-published-")
                     && !link.web_url.starts_with("https://github.com/")
                     && link.connected_provider().is_none()
+                    && !link.gitlab_project.starts_with("upstream:")
             })
             .collect();
         if links.is_empty() {

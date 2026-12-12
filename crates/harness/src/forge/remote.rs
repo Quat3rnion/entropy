@@ -212,7 +212,7 @@ impl Item {
     }
 
     pub(crate) fn from_link(link: &ForgeLink) -> Option<Self> {
-        if link.connected_provider().is_some() {
+        if link.connected_provider().is_some() || link.gitlab_project.starts_with("upstream:") {
             return None;
         }
         let url = reqwest::Url::parse(&link.web_url).ok()?;
