@@ -278,6 +278,11 @@ struct BoundTurn<'a> {
     registry: &'a AcpAgentRegistry,
     binding: String,
     remote: Option<String>,
+    /// Releases this turn's checkout exclusion. Called once, before the
+    /// terminal session status flip: the agent has exited and Git
+    /// reconciliation is recorded by then, so a client that observes the
+    /// final status can start the next turn in this checkout immediately.
+    release: Option<Box<dyn Fn()>>,
 }
 
 impl crate::controller::Controller {
@@ -392,6 +397,10 @@ impl crate::controller::Controller {
         active.insert(root.clone());
         let ctl = self.clone();
         let running_id = id.clone();
+        let release_root = root.clone();
+        let release_ctl = ctl.clone();
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_flag = released.clone();
         std::thread::spawn(move || {
             let result = drive(
                 &ctl.board,
@@ -410,14 +419,25 @@ impl crate::controller::Controller {
                     registry: &ctl.acp_agents,
                     binding,
                     remote,
+                    release: Some(Box::new(move || {
+                        released_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if let Ok(mut active) = release_ctl.acp_active.lock() {
+                            active.remove(&release_root);
+                        }
+                    })),
                 }),
             );
             if let Err(e) = result {
                 let _ = ctl.sessions.append(&running_id, "acp_error", &e);
                 let _ = ctl.sessions.fail_running(&running_id);
             }
-            if let Ok(mut active) = ctl.acp_active.lock() {
-                active.remove(&root);
+            // Backstop for exits that never reached the terminal release (an
+            // early error return). Skipped when the turn already released, so
+            // this turn can never remove a later turn's checkout claim.
+            if !released.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok(mut active) = ctl.acp_active.lock() {
+                    active.remove(&root);
+                }
             }
         });
         Ok(id)
@@ -716,6 +736,12 @@ fn drive(
         .map_err(|e| e.to_string())?;
     emit(&mut sink, ChatEvent::SessionEnded);
 
+    // The turn is over: the agent exited and reconciliation is recorded. Free
+    // the checkout before the terminal status flip so a client that observes
+    // the final status can start its next turn in this checkout.
+    if let Some(release) = bound.as_ref().and_then(|b| b.release.as_ref()) {
+        release();
+    }
     match turn_end {
         TurnEnd::Completed(stop) => {
             let _ = state
