@@ -29,8 +29,10 @@ const UNCONFINED_PATH: &str = "/usr/bin:/bin";
 
 /// Translate one Windows path into its WSL mount path: `C:\dir\file`
 /// becomes `/mnt/c/dir/file`. WSL mounts every fixed drive under
-/// `/mnt/<drive>`. UNC paths, drive-relative paths and paths without a
-/// drive letter have no translation and are refused.
+/// `/mnt/<drive>`. UNC paths, device paths, drive-relative paths and
+/// paths without a drive letter have no translation and are refused.
+/// The verbatim form `\\?\C:\dir` names a local drive root and is
+/// accepted; the prefix is stripped before translation.
 pub fn to_wsl_path(path: &Path) -> Result<String, String> {
     let text = path
         .to_str()
@@ -42,6 +44,10 @@ pub fn to_wsl_path(path: &Path) -> Result<String, String> {
 /// duplicate separators Windows tolerates in a path collapsed and any
 /// trailing separator removed, so the translated form stays canonical.
 pub(crate) fn wsl_path(text: &str) -> Result<String, String> {
+    // The verbatim prefix `\\?\` only ever introduces a local drive root
+    // here: UNC (`\\server\share`, `\\?\UNC\...`) and device (`\\.\C:`)
+    // paths keep their own shape and are refused below.
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
     let bytes = text.as_bytes();
     if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
         return Err(format!(
@@ -600,8 +606,14 @@ pub(crate) const PROBE_EXIT_NO_BWRAP: i32 = 90;
 
 /// The distro-side probe script: the kernel must be genuinely WSL2 — a
 /// registered distro on WSL1 does not count — bash and bubblewrap must
-/// exist, and bubblewrap must start a confined `/usr/bin/true`.
-pub(crate) const PROBE_SCRIPT: &str = "grep -qiE 'wsl2|microsoft-standard' /proc/version || { echo 'this distro runs on WSL1, not WSL2' >&2; exit 91; }; command -v bash >/dev/null 2>&1 || { echo 'bash is not installed in this distro' >&2; exit 92; }; command -v bwrap >/dev/null 2>&1 || { echo 'bubblewrap is not installed in this distro' >&2; exit 90; }; bwrap --ro-bind /usr /usr --dev /dev --proc /proc --tmpfs /tmp -- /usr/bin/true";
+/// exist, and bubblewrap must start a confined `/usr/bin/true`. The probe
+/// mounts mirror the worker layout: the read-only system mounts carry the
+/// merged-usr loader chain (`/bin`, `/lib`, `/lib64`) and the loader cache,
+/// so a distro whose `/usr/bin/*` binaries resolve their ELF interpreter
+/// through `/lib64` still execs; a bubblewrap that cannot start a confined
+/// run exits 90, reported as a confinement refusal instead of a surface
+/// failure.
+pub(crate) const PROBE_SCRIPT: &str = "grep -qiE 'wsl2|microsoft-standard' /proc/version || { echo 'this distro runs on WSL1, not WSL2' >&2; exit 91; }; command -v bash >/dev/null 2>&1 || { echo 'bash is not installed in this distro' >&2; exit 92; }; command -v bwrap >/dev/null 2>&1 || { echo 'bubblewrap is not installed in this distro' >&2; exit 90; }; bwrap --ro-bind-try /usr /usr --ro-bind-try /bin /bin --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache --dev /dev --proc /proc --tmpfs /tmp -- /usr/bin/true || { echo 'bubblewrap could not start a confined run' >&2; exit 90; }";
 
 #[cfg(windows)]
 mod probe {
@@ -849,6 +861,37 @@ mod tests {
         assert!(wsl_path(r"1:\x").is_err(), "a digit is not a drive letter");
     }
 
+    /// The verbatim local drive root the temp API hands out on Windows,
+    /// `\\?\C:\Users\EntropyTest\AppData\Local\Temp\...`: the prefix is
+    /// stripped and the drive root translates. UNC and device forms keep
+    /// their own shape and are refused, and a verbatim drive-relative path
+    /// stays refused.
+    #[test]
+    fn verbatim_local_drive_roots_translate_and_other_forms_refuse() {
+        assert_eq!(
+            wsl_path(r"\\?\C:\Users\EntropyTest\AppData\Local\Temp\scratch").unwrap(),
+            "/mnt/c/Users/EntropyTest/AppData/Local/Temp/scratch"
+        );
+        assert_eq!(wsl_path(r"\\?\C:\").unwrap(), "/mnt/c");
+        assert_eq!(wsl_path(r"\\?\d:\a\b").unwrap(), "/mnt/d/a/b");
+        assert!(
+            wsl_path(r"\\?\UNC\server\share\dir").is_err(),
+            "a verbatim UNC path must be refused"
+        );
+        assert!(
+            wsl_path(r"\\?\C:foo").is_err(),
+            "a verbatim drive-relative path must be refused"
+        );
+        assert!(
+            wsl_path(r"\\.\C:\x").is_err(),
+            "a device path must be refused"
+        );
+        assert!(
+            wsl_path(r"\\?\relative").is_err(),
+            "a path without a drive must be refused"
+        );
+    }
+
     #[test]
     fn to_wsl_path_collapses_duplicate_separators() {
         assert_eq!(
@@ -922,6 +965,12 @@ mod tests {
             "'--die-with-parent'",
             "'--new-session'",
             "'--ro-bind-try' '/usr' '/usr'",
+            // The merged-usr loader chain rides every confined run, so a
+            // distro binary's ELF interpreter resolves inside the sandbox.
+            "'--ro-bind-try' '/bin' '/bin'",
+            "'--ro-bind-try' '/lib' '/lib'",
+            "'--ro-bind-try' '/lib64' '/lib64'",
+            "'--ro-bind-try' '/etc/ld.so.cache' '/etc/ld.so.cache'",
             "'--bind' '/mnt/c/ws/proj' '/mnt/c/ws/proj'",
             "'--chdir' '/mnt/c/ws/proj'",
             "export HOME=/tmp/home",
@@ -1196,8 +1245,24 @@ mod tests {
         assert!(PROBE_SCRIPT.contains(&format!("exit {PROBE_EXIT_NO_BWRAP}")));
         assert!(PROBE_SCRIPT.contains("command -v bash"), "no bash check");
         assert!(
-            PROBE_SCRIPT.contains("bwrap --ro-bind /usr /usr"),
+            PROBE_SCRIPT.contains("bwrap --ro-bind-try /usr /usr"),
             "no confinement probe"
+        );
+        // The merged-usr loader chain must ride the probe: a distro whose
+        // binaries resolve their interpreter through /lib64 refuses to exec
+        // otherwise, and that failure maps to exit 90 (confinement), not a
+        // surface error.
+        for mount in ["/bin", "/lib", "/lib64", "/etc/ld.so.cache"] {
+            assert!(
+                PROBE_SCRIPT.contains(&format!("--ro-bind-try {mount} {mount}")),
+                "the probe lacks the loader mount {mount}"
+            );
+        }
+        assert!(
+            PROBE_SCRIPT.contains("could not start a confined run")
+                && PROBE_SCRIPT.ends_with(&format!("exit {PROBE_EXIT_NO_BWRAP}; }}"))
+                && PROBE_SCRIPT.contains("-- /usr/bin/true ||"),
+            "a broken confinement must exit {PROBE_EXIT_NO_BWRAP}, not leak its exit code"
         );
     }
 }
