@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {messageOf, parseMessageEntry, messageSystemText, isMessagingLine, resultIds, readByOf, readState, readText, readerText, routeText, deliveredPath, messagingAction, pairMessages, liveCallFor,
   threadsPath, messagesPath, threadOf, mapThreads, groupThreads, unreadBy, filterThreads, channelOptions, participantOptions, threadTree, rootOf, subjectOf,
-  parseChildCard} from '../src/lib/messages.js';
+  parseChildCard, replyRoute} from '../src/lib/messages.js';
 import {transcriptItems, chatHistory} from '../src/lib/toolfmt.js';
 import {applyEvent, streamTurn} from '../src/lib/chatstream.js';
 import {callStats, workLabel, zenParts} from '../src/lib/zen.js';
@@ -25,6 +25,15 @@ test('message entry parse: fields, defaults and rejects', () => {
   // A GET /api/messages row: body and created_at, read_by.
   const row = messageOf({id: 9, sender: 'a', recipients: ['b'], body: 'x', files: [], created_at: '2026-12-01T10:00:00Z', read_by: [{address: 'b', read_at: null}]});
   assert.equal(row.body, 'x'); assert.equal(row.at, '2026-12-01T10:00:00Z'); assert.deepEqual(row.readBy, [{address: 'b', readAt: null}]);
+});
+
+test('thread reply destinations distinguish scoped DMs, typed rooms and legacy rows', () => {
+  const reply = fields => replyRoute(messageOf({id: 42, channel: 'release', ...fields}));
+  assert.deepEqual(reply({room_key: null, card: 'release'}), {reply_to: 42});
+  assert.deepEqual(reply({room_key: 'card:release'}), {reply_to: 42, channel: 'release', room_key: 'card:release'});
+  assert.deepEqual(reply({room_key: 'named:ops', channel: null}), {reply_to: 42, channel: 'ops', room_key: 'named:ops'});
+  assert.deepEqual(reply({room_key: ''}), {reply_to: 42, channel: 'project', room_key: ''});
+  assert.deepEqual(reply({}), {reply_to: 42, channel: 'release'});
 });
 
 test('route text', () => {

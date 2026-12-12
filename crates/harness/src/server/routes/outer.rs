@@ -1013,6 +1013,15 @@ group! {
     GetMessagesThreads {
         ("GET", "/api/messages/threads", Viewer),
     }
+    GetMessagesHub {
+        ("GET", "/api/messages/hub", Viewer; query ["project"]),
+    }
+    PostMessagesChannels {
+        ("POST", "/api/messages/channels", Operator),
+    }
+    PostMessagesReactions {
+        ("POST", "/api/messages/reactions", Operator),
+    }
 }
 
 group! {

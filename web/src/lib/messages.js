@@ -24,8 +24,17 @@ export function messageOf(j) {
   const files = (Array.isArray(j.files) ? j.files : []).map(fileOf).filter(Boolean);
   const paths = strs(j.delivered_paths);
   return {kind: 'message', id, direction: j.direction === 'received' ? 'received' : 'sent', sender: s(j.sender), recipients: strs(j.recipients),
+    ...(j.room_key !== undefined ? {roomKey: typeof j.room_key === 'string' ? j.room_key : null} : {}),
     channel: s(j.channel) || null, replyTo: int(j.reply_to), body: s(j.body_excerpt ?? j.body), files,
     deliveredPaths: paths, at: s(j.created_at) || null, readBy: Array.isArray(j.read_by) ? readByOf(j.read_by) : null};
+}
+
+/** A typed room determines the destination. A DM can have a channel scope but no room.
+ * Only controllers that omit room_key use the old display-name routing. */
+export function replyRoute({id, roomKey, channel}) {
+  if (roomKey === undefined) return {reply_to: id, ...(channel ? {channel} : {})};
+  if (roomKey === null) return {reply_to: id};
+  return {reply_to: id, room_key: roomKey, channel: roomKey === '' ? 'project' : roomKey.replace(/^(card|named):/, '')};
 }
 
 /** A recorded "message" transcript entry (its text is the JSON). null when the text is not one. */
@@ -177,11 +186,12 @@ export function liveCallFor(parts, m) {
 }
 
 // ---- Conversations ----
-const q = o => Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
+// The built-in project room has an explicit empty key.
+const q = o => Object.entries(o).filter(([k, v]) => v !== undefined && v !== null && (v !== '' || k === 'room_key')).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
 /** GET /api/messages/threads for a project, card or session scope. */
 export const threadsPath = ({project, card, session}) => `/messages/threads?${q({project, card, session})}`;
 /** GET /api/messages for a scope and filters (all ANDed by the controller). */
-export const messagesPath = ({project, card, session, channel, thread, participant, unreadFor}) => `/messages?${q({project, card, session, channel, thread, participant, unread_for: unreadFor})}`;
+export const messagesPath = ({project, card, session, channel, roomKey, agent, thread, participant, unreadFor}) => `/messages?${q({project, card, session, channel, room_key: roomKey, agent, thread, participant, unread_for: unreadFor})}`;
 
 /** A thread row: {rootId, channel, participants, lastAt, count, unread, subject}. null without a root id. */
 export function threadOf(t) {

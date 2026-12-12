@@ -12,7 +12,7 @@
   import {enc} from '../lib/api.js';
   import {ui} from '../lib/store.svelte.js';
   /** msg: messageOf(); readBy: [{address, readAt}] when loaded; onreply(msg) shows a Reply button; ongoto(id) handles "reply to #id". */
-  let {msg, readBy = undefined, onreply = null, ongoto = null, depth = 0, selected = false, toolPreview = false} = $props();
+  let {msg, readBy = undefined, onreply = null, ongoto = null, depth = 0, selected = false, toolPreview = false, delivery = ''} = $props();
   const label = (s, mask = false) => toolPreview ? toolExact(redactText(s)) : mask ? redactText(s) : s;
   const sent = $derived(msg.direction === 'sent');
   const r = $derived(readState(readBy ?? msg.readBy ?? undefined, msg.recipients));
@@ -41,7 +41,8 @@
     <span class="msgl-route" data-msg-route>{#if msg.channel}<b>{label(msg.sender || 'unknown sender', true)}</b> <span aria-hidden="true">→</span><span class="sr">to channel</span> <b class="msgl-ch">#{label(msg.channel, true)}</b>{:else}<b>{label(msg.sender || 'unknown sender', true)}</b> <span aria-hidden="true">→</span><span class="sr">to</span> <span class="msgl-to">{label(to, true)}</span>{/if}</span>
     <code class="faint xs" data-msg-id-label>#{msg.id}</code>
     {#if msg.at}<time class="faint xs" datetime={msg.at} title={clock(msg.at)}>{relTime(msg.at, ui.now)}</time>{/if}
-    {#if sent || Array.isArray(readBy ?? msg.readBy)}
+    {#if delivery}<span class="hint xs">Delivery: {delivery}</span>{/if}
+    {#if (sent || Array.isArray(readBy ?? msg.readBy)) && (!delivery || r.readers.length)}
       {#if r.state === 'read' || r.state === 'partial'}
         <InfoNote topic="who read message #{msg.id}" triggerLabel="{readText(r)}. Show who read message #{msg.id}" btnClass="msgl-read-btn" data-msg-readers>
           {#snippet trigger()}<span class="msgl-read" data-read={r.state}>{readText(r)}</span>{/snippet}
