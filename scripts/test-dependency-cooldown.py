@@ -80,6 +80,14 @@ class CooldownTest(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("serde_core@1.0.230", failures[0])
 
+    def test_email_encoding_waiver_only_covers_the_existing_lock_introduction(self):
+        package = ("cargo", "email-encoding", "0.4.4")
+        response = {"version": {"created_at": "2026-12-09T13:54:25Z", "yanked": False}}
+        open_url = Mock(side_effect=lambda request, **_: io.BytesIO(json.dumps(response).encode()))
+        for day, expected in [(10, 1), (11, 0), (12, 1)]:
+            introduced = datetime(2026, 12, day, tzinfo=timezone.utc)
+            self.assertEqual(len(check_versions({package: introduced}, set(), open_url)), expected)
+
     def test_release_waiver_does_not_bypass_the_yank_policy(self):
         serde = ("cargo", "serde", "1.0.230")
         introduced = datetime(2026, 12, 12, 12, tzinfo=timezone.utc)

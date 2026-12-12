@@ -94,15 +94,13 @@ def baseline_text():
     )
 
 
-# Operator-approved waiver for the v0.4.0 release: the coordinated serde family
-# 1.0.230 shipped on 2026-12-08, inside its seven-day cooldown. Only these exact
-# versions, and only introductions dated through 2026-12-15, are waived. The
-# cutoff is a fixed date, so reruns over the same history stay valid, and the
-# yanked and age policies still apply everywhere else.
+# Operator-approved v0.4.0 age waiver. Match only the recorded UTC introduction
+# dates for the Serde replacement and the existing lettre dependency.
 RELEASE_WAIVERS = {
-    ("cargo", "serde", "1.0.230"): date(2026, 12, 15),
-    ("cargo", "serde_core", "1.0.230"): date(2026, 12, 15),
-    ("cargo", "serde_derive", "1.0.230"): date(2026, 12, 15),
+    ("cargo", "serde", "1.0.230"): date(2026, 12, 12),
+    ("cargo", "serde_core", "1.0.230"): date(2026, 12, 12),
+    ("cargo", "serde_derive", "1.0.230"): date(2026, 12, 12),
+    ("cargo", "email-encoding", "0.4.4"): date(2026, 12, 11),
 }
 
 
@@ -252,9 +250,9 @@ def check_versions(introduced, baseline, open_url=urlopen, *, rules=(), before=(
                 published = metadata(f"https://registry.npmjs.org/{quote(name, safe='@')}")["time"][version]
             eligible = datetime.fromisoformat(published) + COOLDOWN
             first_use = introduced[package]
-            cutoff = RELEASE_WAIVERS.get((registry, name, version))
-            if cutoff is not None and first_use.astimezone(timezone.utc).date() <= cutoff:
-                print(f"{label}: v0.4.0 release waiver (introduced on or before {cutoff.isoformat()}).")
+            waived_date = RELEASE_WAIVERS.get(package)
+            if first_use.astimezone(timezone.utc).date() == waived_date:
+                print(f"{label}: v0.4.0 release waiver (introduced {waived_date.isoformat()}).")
                 return None
             if eligible == BOOTSTRAP_EXPIRY.get(package) and BOOTSTRAP_START <= first_use < eligible:
                 if first_use <= now < eligible:
