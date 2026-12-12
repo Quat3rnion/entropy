@@ -37,7 +37,7 @@ pub(crate) struct Script {
 /// A Job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing the last
 /// handle terminates every process still associated with the job, so a
 /// worker command and all of its descendants die together.
-pub struct Job(HANDLE);
+pub struct Job(pub(crate) HANDLE);
 
 impl Job {
     pub fn create() -> std::io::Result<Self> {
@@ -242,6 +242,137 @@ pub fn run_unconfined(
     };
     let out = sandbox.run(root, program, args, &[], None, "target")?;
     Ok((out.output, out.unconfined, out.interrupted))
+}
+
+/// Run an already-spawned worker to completion while watching for stop,
+/// cancel, timeout and the resource guard. Closing the job ends the whole
+/// tree, so the reader threads see their pipes close. `deadline` is the
+/// wall-clock limit the `timeout` wrapper imposed, if any.
+pub(crate) fn collect(
+    child: &mut Child,
+    cancellation: Option<&crate::subagents::Cancellation>,
+    permit: Option<&crate::resource_guard::Permit>,
+    deadline: Option<Instant>,
+    mut job: Option<Job>,
+) -> std::io::Result<(Output, Option<&'static str>)> {
+    use crate::resource_guard::{HOLD_TIMEOUT, STOP_GRACE_SECONDS};
+    let mut reason = None;
+    let mut timed_out = false;
+    let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    use std::io::Read;
+    std::thread::scope(|scope| {
+        let output = scope.spawn(move || {
+            let mut buf = Vec::new();
+            stdout.read_to_end(&mut buf).map(|_| buf)
+        });
+        let errors = scope.spawn(move || {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).map(|_| buf)
+        });
+        let mut terminating = None;
+        let mut resource_checked = Instant::now();
+        let status = loop {
+            // A descendant can still hold the pipes after the shell exits.
+            // Keep the child unreaped until both pipes close, so a steer can
+            // still kill its process group while there is work left.
+            if output.is_finished() && errors.is_finished() {
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+            }
+            let now = Instant::now();
+            if let Some(deadline) = deadline {
+                if terminating.is_none() && now >= deadline {
+                    // The `timeout` wrapper's wall-clock limit. Ending the job
+                    // kills the whole tree with this exit code, matching the
+                    // coreutils convention the Unix wrapper already produces.
+                    if let Some(job) = &job {
+                        job.terminate(TIMEOUT_EXIT_CODE);
+                    }
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+            }
+            let canceled = cancellation.and_then(crate::subagents::Cancellation::reason);
+            if terminating.is_none() {
+                let resource_stop = if permit.is_some() && now >= resource_checked {
+                    resource_checked = now + std::time::Duration::from_millis(100);
+                    permit.and_then(|permit| permit.stop_reason())
+                } else {
+                    None
+                };
+                if let Some(message) = canceled.or(resource_stop) {
+                    timed_out = message == HOLD_TIMEOUT;
+                    reason = (!timed_out).then_some(message);
+                    if permit.is_some() && canceled.is_none() {
+                        crate::sandbox::signal_command(child, false);
+                        terminating =
+                            Some(now + std::time::Duration::from_secs(STOP_GRACE_SECONDS));
+                    } else {
+                        terminating = Some(now);
+                    }
+                }
+            }
+            if terminating.is_some_and(|until| now >= until) {
+                if let Some(job) = &job {
+                    // Stop and cancel end the whole tree here, not just the
+                    // shell process. The exit code is irrelevant; the caller
+                    // reports the cancellation reason.
+                    job.terminate(1);
+                }
+                let _ = child.kill();
+                break child.wait()?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        if let Some(job) = &mut job {
+            // Closing the last job handle ends any descendant still alive, so
+            // the reader threads below see their pipes close.
+            job.close();
+        }
+        std::io::Result::Ok((
+            Output {
+                status: if timed_out {
+                    crate::sandbox::hold_timeout_status(status)
+                } else {
+                    status
+                },
+                stdout: output.join().unwrap()?,
+                stderr: errors.join().unwrap()?,
+            },
+            reason,
+        ))
+    })
+}
+
+/// Run a worker command through the confined Windows path (milestone W3),
+/// for the Windows-only integration test. Returns the process output and the
+/// unconfined reason; a confined run never reports one, and `Mode::Required`
+/// refuses instead of falling back.
+pub fn run_confined(
+    root: &Path,
+    program: &str,
+    args: &[&str],
+    network: crate::sandbox::Network,
+    read_only: bool,
+    state_dir: Option<&Path>,
+) -> Result<(Output, Option<String>), String> {
+    let settings = crate::sandbox::ProjectSettings {
+        sandbox: crate::sandbox::Policy {
+            mode: crate::sandbox::Mode::Required,
+            network,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sandbox = crate::sandbox::Sandbox {
+        settings,
+        read_only,
+        state_dir: state_dir.map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let out = sandbox.run(root, program, args, &[], None, "target")?;
+    Ok((out.output, out.unconfined))
 }
 
 /// Spawn a script through PowerShell inside a fresh Job object and return the

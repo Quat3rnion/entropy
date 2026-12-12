@@ -24,7 +24,14 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin};
+// The worker child is a std process on Unix and a confined-process shim on
+// Windows; both expose the same fields and methods the transport needs.
+#[cfg(windows)]
+use crate::windows_isolation::{
+    ConfinedChild as Child, ConfinedChildStdin as ChildStdin, ConfinedChildStdout as ChildStdout,
+};
+#[cfg(not(windows))]
+use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -720,7 +727,7 @@ impl ServerProcess {
 /// answered immediately so a server never stalls waiting for this minimal
 /// client, and only responses to our own requests travel the channel.
 fn reader_loop(
-    stdout: std::process::ChildStdout,
+    stdout: ChildStdout,
     responses: mpsc::Sender<Value>,
     stdin: Arc<Mutex<ChildStdin>>,
     state: Arc<AnalysisState>,

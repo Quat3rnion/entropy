@@ -2243,6 +2243,11 @@ fn apply_project_settings(
         .workspace_rules
         .validate()
         .map_err(BoardError::Io)?;
+    // The WSL2 distro selection is validated the same way: an invalid name
+    // is rejected at save instead of failing every worker run later.
+    if let Some(wsl) = &updated.sandbox.wsl {
+        wsl.validate().map_err(BoardError::Io)?;
+    }
     if updated
         .repo_map_budget
         .is_some_and(|budget| budget > crate::repo_map::MAX_BUDGET)

@@ -123,12 +123,16 @@ pub(crate) mod plans_swarm;
 pub mod platform;
 #[cfg(windows)]
 pub(crate) mod windows_exec;
+#[cfg(windows)]
+pub(crate) mod windows_isolation;
 /// Narrow seam for the Windows-only integration test
 /// `tests/windows_exec.rs`; not part of the public API.
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod windows_exec_seam {
-    pub use crate::windows_exec::{powershell_program, run_unconfined, spawn_script, Job};
+    pub use crate::windows_exec::{
+        powershell_program, run_confined, run_unconfined, spawn_script, Job,
+    };
 }
 mod windows_terminal;
 /// Narrow seam for the Windows-only integration test
@@ -138,6 +142,18 @@ mod windows_terminal;
 pub mod windows_terminal_seam {
     pub use crate::windows_terminal::{
         parse_session_state, session_script, stopped_cancellation, ParsedState, Session,
+    };
+}
+/// Per-project WSL2 worker execution (Windows milestone W4). The argv
+/// builders are platform-neutral; probing and spawning are Windows-only.
+pub(crate) mod wsl;
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_wsl.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod wsl_seam {
+    pub use crate::wsl::{
+        probe, run_test_command, run_test_command_with, to_wsl_path, TestCancellation, Unavailable,
     };
 }
 pub mod plugin_api;
