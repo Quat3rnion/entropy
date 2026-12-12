@@ -54,6 +54,13 @@ upstream, ahead, behind, dirty file count and short `HEAD`.
   optional message. `apply` keeps the entry, `pop` removes it on success, and
   `drop` discards one entry only.
 
+**Known defect in v0.4.0:** Git selects stash entries by position. If another
+client changes the stash list after you select an entry, `apply`, `pop` or
+`drop` can act on the wrong entry. `pop` and `drop` can cause data loss.
+Stop other stash operations in all worktrees of the repository. Refresh the
+list and check the entry before you proceed. If you cannot prevent concurrent
+changes, do not use these actions.
+
 ## Card worktrees
 
 A card can declare worktree execution through its execution override:
