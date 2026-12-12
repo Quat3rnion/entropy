@@ -1136,6 +1136,22 @@ impl Board {
                 Err(err) => return Err(err),
             }
         }
+        // Every dependency must be an existing card of this project: a missing
+        // parent would keep the new card permanently unready with no way to
+        // release it. The check runs before the insert, so a refusal leaves no
+        // card and no events behind.
+        for dep in dependencies {
+            let exists = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cards WHERE id = ?1 AND project_id = ?2)",
+                    params![dep, project_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(board_io)?;
+            if !exists {
+                return Err(BoardError::NotFound(dep.to_string()));
+            }
+        }
         let card = Card {
             id: id
                 .map(str::to_owned)

@@ -39,12 +39,19 @@ impl Api {
             }
             PostBoardsSlugTenant => {
                 let slug = &parts[2];
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                match self
-                    .controller
-                    .boards
-                    .set_tenant(slug, payload["tenant"].as_str())
-                {
+                let payload: Value = match serde_json::from_str::<Value>(body) {
+                    Ok(value) if value.is_object() => value,
+                    Ok(_) => return bad("body must be a JSON object"),
+                    Err(err) => return bad(&err.to_string()),
+                };
+                // Clearing is explicit (tenant: null); a malformed field is
+                // refused instead of silently clearing the board scope.
+                let tenant = match payload.get("tenant") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(value)) if !value.is_empty() => Some(value.as_str()),
+                    _ => return bad("tenant must be a non-empty string, or null to clear it"),
+                };
+                match self.controller.boards.set_tenant(slug, tenant) {
                     Ok(board) => ok(json!(board)),
                     Err(err) => bad(&err),
                 }

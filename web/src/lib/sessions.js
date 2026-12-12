@@ -1,3 +1,15 @@
+// The reclaim endpoint refuses a threshold that is not a whole number from 1 to its bound, so the form
+// says the same thing before the request goes out. Returns the combined complaint, or '' when valid.
+export const RECLAIM_MAX_SECS = 86400;
+export const RECLAIM_MAX_LIMIT = 100;
+export function reclaimFormError(secs, limit) {
+  const check = (name, value, max) => {
+    const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+    return Number.isInteger(n) && n >= 1 && n <= max ? '' : `${name} must be a whole number from 1 to ${max}.`;
+  };
+  return check('Stale after (seconds)', secs, RECLAIM_MAX_SECS) + check('Failure limit', limit, RECLAIM_MAX_LIMIT);
+}
+
 // Sessions view helpers (M7.24): transcript search, the unknown state and reconciliation.
 
 // Internal reviewer sessions carry their purpose in the controller-issued ID,

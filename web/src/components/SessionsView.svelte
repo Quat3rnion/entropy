@@ -43,7 +43,7 @@
   import ToolGroup from './ToolGroup.svelte';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
-  import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText} from '../lib/sessions.js';
+  import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
   import StalledMark from './StalledMark.svelte';
 
   let top = $state('sessions'), scope = $state(ui.project ? 'project' : 'all');
@@ -91,9 +91,14 @@
   const myTraces = $derived((traces ?? []).filter(t => sel && (t.id === sel.id || t.events.some(e => e.session_id === sel.id))));
   const stats = $derived(usageStats(usage));
   const cardIds = $derived(new Set((ui.board?.cards ?? []).map(c => c.id)));
+  // The controller refuses a threshold that is not a whole number from 1 to its bound; the form says so
+  // before the request goes out instead of sending 0, a fraction or an overflowing value.
+  const reclaimErr = $derived(reclaimFormError(reclaimSecs, reclaimLimit));
   const cardTitle = id => ui.board?.cards.find(c => c.id === id)?.title ?? shortId(id);
   const shownRuns = $derived((runs ?? []).filter(r => runScope === 'all' || !ui.project || cardIds.has(r.card_id)));
-  const run = $derived((runs ?? []).find(r => r.id === runSel) ?? null);
+  // The selected run is resolved inside the shown list: after a project switch a run of another project
+  // stays selected in no list and can receive no heartbeat or terminal action.
+  const run = $derived(shownRuns.find(r => r.id === runSel) ?? null);
 
   async function loadList() {
     try { list = await api('/sessions' + (scope === 'project' && ui.project ? `?project=${enc(ui.project)}` : '')); listErr = ''; }
@@ -149,7 +154,7 @@
   }, 'Session created.');
   const heartbeat = () => submit(async () => { await post(`/runs/${enc(run.id)}/heartbeat`, {note: hbNote}); await loadRuns(); }, 'Heartbeat recorded.');
   const terminal = kind => submit(async () => { await post(`/runs/${enc(run.id)}/terminal`, {kind}); await loadRuns(); }, `Run marked ${kind}.`);
-  const reclaim = () => submit(async () => { reclaimed = await post('/runs/reclaim', {timeout_secs: Number(reclaimSecs), failure_limit: Number(reclaimLimit)}); await Promise.all([loadRuns(), loadList()]); }, 'Reclaim finished.');
+  const reclaim = () => { if (reclaimErr) return; return submit(async () => { reclaimed = await post('/runs/reclaim', {timeout_secs: Number(reclaimSecs), failure_limit: Number(reclaimLimit)}); await Promise.all([loadRuns(), loadList()]); }, 'Reclaim finished.'); };
   // The same sender name the Conversations view uses: the signed-in principal, or operator without auth.
   const sender = $derived(ui.auth?.principal?.name || 'operator');
   const broadcast = () => submit(async () => {
@@ -540,9 +545,10 @@
       <header><h2 id="rc-h">Reclaim stale runs</h2></header>
       <div class="body">
         <form class="inline-form" onsubmit={e => { e.preventDefault(); reclaim(); }}>
-          <label class="field"><span>Stale after (seconds)</span><input type="number" min="1" bind:value={reclaimSecs}></label>
-          <label class="field"><span>Failure limit</span><input type="number" min="1" bind:value={reclaimLimit}></label>
-          <ConfirmButton label="Reclaim" confirmLabel="Confirm reclaim" disabled={ui.busy} onconfirm={reclaim} /></form>
+          <label class="field"><span>Stale after (seconds)</span><input type="number" min="1" max={RECLAIM_MAX_SECS} bind:value={reclaimSecs}></label>
+          <label class="field"><span>Failure limit</span><input type="number" min="1" max={RECLAIM_MAX_LIMIT} bind:value={reclaimLimit}></label>
+          <ConfirmButton label="Reclaim" confirmLabel="Confirm reclaim" disabled={ui.busy || !!reclaimErr} onconfirm={reclaim} /></form>
+        {#if reclaimErr}<p class="note bad" role="alert" data-reclaim-error>{reclaimErr}</p>{/if}
         {#if reclaimed}<p class="note {reclaimed.blocked?.length ? 'warn' : 'ok'}" role="status" data-reclaimed>{reclaimText(reclaimed)}</p>{/if}
       </div>
     </section>

@@ -1,5 +1,36 @@
 use super::*;
 
+/// A JSON object field that must be a whole number from 1 to `max` when
+/// present. Absent fields stay `Ok(None)` so callers keep their defaults;
+/// anything else (including fractions and values that overflow i64) is an
+/// error message the caller turns into a 400.
+fn bounded_int_field(payload: &Value, key: &str, max: i64) -> Result<Option<i64>, String> {
+    match payload.get(key) {
+        None => Ok(None),
+        Some(Value::Number(n)) if n.is_i64() => {
+            let value = n.as_i64().unwrap_or(0);
+            if (1..=max).contains(&value) {
+                Ok(Some(value))
+            } else {
+                Err(format!(
+                    "{key} must be a whole number from 1 to {max}, got {value}"
+                ))
+            }
+        }
+        Some(_) => Err(format!("{key} must be a whole number from 1 to {max}")),
+    }
+}
+
+/// The JSON object body of a POST, or an error message for anything else.
+fn object_body(body: &str) -> Result<Value, String> {
+    let payload: Value = serde_json::from_str(body).map_err(|err| err.to_string())?;
+    if payload.is_object() {
+        Ok(payload)
+    } else {
+        Err("body must be a JSON object".to_owned())
+    }
+}
+
 impl Api {
     pub(super) fn handle_runs(
         &self,
@@ -32,11 +63,26 @@ impl Api {
             }
             PostRunsRunIdTerminal => {
                 let run_id = &parts[2];
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                let kind = match payload["kind"].as_str().unwrap_or("completed") {
-                    "review" => crate::lifecycle::TerminalKind::Review,
-                    "blocked" => crate::lifecycle::TerminalKind::Blocked,
-                    _ => crate::lifecycle::TerminalKind::Completed,
+                let payload = match object_body(body) {
+                    Ok(payload) => payload,
+                    Err(err) => return bad(&err),
+                };
+                let kind = match payload.get("kind") {
+                    Some(Value::String(k)) => match k.as_str() {
+                        "completed" => crate::lifecycle::TerminalKind::Completed,
+                        "review" => crate::lifecycle::TerminalKind::Review,
+                        "blocked" => crate::lifecycle::TerminalKind::Blocked,
+                        other => {
+                            return bad(&format!(
+                                "unknown terminal kind {other:?}: expected completed, review or blocked"
+                            ))
+                        }
+                    },
+                    _ => {
+                        return bad(
+                            "terminal handoff must name a kind: completed, review or blocked",
+                        )
+                    }
                 };
                 match self.controller.terminal(run_id, kind) {
                     Ok(()) => ok(json!({"run_id": run_id, "terminal": format!("{kind:?}")})),
@@ -44,9 +90,22 @@ impl Api {
                 }
             }
             PostRunsReclaim => {
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                let seconds = payload["timeout_secs"].as_i64().unwrap_or(60) as i64;
-                let limit = payload["failure_limit"].as_u64().unwrap_or(2) as u32;
+                let payload = match object_body(body) {
+                    Ok(payload) => payload,
+                    Err(err) => return bad(&err),
+                };
+                // A zero or negative threshold would reclaim live workers across
+                // every project, so the bounds are checked before any run moves.
+                let seconds = match bounded_int_field(&payload, "timeout_secs", 86_400) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => 60,
+                    Err(err) => return bad(&err),
+                };
+                let limit = match bounded_int_field(&payload, "failure_limit", 100) {
+                    Ok(Some(value)) => value as u32,
+                    Ok(None) => 2,
+                    Err(err) => return bad(&err),
+                };
                 match self
                     .controller
                     .reclaim_stale(chrono::Duration::seconds(seconds), limit)

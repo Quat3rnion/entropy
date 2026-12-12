@@ -106,11 +106,25 @@ fn reclaim_reports_both_retryable_and_blocked_cards() {
         .unwrap();
     controller.heartbeat(&first.id, "resumed").unwrap();
 
+    // The reclaim endpoint refuses non-positive thresholds, so age the
+    // heartbeats past a 1-second timeout instead of asking for zero.
+    let aged = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    for run_id in [first.id.as_str(), second.id.as_str()] {
+        controller
+            .lifecycle
+            .conn_for_test()
+            .execute(
+                "UPDATE worker_runs SET last_heartbeat = ?1 WHERE id = ?2",
+                rusqlite::params![aged, run_id],
+            )
+            .unwrap();
+    }
+
     let api = Api::new(controller);
     let (status, body) = api.handle(
         "POST",
         "/api/runs/reclaim",
-        r#"{"timeout_secs":0,"failure_limit":2}"#,
+        r#"{"timeout_secs":1,"failure_limit":2}"#,
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(

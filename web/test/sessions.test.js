@@ -1,6 +1,16 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {searchSafe, sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus} from '../src/lib/sessions.js';
+import {searchSafe, sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, reclaimFormError, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../src/lib/sessions.js';
+
+test('reclaim form validation mirrors the controller bounds before sending', () => {
+  assert.equal(reclaimFormError(60, 2), '');
+  assert.equal(reclaimFormError(1, 1), '');
+  assert.equal(reclaimFormError(RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT), '');
+  for (const bad of [0, -5, 1.5, RECLAIM_MAX_SECS + 1, 1e21, '', ' ', undefined, null, NaN, 'abc'])
+    assert.match(reclaimFormError(bad, 2), /Stale after/, String(bad));
+  for (const bad of [0, -1, 2.5, RECLAIM_MAX_LIMIT + 1, 4294967296, '', undefined, NaN])
+    assert.match(reclaimFormError(60, bad), /Failure limit/, String(bad));
+});
 
 test('m724 search path: raw-safe text and project go out unchanged, others are not sent', () => {
   assert.equal(sessionSearchPath('prj-1', ' deploy '), '/sessions/search?project=prj-1&q=deploy');
