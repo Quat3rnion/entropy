@@ -93,14 +93,14 @@ struct Profile {
 
 impl Profile {
     fn create() -> Result<Self, String> {
-        let name = format!("entropy-worker-{}", Uuid::new_v4());
+        let name = format!("entropy-{}", Uuid::new_v4().simple());
         let wide = wide(&name);
         let mut raw: PSID = std::ptr::null_mut();
         let status = unsafe {
             windows_sys::Win32::Security::Isolation::CreateAppContainerProfile(
                 wide.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
+                wide.as_ptr(),
+                wide.as_ptr(),
                 std::ptr::null(),
                 0,
                 &mut raw,
