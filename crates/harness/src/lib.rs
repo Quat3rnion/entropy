@@ -170,6 +170,7 @@ pub mod types;
 pub mod usage;
 mod user_model;
 pub mod verifier;
+pub mod wake;
 mod web_fetch;
 pub mod web_search;
 mod working_context;

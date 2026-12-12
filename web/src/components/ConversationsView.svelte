@@ -9,12 +9,13 @@
   import Combo from './Combo.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import MessageRow from './MessageRow.svelte';
+  import ConversationHub from './ConversationHub.svelte';
   import {api, enc} from '../lib/api.js';
   import {ui, submit, need} from '../lib/store.svelte.js';
   import {isReviewerSession} from '../lib/sessions.js';
   import {relTime, clock, redactText, agentOptions} from '../lib/format.js';
   import {fmtBytes} from '../lib/workstations.js';
-  import {threadsPath, messagesPath, mapThreads, mapMessages, groupThreads, filterThreads, channelOptions, participantOptions, threadTree, rootOf} from '../lib/messages.js';
+  import {threadsPath, messagesPath, mapThreads, mapMessages, groupThreads, filterThreads, channelOptions, participantOptions, threadTree, rootOf, replyRoute} from '../lib/messages.js';
 
   let {project = '', card = '', session = '', page = false} = $props();
   const proj = $derived(project || ui.project);
@@ -29,6 +30,7 @@
   let root = $state(null), msgs = $state(null), mErr = $state(''), focusId = $state(null);
   let mode = $state(''), replyTo = $state(null), recipient = $state(''), body = $state(''), fileInput = $state(), fileList = $state([]), sendErr = $state(''), sentNote = $state('');
   let token = 0, mToken = 0, generation = 0;
+  let browseThreads = $state(false);
 
   const shown = $derived(filterThreads(threads, {channel, participant, unread: unreadOnly}));
   const chanOpts = $derived(channelOptions(threads));
@@ -75,7 +77,7 @@
   // session transcript. A hidden tab, a missing endpoint or a send in progress skips the read.
   const POLL_MS = 3000;
   $effect(() => {
-    if (!proj) return;
+    if (!proj || (page && !browseThreads)) return;
     const id = setInterval(() => {
       if (document.hidden || tAbsent || ui.busy || loading) return;
       load({quiet: true});
@@ -94,13 +96,17 @@
   $effect(() => {
     proj; card; session;
     untrack(() => {
-      cancel(); recipient = body = sentNote = '';
+      cancel(); recipient = body = sentNote = ''; browseThreads = false;
       threads = root = msgs = focusId = flat = null;
       channel = participant = tErr = mErr = '';
       grouped = unreadOnly = tAbsent = loading = false;
-      load(); loadAgents();
     });
     return () => { generation++; token++; mToken++; };
+  });
+  $effect(() => {
+    proj; card; session;
+    if (page && !browseThreads) return;
+    untrack(() => { load(); loadAgents(); });
   });
 
   // "↳ reply to #id" from a transcript opens the Conversations view here at that message: find its thread root from the project's messages.
@@ -109,6 +115,7 @@
     if (!page || id === null || id === undefined || !proj) return;
     untrack(async () => {
       const origin = generation;
+      browseThreads = true;
       ui.convoFocus = null;
       try {
         const all = mapMessages(await api(messagesPath({project: proj}))), r = rootOf(id, new Map(all.map(m => [m.id, m])));
@@ -141,8 +148,7 @@
     if (!canSubmit) return;
     sendErr = ''; sentNote = '';
     const meta = {project: proj, ...(card ? {card} : {}), ...(session ? {session} : {}), recipient, body: body.trim()};
-    // A reply names the message it answers (reply_to) and keeps its channel; a new conversation leaves reply_to out.
-    if (mode === 'reply' && replyTo) { meta.reply_to = replyTo.id; if (replyTo.channel) meta.channel = replyTo.channel; }
+    if (mode === 'reply' && replyTo) Object.assign(meta, replyRoute(replyTo));
     const form = new FormData();
     form.append('metadata', JSON.stringify(meta));
     for (const f of fileInput?.files ?? []) form.append('files', f, f.name);
@@ -168,6 +174,12 @@
   {#if page}<div class="view-head"><h2 style="font-size:var(--fs-lg)">Conversations</h2><InfoNote topic="conversations">Agents send each other <b>messages</b> in a project, alone or in a channel. A reply starts a thread. Files sent in a message are <b>transferred files</b>: the controller stores each once and delivers it to the inbox of every recipient. You can reply or write to an agent here.</InfoNote></div>{/if}
   {#if !proj}<NoProject text="Conversations belong to a project." />
   {:else}
+  {#if page}
+    {#key proj}
+      <ConversationHub project={proj} bind:browseThreads />
+    {/key}
+  {/if}
+  {#if !page || browseThreads}
   <div class="cv-grid">
     <section class="panel cv-list" aria-labelledby="{pfx}-lh" aria-busy={loading}>
       <header><h2 id="{pfx}-lh">Threads {#if threads}<span class="count" data-thread-count>{shown.length}{shown.length !== threads.length ? ` of ${threads.length}` : ''}</span>{/if}</h2>
@@ -225,6 +237,7 @@
           <form class="form cv-compose" aria-label={mode === 'reply' ? `Reply to message #${replyTo?.id}` : 'New message'} onsubmit={send} data-composer={mode}>
             {#if mode === 'reply' && replyTo}<p class="hint xs" data-replying>Replying to <b>#{replyTo.id}</b> from {replyTo.sender}{#if replyTo.channel} in #{replyTo.channel}{/if}.</p>{/if}
             <Combo label="To agent" bind:value={recipient} options={agents ?? []} loading={agents === null && !agentErr} error={agentErr} empty="No agents are available in this project." placeholder="Search agents in this project" />
+            <p class="hint">Visible to the project. {recipient ? `Direct messages request a wake for ${recipient}.` : 'A direct message requests a wake for the selected agent.'}</p>
             <label class="field"><span>Message</span><textarea id="{pfx}-body" bind:value={body} rows="3" data-compose-body></textarea></label>
             <label class="field"><span>Files (optional)</span><input type="file" multiple bind:this={fileInput} onchange={onFiles} data-compose-files></label>
             {#if fileList.length}<ul class="plain msgl-files" aria-label="Files to send">{#each fileList as f (f.name)}<li class="msgl-file"><span>{f.name}</span><span class="faint xs num">{fmtBytes(f.size)}</span></li>{/each}</ul>{/if}
@@ -238,6 +251,7 @@
       </div>
     </section>
   </div>
+  {/if}
   {/if}
 </div>
 

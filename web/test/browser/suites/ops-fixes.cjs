@@ -74,6 +74,7 @@ module.exports = suite('ops-fixes', [
     assert.ok((await t.page.locator('section[aria-labelledby=bc-h]').innerText()).includes(`Project scope: ${name}.`));
   }},
   {name: 'ops conversations: copy has its spaces (OP-12) and the thread list refreshes without Refresh (OP-14)', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await fake(t.page).route(['GET /api/messages/hub'], r => json(r, {error: 'not found'}, 404));
     let threads = [];
     await fake(t.page).route(['GET /api/messages', 'GET /api/messages/threads'], r => json(r, new URL(r.request().url()).pathname.endsWith('/threads') ? threads : []), {url: /\/api\/messages(\/threads)?(\?.*)?$/});
     await fake(t.page).route(['GET /api/agents'], r => json(r, {agents: [{name: 'reader', model: 'm', tool_allow: [], scope: 'global'}], global: {name: 'orchestrator', model: 'm', tool_allow: []}}), {url: /\/api\/agents\?project=/});

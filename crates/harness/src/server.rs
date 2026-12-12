@@ -1687,6 +1687,10 @@ impl Api {
             if let Err(err) = controller.auto_sweep() {
                 eprintln!("auto sweep failed: {err}");
             }
+            // Durable DM and channel-mention wakes become coordination turns.
+            if let Err(err) = controller.sweep_wakes() {
+                eprintln!("message wake sweep failed: {err}");
+            }
             // Keep 30 days of operational history; usage remains available
             // to the stats API until the operator explicitly prunes it.
             let _ = controller.prune_operational_history(30);

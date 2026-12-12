@@ -315,6 +315,7 @@ fn chat_prompt_contains_the_entropy_guide() {
     for tool in [
         "board_inspect",
         "agents_list",
+        "agent_message",
         "settings_show",
         "usage_show",
     ] {

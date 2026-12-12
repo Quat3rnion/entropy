@@ -20,10 +20,18 @@ struct Draft {
     card: Option<String>,
     session: Option<String>,
     channel: Option<String>,
+    /// Typed room identity as listed by the hub; the display name stays in
+    /// `channel`. Absent on legacy requests.
+    #[serde(default)]
+    room_key: Option<String>,
     reply_to: Option<i64>,
     recipient: Option<String>,
     #[serde(default)]
     recipients: Vec<String>,
+    /// Structured mentions for a channel post without recipients. Each name
+    /// is validated against the project's agents before it is recorded.
+    #[serde(default)]
+    mentions: Vec<String>,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -43,7 +51,9 @@ impl Draft {
             project: &self.project,
             card: self.card.as_deref(),
             session: self.session.as_deref(),
-            channel: self.channel.as_deref().or(self.card.as_deref()),
+            // Only an explicit channel names one; a work link must not turn a
+            // direct message into a channel message.
+            channel: self.channel.as_deref(),
         }
     }
 }
@@ -82,7 +92,12 @@ impl Api {
         Ok(settings.transfers)
     }
 
-    pub(super) fn list_messages(&self, path: &str, threads: bool) -> (u16, String) {
+    pub(super) fn list_messages(
+        &self,
+        path: &str,
+        threads: bool,
+        token: Option<&str>,
+    ) -> (u16, String) {
         let Some(project) = query_param_text(path, "project").filter(|s| !s.is_empty()) else {
             return bad("project is required");
         };
@@ -90,6 +105,23 @@ impl Api {
         let card = filter("card");
         let session = filter("session");
         let channel = filter("channel");
+        // `agent=` selects one agent's direct-message timeline in this
+        // project: their messages only, never channel posts or other traffic.
+        let agent = filter("agent");
+        let participant = agent.clone().or_else(|| filter("participant"));
+        // The authenticated principal marks reaction ownership, with the same
+        // no-login operator identity the hub and react endpoint use. A missing
+        // or invalid token simply means no viewer, so `mine` stays false.
+        let viewer = match token {
+            None => Some("operator".to_string()),
+            Some(token) => self
+                .controller
+                .auth
+                .session(token)
+                .ok()
+                .flatten()
+                .map(|principal| principal.name),
+        };
         let scope = Address {
             project: &project,
             card: card.as_deref(),
@@ -115,12 +147,20 @@ impl Api {
                         .ok_or("thread must be a positive message ID")
                 })
                 .transpose()?;
+            // room_key= selects one exact room by typed identity; the
+            // explicit empty value is the built-in project channel. A
+            // missing parameter leaves the filter unset and legacy
+            // channel= requests keep the display-name contract.
+            let room_key = query_param_text(path, "room_key");
             Ok::<_, String>(json!(messages.list(
                 scope,
                 MessageFilter {
                     thread,
-                    participant: filter("participant").as_deref(),
+                    participant: participant.as_deref(),
                     unread_for: filter("unread_for").as_deref(),
+                    viewer: viewer.as_deref(),
+                    dms_only: agent.is_some(),
+                    room_key,
                 }
             )?))
         })();
@@ -191,15 +231,152 @@ impl Api {
         let sender = session
             .as_ref()
             .map_or("operator", |session| session.name.as_str());
+        // A channel post carries no recipients; its audience is the channel.
+        // Without mentions it wakes nobody. It posts on behalf of the
+        // authenticated sender and keeps its files, thread link and scopes.
+        if names.is_empty() {
+            if draft.channel.is_none() {
+                return Err("a recipient and a message or file are required".into());
+            }
+            return self.operator_channel_post(draft, sender, upload);
+        }
+        // A reply is bound to its parent's room: a destination it carries
+        // must be that room, a card room must name a card this project
+        // owns, and a DM-rooted reply carries no room.
+        let mut address = draft.address();
+        let destination;
+        if let Some(reply) = draft.reply_to {
+            use crate::messaging::Channel;
+            destination = self.channel_destination(draft)?;
+            let key = destination.as_ref().map(Channel::key).transpose()?;
+            self.controller
+                .messaging
+                .validate_reply_room(&draft.project, reply, key.as_deref())?;
+            address.channel = match &destination {
+                Some(Channel::Feature(card)) => {
+                    address.card = Some(card);
+                    Some(card)
+                }
+                Some(Channel::Named(name)) => Some(name),
+                Some(Channel::Project) => Some("project"),
+                None => None,
+            };
+        }
         let names: Vec<_> = names.iter().map(String::as_str).collect();
         self.controller.messaging.send(
-            draft.address(),
+            address,
             sender,
+            crate::messaging::SenderKind::Operator,
             &names,
             &draft.body,
             upload,
             draft.reply_to,
         )
+    }
+
+    /// Post an operator message to a channel. Membership is required, never
+    /// granted silently: the sender and every mention must already be members.
+    /// Mentions are additionally validated against the project's agents.
+    fn operator_channel_post(
+        &self,
+        draft: &Draft,
+        sender: &str,
+        upload: &crate::messaging::Upload<'_>,
+    ) -> Result<i64, String> {
+        let channel = match self.channel_destination(draft)? {
+            Some(channel) => channel,
+            None => return Err("a channel post needs a channel".into()),
+        };
+        let messaging = &self.controller.messaging;
+        let orchestrator = self.controller.agents.global()?;
+        let mut mentions: Vec<String> = Vec::new();
+        for mention in &draft.mentions {
+            if self
+                .controller
+                .agents
+                .resolve(mention, &draft.project)?
+                .is_none()
+                && mention != "operator"
+                && mention.as_str() != orchestrator.name.as_str()
+                && !messaging.has_worker(&draft.project, mention)?
+            {
+                return Err("mention must be an agent in this project".into());
+            }
+            if !mentions.iter().any(|seen| seen == mention) {
+                mentions.push(mention.clone());
+            }
+        }
+        let mentions: Vec<&str> = mentions.iter().map(String::as_str).collect();
+        let worker = messaging
+            .worker(&draft.project, sender)?
+            .scoped(draft.card.as_deref(), draft.session.as_deref());
+        worker.post_with_attachments(
+            &channel,
+            &draft.body,
+            &mentions,
+            upload,
+            draft.reply_to,
+            crate::messaging::SenderKind::Operator,
+        )
+    }
+
+    /// The room a request writes to: the typed room_key when present (its
+    /// display name must equal the channel field), else the legacy display
+    /// name. A reserved-prefixed legacy name is ambiguous and refused; a
+    /// feature room must name a card this project owns, checked before any
+    /// membership, send or spend, and a conflicting explicit work link is
+    /// refused instead of silently dropped.
+    fn channel_destination(
+        &self,
+        draft: &Draft,
+    ) -> Result<Option<crate::messaging::Channel>, String> {
+        use crate::messaging::Channel;
+        let channel = match (
+            &draft.room_key,
+            draft.channel.as_deref().filter(|c| !c.is_empty()),
+        ) {
+            // The composer sends the display name and the typed key as
+            // separate fields; both must describe the same room.
+            (Some(key), Some(name)) => {
+                let (display, _) = crate::messaging::room_key_parts(key)?;
+                if display != name {
+                    return Err("room_key does not match the channel name".into());
+                }
+                room_channel(key)?
+            }
+            (Some(key), None) => room_channel(key)?,
+            (None, Some("project")) => Channel::Project,
+            // A display name carrying a reserved prefix is ambiguous: the
+            // typed key must travel in room_key instead.
+            (None, Some(channel))
+                if channel.starts_with("card:") || channel.starts_with("named:") =>
+            {
+                return Err("a reserved-prefixed channel needs a typed room_key".into());
+            }
+            // Legacy display names stay named channels.
+            (None, Some(name)) => Channel::Named(name.to_string()),
+            (None, None) => return Ok(None),
+        };
+        if let Channel::Feature(card) = &channel {
+            self.check_feature_card(&draft.project, card)?;
+            if let Some(link) = draft.card.as_deref() {
+                if link != card {
+                    return Err("card work link does not match the feature room".into());
+                }
+            }
+        }
+        Ok(Some(channel))
+    }
+
+    /// A feature room is only as valid as the card it names: the card must
+    /// exist and belong to this project.
+    pub(super) fn check_feature_card(&self, project: &str, card: &str) -> Result<(), String> {
+        match self.controller.board.card(card) {
+            Ok(found) if found.project_id == project => Ok(()),
+            Ok(_) => Err("feature card is not in this project".into()),
+            Err(crate::board::BoardError::NotFound(_)) => Err("feature card does not exist".into()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     pub(super) fn respond_to_message(&self, mut request: tiny_http::Request, token: Option<&str>) {
@@ -341,6 +518,20 @@ impl Api {
             }
         }
     }
+}
+
+/// The channel a typed room key names: the empty key and "project" are the
+/// built-in project channel, card and named keys route to that exact room.
+fn room_channel(key: &str) -> Result<crate::messaging::Channel, String> {
+    use crate::messaging::Channel;
+    let (_, key) = crate::messaging::room_key_parts(key)?;
+    if key.is_empty() {
+        return Ok(Channel::Project);
+    }
+    if let Some(rest) = key.strip_prefix("card:") {
+        return Ok(Channel::Feature(rest.to_string()));
+    }
+    Ok(Channel::Named(key["named:".len()..].to_string()))
 }
 
 fn message_response(result: Result<i64, String>) -> (u16, String) {

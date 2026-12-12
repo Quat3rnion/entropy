@@ -42,6 +42,20 @@ fn context(repo: &DisposableRepo) -> ToolContext<'_> {
     }
 }
 
+/// A context whose run has the messaging service wired: the coordination
+/// guidance must appear for it, and only for it.
+fn messaging_context(repo: &DisposableRepo) -> ToolContext<'_> {
+    ToolContext {
+        services: ToolServices {
+            messaging: Some(Arc::new(
+                harness::messaging::Messaging::open_in_memory().unwrap(),
+            )),
+            ..Default::default()
+        },
+        ..context(repo)
+    }
+}
+
 /// A scripted worker: one read of a nested file (whose directory has its own
 /// AGENTS.md, so the run loads new guidance mid-run), then an answer. Every
 /// request is recorded.
@@ -148,6 +162,94 @@ fn guidance_loaded_mid_run_never_rewrites_the_system_prompt() {
         requests[1].iter().filter(|message| nested(message)).count(),
         1,
         "the nested guidance reaches the model exactly once"
+    );
+}
+
+/// The run-start system prompt makes `agent_message` the primary agent
+/// coordination path whenever the run has the messaging service. The guidance
+/// is part of the immutable prompt: it is built once and never rewritten.
+#[test]
+fn coordination_guidance_is_immutable_run_start_text() {
+    let repo = DisposableRepo::new("stable-prompt-coordination");
+    repo.write("AGENTS.md", "root guidance marker");
+    repo.write("dev/data.txt", "payload");
+    let state = DisposableRepo::new("stable-prompt-coordination-state");
+    let root = repo.root.canonicalize().unwrap();
+    let mut instructions = Instructions::new(Some(&root), None);
+    instructions.load_initial(&state.root, &[]);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Recorder {
+        turn: AtomicUsize::new(0),
+        requests: requests.clone(),
+    };
+    let ctx = messaging_context(&repo);
+    let steps = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(recorder)]),
+        ToolRegistry::builtins(),
+    )
+    .run_with_guidance(
+        "read the data file",
+        ProjectPolicy::scripted(),
+        &ctx,
+        RunOptions::default(),
+        Some(&mut instructions),
+    )
+    .expect("the run finishes");
+    assert_eq!(steps.len(), 1, "one tool step");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "one request per turn");
+    let first = system_text(&requests[0]);
+    assert!(
+        first.contains("primary path for agent coordination"),
+        "the run-start prompt names the coordination path: {first}"
+    );
+    assert!(
+        first.contains("board_comment"),
+        "the guidance keeps decisions on the board: {first}"
+    );
+    for request in requests.iter() {
+        assert_eq!(
+            system_text(request),
+            first,
+            "the system prompt changed between requests"
+        );
+    }
+}
+
+/// A run without the messaging service gets no coordination guidance: an
+/// unavailable tool is never promised in the prompt.
+#[test]
+fn coordination_guidance_is_absent_without_the_messaging_service() {
+    let repo = DisposableRepo::new("stable-prompt-no-coordination");
+    repo.write("AGENTS.md", "root guidance marker");
+    repo.write("dev/data.txt", "payload");
+    let state = DisposableRepo::new("stable-prompt-no-coordination-state");
+    let root = repo.root.canonicalize().unwrap();
+    let mut instructions = Instructions::new(Some(&root), None);
+    instructions.load_initial(&state.root, &[]);
+    let recorder = Recorder {
+        turn: AtomicUsize::new(0),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let requests = recorder.requests.clone();
+    let ctx = context(&repo);
+    AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(recorder)]),
+        ToolRegistry::builtins(),
+    )
+    .run_with_guidance(
+        "read the data file",
+        ProjectPolicy::scripted(),
+        &ctx,
+        RunOptions::default(),
+        Some(&mut instructions),
+    )
+    .expect("the run finishes");
+    let requests = requests.lock().unwrap();
+    let first = system_text(&requests[0]);
+    assert!(
+        !first.contains("primary path for agent coordination"),
+        "a run without messaging must not be told to coordinate: {first}"
     );
 }
 

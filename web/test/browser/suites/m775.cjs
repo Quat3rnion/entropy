@@ -40,6 +40,7 @@ const ROW = (m, o = {}) => ({id: m.id, project: 'P', sender: m.sender, recipient
 
 // Stateful messaging mock: threads, rows per thread, agents, and the POST bodies.
 function fakeMessages(t, {threads = [], rows = [], byThread = {}, agents = ['reader', 'tester'], threadsStatus = 200, postStatus = 200} = {}) {
+  fake(t.page).route(['GET /api/messages/hub'], r => json(r, {error: 'not found'}, 404));
   const st = {gets: [], posts: []};
   fake(t.page).route(['GET /api/messages', 'POST /api/messages', 'GET /api/messages/threads'], async r => {
     const u = new URL(r.request().url());
@@ -68,6 +69,160 @@ const T40 = [
 ];
 
 module.exports = suite('m775', [
+  {name: 'project hub: same-name card and named rooms stay separate, including the empty project key', needs: ['project'], viewports: ['desktop', 'mobile'], fn: async t => {
+    const page = t.page, project = t.data.projectId, mocks = fake(page);
+    const channels = [
+      {room_key: 'card:release', name: 'release', unread: 2, members: ['operator', 'reader']},
+      {room_key: 'named:release', name: 'release', unread: 1, members: ['operator']},
+      {room_key: '', name: 'project', unread: 0, members: ['operator']}
+    ];
+    await mocks.json('GET /api/messages/hub', {me: 'operator', channels, agents: []});
+    const posts = [], changes = [], gets = [];
+    await mocks.route(['POST /api/messages/channels'], r => {
+      changes.push(r.request().postDataJSON());
+      return json(r, {ok: true});
+    });
+    await mocks.route(['GET /api/messages', 'POST /api/messages'], r => {
+      if (r.request().method() === 'POST') {
+        posts.push(JSON.parse(r.request().postDataBuffer().toString().match(/name="metadata"\r\n\r\n([^\r\n]*)/)[1]));
+        return json(r, {id: 43}, 201);
+      }
+      const q = new URL(r.request().url()).searchParams;
+      gets.push([q.get('channel'), q.get('room_key')]);
+      return json(r, channels.map(({room_key, name}, i) => ({...T40[0], project, id: 50 + i, channel: name, room_key, body: `Delivery ${i}`})));
+    });
+    await t.open({view: 'conversations'});
+    const cv = page.locator('[data-conversations=cv]'), body = cv.getByLabel('Message', {exact: true});
+    const directory = cv.getByRole('button', {name: 'Choose conversation'});
+    const open = async () => { if (t.vpName === 'mobile') await directory.click(); };
+    const check = async i => {
+      await cv.getByText(`Delivery ${i}`).waitFor({timeout: 2500});
+      assert.equal(await cv.getByText(/^Delivery /).count(), 1);
+      assert.deepEqual(gets.at(-1), [channels[i].name, channels[i].room_key]);
+      assert.equal(await body.inputValue(), '');
+    };
+    await check(0);
+    await body.fill('Card draft');
+    await cv.locator('input[type=file]').setInputFiles({name: 'card.txt', mimeType: 'text/plain', buffer: Buffer.from('card')});
+    await cv.locator('[data-msg-reply]').click();
+    await open();
+    await cv.getByRole('button', {name: /#release.*card.*2 unread/i, pressed: true}).waitFor({timeout: 2000});
+    await noOverflow(t); await t.shot(`hub-collision-${t.vpName}.png`);
+    await cv.getByRole('button', {name: /#release.*named.*1 unread/i, pressed: false}).press('Enter');
+    await check(1);
+    assert.equal(await cv.getByText(/card\.txt ·/).count(), 0);
+    assert.equal(await cv.getByRole('button', {name: 'Cancel reply'}).count(), 0);
+    for (const i of [1, 0, 2]) {
+      if (i !== 1) {
+        await open();
+        await cv.getByRole('button', {name: i === 2 ? '#project' : /#release.*card/i}).press('Enter');
+        await check(i);
+      }
+      const {room_key, name} = channels[i];
+      await body.fill('Room post');
+      await cv.getByRole('button', {name: 'Send message'}).click();
+      await cv.getByText(/Message #43 sent/).waitFor();
+      assert.deepEqual(posts.at(-1), {project, channel: name, room_key, mentions: [], body: 'Room post'});
+      await Promise.all([
+        page.waitForResponse(r => r.url().endsWith('/api/messages/channels')),
+        cv.getByRole('button', {name: 'Leave', exact: true}).click()
+      ]);
+      assert.deepEqual(changes.at(-1), {project, name, room_key, action: 'leave'});
+    }
+  }},
+  {name: 'project hub: navigate a channel and project-visible DM by keyboard', needs: ['project'], viewports: ['desktop', 'mobile'], fn: async t => {
+    const page = t.page, project = t.data.projectId;
+    const hub = {me: 'operator', channels: [{name: 'release', members: ['operator', 'reader'], unread: 2}],
+      agents: [{name: 'reader', presence: 'busy', unread: 1}, {name: 'tester', presence: 'idle', unread: 0}]};
+    await fake(page).json('GET /api/messages/hub', hub);
+    const posts = [], changes = [];
+    await fake(page).route(['POST /api/messages/channels', 'POST /api/messages/reactions'], r => {
+      const change = r.request().postDataJSON();
+      changes.push(change);
+      if (change.action === 'add') hub.channels[0].members.push(change.agent);
+      return json(r, {ok: true});
+    });
+    await fake(page).route(['GET /api/messages', 'POST /api/messages'], r => {
+      if (r.request().method() === 'POST') {
+        const data = r.request().postDataBuffer().toString();
+        posts.push({meta: JSON.parse(data.match(/name="metadata"\r\n\r\n([^\r\n]*)/)[1]), data});
+        return json(r, {id: 43}, 201);
+      }
+      const q = new URL(r.request().url()).searchParams;
+      return json(r, q.get('channel') === 'release' ? [{...T40[0], project, channel: 'release', body: 'The release checks are ready.', recipients: ['reader', 'tester'],
+        reactions: [{emoji: '👍', count: 1, mine: false}], card: t.data.cards[0].id}] : []);
+    });
+    await t.open({view: 'conversations'});
+    const cv = page.locator('[data-conversations=cv]');
+    const directory = cv.getByRole('button', {name: 'Choose conversation'});
+    if (t.vpName === 'mobile') await directory.click({timeout: 2000});
+    await cv.getByRole('button', {name: /#release.*2 unread/}).waitFor({timeout: 3000});
+    if (t.vpName === 'mobile') await directory.click();
+    await cv.getByText('The release checks are ready.').waitFor();
+    await noOverflow(t); await t.shot(`hub-channel-${t.vpName}.png`);
+    await cv.getByRole('button', {name: 'React with 👍'}).click({timeout: 2000});
+    await cv.locator('[data-msg-reply]').click();
+    const body = cv.getByLabel('Message', {exact: true});
+    await body.fill('Review @rea'); await body.press('ArrowDown'); await body.press('Enter');
+    await cv.getByText('Wakes reader.', {exact: true}).waitFor();
+    await cv.locator('input[type=file]').setInputFiles({name: 'log.txt', mimeType: 'text/plain', buffer: Buffer.from('ok')});
+    await cv.getByRole('button', {name: 'Send reply'}).click();
+    await cv.getByText(/Message #43 sent/).waitFor();
+    assert.deepEqual(posts[0].meta, {project, channel: 'release', mentions: ['reader'], reply_to: 40, body: 'Review @reader'});
+    assert.match(posts[0].data, /filename="log.txt"/);
+    assert.deepEqual(changes[0], {project, id: 40, emoji: '👍'});
+    await cv.getByRole('button', {name: '2 members'}).click();
+    await H.pick(t, 'Add agent', /^tester/);
+    await cv.getByRole('button', {name: 'Add to channel'}).click();
+    await cv.getByRole('button', {name: 'Remove tester'}).waitFor({timeout: 2500});
+    assert.deepEqual(changes[1], {project, name: 'release', action: 'add', agent: 'tester'});
+    if (t.vpName === 'mobile') await directory.click();
+    await cv.getByRole('button', {name: 'New channel'}).click();
+    await cv.getByLabel('Channel name').fill('ops'); await cv.getByRole('button', {name: 'Create channel'}).click();
+    await cv.getByLabel('Channel name').waitFor({state: 'hidden'});
+    assert.deepEqual(changes[2], {project, name: 'ops', action: 'create'});
+    const dm = cv.getByRole('button', {name: /reader.*busy.*1 unread/});
+    await dm.focus(); await page.keyboard.press('Enter');
+    await cv.getByText(/Visible to the project.*Wakes reader/).waitFor();
+    await cv.getByText('No messages yet').waitFor();
+    await noOverflow(t); await t.shot(`hub-direct-${t.vpName}.png`);
+    await body.fill('Review this'); await cv.getByRole('button', {name: 'Send message'}).click();
+    await cv.getByText(/Message #43 sent/).waitFor();
+    assert.deepEqual(posts[1].meta, {project, recipient: 'reader', body: 'Review this'});
+  }},
+  {name: 'project hub: a viewer can read but cannot post, join or react', needs: ['project'], fn: async t => {
+    const mocks = fake(t.page);
+    await mocks.json('GET /api/auth/state', {required: true, env_forced: false, has_users: true, principal: {id: 'v', name: 'vera', role: 'viewer'},
+      route_hints: [{method: 'GET', path: '/api/messages/hub', allowed: true, required: 'viewer'}]});
+    await mocks.json('GET /api/messages/hub', {me: 'vera', channels: [{name: 'release', members: ['reader'], unread: 0}], agents: []});
+    await mocks.json('GET /api/messages', [T40[0]]);
+    await t.open({view: 'conversations'});
+    const cv = t.page.locator('[data-conversations=cv]');
+    await cv.locator('[data-msg-id="40"]').waitFor({timeout: 2500});
+    assert.ok(await cv.getByRole('button', {name: 'Join channel'}).isDisabled());
+    assert.equal(await cv.locator('textarea,[data-msg-reply],button[aria-label^="React with"]').count(), 0);
+  }},
+  {name: 'project hub: invalid channel data falls back to threads', needs: ['project'], fn: async t => {
+    const mocks = fake(t.page);
+    await mocks.json('GET /api/messages/hub', {me: 'operator', channels: [{name: 'release'}], agents: []});
+    await mocks.json('GET /api/messages/threads', THREADS);
+    await t.open({view: 'conversations'});
+    await t.page.getByText(/channel list is unavailable/).waitFor({timeout: 2000});
+    await t.page.locator('[data-thread="40"]').waitFor();
+  }},
+  {name: 'project hub: long timeline opens at the latest delivery and explains unavailable work', needs: ['project'], fn: async t => {
+    const mocks = fake(t.page);
+    await mocks.json('GET /api/messages/hub', {me: 'operator', channels: [], agents: [{name: 'reader', presence: 'busy', unread: 0}]});
+    await mocks.json('GET /api/messages', Array.from({length: 15}, (_, i) => ({...T40[0], id: i + 1,
+      recipients: ['reader'], body: `Status ${i}`, ...(i === 14 ? {session: 'missing', delivery: 'queued'} : {})})));
+    await t.open({view: 'conversations'});
+    const log = t.page.getByRole('list', {name: 'Conversation timeline'});
+    await log.locator('[data-msg-id="15"]').waitFor();
+    assert.ok(await log.evaluate(el => el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop < 2));
+    assert.match(await log.innerText(), /Session unavailable/);
+    assert.match(await log.innerText(), /Delivery: queued/);
+    assert.doesNotMatch(await log.locator('[data-msg-id="15"]').innerText(), /delivered/);
+  }},
   {name: 'scope guard: composer survives a poll but not a project switch', needs: ['multiproject'], fn: async t => {
     const st = fakeMessages(t), page = t.page, next = t.data.projects.find(p => p.id !== t.data.projectId).id;
     await t.open({view: 'conversations'});
@@ -90,6 +245,37 @@ module.exports = suite('m775', [
     await text.fill('New draft');
     assert.ok(await form.locator('[data-compose-send]').isDisabled());
     assert.equal(st.posts.length, 0);
+  }},
+  {name: 'project hub (real controller): an orchestrator DM draft and attachment survive polling and do not leak across a project switch', needs: ['project', 'multiproject', 'agents'], fn: async t => {
+    // No fakeMessages here: the real scratch controller answers GET /api/messages/hub for both projects.
+    const page = t.page, next = t.data.projects.find(p => p.id !== t.data.projectId).id;
+    const hubGets = [];
+    page.on('request', r => { if (r.url().includes('/api/messages/hub')) hubGets.push(r.url()); });
+    await t.open({view: 'conversations'});
+    const cv = page.locator('[data-conversations=cv]');
+    const orchestrator = cv.getByRole('button', {name: /@orchestrator/});
+    await orchestrator.waitFor({timeout: 5000}); // the hub listed the orchestrator as a DM target in the first project
+    await orchestrator.click();
+    const body = cv.getByLabel('Message', {exact: true});
+    await body.fill('Draft kept through the poll');
+    await cv.locator('input[type=file]').setInputFiles({name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft')});
+    await cv.getByText(/draft\.txt ·/).waitFor();
+    // The hub polls every 3s; a poll re-reads the hub and the timeline and must leave the draft and the file list alone.
+    const before = hubGets.length;
+    await page.waitForRequest(r => r.url().includes('/api/messages/hub'), {timeout: 10000});
+    assert.ok(hubGets.length > before, 'the hub poll never fired');
+    await page.waitForTimeout(300); // let the poll response land before checking the draft
+    assert.equal(await body.inputValue(), 'Draft kept through the poll');
+    assert.ok(await cv.getByText(/draft\.txt ·/).isVisible());
+    await t.shot('hub-real-draft-desktop.png');
+    // Switch to the second project: the orchestrator is listed there too, and the fresh composer holds neither draft nor file.
+    await t.rail().locator(`[data-project="${next}"]`).click();
+    await cv.getByRole('button', {name: /@orchestrator/}).waitFor({timeout: 5000});
+    const body2 = cv.getByLabel('Message', {exact: true});
+    await body2.waitFor({timeout: 5000});
+    assert.equal(await body2.inputValue(), '');
+    assert.equal(await cv.getByText(/draft\.txt/).count(), 0);
+    await t.shot('hub-real-switched-desktop.png');
   }},
   {name: 'm775 paired tool output escapes the message and file labels without changing destinations or Conversations', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
     const filename = '記録\u202e.md', href = 'https://example.invalid/a\u200bb';
@@ -235,6 +421,30 @@ module.exports = suite('m775', [
     // Open card selects the child in the inspector.
     await t.inspect('Execution'); await b.locator('[data-cc-open]').click();
     await t.page.waitForFunction(() => document.querySelector('#insp-title')?.textContent === 'Child: run the tests');
+  }},
+  {name: 'm775 thread replies preserve typed rooms and ignore work scope on direct messages', needs: ['project'], fn: async t => {
+    const project = t.data.projectId, card = t.data.cards[0].id;
+    const cases = [
+      [{channel: card, card, room_key: `card:${card}`}, {channel: card, room_key: `card:${card}`}],
+      [{channel: card, card, room_key: null}, {}],
+      [{channel: 'project', room_key: ''}, {channel: 'project', room_key: ''}],
+      [{channel: 'release'}, {channel: 'release'}]
+    ];
+    const rows = cases.map(([route], i) => ({...T40[2], project, id: 50 + i, reply_to: null, ...route}));
+    const st = fakeMessages(t, {threads: rows.map(r => ({...THREADS[1], root_id: r.id, channel: r.channel})),
+      byThread: Object.fromEntries(rows.map(r => [r.id, [r]]))});
+    await t.open({view: 'conversations'});
+    const cv = t.page.locator('[data-conversations=cv]');
+    for (const [i, [, route]] of cases.entries()) {
+      const id = rows[i].id;
+      await cv.locator(`[data-thread="${id}"]`).press('Enter');
+      await cv.locator(`[data-msg-id="${id}"] [data-msg-reply]`).click();
+      await cv.locator('[data-compose-body]').fill('Follow up');
+      await cv.locator('[data-compose-send]').click();
+      await cv.locator('[data-sent-note]').waitFor();
+      const meta = JSON.parse(st.posts[i].body.match(/name="metadata"\r\n\r\n([^\r\n]*)/)[1]);
+      assert.deepEqual(meta, {project, recipient: 'reader', body: 'Follow up', reply_to: id, ...route});
+    }
   }},
   {name: 'm775 conversations view: thread list, filters (channel, participant, unread), a nested thread with files and read state, operator reply as multipart with reply_to', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeMessages(t, {threads: THREADS, byThread: {40: T40}});

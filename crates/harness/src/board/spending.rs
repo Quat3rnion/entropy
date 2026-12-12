@@ -199,6 +199,19 @@ impl Board {
             .map_err(board_io)
     }
 
+    /// Non-consuming peek: whether a one-request grant is stored for a card.
+    /// Preflight admission checks this without consuming; the request
+    /// admission consumes with `take_spending_grant`.
+    pub(crate) fn spending_grant(&self, id: &str) -> Result<bool, BoardError> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM spending_grants WHERE card_id=?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(board_io)
+    }
+
     pub(crate) fn spending_warning(
         &self,
         project: &str,
