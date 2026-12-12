@@ -28,7 +28,7 @@
   let agents = $state(null), agentErr = $state('');
   let root = $state(null), msgs = $state(null), mErr = $state(''), focusId = $state(null);
   let mode = $state(''), replyTo = $state(null), recipient = $state(''), body = $state(''), fileInput = $state(), fileList = $state([]), sendErr = $state(''), sentNote = $state('');
-  let token = 0, mToken = 0;
+  let token = 0, mToken = 0, generation = 0;
 
   const shown = $derived(filterThreads(threads, {channel, participant, unread: unreadOnly}));
   const chanOpts = $derived(channelOptions(threads));
@@ -46,14 +46,15 @@
     const p = proj; if (!p) return;
     const t = ++token; if (!quiet) loading = true;
     try {
-      let list;
-      try { list = mapThreads(await api(threadsPath(scopeQ))); grouped = false; flat = null; }
+      let list, rows = null;
+      try { list = mapThreads(await api(threadsPath(scopeQ))); }
       catch (e) {
-        if (e.status !== 404) throw e;
+        if (t !== token || e.status !== 404) throw e;
         // An older controller without the thread endpoint: group the flat message list here.
-        flat = mapMessages(await api(messagesPath(scopeQ))); list = groupThreads(flat, me); grouped = true;
+        rows = mapMessages(await api(messagesPath(scopeQ))); list = groupThreads(rows, me);
       }
       if (t !== token) return;
+      flat = rows; grouped = rows !== null;
       threads = list; tErr = ''; tAbsent = false;
     } catch (e) {
       if (t !== token || quiet) return;
@@ -86,22 +87,34 @@
 
   // Agents of this project, for the recipient and participant selects.
   async function loadAgents() {
-    const p = proj; agents = null; agentErr = ''; if (!p) return;
-    try { const d = await api(`/agents?project=${enc(p)}`); if (p === proj) agents = agentOptions(d.agents, d.global); }
-    catch (e) { if (p === proj) { agentErr = e.message; agents = []; } }
+    const p = proj, origin = generation; agents = null; agentErr = ''; if (!p) return;
+    try { const d = await api(`/agents?project=${enc(p)}`); if (origin === generation) agents = agentOptions(d.agents, d.global); }
+    catch (e) { if (origin === generation) { agentErr = e.message; agents = []; } }
   }
-  $effect(() => { proj; card; session; untrack(() => { threads = null; root = null; msgs = null; channel = ''; participant = ''; load(); loadAgents(); }); });
+  $effect(() => {
+    proj; card; session;
+    untrack(() => {
+      cancel(); recipient = body = sentNote = '';
+      threads = root = msgs = focusId = flat = null;
+      channel = participant = tErr = mErr = '';
+      grouped = unreadOnly = tAbsent = loading = false;
+      load(); loadAgents();
+    });
+    return () => { generation++; token++; mToken++; };
+  });
 
   // "↳ reply to #id" from a transcript opens the Conversations view here at that message: find its thread root from the project's messages.
   $effect(() => {
     const id = ui.convoFocus;
     if (!page || id === null || id === undefined || !proj) return;
     untrack(async () => {
+      const origin = generation;
       ui.convoFocus = null;
       try {
         const all = mapMessages(await api(messagesPath({project: proj}))), r = rootOf(id, new Map(all.map(m => [m.id, m])));
+        if (origin !== generation) return;
         root = r; focusId = id; msgs = null; loadThread(r);
-      } catch (e) { mErr = e.message; }
+      } catch (e) { if (origin === generation) mErr = e.message; }
     });
   });
   function gotoMsg(id) {
@@ -133,15 +146,17 @@
     const form = new FormData();
     form.append('metadata', JSON.stringify(meta));
     for (const f of fileInput?.files ?? []) form.append('files', f, f.name);
-    const wasReply = mode === 'reply';
+    const wasReply = mode === 'reply', origin = generation;
     await submit(async () => {
       let id;
       // 201 {id}; an older controller answered the bare id.
       try { const r = await api('/messages', {method: 'POST', body: form, timeout: 10 * 60 * 1000}); id = Number.isInteger(r) ? r : Number.isInteger(r?.id) ? r.id : null; }
-      catch (err) { sendErr = err.message; throw err; }
+      catch (err) { if (origin === generation) sendErr = err.message; throw err; }
+      if (origin !== generation) return;
       body = ''; clearFiles(); mode = ''; replyTo = null;
       sentNote = `Message${Number.isInteger(id) ? ` #${id}` : ''} sent to ${recipient}.`;
       await load();
+      if (origin !== generation) return;
       // A reply joins this thread; a new message starts its own.
       if (wasReply) { focusId = id; await loadThread(root); }
       else if (Number.isInteger(id)) { root = id; focusId = id; msgs = null; await loadThread(id); }

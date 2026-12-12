@@ -1,6 +1,5 @@
 // Safe Markdown rendering of agent output: transcripts, steer and queue text, notes, plans, artifact summaries and trace details.
-// Everything that agents write is MOCKED in the browser with page.route, so no write reaches the controller. Only the test named
-// WRITE saves a note on a SCRATCH controller (ALLOW_WRITES=1).
+// Only tests named WRITE save notes or plans on a SCRATCH controller (ALLOW_WRITES=1).
 const {suite, assert, Skip, BASE, getJson, coveredShare} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'markdown');
@@ -60,6 +59,62 @@ async function openKnowledge(t, tab, mocks = {}) {
 }
 
 module.exports = suite('markdown', [
+  {name: 'WRITE scope guard: a Knowledge poll cannot rebase an open edit', writes: true, needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const title = `Concurrent edit ${Date.now()}`, page = t.page;
+    const {id} = await API('POST', '/knowledge/plans', {project_id: t.data.projectId, title, markdown: 'Original'});
+    const read = async () => (await API('GET', `/knowledge/plans?project=${t.data.projectId}`)).find(p => p.id === id);
+    const original = await read();
+    await t.open({view: 'knowledge'});
+    await page.getByRole('button', {name: new RegExp(title)}).click();
+    await page.getByRole('button', {name: 'Edit markdown'}).click();
+    const field = page.getByRole('textbox', {name: 'Markdown'});
+    await field.fill('Local draft');
+    const path = `/knowledge/plans/${id}/edit`;
+    await API('POST', path, {revision: original.revision, markdown: 'Other writer'});
+    await page.getByText((await read()).revision, {exact: true}).waitFor({timeout: 12000});
+    assert.equal(await field.inputValue(), 'Local draft');
+    const response = page.waitForResponse(r => r.url().endsWith(path));
+    await page.getByRole('button', {name: 'Save plan'}).click();
+    const conflict = await response;
+    assert.equal(conflict.request().postDataJSON().revision, original.revision);
+    assert.match(await conflict.text(), /plan revision conflict/);
+    await page.getByText(/plan revision conflict/).first().waitFor();
+    assert.equal((await read()).markdown, 'Other writer');
+    assert.equal(await field.inputValue(), 'Local draft');
+  }},
+  {name: 'scope guard: Viewer can read notes but cannot edit', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+    await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'u-viewer', name: 'viewer', role: 'viewer'}}));
+    const note = {id: 'note-1', project_id: t.data.projectId, title: 'Read only', body: 'Visible content', source: 'agent', chat_ref: null, revision: 'rev-1', created_at: at, updated_at: at};
+    await openKnowledge(t, 'notes', {notes: [note]});
+    await t.page.getByText('Visible content').waitFor();
+    await t.page.keyboard.press('Tab');
+    await t.shot(`viewer-${t.vpName}.png`);
+    const panel = t.page.locator('#kn-panel');
+    assert.equal(await panel.locator('form, button[aria-label^="Edit note"]:enabled').count(), 0);
+    assert.equal(await panel.locator('[data-role-need=operator]').count(), 1);
+    await noOverflow(t);
+  }},
+  {name: 'scope guard: late Knowledge search cannot restore a previous project note or editor', needs: ['multiproject'], fn: async t => {
+    const page = t.page, next = t.data.projects.find(p => p.id !== t.data.projectId).id;
+    const note = {id: 'note-1', project_id: t.data.projectId, title: 'Previous note', body: 'Private', source: 'agent', chat_ref: null, revision: 'rev-1', created_at: at, updated_at: at};
+    const gate = Promise.withResolvers();
+    await fake(page).route(['GET /api/knowledge/search'], async r => { await gate.promise; return json(r, {notes: [note], plans: [], todos: []}); });
+    await fake(page).route(['GET /api/knowledge/notes'], r => json(r, r.request().url().includes(next) ? [] : [note]));
+    await t.open({view: 'knowledge'});
+    await page.locator('#kn-notes').click();
+    await page.getByRole('button', {name: 'Edit note Previous note'}).click();
+    const search = page.getByLabel('Search project knowledge');
+    const pending = page.waitForRequest(/knowledge\/search/);
+    await search.fill('Previous'); await pending;
+    await t.rail().locator(`[data-project="${next}"]`).click();
+    await page.getByText('No notes', {exact: true}).waitFor();
+    const done = page.waitForResponse(/knowledge\/search/);
+    gate.resolve(); await (await done).finished();
+    await page.keyboard.press('Tab');
+    assert.equal(await page.getByText('Previous note', {exact: true}).count(), 0);
+    assert.equal(await search.inputValue(), '');
+    assert.equal(await page.getByRole('textbox', {name: 'Body'}).inputValue(), '');
+  }},
   {name: 'transcript: assistant messages render rich Markdown and tool entries show their recorded output', viewports: ['desktop', 'mobile'], needs: ['sessions'], fn: async t => {
     await openTranscript(t, [msg('user', 'Please **summarise** the run.'), msg('assistant', RICH), msg('tool', '## Tool output\n\n```text\nline 1\nline 2\n```')]);
     const md = tr(t).locator('li[data-role=assistant] .md');

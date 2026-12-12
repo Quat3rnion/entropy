@@ -35,7 +35,7 @@
   let draftBusy = $state(false); // a draft request is running in this tab
   let error = $state('');
   let heading = $state();
-  let loadSeq = 0;
+  let loadSeq = 0, scope = 0;
   // The card-graph preview (final slice). `graph` is the controller's preview payload for the
   // selected plan or null; it carries the revision it was computed from, and generation sends
   // exactly that revision, so a plan that moved on is refused by the controller like every
@@ -63,7 +63,13 @@
       plansError = e.message;
     }
   }
-  $effect(() => { ui.project; selPlan = ''; editing = false; rationale = ''; error = ''; clearGraph(); plans = null; plansError = ''; load(); });
+  $effect(() => {
+    ui.project;
+    selPlan = draftMd = editRevision = rationale = error = '';
+    nTitle = nPrompt = nCeiling = ''; showNew = editing = draftBusy = generating = false;
+    clearGraph(); plans = null; plansError = ''; load();
+    return () => { scope++; loadSeq++; };
+  });
   onMount(() => { const t = setInterval(() => { if (!document.hidden && !ui.busy) load(); }, 5000); return () => clearInterval(t); });
 
   const plan = $derived((plans ?? []).find(p => p.id === selPlan) ?? null);
@@ -95,7 +101,9 @@
   async function focusHeading() { await tick(); heading?.focus(); }
   // A write lost the revision race: read the controller's copy, show it, and say why.
   async function loseRace(id, message, cause) {
+    const origin = scope;
     const fresh = await api(`/plans/${enc(id)}`).catch(() => null);
+    if (scope !== origin) throw cause;
     if (fresh) adopt(fresh);
     editing = false;
     throw new Error(message, {cause});
@@ -103,10 +111,11 @@
 
   async function createAndDraft() {
     if (createNeed || newProblem || ui.busy) return;
-    const title = nTitle.trim();
+    const title = nTitle.trim(), origin = scope;
     let created = null;
     const ok = await submit(async () => {
       created = await post(`/projects/${P()}/plans`, {title, source_prompt: nPrompt.trim(), cost_ceiling_usd: ceilingPayload(nCeiling)}, 30000);
+      if (scope !== origin) return;
       adopt(created);
       selPlan = created.id;
       showNew = false;
@@ -115,31 +124,36 @@
       draftBusy = true;
       try {
         const drafted = await post(`/plans/${enc(created.id)}/draft`, {}, 600000);
+        if (scope !== origin) return;
         adopt(drafted);
         await focusHeading();
         return drafted;
       } catch (e) {
         // The plan exists and stays in Drafting with the failed run recorded as provenance.
-        await load();
+        if (scope === origin) await load();
         throw new Error(`Plan "${created.title}" was created, but the draft did not complete: ${e.message} It stays in Drafting with the failed run recorded.`, {cause: e});
       } finally {
-        draftBusy = false;
+        if (scope === origin) draftBusy = false;
       }
-    }, 'Plan created and drafted. It is ready for review.', title);
+    }, () => scope === origin ? 'Plan created and drafted. It is ready for review.' : '', title);
+    if (scope !== origin) return;
     if (ok) error = '';
-    else { error = ui.failure; await load(); await focusHeading().catch(() => {}); }
+    else { error = ui.failure; await load(); if (scope === origin) await focusHeading().catch(() => {}); }
   }
 
   async function runDraft(id) {
+    const origin = scope;
     const current = (plans ?? []).find(p => p.id === id);
     if (!current || draftBusy || ui.busy || draftNeed || !canDraft(current.state)) return;
     draftBusy = true; error = '';
     const ok = await submit(async () => {
       const drafted = await post(`/plans/${enc(id)}/draft`, {}, 600000);
+      if (scope !== origin) return;
       adopt(drafted);
       await focusHeading();
       return drafted;
     }, 'Draft complete. The plan is ready for review.', current.title);
+    if (scope !== origin) return;
     draftBusy = false;
     if (ok) error = '';
     else { error = ui.failure; await load(); } // the failed run is recorded; show the honest state
@@ -153,77 +167,81 @@
   }
 
   async function saveEdit() {
-    const current = plan;
+    const current = plan, origin = scope;
     if (!current || !editing || ui.busy || editNeed) return;
     const ok = await submit(async () => {
       try {
         const updated = await post(`/plans/${enc(current.id)}/edit`, {markdown: draftMd, revision: editRevision}, 30000);
+        if (scope !== origin) return;
         adopt(updated);
         editing = false;
         error = '';
         await focusHeading();
         return updated;
       } catch (e) {
-        if (isConflict(e)) await loseRace(current.id, 'The plan changed while you edited it. Your edit was not saved; the server copy is shown.', e);
+        if (scope === origin && isConflict(e)) await loseRace(current.id, 'The plan changed while you edited it. Your edit was not saved; the server copy is shown.', e);
         throw e;
       }
     }, 'Plan saved.', current.title);
-    if (!ok) { error = ui.failure; await load(); }
+    if (!ok && scope === origin) { error = ui.failure; await load(); }
   }
 
   async function decide(action) {
-    const current = plan;
+    const current = plan, origin = scope;
     if (!current || ui.busy || reviewNeed || !canDecide(current.state)) return;
     const comment = rationale.trim();
     const ok = await submit(async () => {
       try {
         const updated = await post(`/plans/${enc(current.id)}/review`, {action, revision: current.revision, comment}, 30000);
+        if (scope !== origin) return;
         adopt(updated);
         rationale = '';
         error = '';
         await focusHeading();
         return updated;
       } catch (e) {
-        if (isConflict(e)) await loseRace(current.id, 'The plan changed since you opened it. Your decision was not recorded; the server copy is shown.', e);
+        if (scope === origin && isConflict(e)) await loseRace(current.id, 'The plan changed since you opened it. Your decision was not recorded; the server copy is shown.', e);
         throw e;
       }
     }, action === 'approve' ? 'Plan approved.' : action === 'reject' ? 'Plan rejected.' : 'Revision requested.', current.title);
-    if (!ok) { error = ui.failure; await load(); }
+    if (!ok && scope === origin) { error = ui.failure; await load(); }
   }
 
   // The card-graph preview is a read: it renders the proposed tree and writes nothing. A refusal
   // (a cycle or invalid steps, 400) shows the controller's reason unchanged.
   async function previewCards() {
-    const current = plan;
+    const current = plan, origin = scope;
     if (!current || graphBusy) return;
     graphBusy = true; graphError = '';
     try {
       const g = await api(`/plans/${enc(current.id)}/card-graph`);
-      if (selPlan === current.id) graph = g;
+      if (scope === origin && selPlan === current.id) graph = g;
     } catch (e) {
-      if (selPlan === current.id) { graph = null; graphError = e.message; }
+      if (scope === origin && selPlan === current.id) { graph = null; graphError = e.message; }
     }
-    graphBusy = false;
+    if (scope === origin && selPlan === current.id) graphBusy = false;
   }
 
   // Generation writes the previewed tree, bound to the revision the preview showed — the
   // reviewed revision, exactly like the edit and review paths above. A 409 means the plan is
   // no longer the one this preview reviewed: adopt the server copy and say so.
   async function generateCards() {
-    const current = plan;
+    const current = plan, origin = scope;
     if (!current || !previewed || generating || ui.busy || generateNeed || !canGenerate(current.state)) return;
     generating = true;
     const reviewed = graph.revision;
     const ok = await submit(async () => {
       try {
         const updated = await post(`/plans/${enc(current.id)}/generate`, {revision: reviewed}, 30000);
+        if (scope !== origin) return;
         adopt(updated);
         clearGraph();
         await focusHeading();
         return updated;
       } catch (e) {
-        if (isConflict(e)) {
+        if (scope === origin && isConflict(e)) {
           const fresh = await api(`/plans/${enc(current.id)}`).catch(() => null);
+          if (scope !== origin) throw e;
           if (fresh) adopt(fresh);
           clearGraph();
           throw new Error('The controller refused generation: this plan is no longer the one the preview reviewed. The current plan is shown; preview the card graph again before generating.', {cause: e});
@@ -231,6 +249,7 @@
         throw e;
       }
     }, 'Card generation complete. The plan cards are drafts on the board; promoting any of them is an explicit move.', current.title);
+    if (scope !== origin) return;
     generating = false;
     if (!ok) error = ui.failure;
     else error = '';

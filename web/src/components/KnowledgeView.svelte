@@ -2,48 +2,63 @@
   import StateArt from './StateArt.svelte';
   import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
+  import RoleNeed from './RoleNeed.svelte';
   import {onMount, tick} from 'svelte';
   import Tabs from './Tabs.svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
-  import {ui, cardChoices, submit} from '../lib/store.svelte.js';
+  import {ui, cardChoices, submit, need} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {redactText, cardOptions, planOptions, noteOptions, planChecklist, todoState, PLAN_STATUS, PLAN_NEXT, reviewState, shortId, relTime, clock} from '../lib/format.js';
 
   let tab = $state('plans'), q = $state(''), data = $state({notes: null, todos: null, plans: null}), errors = $state([]);
   let found = $state(null), planArtifacts = $state({}), ownerKind = $state('plan'), ownerSel = $state(''), cardArtifacts = $state(null);
   let noteSel = $state(''), selPlan = $state(''), editing = $state(false), draftMd = $state('');
-  let rationale = $state('');
+  let rationale = $state(''), editRevision = $state('');
+  const noteNeed = $derived(need('POST', '/knowledge/notes'));
   const reviewer = $derived(ui.auth.required ? ui.auth.principal?.name ?? '' : 'operator');
   let nTitle = $state(''), nBody = $state(''), editNote = $state(null);
   let tText = $state(''), tPlan = $state(''), tDeps = $state([]);
   let pTitle = $state('Untitled plan'), pMd = $state('## Steps\n- [ ] First step\n'), showNewPlan = $state(false);
   const now = () => new Date().toISOString();
   const P = () => enc(ui.project);
+  let loadSeq = 0, searchSeq = 0, ownerSeq = 0, scope = 0;
 
   async function load() {
     if (!ui.project) return;
-    const project = ui.project, errs = [];
+    const seq = ++loadSeq, errs = [];
     const get = async (k, path) => { try { return await api(path); } catch (e) { errs.push(`${k}: ${e.message}`); return null; } };
     const [notes, todos, plans] = await Promise.all([
       get('notes', `/knowledge/notes?project=${P()}`), get('todos', `/knowledge/todos?project=${P()}`), get('plans', `/knowledge/plans?project=${P()}`)]);
-    if (project !== ui.project) return;
+    if (seq !== loadSeq) return;
     data = {notes, todos, plans}; errors = errs;
     if (plans) {
       const out = {};
       await Promise.all(plans.map(async p => { try { out[p.id] = await api(`/knowledge/artifacts?project=${P()}&kind=plan&owner=${enc(p.id)}`); } catch (e) { out[p.id] = null; } }));
-      if (project === ui.project) planArtifacts = out;
+      if (seq === loadSeq) planArtifacts = out;
     }
   }
   async function search() {
-    const text = q.trim();
+    const text = q.trim(), seq = ++searchSeq;
     if (!text || !ui.project) { found = null; return; }
-    try { found = await api(`/knowledge/search?project=${P()}&q=${enc(text)}`); }
-    catch (e) { found = null; errors = [`search: ${e.message}`]; }
+    try {
+      const matches = await api(`/knowledge/search?project=${P()}&q=${enc(text)}`);
+      if (seq === searchSeq) found = matches;
+    } catch (e) { if (seq === searchSeq) { found = null; errors = [`search: ${e.message}`]; } }
   }
   let timer;
-  $effect(() => { q; clearTimeout(timer); timer = setTimeout(search, 250); return () => clearTimeout(timer); });
-  $effect(() => { ui.project; load(); });
+  $effect(() => { q; searchSeq++; found = null; timer = setTimeout(search, 250); return () => clearTimeout(timer); });
+  $effect(() => {
+    ui.project;
+    data = {notes: null, todos: null, plans: null}; errors = []; q = ''; found = null;
+    planArtifacts = {}; ownerSel = ''; cardArtifacts = null;
+    editNote = null; noteSel = nTitle = nBody = '';
+    tText = tPlan = ''; tDeps = [];
+    selPlan = draftMd = editRevision = rationale = ''; editing = showNewPlan = false;
+    pTitle = 'Untitled plan'; pMd = '## Steps\n- [ ] First step\n';
+    load();
+    return () => { scope++; loadSeq++; searchSeq++; ownerSeq++; };
+  });
   onMount(() => { const t = setInterval(() => !document.hidden && !ui.busy && load(), 5000); return () => clearInterval(t); });
 
   const notes = $derived(found ? found.notes : data.notes);
@@ -59,39 +74,54 @@
   const tabs = $derived([{id: 'notes', label: 'Notes', count: notes?.length}, {id: 'todos', label: 'Todos', count: todos?.length},
     {id: 'plans', label: 'Plans', count: plans?.length}, {id: 'artifacts', label: 'Artifacts'}]);
 
-  const run = (fn, msg) => submit(async () => { await fn(); await load(); if (found) await search(); }, msg);
-  const saveNote = () => run(async () => {
+  function run(fn, msg) {
+    const origin = scope;
+    return submit(async () => {
+      const apply = await fn();
+      if (scope !== origin) return;
+      if (typeof apply === 'function') apply();
+      await load();
+      if (scope === origin && found) await search();
+    }, msg);
+  }
+  const saveNote = () => !noteNeed && run(async () => {
     const base = editNote ?? {id: '', project_id: ui.project, source: 'human', chat_ref: null, revision: '', created_at: now()};
     await post(`/knowledge/notes${editNote ? `?expected=${enc(editNote.revision)}` : ''}`, {...base, title: nTitle.trim(), body: nBody, updated_at: now()});
-    editNote = null; noteSel = ''; nTitle = nBody = '';
+    return () => { editNote = null; noteSel = ''; nTitle = nBody = ''; };
   }, 'Note saved.');
   const saveTodo = () => run(async () => {
     await post('/knowledge/todos', {id: '', project_id: ui.project, text: tText.trim(), done: false, plan_id: tPlan || null,
       dependencies: tPlan ? tDeps : [], created_at: now(), updated_at: now()});
-    tText = ''; tDeps = [];
+    return () => { tText = ''; tDeps = []; };
   }, 'Todo added.');
   const toggleTodo = t => run(() => post('/knowledge/todos', {...t, done: !t.done}), t.done ? 'Todo reopened.' : 'Todo completed.');
   const createPlan = () => run(async () => {
     const p = await post('/knowledge/plans', {project_id: ui.project, title: pTitle.trim(), markdown: pMd});
-    selPlan = p.id; showNewPlan = false;
+    return () => { selPlan = p.id; editing = false; showNewPlan = false; };
   }, 'Plan created.');
   const review = status => run(async () => {
     const body = {status};
     if (status === 'approved' || status === 'changes_requested') Object.assign(body, {rationale: rationale.trim(), revision: plan.revision});
     await post(`/knowledge/plans/${enc(plan.id)}/review`, body);
-    rationale = '';
+    return () => { rationale = ''; };
   }, `Plan moved to ${PLAN_STATUS[status] ?? status}.`);
-  const savePlan = () => run(async () => { await post(`/knowledge/plans/${enc(plan.id)}/edit`, {markdown: draftMd, revision: plan.revision}); editing = false; }, 'Plan saved. Review was cleared.');
+  const savePlan = () => run(async () => {
+    const id = plan.id;
+    await post(`/knowledge/plans/${enc(id)}/edit`, {markdown: draftMd, revision: editRevision});
+    return () => { if (selPlan === id) editing = false; };
+  }, 'Plan saved. Review was cleared.');
   const LOCKED = new Set(['approved', 'in_progress', 'verified']);
   const lockedWhy = status => `Plans that are ${PLAN_STATUS[status] ?? status} cannot be edited.`;
   let titleInput = $state();
   // Edit on a note also selects it in the Edit an existing note field and moves focus to the title (UI review AI-12).
   async function startNoteEdit(n) { editNote = n; noteSel = n.id; nTitle = n.title; nBody = n.body; await tick(); titleInput?.focus(); }
   async function loadOwnerArtifacts() {
+    const seq = ++ownerSeq;
     cardArtifacts = null;
     if (!ownerSel) return;
     const kind = ownerKind, id = ownerSel;
-    try { const r = await api(`/knowledge/artifacts?project=${P()}&kind=${kind}&owner=${enc(id)}`); if (kind === ownerKind && id === ownerSel) cardArtifacts = r; } catch (e) { errors = [`artifacts: ${e.message}`]; }
+    const current = () => seq === ownerSeq && kind === ownerKind && id === ownerSel;
+    try { const r = await api(`/knowledge/artifacts?project=${P()}&kind=${kind}&owner=${enc(id)}`); if (current()) cardArtifacts = r; } catch (e) { if (current()) errors = [`artifacts: ${e.message}`]; }
   }
 </script>
 
@@ -111,20 +141,22 @@
   <div id="kn-panel" class="stack" role="tabpanel" aria-labelledby="kn-{tab}" tabindex="-1">
 
   {#if tab === 'notes'}
-    <div class="grid-2">
+    <div class={noteNeed ? 'stack' : 'grid-2'}>
       <section class="panel" aria-labelledby="nl-h">
         <header><h2 id="nl-h">Notes {#if notes}<span class="count">{notes.length}</span>{/if}</h2></header>
         <div class="body">
-          {#if !notes}<p class="hint">Loading notes...</p>{:else if !notes.length}<div class="empty"><StateArt name={found ? 'search' : 'plans'} /><h3>No notes</h3><p>{found ? 'No notes match the search.' : 'Add a note on the right.'}</p></div>{/if}
+          {#if noteNeed}<div class="cluster">Notes are read-only. <RoleNeed need={noteNeed} what="editing notes" /></div>{/if}
+          {#if !notes}<p class="hint">Loading notes...</p>{:else if !notes.length}<div class="empty"><StateArt name={found ? 'search' : 'plans'} /><h3>No notes</h3>{#if found}<p>No notes match the search.</p>{:else if !noteNeed}<p>Add a note on the right.</p>{/if}</div>{/if}
           {#each notes ?? [] as n (n.id)}
             <article class="item-card">
               <header class="between"><b>{n.title}</b><span class="faint xs">{n.source} | {relTime(n.updated_at)} | rev {shortId(n.revision)}</span></header>
               <div style="margin: var(--s-2) 0"><Markdown text={n.body} toggle label="Note {n.title}" /></div>
-              <button class="btn small" onclick={() => startNoteEdit(n)} aria-label="Edit note {n.title}">Edit</button>
+              {#if !noteNeed}<button class="btn small" onclick={() => startNoteEdit(n)} aria-label="Edit note {n.title}">Edit</button>{/if}
             </article>
           {/each}
         </div>
       </section>
+      {#if !noteNeed}
       <section class="panel" aria-labelledby="nf-h">
         <header><h2 id="nf-h">{editNote ? 'Edit note' : 'New note'}</h2></header>
         <form class="body form" onsubmit={e => { e.preventDefault(); saveNote(); }}>
@@ -138,6 +170,7 @@
           {#if editNote}<p class="hint">Saving checks revision <code>{shortId(editNote.revision)}</code>. A conflict means someone else changed the note.</p>{/if}
         </form>
       </section>
+      {/if}
     </div>
 
   {:else if tab === 'todos'}
@@ -234,7 +267,7 @@
               {:else}
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <Markdown text={plan.markdown} toggle label="Plan markdown" />
-                <div class="cluster"><button class="btn small" disabled={LOCKED.has(plan.status)} aria-describedby={LOCKED.has(plan.status) ? 'plan-lock' : undefined} onclick={() => { draftMd = plan.markdown; editing = true; }}>Edit markdown</button>
+                <div class="cluster"><button class="btn small" disabled={LOCKED.has(plan.status)} aria-describedby={LOCKED.has(plan.status) ? 'plan-lock' : undefined} onclick={() => { draftMd = plan.markdown; editRevision = plan.revision; editing = true; }}>Edit markdown</button>
                   {#if LOCKED.has(plan.status)}<span class="hint xs" id="plan-lock" data-plan-locked>{lockedWhy(plan.status)}</span>{/if}</div>
               {/if}
             </div>

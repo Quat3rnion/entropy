@@ -107,6 +107,34 @@ const openPlanRow = async (t, title = TITLE) => {
 };
 
 module.exports = suite('plan-review', [
+  ...['create', 'draft'].map(stage => ({name: `scope guard: late plan ${stage} stays in the original project`, needs: ['multiproject'], fn: async t => {
+    const page = t.page, fake = controller(page, 'plan-review'), gate = Promise.withResolvers();
+    const next = t.data.projects.find(p => p.id !== t.data.projectId).id;
+    const created = artifact({project_id: t.data.projectId, state: 'drafting'});
+    let drafts = 0;
+    await fake.route('GET /api/projects/{project}/plans', r => json(r, r.params.project === next ? [artifact({project_id: next, id: 'other', title: 'Next project'})] : []));
+    await fake.route('POST /api/projects/{project}/plans', async r => {
+      if (stage === 'create') await gate.promise;
+      return json(r, created);
+    });
+    await fake.route('POST /api/plans/{id}/draft', async r => {
+      drafts++; await gate.promise;
+      return json(r, artifact({project_id: t.data.projectId}));
+    });
+    await t.open({view: 'plans'});
+    await page.getByRole('button', {name: 'New plan'}).click();
+    await page.locator('[data-plan-new] input').first().fill(TITLE);
+    await page.locator('[data-plan-new] textarea').fill('Write the plan');
+    const pending = page.waitForRequest(q => q.method() === 'POST' && q.url().endsWith(stage === 'create' ? '/plans' : '/draft'));
+    await page.getByRole('button', {name: 'Create and draft'}).click(); await pending;
+    await t.rail().locator(`[data-project="${next}"]`).click();
+    await openPlanRow(t, 'Next project');
+    gate.resolve();
+    await page.locator('[data-plan-review] textarea:enabled').waitFor();
+    assert.equal(await page.locator('[data-plan-list] .rowbtn').count(), 1);
+    assert.match(await page.locator('[data-plan-detail]').innerText(), /Next project/);
+    assert.equal(drafts, stage === 'create' ? 0 : 1);
+  }})),
   {name: 'plans view with no project open: the NoProject panel shows and the rail does not repeat the Get started list', viewports: ['desktop'], fn: async t => {
     await t.open({view: 'plans', project: ''});
     await t.page.getByRole('heading', {name: 'No project open'}).waitFor();

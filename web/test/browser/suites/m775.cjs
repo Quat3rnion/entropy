@@ -68,6 +68,29 @@ const T40 = [
 ];
 
 module.exports = suite('m775', [
+  {name: 'scope guard: composer survives a poll but not a project switch', needs: ['multiproject'], fn: async t => {
+    const st = fakeMessages(t), page = t.page, next = t.data.projects.find(p => p.id !== t.data.projectId).id;
+    await t.open({view: 'conversations'});
+    const form = page.locator('[data-composer=new]'), start = page.locator('[data-new-message]');
+    await start.click();
+    await H.pick(t, 'To agent', /^tester/);
+    const text = form.locator('[data-compose-body]'), files = form.locator('[data-compose-files]');
+    await text.fill('Private draft');
+    await files.setInputFiles({name: 'private.txt', mimeType: 'text/plain', buffer: Buffer.from('private')});
+    await page.waitForResponse(/messages\/threads/);
+    assert.equal(await text.inputValue(), 'Private draft');
+    assert.equal(await files.evaluate(el => el.files.length), 1);
+    assert.ok(await form.locator('[data-compose-send]').isEnabled());
+    const loaded = page.waitForResponse(r => r.url().includes('messages/threads') && r.url().includes(next));
+    await t.rail().locator(`[data-project="${next}"]`).click(); await loaded;
+    assert.equal(await form.count(), 0);
+    await start.click();
+    assert.equal(await text.inputValue(), '');
+    assert.equal(await files.evaluate(el => el.files.length), 0);
+    await text.fill('New draft');
+    assert.ok(await form.locator('[data-compose-send]').isDisabled());
+    assert.equal(st.posts.length, 0);
+  }},
   {name: 'm775 paired tool output escapes the message and file labels without changing destinations or Conversations', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
     const filename = '記録\u202e.md', href = 'https://example.invalid/a\u200bb';
     const msg = {...RECV, files: [{...FILE, name: filename}], delivered_paths: ['inbox/' + filename],
