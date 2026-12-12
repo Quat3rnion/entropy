@@ -2334,11 +2334,6 @@ fn parse_memory_kind(value: Option<&str>) -> Option<crate::memory_graph::MemoryK
     serde_json::from_value(serde_json::Value::String(value?.to_string())).ok()
 }
 
-fn parse_link_kind(value: &str) -> crate::memory_graph::LinkKind {
-    serde_json::from_value(serde_json::Value::String(value.to_string()))
-        .unwrap_or(crate::memory_graph::LinkKind::RelatesTo)
-}
-
 fn parse_auth_source(
     value: &Value,
     secrets: Option<&crate::secret_store::SecretStore>,

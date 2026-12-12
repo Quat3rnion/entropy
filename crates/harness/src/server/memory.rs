@@ -122,12 +122,25 @@ impl Api {
                 }
             }
             PostMemoryLinksRemove => {
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                match self.controller.memory.unlink(
-                    payload["from"].as_str().unwrap_or(""),
-                    payload["to"].as_str().unwrap_or(""),
-                    parse_link_kind(payload["kind"].as_str().unwrap_or("relates_to")),
-                ) {
+                #[derive(serde::Deserialize)]
+                struct Unlink {
+                    from: String,
+                    to: String,
+                    #[serde(default = "default_kind")]
+                    kind: crate::memory_graph::LinkKind,
+                }
+                fn default_kind() -> crate::memory_graph::LinkKind {
+                    crate::memory_graph::LinkKind::RelatesTo
+                }
+                let link: Unlink = match serde_json::from_str(body) {
+                    Ok(link) => link,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self
+                    .controller
+                    .memory
+                    .unlink(&link.from, &link.to, link.kind)
+                {
                     Ok(()) => ok(json!({"removed": true})),
                     Err(err) => bad(&err.to_string()),
                 }

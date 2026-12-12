@@ -200,6 +200,37 @@ fn explain_shows_links_and_supersession() {
 }
 
 #[test]
+fn invalid_unlink_kind_keeps_the_existing_relation() {
+    let ctl = Arc::new(Controller::open_fixture(&Controller::scratch("m24-unlink"), 1).unwrap());
+    let save = |name| {
+        ctl.memory
+            .upsert(&entry(name, name, MemoryScope::Global))
+            .unwrap()
+            .id
+    };
+    let (a, b) = (save("First fact"), save("Second fact"));
+    ctl.memory.link(&link(&a, &b, LinkKind::RelatesTo)).unwrap();
+    let api = Api::new(ctl.clone());
+    let remove = |payload: Value| {
+        api.handle("POST", "/api/memory/links/remove", &payload.to_string())
+            .0
+    };
+    for kind in [json!("support"), json!(false), Value::Null] {
+        assert_eq!(remove(json!({"from":a,"to":b,"kind":kind})), 400);
+        assert_eq!(
+            ctl.memory.links(&a, LinkDirection::Outgoing).unwrap().len(),
+            1
+        );
+    }
+    assert_eq!(remove(json!({"from":a,"to":b})), 200);
+    assert!(ctl
+        .memory
+        .links(&a, LinkDirection::Outgoing)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn memory_api_round_trips_entries_links_and_chains() {
     let controller =
         Arc::new(Controller::open_fixture(&Controller::scratch("m24-api"), 1).unwrap());
