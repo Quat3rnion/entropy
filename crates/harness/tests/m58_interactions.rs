@@ -813,7 +813,8 @@ fn chromium_opens_reads_screenshots_and_closes() {
     let address = site.server_addr().to_string();
     let url = format!("http://{address}");
     std::thread::spawn(move || {
-        if let Some(request) = site.recv_timeout(Duration::from_secs(15)).unwrap() {
+        // Controller setup precedes the browser's own 20-second deadline.
+        if let Some(request) = site.recv_timeout(Duration::from_secs(60)).unwrap() {
             let _ = request.respond(Response::from_string("<title>M58 Page</title><p>Hello Chromium</p><input id='field'><button id='save' onclick=\"document.querySelector('p').innerText=document.querySelector('input').value\">Save</button>").with_header(
                 Header::from_bytes("Content-Type", "text/html").unwrap(),
             ));
@@ -853,7 +854,14 @@ fn chromium_opens_reads_screenshots_and_closes() {
                 .to_string()
         })
         .collect();
-    let structured = |index: usize| serde_json::from_str::<Value>(&outputs[index]).unwrap();
+    let structured = |index: usize| {
+        serde_json::from_str::<Value>(&outputs[index]).unwrap_or_else(|err| {
+            panic!(
+                "browser result {index}: {err}: {}",
+                outputs[index].chars().take(300).collect::<String>()
+            )
+        })
+    };
     assert_eq!(structured(0)["title"], "M58 Page");
     assert!(structured(1)["text"]
         .as_str()
@@ -872,7 +880,12 @@ fn chromium_opens_reads_screenshots_and_closes() {
         .dir
         .join("screenshots")
         .join(format!("{}.png", screenshot["id"].as_str().unwrap()));
-    assert_eq!(screenshot["path"], png.to_str().unwrap());
+    // Windows can return a short user name in TEMP and a verbatim path
+    // for the saved screenshot. Both must resolve to the expected file.
+    assert_eq!(
+        std::fs::canonicalize(screenshot["path"].as_str().unwrap()).unwrap(),
+        png.canonicalize().unwrap()
+    );
     assert!(std::fs::read(png)
         .unwrap()
         .starts_with(b"\x89PNG\r\n\x1a\n"));

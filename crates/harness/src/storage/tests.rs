@@ -32,6 +32,16 @@ impl Drop for StateDir {
 }
 
 #[test]
+fn storage_config_is_written_and_readable() {
+    // The Windows native m58 failure reproduced here: opening the directory
+    // for the post-rename flush fails with access denied on Windows.
+    let dir = StateDir::new();
+    super::configure(&dir.0, "sqlite", &[]).unwrap();
+    let config = std::fs::read_to_string(dir.0.join("storage.toml")).unwrap();
+    assert!(config.contains("backend"));
+}
+
+#[test]
 fn commit_acknowledgments_survive_kill_but_open_transaction_does_not() {
     let modes = [
         "sqlite",

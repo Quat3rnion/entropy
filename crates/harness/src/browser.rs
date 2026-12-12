@@ -606,12 +606,20 @@ impl Page {
             .current_dir(&profile)
             .env_clear()
             .env("USERPROFILE", &profile)
+            .env("LOCALAPPDATA", &profile)
+            .env("APPDATA", &profile)
             .env("TEMP", &profile)
             .env("TMP", &profile)
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        for key in ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
         #[cfg(unix)]
         command
             .current_dir(&profile)
