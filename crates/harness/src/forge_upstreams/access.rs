@@ -41,7 +41,7 @@ impl StoredUpstream {
 }
 
 impl Controller {
-    pub(super) fn secondary(
+    pub(crate) fn secondary(
         &self,
         project: &str,
         id: &str,
@@ -128,6 +128,41 @@ impl Controller {
             .map(Client::Gitlab)
             .map_err(|e| e.to_string())
         }
+    }
+
+    pub(crate) fn secondary_draft(
+        &self,
+        row: &StoredUpstream,
+        branch: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+        sha: &str,
+    ) -> Result<u64, String> {
+        let (pr, id, head) = match self.secondary_client(row)? {
+            Client::Github(client) => {
+                let body =
+                    json!({"head":branch,"base":base,"title":title,"body":body,"draft":true});
+                let result = client
+                    .open_secondary_draft(&row.repository, &body)
+                    .map_err(|_| "Secondary draft PR request failed.")?;
+                (result, "number", "/head/sha")
+            }
+            Client::Gitlab(client) => {
+                let body = json!({"source_branch":branch,"target_branch":base,"title":format!("Draft: {title}"),"description":body});
+                let result = client
+                    .open_secondary_draft(&row.repository, body)
+                    .map_err(|_| "Secondary draft MR request failed.")?;
+                (result, "iid", "/sha")
+            }
+        };
+        if pr.pointer(head).and_then(Value::as_str) != Some(sha) {
+            return Err("The forge did not confirm the approved draft head.".into());
+        }
+        pr[id]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| "Missing draft change number.".into())
     }
 
     pub(crate) fn secondary_link_target(

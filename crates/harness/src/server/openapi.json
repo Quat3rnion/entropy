@@ -3892,6 +3892,29 @@
         ],
         "type": "object"
       },
+      "ReviewApproval": {
+        "dependentRequired": {
+          "secondary_publication": [
+            "attempt_id",
+            "publish_policy"
+          ]
+        },
+        "properties": {
+          "attempt_id": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "publish_policy": {
+            "type": "string"
+          },
+          "secondary_publication": {
+            "$ref": "#/components/schemas/SecondaryPublicationSelection"
+          }
+        },
+        "type": "object"
+      },
       "RouteHint": {
         "properties": {
           "allowed": {
@@ -3917,6 +3940,34 @@
           "method",
           "path",
           "allowed"
+        ],
+        "type": "object"
+      },
+      "SecondaryPublicationSelection": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "branch",
+              "draft_pr"
+            ],
+            "type": "string"
+          },
+          "candidate_revision": {
+            "type": "string"
+          },
+          "repository_key": {
+            "type": "string"
+          },
+          "upstream_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "upstream_id",
+          "repository_key",
+          "candidate_revision",
+          "action"
         ],
         "type": "object"
       },
@@ -7993,16 +8044,20 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/ReviewApproval"
+              }
             }
           },
           "required": false
         },
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
               }
             },
             "description": "Successful controller response."

@@ -33,13 +33,14 @@ pub(crate) enum State {
     Failed,
     Closed,
     Abandoned,
+    SecondaryPublished,
 }
 
 impl State {
     pub(crate) fn active(self) -> bool {
         !matches!(
             self,
-            Self::Merged | Self::Failed | Self::Closed | Self::Abandoned
+            Self::Merged | Self::Failed | Self::Closed | Self::Abandoned | Self::SecondaryPublished
         )
     }
 
@@ -56,6 +57,7 @@ impl State {
             Self::Failed => "publish.failed",
             Self::Closed => "publish.closed",
             Self::Abandoned => "publish.abandoned",
+            Self::SecondaryPublished => "publish.secondary_published",
         }
     }
 }
@@ -69,6 +71,8 @@ pub(crate) struct Publication {
     base_revision: String,
     pub checks: Value,
     dest: Option<Destination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) secondary: Option<crate::forge_upstreams::publication::Approved>,
     policy: Policy,
     pub number: Option<u64>,
     pub latest: Option<ChangeStatus>,
@@ -119,7 +123,11 @@ impl Publication {
             kind: ForgeLinkKind::MergeRequest,
             iid: number,
             web_url: pull.url,
-            gitlab_project: format!("{}/{}", pull.host, pull.path),
+            gitlab_project: self
+                .secondary
+                .as_ref()
+                .map(|a| a.selection.repository_key.clone())
+                .unwrap_or_else(|| format!("{}/{}", pull.host, pull.path)),
             title: card.title.clone(),
             state: match self.state {
                 State::Merged => "merged",
@@ -149,6 +157,7 @@ impl Publication {
             base_revision: checks["base_revision"].as_str().unwrap_or("").into(),
             checks: checks.clone(),
             dest,
+            secondary: None,
             policy,
             number: None,
             latest: None,
@@ -168,12 +177,16 @@ impl Publication {
             .as_ref()
             .zip(self.number)
             .map(|(dest, n)| dest.pull(n));
-        json!({"state":self.state, "attempt_id":self.attempt, "policy":self.policy.key(),
+        let mut summary = json!({"state":self.state, "attempt_id":self.attempt, "policy":self.policy.key(),
             "forge":self.dest.as_ref().map(|d|d.kind), "number":self.number,
             "url":pull.map(|p| p.url), "branch":self.branch,
             "base_revision":self.base_revision, "candidate_revision":self.candidate_revision,
             "checks":self.checks, "merge_commit":self.merge_commit, "reason":self.reason,
-            "check_details": self.latest.as_ref().map(|status| &status.checks)})
+            "check_details": self.latest.as_ref().map(|status| &status.checks)});
+        if let Some(s) = &self.secondary {
+            summary["secondary_publication"] = json!(s.selection);
+        }
+        summary
     }
 
     pub(crate) fn parked(&self) -> Option<Parked> {
@@ -220,7 +233,7 @@ impl Publication {
     }
 }
 
-fn valid_sha(value: &str) -> bool {
+pub(crate) fn valid_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -347,6 +360,9 @@ impl Controller {
         {
             return Err(ForgeError::Read("This attempt has no publishable Git verification evidence. Abandon and run a new attempt.".into()));
         }
+        if row.secondary.is_some() {
+            return self.publish_secondary(card, row);
+        }
         let (dest, sandbox) = self.publish_context(card, row)?;
         let forge = crate::forge::publisher(self, &dest)?;
         let forge = forge.as_ref();
@@ -460,6 +476,162 @@ impl Controller {
             .map(PathBuf::from)
             .ok_or_else(|| ForgeError::Read("The project has no checkout.".into()))?;
         Ok(DisposableRepo::wrap(path))
+    }
+
+    fn publish_secondary(
+        &self,
+        card: &Card,
+        row: &mut Publication,
+    ) -> Result<Option<CardChange>, ForgeError> {
+        use crate::forge_upstreams::publication::Action;
+        let _guard = self
+            .forge
+            .upstream_changes
+            .lock()
+            .map_err(|e| ForgeError::Read(e.to_string()))?;
+        let approved = row.secondary.as_ref().ok_or(ForgeError::Denied)?;
+        let selection = &approved.selection;
+        let dest = row.dest.as_ref().ok_or(ForgeError::Denied)?;
+        let sha = &row.candidate_revision;
+        let repo = self.publish_repo(card)?;
+        let validate = || -> Result<(), ForgeError> {
+            let project = self.board.project(&card.project_id).map_err(board_error)?;
+            let (target, current) = self
+                .resolve_publication_target(&project, selection)
+                .map_err(ForgeError::Read)?;
+            let review = self.board.review_state(&card.id).map_err(board_error)?;
+            let settings = self
+                .board
+                .project_settings(&project.id)
+                .map_err(board_error)?;
+            if &target != approved
+                || &current != dest
+                || sha != &selection.candidate_revision
+                || project.directory.as_deref().map(std::path::Path::new)
+                    != Some(repo.root.as_path())
+                || self.board.card(&card.id).map_err(board_error)?.status
+                    != crate::board::CardStatus::Review
+                || review["attempt_id"] != row.attempt
+                || review["checks"] != row.checks
+                || review["publish_requested"]["secondary_publication"] != json!(selection)
+                || row.checks["command"].as_str() != Some(settings.verification_command())
+                || review["publish_policy"] != row.policy.key()
+                || row.policy == Policy::PatchOnly
+                || !matches!(
+                    self.board
+                        .publication(&card.id)
+                        .map_err(board_error)?
+                        .map(|r| r.state),
+                    Some(State::Requested | State::Pushing)
+                )
+                || verifier::git(
+                    &repo.root,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        &format!("refs/entropy/verified/{sha}"),
+                    ],
+                )
+                .map_err(ForgeError::Read)?
+                    != *sha
+            {
+                return Err(ForgeError::ReviewConflict);
+            }
+            self.board
+                .check_publication_contract(&card.id, row)
+                .map_err(board_error)
+        };
+        validate()?;
+        let token = self
+            .publication_token(&card.project_id, selection)
+            .map_err(ForgeError::Read)?;
+        let git = |push| {
+            crate::forge_cli::secondary_git(&repo.root, dest, &token, &row.branch, sha, push)
+        };
+        let key = |stage: &str| {
+            effect_key(&[
+                stage,
+                &card.project_id,
+                &card.id,
+                &row.attempt,
+                &selection.upstream_id,
+                &selection.repository_key,
+                sha,
+                &row.branch,
+            ])
+        };
+        let push_key = key("publish.secondary.push");
+        if let Some(head) = git(false)? {
+            if &head != sha {
+                return Err(ForgeError::ReviewConflict);
+            }
+            self.effects
+                .begin(&push_key, &row.attempt)
+                .map_err(ForgeError::Read)?;
+            self.effects
+                .reconcile(&push_key, &row.branch)
+                .map_err(ForgeError::Read)?;
+        } else {
+            validate()?;
+            if !matches!(
+                self.effects
+                    .begin(&push_key, &row.attempt)
+                    .map_err(ForgeError::Read)?,
+                EffectBegin::Inserted(_)
+            ) {
+                return Err(ForgeError::Read(
+                    "Earlier secondary push is unconfirmed. No replay.".into(),
+                ));
+            }
+            git(true)?;
+            self.effects
+                .complete(&push_key, &row.branch)
+                .map_err(ForgeError::Read)?;
+        }
+        if selection.action == Action::DraftPr {
+            validate()?;
+            if git(false)?.as_deref() != Some(sha) {
+                return Err(ForgeError::ReviewConflict);
+            }
+            let open_key = key("publish.secondary.open_draft");
+            let upstream = self
+                .secondary(&card.project_id, &selection.upstream_id)
+                .map_err(|e| ForgeError::Read(e.to_string()))?;
+            validate()?;
+            let number = match self
+                .effects
+                .begin(&open_key, &row.attempt)
+                .map_err(ForgeError::Read)?
+            {
+                EffectBegin::Existing(e) => e
+                    .result_ref
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        ForgeError::Read(
+                            "Earlier secondary draft request is unconfirmed. No replay.".into(),
+                        )
+                    })?,
+                EffectBegin::Inserted(_) => {
+                    let n = self
+                        .secondary_draft(
+                            &upstream,
+                            &row.branch,
+                            &dest.target.branch,
+                            &card.title,
+                            &self.pr_body(card, row),
+                            sha,
+                        )
+                        .map_err(ForgeError::Read)?;
+                    self.effects
+                        .complete(&open_key, &n.to_string())
+                        .map_err(ForgeError::Read)?;
+                    n
+                }
+            };
+            row.number = Some(number);
+        }
+        row.state = State::SecondaryPublished;
+        Ok(Some(CardChange::Complete))
     }
 
     fn push_and_open(

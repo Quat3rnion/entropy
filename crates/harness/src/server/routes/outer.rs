@@ -257,7 +257,7 @@ group! {
     }
     PostCardsCardReviewRequestChanges {
         ("POST", "/api/cards/{card}/review/request-changes", Operator),
-        ("POST", "/api/cards/{card}/review/approve", Operator),
+        ("POST", "/api/cards/{card}/review/approve", Operator, Json("ReviewApproval"), "200", "Card"),
     }
 }
 

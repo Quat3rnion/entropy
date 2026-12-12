@@ -21,6 +21,14 @@ To enroll an existing folder, use a supported Linux controller, including when y
 
 **Project location** lists the named remotes from the checkout's local Git configuration. If a remote uses different fetch and push addresses, the panel shows both. The list is read-only. It does not set the project's forge or publication target.
 
+### Publish to a secondary upstream
+
+In **Forge > Secondary upstreams**, add a GitHub or GitLab repository and select **Publish target**. A signed-in Admin or Owner must store a token for this project and repository. The checkout must have a matching Git remote. A mirror label alone does not copy code or permit publication.
+
+When you approve a verified card, leave **Secondary destination** empty to use the primary upstream. Or select one secondary, choose a branch push or a draft pull or merge request, and check the repository and commit before you confirm. This replaces publication to the primary for this approval. Entropy does not merge on the secondary. Create and sign releases outside Entropy.
+
+Secondary publication is not available for patch-only projects or phone workspaces.
+
 If the controller cannot write to the folder before Git initialization starts, correct access and confirm enrollment again. If initialization starts but enrollment fails, check the folder before you try again. If it is now a checkout, enroll it as is. Create the first Git commit before you use features that require a commit or a worktree.
 
 If guidance creation fails, you can enroll again with **Create AGENTS.md if

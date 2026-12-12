@@ -2,7 +2,8 @@
   import {tick} from 'svelte';
   import {api, enc, post, del} from '../lib/api.js';
   import {need, refreshBoard, refreshDetail, ui} from '../lib/store.svelte.js';
-  import {PUBLISH_POLICIES, reviewLocation, reviewThreads} from '../lib/review.js';
+  import {PUBLISH_POLICIES, reviewLocation, reviewThreads, secondaryCandidate} from '../lib/review.js';
+  import ReviewPublication from './ReviewPublication.svelte';
   import {clock} from '../lib/format.js';
   import ConfirmButton from './ConfirmButton.svelte';
   import GitDiff from './GitDiff.svelte';
@@ -15,6 +16,7 @@
   const canDecide = $derived(!readOnly && card.status === 'review' && !!review?.attempt_id && !waiting);
   const author = $derived(ui.auth.principal?.name ?? 'operator');
   const phone = $derived(!!card.phone_workspace_notice);
+  const revision = $derived(secondaryCandidate(card, review));
   const threads = $derived(reviewThreads(review?.attempt_id, review?.comments));
   let history = $derived((review?.attempts ?? []).map(attempt => ({
     ...attempt,
@@ -77,9 +79,13 @@
   }
   const edit = (row, patch, finish) => write(path => api(`${path}/comments/${enc(row.id)}`, {method: 'PATCH', body: JSON.stringify(patch)}), finish);
   const remove = row => write(path => del(`${path}/comments/${enc(row.id)}`));
-  function decide(action) {
+  function decide(action, secondary) {
     const {attempt_id, publish_policy} = review;
     const payload = action === 'approve' ? {attempt_id, publish_policy, note} : {attempt_id, summary};
+    if (secondary) {
+      if (!canDecide || !revision || secondary.candidate_revision !== revision) return;
+      payload.secondary_publication = secondary;
+    }
     return write(path => post(`${path}/${action}`, payload), () => { summary = note = ''; anchor = null; }, true);
   }
   function publishBranch() {
@@ -142,7 +148,12 @@
 {:else if !review}<p class="hint">Loading review.</p>
 {:else}
   {#if error}<p class="note bad" role="alert">{error}</p>{/if}
-  {#if waiting}<p class="note info" role="status" data-publish-requested>Approved: waiting for publish ({PUBLISH_POLICIES[waiting.policy]?.label ?? waiting.policy}).</p>{/if}
+  {#if waiting}
+    {@const destination = waiting.secondary_publication}
+    <p class="note info wrap-any" role="status" data-publish-requested>Approved: waiting for publish ({destination
+      ? `${destination.action === 'branch' ? 'Branch' : 'Draft PR or MR'} on ${destination.repository_key}`
+      : PUBLISH_POLICIES[waiting.policy]?.label ?? waiting.policy}).</p>
+  {/if}
   {#if review.manual_rework && card.status === 'todo'}<p class="note info">Changes requested. This card stays in Todo until an operator starts the next run.</p>{/if}
   {#if review.attempt_id}
     <h4>Candidate diff</h4>
@@ -180,10 +191,10 @@
         <p class="hint">Approval completes the card and keeps the candidate as a local patch.</p>
         <div><button type="button" class="btn primary" disabled={busy} onclick={() => decide('approve')}>Approve</button></div>
       {:else if PUBLISH_POLICIES[review.publish_policy]}
-        <p class="hint">Approval requests publication: {PUBLISH_POLICIES[review.publish_policy].label}.</p>
-        <div>{#key `${review.attempt_id}/${review.publish_policy}`}
-          <ConfirmButton danger={false} label="Approve" confirmLabel="Confirm publication request" disabled={busy} onconfirm={() => decide('approve')} />
-        {/key}</div>
+        {#key JSON.stringify([card.project_id, cardId, review.attempt_id, review.publish_policy, revision])}
+          <ReviewPublication project={card.project_id} {revision} policy={review.publish_policy} {busy}
+            approve={selection => decide('approve', selection)} />
+        {/key}
       {:else}<p class="hint">The publication policy is unavailable.</p>{/if}
     </div>
   {:else if readOnly && card.status === 'review'}<p class="hint">The operator role is required to review this card.</p>{/if}

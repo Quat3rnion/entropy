@@ -68,6 +68,33 @@ impl GitHub {
         }
     }
 
+    pub(crate) fn open_secondary_draft(
+        &self,
+        repo: &str,
+        body: &Value,
+    ) -> Result<Value, ForgeError> {
+        let Transport::Pat(pat) = &self.0 else {
+            return Err(ForgeError::Denied);
+        };
+        let url = pat
+            .base
+            .join(&format!("repos/{repo}/pulls"))
+            .map_err(|_| invalid_path())?;
+        let response = pat
+            .client
+            .post(url)
+            .timeout(REQUEST_TIMEOUT)
+            .header(USER_AGENT, "Entropy")
+            .header(AUTHORIZATION, pat.authorization.clone())
+            .json(body)
+            .send()
+            .map_err(|_| request_failed())?;
+        if !response.status().is_success() {
+            return Err(request_failed());
+        }
+        response_json(response)
+    }
+
     pub(crate) fn feed_page(&self, path: &str) -> Result<(Value, Option<String>), ForgeError> {
         match &self.0 {
             Transport::Host(cli) => {

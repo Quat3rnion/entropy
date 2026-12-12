@@ -8,6 +8,120 @@
 //! exposes credentials only through project- and identity-bound consumers.
 
 mod access;
+pub(crate) mod publication;
+impl StoredUpstream {
+    /// Resolve a configured name as evidence only. Never run a push by that
+    /// name: another process can change checkout config after verification.
+    pub(crate) fn verified_remote(&self, root: &std::path::Path) -> Result<String, String> {
+        use crate::verifier::git;
+        self.key().map_err(|e| e.to_string())?;
+        if !self.role.split(',').any(|r| r == "publish_target") {
+            return Err("This upstream is not a publication target.".into());
+        }
+        let matches = |url: &str| {
+            let lower = url.to_ascii_lowercase();
+            let (authority, repository) = if let Some(rest) = lower.strip_prefix("git@") {
+                let Some((host, path)) = rest.split_once(':') else {
+                    return false;
+                };
+                (format!("ssh://{host}"), path)
+            } else if let Some(rest) = lower.strip_prefix("ssh://git@") {
+                let Some((host, path)) = rest.split_once('/') else {
+                    return false;
+                };
+                (format!("ssh://{host}"), path)
+            } else if let Some(rest) = lower.strip_prefix("https://") {
+                let Some((host, path)) = rest.split_once('/') else {
+                    return false;
+                };
+                (format!("https://{host}"), path)
+            } else {
+                return false;
+            };
+            !authority.contains('@')
+                && canonical_host(&authority).ok().as_ref() == Some(&self.host)
+                && repository.strip_suffix(".git").unwrap_or(repository) == self.repository
+        };
+        let mut selected = None;
+        for name in git(root, &["remote"])?.lines() {
+            if name.starts_with('-') || !crate::forge::safe_part(name) {
+                continue;
+            }
+            let raw = git(
+                root,
+                &["config", "--get-all", &format!("remote.{name}.url")],
+            )?;
+            if !raw.lines().any(matches) {
+                continue;
+            }
+            if name == "origin" {
+                return Err("The enrolled origin is not a secondary publication target.".into());
+            }
+            let fetch = git(root, &["remote", "get-url", "--all", name])?;
+            let push = git(root, &["remote", "get-url", "--push", "--all", name])?;
+            if !matches(&raw) || fetch != raw || push != raw || selected.is_some() {
+                return Err("Ambiguous or rewritten secondary publication remote.".into());
+            }
+            selected = Some(name.to_owned());
+        }
+        selected.ok_or_else(|| "No configured remote matches this secondary upstream.".into())
+    }
+}
+#[cfg(test)]
+mod publish_remote_tests {
+    use super::*;
+    #[test]
+    fn selected_remote_rejects_push_override_and_swap() {
+        let repo = crate::fixture::DisposableRepo::new("verified-secondary-remote");
+        let row = StoredUpstream {
+            id: "mirror".into(),
+            project_id: "project".into(),
+            platform: "github".into(),
+            host: "github.com".into(),
+            repository: "owner/secondary".into(),
+            role: "publish_target".into(),
+            created_at: String::new(),
+        };
+        repo.git_ok(&[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:owner/primary.git",
+        ]);
+        repo.git_ok(&[
+            "remote",
+            "add",
+            "mirror",
+            "git@github.com:Owner/Secondary.git",
+        ]);
+        assert_eq!(row.verified_remote(&repo.root).unwrap(), "mirror");
+        let mut mirror_only = row.clone();
+        mirror_only.role = "mirror".into();
+        assert!(mirror_only.verified_remote(&repo.root).is_err());
+        repo.git_ok(&[
+            "remote",
+            "set-url",
+            "--push",
+            "mirror",
+            "git@github.com:owner/primary.git",
+        ]);
+        assert!(row.verified_remote(&repo.root).is_err());
+        repo.git_ok(&["config", "--unset", "remote.mirror.pushurl"]);
+        repo.git_ok(&[
+            "config",
+            "url.https://other.example/.pushInsteadOf",
+            "git@github.com:",
+        ]);
+        assert!(row.verified_remote(&repo.root).is_err());
+        repo.git_ok(&[
+            "remote",
+            "set-url",
+            "mirror",
+            "git@github.com:owner/primary.git",
+        ]);
+        assert!(row.verified_remote(&repo.root).is_err());
+    }
+}
 
 use crate::board::Project;
 use crate::controller::Controller;

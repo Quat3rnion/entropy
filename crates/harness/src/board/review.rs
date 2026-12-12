@@ -598,6 +598,28 @@ impl Board {
         let note = check_text(note, false)?;
         let project = self.project(&self.card(id)?.project_id)?;
         let destination = crate::forge::Destination::from_project(&project);
+        self.approve_destination(
+            id,
+            note,
+            expected_attempt,
+            expected_policy,
+            actor,
+            destination,
+            None,
+        )
+    }
+
+    pub(crate) fn approve_destination(
+        &self,
+        id: &str,
+        note: &str,
+        expected_attempt: Option<&str>,
+        expected_policy: Option<Policy>,
+        actor: Reviewer<'_>,
+        destination: Option<crate::forge::Destination>,
+        secondary: Option<crate::forge_upstreams::publication::Approved>,
+    ) -> Result<Card, BoardError> {
+        let note = check_text(note, false)?;
         let mut db = self.lock()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -605,16 +627,30 @@ impl Board {
         let mut card = Self::card_in(&tx, id)?;
         let snapshot = require_review(&tx, &card, expected_attempt)?;
         let policy = publication_mode(&tx, &card.project_id)?;
+        if secondary.as_ref().is_some_and(|target| {
+            expected_attempt != Some(snapshot.attempt.as_str())
+                || expected_policy != Some(policy)
+                || policy == Policy::PatchOnly
+                || crate::delegation::is_delegated(&card)
+                || target.selection.candidate_revision != snapshot.revision
+                || snapshot.checks["regression"] != "passed"
+                || !crate::publish_worker::valid_sha(&snapshot.revision)
+        }) {
+            return Err(BoardError::ReviewConflict("Secondary approval requires this verified commit, attempt and a network publication policy.".into()));
+        }
         if expected_policy.is_some_and(|value| value != policy) {
             return Err(BoardError::ReviewConflict(
                 "The publication policy changed. Review it before approving.".into(),
             ));
         }
-        let detail = json!({
+        let mut detail = json!({
             "attempt_id": snapshot.attempt, "candidate_revision": snapshot.revision,
             "reviewer": actor.name, "reviewer_id": actor.id, "note": note,
             "policy": policy.key(),
         });
+        if let Some(target) = &secondary {
+            detail["secondary_publication"] = json!(target.selection);
+        }
         let now = Utc::now();
         for mut comment in comments(&tx, id)? {
             if comment.resolved_at.is_none() {
@@ -631,6 +667,7 @@ impl Board {
             note,
             &snapshot,
             destination,
+            secondary,
         )?;
         tx.commit().map_err(board_io)?;
         Ok(card)
@@ -647,6 +684,7 @@ fn route_approved(
     note: &str,
     snapshot: &Snapshot,
     destination: Option<crate::forge::Destination>,
+    secondary: Option<crate::forge_upstreams::publication::Approved>,
 ) -> Result<(), BoardError> {
     if policy == Policy::PatchOnly || crate::delegation::is_delegated(card) {
         let passed: Vec<_> = ["regression", "base"]
@@ -664,7 +702,10 @@ fn route_approved(
             &snapshot.checks,
             policy,
             destination,
-            |pending| publication::enqueue(db, card, pending),
+            |pending| {
+                pending.secondary = secondary;
+                publication::enqueue(db, card, pending)
+            },
         )?;
         Board::event(
             db,

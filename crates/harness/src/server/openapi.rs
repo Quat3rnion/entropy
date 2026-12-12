@@ -137,7 +137,7 @@ pub fn document() -> Value {
         if let super::routes::RequestShape::Json(input) = route.request {
             let draft_route = path == "/api/sessions/{session}/draft";
             let optional_draft = draft_route && verb == "delete";
-            operation["requestBody"] = json!({"required": !(optional_draft || matches!(input,"*" | "Approve" | "StopSession")),
+            operation["requestBody"] = json!({"required": !(optional_draft || matches!(input,"*" | "Approve" | "ReviewApproval" | "StopSession")),
                 "content":{"application/json":{"schema":reference(if input == "*" {""} else {input}, &schemas)}}});
             if optional_draft {
                 operation["requestBody"]["description"] =

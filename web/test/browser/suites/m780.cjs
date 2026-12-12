@@ -37,6 +37,20 @@ async function openPublish(t, card) {
 }
 
 module.exports = suite('m780', [
+  {name: 'm780 secondary publication reports its branch and target without a merge or release', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
+    const {card, pub} = await mock(t, 'secondary_published');
+    pub.number = pub.url = null;
+    pub.branch = 'entropy/candidate';
+    pub.secondary_publication = {upstream_id: 'second', repository_key: 'upstream:github:github.com/team/app', action: 'branch', candidate_revision: sha};
+    await t.open();
+    const region = await openPublish(t, card);
+    await region.locator('[data-publish-state]').waitFor();
+    assert.match(await region.innerText(), /Branch published to secondary/);
+    assert.match(await region.innerText(), /github.com\/team\/app/);
+    assert.match(await region.innerText(), /entropy\/candidate/);
+    assert.equal(await region.getByRole('button').count(), 0);
+    await noOverflow(t);
+  }},
   {name: 'm780 board PR badge, live checklist, review wait and merged SHA', viewports: ['desktop', 'mobile'], needs: ['cards'], boardMode: 'kanban', fn: async t => {
     const {card, pub} = await mock(t, 'waiting_on_checks');
     pub.check_details = [{name: 'CI test', status: 'running', url: `${url}/checks`}];

@@ -260,7 +260,14 @@ impl Board {
                     Self::complete_in(
                         &tx,
                         &mut card,
-                        &format!("Merged PR #{}", row.number.unwrap_or_default()),
+                        &if row.state == State::SecondaryPublished {
+                            row.number.map_or_else(
+                                || format!("Published branch {}", row.branch),
+                                |n| format!("Opened secondary draft #{n}"),
+                            )
+                        } else {
+                            format!("Merged PR #{}", row.number.unwrap_or_default())
+                        },
                         &meta.to_string(),
                     )?;
                 }

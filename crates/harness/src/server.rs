@@ -927,6 +927,7 @@ impl Api {
                 struct Decision {
                     attempt_id: Option<String>,
                     publish_policy: Option<String>,
+                    secondary_publication: Option<crate::forge_upstreams::publication::Selection>,
                     summary: Option<String>,
                     note: Option<String>,
                 }
@@ -937,6 +938,9 @@ impl Api {
                     };
                 let expected_attempt = decision.attempt_id.as_deref();
                 if action == "request-changes" {
+                    if decision.secondary_publication.is_some() {
+                        return bad("Only an approval can select a publication target.");
+                    }
                     let auto_run = match self.controller.overrides.get(card) {
                         Ok(row) => row.is_some_and(|row| row.auto_run),
                         Err(err) => return bad(&err.to_string()),
@@ -962,13 +966,21 @@ impl Api {
                         },
                         None => None,
                     };
-                    board.approve_review(
-                        card,
-                        decision.note.as_deref().unwrap_or_default(),
-                        expected_attempt,
-                        expected_policy,
-                        actor,
-                    )
+                    if let Some(selection) = decision.secondary_publication {
+                        let project = match board.card(card).and_then(|c| board.project(&c.project_id)) {
+                            Ok(project) => project,
+                            Err(error) => return bad(&error.to_string()),
+                        };
+                        let (approved, destination) = match self.controller.resolve_publication_target(&project, &selection) {
+                            Ok(target) => target,
+                            Err(error) => return bad(&error),
+                        };
+                        board.approve_destination(card, decision.note.as_deref().unwrap_or_default(),
+                            expected_attempt, expected_policy, actor, Some(destination), Some(approved))
+                    } else {
+                        board.approve_review(card, decision.note.as_deref().unwrap_or_default(),
+                            expected_attempt, expected_policy, actor)
+                    }
                 }
                 .map(|card| ok(self.card_payload(&card)))
             }

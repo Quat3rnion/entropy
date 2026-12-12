@@ -28,11 +28,18 @@
   <p role="status" data-publish-state>{publicationLabel(publication)}</p>
   {#if publication}
     <dl class="kv">
+      {#if publication.secondary_publication}
+        <dt>Secondary</dt><dd class="wrap-any">{publication.secondary_publication.repository_key}</dd>
+        {#if publication.branch}<dt>Branch</dt><dd class="wrap-any">{publication.branch}</dd>{/if}
+      {/if}
       {#if href}<dt>Forge</dt><dd><a href={href} target="_blank" rel="noopener noreferrer">{publication.forge === 'GitLab' ? 'MR' : 'PR'} #{publication.number}</a></dd>{/if}
       {#if publication.candidate_revision}<dt>Candidate</dt><dd><code class="wrap-any">{publication.candidate_revision}</code></dd>{/if}
       {#if publication.merge_commit}<dt>Merge commit</dt><dd><code class="wrap-any">{publication.merge_commit}</code></dd>{/if}
       {#if publication.reason}<dt>Reason</dt><dd class="wrap-any">{publication.reason}</dd>{/if}
     </dl>
+    {#if publication.secondary_publication}
+      <p class="hint">Entropy does not merge this branch. Create releases outside Entropy.</p>
+    {/if}
     {#if checks?.length}
       <ul class="plain stack tight" aria-label="Forge checks">
         {#each checks as check}

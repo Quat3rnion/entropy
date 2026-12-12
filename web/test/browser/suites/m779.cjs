@@ -61,7 +61,7 @@ async function mock(t, {role = 'operator', policy = 'patch_only', refuse = false
       return json(r, card);
     }
     assert.equal(action, 'approve');
-    state.publish_requested = {attempt_id: current, policy: state.publish_policy};
+    state.publish_requested = {attempt_id: current, policy: state.publish_policy, secondary_publication: payload.secondary_publication};
     for (const comment of state.comments) comment.resolved_at = at;
     return json(r, card);
   }, {url: `**${cardPath}/review/**`});
@@ -83,6 +83,61 @@ async function settings(t) {
 }
 
 module.exports = suite('m779', [
+  {name: 'm779 changed evidence clears a secondary branch choice and preserves primary approval', needs: ['cards'], fn: async t => {
+    const {card, state, calls} = await mock(t, {policy: 'approval'});
+    state.checks.candidate_revision = 'a'.repeat(40);
+    await fake(t.page).json('GET /api/projects/{project}/forge/upstreams', [
+      {platform: 'gitlab', host: 'git.example.com', repository: 'team/app', roles: ['publish_target'], id: 'secondary-1',
+        repository_key: 'upstream:gitlab:git.example.com/team/app', credential_stored: true}]);
+    const r = await inspect(t, card), picker = r.getByRole('combobox', {name: 'Secondary destination'});
+    await picker.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await picker.click();
+    await t.page.getByRole('option', {name: /git.example.com\/team\/app/}).waitFor();
+    await picker.press('Enter');
+    await r.getByText(/Push branch only on/).waitFor();
+    state.checks.candidate_revision = 'b'.repeat(40);
+    await r.getByRole('textbox', {name: 'General comment', exact: true}).fill('Check the new commit.');
+    await r.getByRole('button', {name: 'Add general comment'}).click();
+    await r.getByRole('combobox', {name: 'Publication action'}).waitFor({state: 'detached'});
+    assert.equal(await picker.inputValue(), '');
+    await r.getByRole('button', {name: 'Approve', exact: true}).click();
+    await r.getByRole('button', {name: 'Confirm publication request'}).click();
+    await r.getByText('Approved: waiting for publish (Human approval).').waitFor();
+    assert.deepEqual(calls.at(-1).payload, {attempt_id: current, publish_policy: 'approval', note: ''});
+  }},
+  {name: 'm779 secondary approval confirms one verified target instead of auto-merge', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
+    const {card, state, calls} = await mock(t, {policy: 'auto_merge'});
+    const candidate_revision = 'abcde12345'.repeat(4);
+    state.checks.candidate_revision = candidate_revision;
+    const target = {platform: 'github', host: 'github.com', repository: 'team/app', roles: ['publish_target'],
+      id: 'secondary-1', repository_key: 'upstream:github:github.com/team/app', credential_stored: true};
+    await fake(t.page).json('GET /api/projects/{project}/forge/upstreams', [target,
+      {...target, id: 'secondary-2', roles: ['mirror'], repository: 'team/other', repository_key: 'upstream:github:github.com/team/other'}]);
+    const r = await inspect(t, card), picker = r.getByRole('combobox', {name: 'Secondary destination'});
+    await picker.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await picker.click();
+    await picker.fill('team/');
+    const list = t.page.getByRole('listbox', {name: 'Secondary destination'});
+    await list.getByText(target.host + '/' + target.repository).waitFor();
+    assert.equal(await list.getByRole('option').count(), 1);
+    await picker.press('Enter');
+    const action = r.getByRole('combobox', {name: 'Publication action'});
+    await action.selectOption('draft_pr');
+    const approve = r.getByRole('button', {name: 'Approve', exact: true});
+    await approve.scrollIntoViewIfNeeded();
+    await approve.press('Enter');
+    assert.equal(calls.length, 0);
+    const confirmation = r.getByRole('button', {name: 'Confirm draft PR'});
+    await confirmation.waitFor();
+    assert.match(await r.innerText(), new RegExp(`github.com/team/app.*${candidate_revision}`, 's'));
+    await noOverflow(t);
+    await confirmation.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+    await t.shot(`m779-secondary-${t.vpName}.png`);
+    await confirmation.press('Enter');
+    await r.getByText(/waiting for publish.*github.com\/team\/app/i).waitFor();
+    assert.deepEqual(calls[0].payload, {attempt_id: current, publish_policy: 'auto_merge', note: '',
+      secondary_publication: {upstream_id: target.id, repository_key: target.repository_key, candidate_revision, action: 'draft_pr'}});
+  }},
   {name: 'm779 keyboard inline and general comments, unresolved list, outdated history and request changes', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
     const {card, calls} = await mock(t), r = await inspect(t, card);
     const line = r.getByRole('button', {name: 'Comment on src/lib.rs:2', exact: true});

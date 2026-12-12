@@ -59,6 +59,17 @@ impl Fixture {
     }
 
     fn approve(&self, mode: &str, path: &str, before: &str, after: &str) -> (String, String) {
+        self.approve_with(mode, path, before, after, |_| {})
+    }
+
+    fn approve_with(
+        &self,
+        mode: &str,
+        path: &str,
+        before: &str,
+        after: &str,
+        select: impl FnOnce(&mut Value),
+    ) -> (String, String) {
         let (status, result) = request(
             &self.api,
             "PATCH",
@@ -93,11 +104,24 @@ impl Fixture {
         )
         .unwrap();
         assert_eq!(result.status, "review", "{result:?}");
+        let mut decision = json!({"publish_policy":mode});
+        select(&mut decision);
+        if let Some(target) = decision.get_mut("secondary_publication") {
+            target["candidate_revision"] = result.checks["candidate_revision"].clone();
+            let (status, review) = request(
+                &self.api,
+                "GET",
+                &format!("/api/cards/{card}/review/comments"),
+                Value::Null,
+            );
+            assert_eq!(status, 200, "{review}");
+            decision["attempt_id"] = review["attempt_id"].clone();
+        }
         let (status, result2) = request(
             &self.api,
             "POST",
             &format!("/api/cards/{card}/review/approve"),
-            json!({"publish_policy":mode}),
+            decision,
         );
         assert_eq!(status, 200, "{result2}");
         (
@@ -149,6 +173,35 @@ fn approval_queues_the_exact_git_candidate_for_publication() {
 }
 
 const MERGED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#[test]
+fn secondary_approval_replaces_primary_and_rejects_remote_swap() {
+    let (f, primary) = Fixture::mocked(ForgeKind::GitHub);
+    f.repo
+        .git_ok(&["remote", "add", "mirror", "git@github.com:other/repo.git"]);
+    let base = format!("/api/projects/{}/forge/upstreams", f.project);
+    let (s, u) = request(
+        &f.api,
+        "POST",
+        &base,
+        json!({"platform":"github","host":"github.com","repository":"other/repo","roles":["publish_target"]}),
+    );
+    assert_eq!(s, 201, "{u}");
+    let (card,_)=f.approve_with("auto_merge","src/lib.rs","= 7","= 8",|d| d["secondary_publication"]=json!({"upstream_id":u["id"],"repository_key":u["repository_key"],"action":"branch"}));
+    assert_eq!(
+        f.publication(&card)["secondary_publication"]["upstream_id"],
+        u["id"]
+    );
+    f.repo.git_ok(&[
+        "remote",
+        "set-url",
+        "mirror",
+        "git@github.com:other/swapped.git",
+    ]);
+    f.step(1);
+    assert_eq!(f.publication(&card)["state"], "failed");
+    assert!(primary.remote.lock().unwrap().head.is_none());
+}
 
 struct MockForge {
     kind: ForgeKind,

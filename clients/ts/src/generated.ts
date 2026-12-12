@@ -3906,17 +3906,17 @@ export interface paths {
             };
             requestBody?: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ReviewApproval"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["Card"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -25559,12 +25559,25 @@ export interface components {
             tool_call_id: string | null;
             wait_seconds: number | null;
         };
+        ReviewApproval: {
+            attempt_id?: string;
+            note?: string;
+            publish_policy?: string;
+            secondary_publication?: components["schemas"]["SecondaryPublicationSelection"];
+        };
         RouteHint: {
             allowed: boolean;
             method: string;
             path: string;
             /** @enum {string} */
             required?: "viewer" | "operator" | "admin" | "owner";
+        };
+        SecondaryPublicationSelection: {
+            /** @enum {string} */
+            action: "branch" | "draft_pr";
+            candidate_revision: string;
+            repository_key: string;
+            upstream_id: string;
         };
         Session: {
             agent: string;

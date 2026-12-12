@@ -16,6 +16,10 @@ export function publicationLabel(row) {
     case 'waiting_for_review': return 'Waiting for review';
     case 'merging': return 'Merging';
     case 'merged': return 'Merged';
+    case 'secondary_published':
+      if (row.secondary_publication?.action === 'branch') return 'Branch published to secondary';
+      if (row.secondary_publication?.action === 'draft_pr') return `Draft ${pr} opened on secondary`;
+      return 'Published to secondary';
     case 'failed': return 'Publication failed';
     case 'closed': return `${pr} closed`;
     case 'abandoned': return 'Publication abandoned';

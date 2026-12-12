@@ -69,6 +69,14 @@ export function reviewThreads(attempt, comments = []) {
   return {general, history, unresolved, at: anchor => inline.get(keyFor(anchor)) ?? []};
 }
 
+export function secondaryCandidate(card, review) {
+  const revision = review?.checks?.candidate_revision;
+  if (card.status !== 'review' || card.phone_workspace_notice || card.parent_id ||
+      !review?.attempt_id || review.publish_requested || review.checks?.regression !== 'passed' ||
+      !['draft_pr', 'approval', 'auto_merge'].includes(review.publish_policy)) return null;
+  return typeof revision === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(revision) ? revision : null;
+}
+
 export const PUBLISH_POLICIES = {
   patch_only: {label: 'Local patch only', detail: 'Keep the candidate as a local patch. Do not contact a forge.'},
   draft_pr: {label: 'Draft PR or MR', detail: 'Open a draft pull or merge request.'},

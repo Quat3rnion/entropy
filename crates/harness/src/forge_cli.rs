@@ -97,7 +97,7 @@ fn run_output(
     checks: bool,
     limit: usize,
 ) -> Result<String, CliForgeError> {
-    run_command(cli, args, timeout, checks, limit, None)
+    run_command(cli, args, timeout, checks, limit, None, None)
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +118,7 @@ pub(crate) fn glab_read(host: &str, endpoint: &str, trace: bool) -> Result<Strin
         } else {
             GlabOutput::Json
         }),
+        None,
     )
 }
 
@@ -128,6 +129,7 @@ fn run_command(
     checks: bool,
     limit: usize,
     scoped_glab: Option<GlabOutput>,
+    secondary_auth: Option<&str>,
 ) -> Result<String, CliForgeError> {
     let mut command = Command::new(cli);
     #[cfg(unix)]
@@ -196,6 +198,19 @@ fn run_command(
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
+    if let Some(auth) = secondary_auth {
+        // No .netrc, proxy, global credentials, checkout configuration, or
+        // environment Git options. Only a trusted bare repo and one bound PAT.
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env("GIT_CONFIG_VALUE_0", auth);
     }
     let mut child = command
         .args(args)
@@ -690,7 +705,7 @@ impl Bare {
         let dir = Self(base.join(format!("publish-git-{}", uuid::Uuid::new_v4())));
         run(
             "git",
-            &["init", "-q", "--bare", dir.path()?],
+            &["init", "-q", "--template=", "--bare", dir.path()?],
             call_timeout(),
         )
         .map_err(read_error)?;
@@ -776,6 +791,89 @@ impl Bare {
 impl Drop for Bare {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Push only the immutable SHA, to a canonical URL independent of the
+/// checkout's mutable remote names and insteadOf rules.
+pub(crate) fn secondary_git(
+    repo: &std::path::Path,
+    dest: &Destination,
+    token: &str,
+    branch: &str,
+    sha: &str,
+    push: bool,
+) -> Result<Option<String>, ForgeError> {
+    use base64::Engine;
+    let bare = Bare::new()?;
+    bare.link_objects(repo)?;
+    let url = format!("https://{}/{}.git", dest.host, dest.target.project_id);
+    #[cfg(test)]
+    let url = if dest
+        .host
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.ip().is_loopback())
+    {
+        url.replacen("https://", "http://", 1)
+    } else {
+        url
+    };
+    let reference = format!("refs/heads/{branch}");
+    let lease = format!("--force-with-lease={reference}:");
+    let spec = format!("{sha}:{reference}");
+    let mut args = vec![
+        "-C",
+        bare.path()?,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "credential.helper=",
+    ];
+    #[cfg(test)]
+    if url.starts_with("http://") {
+        args.extend(["-c", "protocol.http.allow=always"]);
+    }
+    if push {
+        args.extend(["push", "--no-verify", &lease, "--", &url, &spec]);
+    } else {
+        args.extend(["ls-remote", "--refs", "--", &url, &reference]);
+    }
+    let user = if dest.kind == ForgeKind::GitHub {
+        "x-access-token"
+    } else {
+        "oauth2"
+    };
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"));
+    let result = run_command(
+        "git",
+        &args,
+        call_timeout(),
+        false,
+        4096,
+        None,
+        Some(&format!("Authorization: Basic {basic}")),
+    )
+    .map_err(|_| {
+        ForgeError::Read(
+            "Secondary Git operation failed; check the configured remote and bound credential."
+                .into(),
+        )
+    })?;
+    if push || result.trim().is_empty() {
+        Ok(None)
+    } else if let Some((head, r)) = result.trim().split_once('\t') {
+        if r == reference && crate::publish_worker::valid_sha(head) {
+            return Ok(Some(head.into()));
+        }
+        Err(ForgeError::ReviewConflict)
+    } else {
+        Err(ForgeError::ReviewConflict)
     }
 }
 

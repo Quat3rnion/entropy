@@ -892,6 +892,7 @@ fn project_verdict(
                 note,
                 &checked.snapshot,
                 destination,
+                None,
             )?;
             Ok((
                 if policy == Policy::PatchOnly {

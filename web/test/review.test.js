@@ -1,6 +1,23 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {reviewFiles, reviewThreads} from '../src/lib/review.js';
+import {reviewFiles, reviewThreads, secondaryCandidate} from '../src/lib/review.js';
+
+test('secondary approval requires current verified evidence on a non-phone review card', () => {
+  const card = {status: 'review'}, revision = 'a'.repeat(40);
+  const review = {attempt_id: 'current', checks: {candidate_revision: revision, regression: 'passed'}};
+  for (const publish_policy of ['draft_pr', 'approval', 'auto_merge']) {
+    const evidence = {...review, publish_policy};
+    assert.equal(secondaryCandidate(card, evidence), revision);
+    assert.equal(secondaryCandidate({...card, phone_workspace_notice: 'Phone'}, evidence), null);
+    for (const change of [{attempt_id: ''}, {publish_requested: {}}, {checks: null},
+      {checks: {...review.checks, regression: 'not_run'}}, {checks: {...review.checks, candidate_revision: 'abc'}}]) {
+      assert.equal(secondaryCandidate(card, {...evidence, ...change}), null);
+    }
+  }
+  for (const publish_policy of ['patch_only', 'unknown', undefined]) {
+    assert.equal(secondaryCandidate(card, {...review, publish_policy}), null);
+  }
+});
 
 test('review rows follow both sides of a hunk, even when source lines look like diff headers', () => {
   const patch = 'diff --git a/a file b/a file\n--- a/a file\t\n+++ b/a file\t\n@@ -9,3 +12,3 @@\n --- keep\n--- before\n+++ after\n tail\n\\ No newline at end of file\n';

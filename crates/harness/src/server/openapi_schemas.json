@@ -1,4 +1,6 @@
 {
+  "ReviewApproval": {"type":"object","properties":{"attempt_id":{"type":"string"},"publish_policy":{"type":"string"},"note":{"type":"string"},"secondary_publication":{"$ref":"#/components/schemas/SecondaryPublicationSelection"}},"dependentRequired":{"secondary_publication":["attempt_id","publish_policy"]}},
+  "SecondaryPublicationSelection": {"type":"object","additionalProperties":false,"required":["upstream_id","repository_key","candidate_revision","action"],"properties":{"upstream_id":{"type":"string"},"repository_key":{"type":"string"},"candidate_revision":{"type":"string"},"action":{"type":"string","enum":["branch","draft_pr"]}}},
   "AcpAgentRecord": {"type":"object","additionalProperties":false,"required":["name","command"],"properties":{"name":{"type":"string"},"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"env_names":{"type":"array","items":{"type":"string"}}}},
   "AcpAgentList": {"type":"array","items":{"$ref":"#/components/schemas/AcpAgentRecord"}},
   "AcpDeleted": {"type":"object","required":["deleted"],"properties":{"deleted":{"type":"boolean"}}},

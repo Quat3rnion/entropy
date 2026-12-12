@@ -114,12 +114,19 @@ impl std::fmt::Display for ForgeApiError {
 }
 impl std::error::Error for ForgeApiError {}
 
-fn client(no_redirect: bool, scoped: bool) -> Result<reqwest::blocking::Client, ForgeApiError> {
+fn client(
+    no_redirect: bool,
+    scoped: bool,
+    write: bool,
+) -> Result<reqwest::blocking::Client, ForgeApiError> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(TIMEOUT)
         .user_agent("entropy-harness");
     if no_redirect {
         builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    if scoped && write {
+        builder = builder.no_proxy().retry(reqwest::retry::never());
     }
     builder
         .build()
@@ -591,7 +598,7 @@ impl GitLab {
         let read = method == Method::GET;
         match &self.transport {
             Transport::Rest { api, token, scoped } if !scoped || read || method == Method::POST => {
-                let request = client(no_redirect || *scoped, *scoped)?
+                let request = client(no_redirect || *scoped, *scoped, !read)?
                     .request(method, format!("{}/{path}", api.trim_end_matches('/')))
                     .header("PRIVATE-TOKEN", token.clone());
                 let request = if let Some(body) = json_body {
@@ -769,6 +776,18 @@ impl GitLab {
     ) -> Result<Value, ForgeApiError> {
         let response = self.wire(method, path, Some(json_body), false)?;
         self.value(self.checked_value(response, path, false)?)
+    }
+
+    pub(crate) fn open_secondary_draft(
+        &self,
+        repo: &str,
+        body: Value,
+    ) -> Result<Value, ForgeApiError> {
+        self.request(
+            Method::POST,
+            &format!("projects/{}/merge_requests", url_encode(repo)),
+            body,
+        )
     }
 
     fn list_page(
