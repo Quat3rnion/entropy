@@ -326,8 +326,12 @@ pub(crate) fn narrow_workspace(
 
 /// Enforce the policy inside `dir`, which is currently fully visible. When
 /// any entry is denied, `dir` is masked and only the allowed entries are
-/// re-bound; a directory with denials below recurses after its bind.
-/// `prefix` is `dir`'s workspace-relative path with a trailing slash.
+/// re-bound; a directory with denials below recurses after its bind. When
+/// no entry at this level is denied the level itself stays visible through
+/// the read-only root, but entries that need action are still re-bound: a
+/// write-allowlisted file gets its read-write bind and a dirty subtree
+/// recurses after its bind and mask. `prefix` is `dir`'s workspace-relative
+/// path with a trailing slash.
 fn enforce_directory(
     dir: &Path,
     access: &WorkspaceAccess,
@@ -335,11 +339,19 @@ fn enforce_directory(
     ops: &mut Vec<NarrowOp>,
 ) -> Result<(), String> {
     let (allowed, denied) = classify_entries(dir, access, prefix)?;
-    if !denied {
+    if denied {
+        ops.push(NarrowOp::Mask(dir.to_path_buf()));
+        return rebind_allowed(access, prefix, &allowed, ops);
+    }
+    let needed: Vec<_> = allowed
+        .iter()
+        .filter(|(_, write, dirty)| *write || *dirty)
+        .cloned()
+        .collect();
+    if needed.is_empty() {
         return Ok(());
     }
-    ops.push(NarrowOp::Mask(dir.to_path_buf()));
-    rebind_allowed(access, prefix, &allowed, ops)
+    rebind_allowed(access, prefix, &needed, ops)
 }
 
 /// `dir` was just masked: re-bind its allowed entries and recurse into
@@ -2914,5 +2926,197 @@ mod tests {
         let settings = managed_settings(WorkspaceRules::default());
         let access = super::workspace_access(&settings, None).unwrap();
         assert!(access.is_none());
+    }
+
+    /// A fixture whose top level holds only `.git` plus the caller's files,
+    /// so no top-level entry is denied and the nested rules carry the test.
+    fn nested_fixture(label: &str) -> crate::fixture::DisposableRepo {
+        let repo = crate::fixture::DisposableRepo::new(label);
+        for name in ["app.rs", "parser.rs", "config.rs"] {
+            std::fs::remove_file(repo.path(name)).unwrap();
+        }
+        repo
+    }
+
+    fn describe_ops(plan: &super::NarrowedPaths, root: &std::path::Path) -> Vec<(String, bool)> {
+        let relative = |path: &std::path::Path| {
+            let rel = path.strip_prefix(root).unwrap();
+            if rel.as_os_str().is_empty() {
+                std::path::PathBuf::from(".")
+            } else {
+                rel.to_path_buf()
+            }
+        };
+        plan.ops
+            .iter()
+            .map(|op| match op {
+                super::NarrowOp::Mask(path) => {
+                    (format!("mask:{}", relative(path).display()), false)
+                }
+                super::NarrowOp::Bind { path, write } => {
+                    (format!("bind:{}", relative(path).display()), *write)
+                }
+            })
+            .collect()
+    }
+
+    /// t_0646e16b: a writable carve-out inside a nested directory must be
+    /// re-bound read-write even when no top-level entry is denied. The old
+    /// early return skipped every writable re-bind below a clean level.
+    #[test]
+    fn nested_writes_are_rebound_without_a_top_level_denial() {
+        let repo = nested_fixture("sandbox-nested-writes");
+        repo.write("src/kept.rs", "kept\n");
+        repo.write("src/hidden.rs", "hidden\n");
+        let rules = WorkspaceRules {
+            read: vec!["src/**".to_owned()],
+            write: vec!["src/kept.rs".to_owned()],
+            ..Default::default()
+        };
+        let access = super::workspace_access(&managed_settings(rules), None)
+            .unwrap()
+            .expect("allowlists must produce an access object");
+        let root = repo.root.canonicalize().unwrap();
+        let plan = super::narrow_workspace(&root, &access).unwrap();
+        let ops = describe_ops(&plan, &root);
+        let names: Vec<_> = ops.iter().map(|(name, _)| name.clone()).collect();
+        // The clean top level is not masked; the dirty directory is bound,
+        // masked again, and its allowed entries are re-bound inside it.
+        assert!(!names.contains(&"mask:.".to_owned()), "{names:?}");
+        let src_bind = names
+            .iter()
+            .position(|n| n == "bind:src")
+            .expect("the dirty directory must be re-bound");
+        let src_mask = names
+            .iter()
+            .position(|n| n == "mask:src")
+            .expect("the dirty directory must be masked");
+        assert!(src_bind < src_mask, "{names:?}");
+        // The write-allowlisted file is re-bound read-write, the readable
+        // one read-only.
+        assert!(
+            ops.iter()
+                .any(|(name, write)| name == "bind:src/kept.rs" && *write),
+            "{names:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|(name, write)| name == "bind:src/hidden.rs" && !*write),
+            "{names:?}"
+        );
+        assert_eq!(
+            plan.writable()
+                .iter()
+                .map(|p| p.strip_prefix(&root).unwrap().to_path_buf())
+                .collect::<Vec<_>>(),
+            vec![std::path::PathBuf::from("src/kept.rs")]
+        );
+    }
+
+    /// t_0646e16b: nested read denials below a clean top level must still
+    /// hide their files. The old early return skipped the recursion.
+    #[test]
+    fn nested_denials_are_enforced_without_a_top_level_denial() {
+        let repo = nested_fixture("sandbox-nested-denials");
+        repo.write("src/visible.rs", "visible\n");
+        repo.write("src/secret.rs", "secret\n");
+        repo.write("src/deep/x.rs", "deep\n");
+        let rules = WorkspaceRules {
+            read: vec!["src/visible.rs".to_owned(), "src/deep/**".to_owned()],
+            // A write list that matches no readable file keeps every
+            // readable file read-only, isolating the read-denial aspect.
+            write: vec!["src/never.rs".to_owned()],
+            ..Default::default()
+        };
+        let access = super::workspace_access(&managed_settings(rules), None)
+            .unwrap()
+            .expect("allowlists must produce an access object");
+        let root = repo.root.canonicalize().unwrap();
+        let plan = super::narrow_workspace(&root, &access).unwrap();
+        let ops = describe_ops(&plan, &root);
+        let names: Vec<_> = ops.iter().map(|(name, _)| name.clone()).collect();
+        assert!(!names.contains(&"mask:.".to_owned()), "{names:?}");
+        assert!(
+            names.contains(&"bind:src/visible.rs".to_owned()),
+            "{names:?}"
+        );
+        assert!(names.contains(&"bind:src/deep".to_owned()), "{names:?}");
+        // The denied file is never re-bound inside the masked directory.
+        assert!(
+            !names.contains(&"bind:src/secret.rs".to_owned()),
+            "{names:?}"
+        );
+        assert!(!names.contains(&"mask:src/deep".to_owned()), "{names:?}");
+        assert!(plan.writable().is_empty());
+    }
+
+    /// t_0646e16b: a top-level write allowlist with no top-level denial
+    /// still gets its read-write re-bind. The old early return dropped it.
+    #[test]
+    fn top_level_allowed_writes_are_rebound_without_a_denial() {
+        let repo = nested_fixture("sandbox-top-write");
+        repo.write("top.txt", "top\n");
+        repo.write("notes/a.md", "notes\n");
+        let rules = WorkspaceRules {
+            read: vec!["top.txt".to_owned(), "notes/**".to_owned()],
+            write: vec!["top.txt".to_owned()],
+            ..Default::default()
+        };
+        let access = super::workspace_access(&managed_settings(rules), None)
+            .unwrap()
+            .expect("allowlists must produce an access object");
+        let root = repo.root.canonicalize().unwrap();
+        let plan = super::narrow_workspace(&root, &access).unwrap();
+        let ops = describe_ops(&plan, &root);
+        let names: Vec<_> = ops.iter().map(|(name, _)| name.clone()).collect();
+        assert!(
+            ops.iter()
+                .any(|(name, write)| name == "bind:top.txt" && *write),
+            "{names:?}"
+        );
+        assert_eq!(
+            plan.writable()
+                .iter()
+                .map(|p| p.strip_prefix(&root).unwrap().to_path_buf())
+                .collect::<Vec<_>>(),
+            vec![std::path::PathBuf::from("top.txt")]
+        );
+        // Untouched clean entries stay visible through the read-only root.
+        assert!(!names.contains(&"bind:notes".to_owned()), "{names:?}");
+    }
+
+    /// t_0646e16b: the resolved nested carve-outs reach the public
+    /// confinement plan that `spawn` and the cache-reuse checks share.
+    #[test]
+    fn the_public_confinement_plan_carries_nested_write_carveouts() {
+        let repo = nested_fixture("sandbox-admission-nested");
+        repo.write("src/kept.rs", "kept\n");
+        repo.write("src/hidden.rs", "hidden\n");
+        let rules = WorkspaceRules {
+            read: vec!["src/**".to_owned()],
+            write: vec!["src/kept.rs".to_owned()],
+            ..Default::default()
+        };
+        let mut sandbox = sandbox_with(WorkspaceMode::Managed, Mode::Required);
+        sandbox.settings.sandbox.workspace_rules = rules;
+        let root = repo.root.canonicalize().unwrap();
+        let plan = match sandbox.admission(&root, "/bin/true", &[], &[]) {
+            Ok(super::SpawnPlan::Confined(plan)) => plan,
+            other => panic!("the confined fixture must confine the run: {other:?}"),
+        };
+        let kept = root.join("src/kept.rs");
+        let hidden = root.join("src/hidden.rs");
+        assert!(
+            plan.writable.contains(&(kept.clone(), kept.clone())),
+            "{:?}",
+            plan.writable
+        );
+        // The readable-but-write-denied file stays on the read-only side.
+        assert!(
+            plan.readable.contains(&(hidden.clone(), hidden.clone())),
+            "{:?}",
+            plan.readable
+        );
+        assert!(!plan.writable.contains(&(hidden.clone(), hidden)));
     }
 }
