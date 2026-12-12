@@ -1,6 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {compareVersions, releaseNotes} from '../src/lib/updates.js';
+
+test('the bundled panel and server advertise the same release version', () => {
+  const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const server = read('../../crates/server/Cargo.toml').match(/^version\s*=\s*"([^"]+)"/m)[1];
+  const panel = JSON.parse(read('../package.json'));
+  const lock = JSON.parse(read('../package-lock.json'));
+  assert.equal(panel.version, server);
+  assert.equal(lock.version, server);
+  assert.equal(lock.packages[''].version, server);
+});
 
 test('release comparison follows SemVer precedence, not text order or machine-integer precision', () => {
   const versions = ['1.2.3-alpha', '1.2.3-alpha.1', '1.2.3-alpha.beta', '1.2.3-beta', '1.2.3-beta.2',

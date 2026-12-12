@@ -98,7 +98,7 @@ module.exports = suite('updates', [
   {name: 'panel updates: wait for the first healthy controller, then perform just one startup check', allowResourceErrors: true, fn: async t => {
     const fake = controller(t.page, 'updates'), calls = [];
     let offline = true;
-    const healthy = {status: 'ok', sandbox_warmup: 'not_required', storage: {backend: 'sqlite', durability: 'local'}, event_log: {state: 'off'}};
+    const healthy = {status: 'ok', version: panelVersion, sandbox_warmup: 'not_required', storage: {backend: 'sqlite', durability: 'local'}, event_log: {state: 'off'}};
     await fake.route(['GET /api/health'], r => offline ? r.abort('connectionrefused') : json(r, healthy));
     await fake.route(['GET /api/updates'], r => { calls.push('GET'); return json(r, result('ok', null)); });
     await t.page.goto(t.BASE + '?view=settings');
