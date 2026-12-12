@@ -257,6 +257,18 @@ pub(crate) fn get(
             reason: "Repository map needs controller state.".into(),
         };
     };
+    // A Managed read allowlist narrows what the map may reveal. Fail
+    // closed: an unresolvable policy omits the map instead of leaking the
+    // whole checkout.
+    let access = match crate::sandbox::workspace_access(&sandbox.settings, sandbox.agent.as_deref())
+    {
+        Ok(access) => access,
+        Err(reason) => {
+            return View::Unavailable {
+                reason: format!("Repository map policy: {reason}"),
+            };
+        }
+    };
     // A different parser set must never reuse tags from this build.
     let mut identity = root.as_os_str().as_encoded_bytes().to_vec();
     identity.push(0);
@@ -311,8 +323,12 @@ pub(crate) fn get(
         }
     }
     match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(snapshot)) => render(&snapshot, &focus, budget, deadline)
-            .unwrap_or(View::Building { reason: BUILDING }),
+        Ok(Ok(snapshot)) => {
+            // The cache stores tags for the whole checkout; the effective
+            // read restriction applies per viewer, fresh and cached alike.
+            render(&snapshot, access.as_ref(), &focus, budget, deadline)
+                .unwrap_or(View::Building { reason: BUILDING })
+        }
         Ok(Err(reason)) => View::Unavailable { reason },
         Err(_) => View::Building { reason: BUILDING },
     }
@@ -878,8 +894,18 @@ fn signature<'tree>(mut decl: Node<'tree>, name: Node<'tree>, text: &str) -> Str
     }
 }
 
-fn render(snapshot: &Snapshot, focus: &Focus, budget: usize, deadline: Instant) -> Option<View> {
-    let files: Vec<_> = snapshot.files.iter().collect();
+fn render(
+    snapshot: &Snapshot,
+    access: Option<&crate::sandbox::WorkspaceAccess>,
+    focus: &Focus,
+    budget: usize,
+    deadline: Instant,
+) -> Option<View> {
+    let files: Vec<_> = snapshot
+        .files
+        .iter()
+        .filter(|(path, _)| access.is_none_or(|rules| rules.can_read(path)))
+        .collect();
     let mut by_name = HashMap::<&str, Vec<usize>>::new();
     let mut preference = vec![1.0; files.len()];
     let symbols: BTreeSet<_> = focus.focus_symbols.iter().map(String::as_str).collect();
@@ -1052,4 +1078,135 @@ fn line_cost(line: &str) -> usize {
     line.split_whitespace()
         .count()
         .max(line.chars().count().div_ceil(4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{budget, get, Focus, View};
+    use crate::fixture::DisposableRepo;
+    use crate::sandbox::{
+        AgentWorkspaceRules, ProjectSettings, Sandbox, WorkspaceMode, WorkspaceRules,
+    };
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(60);
+
+    fn managed_settings(rules: WorkspaceRules) -> ProjectSettings {
+        let mut settings = ProjectSettings::default();
+        settings.sandbox.workspace = WorkspaceMode::Managed;
+        settings.sandbox.workspace_rules = rules;
+        settings
+    }
+
+    fn fixture(label: &str) -> (DisposableRepo, std::path::PathBuf) {
+        let repo = DisposableRepo::new(label);
+        let state = repo
+            .root
+            .with_file_name(format!("{label}-state-{}", uuid::Uuid::new_v4()));
+        (repo, state)
+    }
+
+    fn rendered_text(view: View) -> String {
+        match view {
+            View::Available { text, .. } => text,
+            other => panic!("the map must be available: {other:?}"),
+        }
+    }
+
+    /// t_961c731c: the map reveals only the files the effective read policy
+    /// admits, on the fresh path and the cached path alike.
+    #[test]
+    fn the_map_filters_unreadable_files_on_fresh_and_cached_paths() {
+        let (repo, state) = fixture("repo-map-policy");
+        let sandbox = Sandbox {
+            settings: managed_settings(WorkspaceRules {
+                read: vec!["app.rs".to_owned()],
+                ..Default::default()
+            }),
+            state_dir: Some(state),
+            ..Default::default()
+        };
+        let root = repo.root.canonicalize().unwrap();
+        // Round 1 indexes fresh; round 2 reads the cache the first wrote.
+        for round in 0..2 {
+            let text = rendered_text(get(
+                &root,
+                sandbox.clone(),
+                Focus::default(),
+                budget(Some(2048), None),
+                WAIT,
+            ));
+            assert!(text.contains("app.rs:"), "round {round}: {text}");
+            assert!(!text.contains("parser.rs:"), "round {round}: {text}");
+            assert!(!text.contains("config.rs:"), "round {round}: {text}");
+        }
+    }
+
+    /// t_961c731c: an unresolvable policy omits the map instead of leaking
+    /// the whole checkout.
+    #[test]
+    fn an_unresolvable_policy_omits_the_map() {
+        let (repo, state) = fixture("repo-map-bad-policy");
+        let sandbox = Sandbox {
+            settings: managed_settings(WorkspaceRules {
+                read: vec!["[".to_owned()],
+                ..Default::default()
+            }),
+            state_dir: Some(state),
+            ..Default::default()
+        };
+        let root = repo.root.canonicalize().unwrap();
+        let view = get(
+            &root,
+            sandbox,
+            Focus::default(),
+            budget(Some(2048), None),
+            WAIT,
+        );
+        match view {
+            View::Unavailable { .. } => {}
+            other => panic!("an invalid policy must omit the map: {other:?}"),
+        }
+    }
+
+    /// t_961c731c: the agent's own read rules narrow the map below the
+    /// project rules.
+    #[test]
+    fn agent_read_rules_narrow_the_map_further() {
+        let (repo, state) = fixture("repo-map-agent");
+        let rules = WorkspaceRules {
+            read: vec![
+                "app.rs".to_owned(),
+                "parser.rs".to_owned(),
+                "config.rs".to_owned(),
+            ],
+            agents: [(
+                "scout".to_owned(),
+                AgentWorkspaceRules {
+                    read: vec!["app.rs".to_owned()],
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let sandbox = Sandbox {
+            settings: managed_settings(rules),
+            state_dir: Some(state),
+            agent: Some("scout".to_owned()),
+            ..Default::default()
+        };
+        let root = repo.root.canonicalize().unwrap();
+        let text = rendered_text(get(
+            &root,
+            sandbox,
+            Focus::default(),
+            budget(Some(2048), None),
+            WAIT,
+        ));
+        assert!(text.contains("app.rs:"), "{text}");
+        assert!(!text.contains("parser.rs:"), "{text}");
+        assert!(!text.contains("config.rs:"), "{text}");
+    }
 }

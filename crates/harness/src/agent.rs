@@ -1604,6 +1604,9 @@ impl AgentLoop {
                                         read_only: true,
                                         state_dir: ctx.services.state_dir.clone(),
                                         environment: options.environment.cloned(),
+                                        // Managed per-agent read rules narrow
+                                        // the map like every other surface.
+                                        agent: Some(agent_name.clone()),
                                         ..Default::default()
                                     },
                                     focus.clone(),

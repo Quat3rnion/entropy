@@ -547,3 +547,84 @@ fn automatic_map_is_dropped_before_tool_history_under_pressure() {
         )
         .unwrap();
 }
+
+/// t_961c731c: a Managed project read allowlist narrows the map the run
+/// prompt prefills, exactly as it narrows every other read surface.
+#[test]
+fn managed_read_rules_filter_the_prompt_prefill() {
+    use harness::agent::{
+        AgentError, AgentLoop, InferenceRoute, InferenceRouter, ModelAdapter, ModelMessage,
+        ModelResponse, ProjectPolicy, RunOptions,
+    };
+    use harness::tool_permissions::{PermissionSet, ToolPermission};
+    use harness::tools::{ToolContext, ToolRegistry, ToolServices};
+    use std::sync::Arc;
+
+    const GOAL: &str = "Read app.rs";
+    struct Prefill;
+    impl ModelAdapter for Prefill {
+        fn route(&self) -> InferenceRoute {
+            InferenceRoute::Scripted
+        }
+        fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+            Some(("fixture".into(), Some(32_768), 0))
+        }
+        fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+            let text = match &messages[1] {
+                ModelMessage::User(text) => text,
+                other => panic!("expected a user message: {other:?}"),
+            };
+            assert!(text.contains("[Repository map:"), "{text}");
+            assert!(text.contains("app.rs:"), "{text}");
+            assert!(!text.contains("parser.rs:"), "{text}");
+            assert!(!text.contains("config.rs:"), "{text}");
+            Ok(ModelResponse::Text("Filtered.".into()))
+        }
+    }
+
+    let f = Fixture::new();
+    assert_eq!(
+        f.settings(json!({
+            "sandbox": {
+                "workspace": "managed",
+                "workspace_rules": {"read": ["app.rs"]}
+            }
+        }))
+        .0,
+        200
+    );
+    f.controller
+        .permissions
+        .set("map-worker", &PermissionSet::new(ToolPermission::Allow))
+        .unwrap();
+    let ctx = ToolContext {
+        root: f.repo.root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(f.repo.root.clone())),
+        card_id: "fixture".into(),
+        owner: "map-worker".into(),
+        services: ToolServices {
+            agent: Some("map-worker".into()),
+            project: Some(f.project.clone()),
+            state_dir: Some(f.controller.dir.clone()),
+            ..Default::default()
+        },
+        board: Some(f.controller.board.clone()),
+        journal: None,
+    };
+    let agent = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(Prefill)]),
+        ToolRegistry::builtins(),
+    );
+    agent
+        .run_with(
+            GOAL,
+            ProjectPolicy::scripted(),
+            &ctx,
+            RunOptions {
+                permissions: Some(&f.controller.permissions),
+                repo_map: Some(harness::repo_map::Focus::default()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
