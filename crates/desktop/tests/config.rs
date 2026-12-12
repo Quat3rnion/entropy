@@ -30,6 +30,57 @@ fn saves_a_valid_url_and_limits_the_panel_to_its_origin() {
 }
 
 #[test]
+fn blob_images_are_allowed_only_in_img_src() {
+    let config = Config::parse("https://panel.example.test:8443/").unwrap();
+    let origin = config.origin();
+    let csp = config.csp();
+    let mut directives: Vec<(&str, Vec<&str>)> = csp
+        .split(';')
+        .map(|directive| {
+            let mut parts = directive.split_whitespace();
+            (parts.next().unwrap_or(""), parts.collect())
+        })
+        .collect();
+    // The chat composer previews an attached image with a blob: URL that this
+    // page created. Only img-src may allow that scheme.
+    let img = directives
+        .iter()
+        .find(|(name, _)| *name == "img-src")
+        .expect("the policy has an img-src directive");
+    assert_eq!(
+        img.1,
+        [origin.as_str(), "blob:"],
+        "blob: is the only added image source"
+    );
+    for (name, sources) in &directives {
+        if *name != "img-src" {
+            assert!(
+                !sources.iter().any(|source| source.starts_with("blob:")),
+                "{name} must not allow blob:"
+            );
+        }
+    }
+    // No other rule changes: the same directives, each with its former sources.
+    let mut expected: Vec<(&str, Vec<&str>)> = vec![
+        ("default-src", vec!["'none'"]),
+        ("script-src", vec![origin.as_str()]),
+        ("style-src", vec![origin.as_str(), "'unsafe-inline'"]),
+        ("font-src", vec![origin.as_str()]),
+        ("connect-src", vec![origin.as_str()]),
+        ("media-src", vec![origin.as_str()]),
+        ("frame-src", vec![origin.as_str()]),
+        ("worker-src", vec!["'none'"]),
+        ("form-action", vec![origin.as_str()]),
+        ("base-uri", vec!["'none'"]),
+        ("object-src", vec!["'none'"]),
+        ("img-src", vec![origin.as_str(), "blob:"]),
+    ];
+    directives.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(directives, expected, "only img-src gained a source");
+}
+
+#[test]
 fn refuses_credentials_queries_and_non_web_schemes() {
     for url in [
         "file:///home/user/index.html",

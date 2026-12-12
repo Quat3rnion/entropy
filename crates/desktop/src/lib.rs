@@ -115,11 +115,13 @@ impl Config {
     }
 
     /// This is the WebKit default policy, not a policy limited to local assets.
-    /// Style attributes are necessary for the panel's theme tokens.
+    /// Style attributes are necessary for the panel's theme tokens. The blob:
+    /// image source is necessary because the chat composer previews an
+    /// attachment with an object URL this page created.
     pub fn csp(&self) -> String {
         let origin = self.origin();
         format!("default-src 'none'; script-src {origin}; style-src {origin} 'unsafe-inline'; \
-            img-src {origin}; font-src {origin}; connect-src {origin}; media-src {origin}; \
+            img-src {origin} blob:; font-src {origin}; connect-src {origin}; media-src {origin}; \
             frame-src {origin}; worker-src 'none'; form-action {origin}; base-uri 'none'; object-src 'none'")
     }
 }
