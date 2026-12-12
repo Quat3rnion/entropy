@@ -14,13 +14,14 @@ use std::sync::Arc;
 
 struct Fixture {
     repo: DisposableRepo,
-    board: Arc<Board>,
+    _state: DisposableRepo,
     ctx: ToolContext<'static>,
 }
 
 fn fixture(mode: Mode) -> Fixture {
     let repo = DisposableRepo::new("windows-terminal-tool");
-    let state = repo.root.join("state");
+    let state_repo = DisposableRepo::new("windows-terminal-state");
+    let state = state_repo.root.join("state");
     std::fs::create_dir_all(&state).expect("create the state directory");
     let board = Arc::new(Board::open_in_memory().expect("open the board"));
     let project = board.create_project("demo").expect("create the project");
@@ -42,7 +43,11 @@ fn fixture(mode: Mode) -> Fixture {
         board: Some(board.clone()),
         journal: None,
     };
-    Fixture { repo, board, ctx }
+    Fixture {
+        repo,
+        _state: state_repo,
+        ctx,
+    }
 }
 
 fn call(

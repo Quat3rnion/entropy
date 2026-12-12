@@ -378,12 +378,29 @@ mod conpty {
                         io::Error::new(io::ErrorKind::InvalidInput, err)
                     })?;
             let list = unsafe { std::alloc::alloc(layout) } as *mut c_void;
+            if list.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut list_size) } == 0 {
+                let err = io::Error::last_os_error();
+                unsafe { std::alloc::dealloc(list.cast(), layout) };
+                fail(
+                    std::ptr::null_mut(),
+                    input_write,
+                    output_read,
+                    std::ptr::null_mut(),
+                    pc,
+                );
+                return Err(io::Error::other(format!(
+                    "InitializeProcThreadAttributeList: {err}"
+                )));
+            }
             if unsafe {
                 UpdateProcThreadAttribute(
                     list,
                     0,
                     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                    &pc as *const HPCON as *const c_void,
+                    pc as *const c_void,
                     std::mem::size_of::<HPCON>(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
@@ -417,7 +434,18 @@ mod conpty {
             let cwd_wide = wide(&cwd.to_string_lossy());
             // The block is sorted and double-NUL terminated so the child's
             // environment routines read it exactly as the parent intended.
-            let env_wide = crate::windows_terminal::process_env_block(env);
+            let mut environment = env.to_vec();
+            for key in ["SystemRoot", "WINDIR", "ComSpec", "PATH"] {
+                if !environment
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(key))
+                {
+                    if let Ok(value) = std::env::var(key) {
+                        environment.push((key.to_owned(), value));
+                    }
+                }
+            }
+            let env_wide = crate::windows_terminal::process_env_block(&environment);
             let mut info = STARTUPINFOEXW::default();
             info.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
             info.lpAttributeList = list;
@@ -443,12 +471,12 @@ mod conpty {
                     &mut pi,
                 )
             };
+            let create_error = (created == 0).then(io::Error::last_os_error);
             unsafe {
                 DeleteProcThreadAttributeList(list);
                 std::alloc::dealloc(list as *mut u8, layout);
             }
-            if created == 0 {
-                let err = io::Error::last_os_error();
+            if let Some(err) = create_error {
                 fail(
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),

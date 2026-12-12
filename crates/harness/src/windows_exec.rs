@@ -127,6 +127,9 @@ pub(crate) fn command(root: &Path, target: &str) -> Command {
         .current_dir(root)
         .env_clear();
     for key in [
+        "SystemRoot",
+        "WINDIR",
+        "ComSpec",
         "PATH",
         "HOME",
         "LANG",
