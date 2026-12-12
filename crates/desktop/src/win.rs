@@ -55,7 +55,7 @@ use webview2_com::{
     GetCookiesCompletedHandler, Microsoft::Web::WebView2::Win32::*,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    SourceChangedEventHandler, WebMessageReceivedEventHandler,
+    SourceChangedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::{
     core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR},
@@ -410,6 +410,47 @@ fn start_panel(app: tauri::AppHandle, choice: Choice) -> Result<(), Box<dyn Erro
         settings.SetIsStatusBarEnabled(false)?;
         settings.SetAreDevToolsEnabled(false)?;
         settings.SetIsWebMessageEnabled(true)?;
+    }
+    // Navigation cancellation alone can race Chromium's network requests.
+    // Intercept document loads, including iframe requests, before navigation.
+    unsafe {
+        let policy = config.clone();
+        let denied = environment.CreateWebResourceResponse(
+            None,
+            403,
+            windows::core::w!("Forbidden"),
+            windows::core::w!("Cache-Control: no-store"),
+        )?;
+        webview
+            .cast::<ICoreWebView2_22>()?
+            .AddWebResourceRequestedFilterWithRequestSourceKinds(
+                windows::core::w!("*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            )?;
+        webview.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
+                let Some(args) = args else {
+                    if let Some(view) = sender {
+                        view.Stop()?;
+                    }
+                    return Ok(());
+                };
+                let mut uri = PWSTR::null();
+                let allowed = args.Request().and_then(|req| req.Uri(&mut uri)).is_ok()
+                    && window_bridge::navigation_allowed(&policy, &take_pwstr(uri));
+                if !allowed {
+                    if let Err(err) = args.SetResponse(&denied) {
+                        if let Some(view) = sender {
+                            view.Stop()?;
+                        }
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            })),
+            std::ptr::null_mut(),
+        )?;
     }
     // The panel script carries the bridge on WebView2: there are no script
     // worlds, so the native origin and code checks are the enforcement.
