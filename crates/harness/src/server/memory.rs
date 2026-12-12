@@ -47,16 +47,36 @@ impl Api {
                 if !run.applied {
                     return bad("dream run was only a preview");
                 }
+                // Report what actually happened: count real successes and keep
+                // every failure visible instead of echoing the requested counts.
+                let mut restored = 0usize;
+                let mut failed: Vec<Value> = Vec::new();
                 for entry in &run.preimages {
-                    let _ = self.controller.memory.upsert(entry);
+                    match self.controller.memory.upsert(entry) {
+                        Ok(_) => restored += 1,
+                        Err(err) => failed.push(json!({
+                            "phase": "restore",
+                            "id": entry.id,
+                            "error": err.to_string(),
+                        })),
+                    }
                 }
+                let mut retracted = 0usize;
                 for created in &run.created {
-                    let _ = self.controller.memory.retract(created);
+                    match self.controller.memory.retract(created) {
+                        Ok(_) => retracted += 1,
+                        Err(err) => failed.push(json!({
+                            "phase": "retract",
+                            "id": created,
+                            "error": err.to_string(),
+                        })),
+                    }
                 }
                 ok(json!({
                     "id": id,
-                    "restored": run.preimages.len(),
-                    "retracted": run.created.len()
+                    "restored": restored,
+                    "retracted": retracted,
+                    "failed": failed,
                 }))
             }
             GetMemoryStats => match self.controller.memory.stats() {

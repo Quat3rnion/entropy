@@ -297,9 +297,10 @@ impl MemoryGraphStore {
             .collect();
         let mut filter = filter.clone();
         filter.include_inactive = false;
-        if filter.limit == 0 {
-            filter.limit = 8;
-        }
+        // Rank every candidate first, then apply the result limit. Listing with
+        // a limit would drop older matches before they are ever scored.
+        let result_limit = if filter.limit == 0 { 8 } else { filter.limit };
+        filter.limit = 0;
         let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
         let matches_query = |entry: &MemoryEntry| -> bool {
             if tokens.is_empty() {
@@ -365,7 +366,7 @@ impl MemoryGraphStore {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.entry.updated_at.cmp(&a.entry.updated_at))
         });
-        hits.truncate(filter.limit);
+        hits.truncate(result_limit);
         for hit in &hits {
             let _ = self.touch(&hit.entry.id);
         }
@@ -756,19 +757,30 @@ impl SqliteMemoryGraphStore {
     }
 
     fn touch(&self, id: &str) -> Result<(), MemoryError> {
-        let Some(mut entry) = self.get(id)? else {
-            return Err(MemoryError::NotFound(id.to_string()));
-        };
+        // Reserve the writer before reading so another connection cannot
+        // correct or retract this entry between the read and the update.
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        let mut entry = tx
+            .query_row(
+                "SELECT data FROM memory_entries WHERE id = ?1",
+                params![id],
+                Self::parse,
+            )
+            .optional()
+            .map_err(|e| MemoryError::Io(e.to_string()))?
+            .ok_or_else(|| MemoryError::NotFound(id.to_string()))?;
         entry.access_count = entry.access_count.saturating_add(1);
         entry.last_accessed = Some(Utc::now());
         let data = serde_json::to_string(&entry).map_err(|e| MemoryError::Io(e.to_string()))?;
-        let conn = self.lock()?;
-        conn.execute(
+        tx.execute(
             "UPDATE memory_entries SET data = ?2 WHERE id = ?1",
             params![id, data],
         )
         .map_err(|e| MemoryError::Io(e.to_string()))?;
-        Ok(())
+        tx.commit().map_err(|e| MemoryError::Io(e.to_string()))
     }
 
     fn delete(&self, id: &str) -> Result<(), MemoryError> {

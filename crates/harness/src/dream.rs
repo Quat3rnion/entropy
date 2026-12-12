@@ -127,7 +127,10 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
                 .intersection(&token_sets[right])
                 .filter(|token| token.len() >= 4)
                 .count();
-            if shared >= 2 {
+            // Only merge entries that live in the exact same scope, so a
+            // consolidation never gathers evidence across projects or from
+            // global scope and never supersedes an entry outside its scope.
+            if shared >= 2 && candidates[left].scope == candidates[right].scope {
                 let a = root(&mut parent, left);
                 let b = root(&mut parent, right);
                 if a != b {
@@ -217,7 +220,9 @@ pub fn sweep(store: &MemoryGraphStore, options: &DreamOptions) -> Result<DreamRe
                         .any(|index| token_sets[*index].contains(*token))
                 })
                 .count();
-            if shared >= 2 {
+            if shared >= 2
+                && candidates[themes[left][0]].scope == candidates[themes[right][0]].scope
+            {
                 proposals.push(DreamProposal {
                     id: format!("dl-{}-{right}", Uuid::new_v4()),
                     action: DreamAction::Link {
