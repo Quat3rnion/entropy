@@ -260,3 +260,16 @@ jobs:
       - name: Test Windows SSH client process containment
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         run: cargo test --locked -p harness --test windows_ssh
+      - name: Stage the Windows installer from the test build
+        env:
+          ENTROPY_WINDOWS_SKIP_BUILD: '1'
+          ENTROPY_RELEASE_TAG: v0.4.0-ci
+        run: |
+          export CARGO_TARGET_DIR="$PWD/installer-input"
+          mkdir -p "$CARGO_TARGET_DIR/release"
+          cp target/debug/entropy-{desktop,server}.exe "$CARGO_TARGET_DIR/release/"
+          bash scripts/release-windows.sh out
+          test -s out/entropy-windows-x86_64-setup.exe
+      - name: Verify Windows install and uninstall
+        shell: pwsh
+        run: ./scripts/test-windows-installer.ps1
