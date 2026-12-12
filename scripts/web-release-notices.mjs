@@ -1,5 +1,5 @@
 import {createRequire} from 'node:module';
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {resolve, sep} from 'node:path';
 
 const require = createRequire(resolve('package.json'));
@@ -37,7 +37,7 @@ for (const name of Object.keys(packages[''].dependencies)) {
   if (!bundled.has(`node_modules/${name}`)) throw new Error(`Missing bundled package: ${name}`);
 }
 
-const accepted = new Set(['MIT', 'Apache-2.0', '(MPL-2.0 OR Apache-2.0)', 'OFL-1.1']);
+const accepted = new Set(['MIT', 'Apache-2.0', '(MPL-2.0 OR Apache-2.0)', 'OFL-1.1', 'ISC']);
 const read = file => readFileSync(file, 'utf8').replaceAll('\r\n', '\n').trimEnd();
 console.log('\n## Web panel\n');
 for (const key of [...bundled].sort()) {
@@ -45,7 +45,10 @@ for (const key of [...bundled].sort()) {
   const name = key.split('node_modules/').at(-1);
   if (!accepted.has(license)) throw new Error(`Review the licence of ${name} ${version}: ${license}`);
   let notice;
-  switch (name) {
+  if (name.startsWith('@firebase/') && license === 'Apache-2.0' && !existsSync(`${key}/LICENSE`)) {
+    // The Firebase npm archives do not carry the upstream LICENSE file.
+    notice = read('../packaging/apache-license.txt');
+  } else switch (name) {
     case 'qrcode-generator': {
       // The npm archive contains the copyright header but not the MIT text.
       const copyright = read(`${key}/dist/qrcode.mjs`).match(/^\/\/ (Copyright .+)$/m);
