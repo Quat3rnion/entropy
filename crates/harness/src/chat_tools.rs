@@ -1023,6 +1023,9 @@ pub(crate) mod provider_recovery_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         for (status, max_retries, expected) in [
             (429u16, Some(0u32), 1usize),
+            // An unset policy is the promise the settings UI makes for an
+            // empty field: exactly one attempt, never a silent retry.
+            (429, None, 1),
             (429, Some(2), 3),
             // 502 is an unknown outcome: the request may have run.
             (502, Some(2), 1),

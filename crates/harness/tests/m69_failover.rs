@@ -118,8 +118,11 @@ impl Fixture {
         let (a, b) = (create("A", "model-a", a), create("B", "model-b", b));
         // Windows leave room for the chat schema and guide; the fallback
         // stays smaller than the primary, which is what these tests exercise.
+        // The retry budget is stated explicitly because these tests exercise
+        // the retry path; an unset policy means one attempt.
         for (id, window) in [(&a, 64_000), (&b, 32_000)] {
             let mut provider = controller.providers.get(id).unwrap().unwrap();
+            provider.max_retries = Some(4);
             provider
                 .context_windows
                 .insert(provider.model.clone(), window);

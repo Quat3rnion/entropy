@@ -325,7 +325,7 @@ fn check_inline_head(case: &str) {
     let c = Arc::new(Controller::open_fixture(&Controller::scratch("m46-retry-fifo"), 1).unwrap());
     let project = c.board.create_project("demo").unwrap().id;
     let server = Server::http("127.0.0.1:0").unwrap();
-    let provider = c
+    let mut provider = c
         .providers
         .create(
             "mock",
@@ -335,6 +335,10 @@ fn check_inline_head(case: &str) {
             AuthSource::None,
         )
         .unwrap();
+    // These queue-head tests exercise the retry path, so the fixture states
+    // the retry budget explicitly; an unset policy means one attempt.
+    provider.max_retries = Some(4);
+    c.providers.upsert(&provider).unwrap();
     c.routes
         .upsert(&ModelRoute {
             key: "orchestrator".into(),
@@ -624,7 +628,7 @@ fn review_due_sweep_does_not_start_a_prompt_that_is_waiting_to_retry() {
     let c = Arc::new(Controller::open_fixture(&Controller::scratch("m46-due-claim"), 1).unwrap());
     let project = c.board.create_project("demo").unwrap().id;
     let server = Server::http("127.0.0.1:0").unwrap();
-    let provider = c
+    let mut provider = c
         .providers
         .create(
             "mock",
@@ -634,6 +638,10 @@ fn review_due_sweep_does_not_start_a_prompt_that_is_waiting_to_retry() {
             AuthSource::None,
         )
         .unwrap();
+    // This test waits for its retry, so the fixture states the retry budget
+    // explicitly; an unset policy means one attempt.
+    provider.max_retries = Some(4);
+    c.providers.upsert(&provider).unwrap();
     c.routes
         .upsert(&ModelRoute {
             key: "orchestrator".into(),
@@ -751,7 +759,7 @@ fn check_inline_route_retry(route_changed: bool, already_queued: bool) {
     let c = Arc::new(Controller::open_fixture(&Controller::scratch("m46-drain-route"), 1).unwrap());
     let server = Server::http("127.0.0.1:0").unwrap();
     let provider = |name| {
-        let provider = c
+        let mut provider = c
             .providers
             .create(
                 name,
@@ -761,6 +769,11 @@ fn check_inline_route_retry(route_changed: bool, already_queued: bool) {
                 AuthSource::None,
             )
             .unwrap();
+        // These route-retry tests exercise the retry path, so the fixture
+        // states the retry budget explicitly; an unset policy means one
+        // attempt.
+        provider.max_retries = Some(4);
+        c.providers.upsert(&provider).unwrap();
         ModelTarget {
             provider_id: provider.id,
             model: provider.model,

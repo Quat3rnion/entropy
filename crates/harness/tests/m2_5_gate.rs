@@ -20,18 +20,55 @@ fn integration_tests_open_offline_controller_fixtures() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap();
-    fn check(path: &std::path::Path, violations: &mut Vec<std::path::PathBuf>) {
+    // The specific intentional production opens: each test contrasts the
+    // normal open with a quiet or read-only surface, so only these call
+    // sites may use Controller::open. Any other use stays a violation.
+    let intentional: &[(&str, &str)] = &[
+        (
+            "harness/tests/readonly_open.rs",
+            "quiet_open_keeps_orphaned_running_sessions_untouched",
+        ),
+        (
+            "harness/tests/readonly_open.rs",
+            "quiet_open_never_refreshes_pricing_over_the_network",
+        ),
+        (
+            "cli/tests/cli_guards.rs",
+            "read_only_sessions_command_does_not_run_recovery",
+        ),
+    ];
+    fn check(
+        path: &std::path::Path,
+        root: &std::path::Path,
+        intentional: &[(&str, &str)],
+        violations: &mut Vec<std::path::PathBuf>,
+    ) {
         if path.is_dir() {
             for item in std::fs::read_dir(path).unwrap() {
-                check(&item.unwrap().path(), violations);
+                check(&item.unwrap().path(), root, intentional, violations);
             }
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             let production_open = ["Controller::", "open("].concat();
-            if std::fs::read_to_string(path)
+            let relative = path
+                .strip_prefix(root)
                 .unwrap()
-                .contains(&production_open)
-            {
-                violations.push(path.to_owned());
+                .to_string_lossy()
+                .into_owned();
+            let mut current_fn = String::new();
+            for line in std::fs::read_to_string(path).unwrap().lines() {
+                if let Some(name) = line
+                    .trim_start()
+                    .strip_prefix("fn ")
+                    .and_then(|rest| rest.split('(').next())
+                {
+                    current_fn = name.to_owned();
+                }
+                if line.contains(&production_open)
+                    && !intentional.contains(&(relative.as_str(), current_fn.as_str()))
+                {
+                    violations.push(path.to_owned());
+                    break;
+                }
             }
         }
     }
@@ -39,11 +76,21 @@ fn integration_tests_open_offline_controller_fixtures() {
     for entry in std::fs::read_dir(crates).unwrap() {
         let tests = entry.unwrap().path().join("tests");
         if tests.is_dir() {
-            check(&tests, &mut violations);
+            check(&tests, &crates, intentional, &mut violations);
         }
     }
-    check(&crates.join("cli/src/m100_tui.rs"), &mut violations);
-    check(&crates.join("cli/src/tui/tests.rs"), &mut violations);
+    check(
+        &crates.join("cli/src/m100_tui.rs"),
+        &crates,
+        intentional,
+        &mut violations,
+    );
+    check(
+        &crates.join("cli/src/tui/tests.rs"),
+        &crates,
+        intentional,
+        &mut violations,
+    );
     assert!(
         violations.is_empty(),
         "use Controller::open_fixture: {violations:?}"

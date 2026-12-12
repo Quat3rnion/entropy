@@ -644,7 +644,7 @@ fn chat_counts_streamed_reasoning_requests_errors_and_tools() {
         .sessions
         .create("orchestrator", &project.id, "Chat")
         .unwrap();
-    let provider = api
+    let mut provider = api
         .controller
         .providers
         .create(
@@ -655,6 +655,10 @@ fn chat_counts_streamed_reasoning_requests_errors_and_tools() {
             AuthSource::None,
         )
         .unwrap();
+    // This test counts the retries of one failing turn, so the fixture
+    // states the retry budget explicitly; an unset policy means one attempt.
+    provider.max_retries = Some(4);
+    api.controller.providers.upsert(&provider).unwrap();
     let turn = |text| {
         api.controller
             .chat(
