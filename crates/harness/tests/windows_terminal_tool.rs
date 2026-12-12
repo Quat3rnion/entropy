@@ -89,6 +89,10 @@ fn mode_off_runs_commands_through_a_persistent_terminal_session() {
     let fx = fixture(Mode::Off);
     let sub = fx.repo.root.join("nested");
     std::fs::create_dir_all(&sub).expect("create the nested directory");
+    // A relative read checks the directory itself even when TEMP uses an
+    // 8.3 alias and PowerShell reports the long path.
+    let marker = uuid::Uuid::new_v4().to_string();
+    std::fs::write(sub.join("cwd.txt"), &marker).expect("write nested marker");
     let first = call(
         &fx,
         "managed_shell",
@@ -106,14 +110,11 @@ fn mode_off_runs_commands_through_a_persistent_terminal_session() {
     let second = call(
         &fx,
         "managed_shell",
-        json!(format!(
-            "if ((Get-Location).ProviderPath -eq '{}') {{ Write-Output 'cwd-restored' }} else {{ Write-Output (Get-Location).ProviderPath }}",
-            sub.to_string_lossy().replace('\'', "''")
-        )),
+        json!("Get-Content -LiteralPath '.\\cwd.txt' -Raw -ErrorAction Stop"),
     )
     .expect("the session stays open for the next command");
     assert!(
-        second.contains("cwd-restored"),
+        second.contains(&marker),
         "the session did not persist the cwd: {second}"
     );
     // And the management tool sees the session the commands created.
