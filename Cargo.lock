@@ -2283,6 +2283,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "entropy-push-relay"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.23.1",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tiny_http",
+ "uuid",
+]
+
+[[package]]
 name = "entropy-server"
 version = "0.3.2"
 dependencies = [
