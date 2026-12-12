@@ -1624,6 +1624,7 @@ impl Sandbox {
         wsl: &WslOptions,
     ) -> Result<SpawnDecision, String> {
         if self.mode() == Mode::Off {
+            crate::wsl::require_surface(wsl.distro.as_deref())?;
             let env = WslEnv::gather();
             let forwarded = env.projected();
             let argv = crate::wsl::unconfined_argv(&Self::wsl_unconfined_input(
@@ -2102,6 +2103,7 @@ impl Sandbox {
             .collect::<Option<Vec<_>>>()
             .ok_or("WSL worker arguments must be valid Unicode".to_string())?;
         if self.mode() == Mode::Off {
+            crate::wsl::require_surface(wsl.distro.as_deref())?;
             let env = WslEnv::gather();
             let forwarded = env.projected();
             let argv = crate::wsl::unconfined_argv(&Self::wsl_unconfined_input(

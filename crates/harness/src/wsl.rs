@@ -750,6 +750,15 @@ mod probe {
 #[cfg(windows)]
 pub use probe::{command, probe};
 
+/// Explicitly disabling confinement does not make a missing distro usable.
+#[cfg(windows)]
+pub(crate) fn require_surface(distro: Option<&str>) -> Result<(), String> {
+    match probe(distro) {
+        Err(Unavailable::Surface(reason)) => Err(format!("WSL2 {reason}")),
+        Ok(()) | Err(Unavailable::Confinement(_)) => Ok(()),
+    }
+}
+
 /// Run one worker command through the project's WSL2 surface, for the
 /// Windows-only integration test `tests/windows_wsl.rs`. Returns the
 /// process output, the unconfined reason and the interruption reason.

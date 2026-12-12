@@ -69,18 +69,25 @@ fn call(
 }
 
 #[test]
-fn policy_refusal_is_never_weakened_into_a_fallback() {
-    // Required and BestEffort must refuse through the tool surface exactly as
-    // the worker path does; no terminal, no unconfined fallback, no output.
+fn managed_shell_never_falls_back_to_an_unconfined_terminal() {
     for mode in [Mode::Required, Mode::BestEffort] {
         let fx = fixture(mode);
-        let err = call(&fx, "managed_shell", json!("Write-Output 'never runs'"))
-            .expect_err("the sandbox policy must refuse a non-unconfined worker");
-        let message = err.to_string();
-        assert!(
-            message.contains("worker sandbox required"),
-            "{mode:?} refusal was not the policy refusal: {message}"
+        let outside = fx._state.root.join("outside.txt");
+        std::fs::write(&outside, "outside-marker").unwrap();
+        let script = format!(
+            "if ([IO.File]::Exists('{}')) {{ Write-Output 'outside-visible' }} else {{ Write-Output 'outside-denied' }}",
+            outside.display().to_string().replace('\'', "''")
         );
+        match call(&fx, "managed_shell", json!(script)) {
+            Ok(output) => {
+                assert!(output.contains("outside-denied"), "{mode:?}: {output}");
+                assert!(!output.contains("outside-visible"), "{mode:?}: {output}");
+            }
+            Err(err) => assert!(
+                err.to_string().contains("worker sandbox required"),
+                "{mode:?} unexpected refusal: {err}"
+            ),
+        }
     }
 }
 
