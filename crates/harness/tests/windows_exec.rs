@@ -79,20 +79,6 @@ fn wait_for_pid(pidfile: &Path, child: &mut std::process::Child) -> u32 {
     }
 }
 
-// Run a second copy of this test binary under the worker. No second shell,
-// nested quoting or PowerShell startup profile is involved in readiness.
-#[test]
-fn job_descendant() {
-    let Some(path) = std::env::var_os("ENTROPY_TEST_CHILD_PID_FILE") else {
-        return;
-    };
-    let path = PathBuf::from(path);
-    let ready = path.with_extension("ready");
-    std::fs::write(&ready, std::process::id().to_string()).unwrap();
-    std::fs::rename(ready, path).unwrap();
-    std::thread::sleep(Duration::from_secs(120));
-}
-
 #[test]
 fn unconfined_command_runs_through_powershell() {
     let root = temp_root("run");
@@ -113,15 +99,10 @@ fn unconfined_command_runs_through_powershell() {
 fn closing_the_job_kills_the_whole_tree() {
     let root = temp_root("job");
     let pidfile = root.join("child.pid");
-    // Let the descendant report its own readiness. Keep the parent alive
-    // until job close so shell teardown cannot race the liveness check.
-    let escape = |p: &Path| p.to_str().unwrap().replace('\'', "''");
-    let script = format!(
-        "$ErrorActionPreference='Stop'; [Environment]::SetEnvironmentVariable('ENTROPY_TEST_CHILD_PID_FILE','{}'); & '{}' '--exact' 'job_descendant' '--nocapture'; exit $LASTEXITCODE\n",
-        escape(&pidfile),
-        escape(&std::env::current_exe().unwrap())
-    );
-    let (mut child, mut job) = spawn_script(&root, &script).expect("spawn the worker");
+    // Use a script file so the descendant never consumes the worker's stdin.
+    std::fs::write(root.join("child.ps1"), "[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child.ready'), [string]$PID)\n[IO.File]::Move((Join-Path $PSScriptRoot 'child.ready'), (Join-Path $PSScriptRoot 'child.pid'))\nStart-Sleep -Seconds 120\n").unwrap();
+    let script = "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-NonInteractive','-File','child.ps1' -PassThru -NoNewWindow; $p.WaitForExit(); exit $p.ExitCode\n";
+    let (mut child, mut job) = spawn_script(&root, script).expect("spawn the worker");
     let pid = wait_for_pid(&pidfile, &mut child);
     assert_ne!(pid, child.id());
     assert!(child.try_wait().unwrap().is_none(), "worker exited early");

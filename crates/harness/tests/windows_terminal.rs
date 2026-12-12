@@ -102,7 +102,11 @@ fn session_runs_a_command_and_records_its_state() {
     assert!(interrupted.is_none(), "the command was not cancelled");
     assert_eq!(code, 7, "the session reports the child's exit code");
     let stdout = String::from_utf8_lossy(&output);
-    assert!(stdout.contains("entropy-w6-hello"), "stdout was: {stdout}");
+    assert!(
+        stdout.contains("entropy-w6-hello"),
+        "state written: {}; stdout was: {stdout}",
+        root.join("run.json").is_file()
+    );
     // The state file records the cwd the session ended in.
     let state_file = root.join("run.json");
     wait_for_file(&state_file);
@@ -260,7 +264,7 @@ fn resize_changes_the_console_size_the_child_sees() {
     let second = root.join("width2.txt");
     let flag = root.join("flag");
     let command = format!(
-        "[Console]::WindowWidth | Out-File -FilePath '{}' -NoNewline -Encoding ascii; while (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 50 }}; Start-Sleep -Milliseconds 200; [Console]::WindowWidth | Out-File -FilePath '{}' -NoNewline -Encoding ascii",
+        "[IO.File]::WriteAllText('{}', [string]$Host.UI.RawUI.WindowSize.Width); while (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 50 }}; Start-Sleep -Milliseconds 200; [IO.File]::WriteAllText('{}', [string]$Host.UI.RawUI.WindowSize.Width)",
         first.display(),
         flag.display(),
         second.display()

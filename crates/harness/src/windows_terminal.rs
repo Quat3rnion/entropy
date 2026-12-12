@@ -68,7 +68,7 @@ pub fn session_script(
     }
     script.push_str(&format!(
         "$entropyCode = 0\n\
-         try {{\n& {{ {command}\n}}\n\
+         try {{\n& {{ {command}\n}} | Out-Default\n\
          if ($null -ne $LASTEXITCODE) {{ $entropyCode = $LASTEXITCODE }}\n\
          }} finally {{\n\
          $entropyCurrent = [Environment]::GetEnvironmentVariables()\n\
@@ -759,7 +759,7 @@ mod session_tests {
         assert!(script.contains("Set-Location -LiteralPath '/workspace/project'"));
         assert!(script.contains("[Environment]::SetEnvironmentVariable('FOO', 'bar')"));
         assert!(script.contains("[Environment]::SetEnvironmentVariable('GONE', $null)"));
-        assert!(script.contains("& { git status\n}"));
+        assert!(script.contains("& { git status\n} | Out-Default"));
         assert!(script.contains("exit $entropyCode"));
         assert!(script.contains(&state_file.to_string_lossy().replace('\'', "")));
         // ConPTY merges the streams; the session never splits stderr.
