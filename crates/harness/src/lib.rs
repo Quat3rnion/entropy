@@ -38,6 +38,24 @@ pub mod delegation;
 pub mod discord;
 pub mod dispatch;
 pub mod docs_cache;
+#[cfg(windows)]
+mod dpapi;
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_dpapi.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod dpapi_seam {
+    pub use crate::dpapi::KEY_FILE_TAG;
+}
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_dpapi.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod hosts_seam {
+    pub use crate::hosts::ssh_seam::{
+        capture_for_test, check_thread_owner, key_file, with_plain_key, Output,
+    };
+}
 pub mod dream;
 #[doc(hidden)]
 pub mod editor_chat;

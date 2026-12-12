@@ -254,3 +254,9 @@ jobs:
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         timeout-minutes: 15
         run: cargo test --locked -p harness --test windows_terminal_tool
+      - name: Test Windows DPAPI and managed key migration
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        run: cargo test --locked -p harness --test windows_dpapi
+      - name: Test Windows SSH client process containment
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        run: cargo test --locked -p harness --test windows_ssh

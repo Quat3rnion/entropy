@@ -2,6 +2,10 @@
 //!
 //! The database belongs in the trusted controller state directory. It stores
 //! only keys and authenticated ciphertext, never named secrets or token values.
+//!
+//! On Windows the database file carries an owner-only DACL and every token is
+//! AES-256-GCM ciphertext under the DPAPI-protected data key (W5), so the
+//! rows need no further wrap: a reader of the file sees ciphertext only.
 
 use crate::forge::gitea_api::Instance;
 use crate::forge_instances::InstanceKind;
@@ -243,7 +247,7 @@ fn credential_key(kind: InstanceKind, instance: &Instance) -> (&'static str, &st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
@@ -313,10 +317,13 @@ mod tests {
             Some(NEW)
         );
         let db = dir.0.join(FILE);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&db).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        #[cfg(windows)]
+        assert!(crate::owner_only::is_owner_only(&db).expect("the ACL check must run"));
         for entry in fs::read_dir(&dir.0).unwrap() {
             let bytes = fs::read(entry.unwrap().path()).unwrap();
             for token in [OLD, NEW] {

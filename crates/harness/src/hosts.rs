@@ -5,6 +5,14 @@ mod runs;
 mod ssh;
 mod tasks;
 
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_dpapi.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub(crate) mod ssh_seam {
+    pub use super::ssh::{capture_for_test, check_thread_owner, key_file, with_plain_key, Output};
+}
+
 pub(crate) use probes::{add_probe, fire_probe, run_probe};
 pub(crate) use runs::{
     agent, apply, approve, get as get_run, prepare_rollback, progress, recover, rollback,
