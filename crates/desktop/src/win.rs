@@ -226,7 +226,7 @@ fn close_mutes_window(app: &tauri::AppHandle) {
 /// private paths, and the mutes of the current registration.
 #[tauri::command]
 async fn mutes_load(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    let (config, install, epoch, webview) = {
+    let (config, install, epoch) = {
         let fg = app.state::<Arc<Foreground>>();
         let install = fg
             .install
@@ -234,14 +234,7 @@ async fn mutes_load(app: tauri::AppHandle) -> Result<serde_json::Value, String> 
             .expect("install lock")
             .clone()
             .ok_or("Notifications are off.")?;
-        (
-            fg.config.clone(),
-            install,
-            fg.epoch.load(Ordering::SeqCst),
-            // The raw COM handle is not Send; the wrapper carries it across
-            // the await point inside the command future.
-            SendWebview(fg.webview.0.clone()),
-        )
+        (fg.config.clone(), install, fg.epoch.load(Ordering::SeqCst))
     };
     let projects = install
         .client
@@ -250,7 +243,7 @@ async fn mutes_load(app: tauri::AppHandle) -> Result<serde_json::Value, String> 
         .map_err(|_| "Could not load projects.")?;
     // Parity with the Linux dialog: the session must not change while the
     // list loads, and a newer generation owns the state.
-    if read_session_cookie(&config, &webview.0).as_ref() != Some(&install.cookie)
+    if read_session_cookie(&app, &config).as_ref() != Some(&install.cookie)
         || app.state::<Arc<Foreground>>().epoch.load(Ordering::SeqCst) != epoch
     {
         return Err("Session changed.".into());
@@ -271,7 +264,7 @@ async fn mutes_load(app: tauri::AppHandle) -> Result<serde_json::Value, String> 
 #[tauri::command]
 async fn mutes_save(app: tauri::AppHandle, projects: Vec<String>) -> Result<(), String> {
     close_mutes_window(&app);
-    let (install, epoch, webview) = {
+    let (install, epoch) = {
         let fg = app.state::<Arc<Foreground>>();
         let install = fg
             .install
@@ -279,14 +272,10 @@ async fn mutes_save(app: tauri::AppHandle, projects: Vec<String>) -> Result<(), 
             .expect("install lock")
             .clone()
             .ok_or("Notifications are off.")?;
-        (
-            install,
-            fg.epoch.load(Ordering::SeqCst),
-            SendWebview(fg.webview.0.clone()),
-        )
+        (install, fg.epoch.load(Ordering::SeqCst))
     };
     let config = app.state::<Arc<Foreground>>().config.clone();
-    if read_session_cookie(&config, &webview.0).as_ref() != Some(&install.cookie)
+    if read_session_cookie(&app, &config).as_ref() != Some(&install.cookie)
         || app.state::<Arc<Foreground>>().epoch.load(Ordering::SeqCst) != epoch
     {
         return Err("Session changed.".into());
@@ -902,7 +891,6 @@ fn start_panel(app: tauri::AppHandle, choice: Choice) -> Result<(), Box<dyn Erro
     });
     let foreground = Arc::new(Foreground {
         app: app.clone(),
-        webview: SendWebview(webview.clone()),
         config: config.clone(),
         local,
         tray,
@@ -950,15 +938,15 @@ fn start_panel(app: tauri::AppHandle, choice: Choice) -> Result<(), Box<dyn Erro
     unsafe { controller.SetIsVisible(true)? };
     window.show()?;
     let url = HSTRING::from(config.url().as_str());
+    PANEL_VIEW.with(|slot| *slot.borrow_mut() = Some(webview.clone()));
     unsafe { webview.Navigate(&url)? };
     Ok(())
 }
 
-/// WebView2 objects are agile; the unsafe wrappers let the polling task call
-/// them from a worker thread. WebView2 marshals the calls itself.
-struct SendWebview(ICoreWebView2);
-unsafe impl Send for SendWebview {}
-unsafe impl Sync for SendWebview {}
+thread_local! {
+    // Only the controller panel (never a setup or mute window) supplies cookies.
+    static PANEL_VIEW: RefCell<Option<ICoreWebView2>> = const { RefCell::new(None) };
+}
 
 /// The controller handle rides along in the window-event closure, which must
 /// be Send. The callback itself runs on the main thread. The method keeps the
@@ -988,7 +976,6 @@ unsafe impl Sync for UiMutes {}
 
 struct Foreground {
     app: tauri::AppHandle,
-    webview: SendWebview,
     config: Arc<Config>,
     local: bool,
     tray: Arc<dyn Fn(&str, Option<usize>) + Send + Sync>,
@@ -1046,7 +1033,7 @@ impl Foreground {
 }
 
 async fn register(fg: Arc<Foreground>, epoch: u64) {
-    let Some(cookie) = read_session_cookie(&fg.config, &fg.webview.0) else {
+    let Some(cookie) = read_session_cookie(&fg.app, &fg.config) else {
         return fg.stop("Sign in to enable notifications.");
     };
     if fg.epoch.load(Ordering::SeqCst) != epoch {
@@ -1068,7 +1055,7 @@ async fn register(fg: Arc<Foreground>, epoch: u64) {
         }
         return;
     };
-    let unchanged = read_session_cookie(&fg.config, &fg.webview.0).as_ref() == Some(&cookie);
+    let unchanged = read_session_cookie(&fg.app, &fg.config).as_ref() == Some(&cookie);
     if !unchanged || fg.epoch.load(Ordering::SeqCst) != epoch {
         revoke(client, reg.registration_id);
         if fg.epoch.load(Ordering::SeqCst) == epoch {
@@ -1093,7 +1080,7 @@ async fn poll(fg: Arc<Foreground>, epoch: u64, install: Install) {
     while fg.epoch.load(Ordering::SeqCst) == epoch {
         let (client, id) = (install.client.clone(), install.reg.registration_id.clone());
         let response = client.foreground_inbox(&id).await;
-        let token = read_session_cookie(&fg.config, &fg.webview.0);
+        let token = read_session_cookie(&fg.app, &fg.config);
         if fg.epoch.load(Ordering::SeqCst) != epoch {
             return;
         }
@@ -1152,75 +1139,118 @@ fn revoke(client: entropy_client::Client, id: String) {
 /// Reads the HttpOnly session cookie from the WebView2 cookie manager. The
 /// native call sees what page scripts cannot. Exactly one matching cookie is
 /// accepted, like the Linux shell.
-fn read_session_cookie(config: &Config, webview: &ICoreWebView2) -> Option<String> {
+///
+/// WebView2 objects and their completion handlers live in the main thread's
+/// apartment: a Tokio thread has no message pump, so a read issued there
+/// never receives its callback. The read is therefore issued on the main
+/// thread through [`tauri::AppHandle::run_on_main_thread`], which queues the
+/// async call and returns at once; the main thread's event loop dispatches
+/// the completion handler. Only the collected result crosses back to the
+/// caller, no COM call or destruction happens on the worker, and the main
+/// thread is never blocked.
+fn read_session_cookie(app: &tauri::AppHandle, config: &Config) -> Option<String> {
     let mut url = config.url().clone();
     url.path_segments_mut()
         .ok()?
         .pop_if_empty()
         .extend(["api", "foreground", "registrations"]);
     let host = url.host_str()?.to_string();
+    let smoke = std::env::var_os("ENTROPY_DESKTOP_SMOKE").is_some();
     let (tx, rx) = mpsc::channel();
-    let manager = unsafe {
-        webview
-            .cast::<ICoreWebView2_2>()
-            .ok()?
-            .CookieManager()
-            .ok()?
-    };
-    let uri = HSTRING::from(url.as_str());
-    unsafe {
-        manager
-            .GetCookies(
-                PCWSTR::from_raw(uri.as_ptr()),
-                &GetCookiesCompletedHandler::create(Box::new(move |error_code, cookies| {
-                    let result = (|| -> windows::core::Result<Vec<String>> {
-                        error_code?;
-                        let mut found = Vec::new();
-                        if let Some(cookies) = cookies {
-                            let mut count = 0;
-                            cookies.Count(&mut count)?;
-                            for idx in 0..count {
-                                let cookie = cookies.GetValueAtIndex(idx)?;
-                                let mut name = PWSTR::null();
-                                cookie.Name(&mut name)?;
-                                if take_pwstr(name) != "entropy_session" {
-                                    continue;
-                                }
-                                let mut value = PWSTR::null();
-                                cookie.Value(&mut value)?;
-                                let value = take_pwstr(value);
-                                let mut domain = PWSTR::null();
-                                cookie.Domain(&mut domain)?;
-                                let domain = take_pwstr(domain);
-                                let mut path = PWSTR::null();
-                                cookie.Path(&mut path)?;
-                                let path = take_pwstr(path);
-                                let mut http_only = BOOL::from(false);
-                                cookie.IsHttpOnly(&mut http_only)?;
-                                if http_only.as_bool()
-                                    && domain == host
-                                    && path == "/"
-                                    && !value.is_empty()
-                                {
-                                    found.push(value);
+    let dispatched = app
+        .run_on_main_thread(move || {
+            let manager = PANEL_VIEW.with(|slot| {
+                let view = slot.borrow().as_ref()?.clone();
+                unsafe { view.cast::<ICoreWebView2_2>().ok()?.CookieManager().ok() }
+            });
+            let Some(manager) = manager else {
+                // Fail fast instead of holding the caller for the full timeout.
+                let _ = tx.send(Err(windows::core::Error::from(E_POINTER)));
+                return;
+            };
+            let uri = HSTRING::from(url.as_str());
+            let handler_tx = tx.clone();
+            if let Err(error) = unsafe {
+                manager.GetCookies(
+                    PCWSTR::from_raw(uri.as_ptr()),
+                    &GetCookiesCompletedHandler::create(Box::new(move |error_code, cookies| {
+                        let result = (|| -> windows::core::Result<Vec<String>> {
+                            error_code?;
+                            let mut found = Vec::new();
+                            if let Some(cookies) = cookies {
+                                let mut count = 0;
+                                cookies.Count(&mut count)?;
+                                for idx in 0..count {
+                                    let cookie = cookies.GetValueAtIndex(idx)?;
+                                    let mut name = PWSTR::null();
+                                    cookie.Name(&mut name)?;
+                                    if take_pwstr(name) != "entropy_session" {
+                                        continue;
+                                    }
+                                    let mut value = PWSTR::null();
+                                    cookie.Value(&mut value)?;
+                                    let value = take_pwstr(value);
+                                    let mut domain = PWSTR::null();
+                                    cookie.Domain(&mut domain)?;
+                                    let domain = take_pwstr(domain);
+                                    let mut path = PWSTR::null();
+                                    cookie.Path(&mut path)?;
+                                    let path = take_pwstr(path);
+                                    let mut http_only = BOOL::from(false);
+                                    cookie.IsHttpOnly(&mut http_only)?;
+                                    if http_only.as_bool()
+                                        && domain == host
+                                        && path == "/"
+                                        && !value.is_empty()
+                                    {
+                                        found.push(value);
+                                    }
                                 }
                             }
-                        }
-                        Ok(found)
-                    })();
-                    let _ = tx.send(result);
-                    Ok(())
-                })),
-            )
-            .ok()?
+                            Ok(found)
+                        })();
+                        let _ = handler_tx.send(result);
+                        Ok(())
+                    })),
+                )
+            } {
+                // The call failed before the handler could run: report it so
+                // the caller does not wait for the full timeout.
+                let _ = tx.send(Err(error));
+            }
+        })
+        .is_ok();
+    let found = if dispatched {
+        rx.recv_timeout(Duration::from_secs(10)).ok()
+    } else {
+        None
     };
-    let found = rx
-        .recv_timeout(Duration::from_secs(10))
-        .ok()
-        .and_then(Result::ok)?;
-    match found.len() {
-        1 => found.into_iter().next(),
-        _ => None,
+    // Smoke diagnostics name the failure mode only; never the cookie value.
+    match found {
+        Some(Ok(found)) if found.len() == 1 => {
+            if smoke {
+                eprintln!("entropy-smoke: session cookie read");
+            }
+            found.into_iter().next()
+        }
+        Some(Ok(found)) => {
+            if smoke {
+                eprintln!("entropy-smoke: session cookie ambiguous: {}", found.len());
+            }
+            None
+        }
+        Some(Err(error)) => {
+            if smoke {
+                eprintln!("entropy-smoke: session cookie read failed: {error}");
+            }
+            None
+        }
+        None => {
+            if smoke {
+                eprintln!("entropy-smoke: session cookie read timed out");
+            }
+            None
+        }
     }
 }
 

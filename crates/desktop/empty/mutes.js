@@ -2,7 +2,7 @@
 // controller's projects and saves the muted subset for this installation.
 // Filtering hides rows only; checkbox state survives filtering, like the
 // Linux dialog.
-const { invoke } = window.__TAURI__.core;
+const invoke = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args);
 const search = document.getElementById("search");
 const list = document.getElementById("list");
 const error = document.getElementById("error");

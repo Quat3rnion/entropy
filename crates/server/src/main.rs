@@ -179,8 +179,8 @@ fn run(
     if local {
         let sandbox = harness::sandbox::runtime_for(platform);
         if !platform.app_private() && !sandbox.available {
-            let reason = sandbox.reason.as_deref().unwrap_or("bwrap unavailable");
-            if platform.worker_sandbox() == WorkerSandbox::RemoteController {
+            let reason = sandbox.reason.as_deref().unwrap_or("sandbox unavailable");
+            if platform.worker_sandbox() != WorkerSandbox::Bubblewrap {
                 println!("Sandboxed runs are unavailable: {reason}");
             } else {
                 println!(

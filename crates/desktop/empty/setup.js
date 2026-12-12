@@ -1,6 +1,6 @@
-// The setup form is the only Tauri-IPC window in the shell. It stores the
+// The setup form is a local Tauri-IPC window in the shell. It stores the
 // chosen controller URL through a command and never talks to a controller.
-const { invoke } = window.__TAURI__.core;
+const invoke = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args);
 const url = document.getElementById("url");
 const error = document.getElementById("error");
 const local = document.getElementById("local");
