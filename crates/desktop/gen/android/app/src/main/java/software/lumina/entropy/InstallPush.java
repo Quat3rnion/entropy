@@ -95,11 +95,12 @@ final class InstallPush {
         return e;
     }
 
-    /** Only after relay completion and controller acknowledgement of the send capability. */
+    /** Only after relay completion and controller acknowledgement of the send capability.
+     * The pending registration deadline ends here; the acknowledged active expiry governs from now on. */
     synchronized boolean activate(Enrollment e, String binding, long expiresAt) {
         if (!live(e) || !e.completing || e.active || !e.pending.equals(binding)
             || expiresAt <= unixSeconds.getAsLong()) return false;
-        e.expiry = Math.min(e.expiry, expiresAt);
+        e.expiry = expiresAt;
         e.active = true;
         return true;
     }

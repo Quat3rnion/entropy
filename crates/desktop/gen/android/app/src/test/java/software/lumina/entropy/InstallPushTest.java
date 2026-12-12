@@ -63,6 +63,21 @@ public class InstallPushTest {
         push.deliver(f, "note-b", true, () -> shown.add("read"));
         assertEquals(Collections.singletonList("a"), shown);
     }
+    @Test public void acknowledgedBindingOutlivesTheShortPendingDeadline() {
+        InstallPush.Enrollment e = push.start(a, "reg-a", now + 300); // pending registration: five minutes
+        assertTrue(push.pending(e, id));
+        assertSame(e, push.challenge(challenge(e.nonce)));
+        assertTrue(push.activate(e, id, now + 3600)); // acknowledged active expiry
+        now += 600; // a wake after the five-minute pending deadline
+        assertNotNull(push.wake(wake(id)));
+        now += 3600; // and the acknowledged expiry is still enforced
+        assertNull(push.wake(wake(id)));
+    }
+    @Test public void restoredBindingAfterRestartKeepsTheAcknowledgedExpiry() {
+        assertEquals(a, push.restore(a, "reg-a", id, now + 3600).scope);
+        now += 600; // past the original pending window, inside the restored active expiry
+        assertNotNull(push.wake(wake(id)));
+    }
     @Test public void staleResponsesNeverRenderAfterScopeLossRevocationOrMuteChange() {
         for (int reason = 0; reason < 8; reason++) {
             current = a; now = 100;
