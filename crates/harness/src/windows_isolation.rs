@@ -509,14 +509,6 @@ mod tests {
     }
 }
 
-/// The JOB_LIST attribute value the standard headers declare; windows-sys
-/// does not expose the struct.
-#[repr(C)]
-struct JobList {
-    count: u32,
-    jobs: [HANDLE; 1],
-}
-
 /// Everything a launch must undo after its job terminates: revoke the exact
 /// ACEs, remove the private tree, delete the profile.
 struct Cleanup {
@@ -823,13 +815,11 @@ impl ConfinedWorker {
                 windows_sys::Win32::System::Pipes::CreatePipe(&mut pair.0, &mut pair.1, &inherit, 0)
             };
             if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                close_pipes(&pipes);
                 job.close();
                 cleanup_snapshot(&mut cleanup);
-                return Err(format!(
-                    "create pipe {}: {}",
-                    index,
-                    std::io::Error::last_os_error()
-                ));
+                return Err(format!("create pipe {}: {err}", index));
             }
         }
         // The child reads stdin from pipes[0].0 and writes stdout/stderr to
@@ -846,23 +836,24 @@ impl ConfinedWorker {
             block.push(0);
         }
         block.push(0);
-        // The attribute list carries the container identity and the job.
+        // The attribute list carries the container identity, the job and
+        // the explicit inherited-handle list.
         let mut size = 0usize;
-        let _ = unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size) };
+        let _ = unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 3, 0, &mut size) };
         let mut list_buffer = vec![0u8; size];
         let list = list_buffer.as_mut_ptr().cast();
-        if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(list, 3, 0, &mut size) } == 0 {
+            let err = std::io::Error::last_os_error();
+            close_pipes(&pipes);
             job.close();
             cleanup_snapshot(&mut cleanup);
-            return Err(format!(
-                "initialize attribute list: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(format!("initialize attribute list: {err}"));
         }
         let mut capabilities: Vec<SID_AND_ATTRIBUTES> = Vec::new();
         if self.network {
             let client = internet_client_sid();
             if client.is_empty() {
+                close_pipes(&pipes);
                 job.close();
                 cleanup_snapshot(&mut cleanup);
                 return Err("the INTERNET_CLIENT capability SID could not be parsed".into());
@@ -891,32 +882,56 @@ impl ConfinedWorker {
             )
         } == 0
         {
+            let err = std::io::Error::last_os_error();
+            close_pipes(&pipes);
             job.close();
             cleanup_snapshot(&mut cleanup);
-            return Err(format!(
-                "set security capabilities: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(format!("set security capabilities: {err}"));
         }
-        let mut job_list = JobList {
-            count: 1,
-            jobs: [job.0],
-        };
+        // PROC_THREAD_ATTRIBUTE_JOB_LIST takes a plain array of job handles:
+        // a count-prefixed struct reads back as garbage handles and the
+        // launch dies with ERROR_INVALID_HANDLE.
+        let mut jobs = [job.0];
         if unsafe {
             UpdateProcThreadAttribute(
                 list,
                 0,
                 windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-                (&mut job_list as *mut JobList).cast(),
-                std::mem::size_of::<JobList>(),
+                jobs.as_mut_ptr().cast(),
+                std::mem::size_of_val(&jobs),
                 std::ptr::null_mut(),
                 std::ptr::null(),
             )
         } == 0
         {
+            let err = std::io::Error::last_os_error();
+            close_pipes(&pipes);
             job.close();
             cleanup_snapshot(&mut cleanup);
-            return Err(format!("set job list: {}", std::io::Error::last_os_error()));
+            return Err(format!("set job list: {err}"));
+        }
+        // The explicit inherited-handle list: with bInheritHandles the child
+        // would otherwise inherit every inheritable handle of the controller,
+        // so the list names exactly the three stdio ends the startup info
+        // passes and nothing else.
+        let mut inheritable = [pipes[0].0, pipes[1].1, pipes[2].1];
+        if unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                inheritable.as_mut_ptr().cast(),
+                std::mem::size_of_val(&inheritable),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            let err = std::io::Error::last_os_error();
+            close_pipes(&pipes);
+            job.close();
+            cleanup_snapshot(&mut cleanup);
+            return Err(format!("set handle list: {err}"));
         }
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -930,7 +945,9 @@ impl ConfinedWorker {
             command_line.push(' ');
             command_line.push_str(&quote_arg(arg));
         }
-        let command_line: Vec<u16> = command_line
+        // CreateProcessW may rewrite the command line in place, so the
+        // UTF-16 buffer it points at must stay mutable until the call ends.
+        let mut command_line: Vec<u16> = command_line
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -939,7 +956,7 @@ impl ConfinedWorker {
         let ok = unsafe {
             CreateProcessW(
                 std::ptr::null(),
-                command_line.as_ptr().cast_mut(),
+                command_line.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 TRUE,
@@ -950,6 +967,14 @@ impl ConfinedWorker {
                 &mut info,
             )
         };
+        // The failure reason must be read before the cleanup calls below:
+        // CloseHandle and DeleteProcThreadAttributeList overwrite the
+        // thread's last-error value.
+        let launch_error = if ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
         unsafe {
             DeleteProcThreadAttributeList(list);
             // Close the parent copies of the ends the child owns, or the
@@ -959,8 +984,14 @@ impl ConfinedWorker {
             CloseHandle(pipes[2].1);
             CloseHandle(info.hThread);
         }
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
+        if let Some(err) = launch_error {
+            // The child never started: the parent's pipe ends die with the
+            // error, and the job and grants are revoked as usual.
+            unsafe {
+                CloseHandle(stdin_write);
+                CloseHandle(stdout_read);
+                CloseHandle(stderr_read);
+            }
             job.close();
             cleanup_snapshot(&mut cleanup);
             return Err(format!("cannot start confined worker: {err}"));
@@ -997,6 +1028,24 @@ fn cleanup_snapshot(cleanup: &mut Cleanup) {
         let _ = std::fs::remove_dir_all(dir);
     }
     cleanup.profile.delete();
+}
+
+/// Close every pipe handle that exists. A failed `CreatePipe` leaves its
+/// outputs null, and a launch that gives up must not leak the handles of
+/// the pipes it did create.
+fn close_pipes(pipes: &[(HANDLE, HANDLE)]) {
+    for &(read, write) in pipes {
+        if !read.is_null() {
+            unsafe {
+                CloseHandle(read);
+            }
+        }
+        if !write.is_null() {
+            unsafe {
+                CloseHandle(write);
+            }
+        }
+    }
 }
 
 /// A launched confined worker: the child and the report the run owes about
