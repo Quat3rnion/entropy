@@ -518,7 +518,9 @@ fn start_panel(app: tauri::AppHandle, choice: Choice) -> Result<(), Box<dyn Erro
                         eprintln!("entropy-smoke: bridge accepted {code}");
                     }
                     let before = bar.borrow().decorated();
-                    match bar.borrow_mut().on_message(message) {
+                    // Drop the mutable borrow before callbacks read the bar.
+                    let command = bar.borrow_mut().on_message(message);
+                    match command {
                         Some(command) => {
                             if smoke {
                                 eprintln!("entropy-smoke: bridge command {command:?}");
