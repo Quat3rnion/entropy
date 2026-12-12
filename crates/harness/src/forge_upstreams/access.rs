@@ -165,6 +165,123 @@ impl Controller {
             .ok_or_else(|| "Missing draft change number.".into())
     }
 
+    /// The secondary repository's own default branch, resolved from the forge.
+    /// This is the only authoritative base for a secondary draft; the enrolled
+    /// checkout branch belongs to the primary and must not be reused. Ref
+    /// validity, including slash-separated names, is the caller's
+    /// check-ref-format concern.
+    pub(crate) fn secondary_default_branch(&self, row: &StoredUpstream) -> Result<String, String> {
+        let value = match self.secondary_client(row)? {
+            Client::Github(client) => client
+                .feed_api(&format!("repos/{}", row.repository))
+                .map_err(|error| error.to_string())?,
+            Client::Gitlab(client) => client
+                .forge_json(&format!("projects/{}", url_encode(&row.repository)))
+                .map_err(|error| error.to_string())?,
+        };
+        value["default_branch"]
+            .as_str()
+            .filter(|branch| !branch.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "The secondary repository has no usable default branch.".to_string())
+    }
+
+    /// Recover the number of an unconfirmed secondary draft by exact match on
+    /// repository identity, source branch, base and head. Only an unambiguous
+    /// single open draft inside the same repository is returned; a truncated
+    /// list, a fork, missing identity or any ambiguity is rejected. A lost
+    /// response is never replayed.
+    pub(crate) fn secondary_find_draft(
+        &self,
+        row: &StoredUpstream,
+        branch: &str,
+        base: &str,
+        sha: &str,
+    ) -> Result<Option<u64>, String> {
+        let mut found = Vec::new();
+        let truncated = match self.secondary_client(row)? {
+            Client::Github(client) => {
+                let owner = row.repository.split('/').next().unwrap_or_default();
+                let head = encode_query_value(&format!("{owner}:{branch}"));
+                let (value, next) = client
+                    .feed_page(&format!(
+                        "repos/{}/pulls?head={head}&state=open&per_page=100",
+                        row.repository
+                    ))
+                    .map_err(|error| error.to_string())?;
+                for pr in value
+                    .as_array()
+                    .ok_or_else(|| "Invalid GitHub pull list.".to_string())?
+                {
+                    if pr["state"].as_str() != Some("open")
+                        || pr["draft"].as_bool() != Some(true)
+                        || pr["head"]["ref"].as_str() != Some(branch)
+                        || pr["head"]["sha"].as_str() != Some(sha)
+                        || pr["base"]["ref"].as_str() != Some(base)
+                        || !pr["head"]["repo"]["full_name"]
+                            .as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&row.repository))
+                        || !pr["base"]["repo"]["full_name"]
+                            .as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&row.repository))
+                    {
+                        continue;
+                    }
+                    if let Some(number) = pr["number"].as_u64().filter(|n| *n > 0) {
+                        found.push(number);
+                    }
+                }
+                next.is_some()
+            }
+            Client::Gitlab(client) => {
+                let (items, next) = client
+                    .forge_page(
+                        &format!(
+                            "projects/{}/merge_requests?source_branch={}&state=opened",
+                            url_encode(&row.repository),
+                            encode_query_value(branch)
+                        ),
+                        1,
+                        100,
+                    )
+                    .map_err(|error| error.to_string())?;
+                for mr in &items {
+                    if mr["state"].as_str() != Some("opened")
+                        || (mr["draft"].as_bool() != Some(true)
+                            && mr["work_in_progress"].as_bool() != Some(true))
+                        || mr["source_branch"].as_str() != Some(branch)
+                        || mr["sha"].as_str() != Some(sha)
+                        || mr["target_branch"].as_str() != Some(base)
+                    {
+                        continue;
+                    }
+                    // The endpoint scopes the target to this repository; equal
+                    // project IDs prove the source is the same repository and
+                    // reject forks and missing identity.
+                    match (
+                        mr["source_project_id"].as_u64(),
+                        mr["target_project_id"].as_u64(),
+                    ) {
+                        (Some(source), Some(target)) if source == target => {}
+                        _ => continue,
+                    }
+                    if let Some(iid) = mr["iid"].as_u64().filter(|n| *n > 0) {
+                        found.push(iid);
+                    }
+                }
+                next.is_some()
+            }
+        };
+        Ok(if truncated {
+            None
+        } else {
+            match found.as_slice() {
+                [only] => Some(*only),
+                _ => None,
+            }
+        })
+    }
+
     pub(crate) fn secondary_link_target(
         &self,
         link: &ForgeLink,
@@ -283,6 +400,12 @@ impl Client {
         };
         checked_gitlab_row(item, &row)
     }
+}
+
+/// Percent-encode a query value so branch, owner and project names cannot
+/// inject delimiters or extra path segments into the request.
+fn encode_query_value(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
 fn checked_gitlab_row(item: &Item, row: &Value) -> Result<Value, String> {

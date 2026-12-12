@@ -74,11 +74,18 @@ impl Controller {
                 .ok_or("Missing enrolled checkout.")?,
         );
         let remote_name = row.verified_remote(root)?;
-        let branch = project
-            .default_branch
-            .as_deref()
-            .ok_or("Missing enrolled default branch.")?;
-        crate::verifier::git(root, &["check-ref-format", &format!("refs/heads/{branch}")])?;
+        // The secondary's base is its own default branch, resolved from the
+        // forge. The enrolled checkout branch belongs to the primary forge and
+        // must not be reused. A branch-only publication pushes a ref and has
+        // no base to bind.
+        let base = match selection.action {
+            Action::DraftPr => {
+                let base = self.secondary_default_branch(&row)?;
+                crate::verifier::git(root, &["check-ref-format", &format!("refs/heads/{base}")])?;
+                base
+            }
+            Action::Branch => String::new(),
+        };
         Ok((
             Approved {
                 selection: selection.clone(),
@@ -86,7 +93,7 @@ impl Controller {
             },
             Destination {
                 host: row.host,
-                target: Target::new(row.repository, branch),
+                target: Target::new(row.repository, base),
                 kind: if row.platform == "github" {
                     ForgeKind::GitHub
                 } else {

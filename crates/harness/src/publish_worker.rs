@@ -603,14 +603,28 @@ impl Controller {
                 .begin(&open_key, &row.attempt)
                 .map_err(ForgeError::Read)?
             {
-                EffectBegin::Existing(e) => e
-                    .result_ref
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .ok_or_else(|| {
-                        ForgeError::Read(
-                            "Earlier secondary draft request is unconfirmed. No replay.".into(),
-                        )
+                EffectBegin::Existing(e) => match &e.result_ref {
+                    Some(result) => result.parse::<u64>().map_err(|_| {
+                        ForgeError::Read("Unconfirmed secondary draft reference.".into())
                     })?,
+                    // A lost response must not be replayed. Recover the number
+                    // only from an exact repository/branch/base/head match.
+                    None => {
+                        let found = self
+                            .secondary_find_draft(&upstream, &row.branch, &dest.target.branch, sha)
+                            .map_err(ForgeError::Read)?
+                            .ok_or_else(|| {
+                                ForgeError::Read(
+                                    "Earlier secondary draft request is unconfirmed. No replay."
+                                        .into(),
+                                )
+                            })?;
+                        self.effects
+                            .reconcile(&open_key, &found.to_string())
+                            .map_err(ForgeError::Read)?;
+                        found
+                    }
+                },
                 EffectBegin::Inserted(_) => {
                     let n = self
                         .secondary_draft(
