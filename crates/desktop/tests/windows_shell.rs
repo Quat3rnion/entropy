@@ -57,6 +57,10 @@ setTimeout(() => {
   frame.src = location.origin + '/child.html';
   const cross = document.createElement('iframe');
   cross.src = '__OUTSIDE__/child.html';
+  // Chromium can reject a renderer-initiated top-level data: navigation
+  // before WebView2 sees it. Exercise the same policy in a frame as well.
+  const unsupported = document.createElement('iframe');
+  unsupported.src = 'data:text/html,bad';
   window.addEventListener('message', (m) => {
     if (m.source !== frame.contentWindow || typeof m.data !== 'string' || !m.data.startsWith('child-ran:')) return;
     report('child-posted', m.data === 'child-ran:object');
@@ -69,7 +73,7 @@ setTimeout(() => {
       })
       .catch(() => { location.href = '__OUTSIDE__/top'; });
   });
-  document.documentElement.append(frame, cross);
+  document.documentElement.append(frame, cross, unsupported);
 }, 100);
 "#;
 
@@ -229,9 +233,9 @@ fn windows_shell_enforces_origin_and_bridge() {
         "entropy-smoke: bridge rejected payload",
         "entropy-smoke: bridge rejected code",
         "entropy-smoke: bridge accepted 4",
-        "entropy-smoke: frame navigation cancelled",
-        "entropy-smoke: navigation cancelled data:",
-        "entropy-smoke: navigation cancelled",
+        "entropy-smoke: frame navigation cancelled http:",
+        "entropy-smoke: frame navigation cancelled data:",
+        "entropy-smoke: navigation cancelled http:",
     ] {
         assert!(
             log.contains(expected),
