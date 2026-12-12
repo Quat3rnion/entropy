@@ -29,6 +29,11 @@ pub mod chat_attachments;
 pub mod chat_model;
 pub mod chat_tools;
 pub mod checkpoints;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod checkpoints_seam {
+    pub use crate::checkpoints::{seam_capture_tool, seam_restore, seam_undo_then_redo};
+}
 pub mod command;
 pub mod compaction;
 pub mod concurrency;
@@ -123,6 +128,13 @@ pub(crate) mod plans_swarm;
 pub mod platform;
 #[cfg(windows)]
 pub(crate) mod windows_exec;
+#[cfg(windows)]
+pub(crate) mod windows_paths;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_paths_seam {
+    pub use crate::windows_paths::{write_leaf, Content, Dir};
+}
 #[cfg(windows)]
 pub(crate) mod windows_isolation;
 /// Narrow seam for the Windows-only integration test

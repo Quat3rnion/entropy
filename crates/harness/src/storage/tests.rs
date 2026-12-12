@@ -81,12 +81,17 @@ fn commit_acknowledgments_survive_kill_but_open_transaction_does_not() {
             }
         });
         let writing = receive.recv_timeout(Duration::from_secs(30));
-        let _ = child.kill();
+        child.kill().expect("terminate the crash writer");
         let status = child.wait().unwrap();
         let writing = writing
             .unwrap_or_else(|err| panic!("{mode} did not reach its write: {err} ({status})"));
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(9), "{mode}: {status}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(9), "{mode}: {status}");
+        }
+        #[cfg(windows)]
+        assert!(!status.success(), "{mode}: {status}");
         let id = writing.strip_prefix("writing ").unwrap();
         let c = Controller::open_fixture(&dir.0, 1).unwrap();
         assert_eq!(c.storage_health.backend, mode);

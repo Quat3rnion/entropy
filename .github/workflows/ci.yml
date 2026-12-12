@@ -287,3 +287,9 @@ jobs:
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         timeout-minutes: 10
         run: cargo test --locked -p harness --test windows_wsl -- --nocapture
+      - name: Test Windows checkpoint and handle-relative restore
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          cargo test --locked -p harness --lib windows_paths -- --nocapture
+          cargo test --locked -p harness --test windows_paths --test windows_checkpoints --no-fail-fast -- --nocapture
