@@ -6,23 +6,28 @@
   import {ui, projectRows, projectLabel} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
   import {encPath, unsafePath, treeRows, crumbsOf, parentPath, humanSize, looksBinary, maskedCount, redactText, relTime} from '../lib/format.js';
-  let dirs = $state({}), expanded = $state({}), selected = $state(''), focus = $state(''), preview = $state(null), rtoken = 0, project = '';
+  let dirs = $state({}), expanded = $state({}), selected = $state(''), focus = $state(''), preview = $state(null), rtoken = 0, project = '', checkout = null;
   const row = $derived(projectRows().rows.find(r => r.id === ui.project));
   const directory = $derived(row?.directory ?? null);
   const open = $derived(new Set(Object.keys(expanded).filter(k => expanded[k])));
   const rows = $derived(treeRows(dirs, open));
+  const tabStop = $derived(rows.some(r => r.entry?.path === focus) ? focus : rows.find(r => r.entry)?.entry.path);
   const entryOf = path => { for (const d of Object.values(dirs)) { const e = (d.entries ?? []).find(x => x.path === path); if (e) return e; } return null; };
   const selEntry = $derived(selected ? entryOf(selected) : null);
   const q = rel => `/fs/project?project=${enc(ui.project)}&path=${encPath(rel)}`;
 
   async function load(rel) {
-    const id = ui.project; dirs[rel] = {...(dirs[rel] ?? {}), loading: true, error: ''};
-    try { const entries = await api(q(rel)); if (id === ui.project) dirs[rel] = {entries, loading: false, error: ''}; }
-    catch (e) { if (id === ui.project) dirs[rel] = {entries: dirs[rel]?.entries ?? [], loading: false, error: e.message}; }
+    // A refresh or checkout change replaces the cache. Late responses belong to the old one.
+    const cache = dirs; cache[rel] = {...(cache[rel] ?? {}), loading: true, error: ''};
+    try { const entries = await api(q(rel)); cache[rel] = {entries, loading: false, error: ''}; }
+    catch (e) { cache[rel] = {entries: cache[rel]?.entries ?? [], loading: false, error: e.message}; }
   }
   $effect(() => {
     const id = ui.project, dir = directory;
-    if (id !== project) { project = id; dirs = {}; expanded = {}; selected = ''; focus = ''; preview = null; }
+    if (id !== project || dir !== checkout) {
+      project = id; checkout = dir; rtoken++;
+      dirs = {}; expanded = {}; selected = ''; focus = ''; preview = null;
+    }
     if (id && dir && !dirs['']) load('');
   });
   async function toggle(entry, force) {
@@ -86,7 +91,7 @@
             {#each rows as r, i (r.entry ? r.entry.path : 'ph:' + r.parent)}
               {#if r.entry}
                 {@const e = r.entry}
-                <li role="none"><div class="t-row" class:sel={selected === e.path} style="padding-left: calc(var(--s-2) + {r.depth} * 16px)" role="treeitem" tabindex={(focus || rows.find(x => x.entry)?.entry.path) === e.path ? 0 : -1}
+                <li role="none"><div class="t-row" class:sel={selected === e.path} style="padding-left: calc(var(--s-2) + {r.depth} * 16px)" role="treeitem" tabindex={tabStop === e.path ? 0 : -1}
                   aria-level={r.depth + 1} aria-expanded={e.kind === 'directory' ? r.open : undefined} aria-selected={selected === e.path} data-path={e.path} data-kind={e.kind}
                   onclick={() => choose(e)} onfocus={() => (focus = e.path)}>
                   <span class="t-ico" class:dir={e.kind === 'directory'} class:openicon={r.open} aria-hidden="true"></span>

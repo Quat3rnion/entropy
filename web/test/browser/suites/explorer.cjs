@@ -37,6 +37,53 @@ const mockMove = (t, handler) => fake(t.page).route(['POST /api/cards/{card}/mov
 
 module.exports = suite('explorer', [
   // ================= Files view =================
+  {name: 'Files state: relocation clears cached files and rejects a late directory listing', viewports: ['desktop', 'mobile'], needs: ['directory'], fn: async t => {
+    let moved = false;
+    const gate = Promise.withResolvers();
+    const file = path => ({name: path, path, kind: 'file', size: 12});
+    await fake(t.page).route(['GET /api/projects'], r => json(r, t.data.projects.map(p => moved && p.id === t.data.projectId ? {...p, directory: '/new-checkout'} : p)));
+    await fake(t.page).route(['GET /api/fs/project'], async r => {
+      if (new URL(r.request().url()).searchParams.get('path')) {
+        const late = !moved;
+        if (late) await gate.promise;
+        return json(r, [file(late ? 'src/stale' : 'src/current')]);
+      }
+      return json(r, [{...file('src'), kind: 'directory'}, file(moved ? 'new.txt' : 'old.txt')]);
+    });
+    await fake(t.page).route(['GET /api/fs/read'], r => json(r, {path: 'old.txt', text: 'old contents', truncated: false}));
+    await openFiles(t);
+    const delayed = t.page.waitForRequest(/fs\/project\?.*path=src/);
+    await item(t, 'src').click(); await delayed;
+    await item(t, 'old.txt').click(); await t.page.locator('pre.file').waitFor();
+    moved = true;
+    await t.page.locator('main').getByText('/new-checkout', {exact: true}).waitFor({timeout: 12000});
+    await t.shot(`files-location-${t.vpName}.png`);
+    let lateResponse;
+    try {
+      assert.equal(await t.page.locator('pre.file').count(), 0);
+      await item(t, 'new.txt').waitFor();
+      assert.deepEqual(await treeNames(t), ['src', 'new.txt']);
+      await item(t, 'src').click(); await item(t, 'src/current').waitFor();
+      lateResponse = t.page.waitForResponse(/fs\/project\?.*path=src/);
+    } finally { gate.resolve(); }
+    await (await lateResponse).finished();
+    await t.page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(await treeNames(t), ['src', 'src/current', 'new.txt']);
+  }},
+  {name: 'Files state: refresh removes the focused row and retains one keyboard tab stop', viewports: ['desktop', 'mobile'], needs: ['directory'], fn: async t => {
+    let names = ['first', 'second'];
+    await fake(t.page).route(['GET /api/fs/project'], r => json(r, names.map(path => ({name: path, path, kind: 'file', size: 12}))));
+    await openFiles(t); await item(t, 'first').press('End');
+    assert.ok(await item(t, 'second').evaluate(e => e === document.activeElement));
+    names = ['first'];
+    await t.page.getByRole('region', {name: 'Files'}).getByRole('button', {name: 'Refresh'}).click();
+    await item(t, 'second').waitFor({state: 'detached'}); await item(t, 'first').waitFor();
+    await t.page.getByRole('navigation', {name: 'Path'}).getByRole('button').focus();
+    await t.page.keyboard.press('Tab');
+    await t.shot(`files-tab-${t.vpName}.png`);
+    assert.equal(await tree(t).locator('[tabindex="0"]').count(), 1);
+    assert.ok(await item(t, 'first').evaluate(e => e === document.activeElement));
+  }},
   {name: 'Files view: the tree lists the enrolled directory from the API, directories first, with no typed path field', viewports: ['desktop', 'mobile'], needs: ['fs', 'directory'], fn: async t => {
     await openFiles(t); const entries = await projectRoot(t); assert.deepEqual(await treeNames(t), entries.map(e => e.path));
     const kinds = await tree(t).locator('[role=treeitem]').evaluateAll(es => es.map(e => e.dataset.kind)); const firstFile = kinds.indexOf('file'); assert.ok(firstFile < 0 || !kinds.slice(firstFile).includes('directory'), 'a directory comes after a file: ' + kinds);

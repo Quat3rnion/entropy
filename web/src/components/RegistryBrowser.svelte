@@ -14,7 +14,8 @@
   const mcp = $derived(kind === 'mcp');
   const LIMIT = 30;
   let source = $state(kind === 'mcp' ? 'mcp-registry' : 'skills.sh'), q = $state(''), stats = $state(null), statsErr = $state(''), entries = $state(null), searchErr = $state(''), offset = $state(0), raw = $state(0), more = $state(false);
-  let nexts = $state({}), syncing = $state(false), syncRes = $state(null), sel = $state(''), detail = $state(null), detailErr = $state(''), detailLoading = $state(false), scope = $state('user'), imported = $state(null), importErr = $state('');
+  let nexts = $state({}), syncing = $state(false), receipts = $state({}), sel = $state(''), detail = $state(null), detailErr = $state(''), detailLoading = $state(false), scope = $state('user'), imported = $state(null), importErr = $state('');
+  const syncRes = $derived(receipts[source]);
   const uid = Math.random().toString(36).slice(2, 7);
   // The controller does not keep the sync position, so it is kept in this browser per source (UI review AI-7).
   const storage = typeof localStorage !== 'undefined' ? localStorage : null;
@@ -42,11 +43,19 @@
   }
   const nextPage = () => { offset += LIMIT; search(false); };
   onMount(() => { loadStats(); search(); });
-  const changeSource = id => { source = id; sel = ''; detail = null; imported = null; syncRes = null; search(); };
+  const changeSource = id => { source = id; sel = ''; detail = null; imported = null; search(); };
 
   async function sync() {
-    syncing = true; syncRes = null;
-    const ok = await submit(async () => { const r = syncOutcome(await post('/registry/sync', syncBody(source, {next: nextOf(source), files: 1, limit: 50}))); syncRes = r; if (r.known && !r.error) { nexts[source] = r.next ?? null; writeCursor(storage, source, nexts[source]); } await loadStats(); await search(); return r; }, r => (r.known ? (r.error ? `Sync stopped: ${r.error}` : `Synced: ${r.stored} stored.`) : 'The controller answered the sync with nothing readable.'), source);
+    const id = source;
+    syncing = true; receipts[id] = null;
+    const ok = await submit(async () => {
+      const r = syncOutcome(await post('/registry/sync', syncBody(id, {next: nextOf(id), files: 1, limit: 50})));
+      receipts[id] = r;
+      if (r.known && !r.error) { nexts[id] = r.next ?? null; writeCursor(storage, id, nexts[id]); }
+      await loadStats();
+      if (source === id) await search();
+      return r;
+    }, r => (r.known ? (r.error ? `Sync stopped: ${r.error}` : `Synced: ${r.stored} stored.`) : 'The controller answered the sync with nothing readable.'), id);
     syncing = false; return ok;
   }
   // When the grid is one column, the entry panel is below the list: bring it into view (UI review AI-8).
@@ -103,13 +112,15 @@
         {#if plan.dropped.length}<p class="hint xs" data-search-note>The controller matches one plain word. {plan.dropped.join(', ')} cannot be sent, so {plan.server ? `"${plan.server}" is sent and the other words narrow the answer here` : 'only the words that are safe are used'}.</p>{:else if plan.rest.length}<p class="hint xs" data-search-note>The controller matches one word ("{plan.server}"). The other words narrow the answer here.</p>{/if}
         {#if searchErr}<p class="note bad" role="alert" data-search-error>The search failed: {searchErr}</p>
         {:else if !entries}<p class="hint">Searching...</p>
-        {:else if !entries.length}<p class="hint" data-no-results>{status.state === 'empty' ? 'The index is empty, so nothing can match. Sync first.' : 'Nothing in the index matches.'}</p>
+        {:else if !entries.length}<p class="hint" data-no-results>{more ? 'No matches on the pages searched so far.' : status.state === 'empty' ? 'The index is empty, so nothing can match. Sync first.' : 'Nothing in the index matches.'}</p>
         {:else}
           <ul class="plain entry-list" aria-label="Search results">
             {#each entries as e (e.key)}
               <li><button class="mem-row" class:sel={sel === e.key} aria-pressed={sel === e.key} data-entry={e.key} onclick={() => open(e)}><span class="grow"><b class="truncate block">{e.name || e.key}</b><span class="faint xs truncate block">{e.key}{e.description ? ' | ' + e.description : ''}</span></span></button></li>
             {/each}
           </ul>
+        {/if}
+        {#if !searchErr && entries && (entries.length || more)}
           <div class="cluster"><span class="faint xs" data-result-count>{entries.length} shown{raw === LIMIT && more ? ', more available' : ''}</span>{#if more}<button class="btn small" onclick={nextPage} data-next-page>Show the next {LIMIT}</button>{/if}</div>
         {/if}
       </div>

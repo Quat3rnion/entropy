@@ -70,6 +70,40 @@ const tab = (t, name) => t.page.getByRole('tab', {name, exact: true});
 const noExtensions = async t => { const txt = await t.page.locator('main').innerText(); assert.doesNotMatch(txt, /\bExtensions?\b/, 'the word Extensions is shown: ' + (txt.match(/.{0,40}\bExtensions?\b.{0,40}/)?.[0] ?? '')); };
 
 module.exports = suite('catalog', [
+  {name: 'Registry state: switching sources during sync keeps the cursor and receipt on the original source', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
+    fakeCatalog(t); fakeRegistry(t, {stats: STATS_READY});
+    const {promise, resolve} = Promise.withResolvers();
+    await fake(t.page).route(['POST /api/registry/sync'], async r => {
+      await promise;
+      return json(r, {source: 'mcp-registry', fetched: 50, stored: 50, next: 'cur-2', error: null});
+    });
+    await open(t, 'mcp'); await tab(t, 'Browse registries').click();
+    const sync = t.page.locator('[data-sync]');
+    const started = t.page.waitForRequest('**/api/registry/sync');
+    await sync.click(); await started;
+    await t.page.getByRole('button', {name: 'MCP Market', exact: true}).click();
+    resolve();
+    await t.page.locator('[data-sync]:enabled').waitFor();
+    await t.shot(`registry-source-${t.vpName}.png`);
+    assert.equal(await t.page.locator('[data-sync-result]').count(), 0);
+    assert.deepEqual(await t.page.evaluate(() => ['mcp-registry', 'mcpmarket'].map(id => localStorage.getItem('entropy.registry.cursor.' + id))), ['cur-2', null]);
+    await t.page.getByRole('button', {name: 'Official MCP Registry', exact: true}).click();
+    assert.equal(await sync.innerText(), 'Sync the next page');
+    assert.match(await t.page.locator('[data-sync-result]').innerText(), /stored 50/);
+  }},
+  {name: 'Registry state: an empty filtered page still leads to later matches', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
+    const skills = Array.from({length: 31}, (_, i) => ({...SENT[0], key: `example/tool/${i}`, name: i === 30 ? 'example fox' : 'example', description: ''}));
+    fakeCatalog(t); fakeRegistry(t, {stats: STATS_READY, skills});
+    await open(t, 'skills'); await tab(t, 'Browse skills.sh').click();
+    const input = t.page.getByRole('searchbox', {name: 'Search', exact: true});
+    await input.fill('example fox'); await input.press('Enter');
+    await t.page.locator('[data-no-results]').waitFor();
+    await t.shot(`registry-page-${t.vpName}.png`);
+    const next = t.page.locator('[data-next-page]');
+    assert.ok(await next.isVisible());
+    await next.click(); await t.page.locator('[data-entry="example/tool/30"]').waitFor();
+    assert.equal(await next.count(), 0);
+  }},
   // ================= naming and navigation =================
   {name: 'naming: Skills (Automation), MCP servers and Plugins (after Memory) are main navigation pages; the word Extensions is not shown anywhere', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeCatalog(t, {skills: [SK(1)], mcp: [MC(1)]}); fakeRegistry(t, {stats: STATS_READY}); await t.open(); const tabs = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())); const i = tabs.indexOf('Memory'); assert.deepEqual(tabs.slice(i, i + 3), ['Memory', 'MCP servers', 'Plugins']); assert.ok(tabs.includes('Skills') && tabs.indexOf('Skills') < tabs.indexOf('Knowledge'), 'Skills is in the Automation group (DESIGN.md): ' + tabs.join()); assert.ok(!tabs.some(x => /Extension/i.test(x)));
