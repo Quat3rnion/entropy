@@ -2,7 +2,10 @@
   import StateArt from './StateArt.svelte';
   import PanelSkeleton from './PanelSkeleton.svelte';
   import InfoNote from './InfoNote.svelte';
-  import {onMount} from 'svelte';
+  import {onMount, tick} from 'svelte';
+  import AcpPanel from './AcpPanel.svelte';
+  import AcpPrompt from './AcpPrompt.svelte';
+  import {acpContinuation} from '../lib/acp.js';
   import Tabs from './Tabs.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import {ui, need, submit, togglePin, toggleArchive, refreshAgents, refreshStalled, cards, projectLabel, openProject} from '../lib/store.svelte.js';
@@ -160,7 +163,15 @@
     try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return null; }
   }
   const outcome = t => String(t.status).toLowerCase();
-  const topTabs = [{id: 'sessions', label: 'Sessions'}, {id: 'traces', label: 'Traces'}, {id: 'runs', label: 'Runs'}, {id: 'broadcast', label: 'Broadcast'}];
+  const topTabs = [{id: 'sessions', label: 'Sessions'}, {id: 'acp', label: 'ACP'}, {id: 'traces', label: 'Traces'}, {id: 'runs', label: 'Runs'}, {id: 'broadcast', label: 'Broadcast'}];
+  const continuation = $derived(acpContinuation(sel?.status, transcript));
+  async function openAcp(id) {
+    scope = 'all'; projFilter = ''; filter = 'all'; q = '';
+    ui.session = id; top = 'sessions'; sTab = 'transcript';
+    await Promise.all([loadList(), loadTranscript()]);
+    await tick();
+    if (ui.session === id) document.getElementById('sd-h')?.focus();
+  }
   // M773: a subagent's session is read-only for messages; it links to its parent.
   const parentOf = $derived(sel?.parent_id || '');
   const stopNeed = $derived(need('POST', '/sessions/id/inject'));
@@ -230,7 +241,9 @@
   <Tabs tabs={topTabs} bind:value={top} label="Session tools" idPrefix="st" />
   <div id="st-panel" role="tabpanel" aria-labelledby="st-{top}" tabindex="-1" class="stack">
 
-  {#if top === 'sessions'}
+  {#if top === 'acp'}
+    <AcpPanel onstart={openAcp} />
+  {:else if top === 'sessions'}
     <div class="grid-2 wide-r">
       <section class="panel" aria-labelledby="sl-h">
         <header><span class="cluster"><h2 id="sl-h">Sessions {#if list}<span class="count" data-sessions-count>{filtered.length}</span>{/if}</h2><InfoNote topic="sessions" data-sessions-note>A session records an agent, its goal, its transcript and its status. <b>unknown</b> means the controller could not confirm how the session ended; it is not a success. Open the session and reconcile it to record the outcome. This page reads the list again every 3 seconds.</InfoNote></span>
@@ -314,7 +327,7 @@
             <header>
               <div class="usage-cue">
                 <UsageRing share={usage ? stats?.cacheShare : null} />
-                <div style="min-width:0"><h2 id="sd-h" class="truncate">{sel.goal || sel.agent}</h2>
+                <div style="min-width:0"><h2 id="sd-h" tabindex="-1" class="truncate">{sel.goal || sel.agent}</h2>
                   <p class="sub">{sel.agent} | <code>{shortId(sel.id)}</code> | started {relTime(sel.created_at, ui.now)} | updated {relTime(sel.updated_at, ui.now)}</p></div>
               </div>
               <span class="badge" data-session={sel.status} data-detail-status title={canReconcile(sel) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{sel.status}</span>
@@ -329,7 +342,8 @@
               {:else}<div class="cluster">
                 <ConfirmButton label="Stop session" confirmLabel="Confirm stop" disabled={!live(sel) || !!stopNeed} onconfirm={stop} />
                 <RoleNeed need={stopNeed} what="Stop the session" />
-                {#if !live(sel)}<span class="faint small">This session is {sel.status}; it cannot take new messages.</span>{/if}
+                {#if continuation === 'unsupported'}<span class="hint">This ACP agent does not support resuming. Start a new session in ACP.</span>
+                {:else if !live(sel) && !continuation}<span class="faint small">This session is {sel.status}; it cannot take new messages.</span>{/if}
               </div>{/if}
               <div class="reconcile" data-reconcile>
                 <span class="muted small" id="rc-l">Reconcile as</span>
@@ -382,6 +396,9 @@
           {/if}
           </div>
 
+          {#if continuation === 'ready' && !trErr && !parentOf && !reviewerSession && sel.project}
+            {#key sel.id}<AcpPrompt project={sel.project} session={sel} onstart={openAcp} />{/key}
+          {/if}
           {#if sel.project}
             <div class="panel"><div class="body">
               {#key sel.id}<TransferredFiles project={sel.project} session={sel.id} />{/key}
@@ -420,7 +437,7 @@
             </div>
           </section>
 
-          {#if !reviewerSession}<section class="panel" aria-labelledby="ct-h">
+          {#if !reviewerSession && !transcript?.some(t => t.role === 'acp_session')}<section class="panel" aria-labelledby="ct-h">
             <header><h2 id="ct-h">Steer or queue a message</h2></header>
             <div class="body">
               {#if live(sel)}{#key sel.id}<RunGuidance session={sel.id} showStop={false} />{/key}

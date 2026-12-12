@@ -15,8 +15,8 @@ module.exports = suite('pillnav', [
         bottom: r.bottom - tabs[tabs.length - 1].getBoundingClientRect().bottom,
         padTop: cs.paddingTop, padBottom: cs.paddingBottom, overflowing: el.classList.contains('overflowing'), scrolls: el.scrollWidth > el.clientWidth};
     });
-    assert.deepEqual(geo.labels, ['Sessions', 'Traces', 'Runs', 'Broadcast'], 'this is the session tools nav');
-    assert.ok(!geo.scrolls && !geo.overflowing, 'four short tabs fit, so the row does not scroll');
+    assert.deepEqual(geo.labels, ['Sessions', 'ACP', 'Traces', 'Runs', 'Broadcast'], 'this is the session tools nav');
+    assert.ok(!geo.scrolls && !geo.overflowing, 'the tabs fit, so the row does not scroll');
     assert.equal(geo.padTop, geo.padBottom, 'the track keeps its symmetric padding');
     assert.equal(geo.padBottom, '2px', 'a fitting row keeps the track padding, not the scrollbar room');
     assert.ok(Math.abs(geo.top - geo.bottom) <= 0.5, `the pills are centered: ${geo.top}px above, ${geo.bottom}px below`);
@@ -25,8 +25,7 @@ module.exports = suite('pillnav', [
     await t.open({view: 'sessions'});
     const nav = t.page.getByRole('tablist', {name: 'Session tools'});
     await nav.waitFor();
-    // Narrow the window until the row really scrolls; font metrics decide, so the test never assumes a width. Four short tabs fit
-    // even at 360px, so the stress widths below are what actually makes the row overflow.
+    // Narrow the window until the row really scrolls; font metrics decide, so the test never assumes a width.
     let scrolls = false;
     const diag = [];
     for (const w of [360, 320, 280, 260, 240]) {

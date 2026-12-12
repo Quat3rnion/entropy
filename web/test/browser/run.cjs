@@ -51,6 +51,7 @@ names.push('pairing');
 names.push('push');
 names.push('refresh-flash');
 names.push('state-art');
+names.push('acp');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 if (requested.includes('readme')) names.push('readme');
 const unknown = requested.filter(n => !names.includes(n));
