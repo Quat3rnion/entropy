@@ -386,6 +386,8 @@ pub struct ManagedProcess<'a> {
         u64,
         Option<&'a crate::workstation::Run>,
     )>,
+    #[cfg(windows)]
+    terminal: Option<(&'a crate::terminal::Terminal, &'a str, u64)>,
 }
 
 impl<'a> ManagedProcess<'a> {
@@ -401,6 +403,8 @@ impl<'a> ManagedProcess<'a> {
             sandbox: Sandbox::default(),
             cancellation: None,
             #[cfg(target_os = "linux")]
+            terminal: None,
+            #[cfg(windows)]
             terminal: None,
         }
     }
@@ -437,6 +441,19 @@ impl<'a> ManagedProcess<'a> {
         workstation: Option<&'a crate::workstation::Run>,
     ) -> Self {
         self.terminal = terminal.map(|terminal| (terminal, command, timeout, workstation));
+        self
+    }
+
+    /// Attach a terminal session on Windows, where the session runs inside a
+    /// ConPTY pseudoconsole and carries no workstation overlay.
+    #[cfg(windows)]
+    pub(crate) fn with_terminal(
+        mut self,
+        terminal: Option<&'a crate::terminal::Terminal>,
+        command: &'a str,
+        timeout: u64,
+    ) -> Self {
+        self.terminal = terminal.map(|terminal| (terminal, command, timeout));
         self
     }
 
@@ -671,7 +688,22 @@ impl<'a> ManagedProcess<'a> {
                 execute()
             }
             .map_err(ClaimError::Io)?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let (child, terminal_footer) = if let Some((terminal, command, timeout)) = self.terminal {
+            terminal.run(
+                &sandbox,
+                actual_root,
+                command,
+                timeout,
+                &secrets,
+                writable_files.as_deref(),
+                self.cancellation,
+            )
+        } else {
+            execute()
+        }
+        .map_err(ClaimError::Io)?;
+        #[cfg(not(any(target_os = "linux", windows)))]
         let (child, terminal_footer) = execute().map_err(ClaimError::Io)?;
         let exit_status = child.output.status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&child.output.stdout);

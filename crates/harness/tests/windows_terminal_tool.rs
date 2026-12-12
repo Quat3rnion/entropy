@@ -1,0 +1,118 @@
+//! Windows-only tool-surface checks for the W6 ConPTY wiring: `managed_shell`
+//! runs through a persistent terminal session under `Mode::Off`, and the
+//! sandbox policy refusal is never weakened into an implicit fallback.
+//! These run on the ci.yml windows-latest job; they only compile here
+//! (`cargo check --tests --target x86_64-pc-windows-gnu`).
+#![cfg(windows)]
+
+use harness::board::Board;
+use harness::fixture::DisposableRepo;
+use harness::sandbox::{Mode, ProjectSettings};
+use harness::tools::{args, NetworkPolicy, ToolContext, ToolEgress, ToolRegistry, ToolServices};
+use serde_json::json;
+use std::sync::Arc;
+
+struct Fixture {
+    repo: DisposableRepo,
+    board: Arc<Board>,
+    ctx: ToolContext<'static>,
+}
+
+fn fixture(mode: Mode) -> Fixture {
+    let repo = DisposableRepo::new("windows-terminal-tool");
+    let state = repo.root.join("state");
+    std::fs::create_dir_all(&state).expect("create the state directory");
+    let board = Arc::new(Board::open_in_memory().expect("open the board"));
+    let project = board.create_project("demo").expect("create the project");
+    let mut settings = ProjectSettings::default();
+    settings.sandbox.mode = mode;
+    board
+        .set_project_settings(&project.id, &settings)
+        .expect("set the project sandbox mode");
+    let ctx = ToolContext {
+        root: repo.root.clone(),
+        workspace: Arc::new(repo.workspace()),
+        card_id: "card-1".to_string(),
+        owner: "worker".to_string(),
+        services: ToolServices {
+            project: Some(project.id.clone()),
+            state_dir: Some(state),
+            ..ToolServices::default()
+        },
+        board: Some(board.clone()),
+        journal: None,
+    };
+    Fixture { repo, board, ctx }
+}
+
+fn call(
+    fx: &Fixture,
+    tool: &str,
+    command: serde_json::Value,
+) -> Result<String, harness::tools::ToolError> {
+    let registry = ToolRegistry::builtins();
+    let egress = ToolEgress {
+        policy: NetworkPolicy::Online,
+    };
+    let args = match tool {
+        "managed_shell" => args(&[("command", command)]),
+        _ => args(&[("action", command)]),
+    };
+    registry
+        .call(tool, &args, &fx.ctx, &egress)
+        .map(|result| result.output)
+}
+
+#[test]
+fn policy_refusal_is_never_weakened_into_a_fallback() {
+    // Required and BestEffort must refuse through the tool surface exactly as
+    // the worker path does; no terminal, no unconfined fallback, no output.
+    for mode in [Mode::Required, Mode::BestEffort] {
+        let fx = fixture(mode);
+        let err = call(&fx, "managed_shell", json!("Write-Output 'never runs'"))
+            .expect_err("the sandbox policy must refuse a non-unconfined worker");
+        let message = err.to_string();
+        assert!(
+            message.contains("worker sandbox required"),
+            "{mode:?} refusal was not the policy refusal: {message}"
+        );
+    }
+}
+
+#[test]
+fn mode_off_runs_commands_through_a_persistent_terminal_session() {
+    let fx = fixture(Mode::Off);
+    let sub = fx.repo.root.join("nested");
+    std::fs::create_dir_all(&sub).expect("create the nested directory");
+    let first = call(
+        &fx,
+        "managed_shell",
+        json!(format!(
+            "New-Item -ItemType Directory -Force -Path '{}' | Out-Null; Set-Location -LiteralPath '{}'; Write-Output 'marker-one'",
+            sub.display(),
+            sub.display()
+        )),
+    )
+    .expect("Mode::Off runs the worker unconfined");
+    assert!(first.contains("marker-one"), "output was: {first}");
+    // The terminal footer proves the session ran; a bare fallback would not
+    // carry it.
+    assert!(
+        first.contains("[terminal default"),
+        "the output lacked the terminal footer: {first}"
+    );
+    // The session persists: the second command sees the cwd the first left.
+    let second = call(
+        &fx,
+        "managed_shell",
+        json!("Write-Output ('cwd=' + (Get-Location).ProviderPath)"),
+    )
+    .expect("the session stays open for the next command");
+    assert!(
+        second.contains(&sub.to_string_lossy().into_owned()),
+        "the session did not persist the cwd: {second}"
+    );
+    // And the management tool sees the session the commands created.
+    let listed = call(&fx, "terminal", json!("list")).expect("terminal management works");
+    assert!(listed.contains("default"), "terminal list was: {listed}");
+}

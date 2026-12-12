@@ -1,20 +1,31 @@
 //! Terminal state is data held by the controller and replayed only as a
 //! worker. Nothing the worker emits is evaluated in a controller process.
+#![cfg_attr(windows, allow(dead_code))]
+// The Windows tool surface is still Linux-gated, so on Windows this module
+// compiles ahead of its callers; the store and the ConPTY session are the
+// pieces the wiring task will connect.
 
 use crate::sandbox::{Sandbox, WorkerOutput};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use std::fs::File;
+#[cfg(target_os = "linux")]
 use std::io::{Read, Seek, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
-use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 pub(crate) const DEFAULT: &str = "default";
 const MAX_TERMINALS: usize = 4;
 const STATE_LIMIT: u64 = 128 * 1024;
 const PROFILE: &str = "builtin source ./.entropy/terminal.sh";
+#[cfg(target_os = "linux")]
 const SHELL: &str = r#"
 __entropy_restore=$1 __entropy_state=$2 __entropy_command=$3
 shift 3
@@ -509,19 +520,23 @@ impl Terminal {
         timeout: u64,
         secrets: &[(&str, &str)],
         writable: Option<&[PathBuf]>,
-        workstation: Option<&crate::workstation::Run>,
+        #[cfg(target_os = "linux")] workstation: Option<&crate::workstation::Run>,
         cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<(WorkerOutput, String), String> {
         let root = root.canonicalize().map_err(error)?;
         let root = root.as_path();
+        #[cfg(target_os = "linux")]
         let _home_guard = workstation
             .map(crate::workstation::Run::before_command)
             .transpose()?;
         let (saved, mut summary) = self.load()?;
         let mut notice = String::new();
         let clean = State::default();
+        #[cfg(target_os = "linux")]
         let profile = root.join(".entropy/terminal.sh");
+        #[cfg(target_os = "linux")]
         let mut initial = None;
+        #[cfg(target_os = "linux")]
         if saved.is_none()
             && sandbox.confined()
             && profile.canonicalize().ok().as_deref() == Some(profile.as_path())
@@ -555,7 +570,10 @@ impl Terminal {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
         let prior = saved.as_ref().or(initial.as_ref()).unwrap_or(&clean);
+        #[cfg(windows)]
+        let prior = saved.as_ref().unwrap_or(&clean);
         let (worker, captured, step_notice) = invoke(
             sandbox,
             root,
@@ -564,6 +582,7 @@ impl Terminal {
             timeout,
             secrets,
             writable,
+            #[cfg(target_os = "linux")]
             workstation,
             cancellation,
         )?;
@@ -571,6 +590,7 @@ impl Terminal {
             return Ok((worker, String::new()));
         }
         notice.push_str(&step_notice);
+        #[cfg(target_os = "linux")]
         if let Some(ws) = workstation {
             notice.push_str(&ws.quota_notice());
             if !ws.overlay() {
@@ -660,7 +680,7 @@ fn display_path(value: &str, root: &Path) -> String {
     }
 }
 
-fn env_name(name: &str) -> bool {
+pub(crate) fn env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()
@@ -668,7 +688,7 @@ fn env_name(name: &str) -> bool {
         && bytes.all(|ch| ch == b'_' || ch.is_ascii_alphanumeric())
 }
 
-fn secret_name(name: &str) -> bool {
+pub(crate) fn secret_name(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     [
         "PASSWORD",
@@ -683,10 +703,12 @@ fn secret_name(name: &str) -> bool {
     .any(|part| name.contains(part))
 }
 
+#[cfg(target_os = "linux")]
 fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+#[cfg(target_os = "linux")]
 fn admissible_path(path: &Path) -> bool {
     path.is_absolute()
         && !path
@@ -699,6 +721,7 @@ fn admissible_path(path: &Path) -> bool {
             .any(|component| component == b".")
 }
 
+#[cfg(target_os = "linux")]
 fn allowed_path(value: &str, baseline: &str, root: &Path, home: Option<&Path>) -> bool {
     value.split(':').all(|dir| {
         let path = Path::new(dir);
@@ -712,6 +735,7 @@ fn allowed_path(value: &str, baseline: &str, root: &Path, home: Option<&Path>) -
     })
 }
 
+#[cfg(target_os = "linux")]
 fn launch_script(state: &State) -> Result<File, String> {
     let fd = unsafe { libc::memfd_create(c"entropy-terminal-replay".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
@@ -738,6 +762,7 @@ fn launch_script(state: &State) -> Result<File, String> {
     Ok(file)
 }
 
+#[cfg(target_os = "linux")]
 fn parse(
     data: &[u8],
     root: &Path,
@@ -859,6 +884,7 @@ fn parse(
     Some((state, sensitive, blocked))
 }
 
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn invoke(
     sandbox: &Sandbox,
@@ -937,4 +963,117 @@ fn invoke(
         ""
     };
     Ok((worker, Some(state), notice.into()))
+}
+
+/// The Windows session runs one command inside a ConPTY pseudoconsole under
+/// the existing policy: only an explicit `Mode::Off` worker runs here, as on
+/// the W2 unconfined path, and the job object ends the whole tree on stop,
+/// timeout, cancel and drop. ConPTY merges stdout and stderr into one
+/// console stream, so the session reports one output stream.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn invoke(
+    sandbox: &Sandbox,
+    root: &Path,
+    initial: &State,
+    command: &str,
+    timeout: u64,
+    secrets: &[(&str, &str)],
+    _writable: Option<&[PathBuf]>,
+    cancellation: Option<&crate::subagents::Cancellation>,
+) -> Result<(WorkerOutput, Option<State>, String), String> {
+    // The existing policy is the only admission: workspace enforcement first,
+    // then the same decision the tool surface uses. Required and BestEffort
+    // never reach a session, and nothing falls back implicitly.
+    sandbox.workspace_admission()?;
+    if !sandbox.terminal_policy_allows() {
+        return Err("worker sandbox required: the Windows terminal runs unconfined".into());
+    }
+    let dir = std::env::temp_dir().join(format!("entropy-terminal-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).map_err(error)?;
+    let script_path = dir.join("session.ps1");
+    let state_path = dir.join("state.json");
+    let text = crate::windows_terminal::session_script(
+        (!initial.cwd.is_empty()).then_some(initial.cwd.as_str()),
+        &initial.env,
+        command,
+        &state_path,
+    );
+    // A UTF-8 BOM lets Windows PowerShell 5.1 read the script as UTF-8.
+    std::fs::write(&script_path, format!("\u{feff}{text}")).map_err(error)?;
+    // The worker environment: the same allowlist the unconfined path
+    // forwards, plus this run's secrets.
+    let mut env: Vec<(String, String)> = Vec::new();
+    for key in [
+        "PATH",
+        "HOME",
+        "LANG",
+        "TERM",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            env.push((key.to_string(), value.to_string_lossy().into_owned()));
+        }
+    }
+    env.push((
+        "CARGO_TARGET_DIR".into(),
+        root.join("target").to_string_lossy().into_owned(),
+    ));
+    for (name, value) in secrets {
+        env.push(((*name).to_string(), (*value).to_string()));
+    }
+    let script_arg = script_path.to_string_lossy().into_owned();
+    let mut session = crate::windows_terminal::Session::spawn(
+        crate::windows_exec::powershell_program(),
+        &["-NoProfile", "-NonInteractive", "-File", &script_arg],
+        root,
+        &env,
+        120,
+        30,
+    )
+    .map_err(|err| format!("terminal: {err}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout.max(1));
+    let (code, output, interrupted) = session.wait(cancellation, Some(deadline)).map_err(error)?;
+    let state_data = std::fs::read(&state_path).ok();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut state = None;
+    let mut sensitive = Vec::new();
+    if let Some(data) = state_data {
+        if let Some(parsed) =
+            crate::windows_terminal::parse_session_state(&data, root, None, secrets)
+        {
+            sensitive = parsed.sensitive;
+            state = Some(State {
+                cwd: parsed.cwd,
+                env: parsed.env,
+                script: String::new(),
+            });
+        }
+    }
+    let mut text = String::from_utf8_lossy(&output).into_owned();
+    if !sensitive.is_empty() {
+        for value in &sensitive {
+            text = text.replace(value, "[REDACTED]");
+        }
+    }
+    let output = std::process::Output {
+        status: {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code)
+        },
+        stdout: crate::traces::TraceStore::redact(&text).into_bytes(),
+        stderr: Vec::new(),
+    };
+    Ok((
+        WorkerOutput {
+            output,
+            unconfined: Some("project sandbox.mode is off".into()),
+            interrupted,
+            network_notice: "unconfined; network isolation is not enforced",
+        },
+        state,
+        String::new(),
+    ))
 }

@@ -245,3 +245,9 @@ jobs:
         run: cargo test --locked -p harness --test windows_owner_only
       - name: Test the Windows worker execution path
         run: cargo test --locked -p harness --test windows_exec
+      - name: Test the Windows ConPTY terminal sessions
+        timeout-minutes: 15
+        run: cargo test --locked -p harness --test windows_terminal
+      - name: Test the Windows terminal tool surface
+        timeout-minutes: 15
+        run: cargo test --locked -p harness --test windows_terminal_tool

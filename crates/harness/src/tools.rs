@@ -1419,6 +1419,20 @@ impl Builtin {
                         .map_err(ToolError::Workspace)
                     })
                     .transpose()?;
+                #[cfg(windows)]
+                let terminal = terminal_scope(ctx, run, sandbox)
+                    .filter(|_| sandbox.terminal_policy_allows())
+                    .map(|(state, project, agent, session)| {
+                        crate::terminal::Terminal::open(
+                            state,
+                            project,
+                            &agent,
+                            session,
+                            terminal_name(args)?,
+                        )
+                        .map_err(ToolError::Workspace)
+                    })
+                    .transpose()?;
                 #[cfg(target_os = "linux")]
                 let run_overlay = run.and_then(|run| run.workstation);
                 #[cfg(target_os = "linux")]
@@ -1461,6 +1475,10 @@ impl Builtin {
                         timeout_secs,
                         run_overlay.or(temporary_overlay.as_ref()),
                     );
+                }
+                #[cfg(windows)]
+                {
+                    process = process.with_terminal(terminal.as_ref(), command, timeout_secs);
                 }
                 for path in &allow {
                     process = process.allow_path(path);
@@ -1578,7 +1596,7 @@ impl Builtin {
                         "Named terminal state is not available in Docker environments.".into(),
                     ));
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 {
                     let (state, project, agent, session) = terminal_scope(ctx, run, sandbox)
                         .ok_or_else(|| {
@@ -1601,7 +1619,7 @@ impl Builtin {
                         revision: None,
                     })
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows)))]
                 Err(ToolError::Workspace("terminal state requires Linux".into()))
             }
             Self::Tests => {
@@ -2217,7 +2235,7 @@ fn read_agent_messages(
     Ok(json!(out))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn terminal_name(args: &Value) -> Result<&str, ToolError> {
     match args.get("terminal") {
         None => Ok(crate::terminal::DEFAULT),
@@ -2227,7 +2245,7 @@ fn terminal_name(args: &Value) -> Result<&str, ToolError> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn terminal_scope<'a>(
     ctx: &'a ToolContext<'_>,
     run: Option<&'a ToolRun<'_>>,

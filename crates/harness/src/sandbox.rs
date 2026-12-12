@@ -1108,6 +1108,15 @@ impl Sandbox {
         }
     }
 
+    /// Whether a terminal session may back a worker command under this
+    /// policy. Only an explicit `Mode::Off` unconfined worker qualifies;
+    /// `Required` and `BestEffort` never do, and profile state always forces
+    /// `Required`. The tool surface and the terminal runner share this one
+    /// decision, so neither can weaken the policy or fall back implicitly.
+    pub(crate) fn terminal_policy_allows(&self) -> bool {
+        !self.holds_profile_state() && self.mode() == Mode::Off
+    }
+
     pub fn assert_root(&self, root: &Path) -> Result<(), String> {
         self.mount_paths(root).map(|_| ())
     }
@@ -1160,7 +1169,7 @@ impl Sandbox {
 
     /// A run carrying a workspace policy is admitted only when the surface
     /// can enforce it. It never falls back to unconfined execution.
-    fn workspace_admission(&self) -> Result<(), String> {
+    pub(crate) fn workspace_admission(&self) -> Result<(), String> {
         match self.settings.sandbox.workspace {
             WorkspaceMode::TrustedLocal => Ok(()),
             WorkspaceMode::Folder if self.mode() != Mode::Off => Ok(()),
@@ -2583,6 +2592,25 @@ mod tests {
         sandbox.settings.sandbox.workspace = workspace;
         sandbox.settings.sandbox.mode = mode;
         sandbox
+    }
+
+    #[test]
+    fn terminal_policy_only_admits_explicit_unconfined_workers() {
+        // Only Mode::Off qualifies for a terminal session. Required and
+        // BestEffort are never admitted, and profile state forces Required
+        // even when the setting says off, so neither can weaken the policy.
+        assert!(sandbox_with(WorkspaceMode::TrustedLocal, Mode::Off).terminal_policy_allows());
+        assert!(!sandbox_with(WorkspaceMode::TrustedLocal, Mode::Required).terminal_policy_allows());
+        assert!(
+            !sandbox_with(WorkspaceMode::TrustedLocal, Mode::BestEffort).terminal_policy_allows()
+        );
+        let state =
+            std::env::temp_dir().join(format!("entropy-terminal-policy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(state.join("profile-memory")).unwrap();
+        let mut sandbox = sandbox_with(WorkspaceMode::TrustedLocal, Mode::Off);
+        sandbox.state_dir = Some(state.clone());
+        assert!(!sandbox.terminal_policy_allows());
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]

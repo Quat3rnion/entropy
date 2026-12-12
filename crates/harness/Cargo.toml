@@ -76,7 +76,9 @@ rustix.workspace = true
 # for the process token, SystemServices for ACE types and the descriptor revision.
 # System::JobObjects kills a whole worker process tree on stop, timeout or cancel
 # (crates/harness/src/windows_exec.rs, milestone W2 of the Windows port).
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading"] }
+# System::Console, System::Pipes and System::IO back the ConPTY terminal sessions
+# (crates/harness/src/windows_terminal.rs, milestone W6).
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"

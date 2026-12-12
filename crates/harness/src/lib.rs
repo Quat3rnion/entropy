@@ -110,7 +110,17 @@ pub(crate) mod windows_exec;
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod windows_exec_seam {
-    pub use crate::windows_exec::{run_unconfined, spawn_script, Job};
+    pub use crate::windows_exec::{powershell_program, run_unconfined, spawn_script, Job};
+}
+mod windows_terminal;
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_terminal.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_terminal_seam {
+    pub use crate::windows_terminal::{
+        parse_session_state, session_script, stopped_cancellation, ParsedState, Session,
+    };
 }
 pub mod plugin_api;
 mod plugin_package;
@@ -157,7 +167,7 @@ pub mod store;
 mod store_facade;
 #[doc(hidden)]
 pub mod subagents;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod terminal;
 mod tool_call_policy;
 pub mod tool_permissions;

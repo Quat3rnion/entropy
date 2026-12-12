@@ -115,6 +115,15 @@ impl Cancellation {
         }
     }
 
+    /// A detached token already stopped, for a worker test that must observe
+    /// the cancel path without a session registry.
+    #[cfg(windows)]
+    pub(crate) fn stopped_for_test() -> Self {
+        let token = Self::detached();
+        token.0.stopped.store(true, Ordering::SeqCst);
+        token
+    }
+
     pub(crate) fn block_on<T>(
         token: Option<&Self>,
         future: impl std::future::Future<Output = Result<T, String>>,
