@@ -41,7 +41,7 @@ pub fn session_script(
     state_file: &Path,
 ) -> String {
     let mut script = String::from(
-        "$ErrorActionPreference = 'SilentlyContinue'\n\
+        "$ErrorActionPreference = 'Continue'\n\
          $entropyBaseline = @{}\n\
          foreach ($entropyKey in [Environment]::GetEnvironmentVariables().Keys) { $entropyBaseline[\"$entropyKey\"] = [Environment]::GetEnvironmentVariable(\"$entropyKey\") }\n",
     );
@@ -67,14 +67,16 @@ pub fn session_script(
         }
     }
     script.push_str(&format!(
-        "& {{ {command} }}\n\
-         $entropyCode = 0\n\
+        "$entropyCode = 0\n\
+         try {{\n& {{ {command}\n}}\n\
          if ($null -ne $LASTEXITCODE) {{ $entropyCode = $LASTEXITCODE }}\n\
+         }} finally {{\n\
          $entropyCurrent = [Environment]::GetEnvironmentVariables()\n\
          $entropyState = [ordered]@{{ cwd = (Get-Location).ProviderPath; env = [ordered]@{{}} }}\n\
          foreach ($entropyKey in $entropyCurrent.Keys) {{ $entropyValue = [Environment]::GetEnvironmentVariable(\"$entropyKey\"); if (-not $entropyBaseline.ContainsKey(\"$entropyKey\") -or \"$($entropyBaseline[\"$entropyKey\"])\" -ne \"$entropyValue\") {{ $entropyState.env[\"$entropyKey\"] = $entropyValue }} }}\n\
          foreach ($entropyKey in $entropyBaseline.Keys) {{ if (-not $entropyCurrent.ContainsKey(\"$entropyKey\")) {{ $entropyState.env[\"$entropyKey\"] = $null }} }}\n\
-         $entropyState | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath {} -Encoding UTF8 -NoNewline\n\
+         [IO.File]::WriteAllText({}, ($entropyState | ConvertTo-Json -Depth 4 -Compress))\n\
+         }}\n\
          exit $entropyCode\n",
         ps_quote(&state_file.to_string_lossy())
     ));
@@ -435,7 +437,7 @@ mod conpty {
             // The block is sorted and double-NUL terminated so the child's
             // environment routines read it exactly as the parent intended.
             let mut environment = env.to_vec();
-            for key in ["SystemRoot", "WINDIR", "ComSpec", "PATH"] {
+            for key in crate::windows_exec::RUNTIME_KEYS.iter().copied() {
                 if !environment
                     .iter()
                     .any(|(name, _)| name.eq_ignore_ascii_case(key))
@@ -757,7 +759,7 @@ mod session_tests {
         assert!(script.contains("Set-Location -LiteralPath '/workspace/project'"));
         assert!(script.contains("[Environment]::SetEnvironmentVariable('FOO', 'bar')"));
         assert!(script.contains("[Environment]::SetEnvironmentVariable('GONE', $null)"));
-        assert!(script.contains("& { git status }"));
+        assert!(script.contains("& { git status\n}"));
         assert!(script.contains("exit $entropyCode"));
         assert!(script.contains(&state_file.to_string_lossy().replace('\'', "")));
         // ConPTY merges the streams; the session never splits stderr.

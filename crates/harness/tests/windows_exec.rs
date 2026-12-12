@@ -56,7 +56,18 @@ fn wait_for_pid(pidfile: &Path, child: &mut std::process::Child) -> u32 {
                 .take(4096)
                 .read_to_string(&mut stderr)
                 .unwrap();
-            panic!("PowerShell exited before child readiness ({status}): {stderr}");
+            let mut stdout = Vec::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .take(4096)
+                .read_to_end(&mut stdout)
+                .unwrap();
+            panic!(
+                "PowerShell exited before child readiness ({status}): {stderr}; stdout: {}",
+                String::from_utf8_lossy(&stdout)
+            );
         }
         assert!(
             Instant::now() < deadline,
@@ -106,7 +117,7 @@ fn closing_the_job_kills_the_whole_tree() {
     // until job close so shell teardown cannot race the liveness check.
     let escape = |p: &Path| p.to_str().unwrap().replace('\'', "''");
     let script = format!(
-        "$ErrorActionPreference='Stop'; $env:ENTROPY_TEST_CHILD_PID_FILE='{}'; & '{}' --exact job_descendant --nocapture; exit $LASTEXITCODE\n",
+        "$ErrorActionPreference='Stop'; [Environment]::SetEnvironmentVariable('ENTROPY_TEST_CHILD_PID_FILE','{}'); & '{}' '--exact' 'job_descendant' '--nocapture'; exit $LASTEXITCODE\n",
         escape(&pidfile),
         escape(&std::env::current_exe().unwrap())
     );

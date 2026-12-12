@@ -119,6 +119,21 @@ pub fn powershell_program() -> &'static str {
     })
 }
 
+// PowerShell needs the profile and temp paths to load its built-in modules.
+pub(crate) const RUNTIME_KEYS: &[&str] = &[
+    "SystemRoot",
+    "WINDIR",
+    "ComSpec",
+    "PATH",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "ProgramFiles",
+    "ProgramData",
+];
+
 /// The worker environment: cleared, then only the keys the Unix unconfined
 /// path forwards, plus the per-run cargo target directory.
 pub(crate) fn command(root: &Path, target: &str) -> Command {
@@ -126,18 +141,14 @@ pub(crate) fn command(root: &Path, target: &str) -> Command {
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", "-"])
         .current_dir(root)
         .env_clear();
-    for key in [
-        "SystemRoot",
-        "WINDIR",
-        "ComSpec",
-        "PATH",
+    for key in RUNTIME_KEYS.iter().copied().chain([
         "HOME",
         "LANG",
         "TERM",
         "CARGO_HOME",
         "RUSTUP_HOME",
         "RUSTUP_TOOLCHAIN",
-    ] {
+    ]) {
         if let Some(value) = std::env::var_os(key) {
             cmd.env(key, value);
         }
