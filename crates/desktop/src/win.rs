@@ -1,0 +1,1324 @@
+//! The Windows shell: a WebView2 panel hosted in a plain Tauri window.
+//!
+//! The window carries no Tauri webview, so the panel never receives Tauri
+//! IPC, scripts or tokens. The panel reaches the shell only through the
+//! numeric window bridge ([`entropy_desktop::window_bridge`]). WebView2 has
+//! no script worlds, so the native side enforces the origin and the fixed
+//! code table instead of world isolation. Per Microsoft docs, the
+//! webview-level `WebMessageReceived` event fires only for the top-level
+//! document; a child-frame post goes to `CoreWebView2Frame.WebMessageReceived`,
+//! which the shell never registers, so frame posts are dropped. The handler
+//! checks the sender URI (`args.Source`) and the current top URI, and both
+//! must be the controller origin.
+//!
+//! Parity notes against the Linux shell:
+//! - The OS title bar stays on until the panel registers its own.
+//! - Navigation off the controller origin is reverted once; only
+//!   user-initiated web links reach the system browser. A frame navigation
+//!   that cannot be cancelled fails closed and reverts the panel.
+//! - The bundled controller gets a private WebView2 profile with no proxy.
+//! - WebView2 applies no CSP to remote pages; the origin checks and the
+//!   bridge are the enforcement.
+//! - The mute form exists like on Linux, as a Tauri-IPC window; the
+//!   controller startup warning reaches the user through the notification
+//!   channel, because the panel window has no native area for a banner.
+
+use crate::local::Local;
+use entropy_desktop::{
+    window_bridge::{self, Edge, Load, Message, TitleBar, WindowCommand},
+    Config,
+};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    error::Error,
+    fs, io,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tauri::{
+    menu::{CheckMenuItem, Menu, MenuItem},
+    tray::TrayIconBuilder,
+    Manager, WindowEvent,
+};
+use tauri_plugin_notification::NotificationExt;
+use url::Url;
+use webview2_com::{
+    take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DownloadStartingEventHandler,
+    GetCookiesCompletedHandler, Microsoft::Web::WebView2::Win32::*,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler, WebMessageReceivedEventHandler,
+};
+use windows::{
+    core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR},
+    Win32::{
+        Foundation::{E_POINTER, RECT},
+        UI::Shell::ShellExecuteW,
+        UI::WindowsAndMessaging::SW_SHOWNORMAL,
+    },
+};
+
+enum Choice {
+    Local,
+    Remote(Config),
+}
+
+/// The choice the setup form saved before it closed.
+#[derive(Default)]
+struct Pending(Mutex<Option<Choice>>);
+
+/// The bundled controller while it runs.
+struct LocalController(Mutex<Option<Local>>);
+
+pub fn run() -> Result<(), Box<dyn Error>> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let supplied = match args.as_slice() {
+        [] => None,
+        [flag] if flag == "--local" => Some(Choice::Local),
+        [flag, value] if flag == "--controller" => Some(Choice::Remote(Config::parse(value)?)),
+        _ => {
+            return Err(
+                io::Error::other("Usage: entropy-desktop [--local | --controller URL]").into(),
+            )
+        }
+    };
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .invoke_handler(tauri::generate_handler![
+            setup_connect,
+            setup_local,
+            setup_cancel,
+            setup_state,
+            mutes_load,
+            mutes_save,
+            mutes_close
+        ])
+        .setup(move |app| {
+            app.manage(Pending::default());
+            let path = app.path().app_config_dir()?.join("controller-url");
+            let choice = match supplied {
+                Some(choice) => Some(choice),
+                None => match fs::read_to_string(&path) {
+                    Ok(value) if value.trim() == "local" => Some(Choice::Local),
+                    Ok(value) => Some(Choice::Remote(Config::parse(&value)?)),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                    Err(err) => return Err(err.into()),
+                },
+            };
+            match choice {
+                Some(choice) => start_panel(app.handle().clone(), choice)
+                    .map_err(|error| io::Error::other(error.to_string()))?,
+                None => setup_window(app)?,
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())?
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(local) = app.try_state::<LocalController>() {
+                    local.0.lock().expect("local controller lock").take();
+                }
+            }
+        });
+    Ok(())
+}
+
+/// First run without a saved choice: the form window decides, and the panel
+/// starts on the main thread when that window is destroyed.
+fn setup_window(app: &tauri::App) -> tauri::Result<()> {
+    let window = tauri::webview::WebviewWindowBuilder::new(
+        app,
+        "setup",
+        tauri::WebviewUrl::App("setup.html".into()),
+    )
+    .title("Set up Entropy")
+    .inner_size(480.0, 340.0)
+    .resizable(false)
+    .center()
+    .build()?;
+    let app = app.handle().clone();
+    window.on_window_event(move |event| {
+        if !matches!(event, WindowEvent::Destroyed) {
+            return;
+        }
+        let choice = app
+            .try_state::<Pending>()
+            .and_then(|pending| pending.0.lock().expect("pending choice lock").take());
+        match choice {
+            Some(choice) => {
+                if let Err(error) = start_panel(app.clone(), choice) {
+                    eprintln!("Entropy desktop: {error}");
+                    app.exit(1);
+                }
+            }
+            None => app.exit(0),
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn setup_connect(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let config = Config::parse(&url).map_err(|error| error.to_string())?;
+    store_choice(&app, Choice::Remote(config))
+}
+
+#[tauri::command]
+fn setup_local(app: tauri::AppHandle) -> Result<(), String> {
+    let (server, resources) = controller_layout(&app).map_err(|error| error.to_string())?;
+    if !(server.is_file() && resources.join("web/index.html").is_file()) {
+        return Err(
+            "This desktop build has no bundled controller. Start with --controller URL.".into(),
+        );
+    }
+    store_choice(&app, Choice::Local)
+}
+
+/// Closes the form without a choice; the shell exits like a dialog cancel.
+#[tauri::command]
+fn setup_cancel(app: tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("setup") {
+        let _ = window.close();
+    }
+}
+
+/// Tells the form whether this build stages a bundled controller.
+#[tauri::command]
+fn setup_state(app: tauri::AppHandle) -> Result<bool, String> {
+    let (server, resources) = controller_layout(&app).map_err(|error| error.to_string())?;
+    Ok(server.is_file() && resources.join("web/index.html").is_file())
+}
+
+/// Opens the mute form. It is a Tauri-IPC window like the setup form; the
+/// panel window never receives Tauri scripts.
+fn open_mutes_window(app: &tauri::AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("mutes") {
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    tauri::webview::WebviewWindowBuilder::new(
+        app,
+        "mutes",
+        tauri::WebviewUrl::App("mutes.html".into()),
+    )
+    .title("Mute projects for this install")
+    .inner_size(480.0, 420.0)
+    .center()
+    .build()?;
+    Ok(())
+}
+
+fn close_mutes_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("mutes") {
+        let _ = window.close();
+    }
+}
+
+/// The state the mute form needs: project id and name only, never the
+/// private paths, and the mutes of the current registration.
+#[tauri::command]
+async fn mutes_load(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let (config, install, epoch, webview) = {
+        let fg = app.state::<Arc<Foreground>>();
+        let install = fg
+            .install
+            .lock()
+            .expect("install lock")
+            .clone()
+            .ok_or("Notifications are off.")?;
+        (
+            fg.config.clone(),
+            install,
+            fg.epoch.load(Ordering::SeqCst),
+            // The raw COM handle is not Send; the wrapper carries it across
+            // the await point inside the command future.
+            SendWebview(fg.webview.0.clone()),
+        )
+    };
+    let projects = install
+        .client
+        .projects()
+        .await
+        .map_err(|_| "Could not load projects.")?;
+    // Parity with the Linux dialog: the session must not change while the
+    // list loads, and a newer generation owns the state.
+    if read_session_cookie(&config, &webview.0).as_ref() != Some(&install.cookie)
+        || app.state::<Arc<Foreground>>().epoch.load(Ordering::SeqCst) != epoch
+    {
+        return Err("Session changed.".into());
+    }
+    let projects: Vec<serde_json::Value> = projects
+        .into_iter()
+        .map(|project| serde_json::json!({"id": project.id, "name": project.name}))
+        .collect();
+    Ok(serde_json::json!({
+        "projects": projects,
+        "muted": install.reg.muted_projects,
+    }))
+}
+
+/// Saves the selected mutes for this installation. The form closes on Save,
+/// like the Linux dialog; the previous poll pauses before the write and its
+/// response cannot update the tray after the generation change.
+#[tauri::command]
+async fn mutes_save(app: tauri::AppHandle, projects: Vec<String>) -> Result<(), String> {
+    close_mutes_window(&app);
+    let (install, epoch, webview) = {
+        let fg = app.state::<Arc<Foreground>>();
+        let install = fg
+            .install
+            .lock()
+            .expect("install lock")
+            .clone()
+            .ok_or("Notifications are off.")?;
+        (
+            install,
+            fg.epoch.load(Ordering::SeqCst),
+            SendWebview(fg.webview.0.clone()),
+        )
+    };
+    let config = app.state::<Arc<Foreground>>().config.clone();
+    if read_session_cookie(&config, &webview.0).as_ref() != Some(&install.cookie)
+        || app.state::<Arc<Foreground>>().epoch.load(Ordering::SeqCst) != epoch
+    {
+        return Err("Session changed.".into());
+    }
+    let mut prior = install.reg.muted_projects.clone();
+    prior.sort();
+    let mut ordered = projects.clone();
+    ordered.sort();
+    if prior == ordered {
+        // Nothing changed: skip the write, like the Linux dialog.
+        return Ok(());
+    }
+    let next = epoch + 1;
+    {
+        let fg = app.state::<Arc<Foreground>>();
+        fg.epoch.store(next, Ordering::SeqCst);
+        (fg.tray)("Updating muted projects…", None);
+    }
+    let updated = install
+        .client
+        .foreground_mutes(&install.reg.registration_id, &projects)
+        .await;
+    let fg = app.state::<Arc<Foreground>>();
+    if fg.epoch.load(Ordering::SeqCst) != next {
+        return Ok(());
+    }
+    let reg = match updated {
+        Ok(reg)
+            if reg.controller_id == install.reg.controller_id
+                && reg.registration_id == install.reg.registration_id =>
+        {
+            reg
+        }
+        _ => {
+            fg.stop("Could not save muted projects.");
+            return Err("Could not save muted projects.".into());
+        }
+    };
+    if let Some(stored) = fg.install.lock().expect("install lock").as_mut() {
+        stored.reg = reg.clone();
+    }
+    let install = Install {
+        client: install.client,
+        cookie: install.cookie,
+        reg,
+    };
+    let fg: Arc<Foreground> = {
+        let fg = app.state::<Arc<Foreground>>();
+        (*fg).clone()
+    };
+    tauri::async_runtime::spawn(async move { poll(fg, next, install).await });
+    Ok(())
+}
+
+/// Closes the mute form without a write.
+#[tauri::command]
+fn mutes_close(app: tauri::AppHandle) {
+    close_mutes_window(&app);
+}
+
+fn store_choice(app: &tauri::AppHandle, choice: Choice) -> Result<(), String> {
+    let pending = app
+        .try_state::<Pending>()
+        .ok_or("The setup window is gone.")?;
+    *pending.0.lock().expect("pending choice lock") = Some(choice);
+    if let Some(window) = app.get_webview_window("setup") {
+        let _ = window.close();
+    }
+    Ok(())
+}
+
+fn start_panel(app: tauri::AppHandle, choice: Choice) -> Result<(), Box<dyn Error>> {
+    // Smoke-test diagnostics on stderr; never changes behavior.
+    let smoke = std::env::var_os("ENTROPY_DESKTOP_SMOKE").is_some();
+    let path = app.path().app_config_dir()?.join("controller-url");
+    let (server, resources) = controller_layout(&app)?;
+    let bundled = server.is_file() && resources.join("web/index.html").is_file();
+    let (config, local, warning) = match choice {
+        Choice::Remote(config) => {
+            config.save(&path)?;
+            (config, false, None)
+        }
+        Choice::Local if bundled => {
+            let state = app.path().app_data_dir()?.join("controller");
+            fs::create_dir_all(&state)?;
+            let (config, controller, warning) = Local::start(&server, &resources, &state)?;
+            save_local(&path)?;
+            app.manage(LocalController(Mutex::new(Some(controller))));
+            (config, true, warning)
+        }
+        Choice::Local => {
+            return Err(io::Error::other(
+                "This desktop build has no bundled controller. Start with --controller URL.",
+            )
+            .into())
+        }
+    };
+    if let Some(ref warning) = warning {
+        eprintln!("{warning}");
+    }
+    let config = Arc::new(config);
+    let window = tauri::window::WindowBuilder::new(&app, "panel")
+        .title("Entropy")
+        .inner_size(1280.0, 800.0)
+        .visible(false)
+        .build()?;
+    // A bundled launch opens a new ephemeral port. Give it a private
+    // WebView2 profile that is never used for remote mode.
+    let (profile, profile_name) = if local {
+        (Config::parse("http://127.0.0.1/")?, "local-panel")
+    } else {
+        (Config::parse(config.url().as_str())?, "panel")
+    };
+    let data = profile.private_storage(&app.path().app_data_dir()?.join(profile_name))?;
+    let environment = create_environment(&data, local)?;
+    let controller = create_controller(&environment, window.hwnd()?)?;
+    let webview = unsafe { controller.CoreWebView2()? };
+    unsafe {
+        let settings = webview.Settings()?;
+        settings.SetAreDefaultContextMenusEnabled(false)?;
+        settings.SetIsStatusBarEnabled(false)?;
+        settings.SetAreDevToolsEnabled(false)?;
+        settings.SetIsWebMessageEnabled(true)?;
+    }
+    // The panel script carries the bridge on WebView2: there are no script
+    // worlds, so the native origin and code checks are the enforcement.
+    let script = HSTRING::from(window_bridge::page_script(
+        &config,
+        &app.package_info().version.to_string(),
+    ));
+    let script_webview = webview.clone();
+    unsafe {
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| {
+                script_webview
+                    .AddScriptToExecuteOnDocumentCreated(&script, &handler)
+                    .map_err(Into::into)
+            }),
+            Box::new(|error, _| error),
+        )?;
+    }
+    let bar = Rc::new(RefCell::new(TitleBar::default()));
+    // Apply a title bar change: the OS decorations first, then tell the page.
+    let apply = {
+        let (webview, window, controller, bar) = (
+            webview.clone(),
+            window.clone(),
+            controller.clone(),
+            bar.clone(),
+        );
+        Rc::new(move |before: bool| {
+            let (decorated, active) = {
+                let bar = bar.borrow();
+                (bar.decorated(), bar.active())
+            };
+            if decorated != before {
+                let _ = window.set_decorations(decorated);
+                update_bounds(&window, &controller);
+            }
+            send_state(&webview, window.is_maximized().unwrap_or(false), active);
+        })
+    };
+    {
+        let (webview, config, bar, window, apply, smoke) = (
+            webview.clone(),
+            config.clone(),
+            bar.clone(),
+            window.clone(),
+            apply.clone(),
+            smoke,
+        );
+        let sink = webview.clone();
+        unsafe {
+            webview.add_WebMessageReceived(
+                &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    // Sender and current-document checks. Per Microsoft
+                    // docs, this webview-level event only fires for the
+                    // top-level document; args.Source is the URI of the
+                    // document that sent the message. A child-frame post goes
+                    // to CoreWebView2Frame.WebMessageReceived, which the
+                    // shell never registers, so it is dropped. Both URIs must
+                    // be the controller origin; an empty Source fails closed.
+                    let mut sender = PWSTR::null();
+                    args.Source(&mut sender)?;
+                    let sender_uri = take_pwstr(sender);
+                    let top_uri = current_source(&sink);
+                    if !window_bridge::accepts_sender(&config, Some(&sender_uri))
+                        || !window_bridge::accepts_sender(&config, top_uri.as_deref())
+                    {
+                        if smoke {
+                            eprintln!("entropy-smoke: bridge rejected origin");
+                        }
+                        return Ok(());
+                    }
+                    // Only a number from the fixed table is read. A string or
+                    // object from the page is dropped by type, before any
+                    // conversion or copy.
+                    let mut json = PWSTR::null();
+                    args.WebMessageAsJson(&mut json)?;
+                    let text = take_pwstr(json);
+                    if text.len() > 8 {
+                        if smoke {
+                            eprintln!("entropy-smoke: bridge rejected payload");
+                        }
+                        return Ok(());
+                    }
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        if smoke {
+                            eprintln!("entropy-smoke: bridge rejected payload");
+                        }
+                        return Ok(());
+                    };
+                    let Some(code) = value.as_f64() else {
+                        if smoke {
+                            eprintln!("entropy-smoke: bridge rejected payload");
+                        }
+                        return Ok(());
+                    };
+                    let Some(message) = Message::from_code(code) else {
+                        if smoke {
+                            eprintln!("entropy-smoke: bridge rejected code");
+                        }
+                        return Ok(());
+                    };
+                    if smoke {
+                        eprintln!("entropy-smoke: bridge accepted {code}");
+                    }
+                    let before = bar.borrow().decorated();
+                    match bar.borrow_mut().on_message(message) {
+                        Some(command) => {
+                            if smoke {
+                                eprintln!("entropy-smoke: bridge command {command:?}");
+                            }
+                            dispatch_command(&window, command);
+                        }
+                        None => apply(before),
+                    }
+                    Ok(())
+                })),
+                std::ptr::null_mut(),
+            )?;
+        };
+    }
+    {
+        let (webview, config, bar, apply, smoke) = (
+            webview.clone(),
+            config.clone(),
+            bar.clone(),
+            apply.clone(),
+            smoke,
+        );
+        let stopper = webview.clone();
+        unsafe {
+            webview.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut uri = PWSTR::null();
+                    args.Uri(&mut uri)?;
+                    let uri = take_pwstr(uri);
+                    // Only the controller origin's http(s) URL may navigate at
+                    // the top level: an unparseable URL and every other
+                    // scheme are refused too, before the document loads. The
+                    // trusted document stays as it is, so the title-bar state
+                    // does not change.
+                    let allowed = window_bridge::navigation_allowed(&config, &uri);
+                    if !allowed {
+                        match args.SetCancel(true) {
+                            Ok(()) => {
+                                if smoke {
+                                    eprintln!("entropy-smoke: navigation cancelled {uri}");
+                                }
+                            }
+                            Err(error) => {
+                                // Fail closed: abort best effort and keep
+                                // the completion revert as the last resort.
+                                if smoke {
+                                    eprintln!(
+                                        "entropy-smoke: navigation cancel unsupported {uri}: {error}"
+                                    );
+                                }
+                                let _ = stopper.Stop();
+                            }
+                        }
+                        return Ok(());
+                    }
+                    let before = bar.borrow().decorated();
+                    bar.borrow_mut().on_load(Load::Started);
+                    apply(before);
+                    Ok(())
+                })),
+                std::ptr::null_mut(),
+            )?;
+        };
+    }
+    {
+        let (webview, config, smoke) = (webview.clone(), config.clone(), smoke);
+        let stopper = webview.clone();
+        unsafe {
+            webview.add_FrameNavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    // A child frame document only loads for the controller
+                    // origin's http(s) URLs; unparseable URLs and every other
+                    // scheme are refused before the frame loads.
+                    let mut uri = PWSTR::null();
+                    args.Uri(&mut uri)?;
+                    let uri = take_pwstr(uri);
+                    let allowed = window_bridge::navigation_allowed(&config, &uri);
+                    if !allowed {
+                        match args.SetCancel(true) {
+                            Ok(()) => {
+                                if smoke {
+                                    eprintln!(
+                                        "entropy-smoke: frame navigation cancelled {uri}"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                if smoke {
+                                    eprintln!(
+                                        "entropy-smoke: frame navigation cancel unsupported {uri}: {error}; reverting"
+                                    );
+                                }
+                                // Fail closed: a child frame cannot be
+                                // stopped individually once its navigation
+                                // started, so the whole panel returns to the
+                                // controller origin, like an off-origin
+                                // top-level commit. The sender check keeps
+                                // the bridge closed either way.
+                                let _ = stopper.Stop();
+                                let url = HSTRING::from(config.url().as_str());
+                                stopper.Navigate(&url)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })),
+                std::ptr::null_mut(),
+            )?;
+        };
+    }
+    {
+        let (webview, config, bar, apply) =
+            (webview.clone(), config.clone(), bar.clone(), apply.clone());
+        let source = webview.clone();
+        unsafe {
+            webview.add_SourceChanged(
+                &SourceChangedEventHandler::create(Box::new(move |_, _| {
+                    // An unreadable source fails closed: the document is
+                    // treated as untrusted.
+                    let trusted =
+                        window_bridge::accepts_sender(&config, current_source(&source).as_deref());
+                    let before = bar.borrow().decorated();
+                    bar.borrow_mut().on_load(Load::Committed { trusted });
+                    apply(before);
+                    Ok(())
+                })),
+                std::ptr::null_mut(),
+            )?;
+        };
+    }
+    {
+        let (webview, config, bar, apply, smoke) = (
+            webview.clone(),
+            config.clone(),
+            bar.clone(),
+            apply.clone(),
+            smoke,
+        );
+        let guard = webview.clone();
+        let last_trusted = Rc::new(std::cell::Cell::new(false));
+        unsafe {
+            webview.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut success = BOOL::from(false);
+                    args.IsSuccess(&mut success)?;
+                    if !success.as_bool() {
+                        let before = bar.borrow().decorated();
+                        bar.borrow_mut().on_load(Load::Failed);
+                        apply(before);
+                    }
+                    // A commit outside the controller origin returns to it
+                    // once. The flag clears first, so a redirect chain cannot
+                    // loop between the two origins. An unreadable source
+                    // fails closed: the commit is treated as untrusted.
+                    let trusted =
+                        window_bridge::accepts_sender(&config, current_source(&guard).as_deref());
+                    if trusted {
+                        last_trusted.set(true);
+                    } else if last_trusted.replace(false) {
+                        if smoke {
+                            eprintln!("entropy-smoke: navigation reverted");
+                        }
+                        let url = HSTRING::from(config.url().as_str());
+                        guard.Navigate(&url)?;
+                    }
+                    Ok(())
+                })),
+                std::ptr::null_mut(),
+            )?;
+        };
+    }
+    {
+        let (webview, config) = (webview.clone(), config.clone());
+        let opener = webview.clone();
+        unsafe {
+            webview.add_NewWindowRequested(
+                &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut uri = PWSTR::null();
+                    args.Uri(&mut uri)?;
+                    let target = Url::parse(&take_pwstr(uri)).ok();
+                    args.SetHandled(true)?;
+                    let Some(target) = target else {
+                        return Ok(());
+                    };
+                    if config.allows(&target) {
+                        let url = HSTRING::from(target.as_str());
+                        opener.Navigate(&url)?;
+                        return Ok(());
+                    }
+                    // Redirects, scripted navigation and non-web schemes never
+                    // reach the system browser. Only a user-activated web link
+                    // can.
+                    let mut user = BOOL::from(false);
+                    args.IsUserInitiated(&mut user)?;
+                    if user.as_bool()
+                        && matches!(target.scheme(), "http" | "https")
+                        && target.username().is_empty()
+                        && target.password().is_none()
+                    {
+                        let open: Vec<u16> =
+                            "open".encode_utf16().chain(std::iter::once(0)).collect();
+                        let encoded: Vec<u16> = target
+                            .as_str()
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        ShellExecuteW(
+                            None,
+                            PCWSTR::from_raw(open.as_ptr()),
+                            PCWSTR::from_raw(encoded.as_ptr()),
+                            None,
+                            None,
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                    Ok(())
+                })),
+                std::ptr::null_mut(),
+            )?;
+        };
+    }
+    {
+        let (bar, apply) = (bar.clone(), apply);
+        unsafe {
+            webview.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |_, _| {
+                    let before = bar.borrow().decorated();
+                    bar.borrow_mut().on_load(Load::Terminated);
+                    apply(before);
+                    Ok(())
+                })),
+                std::ptr::null_mut(),
+            )?;
+        };
+    }
+    {
+        let webview = webview.clone();
+        unsafe {
+            // The panel needs no device permission; every request is denied.
+            webview.add_PermissionRequested(
+                &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                    Ok(())
+                })),
+                std::ptr::null_mut(),
+            )?;
+            // Downloads never start; the page cannot push files to disk. The
+            // event lives on ICoreWebView2_4 in this SDK version; newer
+            // runtimes may also raise a FileDownloadStarting event that this
+            // SDK does not expose.
+            let downloads = webview.cast::<ICoreWebView2_4>()?;
+            downloads.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    args.SetCancel(true)?;
+                    args.SetHandled(true)?;
+                    Ok(())
+                })),
+                std::ptr::null_mut(),
+            )?;
+        };
+    }
+    {
+        let (controller, app, local) = (SendController(controller.clone()), app.clone(), local);
+        let sink = window.clone();
+        window.on_window_event(move |event| match event {
+            WindowEvent::Resized(_) => {
+                if let Ok(size) = sink.inner_size() {
+                    let bounds = RECT {
+                        left: 0,
+                        top: 0,
+                        right: size.width as i32,
+                        bottom: size.height as i32,
+                    };
+                    controller.set_bounds(bounds);
+                }
+            }
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                if local {
+                    app.exit(0);
+                } else {
+                    let _ = sink.hide();
+                }
+            }
+            _ => {}
+        });
+    }
+    // Tray and foreground notifications. Windows has no portal layer; the
+    // tray carries the status and the notification plugin raises toasts.
+    let open = MenuItem::with_id(&app, "open", "Open Entropy", true, None::<&str>)?;
+    // Parity with the Linux panel: the mute form belongs to an active
+    // registration only, so it starts disabled and register() enables it.
+    let mutes_item = MenuItem::with_id(&app, "mutes", "Mute projects…", false, None::<&str>)?;
+    let notify_item = CheckMenuItem::with_id(
+        &app,
+        "notify",
+        "Notify while running",
+        true,
+        false,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(&app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(&app, &[&open, &mutes_item, &notify_item, &quit])?;
+    let tray_app = app.clone();
+    let tray: Arc<dyn Fn(&str, Option<usize>) + Send + Sync> = Arc::new(move |text, count| {
+        if let Some(tray) = tray_app.tray_by_id("entropy") {
+            let _ = tray.set_tooltip(Some(format!("Entropy · {text}")));
+            let _ = tray.set_title(count.map(|n| n.to_string()));
+        }
+    });
+    let notify_app = app.clone();
+    let notify: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(move |fresh| {
+        let body = format!("New items needing attention: {fresh}");
+        let _ = notify_app
+            .notification()
+            .builder()
+            .title("Entropy")
+            .body(body)
+            .show();
+    });
+    let foreground = Arc::new(Foreground {
+        app: app.clone(),
+        webview: SendWebview(webview.clone()),
+        config: config.clone(),
+        local,
+        tray,
+        notify,
+        toggle: UiToggle(notify_item),
+        mutes: UiMutes(mutes_item),
+        epoch: AtomicU64::new(0),
+        install: Mutex::new(None),
+    });
+    let foreground_state = foreground.clone();
+    app.manage(foreground);
+    TrayIconBuilder::with_id("entropy")
+        .icon(tauri::include_image!("icons/tray.png"))
+        .menu(&menu)
+        .tooltip("Entropy")
+        .on_menu_event(move |app, event| match event.id().as_ref() {
+            "open" => {
+                if let Some(window) = app.get_window("panel") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+            "mutes" => {
+                if let Err(error) = open_mutes_window(app) {
+                    eprintln!("Entropy desktop: {error}");
+                }
+            }
+            "quit" => app.exit(0),
+            "notify" => foreground_state.clone().on_toggle(),
+            _ => {}
+        })
+        .build(&app)?;
+    if let Some(warning) = warning.as_ref() {
+        // Parity with the Linux banner: the panel window has no native area,
+        // so the warning reaches the user through the notification channel.
+        let _ = app
+            .clone()
+            .notification()
+            .builder()
+            .title("Entropy")
+            .body(warning.clone())
+            .show();
+    }
+    update_bounds(&window, &controller);
+    unsafe { controller.SetIsVisible(true)? };
+    window.show()?;
+    let url = HSTRING::from(config.url().as_str());
+    unsafe { webview.Navigate(&url)? };
+    Ok(())
+}
+
+/// WebView2 objects are agile; the unsafe wrappers let the polling task call
+/// them from a worker thread. WebView2 marshals the calls itself.
+struct SendWebview(ICoreWebView2);
+unsafe impl Send for SendWebview {}
+unsafe impl Sync for SendWebview {}
+
+/// The controller handle rides along in the window-event closure, which must
+/// be Send. The callback itself runs on the main thread. The method keeps the
+/// closure capture on the wrapper, not on the raw COM field.
+struct SendController(ICoreWebView2Controller);
+unsafe impl Send for SendController {}
+unsafe impl Sync for SendController {}
+
+impl SendController {
+    fn set_bounds(&self, bounds: RECT) {
+        unsafe {
+            let _ = self.0.SetBounds(bounds);
+        }
+    }
+}
+
+/// muda dispatches item calls to the main thread; the wrapper only carries
+/// the handle across the poll task boundary.
+struct UiToggle(CheckMenuItem<tauri::Wry>);
+unsafe impl Send for UiToggle {}
+unsafe impl Sync for UiToggle {}
+
+/// The mute form item; same wrapper rule as [`UiToggle`].
+struct UiMutes(MenuItem<tauri::Wry>);
+unsafe impl Send for UiMutes {}
+unsafe impl Sync for UiMutes {}
+
+struct Foreground {
+    app: tauri::AppHandle,
+    webview: SendWebview,
+    config: Arc<Config>,
+    local: bool,
+    tray: Arc<dyn Fn(&str, Option<usize>) + Send + Sync>,
+    notify: Arc<dyn Fn(usize) + Send + Sync>,
+    toggle: UiToggle,
+    mutes: UiMutes,
+    epoch: AtomicU64,
+    install: Mutex<Option<Install>>,
+}
+
+#[derive(Clone)]
+struct Install {
+    client: entropy_client::Client,
+    cookie: String,
+    reg: entropy_client::ForegroundRegistration,
+}
+
+impl Foreground {
+    fn label(&self, text: &str, count: Option<usize>) {
+        (self.tray)(text, count);
+    }
+
+    /// The mute form belongs to an active registration only (parity with
+    /// the Linux panel: the button disables on toggle-off and on failure,
+    /// and an open form closes immediately).
+    fn mute_ui_off(&self) {
+        let _ = self.mutes.0.set_enabled(false);
+        if let Some(window) = self.app.get_webview_window("mutes") {
+            let _ = window.close();
+        }
+    }
+
+    fn stop(&self, text: &str) {
+        let _ = self.toggle.0.set_checked(false);
+        self.mute_ui_off();
+        self.label(text, None);
+    }
+
+    /// One generation per toggle. A late response from an older generation
+    /// cannot touch the tray or issue a notice.
+    fn on_toggle(self: Arc<Self>) {
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let prior = self.install.lock().expect("install lock").take();
+        if let Some(install) = prior {
+            revoke(install.client, install.reg.registration_id);
+        }
+        if self.toggle.0.is_checked().unwrap_or(false) {
+            self.label("Connecting…", None);
+            tauri::async_runtime::spawn(async move { register(self, epoch).await });
+        } else {
+            self.mute_ui_off();
+            self.label("Off", None);
+        }
+    }
+}
+
+async fn register(fg: Arc<Foreground>, epoch: u64) {
+    let Some(cookie) = read_session_cookie(&fg.config, &fg.webview.0) else {
+        return fg.stop("Sign in to enable notifications.");
+    };
+    if fg.epoch.load(Ordering::SeqCst) != epoch {
+        return;
+    }
+    let auth = entropy_client::Auth::SessionCookie(&cookie);
+    let url = fg.config.url().as_str();
+    let client = if fg.local {
+        entropy_client::Client::loopback(url, auth)
+    } else {
+        entropy_client::Client::new(url, auth)
+    };
+    let Ok(client) = client else {
+        return fg.stop("Controller unavailable.");
+    };
+    let Ok(reg) = client.clone().enable_foreground().await else {
+        if fg.epoch.load(Ordering::SeqCst) == epoch {
+            fg.stop("Could not enable foreground notifications.");
+        }
+        return;
+    };
+    let unchanged = read_session_cookie(&fg.config, &fg.webview.0).as_ref() == Some(&cookie);
+    if !unchanged || fg.epoch.load(Ordering::SeqCst) != epoch {
+        revoke(client, reg.registration_id);
+        if fg.epoch.load(Ordering::SeqCst) == epoch {
+            fg.stop("Session changed.");
+        }
+        return;
+    }
+    let install = Install {
+        client,
+        cookie,
+        reg,
+    };
+    *fg.install.lock().expect("install lock") = Some(install.clone());
+    // Parity with the Linux panel: the mute form unlocks once the
+    // registration is stored.
+    let _ = fg.mutes.0.set_enabled(true);
+    poll(fg, epoch, install).await;
+}
+
+async fn poll(fg: Arc<Foreground>, epoch: u64, install: Install) {
+    let mut seen = HashSet::new();
+    while fg.epoch.load(Ordering::SeqCst) == epoch {
+        let (client, id) = (install.client.clone(), install.reg.registration_id.clone());
+        let response = client.foreground_inbox(&id).await;
+        let token = read_session_cookie(&fg.config, &fg.webview.0);
+        if fg.epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        let Ok(inbox) = response else {
+            return fg.stop("Foreground inbox unavailable. Enable to retry.");
+        };
+        let reg = inbox.registration;
+        let prior = &install.reg;
+        if !crate::foreground_guard::current(
+            (
+                epoch,
+                &install.cookie,
+                &prior.controller_id,
+                &prior.registration_id,
+            ),
+            (
+                fg.epoch.load(Ordering::SeqCst),
+                token.as_deref().unwrap_or(""),
+                &reg.controller_id,
+                &reg.registration_id,
+            ),
+            reg.expires_at.min(prior.expires_at),
+            now(),
+        ) {
+            return fg.stop("Session or registration changed.");
+        }
+        if let Some(stored) = fg.install.lock().expect("install lock").as_mut() {
+            stored.reg = reg.clone();
+        }
+        let unread: HashSet<String> = inbox
+            .notifications
+            .iter()
+            .filter(|n| !n.read)
+            .map(|n| n.id.clone())
+            .collect();
+        let fresh = unread.difference(&seen).count();
+        fg.label(
+            &format!("Eligible unread: {}", unread.len()),
+            Some(unread.len()),
+        );
+        // Do not place private card text or paths on the lock screen.
+        if fresh > 0 {
+            (fg.notify)(fresh);
+        }
+        seen = unread;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+fn revoke(client: entropy_client::Client, id: String) {
+    tauri::async_runtime::spawn(async move {
+        let _ = client.disable_foreground(&id).await;
+    });
+}
+
+/// Reads the HttpOnly session cookie from the WebView2 cookie manager. The
+/// native call sees what page scripts cannot. Exactly one matching cookie is
+/// accepted, like the Linux shell.
+fn read_session_cookie(config: &Config, webview: &ICoreWebView2) -> Option<String> {
+    let mut url = config.url().clone();
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(["api", "foreground", "registrations"]);
+    let host = url.host_str()?.to_string();
+    let (tx, rx) = mpsc::channel();
+    let manager = unsafe {
+        webview
+            .cast::<ICoreWebView2_2>()
+            .ok()?
+            .CookieManager()
+            .ok()?
+    };
+    let uri = HSTRING::from(url.as_str());
+    unsafe {
+        manager
+            .GetCookies(
+                PCWSTR::from_raw(uri.as_ptr()),
+                &GetCookiesCompletedHandler::create(Box::new(move |error_code, cookies| {
+                    let result = (|| -> windows::core::Result<Vec<String>> {
+                        error_code?;
+                        let mut found = Vec::new();
+                        if let Some(cookies) = cookies {
+                            let mut count = 0;
+                            cookies.Count(&mut count)?;
+                            for idx in 0..count {
+                                let cookie = cookies.GetValueAtIndex(idx)?;
+                                let mut name = PWSTR::null();
+                                cookie.Name(&mut name)?;
+                                if take_pwstr(name) != "entropy_session" {
+                                    continue;
+                                }
+                                let mut value = PWSTR::null();
+                                cookie.Value(&mut value)?;
+                                let value = take_pwstr(value);
+                                let mut domain = PWSTR::null();
+                                cookie.Domain(&mut domain)?;
+                                let domain = take_pwstr(domain);
+                                let mut path = PWSTR::null();
+                                cookie.Path(&mut path)?;
+                                let path = take_pwstr(path);
+                                let mut http_only = BOOL::from(false);
+                                cookie.IsHttpOnly(&mut http_only)?;
+                                if http_only.as_bool()
+                                    && domain == host
+                                    && path == "/"
+                                    && !value.is_empty()
+                                {
+                                    found.push(value);
+                                }
+                            }
+                        }
+                        Ok(found)
+                    })();
+                    let _ = tx.send(result);
+                    Ok(())
+                })),
+            )
+            .ok()?
+    };
+    let found = rx
+        .recv_timeout(Duration::from_secs(10))
+        .ok()
+        .and_then(Result::ok)?;
+    match found.len() {
+        1 => found.into_iter().next(),
+        _ => None,
+    }
+}
+
+fn create_environment(
+    user_data: &Path,
+    no_proxy: bool,
+) -> webview2_com::Result<ICoreWebView2Environment> {
+    let (tx, rx) = mpsc::channel();
+    let options = CoreWebView2EnvironmentOptions::default();
+    if no_proxy {
+        // Parity with the Linux local profile: no proxy for the bundled
+        // controller.
+        unsafe { options.set_additional_browser_arguments("--no-proxy-server".into()) };
+    }
+    let data = HSTRING::from(user_data.to_string_lossy().as_ref());
+    unsafe {
+        CreateCoreWebView2EnvironmentWithOptions(
+            PCWSTR::null(),
+            PCWSTR::from_raw(data.as_ptr()),
+            &ICoreWebView2EnvironmentOptions::from(options),
+            &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                move |error_code, environment| {
+                    let result = (|| -> windows::core::Result<ICoreWebView2Environment> {
+                        error_code?;
+                        environment.ok_or_else(|| windows::core::Error::from(E_POINTER))
+                    })();
+                    let _ = tx.send(result);
+                    Ok(())
+                },
+            )),
+        )?
+    };
+    webview2_com::wait_with_pump(rx)
+        .and_then(|result| result.map_err(webview2_com::Error::WindowsError))
+}
+
+fn create_controller(
+    environment: &ICoreWebView2Environment,
+    parent: windows::Win32::Foundation::HWND,
+) -> webview2_com::Result<ICoreWebView2Controller> {
+    let (tx, rx) = mpsc::channel();
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |error_code, controller| {
+            let result = (|| -> windows::core::Result<ICoreWebView2Controller> {
+                error_code?;
+                controller.ok_or_else(|| windows::core::Error::from(E_POINTER))
+            })();
+            let _ = tx.send(result);
+            Ok(())
+        },
+    ));
+    unsafe { environment.CreateCoreWebView2Controller(parent, &handler)? };
+    webview2_com::wait_with_pump(rx)
+        .and_then(|result| result.map_err(webview2_com::Error::WindowsError))
+}
+
+fn current_source(webview: &ICoreWebView2) -> Option<String> {
+    let mut uri = PWSTR::null();
+    unsafe { webview.Source(&mut uri).ok()? };
+    let uri = take_pwstr(uri);
+    (!uri.is_empty()).then_some(uri)
+}
+
+fn update_bounds(window: &tauri::Window, controller: &ICoreWebView2Controller) {
+    if let Ok(size) = window.inner_size() {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: size.width as i32,
+            bottom: size.height as i32,
+        };
+        unsafe {
+            let _ = controller.SetBounds(bounds);
+        }
+    }
+}
+
+fn send_state(webview: &ICoreWebView2, maximized: bool, title_bar: bool) {
+    let script = HSTRING::from(window_bridge::state_script(maximized, title_bar));
+    unsafe {
+        let _ = webview.ExecuteScript(&script, None::<&ICoreWebView2ExecuteScriptCompletedHandler>);
+    }
+}
+
+fn dispatch_command(window: &tauri::Window, command: WindowCommand) {
+    match command {
+        WindowCommand::Drag => {
+            let _ = window.start_dragging();
+        }
+        WindowCommand::Minimize => {
+            let _ = window.minimize();
+        }
+        WindowCommand::ToggleMaximize => {
+            if window.is_maximized().unwrap_or(false) {
+                let _ = window.unmaximize();
+            } else {
+                let _ = window.maximize();
+            }
+        }
+        // The same path as a close request from the window manager: hide to
+        // the tray, or exit in local mode.
+        WindowCommand::Close => {
+            let _ = window.close();
+        }
+        WindowCommand::Resize(edge) => {
+            let _ = window.start_resize_dragging(match edge {
+                Edge::North => tauri_runtime::ResizeDirection::North,
+                Edge::South => tauri_runtime::ResizeDirection::South,
+                Edge::East => tauri_runtime::ResizeDirection::East,
+                Edge::West => tauri_runtime::ResizeDirection::West,
+                Edge::NorthEast => tauri_runtime::ResizeDirection::NorthEast,
+                Edge::NorthWest => tauri_runtime::ResizeDirection::NorthWest,
+                Edge::SouthEast => tauri_runtime::ResizeDirection::SouthEast,
+                Edge::SouthWest => tauri_runtime::ResizeDirection::SouthWest,
+            });
+        }
+    }
+}
+
+/// The staged controller layout next to the executable.
+fn controller_layout(app: &tauri::AppHandle) -> tauri::Result<(PathBuf, PathBuf)> {
+    let resources = app.path().resource_dir()?.join("controller");
+    let server = std::env::current_exe()?.with_file_name("entropy-server.exe");
+    Ok((server, resources))
+}
+
+fn save_local(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let staging = path.with_extension(format!("new.{}", std::process::id()));
+    fs::write(&staging, "local\n")?;
+    let result = fs::rename(&staging, path);
+    if result.is_err() {
+        let _ = fs::remove_file(staging);
+    }
+    result
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(i64::MAX, |t| t.as_secs() as i64)
+}

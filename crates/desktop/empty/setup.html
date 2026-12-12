@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Set up Entropy</title>
+    <link rel="stylesheet" href="setup.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Set up Entropy</h1>
+      <label for="url">Connect to a controller URL</label>
+      <input
+        id="url"
+        type="url"
+        placeholder="https://entropy.example"
+        autocomplete="off"
+        autofocus
+      />
+      <p id="error" role="alert"></p>
+      <div class="buttons">
+        <button id="cancel" type="button">Cancel</button>
+        <button id="local" type="button" hidden>Use this computer</button>
+        <button id="connect" type="button">Connect</button>
+      </div>
+    </main>
+    <script src="setup.js"></script>
+  </body>
+</html>

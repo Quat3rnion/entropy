@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Mute projects for this install</title>
+    <link rel="stylesheet" href="mutes.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Mute projects for this install</h1>
+      <input
+        id="search"
+        type="search"
+        placeholder="Find a project"
+        autocomplete="off"
+      />
+      <div id="list" role="group" aria-label="Projects"></div>
+      <p id="error" role="alert"></p>
+      <div class="buttons">
+        <button id="cancel" type="button">Cancel</button>
+        <button id="save" type="button">Save</button>
+      </div>
+    </main>
+    <script src="mutes.js"></script>
+  </body>
+</html>

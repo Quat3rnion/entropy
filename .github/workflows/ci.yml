@@ -275,3 +275,7 @@ jobs:
       - name: Verify Windows install and uninstall
         shell: pwsh
         run: ./scripts/test-windows-installer.ps1
+      - name: Test Windows WebView2 shell and bridge
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: cargo test --locked -p entropy-desktop --features native --test windows_shell -- --nocapture

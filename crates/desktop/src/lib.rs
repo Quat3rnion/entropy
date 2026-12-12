@@ -88,16 +88,18 @@ impl Config {
 
     /// Browser cookies ignore the port. Keep separate native browser
     /// profiles for each full origin, including its scheme and port.
-    #[cfg(unix)]
-    pub fn private_storage(&self, base: &Path) -> io::Result<std::path::PathBuf> {
+    fn storage_key(&self) -> String {
         use sha2::{Digest, Sha256};
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let origin = Sha256::digest(self.origin());
-        let key = origin
+        Sha256::digest(self.origin())
             .iter()
             .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let path = base.join(key);
+            .collect()
+    }
+
+    #[cfg(unix)]
+    pub fn private_storage(&self, base: &Path) -> io::Result<std::path::PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let path = base.join(self.storage_key());
         match fs::symlink_metadata(&path) {
             Ok(meta) if !meta.is_dir() => {
                 return Err(io::Error::other("Invalid desktop storage directory."))
@@ -109,6 +111,23 @@ impl Config {
                     .mode(0o700)
                     .create(&path)?;
             }
+            Err(err) => return Err(err),
+        }
+        Ok(path)
+    }
+
+    /// The Windows profile directory uses the same origin-keyed layout. It
+    /// lives under the per-user app data root; tightening its ACL to the
+    /// owner belongs to the credential milestone, not this shell.
+    #[cfg(windows)]
+    pub fn private_storage(&self, base: &Path) -> io::Result<std::path::PathBuf> {
+        let path = base.join(self.storage_key());
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(io::Error::other("Invalid desktop storage directory."))
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&path)?,
             Err(err) => return Err(err),
         }
         Ok(path)

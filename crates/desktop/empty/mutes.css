@@ -1,0 +1,61 @@
+:root {
+  color-scheme: light dark;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  font-size: 0.95rem;
+}
+
+main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1.25rem;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+#search {
+  padding: 0.5rem;
+  font: inherit;
+}
+
+#list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  overflow-y: auto;
+  min-height: 8rem;
+}
+
+#list label {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+#list p {
+  margin: 0;
+}
+
+#error {
+  margin: 0;
+  min-height: 1.2em;
+  color: #c42b1c;
+}
+
+.buttons {
+  display: flex;
+  gap: 0.5rem;
+  justify-content: flex-end;
+}
+
+button {
+  padding: 0.4rem 0.9rem;
+  font: inherit;
+}

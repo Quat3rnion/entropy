@@ -22,8 +22,7 @@ fn saves_a_valid_url_and_limits_the_panel_to_its_origin() {
     assert!(!csp
         .split_whitespace()
         .any(|token| matches!(token.trim_end_matches(';'), "http:" | "https:" | "*")));
-    let file = std::path::Path::new("/arboretum")
-        .join(format!("m100-desktop-config-{}", std::process::id()));
+    let file = std::env::temp_dir().join(format!("m100-desktop-config-{}", std::process::id()));
     config.save(&file).unwrap();
     assert_eq!(Config::load(&file).unwrap().url(), config.url());
     std::fs::remove_file(file).unwrap();
@@ -115,6 +114,26 @@ fn cookie_directories_are_private_and_split_by_origin_port() {
     for dir in [a_dir, b_dir] {
         assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn profile_directories_are_split_by_origin_port() {
+    let root = std::env::temp_dir().join(format!("m100-desktop-profiles-{}", std::process::id()));
+    let a = Config::parse("https://panel.test:8443/").unwrap();
+    let b = Config::parse("https://panel.test:8444/").unwrap();
+    let a_dir = a.private_storage(&root).unwrap();
+    let b_dir = b.private_storage(&root).unwrap();
+    assert_ne!(a_dir, b_dir);
+    assert_eq!(
+        a_dir,
+        Config::parse("https://panel.test:8443/other")
+            .unwrap()
+            .private_storage(&root)
+            .unwrap()
+    );
+    assert!(a_dir.is_dir());
     std::fs::remove_dir_all(root).unwrap();
 }
 
