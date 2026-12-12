@@ -79,15 +79,14 @@ fn describe(path: &Path) -> (Vec<u8>, u16) {
     (bytes, control)
 }
 
-/// Assert the path is protected and carries exactly one access entry: allow,
-/// full control, naming the account the test process runs as. Also assert
-/// the helper itself agrees.
-fn assert_owner_only(path: &Path) {
+/// A protected DACL blocks inheritance from the parent. A plain child file
+/// inherits the same owner-only access without that protection bit.
+fn assert_owner_only(path: &Path, protected: bool) {
     let (dacl, control) = describe(path);
-    assert_ne!(
-        control & SE_DACL_PROTECTED,
-        0,
-        "{}: the DACL must be protected",
+    assert_eq!(
+        control & SE_DACL_PROTECTED != 0,
+        protected,
+        "{}: unexpected DACL protection",
         path.display()
     );
     assert!(dacl.len() >= ACL_HEADER, "{}: no DACL", path.display());
@@ -175,7 +174,7 @@ fn private_directory_is_owner_only_and_protected() {
     let root = temp_root("dir");
     let dir = root.join("private");
     create_dir(&dir, false).expect("create the private dir");
-    assert_owner_only(&dir);
+    assert_owner_only(&dir, true);
     assert_icacls_lists_only_current_user(&dir);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -189,7 +188,7 @@ fn private_file_is_born_owner_only_and_protected() {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     create_private(&file, &mut options).expect("create the private file");
-    assert_owner_only(&file);
+    assert_owner_only(&file, true);
     assert_icacls_lists_only_current_user(&file);
     // CREATE_NEW must refuse an existing file, as the Unix create_new path does.
     let mut again = std::fs::OpenOptions::new();
@@ -208,6 +207,8 @@ fn file_created_inside_a_private_dir_inherits_owner_only() {
     // folder's parents' default access.
     let file = dir.join("inherited.bin");
     std::fs::File::create(&file).expect("create inside the private dir");
-    assert_owner_only(&file);
+    assert_owner_only(&dir, true);
+    assert_owner_only(&file, false);
+    assert_icacls_lists_only_current_user(&file);
     let _ = std::fs::remove_dir_all(&root);
 }
