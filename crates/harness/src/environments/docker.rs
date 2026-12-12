@@ -971,3 +971,63 @@ pub(super) fn build(
     let image = commit(&container, &tag)?;
     Ok((image.id, image.size))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::mounts;
+    use crate::sandbox::{NarrowOp, NarrowedPaths, WorkerPolicy};
+    use std::process::Command;
+
+    /// t_e0e61d43: the environment backend renders the resolved policy's
+    /// write flag verbatim — a read-only decision mounts `,readonly`, and a
+    /// writable one does not. The downgrade itself happens in the shared
+    /// policy resolution covered by the sandbox tests.
+    #[test]
+    fn environment_mounts_render_the_policy_write_flags() {
+        let repo = crate::fixture::DisposableRepo::new("docker-mounts");
+        let root = repo.root.canonicalize().unwrap();
+        let state = repo
+            .root
+            .with_file_name(format!("docker-store-{}", uuid::Uuid::new_v4()));
+        let store = crate::environments::Store::open(&state).unwrap();
+        let file = root.join("src/kept.rs");
+        let spec = format!(
+            "src={},dst={},bind-recursive=disabled",
+            file.display(),
+            file.display()
+        );
+
+        let read_only = WorkerPolicy {
+            narrowing: Some(NarrowedPaths {
+                ops: vec![NarrowOp::Bind {
+                    path: file.clone(),
+                    write: false,
+                }],
+            }),
+            mounts: Vec::new(),
+        };
+        let mut cmd = Command::new("/bin/echo");
+        mounts(&mut cmd, &store, &root, None, "target", &read_only).unwrap();
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(&format!("{spec},readonly")), "{text}");
+
+        let writable = WorkerPolicy {
+            narrowing: Some(NarrowedPaths {
+                ops: vec![NarrowOp::Bind {
+                    path: file.clone(),
+                    write: true,
+                }],
+            }),
+            mounts: Vec::new(),
+        };
+        let mut cmd = Command::new("/bin/echo");
+        mounts(&mut cmd, &store, &root, None, "target", &writable).unwrap();
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!text.contains(&format!("{spec},readonly")), "{text}");
+        assert!(text.contains(&spec), "{text}");
+    }
+}

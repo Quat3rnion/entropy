@@ -1198,7 +1198,18 @@ impl Sandbox {
             return Ok(policy);
         }
         if let Some(access) = workspace_access(&self.settings, self.agent.as_deref())? {
-            policy.narrowing = Some(narrow_workspace(root, &access)?);
+            let mut narrowing = narrow_workspace(root, &access)?;
+            if self.settings.plan_mode || self.read_only {
+                // A planning or diagnostic invocation never writes: every
+                // writable carve-out downgrades to read-only, exactly as the
+                // host grants do.
+                for op in &mut narrowing.ops {
+                    if let NarrowOp::Bind { write, .. } = op {
+                        *write = false;
+                    }
+                }
+            }
+            policy.narrowing = Some(narrowing);
         }
         let grants = workspace_grants(&self.settings, self.agent.as_deref());
         if grants.is_empty() {
@@ -3118,5 +3129,90 @@ mod tests {
             plan.readable
         );
         assert!(!plan.writable.contains(&(hidden.clone(), hidden)));
+    }
+
+    /// t_e0e61d43: a planning or diagnostic invocation never writes. The
+    /// writable carve-outs of a Managed policy downgrade to read-only for
+    /// those invocations, exactly as the host grants do; ordinary runs keep
+    /// their intended writable behavior.
+    #[test]
+    fn planning_and_read_only_invocations_downgrade_write_carveouts() {
+        let repo = nested_fixture("sandbox-readonly-narrow");
+        repo.write("src/kept.rs", "kept\n");
+        repo.write("src/hidden.rs", "hidden\n");
+        let rules = WorkspaceRules {
+            read: vec!["src/**".to_owned()],
+            write: vec!["src/kept.rs".to_owned()],
+            ..Default::default()
+        };
+        let root = repo.root.canonicalize().unwrap();
+        let kept = root.join("src/kept.rs");
+        let check_mount = |_path: &std::path::Path| -> Result<(), String> { Ok(()) };
+
+        // Outside planning the write carve-out stays writable.
+        let mut sandbox = sandbox_with(WorkspaceMode::Managed, Mode::Required);
+        sandbox.settings.sandbox.workspace_rules = rules.clone();
+        let policy = sandbox.worker_policy(&root, &check_mount).unwrap();
+        let writable: Vec<_> = policy
+            .narrowing
+            .as_ref()
+            .unwrap()
+            .writable()
+            .into_iter()
+            .map(|path| path.to_path_buf())
+            .collect();
+        assert_eq!(writable, vec![kept.clone()]);
+
+        // A planning invocation downgrades the carve-out to read-only.
+        sandbox.settings.plan_mode = true;
+        let policy = sandbox.worker_policy(&root, &check_mount).unwrap();
+        let narrowing = policy.narrowing.as_ref().unwrap();
+        assert!(narrowing.writable().is_empty());
+        let ops = describe_ops(narrowing, &root);
+        assert!(
+            ops.iter()
+                .any(|(name, write)| name == "bind:src/kept.rs" && !*write),
+            "{ops:?}"
+        );
+
+        // A read-only diagnostic invocation downgrades the same way.
+        let mut diagnostics = sandbox_with(WorkspaceMode::Managed, Mode::Required);
+        diagnostics.settings.sandbox.workspace_rules = rules;
+        diagnostics.read_only = true;
+        let policy = diagnostics.worker_policy(&root, &check_mount).unwrap();
+        assert!(policy.narrowing.as_ref().unwrap().writable().is_empty());
+    }
+
+    /// t_e0e61d43: the public confinement plan of a read-only invocation
+    /// keeps the writable carve-outs on the read-only side.
+    #[test]
+    fn a_read_only_invocation_keeps_write_carveouts_read_only_in_the_public_plan() {
+        let repo = nested_fixture("sandbox-admission-readonly");
+        repo.write("src/kept.rs", "kept\n");
+        repo.write("src/hidden.rs", "hidden\n");
+        let rules = WorkspaceRules {
+            read: vec!["src/**".to_owned()],
+            write: vec!["src/kept.rs".to_owned()],
+            ..Default::default()
+        };
+        let mut sandbox = sandbox_with(WorkspaceMode::Managed, Mode::Required);
+        sandbox.settings.sandbox.workspace_rules = rules;
+        sandbox.read_only = true;
+        let root = repo.root.canonicalize().unwrap();
+        let plan = match sandbox.admission(&root, "/bin/true", &[], &[]) {
+            Ok(super::SpawnPlan::Confined(plan)) => plan,
+            other => panic!("the confined fixture must confine the run: {other:?}"),
+        };
+        let kept = root.join("src/kept.rs");
+        assert!(
+            !plan.writable.contains(&(kept.clone(), kept.clone())),
+            "{:?}",
+            plan.writable
+        );
+        assert!(
+            plan.readable.contains(&(kept.clone(), kept)),
+            "{:?}",
+            plan.readable
+        );
     }
 }
