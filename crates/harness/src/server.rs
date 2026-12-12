@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Response, StatusCode};
 
+mod acp;
 mod agents;
 mod boards;
 mod cards;
@@ -2119,7 +2120,9 @@ fn phone_endpoint_forbidden(method: &str, parts: &[&str]) -> bool {
         {
             false
         }
-        ["api", "hosts" | "lsp" | "workstations" | "runbooks" | "mcp" | "screenshots" | "forge", ..]
+        ["api", "acp", ..]
+        | ["api", "projects", _, "acp", ..]
+        | ["api", "hosts" | "lsp" | "workstations" | "runbooks" | "mcp" | "screenshots" | "forge", ..]
         | ["api", "projects", _, "environment" | "environments" | "runbooks" | "forge" | "location" | "repo-map", ..]
         | ["api", "cards", _, "environment" | "best-of", ..]
         | ["api", "chat", "editor", ..]

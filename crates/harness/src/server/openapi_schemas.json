@@ -1,4 +1,9 @@
 {
+  "AcpAgentRecord": {"type":"object","additionalProperties":false,"required":["name","command"],"properties":{"name":{"type":"string"},"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"env_names":{"type":"array","items":{"type":"string"}}}},
+  "AcpAgentList": {"type":"array","items":{"$ref":"#/components/schemas/AcpAgentRecord"}},
+  "AcpDeleted": {"type":"object","required":["deleted"],"properties":{"deleted":{"type":"boolean"}}},
+  "AcpPrompt": {"type":"object","additionalProperties":false,"required":["agent","prompt"],"properties":{"agent":{"type":"string"},"prompt":{"type":"string"},"profile_id":{"type":"string"},"session_id":{"type":"string"}}},
+  "AcpAccepted": {"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}},
   "PushNotice": {"type":"object","required":["id","at","kind","title","body","card_id","session_id","read"],"properties":{"id":{"type":"string"},"at":{"type":"string","format":"date-time"},"kind":{"type":"string","enum":["question","blocked","failed"]},"title":{"type":"string"},"body":{"type":"string"},"card_id":{"type":"string"},"session_id":{"type":["string","null"]},"read":{"type":"boolean"}}},
   "PushCreate": {"type":"object","additionalProperties":false},
   "PushMutes": {"type":"object","additionalProperties":false,"required":["muted_projects"],"properties":{"muted_projects":{"type":"array","items":{"type":"string"}}}},

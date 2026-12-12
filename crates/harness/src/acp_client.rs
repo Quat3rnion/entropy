@@ -9,8 +9,8 @@
 //! operator approval machinery, and reconciles the checkout's Git state
 //! afterwards as the turn's attributed result.
 //!
-//! Slice 1 scope: one recorded session, one `session/prompt` turn, no resume,
-//! no multi-turn, no registration UI. Environment variables travel by name
+//! Each process serves one turn. Continued turns load the bound remote session
+//! if the registration and checkout still match. Environment variables travel by name
 //! only: the record lists `env_names`, and the values are read from the
 //! controller's environment at spawn time (the MCP catalog pattern) and never
 //! stored. The agent environment is the sandbox allowlist plus the declared
@@ -45,6 +45,7 @@ use crate::tool_permissions::{PermissionStore, ToolPermission};
 /// by name only (`env_names`); their values are read from the controller's
 /// environment at spawn time and never stored in the record.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcpAgentRecord {
     /// Unique registration name. Also the permission-store agent key.
     pub name: String,
@@ -60,18 +61,30 @@ pub struct AcpAgentRecord {
 
 impl AcpAgentRecord {
     pub fn validate(&self) -> Result<(), String> {
-        if self.name.trim().is_empty() {
-            return Err("ACP agent record has no name".into());
+        if self.name.is_empty()
+            || self.name.len() > 96
+            || !self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(
+                "Use letters, digits, hyphens or underscores for the ACP registration name.".into(),
+            );
         }
         if self.command.trim().is_empty() {
             return Err(format!("ACP agent record '{}' has no command", self.name));
         }
         for name in &self.env_names {
-            if name.trim().is_empty() {
-                return Err(format!(
-                    "ACP agent record '{}' declares an empty environment name",
-                    self.name
-                ));
+            if name.is_empty()
+                || crate::sandbox::reserved_env(name)
+                || name.starts_with("ENTROPY_")
+                || name.starts_with("OPENCODE_SERVER_")
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Err("Invalid or reserved ACP environment name.".into());
             }
         }
         Ok(())
@@ -92,6 +105,9 @@ impl AcpAgentRegistry {
             "CREATE TABLE IF NOT EXISTS acp_agents (
                  name TEXT PRIMARY KEY,
                  record_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS acp_sessions (
+                 local TEXT PRIMARY KEY, binding TEXT NOT NULL, remote TEXT NOT NULL
              )",
         )
         .map_err(|err| err.to_string())?;
@@ -156,6 +172,28 @@ impl AcpAgentRegistry {
             .execute("DELETE FROM acp_agents WHERE name = ?1", [name])
             .map_err(|err| err.to_string())?;
         Ok(removed > 0)
+    }
+
+    fn remote(&self, local: &str, binding: &str) -> Result<String, String> {
+        self.lock()?
+            .query_row(
+                "SELECT remote FROM acp_sessions WHERE local=?1 AND binding=?2",
+                [local, binding],
+                |r| r.get(0),
+            )
+            .map_err(|_| {
+                "This session cannot be loaded with the selected registration and checkout.".into()
+            })
+    }
+
+    fn bind(&self, local: &str, binding: &str, remote: &str) -> Result<(), String> {
+        self.lock()?
+            .execute(
+                "INSERT INTO acp_sessions(local,binding,remote) VALUES (?1,?2,?3)",
+                [local, binding, remote],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, String> {
@@ -224,6 +262,168 @@ pub struct TurnOutcome {
 // Driver
 // ---------------------------------------------------------------------------
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AcpPrompt {
+    agent: String,
+    prompt: String,
+    profile_id: Option<String>,
+    session_id: Option<String>,
+}
+
+struct BoundTurn<'a> {
+    session: crate::sessions::Session,
+    sandbox: crate::sandbox::Sandbox,
+    profile: &'a crate::profiles::Profile,
+    registry: &'a AcpAgentRegistry,
+    binding: String,
+    remote: Option<String>,
+}
+
+impl crate::controller::Controller {
+    pub(crate) fn start_acp(
+        self: &std::sync::Arc<Self>,
+        project: &str,
+        input: AcpPrompt,
+    ) -> Result<String, String> {
+        if input.prompt.trim().is_empty() {
+            return Err("Enter a prompt.".into());
+        }
+        let record = self
+            .acp_agents
+            .get(&input.agent)?
+            .ok_or("Unknown ACP registration.")?;
+        record.validate()?;
+        let project = self.board.project(project).map_err(|e| e.to_string())?;
+        let root = self
+            .workspace_root(&project)?
+            .ok_or("Enroll a project checkout first.")?
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        if self.environments.selection(&project.id)?.is_some() {
+            return Err("ACP cannot run in the selected Docker environment.".into());
+        }
+        let existing = input
+            .session_id
+            .as_deref()
+            .map(|id| {
+                self.sessions
+                    .get(id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "Unknown session.".to_string())
+            })
+            .transpose()?;
+        let profile = self.active_profile(
+            &project.id,
+            input
+                .profile_id
+                .as_deref()
+                .or(existing.as_ref().map(|s| s.profile_id.as_str()))
+                .unwrap_or(crate::profiles::GENERAL),
+        )?;
+        if record
+            .env_names
+            .iter()
+            .any(|name| !profile.allows_secret(&project.id, name))
+        {
+            return Err("This profile does not allow the registered environment names.".into());
+        }
+        let mut settings = self
+            .board
+            .project_settings(&project.id)
+            .map_err(|e| e.to_string())?;
+        if settings.plan_mode {
+            return Err("External ACP tools are unavailable in plan mode.".into());
+        }
+        profile.restrict_sandbox(&mut settings);
+        // A subprocess under operator control must never gain access to the controller's HOME or state.
+        settings.sandbox.mode = crate::sandbox::Mode::Required;
+        let mut sandbox = crate::sandbox::Sandbox {
+            settings,
+            agent: Some(record.name.clone()),
+            state_dir: Some(self.dir.clone()),
+            ..Default::default()
+        };
+        sandbox.assert_root(&root)?;
+        let binding = crate::types::revision_of(
+            json!([record, root, profile.id, project.id])
+                .to_string()
+                .as_bytes(),
+        );
+        let mut active = self
+            .acp_active
+            .lock()
+            .map_err(|_| "ACP turn lock unavailable.")?;
+        if active.contains(&root) {
+            return Err("An ACP turn is running in this checkout.".into());
+        }
+        let (session, remote) = match existing {
+            Some(s) => {
+                if s.project != project.id
+                    || s.agent != record.name
+                    || s.profile_id != profile.id
+                    || s.status != SessionStatus::Completed
+                {
+                    return Err("Select a completed ACP session for this project, registration and profile.".into());
+                }
+                let remote = self.acp_agents.remote(&s.id, &binding)?;
+                self.sessions
+                    .set_status(&s.id, SessionStatus::Running)
+                    .map_err(|e| e.to_string())?;
+                (s, Some(remote))
+            }
+            None => (
+                self.sessions
+                    .create_profile(&record.name, &project.id, &input.prompt, &profile.id)
+                    .map_err(|e| e.to_string())?,
+                None,
+            ),
+        };
+        let id = session.id.clone();
+        sandbox.acp_home_session = Some(id.clone());
+        let cancel = crate::subagents::Cancellation::new(&self.sessions, &id);
+        // External harnesses can launch heavy tools without telling us which command runs.
+        // Reserve a build slot for the entire process instead of guessing from the launcher.
+        sandbox.resources = Some(
+            crate::resource_guard::Scope::new(self.resources.clone(), &id, Some(&id), None)
+                .explicit("build", false, None)
+                .cancellation(Some(&cancel)),
+        );
+        active.insert(root.clone());
+        let ctl = self.clone();
+        let running_id = id.clone();
+        std::thread::spawn(move || {
+            let result = drive(
+                &ctl.board,
+                &ctl.sessions,
+                &ctl.permissions,
+                &record,
+                &project.id,
+                &root,
+                &input.prompt,
+                &AcpTimeouts::default(),
+                None,
+                Some(BoundTurn {
+                    session,
+                    sandbox,
+                    profile: &profile,
+                    registry: &ctl.acp_agents,
+                    binding,
+                    remote,
+                }),
+            );
+            if let Err(e) = result {
+                let _ = ctl.sessions.append(&running_id, "acp_error", &e);
+                let _ = ctl.sessions.fail_running(&running_id);
+            }
+            if let Ok(mut active) = ctl.acp_active.lock() {
+                active.remove(&root);
+            }
+        });
+        Ok(id)
+    }
+}
+
 /// Drive exactly one prompt turn against a registered external ACP agent.
 ///
 /// The caller owns the project checkout; `session/new` runs with it as the
@@ -241,7 +441,34 @@ pub fn run_prompt_turn(
     checkout: &Path,
     prompt: &str,
     timeouts: &AcpTimeouts,
+    sink: Option<&mut dyn FnMut(ChatEvent)>,
+) -> Result<TurnOutcome, String> {
+    drive(
+        board,
+        sessions,
+        permissions,
+        record,
+        project,
+        checkout,
+        prompt,
+        timeouts,
+        sink,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive(
+    board: &crate::board::Board,
+    sessions: &SessionRegistry,
+    permissions: &PermissionStore,
+    record: &AcpAgentRecord,
+    project: &str,
+    checkout: &Path,
+    prompt: &str,
+    timeouts: &AcpTimeouts,
     mut sink: Option<&mut dyn FnMut(ChatEvent)>,
+    bound: Option<BoundTurn<'_>>,
 ) -> Result<TurnOutcome, String> {
     record.validate()?;
     if !checkout.is_dir() {
@@ -249,9 +476,14 @@ pub fn run_prompt_turn(
     }
 
     // 1. The recorded session and the user prompt it is attributed to.
-    let session = sessions
-        .create(&record.name, project, prompt)
-        .map_err(|err| err.to_string())?;
+    let session = if let Some(bound) = &bound {
+        bound.session.clone()
+    } else {
+        sessions
+            .create(&record.name, project, prompt)
+            .map_err(|err| err.to_string())?
+    };
+    let cancel = crate::subagents::Cancellation::new(sessions, &session.id);
     sessions
         .append(&session.id, "user", prompt)
         .map_err(|err| err.to_string())?;
@@ -263,19 +495,30 @@ pub fn run_prompt_turn(
         },
     );
 
-    // 2. Git baseline, captured before the agent can touch anything.
-    let before = git_snapshot(checkout);
-
-    // 3. Spawn under the project sandbox policy. Environment values are read
+    // Spawn under the project sandbox policy. Environment values are read
     // by name from the controller environment at this moment and never stored.
     let settings = board
         .project_settings(project)
         .map_err(|err| err.to_string())?;
-    let sandbox = crate::sandbox::Sandbox {
-        settings,
-        agent: Some(record.name.clone()),
-        ..Default::default()
-    };
+    let sandbox = bound
+        .as_ref()
+        .map(|b| b.sandbox.clone())
+        .unwrap_or(crate::sandbox::Sandbox {
+            settings,
+            agent: Some(record.name.clone()),
+            ..Default::default()
+        });
+    let sandbox = sandbox.prepare_command(
+        &record.command,
+        &record.args.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
+    if let Some(permit) = &sandbox.resource_permit {
+        permit.before_spawn().map_err(str::to_owned)?;
+    }
+    let before = git_snapshot(checkout, &sandbox);
+    if cancel.stopped() {
+        return Err("Session stopped before starting the ACP agent.".into());
+    }
     let secret_values: Vec<(String, String)> = record
         .env_names
         .iter()
@@ -315,7 +558,9 @@ pub fn run_prompt_turn(
     });
     let (line_tx, line_rx) = futures_channel::mpsc::unbounded::<io::Result<String>>();
     std::thread::spawn(move || {
-        let mut lines = BufReader::new(stdout).lines();
+        // Bound the entire turn, including a peer that never emits a newline.
+        use std::io::Read;
+        let mut lines = BufReader::new(stdout.take(8 * 1024 * 1024)).lines();
         while let Some(Ok(line)) = lines.next() {
             if line_tx.unbounded_send(Ok(line)).is_err() {
                 break;
@@ -330,6 +575,9 @@ pub fn run_prompt_turn(
     let timeouts_for_task = timeouts.clone();
     let checkout_for_task = checkout.to_path_buf();
     let prompt_for_task = prompt.to_string();
+    let resume = bound.as_ref().and_then(|b| b.remote.clone());
+    let stop = cancel.clone();
+    let permit = sandbox.resource_permit.clone();
     let connection = std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             connection_task(
@@ -338,6 +586,9 @@ pub fn run_prompt_turn(
                 &timeouts_for_task,
                 &checkout_for_task,
                 &prompt_for_task,
+                resume,
+                stop,
+                permit,
             )
         }));
         let finished = match result {
@@ -358,19 +609,65 @@ pub fn run_prompt_turn(
         assistant_text: String::new(),
         tool_names: std::collections::HashMap::new(),
         agent_info: None,
+        cancel: &cancel,
+        profile: bound.as_ref().map(|b| b.profile),
+        project,
+        permit: sandbox.resource_permit.as_deref(),
     };
     let mut turn_end: TurnEnd;
+    let mut opened = false;
     loop {
-        let message = match updates_rx.recv() {
+        let message = match updates_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(message) => message,
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Before session/new or load returns there is no remote id
+                // to cancel. Terminate the pending handshake directly.
+                if !opened
+                    && (cancel.stopped()
+                        || sandbox
+                            .resource_permit
+                            .as_ref()
+                            .and_then(|p| p.stop_reason())
+                            .is_some())
+                {
+                    let _ = child.kill();
+                    turn_end = TurnEnd::Stopped("ACP initialization stopped.".into());
+                    break;
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 turn_end = TurnEnd::Stopped("the ACP connection stopped".to_string());
                 break;
             }
         };
         match message {
+            DriverMsg::Opened(remote, supported) => {
+                opened = true;
+                if let Some(b) = &bound {
+                    if supported && b.remote.is_none() {
+                        if let Err(e) = b.registry.bind(&session.id, &b.binding, &remote) {
+                            let _ = sessions.append(&session.id, "acp_error", &e);
+                        }
+                    }
+                    let _ = sessions.append(
+                        &session.id,
+                        "acp_session",
+                        &json!({"load_session":supported}).to_string(),
+                    );
+                }
+            }
             DriverMsg::Initialized(agent_info) => state.agent_info = agent_info,
-            DriverMsg::Update(notification) => state.handle_update(&mut sink, notification),
+            DriverMsg::Update(notification) => {
+                if bound.is_some() {
+                    let _ = sessions.append(
+                        &session.id,
+                        "acp_update",
+                        &json!(notification.update).to_string(),
+                    );
+                }
+                state.handle_update(&mut sink, notification)
+            }
             DriverMsg::Permission(pending) => {
                 let decision = decide_permission(&mut state, &mut sink, &pending);
                 let _ = pending.reply.send(decision);
@@ -402,7 +699,7 @@ pub fn run_prompt_turn(
             .sessions
             .append(state.session_id, "assistant", &state.assistant_text);
     }
-    let reconciliation = reconcile(checkout, &before);
+    let reconciliation = reconcile(checkout, &before, &sandbox);
     let entry = json!({
         "name": "acp_git_reconciliation",
         "repository": reconciliation.repository,
@@ -410,11 +707,13 @@ pub fn run_prompt_turn(
         "head_after": reconciliation.head_after,
         "changed_files": reconciliation.changed_files,
         "diff": reconciliation.diff,
+        "diff_truncated": reconciliation.diff_truncated,
         "note": reconciliation.note,
     });
-    let _ = state
+    state
         .sessions
-        .append(state.session_id, "acp_git", &entry.to_string());
+        .append(state.session_id, "acp_git", &entry.to_string())
+        .map_err(|e| e.to_string())?;
     emit(&mut sink, ChatEvent::SessionEnded);
 
     match turn_end {
@@ -485,6 +784,7 @@ type AgentConnection = agent_client_protocol::v1::ConnectionTo<Agent>;
 
 #[derive(Debug)]
 enum DriverMsg {
+    Opened(String, bool),
     /// `agent_info` captured at `initialize`, if the agent sent one.
     Initialized(Option<Value>),
     Update(SessionNotification),
@@ -520,16 +820,24 @@ fn connection_task(
     timeouts: &AcpTimeouts,
     checkout: &Path,
     prompt: &str,
+    resume: Option<String>,
+    cancel: crate::subagents::Cancellation,
+    permit: Option<std::sync::Arc<crate::resource_guard::Permit>>,
 ) -> Result<String, String> {
     (|| -> Result<String, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| format!("build the ACP runtime: {err}"))?;
+        let live_session = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let notification_id = live_session.clone();
+        let permission_id = live_session.clone();
         let notification_updates = updates_tx.clone();
         let builder = Client.v1().on_receive_notification(
             async move |notification: SessionNotification, _cx| {
-                let _ = notification_updates.send(DriverMsg::Update(notification));
+                if notification_id.get() == Some(&notification.session_id.to_string()) {
+                    let _ = notification_updates.send(DriverMsg::Update(notification));
+                }
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -537,6 +845,11 @@ fn connection_task(
         let permission_updates = updates_tx.clone();
         let builder = builder.on_receive_request(
             async move |request: RequestPermissionRequest, responder, _cx| {
+                if permission_id.get() != Some(&request.session_id.to_string()) {
+                    return responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Cancelled,
+                    ));
+                }
                 let (reply_tx, reply_rx) = mpsc::channel();
                 let pending = pending_permission(request, reply_tx);
                 if permission_updates
@@ -600,26 +913,65 @@ fn connection_task(
                 let _ = updates.send(DriverMsg::Initialized(agent_info));
 
                 // Phase 2: one session, rooted at the project checkout.
-                let new_session = tokio::time::timeout(
-                    timeouts.initialize,
-                    connection
-                        .send_request(NewSessionRequest::new(checkout.to_path_buf()))
-                        .block_task(),
-                )
-                .await
-                .map_err(|_| internal("session/new timed out"))?
-                .map_err(|err| internal(format!("session/new failed: {err}")))?;
-                let session_id = new_session.session_id;
+                let supports_load = initialized.agent_capabilities.load_session;
+                let session_id = if let Some(remote) = resume {
+                    if !supports_load {
+                        return Err(internal("The ACP agent no longer supports session/load."));
+                    }
+                    tokio::time::timeout(
+                        timeouts.initialize,
+                        connection
+                            .send_request(
+                                agent_client_protocol::v1::schema::LoadSessionRequest::new(
+                                    remote.clone(),
+                                    checkout,
+                                ),
+                            )
+                            .block_task(),
+                    )
+                    .await
+                    .map_err(|_| internal("session/load timed out"))?
+                    .map_err(|e| internal(format!("session/load failed: {e}")))?;
+                    remote.into()
+                } else {
+                    tokio::time::timeout(
+                        timeouts.initialize,
+                        connection
+                            .send_request(NewSessionRequest::new(checkout.to_path_buf()))
+                            .block_task(),
+                    )
+                    .await
+                    .map_err(|_| internal("session/new timed out"))?
+                    .map_err(|err| internal(format!("session/new failed: {err}")))?
+                    .session_id
+                };
+                let _ = live_session.set(session_id.to_string());
+                let _ = updates.send(DriverMsg::Opened(session_id.to_string(), supports_load));
 
                 // Phase 3: exactly one prompt turn.
                 let turn = connection.send_request(PromptRequest::new(
                     session_id.clone(),
                     vec![ContentBlock::Text(TextContent::new(prompt))],
                 ));
-                match tokio::time::timeout(timeouts.prompt, turn.block_task()).await {
-                    Ok(Ok(response)) => Ok(stop_reason_name(response.stop_reason)),
-                    Ok(Err(err)) => Err(internal(format!("prompt failed: {err}"))),
-                    Err(_) => {
+                let mut turn = std::pin::pin!(turn.block_task());
+                let deadline = Instant::now() + timeouts.prompt;
+                let response = loop {
+                    if cancel.stopped()
+                        || permit.as_ref().and_then(|p| p.stop_reason()).is_some()
+                        || Instant::now() >= deadline
+                    {
+                        break None;
+                    }
+                    if let Ok(result) =
+                        tokio::time::timeout(Duration::from_millis(50), &mut turn).await
+                    {
+                        break Some(result);
+                    }
+                };
+                match response {
+                    Some(Ok(response)) => Ok(stop_reason_name(response.stop_reason)),
+                    Some(Err(err)) => Err(internal(format!("prompt failed: {err}"))),
+                    None => {
                         // Fail-closed stop: cancel the turn, then let the
                         // shutdown ladder run. The error path of the line
                         // transport does not drain outgoing messages, so give
@@ -627,7 +979,16 @@ fn connection_task(
                         // cancellation before the connection unwinds.
                         let _ = connection.send_notification(CancelNotification::new(session_id));
                         tokio::time::sleep(Duration::from_millis(100)).await;
-                        Err(internal("prompt timed out"))
+                        if cancel.stopped() {
+                            Ok("cancelled".into())
+                        } else {
+                            Err(internal(
+                                permit
+                                    .as_ref()
+                                    .and_then(|p| p.stop_reason())
+                                    .unwrap_or("prompt timed out"),
+                            ))
+                        }
                     }
                 }
             }
@@ -683,6 +1044,10 @@ fn stop_reason_name(reason: agent_client_protocol::v1::schema::StopReason) -> St
 // ---------------------------------------------------------------------------
 
 struct TurnState<'a> {
+    cancel: &'a crate::subagents::Cancellation,
+    permit: Option<&'a crate::resource_guard::Permit>,
+    project: &'a str,
+    profile: Option<&'a crate::profiles::Profile>,
     sessions: &'a SessionRegistry,
     session_id: &'a str,
     record_name: &'a str,
@@ -848,6 +1213,8 @@ fn decide_permission(
         .or_else(|| (!pending.title.is_empty()).then(|| pending.title.clone()))
         .unwrap_or_else(|| format!("acp-{}", pending.kind));
     let binding = json!({
+        "session":state.session_id,
+        "request":uuid::Uuid::new_v4().to_string(),
         "tool_call_id": pending.tool_call_id,
         "name": pending.name,
         "title": pending.title,
@@ -858,15 +1225,38 @@ fn decide_permission(
 
     // Saved policy first; an unsaved agent defaults to Ask (the inbox), never
     // to a silent deny or allow.
-    let verdict = match state.permissions.saved(state.record_name) {
+    if state.cancel.stopped() || state.profile.is_some_and(|p| !p.tool_available(&tool)) {
+        return cancel();
+    }
+    // ACP tool arguments have no standard path/command schema. Apply the
+    // most restrictive applicable resource ceiling rather than guessing.
+    let ceiling = |set: &crate::tool_permissions::PermissionSet| {
+        if set.accepts_ceiling(state.project, &tool, ToolPermission::Allow) {
+            ToolPermission::Allow
+        } else if set.accepts_ceiling(state.project, &tool, ToolPermission::Ask) {
+            ToolPermission::Ask
+        } else {
+            ToolPermission::Deny
+        }
+    };
+    let mut verdict = match state.permissions.saved(state.record_name) {
         Ok(true) => state
             .permissions
             .get(state.record_name)
             .ok()
-            .map(|set| set.evaluate(&tool))
+            .map(|set| ceiling(&set))
             .unwrap_or(ToolPermission::Ask),
         _ => ToolPermission::Ask,
     };
+    if let Some(profile) = state.profile.filter(|p| p.specialist()) {
+        match ceiling(&profile.config.permissions) {
+            ToolPermission::Deny => verdict = ToolPermission::Deny,
+            ToolPermission::Ask if verdict == ToolPermission::Allow => {
+                verdict = ToolPermission::Ask
+            }
+            _ => {}
+        }
+    }
     match verdict {
         ToolPermission::Allow => {
             return pick("allow_once")
@@ -895,15 +1285,22 @@ fn decide_permission(
         Some((state.sessions, state.session_id)),
     );
     emit(sink, event);
-    let decision = state
-        .permissions
-        .wait_for_decision(
-            state.record_name,
-            &tool,
-            &arguments_hash,
-            Instant::now() + state.timeouts.approval,
-        )
-        .ok();
+    let deadline = Instant::now() + state.timeouts.approval;
+    let decision = loop {
+        if state.cancel.stopped()
+            || state.permit.and_then(|p| p.stop_reason()).is_some()
+            || Instant::now() >= deadline
+        {
+            break None;
+        }
+        match state
+            .permissions
+            .decision(state.record_name, &tool, &arguments_hash)
+        {
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            other => break other.ok(),
+        }
+    };
     match decision {
         Some(Some(true)) => {
             if let Some(resolved) = state.approval.resolved(Some(state.permissions)) {
@@ -989,9 +1386,14 @@ struct GitSnapshot {
     status: Option<String>,
 }
 
-fn git_snapshot(checkout: &Path) -> GitSnapshot {
-    let head = git_run(checkout, &["rev-parse", "HEAD"]).map(|output| output.trim().to_string());
-    match git_run(checkout, &["status", "--porcelain"]) {
+fn git_snapshot(checkout: &Path, sandbox: &crate::sandbox::Sandbox) -> GitSnapshot {
+    let head =
+        git_run(checkout, sandbox, &["rev-parse", "HEAD"]).map(|output| output.trim().to_string());
+    match git_run(
+        checkout,
+        sandbox,
+        &["status", "--porcelain", "--ignore-submodules=all"],
+    ) {
         Some(status) => GitSnapshot {
             repository: true,
             head,
@@ -1005,34 +1407,64 @@ fn git_snapshot(checkout: &Path) -> GitSnapshot {
     }
 }
 
-fn git_run(checkout: &Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(checkout)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+fn git_run(checkout: &Path, sandbox: &crate::sandbox::Sandbox, args: &[&str]) -> Option<String> {
+    // Repository configuration can invoke programs. Inspect inside the same
+    // confinement, with a read-only checkout and no registration credentials.
+    let mut reader = sandbox.clone();
+    reader.acp_home_session = None;
+    reader.read_only = true;
+    reader.resources = None;
+    reader.resource_permit = None;
+    let output = reader
+        .output(
+            checkout,
+            "git",
+            [
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ]
+            .into_iter()
+            .chain(args.iter().copied()),
+        )
+        .ok()?
+        .output;
     output
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn reconcile(checkout: &Path, before: &GitSnapshot) -> GitReconciliation {
-    let after = git_snapshot(checkout);
+fn reconcile(
+    checkout: &Path,
+    before: &GitSnapshot,
+    sandbox: &crate::sandbox::Sandbox,
+) -> GitReconciliation {
+    let after = git_snapshot(checkout, sandbox);
     if !after.repository {
         return GitReconciliation {
             repository: false,
-            note: Some("the checkout is not a Git repository".to_string()),
+            note: Some("Git status is unavailable in this checkout.".to_string()),
             ..Default::default()
         };
     }
-    let mut diff = git_run(checkout, &["diff", "--no-color", "HEAD"]).unwrap_or_default();
+    let mut diff = git_run(
+        checkout,
+        sandbox,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            "--no-color",
+            before.head.as_deref().unwrap_or("HEAD"),
+        ],
+    )
+    .unwrap_or_default();
     let diff_truncated = diff.len() > DIFF_LIMIT;
-    diff.truncate(DIFF_LIMIT);
+    diff.truncate(diff.floor_char_boundary(DIFF_LIMIT.min(diff.len())));
     GitReconciliation {
         repository: true,
         head_before: before.head.clone(),
@@ -1040,7 +1472,13 @@ fn reconcile(checkout: &Path, before: &GitSnapshot) -> GitReconciliation {
         changed_files: changed_files(after.status.as_deref().unwrap_or_default()),
         diff,
         diff_truncated,
-        note: None,
+        note: before
+            .status
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|_| {
+                "The checkout already had changes before this turn. The diff includes them.".into()
+            }),
     }
 }
 

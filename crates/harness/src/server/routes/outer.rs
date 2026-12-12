@@ -21,6 +21,14 @@ macro_rules! group {
 }
 
 group! {
+    Acp, |api, call, op| api.handle_acp(op, call),
+    List { ("GET", "/api/acp/agents", Viewer, NoBody, "200", "AcpAgentList") }
+    Put { ("PUT", "/api/acp/agents/{name}", Admin, Json("AcpAgentRecord"), "200", "AcpAgentRecord"; signed_in; max_body_bytes [16384]) }
+    Delete { ("DELETE", "/api/acp/agents/{name}", Admin, NoBody, "200", "AcpDeleted"; signed_in) }
+    Prompt { ("POST", "/api/projects/{project}/acp/prompt", Operator, Json("AcpPrompt"), "202", "AcpAccepted"; signed_in; max_body_bytes [65536]) }
+}
+
+group! {
     Hosts, |api, call, op| api.handle_hosts(op, call.body, &call.parts[2..]),
     GetHosts {
         ("GET", "/api/hosts", Viewer),

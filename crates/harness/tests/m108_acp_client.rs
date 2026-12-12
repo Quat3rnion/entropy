@@ -26,13 +26,192 @@ use std::time::{Duration, Instant};
 /// Set in the child process to make this test binary act as the scripted ACP
 /// agent instead of the driver. Also declared in the record's `env_names` so
 /// the value reaches the agent through the sandbox env allowlist.
-const AGENT_MODE: &str = "ENTROPY_ACP_SCRIPTED_AGENT";
+const AGENT_MODE: &str = "ACP_SCRIPTED_AGENT";
 /// A secret declared by the record; the agent must receive its value and the
 /// test must prove undeclared controller env (ENTROPY_TOKEN/ENTROPY_URL) does
 /// not leak into the agent.
-const TEST_SECRET: &str = "ENTROPY_ACP_TEST_SECRET";
+const TEST_SECRET: &str = "ACP_TEST_SECRET";
 const SECRET_VALUE: &str = "s3cret-delivered";
 const DRIVER_TEST: &str = "outbound_acp_client_drives_one_prompt_turn";
+
+#[test]
+fn registrations_cannot_forward_controller_authority() {
+    let record = AcpAgentRecord {
+        name: "external".into(),
+        command: "/bin/false".into(),
+        args: vec![],
+        env_names: vec!["ENTROPY_TOKEN".into()],
+    };
+    assert!(record.validate().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn operator_runs_and_loads_only_registered_acp_sessions() {
+    let state = Controller::scratch("acp-api");
+    let root = Controller::scratch("acp-enrolled");
+    std::fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@local",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ],
+    );
+    let ctl = Arc::new(Controller::open_fixture(&state, 1).unwrap());
+    let project = ctl.board.create_project("outbound").unwrap().id;
+    harness::git_projects::locate(&ctl.board, &project, root.to_str().unwrap()).unwrap();
+    let admin = ctl
+        .auth
+        .setup_owner("owner", "test-password")
+        .unwrap()
+        .unwrap();
+    ctl.auth
+        .set_password("operator", harness::auth::Role::Operator, "test-password")
+        .unwrap();
+    let operator = ctl
+        .auth
+        .authenticate("operator", "test-password")
+        .unwrap()
+        .unwrap();
+    let api = harness::server::Api::new(ctl.clone());
+    let call = |method: &str, path: &str, body: &Value, token: &str| {
+        api.handle_with_auth(method, path, &body.to_string(), Some(token))
+    };
+    let register = "/api/acp/agents/fixture";
+    let record = json!({"name":"fixture","command":"/usr/bin/python3","args":["-I","-c",r#"
+import json,sys,pathlib
+def reply(i,x): print(json.dumps(dict(jsonrpc='2.0',id=i,result=x)),flush=True)
+for line in sys.stdin:
+ m=json.loads(line); p=m.get('params',{}); method=m['method']; i=m.get('id')
+ if method=='initialize': reply(i,{'protocolVersion':1,'agentCapabilities':{'loadSession':True}})
+ elif method=='session/new': (pathlib.Path.home()/'history').write_text('remote-1'); reply(i,{'sessionId':'remote-1'})
+ elif method=='session/load':
+  assert p['sessionId']==(pathlib.Path.home()/'history').read_text(); pathlib.Path('loaded').touch(); reply(i,{})
+ elif method=='session/prompt':
+  text=p['prompt'][0]['text']; pathlib.Path('received').write_text(text)
+  if text!='hang': reply(i,{'stopReason':'end_turn'})
+ elif method=='session/cancel': pathlib.Path('cancelled').touch()
+"#]});
+    assert_eq!(call("PUT", register, &record, &operator.token).0, 403);
+    assert_eq!(call("PUT", register, &record, &admin.token).0, 200);
+    let prompt = format!("/api/projects/{project}/acp/prompt");
+    assert_eq!(
+        call(
+            "POST",
+            &prompt,
+            &json!({"agent":"fixture","prompt":"hi","checkout":"/"}),
+            &operator.token
+        )
+        .0,
+        400
+    );
+    let (status, body) = call(
+        "POST",
+        &prompt,
+        &json!({"agent":"fixture","prompt":"first"}),
+        &operator.token,
+    );
+    assert_eq!(status, 202, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wait = |condition: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !condition() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{:?}",
+                ctl.sessions.transcript(&id)
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    wait(&|| {
+        ctl.sessions.get(&id).unwrap().unwrap().status
+            == harness::sessions::SessionStatus::Completed
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join("received")).unwrap(),
+        "first"
+    );
+    let (_, body) = call(
+        "POST",
+        &prompt,
+        &json!({"agent":"fixture","session_id":id,"prompt":"hang"}),
+        &operator.token,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["session_id"],
+        id,
+        "{body}"
+    );
+    wait(&|| {
+        std::fs::read_to_string(root.join("received"))
+            .ok()
+            .as_deref()
+            == Some("hang")
+    });
+    assert!(root.join("loaded").exists());
+    let (status, resources) = call("GET", "/api/resources", &Value::Null, &operator.token);
+    assert_eq!(status, 200);
+    let resources: Value = serde_json::from_str(&resources).unwrap();
+    assert!(resources["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "build"
+            && r["holders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["session_id"] == id)));
+    assert_eq!(
+        call(
+            "POST",
+            &prompt,
+            &json!({"agent":"fixture","session_id":id,"prompt":"duplicate"}),
+            &operator.token
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            "POST",
+            &format!("/api/sessions/{id}/stop"),
+            &json!({"project_id":project}),
+            &operator.token
+        )
+        .0,
+        200
+    );
+    wait(&|| root.join("cancelled").exists());
+    wait(&|| {
+        ctl.sessions
+            .transcript(&id)
+            .unwrap()
+            .iter()
+            .filter(|e| e.role == "acp_git")
+            .count()
+            == 2
+    });
+    assert_eq!(
+        call("DELETE", register, &Value::Null, &operator.token).0,
+        403
+    );
+    assert_eq!(call("DELETE", register, &Value::Null, &admin.token).0, 200);
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&state).unwrap();
+}
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")

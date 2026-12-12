@@ -646,6 +646,9 @@ impl ProjectSettings {
 
 #[derive(Clone, Default)]
 pub(crate) struct Sandbox {
+    /// Controller-issued session identity, never a caller-supplied host path.
+    /// ACP agents persist their session/load data in this isolated HOME.
+    pub acp_home_session: Option<String>,
     pub settings: ProjectSettings,
     pub state_dir: Option<PathBuf>,
     pub read_only: bool,
@@ -1805,6 +1808,17 @@ impl Sandbox {
             let inbox_mount = home_mount.join("inbox");
             command.arg("--ro-bind").arg(&inbox).arg(&inbox_mount);
             plan.readable.insert((inbox_mount, inbox));
+        }
+        if let Some(id) = &self.acp_home_session {
+            let state = self
+                .state_dir
+                .as_ref()
+                .ok_or("Missing ACP state directory.")?;
+            let homes = crate::platform::private_dir(state, "acp-homes", true)?;
+            let home = crate::platform::private_dir(&homes, id, true)?;
+            let target = Path::new("/tmp/home");
+            command.arg("--bind").arg(&home).arg(target);
+            plan.writable.insert((target.to_owned(), home));
         }
         let cargo_bin = cargo.as_ref().map(|cargo| cargo.join("bin"));
         let program_path = Path::new(program);

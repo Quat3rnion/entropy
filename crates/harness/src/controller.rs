@@ -164,6 +164,8 @@ pub struct Controller {
     #[doc(hidden)]
     pub resources: Arc<crate::resource_guard::Store>,
     pub extensions: Arc<ExtensionManager>,
+    pub acp_agents: crate::acp_client::AcpAgentRegistry,
+    pub(crate) acp_active: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub auth: Arc<AuthStore>,
     pub(crate) releases: crate::releases::Checks,
     pub boards: Arc<BoardRegistry>,
@@ -426,6 +428,8 @@ impl Controller {
             hosts,
             workspace_roots,
             resources,
+            acp_agents: crate::acp_client::AcpAgentRegistry::open(&dir.join("acp-agents.sqlite"))?,
+            acp_active: Default::default(),
             extensions: Arc::new(
                 ExtensionManager::open(&dir.join("extensions.db")).map_err(|e| e.to_string())?,
             ),
