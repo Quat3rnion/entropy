@@ -265,6 +265,24 @@ mod conpty {
     /// collecting; a chatty child cannot grow the buffer without bound.
     const MAX_RETAINED_OUTPUT: usize = 16 * 1024 * 1024;
 
+    // Available from Windows 11 24H2 / Server 2025. Resolve at runtime so
+    // earlier ConPTY hosts can still load the controller.
+    fn release_console(pc: HPCON) -> bool {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        unsafe {
+            let module = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+            if module.is_null() {
+                return false;
+            }
+            let Some(proc) = GetProcAddress(module, c"ReleasePseudoConsole".as_ptr().cast()) else {
+                return false;
+            };
+            // The exported WINAPI function takes one HPCON and returns HRESULT.
+            let release: unsafe extern "system" fn(HPCON) -> i32 = std::mem::transmute(proc);
+            release(pc) == 0
+        }
+    }
+
     /// A ConPTY terminal session: one child attached to a pseudoconsole,
     /// confined to a Job object. Closing the session ends the pseudoconsole
     /// and the job, so the whole tree dies with it.
@@ -642,6 +660,7 @@ mod conpty {
             let mut output: Option<Vec<u8>> = None;
             let mut reason: Option<&'static str> = None;
             let mut killed = false;
+            let mut released = false;
             let result = loop {
                 if output.is_none() && self.done.load(Ordering::Acquire) {
                     let mut buffer = self
@@ -651,17 +670,20 @@ mod conpty {
                     output = Some(buffer.take().unwrap_or_default());
                 }
                 let exited = unsafe { WaitForSingleObject(self.child, 0) } == WAIT_OBJECT_0;
-                // The leader's exit does not close the console output pipe:
-                // ConPTY keeps its write end until the pseudoconsole is
-                // closed, so the reader would block on EOF forever. Once the
-                // leader is gone, close the pseudoconsole while the reader
-                // still drains: bytes already buffered stay readable, and the
-                // pipe reaches EOF afterwards.
-                if exited && self.pc != 0 && !self.done.load(Ordering::Acquire) {
-                    unsafe {
-                        ClosePseudoConsole(self.pc);
+                // A released console drains its final frame and signals EOF
+                // when the last client disconnects. End leftover descendants
+                // before waiting for EOF, as on the legacy close path.
+                if exited && !released && self.pc != 0 && !self.done.load(Ordering::Acquire) {
+                    released = release_console(self.pc);
+                    if released {
+                        if !killed {
+                            self.job.terminate(1);
+                            killed = true;
+                        }
+                    } else {
+                        unsafe { ClosePseudoConsole(self.pc) };
+                        self.pc = 0;
                     }
-                    self.pc = 0;
                 }
                 if output.is_some() && exited {
                     let mut code = 0u32;
