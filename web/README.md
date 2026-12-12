@@ -11,6 +11,34 @@ npm run build
 
 Set `ENTROPY_CONTROLLER` to the address of the running controller. Vite forwards `/api` requests to this address (default `http://127.0.0.1:8080`). For production, serve `dist/` and reverse proxy `/api/` to the controller on the same origin. Restrict access to trusted operators.
 
+## Web Push
+
+Push is off by default. Build the panel with the public Firebase web app
+settings `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_PROJECT_ID`,
+`VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_MESSAGING_SENDER_ID` and
+`VITE_FIREBASE_VAPID_KEY` (public Web Push key). Never put service account
+credentials in a Vite variable. Set `VITE_ENTROPY_PUSH_RELAY_ORIGIN` to an
+independently trusted HTTPS origin without a path or trailing slash. The
+controller must report the same origin. The relay must accept cross-origin
+JSON POST requests and OPTIONS preflights from the panel without credentials.
+
+Serve the built panel over HTTPS. Sign in and open **Control Center →
+Notifications** to enable push or mute projects for this installation.
+Sign out or disable push to remove it. The Linux desktop shell blocks web
+workers. Use a browser that supports Web Push instead.
+
+For the offline browser test, use a loopback scratch controller and preview
+only. These placeholders are not deployment settings. Restore the default
+build after the test.
+
+```sh
+VITE_ENTROPY_PUSH_RELAY_ORIGIN=https://relay.invalid VITE_FIREBASE_APP_ID=fixture \
+VITE_FIREBASE_PROJECT_ID=fixture VITE_FIREBASE_API_KEY=fixture \
+VITE_FIREBASE_VAPID_KEY=AAAA VITE_FIREBASE_MESSAGING_SENDER_ID=123 npm run build
+BASE_URL=http://127.0.0.1:18947 SUITES=push PUSH_FIXTURE=1 npm run test:browser
+npm run build
+```
+
 ## Layout
 
 Open **Automation → Recipes** to validate, run, or schedule a recipe in

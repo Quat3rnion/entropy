@@ -1,0 +1,70 @@
+<script>
+  import {onMount} from 'svelte';
+  import Combo from './Combo.svelte';
+  import {ui} from '../lib/store.svelte.js';
+  import {pushReason, readPush, enablePush, disablePush, mutePush} from '../lib/webPush.js';
+
+  let current = $state(null), muted = $state([]), busy = $state(''), error = $state(''), stale = $state(false);
+  const reason = $derived.by(() => { ui.now; return pushReason(ui.auth.principal); });
+  const options = $derived((ui.projects ?? []).map(p => ({value:p.id, label:p.name || 'Unnamed project'})));
+  const expired = $derived(current && current.expires_at <= ui.now / 1000);
+  const changed = $derived(current && JSON.stringify(current.muted_projects) !== JSON.stringify(muted));
+
+  async function run(action) {
+    error = '';
+    busy = action;
+    try {
+      if (action === 'Checking') current = await readPush();
+      if (action === 'Enabling') current = await enablePush();
+      if (action === 'Saving') current = await mutePush([...muted]);
+      if (action === 'Disabling') { await disablePush(); current = null; }
+      muted = current?.muted_projects ?? [];
+      stale = false;
+    } catch {
+      if (action === 'Checking') {
+        stale = true;
+        error = 'Could not verify this installation. Disable push and enable it again.';
+      } else if (action === 'Disabling') {
+        current = null;
+        stale = true;
+        error = 'Could not confirm removal from the controller and relay.';
+      } else if (action === 'Saving') error = 'Could not save the muted projects. Try again.';
+      else error = 'Could not enable push. Check notification permission and the controller’s relay configuration.';
+    } finally { busy = ''; }
+  }
+  onMount(() => {
+    if (globalThis.indexedDB && navigator.locks) run('Checking');
+    const refresh = () => { if (!busy && current && !changed) run('Checking'); };
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  });
+</script>
+
+<section class="stack tight" aria-labelledby="push-title">
+  <div class="between">
+    <h3 id="push-title">Push on this device</h3>
+    {#if current || stale}
+      <button class="btn small" disabled={!!busy} onclick={() => run('Disabling')}>Disable push</button>
+    {:else if !reason}
+      <button class="btn small" disabled={!!busy} onclick={() => run('Enabling')}>Enable push</button>
+    {/if}
+  </div>
+  <p class="hint" role="status">
+    {#if busy}{busy} push settings…
+    {:else if reason}{reason}
+    {:else if expired}Push expired. Disable push and enable it again.
+    {:else if current}Enabled until {new Date(current.expires_at * 1000).toLocaleString()}. Signing out turns push off.
+    {:else if !stale}Get alerts for this sign-in. Firebase and the trusted relay receive this device’s push token.
+    {/if}
+  </p>
+  {#if current && !expired && !reason}
+    <Combo label="Muted projects" multiple bind:values={muted} {options} disabled={!!busy}
+      loading={!ui.projects && !ui.projectsError} error={ui.projectsError} empty="No projects to mute." />
+    <div class="cluster"><button class="btn small" disabled={!!busy || !changed} onclick={() => run('Saving')}>Save muted projects</button></div>
+  {/if}
+  {#if error}<p class="note bad" role="alert">{error}</p>{/if}
+</section>
+
+<style>
+  section { border-bottom: 1px solid var(--line-soft); padding-bottom: var(--gap-block); }
+</style>

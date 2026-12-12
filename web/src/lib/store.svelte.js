@@ -1,5 +1,6 @@
 import {api, post, put, del, readAll, enc, onUnauthorized, keepDetail} from './api.js';
 import {initialAuth, authReduce, roleOf, needOf, credentials} from './auth.js';
+import {clearPush} from './webPush.js';
 import * as prefs from './prefs.js';
 import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard} from './format.js';
 import {moveRefusalText, moveTarget} from './boardText.js';
@@ -588,9 +589,13 @@ export function toggleArchive(id) {
 // ---- optional panel sign-in (M7.30) ----
 // The store keeps the last GET /api/auth/state. The controller decides every request; the page only gates its own display.
 const authEvent = ev => { ui.auth = authReduce(ui.auth, ev); };
-onUnauthorized(() => authEvent({type: 'unauthorized'}));
+onUnauthorized(() => { if (ui.auth.principal) void clearPush(); authEvent({type: 'unauthorized'}); });
 export async function loadAuth() {
-  try { authEvent({type: 'state', data: await api('/auth/state')}); }
+  try {
+    const data = await api('/auth/state');
+    if (ui.auth.principal && ui.auth.principal.id !== data.principal?.id) await clearPush();
+    authEvent({type: 'state', data});
+  }
   catch (e) { if (e.status !== 401) authEvent({type: 'error', message: e.message, absent: e.status === 404}); }
 }
 // The role the page enforces, or null when sign-in is off (then every action is enabled).
@@ -599,14 +604,17 @@ export const myRole = () => roleOf(ui.auth);
 export const need = (method, path, options) => needOf(ui.auth, method, path, options);
 // Sign-in and setup throw the controller's error; the form shows it inline. The session itself is the HttpOnly cookie the controller sets.
 export async function signIn(f) {
+  await clearPush();
   const r = await post('/auth/login', credentials(f));
   authEvent({type: 'signed-in', principal: r?.principal}); await loadAuth(); return r?.principal ?? null;
 }
 export async function setupOwner(f) {
+  await clearPush();
   const r = await post('/auth/setup', credentials(f));
   authEvent({type: 'signed-in', principal: r?.principal}); await loadAuth(); return r?.principal ?? null;
 }
 export async function signOut() {
+  await clearPush();
   try { await post('/auth/logout', {}); } finally { authEvent({type: 'signed-out'}); await loadAuth(); }
 }
 export async function setSignInRequired(required) {

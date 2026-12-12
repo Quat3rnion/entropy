@@ -48,6 +48,7 @@ names.push('mcp-secrets');
 names.push('plan-review');
 names.push('pillnav');
 names.push('pairing');
+names.push('push');
 names.push('refresh-flash');
 names.push('state-art');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
