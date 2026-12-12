@@ -94,6 +94,16 @@ def baseline_text():
     )
 
 
+# Operator-approved v0.4.0 age waiver. Match only the recorded UTC introduction
+# dates for the Serde replacement and the existing lettre dependency.
+RELEASE_WAIVERS = {
+    ("cargo", "serde", "1.0.230"): date(2026, 12, 12),
+    ("cargo", "serde_core", "1.0.230"): date(2026, 12, 12),
+    ("cargo", "serde_derive", "1.0.230"): date(2026, 12, 12),
+    ("cargo", "email-encoding", "0.4.4"): date(2026, 12, 11),
+}
+
+
 def introduction_dates(versions):
     result = {}
     changes = git("log", "--full-history", "--topo-order", "--reverse", "--format=%H %cI",
@@ -240,6 +250,10 @@ def check_versions(introduced, baseline, open_url=urlopen, *, rules=(), before=(
                 published = metadata(f"https://registry.npmjs.org/{quote(name, safe='@')}")["time"][version]
             eligible = datetime.fromisoformat(published) + COOLDOWN
             first_use = introduced[package]
+            waived_date = RELEASE_WAIVERS.get(package)
+            if first_use.astimezone(timezone.utc).date() == waived_date:
+                print(f"{label}: v0.4.0 release waiver (introduced {waived_date.isoformat()}).")
+                return None
             if eligible == BOOTSTRAP_EXPIRY.get(package) and BOOTSTRAP_START <= first_use < eligible:
                 if first_use <= now < eligible:
                     print(f"{label}: one-time SDK lock waiver until {eligible.isoformat()}.")
