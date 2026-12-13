@@ -20,6 +20,7 @@
   import {ui, need, submit, isBusy} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {redactText, shortId, relTime, clock} from '../lib/format.js';
+  import {openPlanList, takePlanListFocus} from '../lib/planLists.js';
   import {
     stateLabel, actionLabel, outcomeLabel, canDraft, canEdit, canDecide, lockReason,
     createProblem, decisionProblem, ceilingPayload, spendText, ceilingText, isConflict,
@@ -71,6 +72,9 @@
     return () => { scope++; loadSeq++; };
   });
   onMount(() => { const t = setInterval(() => { if (!document.hidden) load(); }, 5000); return () => clearInterval(t); });
+  // 2.01: arriving from the Knowledge plan list puts focus on this list's heading.
+  let listHeading = $state();
+  onMount(() => { if (takePlanListFocus('plans')) tick().then(() => listHeading?.focus()); });
 
   const plan = $derived((plans ?? []).find(p => p.id === selPlan) ?? null);
   let originalMd = $state('');
@@ -309,12 +313,16 @@
 {:else}
   <div class="stack" data-plans>
     <div class="view-head"><h2 style="font-size:var(--fs-lg)">Plans</h2>
-      <InfoNote topic="plan artifacts">Markdown deliverables the planning agents draft for this project. The operator reads, edits and decides; the controller never lets an agent approve its own plan. Plans with todos and checklists live in the Knowledge view.</InfoNote>
+      <InfoNote topic="agent-drafted plans">Planning agents write these plans from a source prompt. You read, edit and decide; the controller never lets an agent approve its own plan. An approved plan can generate cards on the board. Plans that you write yourself, with todos and checklists, are in Knowledge → Plans.</InfoNote>
     </div>
     <div class="grid-2 wide-r">
       <section class="panel" aria-labelledby="pl-h" data-plan-list>
-        <header><h2 id="pl-h">Plan artifacts {#if plans}<span class="count">{plans.length}</span>{/if}</h2>
-          <button class="btn small" onclick={() => (showNew = !showNew)} aria-expanded={showNew}>New plan</button></header>
+        <header><h2 id="pl-h" tabindex="-1" bind:this={listHeading}>Agent-drafted plans {#if plans}<span class="count">{plans.length}</span>{/if}</h2>
+          <button class="btn small" onclick={() => (showNew = !showNew)} aria-expanded={showNew}>Draft a plan with agents</button></header>
+        <div class="body stack tight" style="border-bottom:1px solid var(--line-soft)" data-plan-kind>
+          <p class="hint">Agents draft these plans from your prompt. To write a plan yourself, without an agent run, use Knowledge → Plans.</p>
+          <button type="button" class="link small" style="align-self:flex-start" onclick={() => openPlanList('knowledge')}>Open handwritten plans in Knowledge</button>
+        </div>
         {#if showNew}
           <form class="body form" style="border-bottom:1px solid var(--line-soft)" data-plan-new onsubmit={e => { e.preventDefault(); createAndDraft(); }}>
             <p class="hint">Creating a plan starts a draft: one planner agent turns the source prompt into the deliverable. The plan waits for your review afterwards.</p>
@@ -330,7 +338,7 @@
         <div class="body flush">
           {#if plansError}<p class="note bad" role="alert" data-plans-error>Plans: {plansError}</p>
           {:else if plans === null}<PanelSkeleton label="Loading plans..." />
-          {:else if !plans.length}<div class="empty" data-plans-empty><StateArt name="plans" /><h3>No plans</h3><p>Nothing exists for this project yet. Create a plan to have the planning agents draft one.</p></div>{/if}
+          {:else if !plans.length}<div class="empty" data-plans-empty><StateArt name="plans" /><h3>No agent-drafted plans</h3><p>Planning agents write these plans from your prompt, then wait for your review. Choose Draft a plan with agents to start one.</p></div>{/if}
           <ul class="rows">
             {#each plans ?? [] as p (p.id)}
               <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={() => { if (selPlan === p.id || !allowDiscard(reviewDraft)) return; selPlan = p.id; editing = false; rationale = ''; error = ''; clearGraph(); }}>

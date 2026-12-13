@@ -106,7 +106,85 @@ const openPlanRow = async (t, title = TITLE) => {
   await t.page.locator('[data-plan-detail]').waitFor();
 };
 
+// 2.01: Work → Plans and Knowledge → Plans are two different workflows. Each list names who writes the plan, names the creation
+// action for that workflow, and links to the other list. The link moves focus to the other list's heading.
+const focusedId = t => t.page.evaluate(() => document.activeElement?.id ?? '');
+async function twoPlanLists(t, {work = [], knowledge = []} = {}) {
+  const fake = controller(t.page, 'plan-review');
+  await fake.json('GET /api/projects/{project}/plans', work);
+  await fake.json('GET /api/knowledge/plans', knowledge);
+  for (const key of ['notes', 'todos', 'artifacts']) await fake.json(`GET /api/knowledge/${key}`, []);
+}
+
 module.exports = suite('plan-review', [
+  {name: '2.01 empty plan lists: each names its workflow and creation action and links to the other list', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+    await twoPlanLists(t);
+    await t.open({view: 'plans'});
+    const work = t.page.locator('[data-plan-list]');
+    await work.getByRole('heading', {name: /^Agent-drafted plans/}).waitFor();
+    const workEmpty = work.locator('[data-plans-empty]'); await workEmpty.waitFor();
+    assert.match(await workEmpty.innerText(), /No agent-drafted plans/);
+    assert.match(await workEmpty.innerText(), /planning agents write/i, 'the Work empty state must say that agents draft the plan');
+    await work.getByRole('button', {name: 'Draft a plan with agents'}).click();
+    const form = t.page.locator('[data-plan-new]');
+    assert.ok(await form.getByRole('button', {name: 'Create and draft'}).isVisible());
+    assert.match(await form.innerText(), /planner agent/);
+    await work.getByRole('button', {name: 'Draft a plan with agents'}).click();
+    await t.shot(`plans-2.01-work-empty-${t.vpName}.png`);
+
+    await work.getByRole('button', {name: 'Open handwritten plans in Knowledge'}).click();
+    const kn = t.page.locator('[data-kn-plans]');
+    await kn.getByRole('heading', {name: /^Handwritten plans/}).waitFor();
+    assert.match(t.page.url(), /view=knowledge/);
+    await t.page.waitForFunction(() => document.activeElement?.id === 'pl-h');
+    const knEmpty = kn.locator('.empty'); await knEmpty.waitFor();
+    assert.match(await knEmpty.innerText(), /No handwritten plans/);
+    assert.match(await knEmpty.innerText(), /no agent runs/i, 'the Knowledge empty state must say that no agent drafts it');
+    await kn.getByRole('button', {name: 'Write a plan'}).click();
+    assert.ok(await kn.getByRole('button', {name: 'Create plan', exact: true}).isVisible());
+    assert.equal(await kn.getByRole('button', {name: 'Create and draft'}).count(), 0);
+    assert.equal(await t.page.getByRole('button', {name: 'New plan', exact: true}).count(), 0, 'the ambiguous "New plan" name must not return');
+    await kn.getByRole('button', {name: 'Write a plan'}).click();
+    await t.shot(`plans-2.01-knowledge-empty-${t.vpName}.png`);
+
+    await kn.getByRole('button', {name: 'Open agent-drafted plans in Work'}).click();
+    await t.page.locator('[data-plan-list]').getByRole('heading', {name: /^Agent-drafted plans/}).waitFor();
+    assert.match(t.page.url(), /view=plans/);
+    await t.page.waitForFunction(() => document.activeElement?.id === 'pl-h');
+    const w = await t.page.evaluate(() => document.documentElement.scrollWidth);
+    assert.ok(w <= t.vp.width, 'page overflows horizontally');
+  }},
+  {name: '2.01 filled plan lists keep the cross-links, and the keyboard reaches them', viewports: ['desktop'], needs: ['project'], fn: async t => {
+    const P = t.data.projectId;
+    await twoPlanLists(t, {work: [artifact({project_id: P})],
+      knowledge: [{id: 'plan-kn-1', project_id: P, title: 'Handwritten rollout', markdown: '## Steps\n- [ ] Ship\n', status: 'draft', revision: 'r1', created_at: iso(), updated_at: iso()}]});
+    await t.open({view: 'knowledge'});
+    const kn = t.page.locator('[data-kn-plans]');
+    await kn.getByRole('button', {name: /^Handwritten rollout/}).waitFor();
+    assert.match(await kn.getByRole('heading', {name: /^Handwritten plans/}).innerText(), /1/);
+    const toWork = kn.getByRole('button', {name: 'Open agent-drafted plans in Work'});
+    await toWork.focus(); await t.page.keyboard.press('Enter');
+    const work = t.page.locator('[data-plan-list]');
+    await work.getByRole('button', {name: new RegExp('^' + TITLE)}).waitFor();
+    await t.page.waitForFunction(() => document.activeElement?.id === 'pl-h');
+    assert.equal(await focusedId(t), 'pl-h');
+    const toKn = work.getByRole('button', {name: 'Open handwritten plans in Knowledge'});
+    await toKn.focus(); await t.page.keyboard.press('Enter');
+    await t.page.waitForFunction(() => document.activeElement?.id === 'pl-h' && !!document.querySelector('[data-kn-plans]'));
+    await t.shot('plans-2.01-knowledge-filled-desktop.png');
+  }},
+  {name: '2.01 a cross-link asks before it leaves an unsaved plan draft; Cancel keeps the text and the view', viewports: ['desktop'], needs: ['project'], fn: async t => {
+    await twoPlanLists(t);
+    const seen = []; t.page.on('dialog', d => { seen.push(d.message()); d.dismiss(); });
+    await t.open({view: 'plans'});
+    const work = t.page.locator('[data-plan-list]');
+    await work.getByRole('button', {name: 'Draft a plan with agents'}).click();
+    const title = t.page.locator('[data-plan-new] input').first();
+    await title.fill('unsaved-201');
+    await work.getByRole('button', {name: 'Open handwritten plans in Knowledge'}).click(); await t.page.waitForTimeout(200);
+    assert.equal(seen.length, 1, 'the cross-link did not ask'); assert.match(seen[0], /new plan/);
+    assert.match(t.page.url(), /view=plans/); assert.equal(await title.inputValue(), 'unsaved-201');
+  }},
   ...['create', 'draft'].map(stage => ({name: `scope guard: late plan ${stage} stays in the original project`, needs: ['multiproject'], fn: async t => {
     const page = t.page, fake = controller(page, 'plan-review'), gate = Promise.withResolvers();
     const next = t.data.projects.find(p => p.id !== t.data.projectId).id;
@@ -122,7 +200,7 @@ module.exports = suite('plan-review', [
       return json(r, artifact({project_id: t.data.projectId}));
     });
     await t.open({view: 'plans'});
-    await page.getByRole('button', {name: 'New plan'}).click();
+    await page.getByRole('button', {name: 'Draft a plan with agents'}).click();
     await page.locator('[data-plan-new] input').first().fill(TITLE);
     await page.locator('[data-plan-new] textarea').fill('Write the plan');
     const pending = page.waitForRequest(q => q.method() === 'POST' && q.url().endsWith(stage === 'create' ? '/plans' : '/draft'));
@@ -149,8 +227,8 @@ module.exports = suite('plan-review', [
     const w = await t.page.evaluate(() => document.documentElement.scrollWidth);
     assert.ok(w <= t.vp.width, 'page overflows horizontally');
     if (!existing.length) {
-      await t.page.getByRole('heading', {name: 'No plans'}).waitFor();
-      assert.match(await t.page.locator('[data-plan-list] .empty').innerText(), /Create a plan/);
+      await t.page.getByRole('heading', {name: 'No agent-drafted plans'}).waitFor();
+      assert.match(await t.page.locator('[data-plan-list] .empty').innerText(), /Draft a plan with agents/);
       await t.shot(`plans-empty-${t.vpName}.png`);
     } else {
       assert.equal(await t.page.locator('[data-plan-list] .rowbtn').count(), existing.length, 'the list must show exactly the controller plans');
@@ -180,7 +258,7 @@ module.exports = suite('plan-review', [
     assert.ok(await review.locator('textarea').isDisabled(), 'the reason field must be disabled for a Viewer');
     assert.ok(await review.locator('[data-role-need]').count() >= 1, 'no reason shown for the disabled actions');
     assert.ok(await detail.getByRole('button', {name: 'Edit markdown'}).isDisabled(), 'Edit must be disabled for a Viewer');
-    await t.page.getByRole('button', {name: 'New plan'}).click();
+    await t.page.getByRole('button', {name: 'Draft a plan with agents'}).click();
     const create = t.page.locator('[data-plan-new]');
     assert.ok(await create.getByRole('button', {name: 'Create and draft'}).isDisabled(), 'create must be disabled for a Viewer');
     assert.ok(await create.locator('[data-role-need]').count() >= 1, 'no reason shown for the disabled create');
@@ -279,7 +357,7 @@ module.exports = suite('plan-review', [
       await t.open({view: 'plans'});
       // 1. Create and draft through the UI. The draft is one swarm launch on the controller:
       // builder, three review roles, then the coordinating planner merge.
-      await t.page.getByRole('button', {name: 'New plan'}).click();
+      await t.page.getByRole('button', {name: 'Draft a plan with agents'}).click();
       const form = t.page.locator('[data-plan-new]');
       await form.getByRole('textbox', {name: 'Title'}).fill(TITLE);
       await form.getByRole('textbox', {name: 'Source prompt'}).fill('Write a plan to rebuild the bridge deck before winter.');
@@ -363,7 +441,7 @@ module.exports = suite('plan-review', [
     try {
       providerId = await pinRoles(writeApi, model.port);
       await t.open({view: 'plans'});
-      await t.page.getByRole('button', {name: 'New plan'}).click();
+      await t.page.getByRole('button', {name: 'Draft a plan with agents'}).click();
       const form = t.page.locator('[data-plan-new]');
       await form.getByRole('textbox', {name: 'Title'}).fill(CG_TITLE);
       await form.getByRole('textbox', {name: 'Source prompt'}).fill('Write a plan to certify the bridge repair.');

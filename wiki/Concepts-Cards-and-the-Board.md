@@ -13,6 +13,12 @@ To discard an idle Draft, Triage, or Todo card, select **Cancel card** or **Arch
 
 A dependency can prevent a card from becoming eligible. A `done` or `archived` parent satisfies a dependency. The board history records changes and comments. A missing required check remains `not_run`; it does not count as passed.
 
+## Reading the board
+
+Opening the board reads cards and planned decisions from one snapshot. It changes nothing. It does not promote cards, start attempts, or write events. If a read fails, the panel reports that the board is unavailable. It never shows an empty board for a failed read.
+
+Promotion happens only on explicit dispatch paths. A scheduler or an auto-dispatch run promotes eligible cards and starts attempts.
+
 ## Automatic triage and review
 
 Auto-dispatch includes automatic triage. To change these settings for
@@ -38,5 +44,14 @@ In a patch-only project, a prerequisite can reach Done before its patch
 lands. A dependent child waits until Entropy can verify the prerequisite
 change in the Git base for that child. Entropy does not apply the patch
 for you.
+
+## Two plan workflows
+
+The product has two kinds of plans. They store different data.
+
+- **Knowledge plans** (Intelligence > Knowledge, Plans tab) are handwritten documents. You write the Markdown, propose it for review, and decide each revision. The controller records every review decision. A Knowledge plan never creates cards.
+- **Work plans** (Work > Plans) are plan artifacts that a planner agent drafts from your source prompt. You review each revision. When the plan is approved, you can preview its card graph and then generate it. Generation writes one Draft card per step. Moving a generated card from Draft to Ready stays an explicit move you make.
+
+In Knowledge, select **Write a plan**, then **Create plan** to save your Markdown. In Work, select **Draft a plan with agents**, then **Create and draft** to start an agent run.
 
 The web panel loads card identifiers from the controller. It does not ask you to type an ID. For the workflow details, see [the kanban guide](https://github.com/Quat3rnion/entropy/blob/main/docs/kanban-workflow.md) and [ADR 0003](https://github.com/Quat3rnion/entropy/blob/main/docs/adr/0003-controller-owns-route-roles-and-card-moves.md).

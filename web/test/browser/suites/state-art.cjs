@@ -72,9 +72,9 @@ module.exports = suite('state-art', [
     for (const key of ['plans', 'notes', 'todos']) await fake.json(`GET /api/knowledge/${key}`, []);
     await fake.json('GET /api/knowledge/search', {notes: [], todos: [], plans: []});
     await open(t, {view: 'plans'});
-    await check(t, 'Nothing exists for this project', 'plans');
+    await check(t, 'No agent-drafted plans', 'plans');
     await t.go('knowledge');
-    await check(t, 'No plans', 'plans');
+    await check(t, 'No handwritten plans', 'plans');
     for (const key of ['todos', 'notes']) {
       await t.page.locator(`#kn-${key}`).click();
       await check(t, `No ${key}`, 'plans');

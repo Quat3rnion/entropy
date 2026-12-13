@@ -17,7 +17,13 @@ the sandbox, do not rely on the sandbox's filesystem or network restrictions.
 
 Keep the controller on a trusted host. Protect its state directory because it can contain credentials, session records, and project data. Set up the first owner on loopback and turn sign-in on in **Control Center → Access**. Check that a signed-out browser asks you to sign in. Only then expose the controller through a trusted HTTPS reverse proxy.
 
-A signed-in Owner can open **Access**, select **Change role or password** for a user, and use **Save role**. This does not change the password. A promotion keeps active sessions and gives them the new role. A demotion ends all sessions for that user. The controller refuses to demote the last Owner. API clients use `PATCH /api/auth/users/{name}/role`:
+A signed-in Owner can open **Access** and select **Change role or password** for a user. The role and the password are two separate operations.
+
+- **Save role** changes only the role. A promotion keeps active sessions and gives them the new role. A demotion ends all sessions for that user. The controller refuses to demote the last Owner.
+- **Set password** uses the saved role, never an unsaved role choice. The form shows which role stays in effect. A new password ends every session of that user. If the user is you, you sign out and sign in again.
+- **Remove** deletes the user and their sessions. Removing yourself ends your session on every device. The controller refuses to remove the last Owner.
+
+API clients use `PATCH /api/auth/users/{name}/role` to change a role:
 
 ```json
 {"role":"operator"}

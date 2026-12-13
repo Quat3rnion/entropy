@@ -10,6 +10,7 @@
   import {ui, cardChoices, submit, need} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
+  import {openPlanList, takePlanListFocus} from '../lib/planLists.js';
   import {redactText, cardOptions, planOptions, noteOptions, planChecklist, todoState, PLAN_STATUS, PLAN_NEXT, reviewState, shortId, relTime, clock} from '../lib/format.js';
 
   let tab = $state('plans'), q = $state(''), data = $state({notes: null, todos: null, plans: null}), errors = $state([]);
@@ -82,6 +83,9 @@
     return () => { scope++; loadSeq++; searchSeq++; ownerSeq++; };
   });
   onMount(() => { const t = setInterval(() => !document.hidden && !ui.busy && load(), 5000); return () => clearInterval(t); });
+  // 2.01: arriving from the Work plan list opens the Plans section and puts focus on its heading.
+  let planListHeading = $state();
+  onMount(() => { if (takePlanListFocus('knowledge')) { tab = 'plans'; tick().then(() => planListHeading?.focus()); } });
 
   const notes = $derived(found ? found.notes : data.notes);
   const todos = $derived(found ? found.todos : data.todos);
@@ -157,7 +161,7 @@
 {#if !ui.project}<div class="view-head"><h2 style="font-size:var(--fs-lg)">Knowledge</h2></div><NoProject text="Notes, todos, plans and artifacts are scoped to a project." />
 {:else}
 <div class="stack">
-  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Knowledge</h2><InfoNote topic="knowledge">Notes, todos, plans and artifacts of this project. Plans go through review before work starts. Work itself is tracked on the board.</InfoNote></div>
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Knowledge</h2><InfoNote topic="knowledge">Notes, todos, plans and artifacts of this project. You write these plans yourself, and they go through review before work starts. Plans that planning agents draft from a prompt are in Work → Plans. Work itself is tracked on the board.</InfoNote></div>
   <section class="panel" aria-labelledby="kn-h">
     <header><h2 id="kn-h">Project knowledge</h2>
       {#if found}<span class="faint small">Matches: {found.notes.length} notes, {found.todos.length} todos, {found.plans.length} plans</span>{/if}</header>
@@ -242,8 +246,12 @@
 
   {:else if tab === 'plans'}
     <div class="grid-2 wide-r">
-      <section class="panel" aria-labelledby="pl-h">
-        <header><h2 id="pl-h">Plans {#if plans}<span class="count">{plans.length}</span>{/if}</h2><button class="btn small" onclick={() => (showNewPlan = !showNewPlan)} aria-expanded={showNewPlan}>New plan</button></header>
+      <section class="panel" aria-labelledby="pl-h" data-kn-plans>
+        <header><h2 id="pl-h" tabindex="-1" bind:this={planListHeading}>Handwritten plans {#if plans}<span class="count">{plans.length}</span>{/if}</h2><button class="btn small" onclick={() => (showNewPlan = !showNewPlan)} aria-expanded={showNewPlan}>Write a plan</button></header>
+        <div class="body stack tight" style="border-bottom:1px solid var(--line-soft)" data-plan-kind>
+          <p class="hint">You write these plans in Markdown. No agent runs: you propose, review and track them with todos. To have planning agents draft a plan from a prompt, use Work → Plans.</p>
+          <button type="button" class="link small" style="align-self:flex-start" onclick={() => openPlanList('plans')}>Open agent-drafted plans in Work</button>
+        </div>
         {#if showNewPlan}
           <form class="body form" style="border-bottom:1px solid var(--line-soft)" onsubmit={e => { e.preventDefault(); createPlan(); }}>
             <label class="field"><span>Title</span><input required bind:value={pTitle}></label>
@@ -252,7 +260,7 @@
           </form>
         {/if}
         <div class="body flush">
-          {#if !plans}<p class="hint" style="padding:var(--s-4)">Loading plans...</p>{:else if !plans.length}<div class="empty"><StateArt name={found ? 'search' : 'plans'} /><h3>No plans</h3><p>{found ? 'No plans match the search.' : 'Create a plan, then propose it for review.'}</p></div>{/if}
+          {#if !plans}<p class="hint" style="padding:var(--s-4)">Loading plans...</p>{:else if !plans.length}<div class="empty"><StateArt name={found ? 'search' : 'plans'} /><h3>{found ? 'No plans' : 'No handwritten plans'}</h3><p>{found ? 'No plans match the search.' : 'Choose Write a plan to write one in Markdown, then propose it for review. No agent runs for these plans.'}</p></div>{/if}
           <ul class="rows">
           {#each plans ?? [] as p (p.id)}
             {@const pr = planChecklist(p.markdown)}
