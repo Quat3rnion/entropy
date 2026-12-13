@@ -7,12 +7,15 @@
   import RoleNeed from './RoleNeed.svelte';
   import {api, enc, post, put} from '../lib/api.js';
   import {relTime} from '../lib/format.js';
-  import {goTo, need, submit, ui} from '../lib/store.svelte.js';
+  import {goTo, need, submit, isBusy, ui} from '../lib/store.svelte.js';
   import {ENVIRONMENT_CACHES, environmentForm, environmentPayload, environmentProblem} from '../lib/environments.js';
 
   const path = $derived(`/projects/${enc(ui.project)}/environments`);
   const role = $derived(need('POST', path));
-  const disabled = $derived(ui.busy || !!role);
+  // 1.06: a rebuild holds its environment's key and a save holds the form's key. A rebuild that runs for minutes does not
+  // block the board, other environments or the polls; a second press on the same environment starts nothing.
+  const envKey = (project, id) => `env:${project}:${id || 'new'}`;
+  const disabled = $derived(!!role);
   const problem = $derived(environmentProblem(form));
   let rows = $state(null), refs = $state([]), edit = $state(null), form = $state(environmentForm());
   let error = $state(''), refError = $state(''), missing = $state(false), writeError = $state('');
@@ -25,6 +28,7 @@
     return new Intl.NumberFormat(undefined, {style: 'unit', unit: UNITS[i], unitDisplay: 'short', maximumFractionDigits: i ? 1 : 0}).format(v);
   }
   const editing = $derived(edit ? rows?.find(row => row.id === edit) : null);
+  const formBusy = $derived(edit !== null && isBusy(envKey(ui.project, edit)));
 
   async function load(endpoint) {
     const token = ++read;
@@ -50,22 +54,32 @@
   }
   async function save(event) {
     event.preventDefault();
-    if (problem || disabled) return;
-    const collection = path, id = edit, value = environmentPayload(form);
+    const collection = path, id = edit, value = environmentPayload(form), key = envKey(ui.project, id);
+    if (problem || disabled || isBusy(key)) return;
     writeError = '';
+    let failure = 'This environment already has an action in progress. Wait for it to finish.';
     const ok = await submit(async () => {
-      if (id) await put(`${collection}/${enc(id)}`, value);
-      else await post(collection, value);
-      if (collection === path) { edit = null; await load(collection); }
-    }, id ? 'Environment updated.' : 'Environment created.', value.name);
-    if (!ok && collection === path) writeError = ui.failure;
+      failure = '';
+      try {
+        if (id) await put(`${collection}/${enc(id)}`, value);
+        else await post(collection, value);
+      } catch (e) { failure = e.message; throw e; }
+      if (collection === path && edit === id) { edit = null; await load(collection); }
+    }, id ? 'Environment updated.' : 'Environment created.', value.name, {key, label: `Saving environment ${value.name}`});
+    if (!ok && collection === path) writeError = failure;
   }
   async function rebuild(row) {
-    const collection = path;
+    const collection = path, key = envKey(ui.project, row.id);
+    if (isBusy(key)) return;
     writeError = '';
-    const ok = await submit(() => post(`${collection}/${enc(row.id)}/rebuild`, {}, 920000), 'Environment rebuilt.', row.name);
+    let failure = 'This environment already has an action in progress. Wait for it to finish.';
+    const ok = await submit(async () => {
+      failure = '';
+      try { return await post(`${collection}/${enc(row.id)}/rebuild`, {}, 920000); }
+      catch (e) { failure = e.message; throw e; }
+    }, 'Environment rebuilt.', row.name, {key, label: `Rebuilding ${row.name}`});
     if (collection !== path) return;
-    if (!ok) writeError = ui.failure;
+    if (!ok) writeError = failure;
     await load(collection);
   }
 </script>
@@ -85,6 +99,7 @@
       {:else}
         {#if !rows.length}<p class="hint">This project has no Docker environments.</p>{/if}
         {#each rows as row (row.id)}
+          {@const rowBusy = isBusy(envKey(ui.project, row.id))}
           <div class="item-card stack tight">
             <div class="between"><strong>{row.name}</strong><span class="badge">{row.build?.state ?? 'Not built'}</span></div>
             <dl class="kv">
@@ -100,8 +115,8 @@
               </details>
             {/if}
             <div class="cluster">
-              <button class="btn small" disabled={disabled} onclick={() => open(row)}>Edit {row.name}</button>
-              <ConfirmButton label={row.build ? 'Rebuild' : 'Build now'} confirmLabel="Run setup" onconfirm={() => rebuild(row)} small {disabled} />
+              <button class="btn small" disabled={disabled || rowBusy} onclick={() => open(row)}>Edit {row.name}</button>
+              <ConfirmButton label={row.build ? 'Rebuild' : 'Build now'} confirmLabel="Run setup" onconfirm={() => rebuild(row)} small disabled={disabled || rowBusy} />
             </div>
           </div>
         {/each}
@@ -153,8 +168,8 @@
             </fieldset>
             {#if problem}<p class="hint" class:bad-t={touched} data-problem>{touched ? problem : `Not ready: ${problem}`}</p>{/if}
             <div class="cluster">
-              <button class="btn primary" disabled={disabled || !!problem}>Save environment</button>
-              <button type="button" class="btn" disabled={ui.busy} onclick={() => { edit = null; writeError = ''; }}>Cancel</button>
+              <button class="btn primary" disabled={disabled || formBusy || !!problem}>{formBusy ? 'Saving...' : 'Save environment'}</button>
+              <button type="button" class="btn" disabled={formBusy} onclick={() => { edit = null; writeError = ''; }}>Cancel</button>
             </div>
           </form>
         {/if}

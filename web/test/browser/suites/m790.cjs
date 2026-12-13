@@ -65,6 +65,34 @@ async function pick(t, label, search, option) {
 }
 
 module.exports = suite('m790', [
+  {name:'Slow rebuild keeps board polling and admits another card action', needs:['cards'], fn:async t => {
+    const {card, calls} = await mock(t);
+    const gate = Promise.withResolvers();
+    let builds = 0;
+    await fake(t.page).route(['POST /api/projects/{project}/environments/{id}/rebuild'], async r => {
+      builds++;
+      await gate.promise;
+      return json(r, {built:true});
+    });
+    await openEnvironments(t);
+    try {
+      await t.page.getByRole('button', {name:'Rebuild', exact:true}).click();
+      await t.page.getByRole('button', {name:'Run setup', exact:true}).click();
+      await t.page.locator('[data-pending-action]').waitFor({timeout:3000});
+      assert.ok(await t.page.getByRole('button', {name:'Rebuild', exact:true}).isDisabled());
+      const poll = t.page.waitForResponse(r => r.url().includes('/api/board?') && r.ok(), {timeout:9500});
+      await poll;
+      await t.go('board');
+      await t.openDrawer(card.title);
+      await t.inspect('Workspace');
+      await pick(t, 'Card environment', 'Rust', /Rust toolchain/);
+      await t.page.getByRole('button', {name:'Save card environment'}).click();
+      await t.page.getByText(/Environment selection saved\./).waitFor();
+      assert.deepEqual(calls, [['card', 'env-1']]);
+      assert.equal(builds, 1);
+    } finally { gate.resolve(); }
+    await t.page.locator('[data-pending-action]').waitFor({state:'detached'});
+  }},
   {name:'m790 manages environments and searches the project default', needs:['cards'], viewports:['desktop', 'mobile'], fn:async t => {
     const {calls} = await mock(t);
     await openEnvironments(t);

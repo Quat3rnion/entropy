@@ -1,4 +1,5 @@
 <script>
+  import {leaveDrafts} from '../lib/unsaved.js';
   import StateArt from './StateArt.svelte';
   import PanelSkeleton from './PanelSkeleton.svelte';
   import InfoNote from './InfoNote.svelte';
@@ -244,7 +245,7 @@
 
 
 <div class="stack">
-  <Tabs tabs={topTabs} bind:value={top} label="Session tools" idPrefix="st" />
+  <Tabs tabs={topTabs} bind:value={() => top, value => { if (value !== top && leaveDrafts('session')) top = value; }} label="Session tools" idPrefix="st" />
   <div id="st-panel" role="tabpanel" aria-labelledby="st-{top}" tabindex="-1" class="stack">
 
   {#if top === 'acp'}
@@ -363,7 +364,7 @@
             </div>
           </section>
 
-          <div class="toolbar sd-tabs"><Tabs tabs={sTabs} bind:value={sTab} label="Session detail" idPrefix="sdt" /></div>
+          <div class="toolbar sd-tabs"><Tabs tabs={sTabs} bind:value={() => sTab, value => { if (value !== sTab && leaveDrafts('session')) sTab = value; }} label="Session detail" idPrefix="sdt" /></div>
           <div id="sdt-panel" role="tabpanel" aria-labelledby="sdt-{sTab}" tabindex="-1" class="stack">
           {#if sTab === 'conversations'}
             {#key sel.id}<ConversationsView project={sel.project || ui.project} session={sel.id} />{/key}

@@ -55,6 +55,24 @@ async function pick(t, label, value) {
 }
 
 module.exports = suite('m791', [
+  {name:'Unsaved recipe: Cancel keeps the draft, Discard leaves the editor', needs:['cards'], fn:async t => {
+    await mock(t);
+    await t.open({view:'recipes'});
+    await t.page.getByRole('button', {name:'New library recipe'}).click();
+    const source = t.page.getByLabel('Recipe TOML');
+    await source.fill('name = "unsaved"');
+    const board = t.page.locator('#view-board');
+    t.page.once('dialog', dialog => dialog.dismiss());
+    await board.click();
+    assert.equal(await source.inputValue(), 'name = "unsaved"');
+    assert.equal(new URL(t.page.url()).searchParams.get('view'), 'recipes');
+    t.page.once('dialog', dialog => dialog.accept());
+    await board.click();
+    await t.page.locator('.board-panel').waitFor();
+    await t.go('recipes');
+    await t.page.getByRole('button', {name:'New library recipe'}).click();
+    assert.notEqual(await source.inputValue(), 'name = "unsaved"');
+  }},
   {name:'m791 loaded parameter choices create a pinned recipe card with honest check evidence', needs:['cards'], viewports:['desktop', 'mobile'], fn:async t => {
     const {calls} = await mock(t);
     await t.open({view:'recipes'});

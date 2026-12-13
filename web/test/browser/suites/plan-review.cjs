@@ -127,6 +127,7 @@ module.exports = suite('plan-review', [
     await page.locator('[data-plan-new] textarea').fill('Write the plan');
     const pending = page.waitForRequest(q => q.method() === 'POST' && q.url().endsWith(stage === 'create' ? '/plans' : '/draft'));
     await page.getByRole('button', {name: 'Create and draft'}).click(); await pending;
+    if (stage === 'create') page.once('dialog', dialog => dialog.accept());
     await t.rail().locator(`[data-project="${next}"]`).click();
     await openPlanRow(t, 'Next project');
     gate.resolve();

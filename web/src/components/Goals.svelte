@@ -1,7 +1,9 @@
 <script>
+  import {onMount} from 'svelte';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {untrack, tick} from 'svelte';
   import {api, enc, post, put} from '../lib/api.js';
-  import {ui, need, cardChoices, selectCard, submit, refreshBoard} from '../lib/store.svelte.js';
+  import {ui, need, cardChoices, selectCard, submit, isBusy, refreshBoard} from '../lib/store.svelte.js';
   import {cardOptions, clock, redactText, relTime} from '../lib/format.js';
   import {goalDraft, goalInput, goalProgress, goalSpend, nextHeartbeat} from '../lib/goals.js';
   import {usd} from '../lib/spending.js';
@@ -18,8 +20,13 @@
   let seq = 0, ownerSeq = 0;
   const listPath = $derived(`/projects/${enc(project)}/goals`);
   const role = $derived(need('POST', listPath));
-  const disabled = $derived(ui.busy || !!role);
   const detail = $derived(rows?.find(row => row.id === selected));
+  // 1.06: each goal has its own key, and creation has one per project. A heartbeat run on one goal does not block
+  // another goal, the board or the polls; a second press on the same goal starts nothing.
+  const goalKey = id => id ? `goal:${id}` : `goals:create:${project}`;
+  const formBusy = $derived(editing !== null && isBusy(goalKey(editing)));
+  const detailBusy = $derived(!!selected && isBusy(goalKey(selected)));
+  const disabled = $derived(!!role);
   const availableCards = $derived(cardOptions(cardChoices().filter(card => !detail?.cards.some(link => link.id === card.id)))
     .map(row => ({...row, label: redactText(row.label)})));
   const payload = $derived(goalInput(draft, owners ?? []));
@@ -53,43 +60,61 @@
     return () => { clearInterval(timer); seq++; ownerSeq++; };
   });
 
+  let original = '';
+  const goalDraftGuard = {
+    scope: 'view', label: 'goal',
+    dirty: () => !!note || (editing !== null && JSON.stringify(draft) !== original),
+    discard: () => { editing = null; note = ''; draft = goalDraft(); }
+  };
+  onMount(() => registerDraft(goalDraftGuard));
   function openGoal(id) {
+    if (!allowDiscard(goalDraftGuard)) return;
     selected = id; editing = null; note = ''; writeError = '';
     tick().then(() => panelFocus?.focus());
   }
   function closeGoal() {
+    if (!allowDiscard(goalDraftGuard)) return;
     panel?.querySelector('[data-goal-row][aria-pressed="true"]')?.focus();
     selected = ''; editing = null; writeError = '';
   }
   function openForm(goal) {
+    if (!allowDiscard(goalDraftGuard)) return;
     editing = goal?.id ?? ''; draft = goalDraft(goal); writeError = '';
+    original = JSON.stringify(draft);
     if (!goal) selected = '';
     loadOwners(project);
     tick().then(() => panelFocus?.focus());
   }
-  async function write(fn, message) {
+  async function write(id, fn, message, label) {
+    const key = goalKey(id), origin = selected;
+    if (isBusy(key)) return false;
     writeError = '';
-    return submit(async () => {
+    let failure = 'This goal already has an action in progress. Wait for it to finish.';
+    const ok = await submit(async () => {
+      failure = '';
       // Drop any list response issued before the write.
       seq++;
       try {
         const result = await fn();
-        if (result?.id) selected = result.id;
+        // A late answer must not move the selection the operator made meanwhile.
+        if (result?.id && selected === origin) selected = result.id;
         await load(project);
         return result;
       } catch (err) {
-        writeError = err.message;
+        failure = err.message;
         throw err;
       }
-    }, message, detail?.title ?? 'Goals');
+    }, message, detail?.title ?? 'Goals', {key, label});
+    if (!ok && selected === origin) writeError = failure;
+    return ok;
   }
   async function saveGoal(event) {
     event.preventDefault();
-    if (!payload.data || disabled) return;
-    const id = editing;
-    const saved = await write(() => id ? put(`/goals/${enc(id)}`, payload.data) : post(listPath, payload.data),
-      id ? 'Goal updated.' : 'Goal created.');
-    if (saved) { editing = null; await tick(); panelFocus?.focus(); }
+    if (!payload.data || disabled || formBusy) return;
+    const id = editing, data = payload.data, submitted = JSON.stringify(draft);
+    const saved = await write(id, () => id ? put(`/goals/${enc(id)}`, data) : post(listPath, data),
+      id ? 'Goal updated.' : 'Goal created.', id ? `Saving goal ${redactText(data.title)}` : `Creating goal ${redactText(data.title)}`);
+    if (saved && editing === id && JSON.stringify(draft) === submitted) { editing = null; await tick(); panelFocus?.focus(); }
   }
   async function cancelEdit() {
     editing = null; writeError = '';
@@ -98,13 +123,16 @@
     else panel?.querySelector('[data-new-goal]')?.focus();
   }
   async function action(name, body = {}) {
-    const id = selected;
-    const saved = await write(async () => {
+    const id = selected, title = detail?.title ?? 'goal';
+    if (!id || isBusy(goalKey(id))) return;
+    const saved = await write(id, async () => {
       const result = await post(`/goals/${enc(id)}/${name}`, body, name === 'run' ? 120000 : undefined);
       if (name === 'run') await refreshBoard();
       return result;
-    }, result => name === 'run' ? (result.ok ? 'Heartbeat finished.' : 'Heartbeat did not finish. See the goal.') : 'Goal updated.');
-    if (saved && name === 'note') note = '';
+    }, result => name === 'run' ? (result.ok ? 'Heartbeat finished.' : 'Heartbeat did not finish. See the goal.') : 'Goal updated.',
+    `${name === 'run' ? 'Running heartbeat for' : name === 'note' ? 'Adding note to' : 'Updating'} ${redactText(title)}`);
+    if (selected !== id) return;
+    if (saved && name === 'note' && note === body.text) note = '';
     if (saved && ['complete', 'abandon', 'pause', 'resume'].includes(name)) { await tick(); panelFocus?.focus(); }
   }
 </script>
@@ -163,7 +191,7 @@
           <label class="field"><span>Spending limit (USD)</span><input inputmode="decimal" bind:value={draft.limit} placeholder="No limit" /></label>
         </div>
         {#if payload.problem}<p data-problem class="hint bad-t">{payload.problem}</p>{/if}
-        <div class="cluster"><button class="btn primary" disabled={disabled || !payload.data}>Save goal</button>
+        <div class="cluster"><button class="btn primary" disabled={disabled || formBusy || !payload.data}>{formBusy ? 'Saving...' : 'Save goal'}</button>
           <button class="btn" type="button" onclick={cancelEdit}>Cancel edit</button></div>
       </form>
     {:else if detail}
@@ -199,16 +227,16 @@
         {:else}<p class="hint">No progress notes yet.</p>{/if}
         <form class="form narrow" onsubmit={event => { event.preventDefault(); if (note.trim()) action('note', {text: note}); }}>
           <label class="field"><span>New progress note</span><textarea rows="2" bind:value={note}></textarea></label>
-          <div><button class="btn small" disabled={disabled || !note.trim()}>Add progress note</button></div>
+          <div><button class="btn small" disabled={disabled || detailBusy || !note.trim()}>Add progress note</button></div>
         </form>
         {#if detail.status === 'active'}
           <div class="cluster row-acts">
-            <button class="btn small" {disabled} onclick={() => openForm(detail)}>Edit goal</button>
-            {#if detail.schedule?.enabled}<button class="btn small" {disabled} onclick={() => action('pause')}>Pause heartbeats</button>
-            {:else}<button class="btn small" {disabled} onclick={() => action('resume')}>Resume heartbeats</button>{/if}
-            <button class="btn small" disabled={disabled || !!detail.budget_pause} onclick={() => action('run')}>Run heartbeat now</button>
-            <ConfirmButton small label="Complete goal" confirmLabel="Confirm complete" {disabled} onconfirm={() => action('complete')} />
-            <ConfirmButton small label="Abandon goal" confirmLabel="Confirm abandon" {disabled} onconfirm={() => action('abandon')} />
+            <button class="btn small" disabled={disabled || detailBusy} onclick={() => openForm(detail)}>Edit goal</button>
+            {#if detail.schedule?.enabled}<button class="btn small" disabled={disabled || detailBusy} onclick={() => action('pause')}>Pause heartbeats</button>
+            {:else}<button class="btn small" disabled={disabled || detailBusy} onclick={() => action('resume')}>Resume heartbeats</button>{/if}
+            <button class="btn small" disabled={disabled || detailBusy || !!detail.budget_pause} onclick={() => action('run')}>{detailBusy ? 'Working...' : 'Run heartbeat now'}</button>
+            <ConfirmButton small label="Complete goal" confirmLabel="Confirm complete" disabled={disabled || detailBusy} onconfirm={() => action('complete')} />
+            <ConfirmButton small label="Abandon goal" confirmLabel="Confirm abandon" disabled={disabled || detailBusy} onconfirm={() => action('abandon')} />
           </div>
         {/if}
       </div>

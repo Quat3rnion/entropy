@@ -6,7 +6,7 @@
   import InfoNote from './InfoNote.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import {onMount} from 'svelte';
-  import {ui, need, submit, projectLabel} from '../lib/store.svelte.js';
+  import {ui, need, submit, isBusy, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const roleNeed = $derived(need('POST', '/queue/drain'));
   import {api, post, del, enc} from '../lib/api.js';
@@ -41,22 +41,40 @@
     if (!err) await loadNames();
   }
   onMount(load);
+  // 1.06: scoped keys. A drain holds 'queue:drain'; a cancel holds its own item. Neither blocks the rest of the app.
+  const DRAIN = 'queue:drain', itemKey = id => `queue:item:${id}`;
+  const draining = $derived(isBusy(DRAIN));
+  const cancelling = $derived(Object.keys(ui.pending).some(key => key.startsWith('queue:item:')));
+  const BUSY_TEXT = 'This action is already in progress. Wait for it to finish.';
   async function drain() {
+    if (draining || cancelling) return;
     drainErr = ''; result = null; cancelNote = '';
-    const ok = await submit(async () => { const r = await post('/queue/drain', {}, 120000); result = r; await load(); return r; }, r => `Queue drained: ${drainText(r)}`, 'provider queues');
-    if (!ok) drainErr = ui.failure;
+    let failure = BUSY_TEXT;
+    const ok = await submit(async () => {
+      failure = '';
+      try { const r = await post('/queue/drain', {}, 120000); result = r; await load(); return r; }
+      catch (e) { failure = e.message; throw e; }
+    }, r => `Queue drained: ${drainText(r)}`, 'provider queues', {key: DRAIN, label: 'Draining provider queues'});
+    if (!ok) drainErr = failure;
   }
   async function cancel(it) {
+    const key = itemKey(it.id);
+    if (draining || isBusy(key)) return;
     rowErr = {id: '', msg: ''}; cancelNote = '';
-    const ok = await submit(async () => { const r = await del(`/queue/${enc(it.id)}`); cancelNote = cancelText(r, it.name); await load(); return r; }, r => cancelText(r, it.name), it.name);
-    if (!ok) rowErr = {id: it.id, msg: ui.failure || 'Another action is still running. Try again when it finishes.'};
+    let failure = BUSY_TEXT;
+    const ok = await submit(async () => {
+      failure = '';
+      try { const r = await del(`/queue/${enc(it.id)}`); cancelNote = cancelText(r, it.name); await load(); return r; }
+      catch (e) { failure = e.message; throw e; }
+    }, r => cancelText(r, it.name), it.name, {key, label: `Cancelling queued ${it.name}`});
+    if (!ok) rowErr = {id: it.id, msg: failure};
   }
 </script>
 
 <section class="panel" aria-labelledby="qw-h" data-queued-work>
   <header><span class="cluster"><h2 id="qw-h">Queued work {#if depths && !err}<span class="count" data-queue-total>{total}</span>{/if}</h2><InfoNote topic="queued work" data-queue-explain>A scheduled prompt waits here when its provider is at its concurrency cap. Chat does not queue: it answers "Model busy". Items are listed oldest first, which is the order Drain takes them. Drain takes items from each queue while the provider has a free slot; an item that fails goes back to the end of its queue. Cancel removes one item from its queue; the schedule itself stays.</InfoNote></span>
     <span class="cluster"><button class="btn small" disabled={loading} onclick={load} data-queue-refresh>{loading ? 'Refreshing...' : 'Refresh'}</button>
-      <button class="btn small primary" disabled={ui.busy || !rows.length || !!err || !!roleNeed} onclick={drain} data-queue-drain>Drain queues</button><RoleNeed need={roleNeed} what="Drain queues" /></span></header>
+      <button class="btn small primary" disabled={draining || cancelling || !rows.length || !!err || !!roleNeed} onclick={drain} data-queue-drain>{draining ? 'Draining...' : 'Drain queues'}</button><RoleNeed need={roleNeed} what="Drain queues" /></span></header>
   <div class="body">
     {#if err && absent}<div class="note warn" role="status" data-queue-absent><p>This controller has no provider queue.</p><ErrorDetails detail={plainError(err).detail} /></div>
     {:else if err}{@const pe = plainError(err)}<div class="note bad" role="alert" data-queue-error><p>Could not read the queue. {pe.text}</p><div class="cluster"><button type="button" class="btn small" disabled={loading} onclick={load}>Retry</button><ErrorDetails detail={pe.detail} /></div></div>
@@ -81,7 +99,7 @@
                       <div class="qw-name"><span class="badge plain" data-queue-kind>{it.kindLabel}</span> <span class="wrap-any" class:faint={it.missing} data-queue-name>{it.name}</span>{#if it.missing && it.ref}{' '}<code class="faint xs" title={it.refFull}>{it.ref}</code>{/if}</div>
                       <div class="faint xs qw-meta"><span data-queue-project>{it.project}</span>{#if it.at}{' · queued '}<time datetime={it.at} title={clock(it.at)} data-queue-at>{relTime(it.at, ui.now)}</time>{/if}</div>
                     </div>
-                    <span class="row-acts qw-acts"><ConfirmButton small label="Cancel" confirmLabel="Confirm cancel" disabled={ui.busy || !!roleNeed} onconfirm={() => cancel(it)} /></span>
+                    <span class="row-acts qw-acts"><ConfirmButton small label="Cancel" confirmLabel="Confirm cancel" disabled={draining || isBusy(itemKey(it.id)) || !!roleNeed} onconfirm={() => cancel(it)} /></span>
                     {#if rowErr.msg && rowErr.id === it.id}<p class="note bad slim qw-err" role="alert" data-row-error>Cancel failed: {rowErr.msg}</p>{/if}
                   </li>
                 {/each}

@@ -5,14 +5,15 @@
   import {api, enc} from '../lib/api.js';
   import {redactText} from '../lib/format.js';
   import {PLAN_FIELDS, planFields, planDraft, planProblem, decisionProblem} from '../lib/planMode.js';
-  import {ui, need, submit, refreshDetail, refreshBoard} from '../lib/store.svelte.js';
+  import {ui, need, submit, isBusy, refreshDetail, refreshBoard} from '../lib/store.svelte.js';
 
   let {card, onrunning} = $props();
   const plan = $derived(card.plan);
   const path = $derived(`/cards/${enc(card.id)}/plan`);
   const role = $derived(need('PATCH', path));
   let fields = $state(planFields()), editing = $state(false), editRevision = $state(0), comment = $state('');
-  let error = $state(''), busy = $state(false), heading = $state();
+  let error = $state(''), heading = $state();
+  const busy = $derived(isBusy(`card:${card.id}`));
   const draft = $derived(planDraft(fields));
   const problem = $derived(planProblem(draft));
   const approveProblem = $derived(decisionProblem(comment, false));
@@ -26,21 +27,28 @@
     editing = true;
   }
   async function send(action, run = true) {
-    if (role || busy) return;
-    const id = card.id, edit = action === 'edit';
+    const id = card.id, title = card.title, key = `card:${id}`, edit = action === 'edit';
+    if (role || isBusy(key)) return;
     const payload = edit ? {revision: editRevision, draft} : {revision: plan.revision, comment, ...(run ? {} : {run:false})};
-    busy = true; error = '';
+    error = '';
     if (!edit && run) onrunning?.(id, true);
+    // 1.06: the card key, not the global lock. A run elsewhere does not block this decision; a second press here starts nothing.
+    let failure = 'This card already has an action in progress. Wait for it to finish.';
     try {
       const ok = await submit(async () => {
-        const result = await api(edit ? path : `${path}/${action}`, {method: edit ? 'PATCH' : 'POST', body: JSON.stringify(payload), timeout: edit ? 12000 : 600000});
-        await Promise.all([refreshBoard(), id === ui.selected && refreshDetail()]);
-        ui.transcriptRev = (ui.transcriptRev ?? 0) + 1;
-        if (!edit && result.error) error = result.error;
-        return result;
-      }, edit ? 'Plan saved.' : action === 'approve' ? 'Plan approved.' : 'Plan rejected.', card.title);
+        failure = '';
+        try {
+          const result = await api(edit ? path : `${path}/${action}`, {method: edit ? 'PATCH' : 'POST', body: JSON.stringify(payload), timeout: edit ? 12000 : 600000});
+          await Promise.all([refreshBoard(), id === ui.selected && refreshDetail()]);
+          ui.transcriptRev = (ui.transcriptRev ?? 0) + 1;
+          if (!edit && result.error && id === card.id) error = result.error;
+          return result;
+        } catch (e) { failure = e.message; throw e; }
+      }, edit ? 'Plan saved.' : action === 'approve' ? 'Plan approved.' : 'Plan rejected.', title,
+      {key, label: edit ? `Saving plan for ${title}` : action === 'approve' ? (run ? `Approving and running ${title}` : `Approving plan for ${title}`) : `Rejecting plan for ${title}`});
+      if (id !== card.id) return;
       if (!ok) {
-        error = ui.failure;
+        error = failure;
         if (id === ui.selected) refreshDetail();
       } else {
         editing = false;
@@ -49,7 +57,6 @@
         heading?.focus();
       }
     } finally {
-      busy = false;
       if (!edit && run) onrunning?.(id, false);
     }
   }
@@ -77,7 +84,7 @@
       {/each}
       {#if problem}<p class="hint bad-t" data-problem>{problem}</p>{/if}
       <div class="cluster">
-        <button class="btn small primary" disabled={ui.busy || busy || !!role || !!problem}>Save plan</button>
+        <button class="btn small primary" disabled={busy || !!role || !!problem}>Save plan</button>
         <button class="btn small" type="button" disabled={busy} onclick={() => { editing = false; heading?.focus(); }}>Cancel edit</button>
       </div>
     </form>
@@ -102,10 +109,10 @@
     </label>
     {#if approveProblem}<p class="hint bad-t" data-problem>{approveProblem}</p>{/if}
     <div class="cluster">
-      {#if !plan.recipe_gate}<button class="btn small" disabled={ui.busy || busy || !!role} onclick={edit}>Edit plan</button>{/if}
-      <button class="btn small primary" disabled={ui.busy || busy || !!role || !!approveProblem} onclick={() => send('approve')}>Approve and run</button>
-      <button class="btn small" disabled={ui.busy || busy || !!role || !!approveProblem} onclick={() => send('approve', false)}>{plan.recipe_gate ? 'Approve only' : 'Approve plan only'}</button>
-      <ConfirmButton small label={plan.recipe_gate ? 'Reject and cancel recipe' : 'Reject plan'} confirmLabel="Confirm rejection" disabled={ui.busy || busy || !!role || !!rejectProblem} onconfirm={() => send('reject')} />
+      {#if !plan.recipe_gate}<button class="btn small" disabled={busy || !!role} onclick={edit}>Edit plan</button>{/if}
+      <button class="btn small primary" disabled={busy || !!role || !!approveProblem} onclick={() => send('approve')}>Approve and run</button>
+      <button class="btn small" disabled={busy || !!role || !!approveProblem} onclick={() => send('approve', false)}>{plan.recipe_gate ? 'Approve only' : 'Approve plan only'}</button>
+      <ConfirmButton small label={plan.recipe_gate ? 'Reject and cancel recipe' : 'Reject plan'} confirmLabel="Confirm rejection" disabled={busy || !!role || !!rejectProblem} onconfirm={() => send('reject')} />
       <RoleNeed need={role} what="changing the plan" />
     </div>
   {/if}

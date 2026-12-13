@@ -9,6 +9,7 @@ import {readinessTarget} from './catalog.js';
 import {cardContexts} from './context.js';
 import * as themes from './themes.js';
 import {doneWatcher} from './celebrate.js';
+import {leaveDrafts} from './unsaved.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
@@ -23,13 +24,21 @@ if (urlView && prefs.VIEWS.includes(urlView)) initial.view = urlView;
 const urlCard = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('card') : '';
 
 const systemQuery = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
+// Navigation is also bound directly by tabs, the palette and keyboard shortcuts.
+const navigation = $state({view: initial.view, tab: urlProject && urlCard ? 'publish' : 'overview', session: ''});
 export const ui = $state({
   ...initial,
+  get view() { return navigation.view; },
+  set view(value) { if (value !== navigation.view && leaveDrafts()) navigation.view = value; },
+  get tab() { return navigation.tab; },
+  set tab(value) { if (value !== navigation.tab && leaveDrafts('card')) navigation.tab = value; },
   customThemes: themes.loadCustom(storage), systemDark: systemQuery ? systemQuery.matches : true,
   rail: false, projectSwitcher: false, palette: false, cc: 'health',
-  selected: urlProject && urlCard ? urlCard : '', tab: urlProject && urlCard ? 'publish' : 'overview',
+  selected: urlProject && urlCard ? urlCard : '',
   board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
-  sessions: null, sessionsError: '', session: '',
+  sessions: null, sessionsError: '',
+  get session() { return navigation.session; },
+  set session(value) { if (value !== navigation.session && leaveDrafts('session')) navigation.session = value; },
   projects: null, projectsError: '',
   sections: null, sectionsError: '', moving: {}, workflowTarget: '', chat: {}, chatHistory: {}, chatModel: {},
   cardList: null, cardsError: '', forgeLinks: null, forgeLinksError: '', agents: null, agentsGlobal: null, agentsError: '',
@@ -38,7 +47,7 @@ export const ui = $state({
   cardSpending: null,
   interactions: null, interactionsError: '', interactionsAbsent: false, interactionsRev: 0, chatOpenSession: '',
   receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
-  busy: false, notice: '', failure: '', celebration: null,
+  busy: false, pending: {}, notice: '', failure: '', celebration: null,
   auth: initialAuth()
 });
 
@@ -272,6 +281,7 @@ export async function refreshDetail() {
 }
 
 export function selectCard(id, tab) {
+  if ((id !== ui.selected || (tab && tab !== ui.tab)) && !leaveDrafts('card')) return false;
   ui.workflowTarget = '';
   ui.selected = id; ui.detail = null; if (tab) ui.tab = tab; else if (!id) ui.tab = 'overview';
   if (typeof location !== 'undefined' && new URL(location.href).searchParams.has('card')) {
@@ -285,6 +295,7 @@ export function selectCard(id, tab) {
 
 function rememberUrl() {
   const url = new URL(location.href);
+  url.searchParams.set('view', ui.view);
   if (ui.project) url.searchParams.set('project', ui.project); else url.searchParams.delete('project');
   history.replaceState(null, '', url);
 }
@@ -293,6 +304,7 @@ export function openProject(id, name = '') {
   id = String(id).trim();
   if (!id) return;
   const changed = id !== ui.project;
+  if (changed && !leaveDrafts()) return false;
   ui.project = id; ui.recents = prefs.remember(ui.recents, id, name);
   if (changed) {
     doneWatch.reset(); ui.celebration = null;
@@ -320,26 +332,38 @@ export function focusProjects() {
 }
 
 export function closeProject() {
+  if (!leaveDrafts()) return false;
   doneWatch.reset(); ui.celebration = null;
   resetSessions();
   ui.project = ''; ui.board = null; ui.settings = null; ui.meta = {}; ui.cardList = null; ui.cardsError = ''; selectCard(''); rememberUrl();
 }
 
-export async function submit(fn, okMessage = '', target = '', {concurrent = false} = {}) {
-  if (ui.busy && !concurrent) return false;
-  if (!concurrent) ui.busy = true;
-  ui.failure = ''; ui.notice = '';
+export const isBusy = key => Object.hasOwn(ui.pending, key);
+let accountGeneration = 0;
+export async function submit(fn, okMessage = '', target = '', {concurrent = false, key = '', label = ''} = {}) {
+  const exclusive = !key && !concurrent;
+  if (key ? isBusy(key) : exclusive && ui.busy) return false;
+  const project = ui.project, generation = accountGeneration;
+  if (key) ui.pending[key] = {label: label || 'Working', started: Date.now(), project};
+  if (exclusive) ui.busy = true;
+  if (!key) { ui.failure = ''; ui.notice = ''; }
   try {
     const r = await fn();
-    ui.notice = typeof okMessage === 'function' ? okMessage(r) : okMessage;
-    ui.receipts = pushReceipt(ui.receipts, makeReceipt(true, ui.notice, target));
+    if (generation !== accountGeneration) return true;
+    const message = typeof okMessage === 'function' ? okMessage(r) : okMessage;
+    if (!key || project === ui.project) ui.notice = message;
+    ui.receipts = pushReceipt(ui.receipts, makeReceipt(true, message, target));
     return true;
   } catch (e) {
+    if (generation !== accountGeneration) return false;
     keepDetail(e); // a reworded error (for example a board move refusal) keeps its "Request details"
-    ui.failure = e.message;
+    if (!key || project === ui.project) ui.failure = e.message;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, e.message, target));
     return false;
-  } finally { if (!concurrent) ui.busy = false; }
+  } finally {
+    if (key && generation === accountGeneration) delete ui.pending[key];
+    if (exclusive) ui.busy = false;
+  }
 }
 
 export const createProject = name => submit(async () => {
@@ -418,13 +442,13 @@ export const releaseCard = (id, title = '') => submit(async () => {
   if (ui.detail?.card?.id === card?.id) ui.detail = {...ui.detail, card: {...ui.detail.card, ...card}};
   await Promise.all([reload(), refreshStalled(), refreshRuns()]);
   return card;
-}, c => `Released "${c?.title ?? title}". It is now ${c?.status ?? 'updated'}.`, title);
+}, c => `Released "${c?.title ?? title}". It is now ${c?.status ?? 'updated'}.`, title, {key: `card:${id}`, label: 'Releasing card'});
 
 export const cardAction = action => submit(async () => {
   const r = await post(`/cards/${enc(ui.selected)}/${action}`);
   await reload();
   return r;
-}, r => `Card ${action} accepted. It is now ${r?.status ?? 'updated'}.`, selectedTitle());
+}, r => `Card ${action} accepted. It is now ${r?.status ?? 'updated'}.`, selectedTitle(), {key: `card:${ui.selected}`, label: 'Updating card'});
 
 // Workflow operations on the selected card (specify, block, unblock, changes, reopen-review, archive, complete, contract).
 // The notice names the status the controller reports back, not the one the page expected.
@@ -432,7 +456,7 @@ export const workflow = (op, payload, message) => submit(async () => {
   const r = await post(`/cards/${enc(ui.selected)}/${op}`, payload);
   await reload();
   return r;
-}, r => (typeof message === 'function' ? message(r) : message), selectedTitle());
+}, r => (typeof message === 'function' ? message(r) : message), selectedTitle(), {key: `card:${ui.selected}`, label: 'Updating workflow'});
 
 // Edge parent -> child. The link and unlink endpoints live on the parent.
 export const linkEdge = (parentId, childId, label) => submit(async () => {
@@ -472,7 +496,7 @@ const patchStatus = (id, status) => {
 // After success the lists are read again, because the controller may place the card elsewhere (an unblock restores the source phase).
 export async function moveCard(card, status) {
   const {id, title, status: before} = card;
-  if (ui.moving[id] || ui.busy) return false;
+  if (ui.moving[id] || ui.busy || isBusy(`card:${id}`)) return false;
   if (!before || before === status) return false;
   const {action, hint} = moveTarget(card, status);
   if (action === 'blocked') { ui.notice = ''; ui.failure = hint; return false; }
@@ -491,7 +515,7 @@ export async function moveCard(card, status) {
         const view = autoRunView(outcome);
         if (!view || view.role === 'alert') throw new Error(view?.error || view?.text || 'The controller did not report the run outcome.');
         return view;
-      }, view => `${label}: ${view.title}. ${view.error || view.text}`, label, {concurrent: true});
+      }, view => `${label}: ${view.title}. ${view.error || view.text}`, label, {key: `card:${id}`, label: `Running ${label}`});
     } finally {
       delete ui.moving[id];
       ui.transcriptRev++;
@@ -530,7 +554,8 @@ export const dispatchTick = () => submit(async () => {
 let sessionsToken = 0;
 function resetSessions() {
   sessionsToken++;
-  ui.sessions = null; ui.sessionsError = ''; ui.session = '';
+  // Auth invalidation must not be cancellable by a draft guard.
+  ui.sessions = null; ui.sessionsError = ''; navigation.session = '';
 }
 
 export async function refreshSessions() {
@@ -579,7 +604,7 @@ export function startPolling() {
   const gen = pollGen; // the stop above retired every earlier loop; this generation is ours alone
   const loop = async () => {
     if (gen !== pollGen) return;
-    if (!document.hidden && !ui.busy) await Promise.all([refreshHealth(), refreshBoard(), refreshDetail(), refreshSessions(), refreshProjects(), refreshUsage(), refreshRuns(), refreshAgents(), refreshReadiness()]);
+    if (!document.hidden) await Promise.all([refreshHealth(), refreshBoard(), refreshDetail(), refreshSessions(), refreshProjects(), refreshUsage(), refreshRuns(), refreshAgents(), refreshReadiness()]);
     if (gen !== pollGen) return; // a stop during the refreshes must not reschedule the timer
     timer = setTimeout(loop, 5000);
   };
@@ -606,6 +631,8 @@ const authEvent = ev => {
   if (next.principal?.id !== ui.auth.principal?.id || next.principal?.role !== ui.auth.principal?.role ||
       next.required !== ui.auth.required || ['signed-in', 'signed-out', 'unauthorized'].includes(ev.type)) {
     resetSessions();
+    accountGeneration++;
+    ui.pending = {}; ui.receipts = [];
   }
   ui.auth = next;
 };

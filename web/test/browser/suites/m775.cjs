@@ -236,6 +236,12 @@ module.exports = suite('m775', [
     assert.equal(await text.inputValue(), 'Private draft');
     assert.equal(await files.evaluate(el => el.files.length), 1);
     assert.ok(await form.locator('[data-compose-send]').isEnabled());
+    page.once('dialog', dialog => dialog.dismiss());
+    await t.rail().locator(`[data-project="${next}"]`).click();
+    assert.equal(new URL(page.url()).searchParams.get('project'), t.data.projectId);
+    assert.equal(await text.inputValue(), 'Private draft');
+    assert.equal(await files.evaluate(el => el.files.length), 1);
+    page.once('dialog', dialog => dialog.accept());
     const loaded = page.waitForResponse(r => r.url().includes('messages/threads') && r.url().includes(next));
     await t.rail().locator(`[data-project="${next}"]`).click(); await loaded;
     assert.equal(await form.count(), 0);

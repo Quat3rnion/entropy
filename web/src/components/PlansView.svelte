@@ -1,4 +1,5 @@
 <script>
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import StateArt from './StateArt.svelte';
   import PanelSkeleton from './PanelSkeleton.svelte';
   // Ultra-plan mode (card t_91ba88ec), slice 3: the plan review surface. A plan artifact is a
@@ -16,7 +17,7 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import GraphView from './GraphView.svelte';
   import {onMount, tick} from 'svelte';
-  import {ui, need, submit} from '../lib/store.svelte.js';
+  import {ui, need, submit, isBusy} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {redactText, shortId, relTime, clock} from '../lib/format.js';
   import {
@@ -32,7 +33,7 @@
   let nTitle = $state(''), nPrompt = $state(''), nCeiling = $state('');
   let editing = $state(false), draftMd = $state(''), editRevision = $state('');
   let rationale = $state('');
-  let draftBusy = $state(false); // a draft request is running in this tab
+  let drafting = $state({}); // plan id -> true while a draft request from this tab runs
   let error = $state('');
   let heading = $state();
   let loadSeq = 0, scope = 0;
@@ -43,7 +44,6 @@
   let graph = $state(null);
   let graphError = $state('');
   let graphBusy = $state(false);
-  let generating = $state(false);
   // The reviewer the controller will record: the signed-in principal, or "operator" while sign-in is off.
   const reviewer = $derived(ui.auth.required ? ui.auth.principal?.name ?? '' : 'operator');
   const P = () => enc(ui.project);
@@ -66,13 +66,26 @@
   $effect(() => {
     ui.project;
     selPlan = draftMd = editRevision = rationale = error = '';
-    nTitle = nPrompt = nCeiling = ''; showNew = editing = draftBusy = generating = false;
+    nTitle = nPrompt = nCeiling = ''; showNew = editing = false;
     clearGraph(); plans = null; plansError = ''; load();
     return () => { scope++; loadSeq++; };
   });
-  onMount(() => { const t = setInterval(() => { if (!document.hidden && !ui.busy) load(); }, 5000); return () => clearInterval(t); });
+  onMount(() => { const t = setInterval(() => { if (!document.hidden) load(); }, 5000); return () => clearInterval(t); });
 
   const plan = $derived((plans ?? []).find(p => p.id === selPlan) ?? null);
+  let originalMd = $state('');
+  const reviewDraft = {
+    scope: 'view', label: 'plan review',
+    dirty: () => !!rationale || (editing && draftMd !== originalMd),
+    discard: () => { editing = false; draftMd = rationale = ''; }
+  };
+  const newDraft = {
+    scope: 'view', label: 'new plan',
+    dirty: () => !!(nTitle || nPrompt || nCeiling === 0 || nCeiling),
+    discard: () => { nTitle = nPrompt = nCeiling = ''; }
+  };
+  onMount(() => registerDraft(reviewDraft));
+  onMount(() => registerDraft(newDraft));
   const newProblem = $derived(createProblem(nTitle, nPrompt, nCeiling));
   const createNeed = $derived(need('POST', `/projects/${P()}/plans`));
   const draftNeed = $derived(plan ? need('POST', `/plans/${enc(plan.id)}/draft`) : '');
@@ -95,6 +108,7 @@
   // held, like a plan this tab just created). The list is only as fresh as the last read or write.
   function adopt(updated) {
     if (!updated?.id || !plans) return;
+    loadSeq++; // a list read issued before this write must not put the older copy back
     const i = plans.findIndex(p => p.id === updated.id);
     plans = i >= 0 ? plans.map(p => (p.id === updated.id ? updated : p)) : [...plans, updated];
   }
@@ -103,108 +117,136 @@
   async function loseRace(id, message, cause) {
     const origin = scope;
     const fresh = await api(`/plans/${enc(id)}`).catch(() => null);
-    if (scope !== origin) throw cause;
+    if (scope !== origin || selPlan !== id) throw cause;
     if (fresh) adopt(fresh);
     editing = false;
     throw new Error(message, {cause});
   }
 
+  // 1.06: scoped keys. Every write on one plan holds `plan:<id>`, so a second draft, edit, decision or generation on that plan
+  // starts nothing, while other plans, other views and the polls go on. Create holds a key for this project's create form.
+  const planKey = id => `plan:${id}`;
+  const createKey = project => `plans:create:${project}`;
+  const BUSY_TEXT = 'This plan already has an action in progress. Wait for it to finish.';
+  const creating = $derived(isBusy(createKey(ui.project)));
+  const planBusy = $derived(!!plan && isBusy(planKey(plan.id)));
+  const draftBusy = $derived(!!plan && !!drafting[plan.id]);
+
+  // The draft runs as its own scoped action on the new plan, so the plan's other actions wait for it.
+  async function draftPlan(id, title, origin, after) {
+    let failure = BUSY_TEXT;
+    drafting[id] = true;
+    try {
+      const ok = await submit(async () => {
+        failure = '';
+        try {
+          const drafted = await post(`/plans/${enc(id)}/draft`, {}, 600000);
+          if (scope !== origin) return drafted;
+          adopt(drafted);
+          if (selPlan === id) await focusHeading();
+          return drafted;
+        } catch (e) {
+          failure = after ? after(e) : e.message;
+          throw after ? new Error(failure, {cause: e}) : e;
+        }
+      }, 'Draft complete. The plan is ready for review.', title, {key: planKey(id), label: `Drafting plan ${title}`});
+      return {ok, failure};
+    } finally { delete drafting[id]; }
+  }
+
   async function createAndDraft() {
-    if (createNeed || newProblem || ui.busy) return;
+    const project = ui.project, key = createKey(project);
+    if (createNeed || newProblem || isBusy(key) || !allowDiscard(reviewDraft)) return;
     const title = nTitle.trim(), origin = scope;
-    let created = null;
+    let created = null, failure = 'A plan is already being created. Wait for it to finish.';
     const ok = await submit(async () => {
-      created = await post(`/projects/${P()}/plans`, {title, source_prompt: nPrompt.trim(), cost_ceiling_usd: ceilingPayload(nCeiling)}, 30000);
-      if (scope !== origin) return;
+      failure = '';
+      try { created = await post(`/projects/${enc(project)}/plans`, {title, source_prompt: nPrompt.trim(), cost_ceiling_usd: ceilingPayload(nCeiling)}, 30000); }
+      catch (e) { failure = e.message; throw e; }
+      if (scope !== origin) return created;
       adopt(created);
       selPlan = created.id;
       showNew = false;
       nTitle = ''; nPrompt = ''; nCeiling = '';
       error = '';
-      draftBusy = true;
-      try {
-        const drafted = await post(`/plans/${enc(created.id)}/draft`, {}, 600000);
-        if (scope !== origin) return;
-        adopt(drafted);
-        await focusHeading();
-        return drafted;
-      } catch (e) {
-        // The plan exists and stays in Drafting with the failed run recorded as provenance.
-        if (scope === origin) await load();
-        throw new Error(`Plan "${created.title}" was created, but the draft did not complete: ${e.message} It stays in Drafting with the failed run recorded.`, {cause: e});
-      } finally {
-        if (scope === origin) draftBusy = false;
-      }
-    }, () => scope === origin ? 'Plan created and drafted. It is ready for review.' : '', title);
+      return created;
+    }, 'Plan created.', title, {key, label: `Creating plan ${title}`});
     if (scope !== origin) return;
-    if (ok) error = '';
-    else { error = ui.failure; await load(); if (scope === origin) await focusHeading().catch(() => {}); }
+    if (!ok) { error = failure; await load(); if (scope === origin) await focusHeading().catch(() => {}); return; }
+    // The plan exists and stays in Drafting with the failed run recorded as provenance.
+    const draft = await draftPlan(created.id, created.title, origin,
+      e => `Plan "${created.title}" was created, but the draft did not complete: ${e.message} It stays in Drafting with the failed run recorded.`);
+    if (scope !== origin || selPlan !== created.id) return;
+    if (draft.ok) error = '';
+    else { error = draft.failure; await load(); if (scope === origin) await focusHeading().catch(() => {}); }
   }
 
   async function runDraft(id) {
     const origin = scope;
     const current = (plans ?? []).find(p => p.id === id);
-    if (!current || draftBusy || ui.busy || draftNeed || !canDraft(current.state)) return;
-    draftBusy = true; error = '';
-    const ok = await submit(async () => {
-      const drafted = await post(`/plans/${enc(id)}/draft`, {}, 600000);
-      if (scope !== origin) return;
-      adopt(drafted);
-      await focusHeading();
-      return drafted;
-    }, 'Draft complete. The plan is ready for review.', current.title);
-    if (scope !== origin) return;
-    draftBusy = false;
-    if (ok) error = '';
-    else { error = ui.failure; await load(); } // the failed run is recorded; show the honest state
+    if (!current || isBusy(planKey(id)) || draftNeed || !canDraft(current.state)) return;
+    error = '';
+    const draft = await draftPlan(id, current.title, origin);
+    if (scope !== origin || selPlan !== id) return;
+    if (draft.ok) error = '';
+    else { error = draft.failure; await load(); } // the failed run is recorded; show the honest state
   }
 
   function startEdit() {
     if (!plan || !canEdit(plan.state)) return;
-    draftMd = plan.markdown;
+    originalMd = draftMd = plan.markdown;
     editRevision = plan.revision; // the revision this panel last saw; a save carries it
     editing = true; error = '';
   }
 
   async function saveEdit() {
     const current = plan, origin = scope;
-    if (!current || !editing || ui.busy || editNeed) return;
+    if (!current || !editing || isBusy(planKey(current.id)) || editNeed) return;
+    let failure = BUSY_TEXT;
     const ok = await submit(async () => {
+      failure = '';
       try {
         const updated = await post(`/plans/${enc(current.id)}/edit`, {markdown: draftMd, revision: editRevision}, 30000);
         if (scope !== origin) return;
         adopt(updated);
+        if (selPlan !== current.id) return updated;
         editing = false;
         error = '';
         await focusHeading();
         return updated;
       } catch (e) {
-        if (scope === origin && isConflict(e)) await loseRace(current.id, 'The plan changed while you edited it. Your edit was not saved; the server copy is shown.', e);
+        failure = e.message;
+        if (scope === origin && isConflict(e)) await loseRace(current.id, 'The plan changed while you edited it. Your edit was not saved; the server copy is shown.', e).catch(err => { failure = err.message; throw err; });
         throw e;
       }
-    }, 'Plan saved.', current.title);
-    if (!ok && scope === origin) { error = ui.failure; await load(); }
+    }, 'Plan saved.', current.title, {key: planKey(current.id), label: `Saving plan ${current.title}`});
+    if (!ok && scope === origin && selPlan === current.id) { error = failure; await load(); }
   }
 
   async function decide(action) {
     const current = plan, origin = scope;
-    if (!current || ui.busy || reviewNeed || !canDecide(current.state)) return;
+    if (!current || isBusy(planKey(current.id)) || reviewNeed || !canDecide(current.state)) return;
     const comment = rationale.trim();
+    let failure = BUSY_TEXT;
     const ok = await submit(async () => {
+      failure = '';
       try {
         const updated = await post(`/plans/${enc(current.id)}/review`, {action, revision: current.revision, comment}, 30000);
         if (scope !== origin) return;
         adopt(updated);
+        if (selPlan !== current.id) return updated;
         rationale = '';
         error = '';
         await focusHeading();
         return updated;
       } catch (e) {
-        if (scope === origin && isConflict(e)) await loseRace(current.id, 'The plan changed since you opened it. Your decision was not recorded; the server copy is shown.', e);
+        failure = e.message;
+        if (scope === origin && isConflict(e)) await loseRace(current.id, 'The plan changed since you opened it. Your decision was not recorded; the server copy is shown.', e).catch(err => { failure = err.message; throw err; });
         throw e;
       }
-    }, action === 'approve' ? 'Plan approved.' : action === 'reject' ? 'Plan rejected.' : 'Revision requested.', current.title);
-    if (!ok && scope === origin) { error = ui.failure; await load(); }
+    }, action === 'approve' ? 'Plan approved.' : action === 'reject' ? 'Plan rejected.' : 'Revision requested.', current.title,
+    {key: planKey(current.id), label: `${action === 'approve' ? 'Approving' : action === 'reject' ? 'Rejecting' : 'Requesting revision of'} plan ${current.title}`});
+    if (!ok && scope === origin && selPlan === current.id) { error = failure; await load(); }
   }
 
   // The card-graph preview is a read: it renders the proposed tree and writes nothing. A refusal
@@ -227,31 +269,35 @@
   // no longer the one this preview reviewed: adopt the server copy and say so.
   async function generateCards() {
     const current = plan, origin = scope;
-    if (!current || !previewed || generating || ui.busy || generateNeed || !canGenerate(current.state)) return;
-    generating = true;
+    if (!current || !previewed || isBusy(planKey(current.id)) || generateNeed || !canGenerate(current.state)) return;
     const reviewed = graph.revision;
+    let failure = BUSY_TEXT;
     const ok = await submit(async () => {
+      failure = '';
       try {
         const updated = await post(`/plans/${enc(current.id)}/generate`, {revision: reviewed}, 30000);
         if (scope !== origin) return;
         adopt(updated);
+        if (selPlan !== current.id) return updated;
         clearGraph();
         await focusHeading();
         return updated;
       } catch (e) {
         if (scope === origin && isConflict(e)) {
           const fresh = await api(`/plans/${enc(current.id)}`).catch(() => null);
-          if (scope !== origin) throw e;
+          if (scope !== origin || selPlan !== current.id) throw e;
           if (fresh) adopt(fresh);
           clearGraph();
-          throw new Error('The controller refused generation: this plan is no longer the one the preview reviewed. The current plan is shown; preview the card graph again before generating.', {cause: e});
+          failure = 'The controller refused generation: this plan is no longer the one the preview reviewed. The current plan is shown; preview the card graph again before generating.';
+          throw new Error(failure, {cause: e});
         }
+        failure = e.message;
         throw e;
       }
-    }, 'Card generation complete. The plan cards are drafts on the board; promoting any of them is an explicit move.', current.title);
-    if (scope !== origin) return;
-    generating = false;
-    if (!ok) error = ui.failure;
+    }, 'Card generation complete. The plan cards are drafts on the board; promoting any of them is an explicit move.', current.title,
+    {key: planKey(current.id), label: `Generating cards for ${current.title}`});
+    if (scope !== origin || selPlan !== current.id) return;
+    if (!ok) error = failure;
     else error = '';
   }
 
@@ -272,12 +318,12 @@
         {#if showNew}
           <form class="body form" style="border-bottom:1px solid var(--line-soft)" data-plan-new onsubmit={e => { e.preventDefault(); createAndDraft(); }}>
             <p class="hint">Creating a plan starts a draft: one planner agent turns the source prompt into the deliverable. The plan waits for your review afterwards.</p>
-            <label class="field"><span>Title</span><input required bind:value={nTitle} disabled={ui.busy}></label>
-            <label class="field"><span>Source prompt</span><textarea rows="4" required bind:value={nPrompt} disabled={ui.busy}></textarea></label>
-            <label class="field"><span>Cost ceiling in USD (optional, per draft run)</span><input type="number" min="0" step="any" bind:value={nCeiling} disabled={ui.busy}></label>
+            <label class="field"><span>Title</span><input required bind:value={nTitle} disabled={creating}></label>
+            <label class="field"><span>Source prompt</span><textarea rows="4" required bind:value={nPrompt} disabled={creating}></textarea></label>
+            <label class="field"><span>Cost ceiling in USD (optional, per draft run)</span><input type="number" min="0" step="any" bind:value={nCeiling} disabled={creating}></label>
             {#if newProblem}<p class="hint bad-t" data-problem>{newProblem}</p>{/if}
-            <div class="cluster"><button class="btn primary" disabled={ui.busy || !!createNeed || !!newProblem}>Create and draft</button>
-              <button class="btn" type="button" disabled={ui.busy} onclick={() => (showNew = false)}>Cancel</button></div>
+            <div class="cluster"><button class="btn primary" disabled={creating || !!createNeed || !!newProblem}>{creating ? 'Creating...' : 'Create and draft'}</button>
+              <button class="btn" type="button" disabled={creating} onclick={() => (showNew = false)}>Cancel</button></div>
             <RoleNeed need={createNeed} what="creating a plan" />
           </form>
         {/if}
@@ -287,7 +333,7 @@
           {:else if !plans.length}<div class="empty" data-plans-empty><StateArt name="plans" /><h3>No plans</h3><p>Nothing exists for this project yet. Create a plan to have the planning agents draft one.</p></div>{/if}
           <ul class="rows">
             {#each plans ?? [] as p (p.id)}
-              <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={() => { selPlan = p.id; editing = false; rationale = ''; error = ''; clearGraph(); }}>
+              <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={() => { if (selPlan === p.id || !allowDiscard(reviewDraft)) return; selPlan = p.id; editing = false; rationale = ''; error = ''; clearGraph(); }}>
                 <span class="grow"><span class="title truncate block">{p.title}</span>
                   <span class="sub">rev {shortId(p.revision)} | updated {relTime(p.updated_at)}</span></span>
                 <span class="pill" data-plan={p.state}>{stateLabel(p.state)}</span>
@@ -324,17 +370,17 @@
 
               {#if editing && canEdit(plan.state)}
                 <form class="form" aria-label="Edit plan markdown" data-plan-edit onsubmit={e => { e.preventDefault(); saveEdit(); }}>
-                  <label class="field"><span>Markdown</span><textarea rows="12" bind:value={draftMd} disabled={ui.busy}></textarea></label>
+                  <label class="field"><span>Markdown</span><textarea rows="12" bind:value={draftMd} disabled={planBusy}></textarea></label>
                   <p class="hint">Saving checks revision <code>{shortId(editRevision)}</code>. A conflict means the plan changed since you opened it; the server copy is then shown.</p>
-                  <div class="cluster"><button class="btn primary" disabled={ui.busy || !!editNeed}>Save plan</button>
-                    <button class="btn" type="button" disabled={ui.busy} onclick={() => { editing = false; heading?.focus(); }}>Cancel edit</button></div>
+                  <div class="cluster"><button class="btn primary" disabled={planBusy || !!editNeed}>Save plan</button>
+                    <button class="btn" type="button" disabled={planBusy} onclick={() => { editing = false; heading?.focus(); }}>Cancel edit</button></div>
                   <RoleNeed need={editNeed} what="editing the plan" />
                 </form>
               {:else if plan.markdown}
                 <Markdown text={plan.markdown} toggle label="Plan markdown" />
                 <div class="cluster">
                   {#if canEdit(plan.state)}
-                    <button class="btn small" disabled={ui.busy || !!editNeed} onclick={startEdit}>Edit markdown</button>
+                    <button class="btn small" disabled={planBusy || !!editNeed} onclick={startEdit}>Edit markdown</button>
                   {:else}
                     <button class="btn small" disabled aria-describedby="plan-lock">Edit markdown</button>
                   {/if}
@@ -347,7 +393,7 @@
 
               {#if canDraft(plan.state)}
                 <div class="cluster" style="margin-top:var(--s-2)">
-                  <button class="btn primary" disabled={ui.busy || draftBusy || !!draftNeed}
+                  <button class="btn primary" disabled={planBusy || !!draftNeed}
                     onclick={() => runDraft(plan.id)}>{plan.state === 'drafting' ? 'Draft' : 'Draft again'}</button>
                   {#if draftNeed}<RoleNeed need={draftNeed} what="drafting the plan" />{/if}
                 </div>
@@ -405,7 +451,7 @@
                 {/if}
                 {#if canGenerate(plan.state)}
                   <div class="cluster">
-                    <button class="btn primary" disabled={ui.busy || generating || !!generateNeed} onclick={generateCards}>Confirm &amp; generate</button>
+                    <button class="btn primary" disabled={planBusy || !!generateNeed} onclick={generateCards}>Confirm &amp; generate</button>
                     {#if plan.generation}<span class="hint">The cards already exist: generating again is a no-op.</span>{/if}
                     <RoleNeed need={generateNeed} what="generating the plan cards" />
                   </div>
@@ -415,7 +461,7 @@
                 {/if}
               {:else}
                 <div class="cluster">
-                  <button class="btn small" disabled={ui.busy || graphBusy} onclick={previewCards}>Preview card graph</button>
+                  <button class="btn small" disabled={graphBusy} onclick={previewCards}>Preview card graph</button>
                   {#if canGenerate(plan.state)}
                     <span class="hint">Generation unlocks after a preview: it writes exactly what the preview shows.</span>
                   {:else}
@@ -433,12 +479,12 @@
                 <p class="hint">Your decision is recorded against revision <code>{shortId(plan.revision)}</code> as <b>{reviewer || 'operator'}</b>. Agents cannot decide their own plan.</p>
                 {#if !ui.auth.required}<p class="hint xs">Sign-in is off. The controller records operator, not a personal identity.</p>{/if}
                 <label class="field"><span>Reason (required to reject or request revision)</span>
-                  <textarea rows="3" bind:value={rationale} disabled={ui.busy || !!reviewNeed}></textarea></label>
+                  <textarea rows="3" bind:value={rationale} disabled={planBusy || !!reviewNeed}></textarea></label>
                 {#if approveProblem}<p class="hint bad-t" data-problem>{approveProblem}</p>{/if}
                 <div class="cluster">
-                  <button class="btn primary" disabled={ui.busy || !!reviewNeed || !!approveProblem} onclick={() => decide('approve')}>Approve</button>
-                  <ConfirmButton small label="Reject" confirmLabel="Confirm rejection" disabled={ui.busy || !!reviewNeed || !!rejectProblem} onconfirm={() => decide('reject')} />
-                  <button class="btn" disabled={ui.busy || !!reviewNeed || !!reviseProblem} onclick={() => decide('request_revision')}>Request revision</button>
+                  <button class="btn primary" disabled={planBusy || !!reviewNeed || !!approveProblem} onclick={() => decide('approve')}>Approve</button>
+                  <ConfirmButton small label="Reject" confirmLabel="Confirm rejection" disabled={planBusy || !!reviewNeed || !!rejectProblem} onconfirm={() => decide('reject')} />
+                  <button class="btn" disabled={planBusy || !!reviewNeed || !!reviseProblem} onclick={() => decide('request_revision')}>Request revision</button>
                   <RoleNeed need={reviewNeed} what="reviewing the plan" />
                 </div>
               {/if}

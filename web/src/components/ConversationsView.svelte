@@ -1,4 +1,6 @@
 <script>
+  import {onMount} from 'svelte';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   // Conversations (M775): the agent message threads of a project, a card or a session. Left, the thread list (subject, channel, participants,
   // count, unread, last time) with filters; right, the selected thread in reading order with reply nesting, files and read state, and the
   // operator's composer (reply, or a new message with files: POST /api/messages, multipart, operator role). Reads GET /api/messages/threads and
@@ -11,7 +13,7 @@
   import MessageRow from './MessageRow.svelte';
   import ConversationHub from './ConversationHub.svelte';
   import {api, enc} from '../lib/api.js';
-  import {ui, submit, need} from '../lib/store.svelte.js';
+  import {ui, submit, isBusy, need} from '../lib/store.svelte.js';
   import {isReviewerSession} from '../lib/sessions.js';
   import {relTime, clock, redactText, agentOptions} from '../lib/format.js';
   import {fmtBytes} from '../lib/workstations.js';
@@ -79,13 +81,19 @@
   $effect(() => {
     if (!proj || (page && !browseThreads)) return;
     const id = setInterval(() => {
-      if (document.hidden || tAbsent || ui.busy || loading) return;
+      if (document.hidden || tAbsent || loading) return;
       load({quiet: true});
       if (root !== null && msgs !== null && mode !== 'new') loadThread(root, {quiet: true});
     }, POLL_MS);
     return () => clearInterval(id);
   });
-  function pick(t) { root = t.rootId; msgs = null; focusId = null; mode = ''; replyTo = null; sendErr = ''; sentNote = ''; loadThread(t.rootId); }
+  const messageDraft = {
+    get scope() { return page ? 'view' : session ? 'session' : 'card'; }, label: 'message',
+    dirty: () => !!mode && !!(body || fileList.length),
+    discard: cancel
+  };
+  onMount(() => registerDraft(messageDraft));
+  function pick(t) { if (!allowDiscard(messageDraft)) return; root = t.rootId; msgs = null; focusId = null; mode = ''; replyTo = null; sendErr = ''; sentNote = ''; loadThread(t.rootId); }
 
   // Agents of this project, for the recipient and participant selects.
   async function loadAgents() {
@@ -130,18 +138,22 @@
     else { ui.convoFocus = id; ui.view = 'conversations'; }
   }
 
-  function startNew() { mode = 'new'; replyTo = null; recipient = ''; body = ''; sendErr = ''; sentNote = ''; clearFiles(); tick().then(() => document.getElementById(`${pfx}-body`)?.focus()); }
+  function startNew() { if (!allowDiscard(messageDraft)) return; mode = 'new'; replyTo = null; recipient = ''; body = ''; sendErr = ''; sentNote = ''; clearFiles(); tick().then(() => document.getElementById(`${pfx}-body`)?.focus()); }
   function startReply(m) {
+    if (!allowDiscard(messageDraft)) return;
     mode = 'reply'; replyTo = m; sendErr = ''; sentNote = '';
     const names = new Set((agents ?? []).map(a => a.value));
     recipient = m.sender && m.sender !== me && names.has(m.sender) ? m.sender : m.recipients.find(r => r !== me && names.has(r)) ?? '';
     tick().then(() => document.getElementById(`${pfx}-body`)?.focus());
   }
-  function cancel() { mode = ''; replyTo = null; sendErr = ''; clearFiles(); }
+  function cancel() { mode = ''; replyTo = null; body = recipient = sendErr = ''; clearFiles(); }
   function clearFiles() { if (fileInput) fileInput.value = ''; fileList = []; }
   const onFiles = () => { fileList = [...(fileInput?.files ?? [])].map(f => ({name: f.name, size: f.size})); };
   // The controller needs a recipient and a non-blank text; files are optional.
-  const canSubmit = $derived(!!recipient && !!body.trim() && canCompose && !ui.busy);
+  // 1.06: one send per conversation scope at a time; a send elsewhere in the app does not block this composer.
+  const sendKey = $derived(`messages:send:${proj}:${scope}:${card || session || ''}`);
+  const sending = $derived(isBusy(sendKey));
+  const canSubmit = $derived(!!recipient && !!body.trim() && canCompose && !sending);
 
   async function send(e) {
     e.preventDefault();
@@ -152,21 +164,24 @@
     const form = new FormData();
     form.append('metadata', JSON.stringify(meta));
     for (const f of fileInput?.files ?? []) form.append('files', f, f.name);
-    const wasReply = mode === 'reply', origin = generation;
+    const wasReply = mode === 'reply', origin = generation, key = sendKey, to = recipient;
+    const previousBody = body, previousFiles = fileList, previousReply = replyTo, previousRoot = root;
+    const unchanged = () => origin === generation && to === recipient && previousBody === body &&
+      previousFiles === fileList && previousReply === replyTo && previousRoot === root;
     await submit(async () => {
       let id;
       // 201 {id}; an older controller answered the bare id.
       try { const r = await api('/messages', {method: 'POST', body: form, timeout: 10 * 60 * 1000}); id = Number.isInteger(r) ? r : Number.isInteger(r?.id) ? r.id : null; }
-      catch (err) { if (origin === generation) sendErr = err.message; throw err; }
-      if (origin !== generation) return;
+      catch (err) { if (unchanged()) sendErr = err.message; throw err; }
+      if (!unchanged()) return;
       body = ''; clearFiles(); mode = ''; replyTo = null;
-      sentNote = `Message${Number.isInteger(id) ? ` #${id}` : ''} sent to ${recipient}.`;
+      sentNote = `Message${Number.isInteger(id) ? ` #${id}` : ''} sent to ${to}.`;
       await load();
-      if (origin !== generation) return;
+      if (origin !== generation || mode || root !== previousRoot) return;
       // A reply joins this thread; a new message starts its own.
       if (wasReply) { focusId = id; await loadThread(root); }
       else if (Number.isInteger(id)) { root = id; focusId = id; msgs = null; await loadThread(id); }
-    }, 'Message sent.', recipient);
+    }, 'Message sent.', to, {key, label: `Sending message to ${to}`});
   }
 </script>
 
@@ -176,7 +191,9 @@
   {:else}
   {#if page}
     {#key proj}
-      <ConversationHub project={proj} bind:browseThreads />
+      <ConversationHub project={proj} bind:browseThreads={() => browseThreads, value => {
+        if (value || allowDiscard(messageDraft)) browseThreads = value;
+      }} />
     {/key}
   {/if}
   {#if !page || browseThreads}
@@ -242,7 +259,7 @@
             <label class="field"><span>Files (optional)</span><input type="file" multiple bind:this={fileInput} onchange={onFiles} data-compose-files></label>
             {#if fileList.length}<ul class="plain msgl-files" aria-label="Files to send">{#each fileList as f (f.name)}<li class="msgl-file"><span>{f.name}</span><span class="faint xs num">{fmtBytes(f.size)}</span></li>{/each}</ul>{/if}
             {#if !recipient}<p class="hint xs" data-problem>Choose an agent.</p>{:else if !body.trim()}<p class="hint xs" data-problem>Write a message; the controller does not send files without text.</p>{/if}
-            <div class="cluster"><button class="btn primary" disabled={!canSubmit} data-compose-send>{ui.busy ? 'Sending…' : mode === 'reply' ? 'Send reply' : 'Send message'}</button><button type="button" class="btn" onclick={cancel}>Cancel</button></div>
+            <div class="cluster"><button class="btn primary" disabled={!canSubmit} data-compose-send>{sending ? 'Sending…' : mode === 'reply' ? 'Send reply' : 'Send message'}</button><button type="button" class="btn" onclick={cancel}>Cancel</button></div>
             {#if sendErr}<p class="note bad" role="alert" data-row-error>{sendErr}</p>{/if}
           </form>
         {:else if root !== null && msgs?.length && canCompose}

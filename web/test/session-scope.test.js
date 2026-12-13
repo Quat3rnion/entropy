@@ -10,8 +10,44 @@ const hooks = registerHooks({
   }
 });
 globalThis.$state = value => value;
-const {ui, openProject, closeProject, refreshSessions, signOut} = await import('../src/lib/store.svelte.js');
+const {ui, openProject, closeProject, refreshSessions, signOut, submit, selectCard} = await import('../src/lib/store.svelte.js');
 hooks.deregister();
+
+test('cancel preserves the current destination and only discarded records are reset', async () => {
+  const {registerDraft} = await import('../src/lib/unsaved.js');
+  globalThis.location = new URL('https://fixture.invalid/');
+  globalThis.history = {replaceState() {}};
+  let record = 'unsaved', note = 'also unsaved';
+  const release = registerDraft({scope:'card', label:'workflow', dirty:() => !!record, discard:() => record = ''});
+  const stop = registerDraft({scope:'view', label:'goal', dirty:() => !!note, discard:() => note = ''});
+  const original = ui.view;
+  globalThis.confirm = () => false;
+  ui.view = 'memory';
+  openProject('other');
+  selectCard('other');
+  assert.equal(ui.view, original);
+  assert.equal(ui.project, '');
+  assert.equal(ui.selected, '');
+  assert.equal(record, 'unsaved');
+  globalThis.confirm = () => true;
+  ui.tab = 'workflow';
+  assert.equal(record, '');
+  assert.equal(note, 'also unsaved');
+  release(); stop();
+});
+
+test('a pending rebuild excludes duplicates but not another card review', async () => {
+  const rebuild = Promise.withResolvers();
+  let calls = 0;
+  const start = () => submit(() => { calls++; return rebuild.promise; }, 'Rebuilt.', 'dev', {key:'env:dev', label:'Rebuilding dev'});
+  const pending = start();
+  assert.equal(await submit(async () => {}, 'Reviewed.', 'another card'), true);
+  assert.equal(await start(), false);
+  assert.equal(calls, 1);
+  rebuild.resolve();
+  assert.equal(await pending, true);
+  assert.equal(ui.receipts.length, 2);
+});
 
 test('late session titles and errors cannot cross project generations or logout', async () => {
   globalThis.location = new URL('https://fixture.invalid/');

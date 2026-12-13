@@ -2,7 +2,7 @@
   import {tick} from 'svelte';
   import Combo from './Combo.svelte';
   import {api} from '../lib/api.js';
-  import {submit, ui} from '../lib/store.svelte.js';
+  import {submit, isBusy, ui} from '../lib/store.svelte.js';
   import {subjectOf} from '../lib/messages.js';
   import {redactText} from '../lib/format.js';
   import {fmtBytes} from '../lib/workstations.js';
@@ -31,9 +31,13 @@
     else return;
     e.preventDefault(); e.stopPropagation();
   }
+  // 1.06: one send per room at a time. The key is scoped to this project and room, so a send elsewhere does not block it.
+  const sendKey = $derived(`messages:send:${project}:${direct ? 'agent' : 'channel'}:${roomKey ?? room}`);
+  const busy = $derived(isBusy(sendKey));
   async function send(e) {
     e.preventDefault();
-    if (!body.trim() || ui.busy) return;
+    const key = sendKey;
+    if (!body.trim() || isBusy(key)) return;
     error = sent = ''; sending = true;
     const meta = {project, body: body.trim(), ...(direct ? {recipient: room} : {channel: room, room_key: roomKey, mentions})};
     if (reply) meta.reply_to = reply.id;
@@ -42,14 +46,18 @@
     const form = new FormData();
     form.append('metadata', JSON.stringify(meta));
     for (const file of selected) form.append('files', file, file.name);
+    let failure = 'A message to this room is still sending. Wait for it to finish.';
     const ok = await submit(async () => {
-      const result = await api('/messages', {method: 'POST', body: form, timeout: 600000});
+      failure = '';
+      let result;
+      try { result = await api('/messages', {method: 'POST', body: form, timeout: 600000}); }
+      catch (err) { failure = err.message; throw err; }
       const id = result?.id ?? result;
       sent = `Message${Number.isInteger(id) ? ` #${id}` : ''} sent.`;
       body = card = session = ''; selected = []; files.value = ''; reply = cursor = null;
       await refresh();
-    }, 'Message sent.', room);
-    if (!ok) error = ui.failure;
+    }, 'Message sent.', room, {key, label: `Sending message to ${direct ? room : `#${room}`}`});
+    if (!ok) error = failure;
     sending = false;
   }
 </script>
@@ -89,7 +97,7 @@
   {/if}
   <div class="between">
     <button class="btn" type="button" disabled={sending} onclick={() => files.click()}>Add files</button>
-    <button class="btn primary" disabled={ui.busy || !body.trim()}>{sending ? 'Sending…' : reply ? 'Send reply' : 'Send message'}</button>
+    <button class="btn primary" disabled={busy || !body.trim()}>{sending ? 'Sending…' : reply ? 'Send reply' : 'Send message'}</button>
   </div>
   {#if selected.length && !body.trim()}<p class="hint">Write a message to send files.</p>{/if}
   {#if error}<p role="alert" class="note bad">{error}</p>{:else if sent}<p role="status" class="hint">{sent}</p>{/if}

@@ -11,7 +11,7 @@
   import PluginFrame from './PluginFrame.svelte';
   import PluginSettingsForm from './PluginSettingsForm.svelte';
   import {pluginTrust} from '../lib/plugin-panels.js';
-  import {ui, submit, need, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {ui, submit, isBusy, need, projectRows, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/plugins'));
   import {api, post, del, enc} from '../lib/api.js';
@@ -37,14 +37,36 @@
   async function loadRc(id) { receipts[id] = {loading: true}; try { receipts[id] = {list: await api(`/plugins/${enc(id)}/receipts?limit=30`)}; } catch (e) { receipts[id] = {error: e.message}; } }
   onMount(() => { load(); loadAll(); });
   const setErr = (id, m) => { rowErr[id] = m; };
-  async function act(p, fn, msg) { setErr(p.manifest.id, ''); const ok = await submit(async () => { await fn(); await load(); if (openRc === p.manifest.id) await loadRc(p.manifest.id); await loadAll(); }, msg, p.manifest.name); if (!ok) setErr(p.manifest.id, ui.failure); return ok; }
-  const install = () => submit(async () => { const r = await post('/plugins', pluginPayload(f)); showForm = false; f = blankPlugin(); await load(); return r; }, r => `Installed ${r.manifest.name} as a proposal. It is not trusted and not running.`, f.name.trim());
-  const installPackage = () => submit(async () => {
-    const r = await post('/plugins/install', {[installKind]: location.trim()}, 600000);
-    showForm = false; location = ''; await load(); return r;
-  }, r => `Installed ${r.manifest.name} as a proposal. Review its grants to enable it.`, location.trim());
-  const disable = p => act(p, () => post(`/plugins/${enc(p.manifest.id)}/disable`, {}), `${p.manifest.name} disabled.`);
-  const remove = p => act(p, () => del(`/plugins/${enc(p.manifest.id)}`), `Removed ${p.manifest.name} with its storage and receipts.`);
+  // 1.06: scoped keys. Each plugin holds its own key, an install holds the install key and an emit holds the emit key. A package
+  // build that runs for minutes does not block the rest of the app or another plugin; a second press on the same target starts nothing.
+  const pluginKey = id => `plugin:${id}`, INSTALL = 'plugins:install', EMIT = 'plugins:emit';
+  const BUSY_TEXT = 'This action is already in progress. Wait for it to finish.';
+  const installing = $derived(isBusy(INSTALL)), emitting = $derived(isBusy(EMIT));
+  // Run fn under key; the error shown is this action's own, never another action's shared failure.
+  async function scoped(key, label, target, fn, msg, onfail) {
+    if (isBusy(key)) return false;
+    let failure = BUSY_TEXT;
+    const ok = await submit(async () => { failure = ''; try { return await fn(); } catch (e) { failure = e.message; throw e; } }, msg, target, {key, label});
+    if (!ok) onfail?.(failure);
+    return ok;
+  }
+  async function act(p, fn, msg, label) {
+    const id = p.manifest.id;
+    if (isBusy(pluginKey(id))) return false;
+    setErr(id, '');
+    return scoped(pluginKey(id), label, p.manifest.name, async () => { await fn(); await load(); if (openRc === id) await loadRc(id); await loadAll(); }, msg, m => setErr(id, m));
+  }
+  let installErr = $state('');
+  const install = () => { installErr = ''; const name = f.name.trim(); return scoped(INSTALL, `Installing plugin ${name}`, name, async () => { const r = await post('/plugins', pluginPayload(f)); showForm = false; f = blankPlugin(); await load(); return r; }, r => `Installed ${r.manifest.name} as a proposal. It is not trusted and not running.`, m => { installErr = m; }); };
+  const installPackage = () => {
+    installErr = ''; const source = location.trim();
+    return scoped(INSTALL, `Installing plugin from ${installKind === 'git_url' ? 'Git' : 'a local package'}`, source, async () => {
+      const r = await post('/plugins/install', {[installKind]: source}, 600000);
+      showForm = false; location = ''; await load(); return r;
+    }, r => `Installed ${r.manifest.name} as a proposal. Review its grants to enable it.`, m => { installErr = m; });
+  };
+  const disable = p => act(p, () => post(`/plugins/${enc(p.manifest.id)}/disable`, {}), `${p.manifest.name} disabled.`, `Disabling ${p.manifest.name}`);
+  const remove = p => act(p, () => del(`/plugins/${enc(p.manifest.id)}`), `Removed ${p.manifest.name} with its storage and receipts.`, `Removing ${p.manifest.name}`);
   function openGrant(p) { grant = {p, caps: [], trusted: false, process: false, err: ''}; }
   function grantError(g) {
     if (g.p.revision) {
@@ -55,22 +77,26 @@
     return grantProblem(g.caps, g.trusted);
   }
   async function doGrant() {
-    const g = grant; if (!g || grantError(g)) return; g.err = '';
+    const g = grant; if (!g || grantError(g) || isBusy(pluginKey(g.p.manifest.id))) return; g.err = '';
+    let failure = '';
     const ok = await act(g.p, async () => {
       const request = {trusted: true, capabilities: g.caps};
       if (g.p.revision) Object.assign(request, {revision: g.p.revision, allow_process: g.process});
       const r = await post(`/plugins/${enc(g.p.manifest.id)}/enable`, request, g.p.revision ? 300000 : undefined);
       if (!r?.enabled) throw new Error('The controller kept this plugin as a proposal: it was not enabled.');
-    }, `${g.p.manifest.name} enabled with ${g.caps.length} ${g.caps.length === 1 ? 'capability' : 'capabilities'}.`);
-    if (ok) grant = null; else if (grant) grant.err = ui.failure;
+    }, `${g.p.manifest.name} enabled with ${g.caps.length} ${g.caps.length === 1 ? 'capability' : 'capabilities'}.`, `Enabling ${g.p.manifest.name}`);
+    failure = rowErr[g.p.manifest.id] ?? '';
+    if (grant !== g) return;
+    if (ok) grant = null; else grant.err = failure;
   }
   const toggleCap = id => { grant.caps = grant.caps.includes(id) ? grant.caps.filter(x => x !== id) : [...grant.caps, id]; };
   const toggleReq = id => { f.caps = f.caps.includes(id) ? f.caps.filter(x => x !== id) : [...f.caps, id]; };
   function toggleRc(p) { const id = p.manifest.id; if (openRc === id) { openRc = ''; return; } openRc = id; loadRc(id); }
   async function emit() {
-    if (evParsed.error) return; evErr = ''; evRes = null;
-    const ok = await submit(async () => { const r = emitOutcome(await post('/plugins/emit', {event: ev, data: evParsed.value})); evRes = r; await loadAll(); return r; }, r => (r.known ? `Event ${ev} emitted: ${r.handled} handled.` : 'The controller answered with nothing readable.'), ev);
-    if (!ok) evErr = ui.failure;
+    if (evParsed.error || isBusy(EMIT)) return; evErr = ''; evRes = null;
+    const event = ev;
+    await scoped(EMIT, `Emitting event ${event}`, event, async () => { const r = emitOutcome(await post('/plugins/emit', {event, data: evParsed.value})); evRes = r; await loadAll(); return r; },
+      r => (r.known ? `Event ${event} emitted: ${r.handled} handled.` : 'The controller answered with nothing readable.'), m => { evErr = m; });
   }
 </script>
 
@@ -95,7 +121,7 @@
             <form class="form narrow" aria-label="Install a plugin" onsubmit={e => { e.preventDefault(); if (location.trim() && !adminNeed) installPackage(); }}>
               <p class="hint">The directory must contain <code>manifest.json</code>. A build can take several minutes. The plugin stays disabled until you approve its grants.</p>
               <label class="field"><span>{installKind === 'path' ? 'Package path on the controller' : 'Git URL'}</span><input bind:value={location} required autocomplete="off" spellcheck="false"></label>
-              <div class="cluster"><button class="btn primary" disabled={ui.busy || !!adminNeed || !location.trim()}>Install as a proposal</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
+              <div class="cluster"><button class="btn primary" disabled={installing || !!adminNeed || !location.trim()}>{installing ? 'Installing...' : 'Install as a proposal'}</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
             </form>
           {:else}
           <form class="form narrow" aria-label="Install a plugin" onsubmit={e => { e.preventDefault(); if (!problem) install(); }}>
@@ -110,10 +136,11 @@
               <div class="stack tight">{#each CAPABILITIES.filter(c => c.id !== 'ui:panels') as c (c.id)}<label class="check"><input type="checkbox" checked={f.caps.includes(c.id)} onchange={() => toggleReq(c.id)}> {c.label} <code class="faint xs">{c.id}</code></label>{/each}</div></fieldset>
             <label class="field"><span>Lua source (a global function setup(entropy))</span><textarea rows="10" bind:value={f.source} spellcheck="false" data-plugin-source></textarea></label>
             <label class="field"><span>Configuration (JSON object)</span><textarea rows="3" bind:value={f.config} spellcheck="false"></textarea></label>
-            <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !!adminNeed}>Install as a proposal</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
+            <div class="cluster"><button class="btn primary" disabled={installing || !!problem || !!adminNeed}>{installing ? 'Installing...' : 'Install as a proposal'}</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
             {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
           </form>
           {/if}
+          {#if installErr}<p class="note bad" role="alert" data-install-error>{installErr}</p>{/if}
         </section>
       {/if}
       {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-list-error>{missing ? 'This controller has no plugin endpoint (HTTP 404). ' : 'Plugins could not be read. '}{err}</p>
@@ -137,10 +164,10 @@
                 <dt>Installed</dt><dd><time datetime={p.installed_at} title={clock(p.installed_at)}>{relTime(p.installed_at, ui.now)}</time></dd>
               </dl>
               <div class="cluster row-acts">
-                {#if p.enabled && p.trusted}<button class="btn small" disabled={ui.busy || !!adminNeed} onclick={() => disable(p)} aria-label="Disable {p.manifest.name}">Disable</button>
-                {:else}<button class="btn small primary" disabled={ui.busy || !!adminNeed} onclick={() => openGrant(p)} aria-label="Review and enable {p.manifest.name}" data-enable>Review and enable</button>{/if}
+                {#if p.enabled && p.trusted}<button class="btn small" disabled={isBusy(pluginKey(p.manifest.id)) || !!adminNeed} onclick={() => disable(p)} aria-label="Disable {p.manifest.name}">Disable</button>
+                {:else}<button class="btn small primary" disabled={isBusy(pluginKey(p.manifest.id)) || !!adminNeed} onclick={() => openGrant(p)} aria-label="Review and enable {p.manifest.name}" data-enable>Review and enable</button>{/if}
                 <button class="btn small" aria-expanded={openRc === id} onclick={() => toggleRc(p)}>{openRc === id ? 'Hide receipts' : 'Receipts'}</button>
-                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(p)} />
+                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={isBusy(pluginKey(p.manifest.id)) || !!adminNeed} onconfirm={() => remove(p)} />
               </div>
               {#if !p.revision}<details class="disclosure"><summary>Lua source</summary><div class="dbody"><pre aria-label="Source of {p.manifest.name}" data-source>{redactText(p.source)}</pre><p class="hint xs">Shown as text. This page never runs it.</p></div></details>{/if}
               {#if p.panels?.length}
@@ -186,7 +213,7 @@
       <label class="field"><span>Event data (JSON object, optional)</span><textarea rows="3" bind:value={evData} spellcheck="false" data-emit-data></textarea></label>
       {#if evParsed.error}<p class="hint bad-t">{evParsed.error}</p>{/if}
       {#if risky.length}<p class="note warn" role="note" data-emit-risk>These enabled plugins can block actions or send data to a public address, and their handlers run: {#each risky as r, i (r.id)}<b>{r.name}</b> <span class="faint xs">({r.caps.map(capLabel).join(', ')})</span>{i < risky.length - 1 ? ', ' : '.'}{/each}</p>{/if}
-      <div>{#if risky.length}<ConfirmButton label="Emit event" confirmLabel="Confirm: run {risky.length} risky {risky.length === 1 ? 'plugin' : 'plugins'}" danger={false} disabled={ui.busy || !!evParsed.error || !ev || !!adminNeed} onconfirm={emit} />{:else}<button class="btn primary" disabled={ui.busy || !!evParsed.error || !ev || !!adminNeed} onclick={emit}>Emit event</button>{/if}<RoleNeed need={adminNeed} what="Emit event" /></div>
+      <div>{#if risky.length}<ConfirmButton label="Emit event" confirmLabel="Confirm: run {risky.length} risky {risky.length === 1 ? 'plugin' : 'plugins'}" danger={false} disabled={emitting || !!evParsed.error || !ev || !!adminNeed} onconfirm={emit} />{:else}<button class="btn primary" disabled={emitting || !!evParsed.error || !ev || !!adminNeed} onclick={emit}>Emit event</button>{/if}<RoleNeed need={adminNeed} what="Emit event" /></div>
       {#if evErr}<p class="note bad" role="alert" data-emit-error>{evErr}</p>{/if}
       {#if evRes?.known}
         <div class="note {evRes.blocked || evRes.errors.length ? 'warn' : 'ok'}" role="status" data-emit-result>
@@ -229,7 +256,7 @@
     <label class="check consent"><input type="checkbox" bind:checked={grant.trusted}> <span>{grant.p.revision ? 'I have reviewed this plugin and trust it with the selected capabilities.' : 'I have read the source of this plugin and trust it with the selected capabilities.'}</span></label>
     {#if gp}<p class="hint xs" data-grant-problem>{gp}</p>{/if}
     {#if grant.err}<p class="note bad" role="alert" data-grant-error>{grant.err}</p>{/if}
-    {#snippet foot()}<button class="btn primary" disabled={ui.busy || !!gp} onclick={doGrant} data-grant-confirm>Enable with {grant.caps.length} {grant.caps.length === 1 ? 'capability' : 'capabilities'}</button><button class="btn" onclick={() => (grant = null)}>Cancel</button>{/snippet}
+    {#snippet foot()}<button class="btn primary" disabled={isBusy(pluginKey(grant.p.manifest.id)) || !!gp} onclick={doGrant} data-grant-confirm>Enable with {grant.caps.length} {grant.caps.length === 1 ? 'capability' : 'capabilities'}</button><button class="btn" onclick={() => (grant = null)}>Cancel</button>{/snippet}
   </Dialog>
 {/if}
 

@@ -3,7 +3,8 @@
   import StatusMark from './StatusMark.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import EventGroups from './EventGroups.svelte';
-  import {ui, cards, selectCard, cardAction, releaseCard, cardContextOf, cardSpendingOf} from '../lib/store.svelte.js';
+  import {ui, cards, selectCard, cardAction, releaseCard, cardContextOf, cardSpendingOf, isBusy} from '../lib/store.svelte.js';
+  const cardBusy = $derived(isBusy(`card:${ui.selected}`) || !!ui.moving[ui.selected]);
   import StalledMark from './StalledMark.svelte';
   import {api, enc} from '../lib/api.js';
   import {checkState} from '../lib/checks.js';
@@ -122,9 +123,9 @@
         <div class="cluster">
           <StatusMark status={card.status} /><StalledMark id={card.id} />
           {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}
-          {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{quickLabel(a)}</button>{/each}
+          {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={cardBusy} onclick={() => cardAction(a)}>{quickLabel(a)}</button>{/each}
           {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={workflow}>Workflow actions</button>{/if}
-          {#if !bestOfActive && card.allowed_moves?.includes('canceled')}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
+          {#if !bestOfActive && card.allowed_moves?.includes('canceled')}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={cardBusy} onconfirm={() => cardAction('cancel')} />{/if}
         </div>
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
     </div>
@@ -132,7 +133,7 @@
     {#if card}
         {#if stall && bestOfActive}<p class="note warn" role="status" data-stalled-card><b>Best-of attempt stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. It will not retry automatically.</p>
         {:else if stall}<div class="note warn" role="status" data-stalled-card><p><b>Stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. Nothing works on this card, and it still takes a capacity slot. The controller does not release it by itself.</p>
-          <div class="cluster"><ConfirmButton small danger={false} label="Release to ready" confirmLabel="Confirm release" disabled={ui.busy} onconfirm={() => releaseCard(card.id, card.title)} /></div></div>
+          <div class="cluster"><ConfirmButton small danger={false} label="Release to ready" confirmLabel="Confirm release" disabled={cardBusy} onconfirm={() => releaseCard(card.id, card.title)} /></div></div>
         {:else if ui.stalled === null && presence.state === 'orphan'}<p class="note warn" role="status" data-orphan-card><b>No worker reports on this card.</b> The controller reserved {#if presence.attempt}attempt <code>{shortId(presence.attempt.id)}</code> {relTime(presence.attempt.reserved_at, ui.now)}{:else}an attempt{/if}, but no open run exists, so nothing works on it. It still takes a capacity slot. {ui.stalledAbsent ? 'This controller has no stalled-card endpoint, so it cannot release the card; pause or cancel it to free the slot.' : 'The stalled-card list could not be read.'}</p>
         {:else if presence.state === 'unknown'}<p class="hint xs" data-orphan-card="unknown">The run list is not loaded, so it is unknown whether a worker reports on this card.</p>{/if}
         <ForgeWaitBadge wait={card.waiting_on_forge} reason={card.forge_block_reason} explain />

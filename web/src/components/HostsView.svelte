@@ -3,7 +3,7 @@
   import {api, enc, post} from '../lib/api.js';
   import {hostInput, probeInput, toneOf} from '../lib/hosts.js';
   import {redactText} from '../lib/format.js';
-  import {goTo, need, refreshBoard, submit, ui} from '../lib/store.svelte.js';
+  import {goTo, need, refreshBoard, submit, isBusy, ui} from '../lib/store.svelte.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import HostRuns from './HostRuns.svelte';
@@ -61,7 +61,7 @@
     const project = ui.project;
     if (!project) return;
     const timer = setInterval(() => {
-      if (hosts && !ui.busy && !addingHost && !addingProbe && !document.hidden) load(project);
+      if (hosts && !addingHost && !addingProbe && !document.hidden) load(project);
     }, 5000);
     return () => clearInterval(timer);
   });
@@ -70,35 +70,45 @@
     hostId = id; recipe = ''; actionError = ''; addingProbe = false; probe = blankProbe();
   }
 
-  async function write(path, payload, message, onresult = () => {}) {
-    const project = ui.project;
+  // 1.06: scoped keys. A write on one host holds `host:<id>` and adding a host holds this project's add key, so a slow key scan,
+  // probe or dry run does not block the board, other hosts or the polls, and a second press on the same host starts nothing.
+  const hostKey = id => `host:${id}`, addKey = project => `hosts:add:${project}`;
+  const hostBusy = $derived(!!host && isBusy(hostKey(host.id)));
+  const adding = $derived(isBusy(addKey(ui.project)));
+  async function write(key, label, path, payload, message, onresult = () => {}) {
+    const project = ui.project, target = host?.name ?? 'Hosts', selected = hostId;
+    if (isBusy(key)) return;
     actionError = '';
+    let failure = 'This host already has an action in progress. Wait for it to finish.';
     const result = await submit(async () => {
-      const response = await post(path, payload, 480000);
+      failure = '';
+      let response;
+      try { response = await post(path, payload, 480000); } catch (e) { failure = e.message; throw e; }
       if (project === ui.project) {
-        await onresult(response);
+        if (hostId === selected) await onresult(response);
         await load(project);
       }
       return response;
-    }, message, host?.name ?? 'Hosts');
-    if (!result && project === ui.project) actionError = ui.failure;
+    }, message, target, {key, label});
+    if (!result && project === ui.project && hostId === selected) actionError = failure;
   }
 
   function saveHost() {
     if (!formState.payload) return;
-    write('/hosts', formState.payload, 'Host added. Confirm its host key before use.', response => {
+    const name = form.name.trim();
+    write(addKey(ui.project), `Adding host ${redactText(name)}`, '/hosts', formState.payload, 'Host added. Confirm its host key before use.', response => {
       choose(response.id); addingHost = false; form = blankHost();
     });
   }
   function saveProbe() {
     if (!host || !probeState.payload) return;
-    write(`/hosts/${enc(host.id)}/probes`, probeState.payload, 'Probe scheduled.', () => {
+    write(hostKey(host.id), `Scheduling probe on ${redactText(host.name)}`, `/hosts/${enc(host.id)}/probes`, probeState.payload, 'Probe scheduled.', () => {
       addingProbe = false; probe = blankProbe();
     });
   }
   function start() {
     if (!host || !runnable.some(r => r.value === recipe)) return;
-    write('/runbooks/dry-run', {project_id: ui.project, host_id: host.id, recipe}, response =>
+    write(hostKey(host.id), `Dry run of ${recipe} on ${redactText(host.name)}`, '/runbooks/dry-run', {project_id: ui.project, host_id: host.id, recipe}, response =>
       response.state === 'awaiting_approval' ? 'Dry run ready for review.' : 'Dry run did not finish successfully.', refreshBoard);
   }
   const stamp = value => value ? new Date(value).toLocaleString() : 'Not run';
@@ -109,8 +119,8 @@
   {#if !ui.project}<NoProject text="Choose a project to see its hosts." />
   {:else}
     <section class="panel"><header><h2>Project hosts</h2><div class="cluster">
-      <button class="btn small" disabled={ui.busy} onclick={() => load(ui.project)}>Refresh hosts</button>
-      <button class="btn small primary" disabled={ui.busy || !!role || absent} onclick={() => addingHost = !addingHost}>{addingHost ? 'Close form' : 'Add host'}</button>
+      <button class="btn small" onclick={() => load(ui.project)}>Refresh hosts</button>
+      <button class="btn small primary" disabled={adding || !!role || absent} onclick={() => addingHost = !addingHost}>{addingHost ? 'Close form' : 'Add host'}</button>
     </div></header><div class="body stack">
       {#if ui.auth.required}<RoleNeed need={role} what="managing hosts and runbooks" />{/if}
       {#if !ui.auth.required && !absent}
@@ -136,7 +146,7 @@
           <Combo label="Hypervisor host (optional)" options={hostChoices} bind:value={form.hypervisor} clearable empty="No hypervisor hosts in this project." />
           <Combo label="Allowed runbooks" options={bookChoices} bind:values={form.runbooks} multiple loading={catalog === null && !catalogError} error={catalogError} empty="No controller runbooks." />
           {#if formState.problem}<p class="hint bad-t" data-problem>{formState.problem}</p>{/if}
-          <div class="cluster"><button class="btn primary" disabled={ui.busy || !!role || !!formState.problem}>Save host</button></div>
+          <div class="cluster"><button class="btn primary" disabled={adding || !!role || !!formState.problem}>{adding ? 'Saving...' : 'Save host'}</button></div>
         </form>
       {/if}
       {#if actionError}<p class="note bad wrap-any" role="alert" data-row-error>{actionError}</p>{/if}
@@ -154,17 +164,17 @@
           </dl>
           {#if !host.key_fingerprint}
             <p class="note warn">Compare the scanned fingerprint with the host through a trusted channel. The controller will not use SSH until you confirm the match.</p>
-            <div class="cluster"><button class="btn small" disabled={ui.busy || !!role} onclick={() => write(`/hosts/${enc(host.id)}/scan-key`, {}, 'Host fingerprint scanned. Verify it before you confirm.')}>Scan host key</button></div>
+            <div class="cluster"><button class="btn small" disabled={hostBusy || !!role} onclick={() => write(hostKey(host.id), `Scanning host key of ${redactText(host.name)}`, `/hosts/${enc(host.id)}/scan-key`, {}, 'Host fingerprint scanned. Verify it before you confirm.')}>Scan host key</button></div>
             {#if host.candidate_fingerprint}
               <p class="wrap-any">Scanned fingerprint: <code>{host.candidate_fingerprint}</code></p>
-              <div class="cluster"><ConfirmButton small label="Trust host key" confirmLabel="Confirm host key" disabled={ui.busy || !!role}
-                onconfirm={() => write(`/hosts/${enc(host.id)}/confirm-key`, {fingerprint: host.candidate_fingerprint}, 'Host key pinned.')} /></div>
+              <div class="cluster"><ConfirmButton small label="Trust host key" confirmLabel="Confirm host key" disabled={hostBusy || !!role}
+                onconfirm={() => write(hostKey(host.id), `Pinning host key of ${redactText(host.name)}`, `/hosts/${enc(host.id)}/confirm-key`, {fingerprint: host.candidate_fingerprint}, 'Host key pinned.')} /></div>
             {/if}
           {/if}
         </div>
       </section>
 
-      <section class="panel"><header><h2>Health probes</h2><button class="btn small" disabled={ui.busy || !!role} onclick={() => addingProbe = !addingProbe}>{addingProbe ? 'Close form' : 'Schedule probe'}</button></header>
+      <section class="panel"><header><h2>Health probes</h2><button class="btn small" disabled={hostBusy || !!role} onclick={() => addingProbe = !addingProbe}>{addingProbe ? 'Close form' : 'Schedule probe'}</button></header>
         <div class="body stack">
           {#if addingProbe}
             <form class="stack" onsubmit={e => { e.preventDefault(); saveProbe(); }}>
@@ -180,7 +190,7 @@
                 {:else if probe.type === 'container'}<label class="field"><span>Container name</span><input bind:value={probe.container} /></label>{/if}
               </div>
               {#if probeState.problem}<p class="hint bad-t" data-problem>{probeState.problem}</p>{/if}
-              <div class="cluster"><button class="btn primary" disabled={ui.busy || !!role || !!probeState.problem}>Save probe schedule</button></div>
+              <div class="cluster"><button class="btn primary" disabled={hostBusy || !!role || !!probeState.problem}>Save probe schedule</button></div>
             </form>
           {/if}
           {#if !host.probes.length}<p class="hint">No scheduled health probes.</p>{:else}
@@ -191,7 +201,7 @@
                   <div class="between"><b class="wrap-any">{redactText(item.name)}</b><span class="badge" data-tone={toneOf(state)}>{state.replaceAll('_', ' ')}</span></div>
                   <p class="hint">{stamp(item.last?.at)}</p>
                   {#if item.last?.detail}<p class="wrap-any" class:bad-t={item.last.ok === false}>{redactText(item.last.detail)}</p>{/if}
-                  <button class="btn small" disabled={ui.busy || !!role} onclick={() => write(`/hosts/${enc(host.id)}/probes/${enc(item.id)}/run`, {}, r => r.ok ? 'Health probe passed.' : r.detail)}>Run probe now</button>
+                  <button class="btn small" disabled={hostBusy || !!role} onclick={() => write(hostKey(host.id), `Running probe ${redactText(item.name)}`, `/hosts/${enc(host.id)}/probes/${enc(item.id)}/run`, {}, r => r.ok ? 'Health probe passed.' : r.detail)}>Run probe now</button>
                 </li>
               {/each}
             </ul>
@@ -201,10 +211,10 @@
 
       <section class="panel"><header><h2>New dry run</h2></header><div class="body stack tight">
         {#if !host.key_fingerprint}<p class="note warn">Confirm the host key before you start a dry run.</p>{/if}
-        <Combo label="Runbook" options={runnable} bind:value={recipe} disabled={!!role || ui.busy || !host.key_fingerprint}
+        <Combo label="Runbook" options={runnable} bind:value={recipe} disabled={!!role || hostBusy || !host.key_fingerprint}
           loading={catalog === null && !catalogError} error={catalogError} empty="No runbooks are allowed for this host." />
         <div class="cluster">
-          <button class="btn primary" disabled={ui.busy || !!role || !host.key_fingerprint || !runnable.some(r => r.value === recipe)} onclick={start}>Start dry run</button>
+          <button class="btn primary" disabled={hostBusy || !!role || !host.key_fingerprint || !runnable.some(r => r.value === recipe)} onclick={start}>Start dry run</button>
           <button class="btn" onclick={() => goTo('recipes')}>Open Recipes</button>
         </div>
       </div></section>
