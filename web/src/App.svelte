@@ -4,29 +4,10 @@
   import PanelSkeleton from './components/PanelSkeleton.svelte';
   import Header from './components/Header.svelte';
   import JobStrip from './components/JobStrip.svelte';
+  // 3.08: pages and the inspector load on demand; see lib/lazyView.js.
+  import LazyView from './components/LazyView.svelte';
+  import {VIEW_LOADERS, loadInspector} from './lib/lazyView.js';
   import HealthFooter from './components/HealthFooter.svelte';
-  import BoardView from './components/BoardView.svelte';
-  import ChatView from './components/ChatView.svelte';
-  import QueueView from './components/QueueView.svelte';
-  import ActivityView from './components/ActivityView.svelte';
-  import ProjectsView from './components/ProjectsView.svelte';
-  import RecipesView from './components/RecipesView.svelte';
-  import HostsView from './components/HostsView.svelte';
-  import FilesView from './components/FilesView.svelte';
-  import KnowledgeView from './components/KnowledgeView.svelte';
-  import PlansView from './components/PlansView.svelte';
-  import MemoryView from './components/MemoryView.svelte';
-  import ForgeView from './components/ForgeView.svelte';
-  import GitView from './components/GitView.svelte';
-  import SkillsView from './components/SkillsView.svelte';
-  import McpView from './components/McpView.svelte';
-  import PluginsView from './components/PluginsView.svelte';
-  import SessionsView from './components/SessionsView.svelte';
-  import SettingsView from './components/SettingsView.svelte';
-  import StatsView from './components/StatsView.svelte';
-  import WorkstationsView from './components/WorkstationsView.svelte';
-  import ConversationsView from './components/ConversationsView.svelte';
-  import Inspector from './components/Inspector.svelte';
   import Palette from './components/Palette.svelte';
   import Lightbox from './components/Lightbox.svelte';
   import FiremanEgg from './components/FiremanEgg.svelte';
@@ -159,28 +140,12 @@
         <div class="note info between"><span><b>Panel update available:</b> {update.release.version}{update.release.prerelease ? ' (pre-release)' : ''}</span>
           <button class="btn small" onclick={showUpdates}>View update</button></div>
       {/if}
-      {#if ui.view === 'board'}<BoardView />
-      {:else if ui.view === 'chat'}
-        {#key JSON.stringify([ui.project, chatScope(ui.auth, ui.project)])}<ChatView />{/key}
-      {:else if ui.view === 'queue'}<QueueView />
-      {:else if ui.view === 'activity'}<ActivityView />
-      {:else if ui.view === 'projects'}<ProjectsView />
-      {:else if ui.view === 'recipes'}<RecipesView />
-      {:else if ui.view === 'hosts'}<HostsView />
-      {:else if ui.view === 'files'}<FilesView />
-      {:else if ui.view === 'git'}<GitView />
-      {:else if ui.view === 'gitlab'}<ForgeView />
-      {:else if ui.view === 'knowledge'}<KnowledgeView />
-      {:else if ui.view === 'plans'}<PlansView />
-      {:else if ui.view === 'memory'}<MemoryView />
-      {:else if ui.view === 'skills'}<SkillsView />
-      {:else if ui.view === 'mcp'}<McpView />
-      {:else if ui.view === 'plugins'}<PluginsView />
-      {:else if ui.view === 'sessions'}<SessionsView />
-      {:else if ui.view === 'conversations'}<ConversationsView page />
-      {:else if ui.view === 'workstations'}<WorkstationsView />
-      {:else if ui.view === 'stats'}<StatsView />
-      {:else}<SettingsView />{/if}
+      {#if ui.view === 'chat'}
+        {#key JSON.stringify([ui.project, chatScope(ui.auth, ui.project)])}<LazyView load={VIEW_LOADERS.chat} label={viewName} />{/key}
+      {:else if ui.view === 'conversations'}<LazyView load={VIEW_LOADERS.conversations} label={viewName} page />
+      {:else}
+        {#key ui.view}<LazyView load={VIEW_LOADERS[ui.view] ?? VIEW_LOADERS.settings} label={viewName} />{/key}
+      {/if}
     </div>
   </main>
   {#if drawerOpen}
@@ -193,7 +158,7 @@
           tabindex="0" onkeydown={sizeKey} onpointerdown={e => e.currentTarget.setPointerCapture(e.pointerId)}
           onpointermove={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) resizeInspector(Math.round(drawerEl.getBoundingClientRect().right - e.clientX)); }}></div>
       {/if}
-      <Inspector />
+      <LazyView load={loadInspector} label="Card inspector" />
     </aside>
   {/if}
 </div>

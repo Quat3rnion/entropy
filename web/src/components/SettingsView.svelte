@@ -66,6 +66,14 @@
   ]).filter(([, , , items]) => items.length));
   function findSetting() { search.focus(); search.select(); search.scrollIntoView({block: 'nearest'}); }
   function clearSearch() { query = ''; findSetting(); }
+  $effect(() => {
+    const request = ui.ccFocus;
+    if (!request) return;
+    ui.ccFocus = null;
+    if (request.section === ui.cc && document.activeElement === document.body) {
+      focusSection(request.section, request.heading);
+    }
+  });
   async function chooseSection(id) {
     ui.cc = id;
     await tick();

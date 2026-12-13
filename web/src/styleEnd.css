@@ -1,0 +1,2 @@
+/* 3.08: marks where src/style.css ends in the built stylesheet (see vite.config.js). It matches no element. */
+[data-entropy-css-mark="style-end"] { --entropy-css-mark: 2; }

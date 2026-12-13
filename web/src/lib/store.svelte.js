@@ -38,7 +38,7 @@ export const ui = $state({
   get tab() { return navigation.tab; },
   set tab(value) { if (value !== navigation.tab && leaveDrafts('card')) navigation.tab = value; },
   customThemes: themes.loadCustom(storage), systemDark: systemQuery ? systemQuery.matches : true,
-  rail: false, projectSwitcher: false, palette: false, cc: 'health',
+  rail: false, projectSwitcher: false, palette: false, cc: 'health', ccFocus: null,
   selected: urlProject && urlCard ? urlCard : '',
   board: null, settings: null, boardErrors: [], meta: {}, metaState: {state: 'idle', project: '', error: ''}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '',

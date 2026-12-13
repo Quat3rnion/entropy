@@ -4,18 +4,16 @@
   import {ui, dispatchTick, openProject, selectCard, cards, projectRows, activeTheme, useMode, useTheme} from '../lib/store.svelte.js';
   import {allThemes} from '../lib/themes.js';
   import {paletteLabel, otherChatDensity} from '../lib/chatline.js';
-  import {CC_SECTIONS, CC_SUBSECTIONS, sectionTopics, focusSection} from '../lib/settingsSections.js';
+  import {CC_SECTIONS, CC_SUBSECTIONS, sectionTopics} from '../lib/settingsSections.js';
   let q = $state(''), idx = $state(0), input = $state(), opener;
   // 2.13: other names people type for a destination. Every word of the query must be in the label or in these words.
   const ALIASES = {settings: 'settings preferences options configuration'};
-  // Open a Control Center section, or one panel in it, and move keyboard focus there. The view mounts on the next frames.
+  // Settings consumes this request after mounting, even on a slow first load.
   function openSection(section, heading) {
     ui.view = 'settings'; ui.cc = section; ui.rail = false;
-    let tries = 12;
-    const ready = () => document.getElementById('cc-panel') && (!heading || document.getElementById(heading));
-    const go = () => tick().then(() => { if (ready() || !--tries) focusSection(section, heading); else requestAnimationFrame(go); });
-    go();
+    if (ui.view === 'settings') ui.ccFocus = {section, heading};
   }
+  $effect(() => { if (ui.view !== 'settings' || ui.palette) ui.ccFocus = null; });
   const commands = $derived([
     ...NAV.map(([id, l]) => ({label: `Go to ${l}`, words: ALIASES[id], run: () => (ui.view = id)})),
     ...CC_SECTIONS.map(s => ({key: `cc:${s.id}`, label: `Control Center: ${s.label}`, words: `${ALIASES.settings} ${s.group} ${sectionTopics(s.id)}`, run: () => openSection(s.id)})),

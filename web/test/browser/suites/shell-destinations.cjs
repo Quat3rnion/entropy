@@ -52,6 +52,11 @@ module.exports = suite('shell-destinations', [
     await t.page.keyboard.press('Escape'); await t.page.locator('.palette').waitFor({state: 'detached'});
     assert.ok(await commands.evaluate(e => e === document.activeElement), `Escape returned focus to ${await active(t)}`);
     // Open Providers: the section is current and has keyboard focus.
+    // The first visit may take longer than a dozen frames on a cold connection.
+    await t.page.route('**/assets/SettingsView-*.js', async route => {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      await route.continue();
+    });
     await t.page.keyboard.press('Enter'); await t.page.locator('.palette').waitFor();
     await t.page.keyboard.type('settings prov');
     await choose(t, 'Control Center: Providers');
