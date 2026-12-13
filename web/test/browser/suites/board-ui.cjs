@@ -31,7 +31,7 @@ module.exports = suite('board-ui', [
   {name: '2.06: explicit Archived status includes archived cards in the total', needs: ['cards'], fn: async t => {
     const base = t.data.cards[0];
     const cards = ['todo', 'archived', 'archived'].map((status, i) => ({...base, id: `card-count-${i}`, title: `Item ${i}`, status, dependencies: []}));
-    await fake(t.page).route('GET /api/board', r => json(r, {cards, decisions: []}));
+    await fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}));
     await t.open();
     await t.page.locator('#filter-toggle').click();
     const total = t.page.locator('[data-filter-total]');
