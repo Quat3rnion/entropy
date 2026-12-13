@@ -72,5 +72,5 @@ fn distinct_files_can_be_claimed_concurrently() {
     let thread_b = thread::spawn(move || b.run(&ws_b));
     assert!(thread_a.join().unwrap().is_ok());
     assert!(thread_b.join().unwrap().is_ok());
-    assert_eq!(ws.claims().len(), 2);
+    assert_eq!(ws.claims().unwrap().len(), 2);
 }

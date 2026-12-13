@@ -785,7 +785,8 @@ impl<'a> ManagedProcess<'a> {
     }
 }
 
-/// Claims held for a workspace, exposed for operator inspection.
-pub fn claimed_paths(ws: &Workspace) -> Vec<FileClaim> {
+/// Claims held for a workspace, exposed for operator inspection. 6.07: a
+/// failed storage read is reported, never as an empty list.
+pub fn claimed_paths(ws: &Workspace) -> Result<Vec<FileClaim>, ClaimError> {
     ws.claims()
 }

@@ -28,7 +28,7 @@ fn eight_workers_claiming_one_file_produce_exactly_one_owner() {
     assert!(results
         .iter()
         .any(|r| matches!(r, Err(ClaimError::Conflict { .. }))));
-    assert_eq!(ws.claims().len(), 1);
+    assert_eq!(ws.claims().unwrap().len(), 1);
 }
 
 #[test]
@@ -41,7 +41,7 @@ fn distinct_files_can_be_claimed_at_the_same_time() {
     let tb = thread::spawn(move || b.claim("parser.rs", "B"));
     assert!(ta.join().unwrap().is_ok());
     assert!(tb.join().unwrap().is_ok());
-    assert_eq!(ws.claims().len(), 2);
+    assert_eq!(ws.claims().unwrap().len(), 2);
 }
 
 #[test]

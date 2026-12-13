@@ -11,8 +11,11 @@ impl Api {
         match operation {
             GetLsp => {
                 let rows = crate::lsp::installed_status(&self.controller.lsp);
-                let overrides = self.controller.lsp.overrides().unwrap_or_default();
-                ok(json!({"servers": rows, "overrides": overrides}))
+                // 6.07: a faulted override read is unknown state, never "no overrides".
+                match self.controller.lsp.overrides() {
+                    Ok(overrides) => ok(json!({"servers": rows, "overrides": overrides})),
+                    Err(err) => (500, json!({"error": err}).to_string()),
+                }
             }
             PutLspLanguage => {
                 let language = &parts[2];

@@ -234,7 +234,8 @@ pub fn reconstruct(
             reason: format!("no deltas recorded for card {card_id}"),
         });
     }
-    let claimed: Vec<String> = ws.claims().into_iter().map(|c| c.path).collect();
+    // 6.07: a failed claim read must not pass for "nothing is claimed".
+    let claimed: Vec<String> = ws.claims()?.into_iter().map(|c| c.path).collect();
     for entry in std::fs::read_dir(&ws.root).map_err(|e| ClaimError::Io(e.to_string()))? {
         let entry = entry.map_err(|e| ClaimError::Io(e.to_string()))?;
         let name = entry.file_name().to_string_lossy().to_string();

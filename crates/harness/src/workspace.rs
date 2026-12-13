@@ -204,10 +204,12 @@ impl Workspace {
             .get(path)?
             .ok_or_else(|| ClaimError::NotFound(path.to_string()))?;
         if current.owner != owner {
-            return Err(ClaimError::StaleGeneration {
+            // 6.07: an owner mismatch is a conflict, not a stale generation.
+            // Reporting one generation as both expected and actual hides the
+            // real holder.
+            return Err(ClaimError::Conflict {
                 path: path.to_string(),
-                expected: current.generation,
-                actual: current.generation,
+                owner: current.owner,
             });
         }
         let base_revision = file_revision(&self.root, path)?;
@@ -230,7 +232,9 @@ impl Workspace {
         self.store.get(path)
     }
 
-    pub fn claims(&self) -> Vec<FileClaim> {
-        self.store.list().unwrap_or_default()
+    /// Current claims, or the storage error. 6.07: a failed read is unknown
+    /// state, never an empty list.
+    pub fn claims(&self) -> Result<Vec<FileClaim>, ClaimError> {
+        self.store.list()
     }
 }

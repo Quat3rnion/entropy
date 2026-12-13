@@ -11,7 +11,8 @@ impl Api {
         match operation {
             GetQueue => match self.controller.queue.depths() {
                 Ok(rows) => {
-                    let items: Vec<Value> = rows
+                    // 6.07: a faulted item read is unknown state, never "zero queued items".
+                    let built = rows
                         .into_iter()
                         .map(|(provider_id, depth)| {
                             // Items in drain order, so the operator can
@@ -19,15 +20,17 @@ impl Api {
                             let items: Vec<Value> = self
                                 .controller
                                 .queue
-                                .items(&provider_id)
-                                .unwrap_or_default()
+                                .items(&provider_id)?
                                 .iter()
                                 .map(crate::provider_queue::item_view)
                                 .collect();
-                            json!({"provider_id": provider_id, "depth": depth, "items": items})
+                            Ok(json!({"provider_id": provider_id, "depth": depth, "items": items}))
                         })
-                        .collect();
-                    ok(json!(items))
+                        .collect::<Result<Vec<Value>, String>>();
+                    match built {
+                        Ok(items) => ok(json!(items)),
+                        Err(err) => (500, json!({"error": err}).to_string()),
+                    }
                 }
                 Err(err) => bad(&err.to_string()),
             },
