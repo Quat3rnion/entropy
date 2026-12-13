@@ -127,7 +127,7 @@ pub struct Controller {
     // A served controller can outlive a request without opening new stores.
     // Standalone callers execute dispatch on the calling thread.
     pub(crate) dispatch_owner: std::sync::OnceLock<std::sync::Weak<Self>>,
-    sandbox_warmup: std::sync::OnceLock<bool>,
+    sandbox_warmup: std::sync::OnceLock<crate::sandbox::Runtime>,
     pub board: Arc<Board>,
     pub dispatcher: Dispatcher,
     pub journal: Journal,
@@ -555,12 +555,12 @@ impl Controller {
             return;
         }
         self.sandbox_warmup.get_or_init(|| {
-            let available = crate::sandbox::runtime_for(self.platform).available;
+            let runtime = crate::sandbox::runtime_for(self.platform);
             #[cfg(target_os = "linux")]
-            if available {
+            if runtime.available {
                 let _ = crate::sandbox::Sandbox::default().overlay_available(&self.dir);
             }
-            available
+            runtime
         });
     }
 
@@ -570,8 +570,8 @@ impl Controller {
         }
         match self.sandbox_warmup.get() {
             None => "preparing",
-            Some(true) => "ready",
-            Some(false) => "failed",
+            Some(runtime) if runtime.available => "ready",
+            Some(_) => "failed",
         }
     }
 
@@ -1765,7 +1765,18 @@ impl Controller {
             .iter()
             .take(4)
             .all(|item| item["done"].as_bool() == Some(true));
-        serde_json::json!({"ready": ready, "steps": steps})
+        // The worker sandbox is not a setup step: this controller can be
+        // ready for chat while cards cannot run here. Report the same warmup
+        // state the health endpoint reports, plus the probe reason when the
+        // sandbox is unavailable.
+        let status = self.sandbox_warmup_status();
+        let mut sandbox = serde_json::json!({"status": status});
+        if status == "failed" {
+            if let Some(reason) = self.sandbox_warmup.get().and_then(|r| r.reason.as_ref()) {
+                sandbox["reason"] = serde_json::json!(reason);
+            }
+        }
+        serde_json::json!({"ready": ready, "steps": steps, "sandbox": sandbox})
     }
 
     /// Real data for informational slash commands, replacing placeholders.

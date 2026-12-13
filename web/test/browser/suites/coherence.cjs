@@ -150,6 +150,34 @@ module.exports = suite('coherence', [
     fakeReady(t, STEPS({project: true})); await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); H.fakeAgents?.(t); H.fakeChat(t, {respond: {hello: {text: '', commands: [], skills: [], tool_calls: [], actions: [{type: 'none'}], error: 'No usable model is configured for chat.'}}}); await H.chatOpen(t); const inl = t.page.locator('[data-readiness=inline]'); await inl.waitFor(); assert.match(await inl.locator('[data-ready-why]').innerText(), /Chat answers with a model/); await t.shot(`co-onboarding-chat-${t.vpName}.png`); await noOverflow(t);
     await H.composer(t).fill('hello'); await t.page.keyboard.press('Enter'); await t.page.locator('[data-model-help]').waitFor(); await t.page.locator('[data-model-help]').getByRole('button', {name: 'Add a model provider'}).click(); await t.page.waitForTimeout(300); assert.match(t.page.url(), /view=settings/);
   }},
+  {name: 'onboarding: worker readiness distinguishes failed, preparing, phone-local and older controllers from chat setup', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const st = fakeReady(t, {...STEPS({provider: true, agent: true, project: true}), ready: true, sandbox: {status: 'failed', reason: 'bwrap cannot start: Permission denied'}});
+    await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); await t.open(); if (t.vpName === 'mobile') await t.page.getByRole('navigation', {name: 'Quick navigation'}).getByRole('button', {name: 'More', exact: true}).click();
+    const w = t.page.locator('[data-readiness=card] [role=status]'); await w.waitFor();
+    assert.match(await w.innerText(), /Worker sandbox unavailable/);
+    assert.match(await w.innerText(), /Ask the controller administrator/);
+    assert.match(await w.innerText(), /Chat is configured/);
+    assert.match(await w.innerText(), /Permission denied/);
+    assert.equal(await t.page.getByRole('region', {name: 'Worker readiness'}).count(), 1);
+    assert.equal(await t.page.locator('[data-ready-count]').count(), 0, 'a ready controller shows no checklist beside the worker row');
+    await w.scrollIntoViewIfNeeded();
+    await t.page.waitForFunction(() => {
+      const row = document.querySelector('[data-ready-worker="failed"]');
+      if (!row) return false;
+      const r = row.getBoundingClientRect();
+      return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight &&
+        row.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }, null, {timeout: 3000});
+    await t.shot(`co-worker-${t.vpName}.png`); await noOverflow(t);
+    st.body = {...STEPS({provider: true, agent: true, project: true}), ready: true, sandbox: {status: 'not_required'}};
+    await t.page.locator('[data-ready-worker="not_required"]').waitFor({timeout: 15000});
+    assert.match(await w.innerText(), /not required/i);
+    st.body = {...STEPS({provider: true, agent: true, project: true}), ready: true};
+    await w.waitFor({state: 'detached', timeout: 15000});
+    st.body = {...st.body, sandbox: {status: 'preparing'}};
+    await t.page.locator('[data-ready-worker="preparing"]').waitFor({timeout: 15000});
+    assert.match(await w.innerText(), /Checking the worker sandbox/);
+  }},
 
   // ================= permissions =================
   {name: 'permissions: editing a matcher does not save the policy until Save policy is pressed', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {

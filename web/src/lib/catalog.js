@@ -266,10 +266,16 @@ Object.assign(VIEW_TARGETS, {
   'settings:access': {view: 'settings', cc: 'auth', label: 'Control Center, Access'},
   hosts: {view: 'hosts', label: 'Hosts'}, recipes: {view: 'recipes', label: 'Recipes'}, board: {view: 'board', label: 'Board'},
 });
+// Worker sandbox state, kept apart from the setup steps. An older controller
+// without the field stays unknown: no state is invented.
+const SANDBOX_STATES = new Set(['preparing', 'ready', 'failed', 'not_required']);
+const sandboxView = s => (s && typeof s === 'object' && SANDBOX_STATES.has(s.status)
+  ? {status: s.status, reason: typeof s.reason === 'string' ? s.reason : ''}
+  : null);
 export function readinessView(r) {
-  if (!r || typeof r !== 'object' || !Array.isArray(r.steps)) return {known: false, steps: [], ready: false, open: 0, done: 0};
+  if (!r || typeof r !== 'object' || !Array.isArray(r.steps)) return {known: false, steps: [], ready: false, open: 0, done: 0, sandbox: null};
   const steps = r.steps.map(s => ({id: String(s.id), title: String(s.title), done: !!s.done, detail: String(s.detail ?? ''), view: String(s.view ?? ''), optional: /optional/i.test(String(s.title))}));
-  return {known: true, ready: !!r.ready, steps, done: steps.filter(s => s.done).length, open: steps.filter(s => !s.done && !s.optional).length, next: steps.find(s => !s.done && !s.optional) ?? steps.find(s => !s.done) ?? null};
+  return {known: true, ready: !!r.ready, steps, done: steps.filter(s => s.done).length, open: steps.filter(s => !s.done && !s.optional).length, next: steps.find(s => !s.done && !s.optional) ?? steps.find(s => !s.done) ?? null, sandbox: sandboxView(r.sandbox)};
 }
 export const modelStep = v => (v?.steps ?? []).find(s => s.id === 'provider' || s.id === 'models') ?? null;
 
