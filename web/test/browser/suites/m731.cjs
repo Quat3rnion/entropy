@@ -307,6 +307,10 @@ module.exports = suite('m731', [
     await ev(t, 'tool_call', {id: 'b2', name: 'browser', arguments: {action: 'read'}}); await ev(t, 'tool_result', {id: 'b2', name: 'browser', output: JSON.stringify({title: 'Example Domain', text: 'This domain is for use in examples.', offset: 0, next_offset: 6000})});
     await ev(t, 'done', DONE('Looked.')); await done(t);
     const rows = asst(t).locator('[data-tool-call=browser]'); assert.equal(await rows.count(), 2);
+    const group = asst(t).getByRole('button', {name: '2 tool calls completed'});
+    assert.equal(await group.getAttribute('aria-expanded'), 'false');
+    await group.press('Enter');
+    await rows.first().waitFor();
     assert.match(await rows.first().locator('[data-tool-summary]').innerText(), /Take a screenshot of the page/); assert.equal(fetched, 0, 'the image loads before the row opens');
     await rows.first().locator('summary').focus(); await t.page.keyboard.press('Enter');
     const img = rows.first().locator('img[data-screenshot]'); await img.waitFor(); assert.equal(await img.getAttribute('alt'), 'Example Domain'); assert.equal(await img.getAttribute('loading'), 'lazy');

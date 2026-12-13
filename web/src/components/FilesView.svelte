@@ -1,10 +1,16 @@
+<script module>
+  // Navigation memory only: no listing, file contents or permission result survives leaving Files.
+  const lastSelection = new Map();
+</script>
+
 <script>
   import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
   // Tree browser for the open project's enrolled directory. Entries come from GET /api/fs/project, previews from GET /api/fs/read.
   // Every path is chosen from the tree; nothing is typed.
-  import {tick} from 'svelte';
-  import {ui, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {tick, onDestroy, untrack} from 'svelte';
+  import {pathTypeahead} from '../lib/pathTypeahead.js';
+  import {ui, projectRows, projectLabel, refreshProjects} from '../lib/store.svelte.js';
   import {listDetail} from '../lib/listDetail.js';
   import {api, enc} from '../lib/api.js';
   import {encPath, unsafePath, treeRows, crumbsOf, parentPath, humanSize, looksBinary, maskedCount, redactText, relTime} from '../lib/format.js';
@@ -17,6 +23,33 @@
   const entryOf = path => { for (const d of Object.values(dirs)) { const e = (d.entries ?? []).find(x => x.path === path); if (e) return e; } return null; };
   const selEntry = $derived(selected ? entryOf(selected) : null);
   const q = rel => `/fs/project?project=${enc(ui.project)}&path=${encPath(rel)}`;
+  const matchName = pathTypeahead();
+  let notice = $state('');
+  function select(path) {
+    rtoken++; notice = ''; selected = path; focus = path;
+    if (path) lastSelection.set(project, {checkout, path}); else lastSelection.delete(project);
+  }
+  async function restore(path) {
+    const generation = rtoken, cache = dirs;
+    // The shell may still show its previous poll after a relocation while Files was closed.
+    await Promise.all([refreshProjects(), load('')]);
+    if (generation !== rtoken || cache !== dirs || ui.projectsError || directory !== checkout) return;
+    let parent = '';
+    for (const crumb of crumbsOf(path)) {
+      if (parent) await load(parent);
+      if (generation !== rtoken || cache !== dirs) return;
+      const entry = dirs[parent]?.entries?.find(e => e.path === crumb.path);
+      if (!entry) return;
+      if (entry.path === path) {
+        select(path);
+        if (entry.kind === 'directory') await toggle(entry, true); else await read(path);
+        return;
+      }
+      if (entry.kind !== 'directory') return;
+      expanded[entry.path] = true; parent = entry.path;
+    }
+  }
+  onDestroy(() => { rtoken++; nav.reset(); });
 
   async function load(rel) {
     // A refresh or checkout change replaces the cache. Late responses belong to the old one.
@@ -28,7 +61,10 @@
     const id = ui.project, dir = directory;
     if (id !== project || dir !== checkout) {
       project = id; checkout = dir; rtoken++;
-      dirs = {}; expanded = {}; selected = ''; focus = ''; preview = null; revealed = ''; nav.reset();
+      dirs = {}; expanded = {}; selected = ''; focus = ''; preview = null; revealed = ''; notice = ''; nav.reset();
+      const saved = lastSelection.get(id);
+      if (dir && saved?.checkout === dir) { untrack(() => restore(saved.path)); return; }
+      if (row && saved) lastSelection.delete(id);
     }
     if (id && dir && !dirs['']) load('');
   });
@@ -46,7 +82,7 @@
   const nav = listDetail();
   let treePanel = $state(), previewPanel = $state(), revealed = $state('');
   async function choose(entry, opener = null) {
-    selected = entry.path; focus = entry.path;
+    select(entry.path);
     if (entry.kind === 'directory') { preview = null; revealed = ''; nav.reset(); await toggle(entry); return; }
     const path = entry.path, loading = read(path);
     const ok = await nav.reveal({list: treePanel, detail: previewPanel, opener: opener ?? document.querySelector(`[data-path="${CSS.escape(path)}"]`),
@@ -58,7 +94,7 @@
   async function pickDir(path) {
     // Breadcrumb: make sure the directory and its parents are open, then select it.
     let acc = ''; for (const c of crumbsOf(path)) { acc = c.path; if (!dirs[acc]) { const e = entryOf(acc); if (e) await toggle(e, true); } else expanded[acc] = true; }
-    selected = path; focus = path; preview = null; await tick2();
+    select(path); preview = null; await tick2();
     document.querySelector(`[data-path="${CSS.escape(path)}"]`)?.focus();
   }
   const tick2 = () => new Promise(r => queueMicrotask(r));
@@ -71,6 +107,12 @@
     else if (e.key === 'ArrowRight') { e.preventDefault(); if (cur.entry.kind === 'directory') { if (!cur.open) toggle(cur.entry, true); else go(i + 1); } }
     else if (e.key === 'ArrowLeft') { e.preventDefault(); if (cur.entry.kind === 'directory' && cur.open) toggle(cur.entry, false); else { const p = parentPath(cur.entry.path); const k = items.findIndex(r => r.entry.path === p); if (k >= 0) go(k); } }
     else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(cur.entry); }
+    else { const n = matchName(e, items.map(r => r.entry.name), i); if (n >= 0) { e.preventDefault(); go(n); } }
+  }
+  async function copyPath() {
+    const path = selected;
+    try { await navigator.clipboard.writeText(path); if (path === selected) notice = 'Path copied.'; }
+    catch { if (path === selected) notice = 'Copy failed. Select and copy the path instead.'; }
   }
   const lines = text => String(text ?? '').split('\n');
   const SPECIAL = 'This name has a space or a special character. A controller that does not decode the path cannot open it. Update the controller, or open the file on the controller host.';
@@ -88,9 +130,9 @@
     <section class="panel" aria-labelledby="ft-h" bind:this={treePanel}>
       <header><h2 id="ft-h">Files</h2><button class="btn small" onclick={() => { dirs = {}; load(''); for (const p of open) load(p); }} disabled={dirs['']?.loading}>Refresh</button></header>
       <div class="body">
-        <p class="small muted" title={directory}>Project directory <code class="mono">{directory}</code></p>
+        <p class="small muted path-text" title={directory}>Project directory <code class="mono">{directory}</code></p>
         <nav aria-label="Path" class="pk-crumbs files-crumbs"><ol class="plain cluster">
-          <li><button class="link" onclick={() => { selected = ''; preview = null; }}>{projectLabel(ui.project)}</button></li>
+          <li><button class="link" onclick={() => { select(''); preview = null; }}>{projectLabel(ui.project)}</button></li>
           {#each crumbsOf(selected) as c (c.path)}<li class="cluster"><span class="faint" aria-hidden="true">/</span><button class="link" onclick={() => pickDir(c.path === selected && selEntry?.kind !== 'directory' ? parentPath(c.path) : c.path)} aria-current={c.path === selected ? 'location' : undefined}>{c.name}</button></li>{/each}
         </ol></nav>
         {#if dirs[''] === undefined || (dirs[''].loading && !(dirs[''].entries ?? []).length)}<p class="hint">Loading files...</p>
@@ -121,9 +163,10 @@
     </section>
 
     <section class="panel" aria-labelledby="pv-h" bind:this={previewPanel}>
-      <header><h2 id="pv-h">{selEntry && selEntry.kind !== 'directory' ? 'Preview' : selEntry ? 'Directory' : 'Preview'}</h2>{#if selected}<code class="mono truncate" title={selected}>{selected}</code>{/if}
+      <header class="preview-head"><h2 id="pv-h">{selEntry && selEntry.kind !== 'directory' ? 'Preview' : selEntry ? 'Directory' : 'Preview'}</h2>{#if selected}<code class="mono path-text">{selected}</code><button class="btn small" onclick={copyPath} aria-label={selEntry?.kind === 'directory' ? 'Copy directory path' : 'Copy file path'}>Copy path</button>{/if}
         {#if revealed && revealed === selected}<button type="button" class="btn small" data-detail-back onclick={backToTree}>Back to files</button>{/if}</header>
       <div class="body">
+        <span role="status" class:sr={!notice}>{notice || (selEntry?.kind === 'directory' ? `Directory: ${selected}` : '')}</span>
         {#if !selected}<div class="empty left"><p>Choose a file in the tree to preview it, or a directory to list it. The controller returns a bounded, redacted text preview.</p></div>
         {:else if selEntry?.kind === 'directory'}
           {@const d = dirs[selected]}
@@ -154,3 +197,9 @@
     </section>
   </div>
 {/if}
+
+<style>
+  .path-text { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+  .preview-head { flex-wrap: wrap; }
+  @media (pointer: coarse), (max-width: 760px) { .t-row { min-height: 44px; } }
+</style>

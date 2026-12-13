@@ -15,7 +15,7 @@ export const isWorkPart = p => p?.kind === 'thinking' || p?.kind === 'tool' || p
 export function runs(list, isWork) {
   const out = []; let cur = null;
   (Array.isArray(list) ? list : []).forEach((item, index) => {
-    if (isWork(item)) { if (!cur) { cur = {work: true, key: index, items: []}; out.push(cur); } cur.items.push({item, index}); }
+    if (isWork(item, index)) { if (!cur) { cur = {work: true, key: index, items: []}; out.push(cur); } cur.items.push({item, index}); }
     else { cur = null; out.push({work: false, key: index, item, index}); }
   });
   return out;
@@ -24,8 +24,8 @@ export function runs(list, isWork) {
 // Unlike Zen, normal mode groups only consecutive completed calls. Active work,
 // errors, approvals and messages must stay visible even when a group is closed.
 export function toolRuns(list, callOf) {
-  return runs(list, item => {
-    const call = callOf(item);
+  return runs(list, (item, index) => {
+    const call = callOf(item, index);
     return call && !isMessagingLine(call) && call.ok !== false && toolStatus(call.state, call.output) === 'done'
       && !/^exit -?[1-9]\d*\b/.test(call.output ?? '');
   }).flatMap(group => group.work && group.items.length === 1

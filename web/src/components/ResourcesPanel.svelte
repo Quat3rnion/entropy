@@ -5,6 +5,7 @@
   import InfoNote from './InfoNote.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
+  import Dialog from './Dialog.svelte';
   import {onMount} from 'svelte';
   import {ui, submit, cards, cardChoices, selectCard, refreshSessions, refreshRuns} from '../lib/store.svelte.js';
   import {blockOf} from '../lib/auth.js';
@@ -140,18 +141,20 @@
               </div>
               <form class="res-cap" aria-label="Capacity of {r.name}" onsubmit={e => { e.preventDefault(); askCapacity(r); }}>
                 <label class="field"><span>Capacity <span class="faint">({slotNoun(r.name)}s at the same time)</span></span>
-                  <input type="text" inputmode="numeric" pattern="[0-9]*" bind:value={caps[r.name]} oninput={() => { capErr[r.name] = ''; capSaved[r.name] = ''; pendingDecrease = null; }} disabled={!!capNeed || ui.busy} aria-invalid={cp ? 'true' : undefined} aria-describedby="cap-src-{r.name}" data-capacity-input></label>
+                  <input type="text" inputmode="numeric" pattern="[0-9]*" bind:value={caps[r.name]} oninput={() => { capErr[r.name] = ''; capSaved[r.name] = ''; pendingDecrease = null; }} disabled={!!capNeed || ui.busy} aria-invalid={cp ? 'true' : undefined} aria-describedby={`cap-src-${r.name}${cp ? ` cap-problem-${r.name}` : ''}`} data-capacity-input></label>
                 <button class="btn small" disabled={!!capNeed || ui.busy || !!cp || caps[r.name] === String(r.capacity)} data-capacity-save>Save capacity</button>
                 {#if !r.builtin}<ConfirmButton small label="Remove {r.name}" confirmLabel="Confirm remove" disabled={!!delNeed || ui.busy || u.held + u.waiting > 0} onconfirm={() => removeResource(r)} />{/if}
                 <RoleNeed role="admin" need={inline(capNeed)} what="capacity changes" />
               </form>
               <p class="hint xs" id="cap-src-{r.name}" data-capacity-source>Current {r.capacity}, from {@render source(r.capacitySource, r.capacitySource === 'env' ? snap.settingsEnv?.[r.name] ?? '' : '')}{#if r.builtin} Builtin resources cannot be removed.{:else if u.held + u.waiting > 0} You can remove it when no ticket holds or waits for it.{/if}</p>
-              {#if cp}<p class="hint xs bad-t" data-problem>{cp}</p>{/if}
+              {#if cp}<p class="hint xs bad-t" id="cap-problem-{r.name}" role="status" data-problem>{cp}</p>{/if}
               {#if pendingDecrease?.name === r.name}
-                <div class="note warn" role="alertdialog" aria-labelledby="dec-{r.name}" data-capacity-confirm>
-                  <p id="dec-{r.name}">{pendingDecrease.text}</p>
-                  <div class="cluster"><button class="btn small danger" onclick={() => saveCapacity(r.name, pendingDecrease.next)} data-capacity-confirm-yes>Lower to {pendingDecrease.next}</button><button class="btn small" onclick={() => (pendingDecrease = null)} data-capacity-confirm-no>Keep {r.capacity}</button></div>
-                </div>
+                <Dialog title="Lower capacity: {r.name}?" onclose={() => pendingDecrease = null}>
+                  <div class="stack" data-capacity-confirm>
+                    <p class="note warn">{pendingDecrease.text}</p>
+                    <div class="cluster"><button class="btn small danger" disabled={!!capNeed || ui.busy} onclick={() => saveCapacity(r.name, pendingDecrease.next)} data-capacity-confirm-yes>Lower to {pendingDecrease.next}</button><button class="btn small" data-autofocus onclick={() => pendingDecrease = null} data-capacity-confirm-no>Keep {r.capacity}</button></div>
+                  </div>
+                </Dialog>
               {/if}
               {#if capSaved[r.name]}<p class="faint xs" role="status" data-capacity-saved>{capSaved[r.name]}</p>{/if}
               {#if rowMsg[r.name]}<p class="note bad" role="alert" data-resource-row-error>{rowMsg[r.name]}</p>{/if}

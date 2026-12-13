@@ -31,8 +31,8 @@
   <div id={uid} class="tc-raw" hidden={!raw} data-raw>
     {#if raw}
       <p class="hint xs">{r.entry ? 'Hidden controls appear as escapes. Copy record keeps the recorded controls. Secrets are masked in both.' : 'Copy preview copies the call as received. The output may be incomplete or already escaped. Secrets are masked.'}</p>
-      <p class="eyebrow">Arguments</p><pre aria-label="Arguments of agent_message" data-raw-args>{r.args ? toolRecord(redactText(r.args)) : '(not recorded)'}</pre>
-      <p class="eyebrow">Output</p><pre aria-label="{r.entry ? 'Recorded output' : 'Output preview'} of agent_message" data-raw-output>{r.output ? toolRecord(redactText(r.output)) : '(no output)'}</pre>
+      <p class="eyebrow">Arguments</p><pre tabindex="0" aria-label="Arguments of agent_message" data-raw-args>{r.args ? toolRecord(redactText(r.args)) : '(not recorded)'}</pre>
+      <p class="eyebrow">Output</p><pre tabindex="0" aria-label="{r.entry ? 'Recorded output' : 'Output preview'} of agent_message" data-raw-output>{r.output ? toolRecord(redactText(r.output)) : '(no output)'}</pre>
     {/if}
   </div>
 </div>

@@ -68,12 +68,16 @@ module.exports = suite('m773', [
     assert.equal(await r.locator('[data-thinking]').count(), 1); assert.equal(await r.locator('[data-tool-call=read] .spin').count(), 1);
     await noOverflow(t); await view(t); await t.shot(`m773-running-${t.vpName}.png`);
     await subEv(t, 'c-read', 'tool_result', {id: 'r1', name: 'read', output: '# Title\n'}); await nest(t, 'c-grep', 'tool_result', {id: 'g1', name: 'grep', output: 'src/a.rs:1: TODO'});
+    // Keep the writer steps open while the operator is reading inside them.
+    const focused = w.locator('> .sub-b .sub-prompt summary');
+    await focused.focus();
     // Out of order: the nested block finishes after its parent block.
     await finished(t, 'c-read', 'done', 'The docs say **hello**.'); await subEv(t, 'c-read', 'subagent_finished', {id: 'c-grep', status: 'done', result_excerpt: '1 TODO', usage: {tokens: 120, cost: null}}); await finished(t, 'c-write', 'error', 'error: the provider refused', {tokens: 30, cost: 0});
     await ev(t, 'tool_result', {id: 'c-read', name: 'task', output: 'The docs say hello.'}); await ev(t, 'tool_result', {id: 'c-write', name: 'task', output: 'error: failed'});
     await ev(t, 'delta', 'Both returned.'); await ev(t, 'done', DONE('Both returned.')); await done(t);
     assert.equal(await r.getAttribute('data-status'), 'done'); assert.equal(await r.getAttribute('data-open'), 'false', 'a done block stays open');
     assert.equal(await w.getAttribute('data-status'), 'error'); assert.equal(await w.locator('[data-sub-status]').getAttribute('data-tone'), 'bad');
+    assert(await focused.evaluate(el => el === document.activeElement));
     assert.equal(await r.locator('> .sub-h [data-sub-usage]').innerText(), '4.2k tokens · $0.03'); assert.equal(await a.locator('[data-tool-call=task]').count(), 0);
     // Expand by keyboard: the result, Open session, and the nested block with "cost unknown".
     await r.locator('> .sub-h .sub-t').focus(); await t.page.keyboard.press('Enter'); await r.locator('> .sub-b [data-sub-result]').waitFor();

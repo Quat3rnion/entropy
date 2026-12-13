@@ -47,7 +47,7 @@
         {#if remote}<span class="badge plain">remote-tracking</span>{/if}
         {#if cid}<span class="badge plain" data-card-branch>card worktree</span>{/if}</span>
       <code class="faint xs">{b.head}</code></div>
-    <p class="git-last"><span class="fr-title">{b.last_commit_subject || 'no subject'}</span> <span class="faint xs">by {b.last_commit_author || 'unknown'}, <time datetime={b.last_commit_at} title={clock(b.last_commit_at)}>{relTime(b.last_commit_at, ui.now)}</time></span></p>
+    <p class="git-last"><span class="fr-title">{b.last_commit_subject || 'no subject'}</span> <span class="faint xs">by {b.last_commit_author || 'unknown'} · Last commit: {#if b.last_commit_at}<time datetime={b.last_commit_at}>{relTime(b.last_commit_at, ui.now)} ({clock(b.last_commit_at)})</time>{:else}time unavailable{/if}</span></p>
     <dl class="kv small-kv">
       {#if !remote}<dt>Upstream</dt><dd>{#if b.upstream}<code>{b.upstream}</code> <span class="badge" data-tone={b.ahead || b.behind ? 'info' : 'ok'} data-ab><span class="shape" aria-hidden="true"></span>{b.ahead || b.behind ? `${b.ahead} ahead, ${b.behind} behind` : 'up to date'}</span>{:else}<span class="muted">none</span>{/if}</dd>{/if}
       {#if linked(b)}<dt>Worktree</dt><dd><code class="wrap-any" data-worktree-path>{b.worktree}</code></dd>{:else if b.worktree}<dt>Checkout</dt><dd data-main-checkout>Main checkout of this project</dd>{/if}

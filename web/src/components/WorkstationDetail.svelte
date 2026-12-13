@@ -1,6 +1,7 @@
 <script>
   import {onDestroy} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
+  import Dialog from './Dialog.svelte';
   import InfoNote from './InfoNote.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import Tabs from './Tabs.svelte';
@@ -15,6 +16,7 @@
   let {w, project, revision, load} = $props();
   let section = $state('overview'), choice = $state(''), message = $state(''), failure = $state('');
   let snapshots = $state(null), snapshotError = $state(''), snapshotRevision = $state(0);
+  let confirm = $state(null);
   let active = true;
   onDestroy(() => { active = false; });
   const tabs = $derived([
@@ -28,6 +30,17 @@
   const listNeed = $derived(need('GET', path('snapshots')));
   const restoreNeed = $derived(need('POST', path('snapshots/restore')));
   const part = $derived(resetPart(w.overlay_available === false ? 'home' : choice || defaultPart(w)));
+  const canConfirm = $derived(!ui.busy && (confirm?.op === 'reset'
+    ? !resetNeed && confirm.part.value === part.value
+    : !restoreNeed && snapshots?.some(s => s.scope && s.id === confirm?.id)));
+
+  function confirmAction() {
+    if (!confirm || !canConfirm) return;
+    const action = confirm;
+    confirm = null;
+    if (action.op === 'reset') perform('reset', 'Reset', {part:action.part.value}, `${action.part.label} of ${w.agent} reset.`, `${action.part.label} of the workstation of ${w.agent} reset.`);
+    else perform('snapshots/restore', 'Restore', {id:action.id, request_id:newRestoreRequestId()}, `Snapshot restored: ${action.id}`, `Snapshot of the workstation of ${w.agent} restored.`);
+  }
 
   $effect(() => {
     revision; snapshotRevision;
@@ -164,8 +177,7 @@
                 <code>{s.id}</code>
               </div>
               <div class="cluster">
-                <ConfirmButton label="Restore snapshot" confirmLabel="Confirm: replace home and overlay" small disabled={!!restoreNeed || ui.busy || !s.scope}
-                  onconfirm={() => perform('snapshots/restore', 'Restore', {id:s.id, request_id:newRestoreRequestId()}, `Snapshot restored: ${s.id}`, `Snapshot of the workstation of ${w.agent} restored.`)} />
+                <button class="btn small danger" disabled={!!restoreNeed || ui.busy || !s.scope} onclick={() => confirm = {op:'restore', id:s.id}}>Restore snapshot</button>
                 <RoleNeed need={restoreNeed} what="restore snapshot" />
               </div>
             </li>
@@ -184,23 +196,31 @@
       </div>
       <div class="stack tight reset">
         <h4>Reset workstation</h4>
-        <p class="hint" id="ws-lost" data-ws-lost>{part.lost} This cannot be undone. Take a snapshot first to keep a copy of the home and overlay.</p>
+        <p class="hint" id="ws-lost" data-ws-lost>{part.lost} This cannot be undone.{#if !snapNeed} Take a snapshot first to keep a copy of the home and overlay.{/if}</p>
         <div class="cluster">
           <label class="field"><span>Part to reset</span>
             <select value={part.value} disabled={!!resetNeed || ui.busy} onchange={e => choice = e.currentTarget.value} aria-describedby="ws-lost">
               {#each resetPartsFor(w) as p (p.value)}<option value={p.value} disabled={p.disabled}>{p.label}{p.disabled ? ' (no overlay)' : ''}</option>{/each}
             </select>
           </label>
-          {#key part.value}
-            <ConfirmButton label="Reset {part.label.toLowerCase()}" confirmLabel="Confirm reset {part.label.toLowerCase()}" disabled={!!resetNeed || ui.busy}
-              onconfirm={() => perform('reset', 'Reset', {part:part.value}, `${part.label} of ${w.agent} reset.`, `${part.label} of the workstation of ${w.agent} reset.`)} />
-          {/key}
+          <button class="btn danger" disabled={!!resetNeed || ui.busy} onclick={() => confirm = {op:'reset', part}}>Reset {part.label.toLowerCase()}</button>
           <RoleNeed need={resetNeed} what="reset" />
         </div>
       </div>
     {/if}
   </div>
 </section>
+
+{#if confirm}
+  <Dialog title="{confirm.op === 'reset' ? 'Reset' : 'Restore'} workstation: {w.agent}?" onclose={() => confirm = null}>
+    {#if confirm.op === 'reset'}<p class="note warn">{confirm.part.lost} This cannot be undone.</p>
+    {:else}<p class="note warn wrap-any">Snapshot <code>{confirm.id}</code> replaces the home and overlay. All later changes are lost.</p>{/if}
+    {#snippet foot()}
+      <button class="btn" data-autofocus onclick={() => confirm = null}>Cancel</button>
+      <button class="btn danger" disabled={!canConfirm} onclick={confirmAction}>{confirm.op === 'reset' ? `Confirm reset ${confirm.part.label.toLowerCase()}` : 'Confirm restore'}</button>
+    {/snippet}
+  </Dialog>
+{/if}
 
 {#snippet status(t)}
   <span class="badge" data-tone={exitTone(t.exit)} data-exit={t.exit}><span class="shape" aria-hidden="true"></span>{exitText(t.exit) || 'no exit status'}</span>

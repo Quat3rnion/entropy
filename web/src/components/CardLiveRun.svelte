@@ -2,8 +2,8 @@
   import {onMount} from 'svelte';
   import {enc, noteStatus} from '../lib/api.js';
   import {applyEvent, splitTurn, sseParser, streamTurn, thinkLabel} from '../lib/chatstream.js';
-  import {zenParts, toolRuns} from '../lib/zen.js';
-  import ToolGroup from './ToolGroup.svelte';
+  import {zenParts} from '../lib/zen.js';
+  import LiveToolParts from './LiveToolParts.svelte';
   import {callImages} from '../lib/images.js';
   import {redactText} from '../lib/format.js';
   import {cards, refreshDetail, ui, cardSpendingOf} from '../lib/store.svelte.js';
@@ -94,7 +94,7 @@
   });
 </script>
 
-{#snippet part(owner, p, i)}
+{#snippet part(owner, p, i, oninspect)}
   {#if p.kind === 'run_model'}
     <span class="badge plain wrap" data-run-model={p.phase}>{redactText(phaseLabel(p.phase, p.model))}</span>
   {:else if p.kind === 'thinking'}
@@ -108,7 +108,7 @@
   {:else if p.kind === 'tool' && isMessagingLine(p)}
     <MessageCall call={{name: p.name, args: p.args, output: p.output, messages: p.messages}} phase={p.state} />
   {:else if p.kind === 'tool'}
-    <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated, progress: p.progress, resourceWait: p.resourceWait}} phase={p.state} {cardTitle} />
+    <ToolCallRow {oninspect} call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated, progress: p.progress, resourceWait: p.resourceWait}} phase={p.state} {cardTitle} />
   {:else if p.kind === 'message'}
     <MessageRow msg={p} />
   {:else if p.kind === 'child_card'}
@@ -144,10 +144,7 @@
           {:else}{@render part(live, group.item, group.index)}{/if}
         {/each}
       {:else}
-        {#each toolRuns(live.parts, p => p.kind === 'tool' && p) as g (g.key)}
-          {#if g.work}<ToolGroup count={g.items.length}>{#each g.items as x (x.index)}{@render part(live, x.item, x.index)}{/each}</ToolGroup>
-          {:else}{@render part(live, g.item, g.index)}{/if}
-        {/each}
+        <LiveToolParts owner={live} renderPart={part} />
       {/if}
     </div>
   {/if}

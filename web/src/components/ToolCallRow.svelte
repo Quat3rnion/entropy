@@ -18,7 +18,7 @@
   // M770: managed_shell output ends with a terminal footer; it shows as chips on the collapsed line and leaves the output body. Raw keeps it.
   import {splitShellFooter, footerChips} from '../lib/workstations.js';
   /** call: {name, args, output, truncated?, legacy?, raw?}; phase: pending | done | error | stopped | no_result (stream), or empty for recorded rows. */
-  let {call, phase = '', cardTitle = undefined, truncLimit = ''} = $props();
+  let {call, phase = '', cardTitle = undefined, truncLimit = '', oninspect} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   const LIMIT = 20;
   let raw = $state(false), all = $state({}), split = $state({}), det = $state({}), copyState = $state(''), prevErr = $state(false);
@@ -102,6 +102,7 @@
 {#snippet tone(t, text, attrs = {})}<span class="badge" data-tone={t} {...attrs}><span class="shape" aria-hidden="true"></span>{R(text)}</span>{/snippet}
 
 <details class="tcall" data-tool-call={name || 'unknown'} data-family={fam.key} data-state={phase || status} data-status={status} data-legacy={call?.legacy ? 'true' : undefined}
+  onfocusin={() => oninspect?.()} ontoggle={e => { if (e.currentTarget.open) oninspect?.(); }}
   style={fam.accent ? `--fam: var(--${fam.accent})` : undefined}>
   <summary aria-label={R(fullLabel)}>
     <span class="tc-fam" title={fam.label}><ToolIcon name={fam.icon} /></span>
@@ -114,7 +115,7 @@
     {#if call?.legacy}<span class="badge plain xs" title="An older controller stored only the output of this call, without the tool name or arguments">older entry</span>{/if}
   </summary>
   <div class="tc-b" id="tc-{uid}">
-    {#if command}<p class="eyebrow">Command</p><pre class="tc-cmd" aria-label="Command">{R(command)}</pre>{/if}
+    {#if command}<p class="eyebrow">Command</p><pre tabindex="0" class="tc-cmd" aria-label="Command">{R(command)}</pre>{/if}
     {#if change?.length}{@render diff('change', change, `Change to ${call.args.path ?? call.args.file_path ?? 'the file'}${call.args.replace_all ? ', every occurrence' : ''}`)}{/if}
     {#if content}{@render code('content', content.lines, content.lang, true, `Content sent to ${call.args.path ?? call.args.file_path ?? 'the file'}`)}{/if}
     {#if status === 'stopped'}<p class="hint xs">Stopped before the result arrived.</p>
@@ -191,7 +192,7 @@
               <ul class="tc-list">{#each g.items as d, i (i)}<li class="tc-diag">
                 <span class="tc-diag-h">{#if d.path}{@render loc(d.path, d.n, d.col)}{/if}<span class="wrap-any">{P(d.message)}</span>{#if d.source}<span class="faint xs">{R(d.source)}</span>{/if}</span>
                 {#if d.detail}{@const dk = `${g.severity}${i}`}<button type="button" class="link xs tc-sub-b" aria-expanded={!!det[dk]} aria-controls="tc-{uid}-d{dk}" data-diag-detail onclick={() => (det[dk] = !det[dk])}>{det[dk] ? 'Hide details' : 'Details'}</button>
-                  <pre class="tc-text" id="tc-{uid}-d{dk}" hidden={!det[dk]}>{R(d.detail)}</pre>{/if}
+                  <pre class="tc-text" tabindex="0" aria-label="Diagnostic details" id="tc-{uid}-d{dk}" hidden={!det[dk]}>{R(d.detail)}</pre>{/if}
               </li>{/each}</ul>
             </section>
           {/each}
@@ -315,10 +316,10 @@
     <div id="tc-raw-{uid}" class="tc-raw" hidden={!raw} data-raw>
       {#if raw}
         <p class="hint xs">{r.entry ? 'Hidden controls appear as escapes. Copy record keeps the recorded controls. Secrets are masked in both.' : 'Copy preview copies the call as received. The output may be incomplete or already escaped. Secrets are masked.'}</p>
-        {#if r.entry && call?.legacy}<p class="eyebrow">Stored text</p><pre aria-label="Stored text" data-raw-entry>{record(r.entry)}</pre>
+        {#if r.entry && call?.legacy}<p class="eyebrow">Stored text</p><pre tabindex="0" aria-label="Stored text" data-raw-entry>{record(r.entry)}</pre>
         {:else}
-          <p class="eyebrow">Arguments</p><pre aria-label="Arguments of {R(name) || 'the tool'}" data-raw-args>{r.args ? record(r.args) : '(not recorded)'}</pre>
-          <p class="eyebrow">Output</p><pre aria-label="{r.entry ? 'Recorded output' : 'Output preview'} of {R(name) || 'the tool'}" data-raw-output>{r.output ? record(r.output) : '(no output)'}</pre>
+          <p class="eyebrow">Arguments</p><pre tabindex="0" aria-label="Arguments of {R(name) || 'the tool'}" data-raw-args>{r.args ? record(r.args) : '(not recorded)'}</pre>
+          <p class="eyebrow">Output</p><pre tabindex="0" aria-label="{r.entry ? 'Recorded output' : 'Output preview'} of {R(name) || 'the tool'}" data-raw-output>{r.output ? record(r.output) : '(no output)'}</pre>
         {/if}
       {/if}
     </div>

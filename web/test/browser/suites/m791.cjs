@@ -55,6 +55,15 @@ async function pick(t, label, value) {
 }
 
 module.exports = suite('m791', [
+  {name: '5.13: recipe interval has a time example before creation', viewports: ['desktop', 'mobile'], needs: ['cards'], noWaitRows: true, fn: async t => {
+    await mock(t); await t.open({view: 'recipes'}); await pick(t, 'Recipe', 'inspect');
+    const input = t.page.getByLabel('Interval in seconds');
+    await input.fill('90');
+    const example = t.page.getByText('Example first run for this interval:', {exact: false});
+    assert.match(await example.innerText(), /Local:.*UTC:/);
+    await input.fill('0'); assert.equal(await example.count(), 0);
+    await noOverflow(t);
+  }},
   {name:'Unsaved recipe: Cancel keeps the draft, Discard leaves the editor', needs:['cards'], fn:async t => {
     await mock(t);
     await t.open({view:'recipes'});

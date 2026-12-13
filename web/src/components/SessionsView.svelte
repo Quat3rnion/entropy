@@ -257,10 +257,13 @@
         {#if canReconcile(r.s)}<span class="sub warn-t" data-unknown-sub>Outcome unknown: open it to reconcile.</span>{/if}</span>
       <span class="badge" data-session={r.s.status} title={canReconcile(r.s) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{r.s.status}</span>
     </button>
-    <span class="acts">
+    <details class="session-actions">
+      <summary class="btn small ghost" aria-label="Actions for session {label}">Actions</summary>
+      <span class="acts">
       {#if !r.archived}<button class="btn small ghost pin" aria-pressed={r.pinned} aria-label="{r.pinned ? 'Unpin' : 'Pin'} session {label}" title="Saved in this browser only" onclick={() => togglePin(r.s.id)}>{r.pinned ? 'Unpin' : 'Pin'}</button>{/if}
       <button class="btn small ghost" aria-label="{r.archived ? 'Restore' : 'Archive'} session {label}" title="Saved in this browser only" onclick={() => toggleArchive(r.s.id)}>{r.archived ? 'Restore' : 'Archive'}</button>
-    </span>
+      </span>
+    </details>
   </li>
 {/snippet}
 
@@ -636,6 +639,9 @@
   .run-state { display: inline-flex; align-items: center; gap: var(--s-2); flex: none; }
   /* Pin and Archive are equal actions: the same tone until a session is pinned. */
   .acts .pin:not([aria-pressed='true']) { color: var(--text); }
+  .session-actions { align-self: center; margin-inline-end: var(--s-2); }
+  .session-actions summary { cursor: pointer; }
+  .session-actions .acts { display: flex; gap: var(--s-1); }
   /* 2.10: Jump to latest floats inside the transcript box, so it never covers the composer or the page below. */
   .tr-wrap { position: relative; }
   .tr-jump { position: absolute; left: 50%; bottom: var(--s-3); transform: translateX(-50%); z-index: var(--z-sticky); max-width: calc(100% - 2 * var(--s-3));
@@ -645,6 +651,6 @@
   @media (max-width: 560px) {
     .rowitem { flex-wrap: wrap; }
     .rowitem > .rowbtn { flex-basis: 100%; }
-    .rowitem > .acts { flex-basis: 100%; justify-content: flex-end; padding: 0 var(--s-3) var(--s-2); }
+    .rowitem > .session-actions { margin: 0 var(--s-3) var(--s-2) auto; }
   }
 </style>

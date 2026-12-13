@@ -8,6 +8,7 @@
   const unavailable = $derived(ui.boardErrors.some(error => error.startsWith('board:')));
   import {queueRows, filterCards, redactText, shortId, STATUSES, STATUS_HELP} from '../lib/format.js';
   import {queueDecision} from '../lib/boardText.js';
+  import {localAndUtc} from '../lib/scheduleTime.js';
   const rows = $derived(queueRows(ui.board));
   const visible = $derived(rows.filter(r => r.card && filterCards([r.card], ui.filters, ui.meta).length));
   const missing = $derived(rows.filter(r => !r.card).length);
@@ -30,7 +31,7 @@
     {ui.boardErrors.join(' | ')} <button class="btn small" onclick={refreshBoard}>Retry board</button>
   </p>{/if}
   {#if tick}
-    <p class="note ok" role="status"><b>Last dispatch tick</b> {tick.at.slice(11, 19)}Z from this tab: started {tick.reserved.length} {tick.reserved.length === 1 ? 'card' : 'cards'}{#if tick.reserved.length}: {tick.reserved.map(id => title(typeof id === 'string' ? id : id?.card_id ?? '')).join(', ')}{/if}.</p>
+    <p class="note ok" role="status"><b>Last dispatch tick from this tab:</b> <time datetime={tick.at}>{localAndUtc(tick.at)}</time>. Started {tick.reserved.length} {tick.reserved.length === 1 ? 'card' : 'cards'}{#if tick.reserved.length}: {tick.reserved.map(id => title(typeof id === 'string' ? id : id?.card_id ?? '')).join(', ')}{/if}.</p>
   {/if}
   <section class="panel" aria-labelledby="queue-h">
     <header><span class="cluster"><h2 id="queue-h">Dispatch plan {#if ui.board}<span class="count">{visible.length}</span>{/if}</h2><InfoNote topic="the dispatch plan" data-queue-note>The rows show the controller's current plan. A row marked <b>next</b> is a candidate to start on the next tick. A <b>waiting</b> row can start later, for example when its dependencies finish or capacity is free. A <b>not eligible</b> row has a status that prevents dispatch, for example draft, running or done. The controller checks eligibility again before each run.</InfoNote></span>

@@ -27,6 +27,13 @@
     keys: installed.map(choice => choice.value), hosts: hostChoices.map(choice => choice.value), recipes: bookChoices.map(choice => choice.value)
   }));
   const probeState = $derived(probeInput(probe));
+  // The existing validator reports one problem at a time. Link only the controls it names.
+  function validation(problem, field, id) {
+    return problem.toLowerCase().includes(field)
+      ? {'aria-invalid':'true', 'aria-describedby':id} : {};
+  }
+  const hostField = field => validation(formState.problem, field, 'host-problem');
+  const probeField = field => validation(probeState.problem, field, 'probe-problem');
   const runnable = $derived(bookChoices.filter(choice => host?.runbooks.includes(choice.value)));
 
   async function load(project) {
@@ -132,20 +139,20 @@
       {:else if !hosts.length}<p class="hint">No hosts in this project.{ui.auth.required && !role ? ' Add an SSH host to start.' : ''}</p>
       {:else}<Combo label="Host" options={hostChoices} value={hostId} onchange={choose} placeholder="Search hosts" />{/if}
       {#if addingHost}
-        <form class="stack" onsubmit={e => { e.preventDefault(); saveHost(); }}>
+        <form class="stack" aria-label="Add host" aria-describedby={formState.problem ? 'host-problem' : undefined} onsubmit={e => { e.preventDefault(); saveHost(); }}>
           <div class="split">
-            <label class="field"><span>Host name</span><input bind:value={form.name} maxlength="80" /></label>
-            <label class="field"><span>SSH address</span><input bind:value={form.address} maxlength="253" /></label>
-            <label class="field"><span>SSH user</span><input bind:value={form.user} maxlength="64" /></label>
-            <label class="field"><span>SSH port</span><input type="number" min="1" max="65535" bind:value={form.port} /></label>
-            <label class="field"><span>Tags (comma separated)</span><input bind:value={form.tags} placeholder="vm, docker" /></label>
-            <label class="field"><span>Dry-run age limit (minutes)</span><input type="number" min="1" max="1440" bind:value={form.age} /></label>
+            <label class="field"><span>Host name</span><input bind:value={form.name} maxlength="80" {...hostField('host name')} /></label>
+            <label class="field"><span>SSH address</span><input bind:value={form.address} maxlength="253" autocorrect="off" autocapitalize="none" spellcheck="false" {...hostField('ssh address')} /></label>
+            <label class="field"><span>SSH user</span><input bind:value={form.user} maxlength="64" autocorrect="off" autocapitalize="none" spellcheck="false" {...hostField('ssh address')} /></label>
+            <label class="field"><span>SSH port</span><input type="number" min="1" max="65535" bind:value={form.port} {...hostField('ssh address')} /></label>
+            <label class="field"><span>Tags (comma separated)</span><input bind:value={form.tags} placeholder="vm, docker" {...hostField('tags')} /></label>
+            <label class="field"><span>Dry-run age limit (minutes)</span><input type="number" min="1" max="1440" bind:value={form.age} {...hostField('dry-run age')} /></label>
           </div>
           <p class="note warn">Install the key file in <code>ssh-keys/</code> in the controller state directory, with mode 0600. Do not upload its contents.</p>
-          <Combo label="SSH key" options={installed} bind:value={form.key} loading={keys === null && !keyError} error={keyError} empty="No SSH key files are installed." />
+          <Combo label="SSH key" options={installed} bind:value={form.key} loading={keys === null && !keyError} error={keyError} hint={hostField('ssh key')['aria-invalid'] ? formState.problem : ''} empty="No SSH key files are installed." />
           <Combo label="Hypervisor host (optional)" options={hostChoices} bind:value={form.hypervisor} clearable empty="No hypervisor hosts in this project." />
           <Combo label="Allowed runbooks" options={bookChoices} bind:values={form.runbooks} multiple loading={catalog === null && !catalogError} error={catalogError} empty="No controller runbooks." />
-          {#if formState.problem}<p class="hint bad-t" data-problem>{formState.problem}</p>{/if}
+          {#if formState.problem}<p class="hint bad-t" id="host-problem" role="status" data-problem>{formState.problem}</p>{/if}
           <div class="cluster"><button class="btn primary" disabled={adding || !!role || !!formState.problem}>{adding ? 'Saving...' : 'Save host'}</button></div>
         </form>
       {/if}
@@ -177,19 +184,19 @@
       <section class="panel"><header><h2>Health probes</h2><button class="btn small" disabled={hostBusy || !!role} onclick={() => addingProbe = !addingProbe}>{addingProbe ? 'Close form' : 'Schedule probe'}</button></header>
         <div class="body stack">
           {#if addingProbe}
-            <form class="stack" onsubmit={e => { e.preventDefault(); saveProbe(); }}>
+            <form class="stack" aria-label="Schedule probe" aria-describedby={probeState.problem ? 'probe-problem' : undefined} onsubmit={e => { e.preventDefault(); saveProbe(); }}>
               <div class="split">
-                <label class="field"><span>Probe name</span><input bind:value={probe.name} maxlength="80" /></label>
+                <label class="field"><span>Probe name</span><input bind:value={probe.name} maxlength="80" {...probeField('probe name')} /></label>
                 <label class="field"><span>Probe type</span><select bind:value={probe.type}><option value="tcp">TCP</option><option value="http">HTTP</option><option value="systemd">Systemd unit</option><option value="container">Container health</option></select></label>
-                <label class="field"><span>Interval (seconds)</span><input type="number" min="1" bind:value={probe.seconds} /></label>
-                {#if ['tcp', 'http'].includes(probe.type)}<label class="field"><span>Probe port</span><input type="number" min="1" max="65535" bind:value={probe.port} /></label>{/if}
+                <label class="field"><span>Interval (seconds)</span><input type="number" min="1" bind:value={probe.seconds} {...probeField('interval')} /></label>
+                {#if ['tcp', 'http'].includes(probe.type)}<label class="field"><span>Probe port</span><input type="number" min="1" max="65535" bind:value={probe.port} {...probeField('probe port')} /></label>{/if}
                 {#if probe.type === 'http'}
                   <label class="field"><span>Scheme</span><select bind:value={probe.scheme}><option value="http">HTTP</option><option value="https">HTTPS</option></select></label>
-                  <label class="field"><span>Path</span><input bind:value={probe.path} maxlength="512" /></label>
-                {:else if probe.type === 'systemd'}<label class="field"><span>Unit</span><input bind:value={probe.unit} placeholder="ssh.service" /></label>
-                {:else if probe.type === 'container'}<label class="field"><span>Container name</span><input bind:value={probe.container} /></label>{/if}
+                  <label class="field"><span>Path</span><input bind:value={probe.path} maxlength="512" {...probeField('path')} /></label>
+                {:else if probe.type === 'systemd'}<label class="field"><span>Unit</span><input bind:value={probe.unit} placeholder="ssh.service" {...probeField('service unit')} /></label>
+                {:else if probe.type === 'container'}<label class="field"><span>Container name</span><input bind:value={probe.container} {...probeField('container name')} /></label>{/if}
               </div>
-              {#if probeState.problem}<p class="hint bad-t" data-problem>{probeState.problem}</p>{/if}
+              {#if probeState.problem}<p class="hint bad-t" id="probe-problem" role="status" data-problem>{probeState.problem}</p>{/if}
               <div class="cluster"><button class="btn primary" disabled={hostBusy || !!role || !!probeState.problem}>Save probe schedule</button></div>
             </form>
           {/if}

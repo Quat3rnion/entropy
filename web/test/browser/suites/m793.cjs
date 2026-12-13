@@ -35,6 +35,28 @@ async function mock(t, role = 'operator') {
 }
 
 module.exports = suite('m793', [
+  {name:'5.12 expiry during review and host address correction', viewports:['desktop','mobile'], needs:['project'], noWaitRows:true, fn:async t => {
+    const {host, run, calls} = await mock(t);
+    host.pending = [run];
+    await t.page.clock.install();
+    await t.open({view:'hosts'});
+    await t.page.getByRole('button',{name:'Review approval'}).click();
+    const dlg = t.page.getByRole('dialog');
+    await t.page.clock.fastForward(610000);
+    await t.shot(`approval-expiry-${t.vpName}.png`);
+    assert.match(await dlg.innerText(), /expired/i);
+    assert.ok(await dlg.getByRole('button',{name:'Approve dry run'}).isDisabled());
+    await t.page.keyboard.press('Escape');
+    assert.ok(!calls.some(([act]) => act === 'approve'));
+    await t.page.getByRole('button',{name:'Add host'}).click();
+    await t.page.getByLabel('Host name').fill('Fixture');
+    const addr = t.page.getByLabel('SSH address');
+    await addr.fill('bad address');
+    assert.equal(await addr.getAttribute('autocorrect'),'off');
+    assert.match(await addr.getAttribute('aria-describedby'), /problem/);
+    await addr.fill('vm.invalid'); await t.page.getByLabel('SSH user').fill('ops');
+    assert.equal(await addr.getAttribute('aria-invalid'),null);
+  }},
   {name: 'm793 dry run, exact approval, apply, health failure and two-step rollback', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     const {host, run, calls} = await mock(t);
     const page = t.page;

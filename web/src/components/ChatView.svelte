@@ -31,6 +31,7 @@
   import {chatDrafts} from '../lib/chatDraft.js';
   import {zenParts, runs as zenRuns, workStats, callStats, toolRuns} from '../lib/zen.js';
   import ToolGroup from './ToolGroup.svelte';
+  import LiveToolParts from './LiveToolParts.svelte';
   import {ui, projectLabel, goTo, submit, cards, need} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
   import {api, post, put, enc, noteStatus} from '../lib/api.js';
@@ -655,7 +656,7 @@
   </ChatPop>
   {/if}
 {/snippet}
-{#snippet part(t, p, i)}
+{#snippet part(t, p, i, oninspect)}
   {#if p.kind === 'thinking'}
     {@const open = thinkShown(t, i, p)}{@const live = p.endedAt === null && p.startedAt !== null}
     <div class="think" data-thinking data-live={live ? 'true' : 'false'}>
@@ -676,7 +677,7 @@
   {:else if p.kind === 'tool' && isMessagingLine(p)}
     <MessageCall call={{name: p.name, args: p.args, output: p.output, messages: p.messages}} phase={p.state} reads={chatReads} />
   {:else if p.kind === 'tool'}
-    <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated, progress: p.progress, resourceWait: p.resourceWait}} phase={p.state} truncLimit={p.name === 'web_fetch' ? '24000' : p.name === 'mcp' ? '9000' : p.name.startsWith('forge_') ? '64000' : '4000'} {cardTitle} />
+    <ToolCallRow {oninspect} call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated, progress: p.progress, resourceWait: p.resourceWait}} phase={p.state} truncLimit={p.name === 'web_fetch' ? '24000' : p.name === 'mcp' ? '9000' : p.name.startsWith('forge_') ? '64000' : '4000'} {cardTitle} />
   {:else if p.kind === 'subagent'}
     <SubagentBlock part={p} renderPart={part} onopen={openChild} {cardTitle} depth={p.depth} />
   {:else if p.kind === 'interaction'}
@@ -887,10 +888,7 @@
                       {:else}{@render part(t, g.item, g.index)}{/if}
                     {/each}
                   {:else}
-                    {#each toolRuns(t.parts, p => p.kind === 'tool' && p) as g (g.key)}
-                      {#if g.work}<ToolGroup count={g.items.length}>{#each g.items as x (x.index)}{@render part(t, x.item, x.index)}{/each}</ToolGroup>
-                      {:else}{@render part(t, g.item, g.index)}{/if}
-                    {/each}
+                    <LiveToolParts owner={t} renderPart={part} />
                   {/if}
                   {#if t.streaming && !lastIsText(t) && !(ui.zen && t.parts?.length) && !t.parts?.some(p => (p.kind === 'thinking' && p.endedAt === null) || (p.kind === 'tool' && p.state === 'pending') || (p.kind === 'interaction' && p.state === 'pending') || (p.kind === 'subagent' && p.status === 'running'))}<p class="hint xs wait" role="status" data-waiting><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span> Waiting for the model...</p>{/if}
                   {#if t.streaming && lastIsText(t)}<span class="caret" aria-hidden="true" data-caret></span>{/if}

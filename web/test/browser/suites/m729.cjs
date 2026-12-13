@@ -49,6 +49,22 @@ async function feed(t) {
 }
 
 module.exports = suite('m729', [
+  {name: '5.08 completing a tool preserves the focused Raw output', needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
+    await open(t); await ask(t, 'Inspect both files');
+    await ev(t, 'tool_call', {id: 'a', name: 'read', arguments: {path: 'first.txt'}});
+    await ev(t, 'tool_result', {id: 'a', name: 'read', output: 'First file'});
+    await ev(t, 'tool_call', {id: 'b', name: 'grep', arguments: {pattern: 'word'}});
+    const row = asst(t).locator('[data-tool-call=grep]');
+    await row.locator('summary').first().press('Enter');
+    await row.locator('[data-raw-toggle]').press('Enter');
+    const output = row.locator('[data-raw-output]');
+    await output.focus();
+    await ev(t, 'tool_result', {id: 'b', name: 'grep', output: Array.from({length: 200}, (_, i) => `second.txt:${i + 1}: word`).join('\n')});
+    await t.page.waitForFunction(() => document.querySelector('[data-tool-call=grep]')?.dataset.status === 'done');
+    assert(await output.isVisible() && await output.evaluate(el => el === document.activeElement), 'completion hid the focused output');
+    await t.page.keyboard.press('ArrowDown');
+    await t.page.waitForFunction(() => document.activeElement.matches('[data-raw-output]') && document.activeElement.scrollTop > 0);
+  }},
   {name: 'Chat workspace: starters fill without sending and completed tools fold separately from errors and replies', viewports: ['desktop','laptop','mobile'], needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
     await open(t);
     const box = composer(t);
@@ -65,7 +81,6 @@ module.exports = suite('m729', [
     const group = asst(t).locator('[data-tool-group]');
     assert.equal(await group.count(), 1);
     const toggle = group.getByRole('button', {name: /2 tool calls/});
-    await toggle.press('Enter');
     assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
     assert.equal(await group.locator('[data-tool-call]:visible').count(), 0);
     assert.ok(await asst(t).locator('[data-tool-call=grep][data-status=error]').isVisible());
@@ -73,6 +88,11 @@ module.exports = suite('m729', [
     await noOverflow(t); await t.shot(`chat-folded-${t.vpName}.png`);
     await toggle.press('Space');
     assert.equal(await group.locator('[data-tool-call]:visible').count(), 2);
+    const tool = group.locator('[data-tool-call=read]');
+    await tool.locator('summary').first().press('Enter');
+    await tool.locator('[data-raw-toggle]').press('Enter');
+    await tool.locator('[data-raw-output]').focus();
+    assert(await tool.locator('[data-raw-output]').evaluate(el => el === document.activeElement));
     await t.page.reload(); await box.waitFor();
     const starter = conv(t).getByRole('button', {name: 'Plan next steps'});
     await starter.press('Enter');

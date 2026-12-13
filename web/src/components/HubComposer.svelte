@@ -1,5 +1,6 @@
 <script>
-  import {tick} from 'svelte';
+  import {onMount, tick} from 'svelte';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import Combo from './Combo.svelte';
   import {api} from '../lib/api.js';
   import {submit, isBusy, ui} from '../lib/store.svelte.js';
@@ -7,7 +8,7 @@
   import {redactText} from '../lib/format.js';
   import {fmtBytes} from '../lib/workstations.js';
 
-  let {project, direct, room, roomKey, names, cards, sessions, reply = $bindable(), refresh} = $props();
+  let {project, direct, room, roomKey, stale, names, cards, sessions, reply = $bindable(), refresh} = $props();
   let area, files, body = $state(''), selected = $state([]), card = $state(''), session = $state('');
   let error = $state(''), sent = $state(''), sending = $state(false), cursor = $state(null), active = $state(0);
   const prefix = $derived(cursor === null || direct ? null : body.slice(0, cursor).match(/(?:^|\s)@([^\s@]*)$/)?.[1]);
@@ -34,10 +35,22 @@
   // 1.06: one send per room at a time. The key is scoped to this project and room, so a send elsewhere does not block it.
   const sendKey = $derived(`messages:send:${project}:${direct ? 'agent' : 'channel'}:${roomKey ?? room}`);
   const busy = $derived(isBusy(sendKey));
+  let mounted = false;
+  const draft = {
+    scope: 'view', get label() { return `message to ${direct ? '@' : '#'}${room}`; },
+    dirty: () => !sending && !!(body || selected.length || card || session || reply),
+    discard: () => { body = card = session = ''; selected = []; files.value = ''; reply = cursor = null; }
+  };
+  onMount(() => {
+    mounted = true;
+    const unregister = registerDraft(draft);
+    return () => { mounted = false; unregister(); };
+  });
+  export function mayLeave() { return allowDiscard(draft); }
   async function send(e) {
     e.preventDefault();
     const key = sendKey;
-    if (!body.trim() || isBusy(key)) return;
+    if (stale || !body.trim() || isBusy(key)) return;
     error = sent = ''; sending = true;
     const meta = {project, body: body.trim(), ...(direct ? {recipient: room} : {channel: room, room_key: roomKey, mentions})};
     if (reply) meta.reply_to = reply.id;
@@ -52,6 +65,7 @@
       let result;
       try { result = await api('/messages', {method: 'POST', body: form, timeout: 600000}); }
       catch (err) { failure = err.message; throw err; }
+      if (!mounted) return;
       const id = result?.id ?? result;
       sent = `Message${Number.isInteger(id) ? ` #${id}` : ''} sent.`;
       body = card = session = ''; selected = []; files.value = ''; reply = cursor = null;
@@ -97,9 +111,10 @@
   {/if}
   <div class="between">
     <button class="btn" type="button" disabled={sending} onclick={() => files.click()}>Add files</button>
-    <button class="btn primary" disabled={busy || !body.trim()}>{sending ? 'Sending…' : reply ? 'Send reply' : 'Send message'}</button>
+    <button class="btn primary" disabled={stale || busy || !body.trim()}>{sending ? 'Sending…' : reply ? 'Send reply' : 'Send message'}</button>
   </div>
   {#if selected.length && !body.trim()}<p class="hint">Write a message to send files.</p>{/if}
+  {#if stale}<p class="hint">Draft for {direct ? '@' : '#'}{room}. Retry the hub to check the destination before sending.</p>{/if}
   {#if error}<p role="alert" class="note bad">{error}</p>{:else if sent}<p role="status" class="hint">{sent}</p>{/if}
 </form>
 

@@ -5,6 +5,7 @@
   import {ui, need, refreshBoard, selectCard, submit, isBusy, goTo} from '../lib/store.svelte.js';
   import {initialParameters, parameterInput, parameterOptions, RECIPE_TEMPLATE, RECIPE_DOC_URL} from '../lib/recipes.js';
   import {redactText} from '../lib/format.js';
+  import {localAndUtc, intervalExample} from '../lib/scheduleTime.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import InfoNote from './InfoNote.svelte';
@@ -19,6 +20,7 @@
   let actionError = $state(''), result = $state(null), interval = $state(3600);
   let listToken = 0, detailToken = 0;
   const schema = $derived(detail?.recipe.parameters ?? {});
+  const nextExample = $derived(intervalExample(interval, Date.now()));
   const form = $derived(parameterInput(schema, fields, refs));
   const options = $derived((list ?? []).map(row => ({value: row.name, label: row.name, sub: row.error || row.description})));
 
@@ -225,6 +227,7 @@
           <label class="field"><span>Interval in seconds</span><input type="number" min="1" step="1" bind:value={interval} disabled={!!role || recipeBusy} /></label>
           <button class="btn" disabled={!!form.problem || !!role || recipeBusy || !Number.isInteger(interval) || interval < 1} onclick={createSchedule}>Schedule recipe</button>
         </div>
+        {#if nextExample}<p class="hint">Example first run for this interval: <time datetime={nextExample}>{localAndUtc(nextExample)}</time>. The interval starts when the controller creates the schedule.</p>{/if}
         {/if}
       </div></section>
     {/if}
@@ -236,7 +239,7 @@
         {#each schedules as schedule (schedule.id)}
           <li class="item-card">
             <div class="between"><b>{schedule.target.name}</b><span class="badge plain">{schedule.enabled ? 'enabled' : 'disabled'}</span></div>
-            <p class="hint wrap-any">Next: {schedule.next_at}</p>
+            <p class="hint wrap-any">Next: {#if schedule.enabled}<time datetime={schedule.next_at}>{localAndUtc(schedule.next_at)}</time>{:else}not while disabled{/if}</p>
             <div class="cluster row-acts">
               <button class="btn small" disabled={!!role || isBusy(scheduleKey(schedule.id))} onclick={() => changeSchedule(schedule, 'run')}>Run now</button>
               <button class="btn small" disabled={!!role || isBusy(scheduleKey(schedule.id))} onclick={() => changeSchedule(schedule, 'enable')}>{schedule.enabled ? 'Disable' : 'Enable'}</button>

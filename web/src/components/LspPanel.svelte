@@ -7,9 +7,19 @@
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('PUT', '/lsp/language'));
   import {api, put, enc} from '../lib/api.js';
+  import {redactText} from '../lib/format.js';
   import {lspRows, lspCounts, lspPayload, lspCommandProblem, LSP_STATES} from '../lib/settings.js';
   let data = $state(null), err = $state(''), drafts = $state({}), rowErr = $state({}), saved = $state({});
   let checking = $state(false);
+  let copyResult = $state({});
+  async function copyHint(row) {
+    try {
+      await navigator.clipboard.writeText(row.hint);
+      copyResult[row.language] = 'Copied install hint.';
+    } catch {
+      copyResult[row.language] = 'Copy unavailable. Select the hint and copy it manually.';
+    }
+  }
   const rows = $derived(lspRows(data));
   const counts = $derived(lspCounts(rows));
   const missing = $derived(err && /\(404\)/.test(err));
@@ -57,7 +67,9 @@
                   <td data-label="Details" class="wrap lsp-detail">
                     {#if r.state === 'installed'}<span class="cell-sub">Resolved to</span><code class="wrap-any" data-lsp-path>{r.path}</code>
                     {:else if inaccessible}<span class="cell-sub">{r.lookupIssue === 'permission_denied' ? 'Permission denied during lookup. Check that the controller account can access the command and its parent directories.' : 'The command is not executable. Check its path and execute permissions on the controller host.'}</span>
-                    {:else if r.state === 'missing'}<span class="cell-sub">Command not found or not accessible to the controller account.</span>{#if r.hint}<span class="cell-sub">If not installed:</span><code class="wrap-any lsp-install" data-lsp-hint tabindex="0" title="Select to copy; run it on the controller host">{r.hint}</code>{/if}
+                    {:else if r.state === 'missing'}<span class="cell-sub">Command not found or not accessible to the controller account.</span>{#if r.hint}{@const hint = redactText(r.hint)}<span class="cell-sub">Install hint for the controller host:</span><code class="wrap-any lsp-install" data-lsp-hint>{hint}</code>
+                      {#if hint === r.hint}<button class="btn small" aria-label="Copy {r.language} install hint" onclick={() => copyHint(r)}>Copy hint</button>{/if}
+                      <span class="cell-sub" role="status">{copyResult[r.language] ?? ''}</span>{/if}
                     {:else}<span class="cell-sub" data-lsp-disabled-note>Turned off here: agents get no LSP diagnostics for {r.language}.</span>{/if}
                     {#if r.prerequisite}{#if r.state === 'installed'}<p class="hint xs prereq" data-lsp-prereq>Also needs {r.prerequisite}.</p>{:else}<p class="note warn slim" role="note" data-lsp-prereq><b>Needs</b> {r.prerequisite}.</p>{/if}{/if}
                   </td>

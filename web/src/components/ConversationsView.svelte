@@ -33,7 +33,7 @@
   let root = $state(null), msgs = $state(null), mErr = $state(''), focusId = $state(null);
   let mode = $state(''), replyTo = $state(null), recipient = $state(''), body = $state(''), fileInput = $state(), fileList = $state([]), sendErr = $state(''), sentNote = $state('');
   let token = 0, mToken = 0, generation = 0;
-  let browseThreads = $state(false);
+  let browseThreads = $state(false), hubView = $state();
 
   const shown = $derived(filterThreads(threads, {channel, participant, unread: unreadOnly}));
   const chanOpts = $derived(channelOptions(threads));
@@ -134,11 +134,12 @@
     if (!page || id === null || id === undefined || !proj) return;
     untrack(async () => {
       const origin = generation;
-      browseThreads = true;
       ui.convoFocus = null;
+      if (hubView && !hubView.mayLeave() || !allowDiscard(messageDraft)) return;
+      cancel(); browseThreads = true;
       try {
         const all = mapMessages(await api(messagesPath({project: proj}))), r = rootOf(id, new Map(all.map(m => [m.id, m])));
-        if (origin !== generation) return;
+        if (origin !== generation || mode) return;
         root = r; focusId = id; msgs = null; loadThread(r);
       } catch (e) { if (origin === generation) mErr = e.message; }
     });
@@ -202,7 +203,7 @@
   {:else}
   {#if page}
     {#key proj}
-      <ConversationHub project={proj} bind:browseThreads={() => browseThreads, value => {
+      <ConversationHub project={proj} bind:this={hubView} bind:browseThreads={() => browseThreads, value => {
         if (value || allowDiscard(messageDraft)) browseThreads = value;
       }} />
     {/key}
@@ -265,8 +266,14 @@
         {#if mode && canCompose}
           <form class="form cv-compose" aria-label={mode === 'reply' ? `Reply to message #${replyTo?.id}` : 'New message'} onsubmit={send} data-composer={mode}>
             {#if mode === 'reply' && replyTo}<p class="hint xs" data-replying>Replying to <b>#{replyTo.id}</b> from {replyTo.sender}{#if replyTo.channel} in #{replyTo.channel}{/if}.</p>{/if}
-            <Combo label="To agent" bind:value={recipient} options={agents ?? []} loading={agents === null && !agentErr} error={agentErr} empty="No agents are available in this project." placeholder="Search agents in this project" />
-            <p class="hint">Visible to the project. {recipient ? `Direct messages request a wake for ${recipient}.` : 'A direct message requests a wake for the selected agent.'}</p>
+            <Combo label="To agent" bind:value={() => recipient, next => {
+              if (recipient && next !== recipient && (body || fileList.length)) {
+                if (!confirm(`Discard the draft to ${recipient} and change the recipient?`)) return;
+                body = ''; clearFiles(); sendErr = '';
+              }
+              recipient = next;
+            }} options={agents ?? []} loading={agents === null && !agentErr} error={agentErr} empty="No agents are available in this project." placeholder="Search agents in this project" />
+            <p class="hint">Visible to the project. {recipient ? `This message requests a wake for ${recipient}.` : 'Choose the agent to wake.'} Channel posts in the hub wake only mentioned members.</p>
             <label class="field"><span>Message</span><textarea id="{pfx}-body" bind:value={body} rows="3" data-compose-body></textarea></label>
             <label class="field"><span>Files (optional)</span><input type="file" multiple bind:this={fileInput} onchange={onFiles} data-compose-files></label>
             {#if fileList.length}<ul class="plain msgl-files" aria-label="Files to send">{#each fileList as f (f.name)}<li class="msgl-file"><span>{f.name}</span><span class="faint xs num">{fmtBytes(f.size)}</span></li>{/each}</ul>{/if}

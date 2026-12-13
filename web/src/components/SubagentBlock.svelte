@@ -6,8 +6,8 @@
   // are drawn under its header, so they stay visible and can be answered.
   import AnswerText from './AnswerText.svelte';
   import SubagentTranscript from './SubagentTranscript.svelte';
-  import ToolGroup from './ToolGroup.svelte';
-  import {toolRuns} from '../lib/zen.js';
+  import LiveToolParts from './LiveToolParts.svelte';
+  import {workStats} from '../lib/zen.js';
   import RunGuidance from './RunGuidance.svelte';
   import {STATUS_LABEL, STATUS_TONE, usageText, asksIn} from '../lib/subagents.js';
   import {redactText, shortId} from '../lib/format.js';
@@ -18,11 +18,13 @@
   let userOpen = $state(null);
   const status = $derived(part?.status || 'lost');
   const running = $derived(status === 'running');
-  const open = $derived(userOpen ?? (!part?.recorded && running));
+  let readingSteps = $state(false);
+  const open = $derived(userOpen ?? (!part?.recorded && (running || readingSteps)));
   const live = $derived(!part?.recorded);
   const asks = $derived(live ? asksIn([part]) : []);
   const pendingAsks = $derived(asks.filter(a => a.part.kind === 'interaction' ? a.part.state === 'pending' : !a.part.orphan));
   const use = $derived(usageText(part?.usage));
+  const errors = $derived(workStats(part?.child?.parts).errors);
   const agent = $derived(part?.agent || 'subagent');
   const desc = $derived(part?.description || '');
   const name = $derived(`Subagent ${agent}${desc ? `: ${desc}` : ''}, ${STATUS_LABEL[status] ?? status}${use ? `, ${use}` : ''}`);
@@ -44,20 +46,19 @@
     </button>
     {#if running}<span class="sr" role="status">{agent} is running</span>{/if}
     {#if use}<span class="sub-u faint xs num" data-sub-usage>{use}</span>{/if}
+    {#if errors}<span class="badge" data-tone="bad">{errors} {errors === 1 ? 'error' : 'errors'}</span>{/if}
   </div>
   {#if !open && pendingAsks.length && renderPart}
     <div class="sub-asks" data-sub-hoisted={pendingAsks.length}>
       {#each pendingAsks as a (a.part.id + ':' + a.index)}<p class="hint xs">From subagent <b>{a.agent || agent}</b>:</p>{@render renderPart(a.owner, a.part, a.index)}{/each}
     </div>
   {/if}
-  <div class="sub-b" id={uid} hidden={!open}>
+  <div class="sub-b" id={uid} hidden={!open} onfocusin={() => readingSteps = true}
+    onfocusout={e => { if (!e.currentTarget.contains(e.relatedTarget)) readingSteps = false; }}>
     {#if open}
       {#if live}
         {#if part.prompt}<details class="disclosure flat inline sub-prompt"><summary>Task given</summary><div class="dbody"><p class="pre-wrap small">{redactText(part.prompt)}</p></div></details>{/if}
-        {#each toolRuns(part.child?.parts, p => p.kind === 'tool' && p) as g (g.key)}
-          {#if g.work}<ToolGroup count={g.items.length}>{#each g.items as x (x.index)}{@render renderPart?.(part.child, x.item, x.index)}{/each}</ToolGroup>
-          {:else}{@render renderPart?.(part.child, g.item, g.index)}{/if}
-        {/each}
+        <LiveToolParts owner={part.child} {renderPart} />
         {#if running && part.sessionId}<RunGuidance session={part.sessionId} name={agent} revision={part.child?.parts?.filter(p => p.kind === 'guidance').length ?? 0} />{/if}
         {#if running && !(part.child?.parts?.length)}<p class="hint xs" role="status" data-sub-waiting><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span> Starting {agent}...</p>{/if}
         {#if part.child?.streamError}<p class="note bad slim" role="alert" data-sub-error>{part.child.streamError}</p>{/if}

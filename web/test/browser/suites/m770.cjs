@@ -89,6 +89,8 @@ module.exports = suite('m770', [
     await search.fill('tester');
     await select(t, 'tester'); await section(t, 'Maintenance');
     await card(t, 'tester').getByRole('button', {name:'Reset home'}).click();
+    await t.page.keyboard.press('Escape');
+    assert.ok(await card(t,'tester').getByRole('button',{name:'Reset home'}).evaluate(e => e === document.activeElement));
     await t.rail().locator('.proj-item').filter({hasText:other.name}).click();
     await card(t, 'builder').waitFor();
     assert.equal(await search.inputValue(), '');
@@ -206,15 +208,19 @@ module.exports = suite('m770', [
     assert.match(await b.locator('[data-ws-lost]').innerText(), /agent home/);
     const reset = b.getByRole('button', {name: 'Reset home'});
     await reset.focus(); await t.page.keyboard.press('Enter');
-    await b.getByRole('button', {name: 'Confirm reset home'}).waitFor();
+    const dialog = t.page.getByRole('dialog');
+    await t.shot(`reset-confirmation-${t.vpName}.png`);
+    assert.equal(await dialog.count(), 1);
+    assert.match(await dialog.innerText(), /builder[\s\S]*agent home/i);
+    assert.ok(await dialog.getByRole('button', {name:'Cancel', exact:true}).evaluate(e => e === document.activeElement));
     assert.equal(posts.length, 0, 'the first press must only arm the reset');
-    await t.page.keyboard.press('Enter');
+    await dialog.getByRole('button', {name:'Confirm reset home'}).press('Enter');
     await b.locator('[data-ws-done]').waitFor();
     assert.deepEqual(posts[0], {method: 'POST', path: `/api/workstations/${P}/builder/reset`, body: {part: 'home'}});
     assert.match(await b.locator('[data-ws-done]').innerText(), /Home of builder reset/);
     // Everything, refused by the controller: the text shows in the row.
     await sel.selectOption('all');
-    await b.getByRole('button', {name: 'Reset everything'}).click(); await b.getByRole('button', {name: 'Confirm reset everything'}).click();
+    await b.getByRole('button', {name: 'Reset everything'}).click(); await dialog.getByRole('button', {name: 'Confirm reset everything'}).click();
     await b.locator('[data-row-error]').waitFor();
     assert.deepEqual(posts[1].body, {part: 'all'});
     assert.match(await b.locator('[data-row-error]').innerText(), /Reset failed: .*in use by a running command/);
@@ -276,7 +282,9 @@ module.exports = suite('m770', [
     assert.match(await row.innerText(), /10\.0 KiB[\s\S]*Home and overlay/);
     assert.equal(await row.locator('time').getAttribute('datetime'), '2026-12-01T08:00:00Z');
     await row.getByRole('button', {name: 'Restore snapshot'}).click();
-    const confirm = row.getByRole('button', {name: 'Confirm: replace home and overlay'});
+    const dialog = t.page.getByRole('dialog');
+    assert.match(await dialog.innerText(), /builder[\s\S]*home and overlay[\s\S]*later changes/i);
+    const confirm = dialog.getByRole('button', {name: 'Confirm restore'});
     await confirm.waitFor();
     assert.deepEqual(posts, []);
     await confirm.click();
@@ -301,6 +309,7 @@ module.exports = suite('m770', [
     await select(t, 'builder'); await section(t, 'Maintenance');
     assert.ok(await b.getByRole('button', {name: 'Reset overlay'}).isDisabled());
     assert.ok(await b.getByRole('button', {name: 'Take snapshot'}).isDisabled());
+    assert.doesNotMatch(await b.locator('[data-ws-lost]').innerText(), /take a snapshot/i);
     assert.ok(await b.getByLabel('Part to reset').isDisabled());
     assert.deepEqual(await b.locator('[data-role-need]').evaluateAll(es => es.map(e => e.dataset.roleNeed)), ['admin', 'admin', 'admin']);
     assert.ok(await b.getByRole('button', {name: 'Prune caches'}).isDisabled());
@@ -339,6 +348,7 @@ module.exports = suite('m770', [
       {at, role: 'assistant', text: 'All green.'}];
     H.fakeChat(t, {sessions: [H.SESS('ses-m770', 'Shell chat')], transcript: {'ses-m770': entries}});
     await chatOpen(t); await H.pick(t, 'Record in session', /Shell chat/);
+    await conv(t).getByRole('button', {name: '2 tool calls completed'}).press('Enter');
     const rows = conv(t).locator('[data-tool-call=managed_shell]'); await rows.nth(1).waitFor();
     const r0 = rows.nth(0), chips = r0.locator('summary [data-shell-footer] [data-foot]');
     assert.deepEqual(await chips.allInnerTexts(), ['default', 'crates/harness', 'env +2', 'venv .venv', 'exit 0']);

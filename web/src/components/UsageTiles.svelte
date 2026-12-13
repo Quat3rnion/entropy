@@ -4,6 +4,7 @@
   import {usageTiles, outputSpeed} from '../lib/format.js';
   import ApiEquivalentEstimate from './ApiEquivalentEstimate.svelte';
   let {summary = null, error = '', label = 'Usage', compact = false} = $props();
+  const uid = $props.id();
   const tiles = $derived(usageTiles(summary));
   const sp = $derived(outputSpeed(summary));
 </script>
@@ -14,14 +15,14 @@
   {:else}
     <dl class="u-tiles">
       {#each tiles as t (t.key)}
-        <div class="u-tile" data-tile={t.key} data-tone={t.tone} class:lead={t.key === 'speed'} title={t.note ?? ''}>
+        <div class="u-tile" data-tile={t.key} data-tone={t.tone} class:lead={t.key === 'speed'}>
           <dt>{t.label}</dt>
-          <dd><span class="u-val" class:unk={t.value === 'unknown' || t.value === 'not reported'}>{t.value}</span>{#if t.unit}<span class="u-unit">{t.unit}</span>{/if}
+          <dd aria-describedby={t.key === 'speed' ? `speed-${uid}` : undefined}><span class="u-val" class:unk={t.value === 'unknown' || t.value === 'not reported'}>{t.value}</span>{#if t.unit}<span class="u-unit">{t.unit}</span>{/if}
             {#if t.key === 'cost'}<ApiEquivalentEstimate value={summary.api_equivalent_cost} />{/if}
           </dd>
         </div>
       {/each}
     </dl>
-    <p class="hint xs" data-speed-note data-source={sp.source}>{sp.why}{summary.records ? ` ${summary.records} usage ${summary.records === 1 ? 'record' : 'records'}.` : ''}</p>
+    <p class="hint xs" id="speed-{uid}" data-speed-note data-source={sp.source}>{sp.why}{summary.records ? ` ${summary.records} usage ${summary.records === 1 ? 'record' : 'records'}.` : ''}</p>
   {/if}
 </div>

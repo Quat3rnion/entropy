@@ -37,6 +37,64 @@ async function dragTo(t, id, status) {
 const mockMove = (t, handler) => fake(t.page).route(['POST /api/cards/{card}/move'], handler);
 
 module.exports = suite('explorer', [
+  {name: '5.15 Files restores a verified selection only in its checkout', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+    const filename = 'settings-' + 'long-name-'.repeat(8) + '.conf';
+    const f = (path, kind = 'file') => ({name: path.split('/').pop(), path, kind, size: 12});
+    let directory = '/fixture/checkout', readsAfterMove = 0;
+    const file = 'src/' + filename;
+    await fake(t.page).route(['GET /api/projects'], r => json(r, t.data.projects.map(p => ({...p, directory}))));
+    await fake(t.page).route(['GET /api/fs/project'], r => json(r, new URL(r.request().url()).searchParams.get('path') ? [f(file)] : [f('docs', 'directory'), f('src', 'directory')]));
+    await fake(t.page).route(['GET /api/fs/read'], r => {
+      if (directory === '/fixture/moved') readsAfterMove++;
+      return json(r, {path: file, text: 'password=hunter2hunter2\nREGION=eu', truncated: false});
+    });
+    await openFiles(t);
+    await t.shot(`515-tree-${t.vpName}.png`);
+    await item(t, 'docs').press('s');
+    assert.equal(await t.page.evaluate(() => document.activeElement.dataset.path), 'src');
+    await item(t, 'src').press('Enter'); await item(t, file).waitFor();
+    if (t.vpName === 'mobile') {
+      const cdp = await t.ctx.newCDPSession(t.page);
+      await cdp.send('Emulation.setTouchEmulationEnabled', {enabled: true});
+      await item(t, file).scrollIntoViewIfNeeded();
+      const b = await item(t, file).boundingBox(); assert.ok(b.height >= 44);
+      await cdp.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [{x: b.x + 30, y: b.y + b.height / 2}]});
+      await cdp.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
+    } else await item(t, file).press('Enter');
+    const preview = t.page.getByLabel('Contents of ' + file);
+    await preview.waitFor(); assert.doesNotMatch(await preview.innerText(), /hunter2hunter2/);
+    assert.match(await preview.innerText(), /REGION=eu/); assert.equal(await preview.evaluate(e => e.isContentEditable), false);
+    await t.ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await t.page.getByRole('button', {name: 'Copy file path'}).click();
+    assert.equal(await t.page.evaluate(() => navigator.clipboard.readText()), file);
+    await t.shot(`515-preview-${t.vpName}.png`);
+    await t.go('board'); await t.go('files'); await preview.waitFor();
+    assert.equal(await item(t, file).getAttribute('aria-selected'), 'true');
+    await t.go('board'); directory = '/fixture/moved'; await t.go('files');
+    await t.page.getByRole('region', {name: 'Files', exact: true}).getByText(directory, {exact: true}).waitFor({timeout: 12000});
+    assert.equal(await tree(t).locator('[aria-selected=true]').count(), 0);
+    assert.equal(await preview.count(), 0);
+    assert.equal(readsAfterMove, 0, 'navigation restored a path before checking the current checkout');
+  }},
+  {name: '5.15 picker announces the directory and selects a typed match only on activation', viewports: ['desktop', 'mobile'], fn: async t => {
+    const root = '/fixture/root';
+    await fake(t.page).json('GET /api/fs/roots', [root]);
+    await fake(t.page).route(['GET /api/fs/browse'], r => json(r, new URL(r.request().url()).searchParams.get('path') === root
+      ? ['source', 'specs'].map(name => ({name, path: `${root}/${name}`, kind: 'directory', size: 0})) : []));
+    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Enroll existing checkout'}).click();
+    await t.createForm().getByRole('button', {name: 'Browse...'}).click();
+    const dlg = t.page.getByRole('dialog'); await dlg.getByRole('button', {name: root}).press('Enter');
+    const source = dlg.getByRole('button', {name: 'source'}); await source.waitFor();
+    if (t.vpName === 'mobile') assert.ok((await source.boundingBox()).height >= 44);
+    await t.shot(`515-picker-${t.vpName}.png`);
+    await source.focus(); await t.page.keyboard.type('sp');
+    assert.equal(await t.page.evaluate(() => document.activeElement.textContent.trim()), 'specs');
+    await t.page.keyboard.press('Enter');
+    await dlg.getByRole('status').filter({hasText: `Directory: ${root}/specs`}).waitFor();
+    await dlg.getByRole('button', {name: 'Choose this directory'}).press('Enter');
+    await dlg.waitFor({state: 'detached'});
+    assert.equal(await t.createForm().locator('output.pf-out').innerText(), `${root}/specs`);
+  }},
   // ================= Files view =================
   {name: 'Files state: relocation clears cached files and rejects a late directory listing', viewports: ['desktop', 'mobile'], needs: ['directory'], fn: async t => {
     let moved = false;

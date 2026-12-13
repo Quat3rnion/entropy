@@ -13,7 +13,8 @@
   let hub = $state(null), problem = $state(''), query = $state('');
   let room = $state(''), direct = $state(false), rows = $state(null), error = $state('');
   let log = $state(), serial = 0, reading = false, stopped = false;
-  let roomKey = $state();
+  let roomKey = $state(), composer = $state();
+  export function mayLeave() { return !composer || composer.mayLeave(); }
   const identity = row => row.room_key ?? `legacy:${row.name}`;
   const channel = $derived(!direct && hub?.channels.find(c => c.name === room && c.room_key === roomKey));
   const duplicates = $derived.by(() => {
@@ -68,8 +69,10 @@
       }
       if (!browseThreads && room) await timeline();
     } catch (e) {
-      problem = e.status === 404 ? 'This controller does not support channels and direct messages.' : e.message;
-      if (!hub) browseThreads = true;
+      if (stopped) return;
+      problem = e.status === 404 ? 'This controller has no conversation hub (HTTP 404). Use the thread list or update the controller.'
+        : `Could not refresh channels and direct messages: ${e.message}`;
+      if (!hub && e.status === 404) browseThreads = true;
     } finally { reading = false; }
   }
   async function timeline() {
@@ -86,6 +89,8 @@
     } catch (e) { if (id === serial) error = e.message; }
   }
   function choose(row, dm) {
+    if (direct === dm && room === row.name && (dm || roomKey === row.room_key)) { expanded = false; return; }
+    if (!mayLeave()) return;
     room = row.name; roomKey = dm ? undefined : row.room_key; direct = dm;
     rows = reply = null; error = failure = invite = ''; managing = expanded = false;
     timeline();
@@ -94,6 +99,7 @@
   async function change(action, agent) {
     const name = action === 'create' ? newName.trim().replace(/^#/, '') : room;
     if (!name || manageNeed || ui.busy) return;
+    if (action === 'leave' && !mayLeave()) return;
     failure = '';
     const room_key = action === 'create' ? undefined : roomKey;
     const ok = await submit(() => post('/messages/channels', {project, name, room_key, action, agent}), 'Channel updated.', name);
@@ -128,7 +134,11 @@
 </script>
 
 {#if problem}
-  <div class="note warn slim between" role="status">{problem}<button class="btn small" onclick={refresh}>Retry hub</button></div>
+  <div class="note warn slim between" role="status">{problem}
+    <div class="cluster"><button class="btn small" onclick={refresh}>Retry hub</button>
+      {#if !hub && !browseThreads}<button class="btn small" onclick={() => browseThreads = true}>Browse all threads</button>{/if}
+    </div>
+  </div>
 {:else if !hub}<p class="hint" role="status">Loading conversations…</p>{/if}
 {#if hub}
   {#if browseThreads}
@@ -161,7 +171,7 @@
             {:else}<p class="hint">{query ? 'No matches' : dm ? 'No agents available' : 'No channels yet'}</p>{/each}
           {/each}
         </div>
-        <button class="btn small" disabled={ui.busy} onclick={() => browseThreads = true}>Browse all threads</button>
+        <button class="btn small" disabled={ui.busy} onclick={() => { if (mayLeave()) browseThreads = true; }}>Browse all threads</button>
       </nav>
       <section aria-labelledby="room-heading">
         <header>
@@ -207,6 +217,10 @@
                     {#if session}<button class="link" onclick={() => { ui.session = session.value; ui.view = 'sessions'; }}>Session: {redactText(session.label)}</button>{/if}
                     {#if row.card && !card}<span class="hint">{ui.cardList === null && !ui.cardsError ? 'Loading card…' : 'Card unavailable'}</span>{/if}
                     {#if row.session && !session}<span class="hint">{ui.sessions === null && !ui.sessionsError ? 'Loading session…' : 'Session unavailable'}</span>{/if}
+                    {#if !reactNeed || row.reactions?.length}
+                    <details class="reaction-list">
+                      <summary>Reactions{#if row.reactions?.length} <span class="count">{row.reactions.reduce((sum, r) => sum + r.count, 0)}</span>{/if}</summary>
+                      <div class="cluster">
                     {#each [...new Set([...(row.reactions ?? []).map(r => r.emoji), ...reactions])] as emoji}
                       {@const reaction = row.reactions?.find(r => r.emoji === emoji)}
                       {#if reaction || !reactNeed}
@@ -214,6 +228,9 @@
                           aria-label="React with {emoji}" onclick={() => react(msg.id, emoji)}>{emoji}{reaction ? ` ${reaction.count}` : ''}</button>
                       {/if}
                     {/each}
+                      </div>
+                    </details>
+                    {/if}
                   </div>
                 </li>
               {:else}<li class="empty left"><h3>No messages yet</h3></li>{/each}
@@ -222,7 +239,7 @@
           {#if sendNeed}<RoleNeed need={sendNeed} what="Send a message" />
           {:else if direct || joined}
             {#key JSON.stringify([direct, room, roomKey])}
-              <HubComposer {project} {direct} {room} {roomKey} names={members} {cards} {sessions} bind:reply refresh={timeline} />
+              <HubComposer bind:this={composer} {project} {direct} {room} {roomKey} stale={!!problem} names={members} {cards} {sessions} bind:reply refresh={timeline} />
             {/key}
           {:else}<p class="hint">Join this channel to post or reply.</p>{/if}
         {:else}<p class="hint">Choose an available channel or agent.</p>{/if}
@@ -240,6 +257,7 @@
   .category { margin-bottom: var(--s-2); }
   .category:not(:first-child) { margin-top: var(--s-4); }
   .actions { margin-top: var(--s-1); gap: var(--s-1); }
+  .reaction-list summary { cursor: pointer; padding: var(--s-1); min-height: var(--ctl-sm); }
   .actions [aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); }
   .destination { display: flex; align-items: center; gap: var(--s-2); width: 100%; text-align: left; padding: var(--s-2); border: 0; border-radius: var(--r-md); background: transparent; min-height: var(--ctl); }
   .destination:hover { background: var(--surface); }

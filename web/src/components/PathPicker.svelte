@@ -3,7 +3,8 @@
   // GET /api/fs/browse. The controller keeps every path inside its allowed roots; nothing is typed.
   import InfoNote from './InfoNote.svelte';
   import {tick} from 'svelte';
-  import {api, enc} from '../lib/api.js';
+  import {api} from '../lib/api.js';
+  import {pathTypeahead} from '../lib/pathTypeahead.js';
   import {pickerCrumbs, encPath, unsafePath} from '../lib/format.js';
   let {title = 'Choose a directory', initial = '', onselect, onclose} = $props();
   let roots = $state(null), rootsError = $state(''), path = $state(''), entries = $state(null), error = $state(''), loading = $state(false), dialog = $state(), token = 0;
@@ -12,14 +13,20 @@
   const hidden = $derived((entries ?? []).length - dirs.length);
   const opener = typeof document !== 'undefined' ? document.activeElement : null;
   const portal = node => { document.body.appendChild(node); return {destroy() { node.remove(); }}; };
+  let matchName = pathTypeahead(), copyNote = $state('');
+  async function copyPath() {
+    const current = path;
+    try { await navigator.clipboard.writeText(current); if (current === path) copyNote = 'Path copied.'; }
+    catch { if (current === path) copyNote = 'Copy failed. Select and copy the path instead.'; }
+  }
 
   async function loadRoots() {
     try { roots = await api('/fs/roots'); rootsError = ''; } catch (e) { rootsError = e.message; roots = []; }
     if (initial && roots?.some(r => initial === r || initial.startsWith(r + '/'))) await go(initial);
   }
   async function go(p) {
-    path = p; error = ''; if (!p) { entries = null; return; }
-    const t = ++token; loading = true; entries = null;
+    const t = ++token; path = p; error = ''; entries = null; loading = !!p; copyNote = ''; matchName = pathTypeahead();
+    if (!p) { await tick(); (dialog?.querySelector('[data-first]') ?? dialog)?.focus(); return; }
     try { const r = await api('/fs/browse?path=' + encPath(p)); if (t === token) entries = r; } catch (e) { if (t === token) error = e.message; }
     // Keep focus inside the dialog: the clicked row is gone after a reload, so fall back to the first row or the dialog itself.
     if (t === token) { loading = false; await tick(); (dialog?.querySelector('[data-first]') ?? dialog)?.focus(); }
@@ -35,6 +42,10 @@
     } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && e.target.closest('.pk-list')) {
       e.preventDefault(); const rows = [...dialog.querySelectorAll('.pk-list button')]; const i = rows.indexOf(document.activeElement);
       rows[Math.max(0, Math.min(rows.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))]?.focus();
+    } else if (e.target.closest('.pk-list')) {
+      const rows = [...dialog.querySelectorAll('.pk-row')];
+      const n = matchName(e, rows.map(row => row.querySelector('.grow').textContent.trim().split('/').filter(Boolean).at(-1) || '/'), rows.indexOf(document.activeElement));
+      if (n >= 0) { e.preventDefault(); rows[n].focus(); }
     }
   }
 </script>
@@ -52,6 +63,7 @@
     </ol>
   </nav>
   <div class="dialog-body">
+    <span class:sr={!copyNote} role="status">{copyNote || (path ? `${loading ? 'Opening' : error ? 'Unavailable' : 'Directory'}: ${path}` : 'Allowed roots')}</span>
     {#if rootsError}<p class="note bad" role="alert">The allowed roots could not be loaded: {rootsError}</p>
     {:else if roots === null}<p class="hint">Loading roots...</p>
     {:else if !path}
@@ -61,7 +73,7 @@
     {:else if error}<p class="note bad" role="alert">Could not open {path}: {error}</p>
     {:else if loading || entries === null}<p class="hint">Loading {path}...</p>
     {:else}
-      <p class="small muted truncate" title={path}>{path}</p>
+      <p class="small muted path-line">{path} <button class="btn small" onclick={copyPath}>Copy path</button></p>
       {#if !dirs.length}<div class="empty left"><p>No sub-directories here.{hidden ? ` ${hidden} ${hidden === 1 ? 'file is' : 'files are'} not shown.` : ''} You can still choose this directory.</p></div>
       {:else}<ul class="plain pk-list" aria-label="Directories in {path}">{#each dirs as d, i (d.path)}<li><button class="pk-row" data-first={i === 0 || undefined} onclick={() => go(d.path)}><span class="pk-ico" aria-hidden="true"></span><span class="truncate grow" title={d.path}>{d.name}</span>{#if unsafePath(d.path)}<span class="badge warn xs" title="The controller does not decode spaces or special characters in paths, so this folder may not open">special name</span>{/if}</button></li>{/each}</ul>
         {#if hidden}<p class="faint xs">{hidden} {hidden === 1 ? 'file is' : 'files are'} not shown. Hidden folders, target and node_modules are not listed by the controller.</p>{/if}{/if}
@@ -74,3 +86,9 @@
     <button class="btn small primary" disabled={!path || !!error || loading || entries === null} onclick={() => onselect(path)}>Choose this directory</button>
   </footer>
 </div>
+
+<style>
+  .path-line, .pk-row .grow { overflow-wrap: anywhere; white-space: normal; }
+  .dialog-body { grid-template-columns: minmax(0, 1fr); }
+  @media (pointer: coarse), (max-width: 760px) { .pk-row { min-height: 44px; } }
+</style>

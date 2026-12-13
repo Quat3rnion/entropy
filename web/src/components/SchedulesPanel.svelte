@@ -12,6 +12,8 @@
   const adminNeed = $derived(need('POST', '/schedules'));
   import {api, post, del, enc} from '../lib/api.js';
   import {profileOptions, profilesPath} from '../lib/profiles.js';
+  import {localAndUtc, nextDaily, intervalExample} from '../lib/scheduleTime.js';
+  import {intervalSeconds, kindProblem} from '../lib/settings.js';
   import {projectOptions, cardOptions, relTime, clock, shortId, redactText} from '../lib/format.js';
   import {UNITS, blankSchedule, scheduleProblem, schedulePayload, frequentWarning, kindText, normaliseKind, sortSchedules, targetOf, runResult, runsSummary, waitingReason} from '../lib/settings.js';
 
@@ -25,6 +27,8 @@
   const rowsSorted = $derived(sortSchedules(list));
   const problem = $derived(scheduleProblem(f));
   const warn = $derived(frequentWarning(f));
+  const preview = $derived(showForm && f.type === 'daily' ? nextDaily(f.time, ui.now) : '');
+  const example = $derived(showForm && f.type === 'interval' && !kindProblem(f) ? intervalExample(intervalSeconds(f), Date.now()) : '');
   const missing = $derived(err && /\(404\)/.test(err));
   const cardTitle = id => (cards ?? []).find(c => c.id === id)?.title;
   const cardHref = (pid, id) => `?project=${enc(pid)}&view=board#card-${enc(id)}`;
@@ -96,8 +100,8 @@
               <dl class="kv small-kv">
                 <dt>Runs</dt><dd data-sched-target>{t?.type === 'prompt' ? (s.profile_id && s.profile_id !== 'general' ? 'a prompt sent to the selected profile' : 'a prompt sent to orchestrator chat') : t?.type === 'card' ? 'a card, readied and dispatched' : 'unknown target'}</dd>
                 {#if s.profile_id}<dt>Profile</dt><dd>{owner?.name ?? 'Unavailable'}{owner?.archived ? ' (archived)' : ''}</dd>{/if}
-                <dt>Next</dt><dd data-next>{#if s.enabled}<time datetime={s.next_at} title={clock(s.next_at)}>{relTime(s.next_at, ui.now)}</time> <span class="faint">{clock(s.next_at)}</span>{:else}<span class="muted">not while disabled</span>{/if}</dd>
-                <dt>Last run</dt><dd data-last>{#if s.last_at}<time datetime={s.last_at} title={clock(s.last_at)}>{relTime(s.last_at, ui.now)}</time>{:else}<span class="muted">never</span>{/if}</dd>
+                <dt>Next</dt><dd data-next>{#if s.enabled}<time datetime={s.next_at}>{localAndUtc(s.next_at)}</time>{:else}<span class="muted">not while disabled</span>{/if}</dd>
+                <dt>Last run</dt><dd data-last>{#if s.last_at}<time datetime={s.last_at}>{relTime(s.last_at, ui.now)} · {localAndUtc(s.last_at)}</time>{:else}<span class="muted">never</span>{/if}</dd>
                 {#if t?.type === 'card'}<dt>Card</dt><dd><code class="faint">{shortId(t.id)}</code></dd>{/if}
               </dl>
               {#if r}
@@ -141,12 +145,14 @@
         <div class="field"><span id="st-{uid}">Repeat</span>
           <div class="seg" role="group" aria-labelledby="st-{uid}"><button type="button" aria-pressed={f.type === 'daily'} onclick={() => (f.type = 'daily')}>Daily at a time</button><button type="button" aria-pressed={f.type === 'interval'} onclick={() => (f.type = 'interval')}>Every interval</button></div></div>
         {#if f.type === 'daily'}
-          <label class="field narrow-field"><span>Time of day (UTC)</span><input type="time" bind:value={f.time} required></label>
+          <label class="field narrow-field"><span>Time of day (UTC)</span><input type="time" bind:value={f.time} aria-describedby={preview ? `preview-${uid}` : undefined} required></label>
+          {#if preview}<p class="hint" id="preview-{uid}">Next daily time: <time datetime={preview}>{localAndUtc(preview)}</time></p>{/if}
         {:else}
           <div class="split">
             <label class="field"><span>Every</span><input type="number" min="1" step="1" bind:value={f.every} required></label>
             <label class="field"><span>Unit</span><select bind:value={f.unit}>{#each UNITS as [u] (u)}<option value={u}>{u}</option>{/each}</select></label>
           </div>
+          {#if example}<p class="hint">Example first run for this interval: <time datetime={example}>{localAndUtc(example)}</time>. The interval starts when the controller creates the schedule.</p>{/if}
         {/if}
         {#if warn}<p class="hint warn-t" data-frequent>{warn}</p>{/if}
         <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !!adminNeed}>Create schedule</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>

@@ -2,12 +2,12 @@
   // Normal mode keeps individual tool results mounted so that open rows and Raw survive toggling.
   let {count, children} = $props();
   const id = $props.id();
-  let open = $state(true);
+  let open = $state(false);
 </script>
 
 <div class="tool-group" data-tool-group>
   <button type="button" aria-controls={id} aria-expanded={open} onclick={() => open = !open}>
-    <span class="think-chev" aria-hidden="true"></span>{count} tool calls
+    <span class="think-chev" aria-hidden="true"></span>{count} tool calls completed
   </button>
   <div class="rows" id={id} hidden={!open}>{@render children()}</div>
 </div>

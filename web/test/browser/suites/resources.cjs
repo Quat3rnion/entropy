@@ -155,6 +155,7 @@ module.exports = suite('resources', [
     await inp.fill('0'); assert.match(await b.locator('[data-problem]').innerText(), /1 to 256/); assert.ok(await b.locator('[data-capacity-save]').isDisabled());
     await inp.fill('1'); await b.locator('[data-capacity-save]').click();
     const dlg = b.locator('[data-capacity-confirm]'); await dlg.waitFor();
+    assert.ok(await dlg.locator('[data-capacity-confirm-no]').evaluate(e => e === document.activeElement));
     assert.match(await dlg.innerText(), /Lower build from 4 to 1\? 2 holders have a build slot now\. They finish normally; no work is stopped\. New tickets wait until fewer than 1 slot is in use\./);
     assert.equal(calls.length, 1, 'the decrease was sent before confirmation');
     await b.locator('[data-capacity-confirm]').evaluate(e => e.scrollIntoView({block: 'center'})); await t.shot(`resources-decrease-${t.vpName}.png`);
@@ -169,6 +170,7 @@ module.exports = suite('resources', [
     const g = res(t, 'gpu'), input = g.locator('[data-capacity-input]'), save = g.locator('[data-capacity-save]');
     await input.fill('2'); await save.click();
     await g.locator('[data-problem]').getByText(/Capacity save refused/).waitFor();
+    assert.match(await input.getAttribute('aria-describedby'), /cap-problem/);
     await input.fill('3');
     assert.ok(await save.isEnabled(), 'changing the value must clear the previous error');
     await save.click(); await g.locator('[data-capacity-saved]').waitFor();
@@ -240,7 +242,9 @@ module.exports = suite('resources', [
     await ev(t, 'tool_call', {id: 'r2', name: 'resource_status', arguments: {}});
     await ev(t, 'tool_result', {id: 'r2', name: 'resource_status', output: JSON.stringify({resources: initial().resources.slice(0, 2), settings: SETTINGS}), truncated: false});
     await ev(t, 'done', {text: 'Built.', model: 'm', thinking: null, tool_calls: [], actions: [], commands: [], skills: []}); await t.page.waitForFunction(() => !document.querySelector('[data-streaming]'));
+    await a.getByRole('button', {name: '3 tool calls completed'}).press('Enter');
     const acq = a.locator('[data-tool-call=resource_acquire]');
+    await acq.waitFor();
     assert.equal((await acq.locator('[data-tool-summary]').innerText()).replace(/\s+/g, ' ').trim(), 'Ask for a slot on gpu');
     assert.equal(await acq.locator('[data-chip=resource]').innerText(), 'held');
     await acq.locator('summary').focus(); await t.page.keyboard.press('Enter');

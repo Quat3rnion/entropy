@@ -35,6 +35,8 @@ module.exports = suite('ops-fixes', [
     await t.page.waitForFunction(() => document.querySelector('[data-sessions-count]')?.textContent === '2');
     assert.equal(await t.page.locator('[data-session-row]').count(), 2);
     // OP-22: on a phone the actions sit under the goal, and Pin has the tone of Archive.
+    assert.equal(await row.locator('.pin').isVisible(), false);
+    await row.locator('summary').press('Enter');
     const m = await row.evaluate(r => { const title = r.querySelector('.title'), btn = r.querySelector('.rowbtn').getBoundingClientRect(), acts = r.querySelector('.acts').getBoundingClientRect();
       const pin = getComputedStyle(r.querySelector('.pin')).color, arch = getComputedStyle(r.querySelector('.acts .btn:not(.pin)')).color;
       return {titleW: title.clientWidth, below: acts.top >= btn.bottom - 1, pin, arch}; });

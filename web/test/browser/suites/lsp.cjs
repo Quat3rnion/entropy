@@ -46,6 +46,26 @@ function fakeLsp(t, {overrides = [], failPut = '', status = 200} = {}) {
 }
 
 module.exports = suite('lsp', [
+  {name: '5.13: copy a language server install hint without running it', viewports: ['desktop', 'mobile'], noWaitRows: true, fn: async t => {
+    await fake(t.page).route(['GET /api/lsp'], r => json(r, {servers: [
+      {language: 'python', command: 'pyright-langserver', installed: false, install_hint: 'npm install -g pyright'},
+      {language: 'test', command: 'test-server', installed: false, install_hint: 'API_TOKEN=fixture-secret-value install'}
+    ], overrides: []}));
+    await panel(t);
+    assert.doesNotMatch(await row(t, 'test').innerText(), /fixture-secret-value/);
+    assert.equal(await row(t, 'test').getByRole('button', {name: /Copy/}).count(), 0);
+    const py = row(t, 'python'), hint = py.locator('[data-lsp-hint]');
+    await hint.scrollIntoViewIfNeeded(); await t.shot(`install-hint-${t.vpName}.png`);
+    const copy = py.getByRole('button', {name: 'Copy python install hint'});
+    assert.ok(await copy.isVisible(), 'no Copy action for the install hint');
+    await t.ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await copy.focus(); await t.page.keyboard.press('Enter');
+    await py.getByRole('status').filter({hasText: 'Copied'}).waitFor();
+    assert.equal(await t.page.evaluate(() => navigator.clipboard.readText()), 'npm install -g pyright');
+    await t.page.evaluate(() => { navigator.clipboard.writeText = async () => { throw new Error('denied'); }; });
+    await copy.click(); await py.getByRole('status').filter({hasText: 'Select the hint'}).waitFor();
+    await noOverflow(t);
+  }},
   {name: 'lsp: Check installed servers requests a fresh read, reports progress and shows the new results', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
     let reads = 0, release;
     const pending = new Promise(resolve => { release = resolve; });

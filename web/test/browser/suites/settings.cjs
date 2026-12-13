@@ -95,6 +95,20 @@ module.exports = suite('settings', [
     mode = 401; await go(false); await t.page.locator('[data-signin]').waitFor(); assert.match(await t.page.locator('[data-expired]').innerText(), /Your session ended[\s\S]*Control Center/);
   }},
   // ================= schedules =================
+  {name: '5.13: daily schedule previews the next local date and exact UTC before saving', viewports: ['desktop', 'mobile'], noWaitRows: true, needs: ['project'], fn: async t => {
+    fakeSchedules(t); await cc(t, 'Schedules');
+    await t.page.getByRole('button', {name: 'Add schedule'}).click();
+    const input = t.page.getByLabel(/^Time of day/);
+    await input.fill('23:45'); await input.scrollIntoViewIfNeeded(); await t.shot(`daily-time-${t.vpName}.png`);
+    const preview = t.page.locator('#sc-form time');
+    assert.ok(await preview.isVisible(), 'no date and time preview');
+    assert.match(await preview.innerText(), /Local:.*UTC:.*23:45:00Z/s);
+    await input.fill(''); assert.equal(await preview.count(), 0);
+    await t.page.getByRole('button', {name: 'Every interval'}).click();
+    assert.match(await preview.innerText(), /Local:.*UTC:/);
+    await t.page.getByLabel('Every', {exact: true}).fill('0'); assert.equal(await preview.count(), 0);
+    await noOverflow(t);
+  }},
   {name: 'schedules: the list is read for the chosen project, shows card, kind (both controller shapes), state, next and last run; an empty project says so', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const P = t.data.projectId, c = cardsOf(t); const st = fakeSchedules(t, [SCH(1, {card_id: c[0].id, project_id: P, kind: {type: 'daily', time: '06:30'}}), SCH(2, {card_id: c[1].id, project_id: P, kind: {interval: {seconds: 7200}}, enabled: false, last_at: at}), SCH(3, {card_id: 'card-gone', project_id: P}), SCH(4, {project_id: 'prj-other'}), SCH(5, {card_id: '', project_id: P, target: {type: 'prompt', text: 'Summarise the board API_TOKEN=hunter2hunter2'}, kind: {type: 'interval', seconds: 86400}}), SCH(6, {card_id: c[0].id, project_id: P, target: undefined})]);
     await cc(t, 'Schedules'); await t.page.locator('[data-schedule]').first().waitFor(); assert.equal(st.gets[0], '?project=' + encodeURIComponent(P)); assert.equal(await t.page.locator('[data-schedule]').count(), 5); assert.equal(await t.page.locator('#cc-panel [data-count]').innerText(), '5');

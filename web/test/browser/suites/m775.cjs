@@ -108,7 +108,13 @@ module.exports = suite('m775', [
     await open();
     await cv.getByRole('button', {name: /#release.*card.*2 unread/i, pressed: true}).waitFor({timeout: 2000});
     await noOverflow(t); await t.shot(`hub-collision-${t.vpName}.png`);
-    await cv.getByRole('button', {name: /#release.*named.*1 unread/i, pressed: false}).press('Enter');
+    const other = cv.getByRole('button', {name: /#release.*named.*1 unread/i, pressed: false});
+    page.once('dialog', d => d.dismiss());
+    await other.press('Enter');
+    assert.equal(await body.inputValue(), 'Card draft');
+    assert.equal(posts.length, 0);
+    page.once('dialog', d => d.accept());
+    await other.press('Enter');
     await check(1);
     assert.equal(await cv.getByText(/card\.txt ·/).count(), 0);
     assert.equal(await cv.getByRole('button', {name: 'Cancel reply'}).count(), 0);
@@ -160,7 +166,8 @@ module.exports = suite('m775', [
     if (t.vpName === 'mobile') await directory.click();
     await cv.getByText('The release checks are ready.').waitFor();
     await noOverflow(t); await t.shot(`hub-channel-${t.vpName}.png`);
-    await cv.getByRole('button', {name: 'React with 👍'}).click({timeout: 2000});
+    await cv.locator('summary').filter({hasText: /^Reactions/}).press('Enter', {timeout: 2000});
+    await cv.getByRole('button', {name: 'React with 👍'}).press('Enter');
     await cv.locator('[data-msg-reply]').click();
     const body = cv.getByLabel('Message', {exact: true});
     await body.fill('Review @rea'); await body.press('ArrowDown'); await body.press('Enter');
@@ -202,13 +209,39 @@ module.exports = suite('m775', [
     assert.ok(await cv.getByRole('button', {name: 'Join channel'}).isDisabled());
     assert.equal(await cv.locator('textarea,[data-msg-reply],button[aria-label^="React with"]').count(), 0);
   }},
-  {name: 'project hub: invalid channel data falls back to threads', needs: ['project'], fn: async t => {
+  {name: 'project hub: invalid channel data offers retry without switching to threads', needs: ['project'], fn: async t => {
     const mocks = fake(t.page);
     await mocks.json('GET /api/messages/hub', {me: 'operator', channels: [{name: 'release'}], agents: []});
     await mocks.json('GET /api/messages/threads', THREADS);
     await t.open({view: 'conversations'});
     await t.page.getByText(/channel list is unavailable/).waitFor({timeout: 2000});
-    await t.page.locator('[data-thread="40"]').waitFor();
+    assert.equal(await t.page.locator('[data-thread="40"]').count(), 0);
+  }},
+  {name: '5.09 retrying a disconnected hub keeps the DM and never sends the draft', viewports: ['desktop','mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const {page} = t, mocks = fake(page);
+    let offline = false, posts = 0;
+    await mocks.route(['GET /api/messages/hub'], r => offline ? r.abort('failed') : json(r, {
+      me: 'operator', channels: [{name: 'release', members: ['operator']}], agents: [{name: 'reader'}]
+    }));
+    await mocks.json('GET /api/messages', []);
+    await mocks.route(['POST /api/messages'], r => { posts++; return json(r, {id: 43}, 201); });
+    await t.open({view: 'conversations'});
+    const cv = page.locator('[data-conversations=cv]');
+    if (t.vpName === 'mobile') await cv.getByRole('button', {name: 'Choose conversation'}).click();
+    await cv.getByRole('button', {name: /@reader/}).click();
+    const body = cv.getByLabel('Message', {exact: true});
+    await body.fill('Only for reader');
+    offline = true;
+    const retry = cv.getByRole('button', {name: 'Retry hub'});
+    await retry.waitFor({timeout: 8000});
+    assert(await cv.getByRole('button', {name: 'Send message'}).isDisabled());
+    await t.shot(`hub-offline-${t.vpName}.png`);
+    offline = false;
+    await retry.press('Enter'); await retry.waitFor({state: 'hidden'});
+    assert.equal(await cv.locator('#room-heading').innerText(), '@reader');
+    assert.equal(await body.inputValue(), 'Only for reader');
+    assert(await cv.getByRole('button', {name: 'Send message'}).isEnabled());
+    assert.equal(posts, 0);
   }},
   {name: 'project hub: long timeline opens at the latest delivery and explains unavailable work', needs: ['project'], fn: async t => {
     const mocks = fake(t.page);
@@ -236,6 +269,10 @@ module.exports = suite('m775', [
     assert.equal(await text.inputValue(), 'Private draft');
     assert.equal(await files.evaluate(el => el.files.length), 1);
     assert.ok(await form.locator('[data-compose-send]').isEnabled());
+    page.once('dialog', d => d.dismiss());
+    await H.pick(t, 'To agent', /^reader/);
+    assert.equal(await text.inputValue(), 'Private draft');
+    assert.match(await form.innerText(), /wake for tester/);
     page.once('dialog', dialog => dialog.dismiss());
     await t.rail().locator(`[data-project="${next}"]`).click();
     assert.equal(new URL(page.url()).searchParams.get('project'), t.data.projectId);
@@ -275,6 +312,7 @@ module.exports = suite('m775', [
     assert.ok(await cv.getByText(/draft\.txt ·/).isVisible());
     await t.shot('hub-real-draft-desktop.png');
     // Switch to the second project: the orchestrator is listed there too, and the fresh composer holds neither draft nor file.
+    page.once('dialog', d => d.accept());
     await t.rail().locator(`[data-project="${next}"]`).click();
     await cv.getByRole('button', {name: /@orchestrator/}).waitFor({timeout: 5000});
     const body2 = cv.getByLabel('Message', {exact: true});
@@ -441,6 +479,7 @@ module.exports = suite('m775', [
       byThread: Object.fromEntries(rows.map(r => [r.id, [r]]))});
     await t.open({view: 'conversations'});
     const cv = t.page.locator('[data-conversations=cv]');
+    await cv.getByText(/no conversation hub \(HTTP 404\)/).waitFor();
     for (const [i, [, route]] of cases.entries()) {
       const id = rows[i].id;
       await cv.locator(`[data-thread="${id}"]`).press('Enter');
