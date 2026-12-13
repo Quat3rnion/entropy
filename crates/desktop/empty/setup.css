@@ -1,5 +1,26 @@
+/* Colours follow the Entropy web tokens (web/src/style.css) for the OS
+   colour scheme. Error text and the focus ring keep at least 4.5:1 and 3:1
+   on the page background in both schemes. */
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
+  --bg: #f6f4fb;
+  --text: #1b1430;
+  --text-2: #5b5070;
+  --bad: #c2283b;
+  --focus: #5b2bb5;
+  background: var(--bg);
+  color: var(--text);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #0d0a14;
+    --text: #ece8f5;
+    --text-2: #a79dbd;
+    --bad: #ff6b7a;
+    --focus: #d4c4ff;
+  }
 }
 
 body {
@@ -27,16 +48,27 @@ label {
 input {
   padding: 0.5rem;
   font: inherit;
+  min-width: 0;
+}
+
+small {
+  color: var(--text-2);
+}
+
+#error,
+#reason {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 #error {
-  margin: 0;
   min-height: 1.2em;
-  color: #c42b1c;
+  color: var(--bad);
 }
 
 .buttons {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   justify-content: flex-end;
 }
@@ -44,4 +76,9 @@ input {
 button {
   padding: 0.4rem 0.9rem;
   font: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }

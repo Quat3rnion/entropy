@@ -1,5 +1,29 @@
+/* Colours follow the Entropy web tokens (web/src/style.css) for the OS
+   colour scheme. Error text and the focus ring keep at least 4.5:1 and 3:1
+   on the page background in both schemes. */
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
+  --bg: #f6f4fb;
+  --text: #1b1430;
+  --bad: #c2283b;
+  --focus: #5b2bb5;
+  background: var(--bg);
+  color: var(--text);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #0d0a14;
+    --text: #ece8f5;
+    --bad: #ff6b7a;
+    --focus: #d4c4ff;
+  }
+}
+
+html,
+body {
+  height: 100%;
 }
 
 body {
@@ -8,7 +32,11 @@ body {
   font-size: 0.95rem;
 }
 
+/* The list takes the free height and scrolls. With large text the page
+   grows and scrolls instead, so Save and Cancel stay reachable. */
 main {
+  box-sizing: border-box;
+  min-height: 100%;
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
@@ -20,23 +48,43 @@ h1 {
   font-size: 1.1rem;
 }
 
+.search {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.search label {
+  font-weight: 600;
+}
+
 #search {
   padding: 0.5rem;
   font: inherit;
+  min-width: 0;
 }
 
 #list {
+  flex: 1 1 0;
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
   overflow-y: auto;
-  min-height: 8rem;
+  min-height: 6rem;
+  /* Room for the focus ring of the first and last checkbox. */
+  padding: 0.25rem;
 }
 
 #list label {
   display: flex;
   gap: 0.5rem;
   align-items: center;
+  overflow-wrap: anywhere;
+}
+
+#list input {
+  flex: none;
+  margin: 0;
 }
 
 #list p {
@@ -46,11 +94,13 @@ h1 {
 #error {
   margin: 0;
   min-height: 1.2em;
-  color: #c42b1c;
+  color: var(--bad);
+  overflow-wrap: anywhere;
 }
 
 .buttons {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   justify-content: flex-end;
 }
@@ -58,4 +108,9 @@ h1 {
 button {
   padding: 0.4rem 0.9rem;
   font: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }

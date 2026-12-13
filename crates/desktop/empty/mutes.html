@@ -8,12 +8,10 @@
   <body>
     <main>
       <h1>Mute projects for this install</h1>
-      <input
-        id="search"
-        type="search"
-        placeholder="Find a project"
-        autocomplete="off"
-      />
+      <div class="search">
+        <label for="search">Find a project</label>
+        <input id="search" type="search" autocomplete="off" />
+      </div>
       <div id="list" role="group" aria-label="Projects"></div>
       <p id="error" role="alert"></p>
       <div class="buttons">

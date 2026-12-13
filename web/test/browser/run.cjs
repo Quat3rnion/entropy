@@ -25,6 +25,7 @@ names.push('m799');
 names.push('m798');
 names.push('chat-restore');
 names.push('chat-replay');
+names.push('desktop-forms');
 names.push('session-naming');
 names.push('agent-change');
 names.push('agent-policy');
