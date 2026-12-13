@@ -346,6 +346,22 @@ const SUITE = suite('orchestrator', [
     await fake(t.page).unroute(['POST /api/permissions/approvals/{id}/approve', 'POST /api/permissions/approvals/{id}/deny', 'GET /api/permissions/pending', 'GET /api/permissions/{agent}', 'PUT /api/permissions/{agent}', 'GET /api/permissions/{agent}/saved']); await fake(t.page).route(['GET /api/permissions/pending'], r => json(r, {error: 'not found'}, 404), {url: /\/api\/permissions\/pending/}); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[aria-labelledby=pa-h] .note.bad').innerText(), /no approvals endpoint \(HTTP 404\)/);
     await fake(t.page).unroute(['GET /api/permissions/pending']); await fake(t.page).route(['GET /api/permissions/pending'], r => json(r, {error: 'database is locked'}, 500), {url: /\/api\/permissions\/pending/}); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[aria-labelledby=pa-h] .note.bad').innerText(), /could not be read[\s\S]*database is locked/);
   }},
+  {name: 'approvals: a filter whose agent has nothing left falls back to all agents, and the count matches the scope (1.03, mocked)', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakePerm(t, {pending: PEND}); await cc(t, 'Tool permissions'); const items = t.page.locator('[data-approval]'); await items.nth(2).waitFor();
+    const count = t.page.locator('#pa-h .count'), show = t.page.getByLabel('Show agent');
+    assert.equal((await count.innerText()).trim(), '3');
+    await show.selectOption('reviewer'); assert.equal(await items.count(), 2); assert.match(await count.innerText(), /^2 of 3$/); assert.equal(await count.getAttribute('aria-label'), '2 shown of 3 pending');
+    await t.page.getByRole('button', {name: 'Deny bash for reviewer'}).first().click(); await t.page.locator('.note.ok', {hasText: 'Denied bash for reviewer.'}).waitFor(); assert.equal(await items.count(), 1); assert.match(await count.innerText(), /^1 of 2$/);
+    assert.ok(await show.isVisible(), 'the selector that hides worker requests is not reachable'); assert.equal(await show.inputValue(), 'reviewer');
+    await t.page.getByRole('button', {name: 'Deny bash for reviewer'}).click(); await t.page.locator('[data-approval="ap-2222-bbbb"]').waitFor();
+    assert.equal(await items.count(), 1, 'the remaining worker request is hidden by the old filter'); assert.equal((await count.innerText()).trim(), '1');
+    assert.match(await t.page.locator('[data-filter-cleared]').innerText(), /No request from reviewer is waiting\. Showing all agents\./); await t.shot(`or-approvals-cleared-${t.vpName}.png`);
+    assert.equal(await t.page.getByText('No pending approval for this agent.').count(), 0); assert.equal(st.calls.length, 2);
+    // A request decided in another place clears the filter on the next read too.
+    st.pending.push({...PEND[0]}); await t.page.getByRole('button', {name: 'Refresh'}).click(); await show.waitFor(); await show.selectOption('worker'); assert.equal(await t.page.locator('[data-filter-cleared]').count(), 0, 'the old notice stays after a new choice');
+    st.pending.splice(st.pending.findIndex(x => x.agent === 'worker'), 1); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.locator('[data-approval="ap-1111-aaaa"]').waitFor();
+    assert.equal(await items.count(), 1); assert.match(await t.page.locator('[data-filter-cleared]').innerText(), /No request from worker is waiting/); assert.equal(await show.count(), 0, 'a selector with one agent and no filter is shown'); await noOverflow(t);
+  }},
   {name: 'permissions: the rule rows are reachable and operable by keyboard alone', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakePerm(t, {sets: {reviewer: {default: 'deny', rules: []}}}); await cc(t, 'Tool permissions'); await t.combo('Agent').focus(); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter'); await t.page.getByLabel('Default when no rule matches').waitFor();
     await t.page.getByRole('button', {name: 'Add rule'}).focus(); await t.page.keyboard.press('Enter'); await t.page.getByLabel('Tool pattern').focus(); await t.page.keyboard.type('bash*'); await t.page.keyboard.press('Tab'); await t.page.keyboard.press('Space'); await t.page.keyboard.press('Escape');

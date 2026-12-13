@@ -13,19 +13,24 @@
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId} from '../lib/format.js';
   import {permissionAgents, PERMISSION_FIELDS} from '../lib/orchestrator.js';
+  import {approvalScope} from '../lib/approvalScope.js';
   // Exact-approval requests (agent definitions, extension proposals) carry an
   // operator preview and need its reviewed hash; other tools do not.
   const exactReview = tool => isAgentChange(tool) || isExtensionChange(tool);
   // CC-11: the pending list carries no argument preview. Say so, and point to the resources when the controller sent them.
   const hasResources = r => !exactReview(r.tool) && (r.resources ?? []).some(x => PERMISSION_FIELDS.some(f => x[f]));
   let agent = $state(''), editor = $state(), dirty = $state(false);
-  let pending = $state(null), pendErr = $state(''), decideErr = $state(''), filter = $state('all');
+  let pending = $state(null), pendErr = $state(''), decideErr = $state(''), filter = $state('all'), cleared = $state('');
   const choices = $derived(permissionAgents({orchestrator: ui.agentsGlobal?.name ?? 'orchestrator', agents: ui.agents ?? []}));
-  const shown = $derived((pending ?? []).filter(r => filter === 'all' || r.agent === filter));
-  const agentsInPending = $derived([...new Set((pending ?? []).map(r => r.agent))].sort());
+  // 1.03: a filter whose agent has nothing left falls back to all agents, so no request hides behind an unreachable selector.
+  const scope = $derived(approvalScope(pending, filter));
 
   async function loadPending() {
-    try { pending = await api('/permissions/pending'); pendErr = ''; } catch (e) { pendErr = e.message; }
+    try {
+      const rows = await api('/permissions/pending'), next = approvalScope(rows, filter);
+      pending = rows; pendErr = '';
+      if (next.cleared) { filter = 'all'; cleared = rows.length ? next.cleared : ''; }
+    } catch (e) { pendErr = e.message; }
   }
   onMount(() => { refreshAgents(); loadPending(); const t = setInterval(() => !document.hidden && !ui.busy && loadPending(), 5000); return () => clearInterval(t); });
   const decide = (r, verb, remember, reviewedHash) => submit(async () => {
@@ -51,19 +56,19 @@
   </section>
 
   <section class="panel" aria-labelledby="pa-h">
-    <header><h2 id="pa-h">Pending approvals {#if pending}<span class="count">{pending.length}</span>{/if}</h2>
+    <header><h2 id="pa-h">Pending approvals {#if pending}{#if scope.filter === 'all'}<span class="count">{scope.total}</span>{:else}<span class="count" aria-label="{scope.shown.length} shown of {scope.total} pending">{scope.shown.length} of {scope.total}</span>{/if}{/if}</h2>
       <div class="cluster">
-        {#if agentsInPending.length > 1}<label class="sel"><span class="sr">Show agent</span><select bind:value={filter}><option value="all">All agents</option>{#each agentsInPending as a (a)}<option value={a}>{a}</option>{/each}</select></label>{/if}
+        {#if scope.selectable}<label class="sel"><span class="sr">Show agent</span><select bind:value={filter} onchange={() => cleared = ''}><option value="all">All agents</option>{#each scope.agents as a (a)}<option value={a}>{a}</option>{/each}</select></label>{/if}
         <button class="btn small" onclick={loadPending}>Refresh</button></div></header>
     <div class="body">
       <p class="hint">To decide an agent creation request, open its approval card in Chat and review the proposed definition.</p>
       {#if pendErr}<p class="note bad" role="alert">{pendErr.includes('(404)') ? 'This controller has no approvals endpoint (HTTP 404). ' : 'Approvals could not be read. '}{pendErr}</p>
       {:else if !pending}<p class="hint">Loading approvals...</p>
       {:else if !pending.length}<div class="empty left"><h3>Nothing is waiting</h3><p>An agent asks here when its policy says <code>ask</code> for a tool. Approved and denied requests leave this list.</p></div>
-      {:else if !shown.length}<p class="hint">No pending approval for this agent.</p>
       {:else}
+        {#if cleared && scope.filter === 'all' && !scope.agents.includes(cleared)}<p class="hint" role="status" data-filter-cleared>No request from <b class="wrap-any">{cleared}</b> is waiting. Showing all agents.</p>{/if}
         <ul class="plain stack tight" aria-label="Pending approvals, oldest first">
-          {#each shown as r (r.id)}
+          {#each scope.shown as r (r.id)}
             <li class="item-card" data-approval={r.id}>
               <div class="between"><span class="cluster"><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>pending</span><b>{r.agent}</b> asks to run <code>{r.tool}</code></span>
                 <time class="faint xs" datetime={r.created_at} title={clock(r.created_at)}>{relTime(r.created_at, ui.now)}</time></div>
