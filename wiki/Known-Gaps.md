@@ -11,6 +11,7 @@ These gaps are listed in the v0.1.0 release notes. Treat an unverified or `not_r
 7. **Recovery:** The restored feature has not resumed on a fresh controller and reconciled a remote publish without repeating it. External worker dispatch, recipes, best-of runs, and parent assembly do not all use the new durable card run lifecycle.
 8. **LSP diagnostics:** The diagnostics tool starts `rust-analyzer` for each request and waits six seconds. A slow or cold host can return no diagnostics before the first check finishes. GitHub CI skips the two tests that need real Rust diagnostics.
 9. **Performance and lint verification:** The Halogen benchmarks for event-log memory and context options are `not_run`, so no performance result is available. GitHub CI does not run Clippy because the workspace has existing lint errors.
+10. **Windows desktop:** The executables are not signed. Browser automation was verified with Chrome for Testing 159; Edge CDP is not verified. The AppContainer, WSL2, and browser paths are not verified on a user machine until that machine runs the checks.
 
 The M8.4 release gate remains open. Use the release only for evaluation, keep a backup of existing state, and follow the [recovery checklist](https://github.com/Quat3rnion/entropy/blob/main/docs/evidence/M8.2-reconcile.md) before you resume after a restore.
 

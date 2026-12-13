@@ -2,7 +2,9 @@
 
 Use Linux x86-64 for the container, AppImage, Flatpak, or tarball. The
 GitHub AppImage and tarball builds target glibc 2.39 or later. Use Android
-7.0 or later on ARM64 or x86-64 for the APK. Use GitHub CLI (`gh`) to get
+7.0 or later on ARM64 or x86-64 for the APK. Use Windows x86-64 for the
+desktop installer. It needs the Microsoft Edge WebView2 Evergreen runtime.
+Use GitHub CLI (`gh`) to get
 release files. If the repository is private, the operator must give you
 access and you must sign in with `gh auth login`.
 
@@ -30,8 +32,8 @@ record the tag signature status in the release notes. The tag can be unsigned.
 
 ## Verify a release file
 
-Do these steps for the AppImage, Flatpak, tarball, and APK. For the container,
-use the separate Cosign steps. Check the tag first.
+Do these steps for the AppImage, Flatpak, tarball, APK, and Windows
+installer. For the container, use the separate Cosign steps. Check the tag first.
 
 1. Get the minisign **public** key. It is `minisign.pub` at the root of the
    repository. Its key ID is `B9355460B493E6AF`. The key line is:
@@ -432,6 +434,53 @@ use the separate Cosign steps. Check the tag first.
 
    Expected: `Success`. The app and its local state are gone. Data on a remote
    controller remains.
+
+## 6. Windows desktop
+
+1. Install the Microsoft Edge WebView2 Evergreen runtime if the computer
+   does not have it. The installer checks the registry for the runtime. It
+   stops with a message and installs nothing when the runtime is missing.
+   It never replaces an existing runtime. The executables are not signed.
+   Verify the asset:
+
+   ```sh
+   export ASSET=entropy-windows-x86_64-setup.exe
+   ```
+
+   Expected: this selects the installer in [the verification
+   procedure](#verify-a-release-file). Windows can show an unsigned-app
+   warning. The minisign check and the attestation still verify the file.
+
+2. Run the installer. It installs for the current user under
+   `%LOCALAPPDATA%\Programs\Entropy`. It never needs elevation. Start
+   Entropy from the Start menu.
+
+   Expected: first start opens **Set up Entropy**. The operator must select
+   **Use this computer** or enter a trusted controller URL and select
+   **Connect**. Local mode prints `Bundled controller: http://127.0.0.1:PORT/`;
+   use that address for [the health and sign-in
+   checks](#health-and-first-sign-in).
+
+3. Worker runs use native PowerShell inside a per-launch AppContainer.
+   A project can choose WSL2 worker execution instead; that option needs a
+   WSL distro with bubblewrap. Verify the browser tool with a Chromium-based
+   browser. A native check passed with Chrome for Testing 159. Edge
+   CDP support is not verified.
+
+   Expected: the panel opens and a test worker run completes. Do not treat
+   the AppContainer, WSL2, or browser paths as verified on your machine
+   until you run the checks.
+
+4. On Windows, `secret.key`, forge credentials, and SSH keys use DPAPI.
+   The blobs bind to the current Windows user account. Another account
+   cannot open them, and they do not work outside the user profile. Back up
+   the state directory and keep it on the same account.
+
+5. To upgrade, back up the state, run the new verified installer, and start
+   the app again. To uninstall, run **Uninstall Entropy** from the Start
+   menu. The app must be closed first. Uninstall removes the installed
+   files and shortcuts. The saved controller choice and the controller data
+   directory remain.
 
 ## Health and first sign-in
 
