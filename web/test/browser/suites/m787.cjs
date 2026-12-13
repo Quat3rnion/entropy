@@ -101,6 +101,7 @@ module.exports = suite('m787', [
   }},
   {name:'m787 warns before resuming with unsealed edits', needs:['cards'], fn:async t => {
     const {calls, dialog} = await mock(t, 'operator', true, true);
+    await t.advancedOptions();
     await t.page.getByRole('button', {name:'Resume once', exact:true}).click();
     await dialog().getByText("This attempt's unsaved edits will be discarded.", {exact:true}).waitFor();
     assert.equal(calls.length, 0);

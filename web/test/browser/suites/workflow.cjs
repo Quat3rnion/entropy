@@ -36,9 +36,9 @@ const status = async id => (await api('GET', `/cards/${encodeURIComponent(id)}`)
 async function chooseReviewer(t) {
   const input = t.combo('Reviewer');
   await input.scrollIntoViewIfNeeded();
+  await input.click();
   await input.fill('operator');
-  await t.page.getByRole('option', {name: /^operator\b/}).waitFor();
-  await input.press('Enter');
+  await t.page.getByRole('listbox', {name: 'Reviewer'}).getByText('operator', {exact: true}).click();
   // Typed text and a selected reviewer look alike until the list closes.
   await t.page.getByRole('listbox', {name: 'Reviewer'}).waitFor({state: 'hidden'});
   assert.equal(await input.inputValue(), 'operator');

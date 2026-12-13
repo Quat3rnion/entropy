@@ -104,7 +104,7 @@ module.exports = suite('m724', [
   {name: 'm724 live read-only: the Sessions view reads the real list, offers transcript search for the project and has no sideways overflow', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.open({view: 'sessions'}); await t.page.locator('#sl-h').waitFor();
     assert.match(await t.page.locator('[data-search-hint]').innerText(), /searches goals and transcripts of this project/);
-    await search(t).fill('m724probe'); await t.page.waitForTimeout(600); await t.page.locator('[data-search-empty], [aria-label="Sessions"], [data-search-error]').first().waitFor();
+    await search(t).fill('m724probe'); await t.page.waitForTimeout(600); await t.page.locator('[data-search-empty], ul[aria-label="Sessions"], [data-search-error]').first().waitFor();
     if (await t.page.locator('[data-search-error]').count()) throw new Error('live search failed: ' + await t.page.locator('[data-search-error]').innerText());
     await noOverflow(t); await t.shot(`m724-live-${t.vpName}.png`);
     if (!(await t.page.locator('[data-search-empty]').count())) throw new Skip('the live controller has a session matching the probe text');
