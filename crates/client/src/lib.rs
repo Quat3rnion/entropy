@@ -473,6 +473,38 @@ impl Client {
         self.get(&["auth", "state"]).await
     }
 
+    /// Check the panel entry point without following redirects or executing HTML.
+    /// A controller can serve the API without hosting the operator panel.
+    pub async fn check_panel(&self) -> Result<(), Error> {
+        let response = self
+            .http
+            .get(self.base.clone())
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|_| Error::Transport)?;
+        if !response.status().is_success() {
+            return Err(Error::Http(response.status().as_u16()));
+        }
+        let mime = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default();
+        if !mime
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("text/html")
+        {
+            return Err(Error::Wire(
+                "the controller does not serve an HTML panel here",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn resource_guard(&self) -> Result<Value, Error> {
         self.get(&["resources"]).await
     }

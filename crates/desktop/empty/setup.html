@@ -13,9 +13,11 @@
         id="url"
         type="url"
         placeholder="https://entropy.example"
+        aria-describedby="url-help error"
         autocomplete="off"
         autofocus
       />
+      <small id="url-help">Use an HTTPS or HTTP address without a password, query or fragment. HTTP is not encrypted.</small>
       <p id="error" role="alert"></p>
       <div class="buttons">
         <button id="cancel" type="button">Cancel</button>

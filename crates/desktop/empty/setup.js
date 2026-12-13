@@ -15,12 +15,25 @@ invoke("setup_state")
     local.hidden = true;
   });
 
+// One submission at a time: a double click or Enter while a probe runs must
+// not start a second, competing submission. Cancel stays available so the
+// form can always be dismissed; the shell rejects a late result by
+// generation, so a cancelled probe cannot save.
+let busy = false;
 async function submit(action) {
+  if (busy) return;
+  busy = true;
   error.textContent = "";
+  connect.disabled = true;
+  local.disabled = true;
   try {
     await action();
   } catch (cause) {
     error.textContent = String(cause);
+  } finally {
+    busy = false;
+    connect.disabled = false;
+    local.disabled = false;
   }
 }
 
@@ -28,7 +41,12 @@ connect.addEventListener("click", () =>
   submit(() => invoke("setup_connect", { url: url.value })),
 );
 local.addEventListener("click", () => submit(() => invoke("setup_local")));
-cancel.addEventListener("click", () => submit(() => invoke("setup_cancel")));
+cancel.addEventListener("click", () => {
+  error.textContent = "";
+  invoke("setup_cancel").catch((cause) => {
+    error.textContent = String(cause);
+  });
+});
 url.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     event.preventDefault();

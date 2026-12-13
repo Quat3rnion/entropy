@@ -45,9 +45,13 @@ mod linux {
         error::Error,
         fs, io,
         os::unix::fs::DirBuilderExt,
-        path::Path,
+        path::{Path, PathBuf},
         rc::Rc,
-        sync::{Arc, Mutex},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+        time::Duration,
     };
     use tauri::{
         menu::{Menu, MenuItem},
@@ -286,12 +290,48 @@ mod linux {
                     Choice::Local if bundled => {
                         let state = app.path().app_data_dir()?.join("controller");
                         fs::DirBuilder::new().mode(0o700).recursive(true).create(&state)?;
-                        let (config, controller, warning) = Local::start(&server, &resources, &state)?;
-                        save_local(&path)?;
-                        app.manage(Mutex::new(Some(controller)));
-                        (config, true, warning)
+                        // A failed or timed-out start keeps a persistent,
+                        // actionable dialog instead of only stderr.
+                        loop {
+                            match start_local_with_progress(&server, &resources, &state) {
+                                Ok((config, controller, warning)) => {
+                                    save_local(&path)?;
+                                    app.manage(Mutex::new(Some(controller)));
+                                    break (config, true, warning);
+                                }
+                                Err(err) => match local_startup_failure(&err, true) {
+                                    StartupAction::Retry => continue,
+                                    StartupAction::Remote(config) => {
+                                        config.save(&path)?;
+                                        break (config, false, None);
+                                    }
+                                    StartupAction::Quit => {
+                                        app.handle().exit(0);
+                                        return Ok(());
+                                    }
+                                },
+                            }
+                        }
                     }
-                    Choice::Local => return Err(io::Error::other("This desktop build has no bundled controller. Start with --controller URL.").into()),
+                    Choice::Local => loop {
+                        // No bundled controller: retrying cannot help here.
+                        match local_startup_failure(
+                            &io::Error::other(
+                                "This desktop build has no bundled controller. Start with --controller URL.",
+                            ),
+                            false,
+                        ) {
+                            StartupAction::Remote(config) => {
+                                config.save(&path)?;
+                                break (config, false, None);
+                            }
+                            StartupAction::Quit => {
+                                app.handle().exit(0);
+                                return Ok(());
+                            }
+                            StartupAction::Retry => continue,
+                        }
+                    },
                 };
                 let config = Arc::new(config);
                 let window = WindowBuilder::new(app, "panel")
@@ -364,11 +404,38 @@ mod linux {
                         glib::Propagation::Proceed
                     });
                 }
+                // A local controller uses a temporary port that dies on restart.
+                // Never prefill that address as a remote selection.
+                let current = if local { String::new() } else { config.url().to_string() };
+                // A panel that cannot load offers recovery in the window
+                // itself. This also covers trayless (portal) installs, where
+                // no tray menu exists.
+                {
+                    let (config1, path1, handle1) =
+                        (current.clone(), path.clone(), app.handle().clone());
+                    view.connect_load_failed(move |view, _, _, _| {
+                        load_failure_dialog(view, config1.clone(), path1.clone(), handle1.clone());
+                        false
+                    });
+                    let (config2, path2, handle2) =
+                        (current.clone(), path.clone(), app.handle().clone());
+                    view.connect_web_process_terminated(move |view, _| {
+                        load_failure_dialog(view, config2.clone(), path2.clone(), handle2.clone());
+                    });
+                }
                 // Tauri's default box has an expanding container for Tauri webviews.
                 // Replace it so that unused container cannot take room from our panel.
                 native_window.remove(&window.default_vbox()?);
                 let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 native_window.add(&content);
+                if portals {
+                    let change = gtk::Button::with_label("Change controller…");
+                    let (handle, saved, address) = (app.handle().clone(), path.clone(), current.clone());
+                    change.connect_clicked(move |_| change_controller(handle.clone(), saved.clone(), address.clone()));
+                    change.set_halign(gtk::Align::End);
+                    content.pack_start(&change, false, false, 0);
+                    change.show();
+                }
                 if let Some(warning) = warning {
                     let banner = gtk::Label::new(Some(&warning));
                     banner.set_line_wrap(true);
@@ -396,19 +463,28 @@ mod linux {
                 });
                 if !portals {
                     let open = MenuItem::with_id(app, "open", "Open Entropy", true, None::<&str>)?;
+                    let change = MenuItem::with_id(
+                        app,
+                        "change",
+                        "Change controller…",
+                        true,
+                        None::<&str>,
+                    )?;
                     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-                    let menu = Menu::with_items(app, &[&open, &quit])?;
+                    let menu = Menu::with_items(app, &[&open, &change, &quit])?;
+                    let change_path = path.clone();
                     TrayIconBuilder::with_id("entropy")
                         .icon(tauri::include_image!("icons/tray.png"))
                         .menu(&menu)
                         .tooltip("Entropy")
-                        .on_menu_event(|app, event| match event.id().as_ref() {
+                        .on_menu_event(move |app, event| match event.id().as_ref() {
                             "open" => {
                                 if let Some(window) = app.get_window("panel") {
                                     let _ = window.show();
                                     let _ = window.set_focus();
                                 }
                             }
+                            "change" => change_controller(app.clone(), change_path.clone(), current.clone()),
                             "quit" => app.exit(0),
                             _ => {}
                         })
@@ -524,6 +600,257 @@ mod linux {
         result
     }
 
+    /// The address syntax every controller URL dialog states once.
+    const SYNTAX: &str = "Use an http or https address, for example https://entropy.example. \
+        Do not include a user name, password, query or fragment.";
+
+    /// What the local startup failure dialog decided.
+    enum StartupAction {
+        Retry,
+        Remote(Config),
+        Quit,
+    }
+
+    /// Start the bundled controller while a progress dialog stays on screen.
+    /// The wait runs on a worker thread; this loop only pumps the main
+    /// context so the dialog keeps painting until the result arrives. Cancel
+    /// stops the wait and kills the child, so nothing is left running.
+    fn start_local_with_progress(
+        server: &Path,
+        resources: &Path,
+        state: &Path,
+    ) -> io::Result<(Config, Local, Option<String>)> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (server, resources, state) = (
+            server.to_path_buf(),
+            resources.to_path_buf(),
+            state.to_path_buf(),
+        );
+        std::thread::spawn(move || {
+            let _ = tx.send(Local::start(&server, &resources, &state, &cancel));
+        });
+        let progress = gtk::Dialog::builder()
+            .title("Entropy")
+            .modal(true)
+            .decorated(false)
+            .build();
+        let label = gtk::Label::new(Some("Starting the bundled controller…"));
+        progress.content_area().add(&label);
+        progress.add_button("Cancel", gtk::ResponseType::Cancel);
+        progress.connect_response(move |_, response| {
+            if response == gtk::ResponseType::Cancel {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+        progress.show_all();
+        let result = loop {
+            match rx.try_recv() {
+                Ok(result) => break result,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    break Err(io::Error::other("The startup check stopped unexpectedly."));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        unsafe { progress.destroy() };
+        result
+    }
+
+    /// The persistent failure dialog: the reason, Retry (when retrying can
+    /// help), a route to a remote controller, and Quit.
+    fn local_startup_failure(error: &io::Error, retryable: bool) -> StartupAction {
+        let dialog = gtk::Dialog::builder()
+            .title("Entropy: controller failed to start")
+            .modal(true)
+            .default_width(480)
+            .build();
+        let form = dialog.content_area();
+        form.set_spacing(8);
+        form.set_border_width(14);
+        let label = gtk::Label::new(Some(&format!(
+            "The bundled controller did not start. {error}\n\n{SYNTAX}"
+        )));
+        label.set_line_wrap(true);
+        label.set_xalign(0.0);
+        form.pack_start(&label, false, false, 0);
+        if retryable {
+            dialog.add_button("Retry", gtk::ResponseType::Accept);
+        }
+        dialog.add_button("Quit", gtk::ResponseType::Cancel);
+        dialog.add_button("Use a remote controller…", gtk::ResponseType::Other(1));
+        dialog.show_all();
+        let action = loop {
+            match dialog.run() {
+                gtk::ResponseType::Accept if retryable => break StartupAction::Retry,
+                gtk::ResponseType::Other(1) => {
+                    // Cancelling the remote choice returns to this dialog.
+                    if let Some(Choice::Remote(config)) = choose(false, WorkerSandbox::Unsupported)
+                    {
+                        break StartupAction::Remote(config);
+                    }
+                }
+                _ => break StartupAction::Quit,
+            }
+        };
+        unsafe { dialog.destroy() };
+        action
+    }
+
+    /// Builds the change-controller form. The entry starts at the current
+    /// URL; the syntax note states the address rules once.
+    fn build_change_dialog(current: &str) -> (gtk::Dialog, gtk::Entry, gtk::Label) {
+        let dialog = gtk::Dialog::builder()
+            .title("Change controller")
+            .modal(true)
+            .default_width(480)
+            .build();
+        let form = dialog.content_area();
+        form.set_spacing(8);
+        form.set_border_width(14);
+        let label = gtk::Label::new(Some(SYNTAX));
+        label.set_line_wrap(true);
+        label.set_xalign(0.0);
+        let url = gtk::Entry::new();
+        url.set_text(current);
+        url.set_activates_default(true);
+        let error = gtk::Label::new(None);
+        error.set_line_wrap(true);
+        form.pack_start(&label, false, false, 0);
+        form.pack_start(&url, false, false, 0);
+        form.pack_start(&error, false, false, 0);
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        dialog.add_button("Connect", gtk::ResponseType::Ok);
+        dialog.set_default_response(gtk::ResponseType::Ok);
+        dialog.show_all();
+        (dialog, url, error)
+    }
+
+    /// Runs the change-controller loop: a candidate must parse and answer its
+    /// auth-state endpoint before it is saved. Cancel keeps the old
+    /// selection; a verified candidate is handed to `on_verified`. The probe
+    /// runs on the shell's async runtime, which owns the HTTP reactor.
+    fn run_change_dialog(
+        dialog: gtk::Dialog,
+        url: gtk::Entry,
+        error: gtk::Label,
+        path: PathBuf,
+        on_verified: impl FnOnce(Config) + 'static,
+    ) {
+        // A response can arrive while the probe is in flight and run_future
+        // is not listening. A cancelled candidate must never be saved.
+        let cancelled = Rc::new(Cell::new(false));
+        let flag = cancelled.clone();
+        dialog.connect_response(move |dialog, response| {
+            if response != gtk::ResponseType::Ok {
+                flag.set(true);
+                dialog.hide();
+            }
+        });
+        glib::MainContext::default().spawn_local(async move {
+            loop {
+                if dialog.run_future().await != gtk::ResponseType::Ok {
+                    // Cancel keeps the old selection.
+                    unsafe { dialog.destroy() };
+                    return;
+                }
+                let config = match Config::parse(&url.text()) {
+                    Ok(config) => config,
+                    Err(err) => {
+                        error.set_text(&err.to_string());
+                        continue;
+                    }
+                };
+                let target = config.url().as_str().to_string();
+                url.set_sensitive(false);
+                dialog.set_response_sensitive(gtk::ResponseType::Ok, false);
+                let probe = tauri::async_runtime::spawn(async move {
+                    entropy_desktop::verify_controller(&target).await
+                });
+                let result = probe.await;
+                if cancelled.get() {
+                    unsafe { dialog.destroy() };
+                    return;
+                }
+                url.set_sensitive(true);
+                dialog.set_response_sensitive(gtk::ResponseType::Ok, true);
+                match result {
+                    Ok(Ok(())) => {
+                        if let Err(err) = config.save(&path) {
+                            error.set_text(&err.to_string());
+                            continue;
+                        }
+                        unsafe { dialog.destroy() };
+                        on_verified(config);
+                        return;
+                    }
+                    Ok(Err(message)) => {
+                        error.set_text(&message);
+                        continue;
+                    }
+                    Err(_) => {
+                        error.set_text(
+                            "Could not verify the controller: the check was interrupted.",
+                        );
+                        continue;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Replace the working choice from the tray: the candidate must parse and
+    /// answer its auth-state endpoint before the saved file changes. Cancelling
+    /// keeps the running selection. A verified switch restarts the shell.
+    fn change_controller(app: tauri::AppHandle, path: PathBuf, current: String) {
+        let (dialog, url, error) = build_change_dialog(&current);
+        run_change_dialog(dialog, url, error, path, move |_| restart_self(&app));
+    }
+
+    /// Start a fresh shell on the saved choice, then exit this one. The exit
+    /// path stops the bundled controller like every other close.
+    fn restart_self(app: &tauri::AppHandle) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).spawn();
+        }
+        app.exit(0);
+    }
+
+    /// Recovery offered when the panel cannot load or its process terminated:
+    /// retry the page or replace the saved controller. Works without a tray.
+    fn load_failure_dialog(view: &WebView, current: String, path: PathBuf, app: tauri::AppHandle) {
+        let dialog = gtk::Dialog::builder()
+            .title("Entropy could not load the controller")
+            .modal(true)
+            .default_width(480)
+            .build();
+        let label = gtk::Label::new(Some(
+            "The controller page did not load. The saved controller may be unreachable. \
+             You can retry the page or choose another controller.",
+        ));
+        label.set_line_wrap(true);
+        dialog.content_area().add(&label);
+        dialog.add_button("Reload", gtk::ResponseType::Accept);
+        dialog.add_button("Change controller…", gtk::ResponseType::Apply);
+        dialog.add_button("Close", gtk::ResponseType::Cancel);
+        let view2 = view.clone();
+        let (app2, path2) = (app.clone(), path.clone());
+        dialog.connect_response(move |d, response| {
+            unsafe { d.destroy() };
+            match response {
+                gtk::ResponseType::Accept => view2.reload(),
+                gtk::ResponseType::Apply => {
+                    change_controller(app2.clone(), path2.clone(), current.clone());
+                }
+                _ => {}
+            }
+        });
+        dialog.show_all();
+    }
+
     fn choose(bundled: bool, sandbox: WorkerSandbox) -> Option<Choice> {
         let dialog = gtk::Dialog::builder()
             .title("Set up Entropy")
@@ -538,10 +865,14 @@ mod linux {
         let url = gtk::Entry::new();
         url.set_placeholder_text(Some("https://entropy.example"));
         url.set_activates_default(true);
+        let syntax = gtk::Label::new(Some(SYNTAX));
+        syntax.set_line_wrap(true);
+        syntax.set_xalign(0.0);
         let error = gtk::Label::new(None);
         error.set_line_wrap(true);
         form.pack_start(&label, false, false, 0);
         form.pack_start(&url, false, false, 0);
+        form.pack_start(&syntax, false, false, 0);
         if sandbox == WorkerSandbox::RemoteController {
             let note = gtk::Label::new(Some("Use a remote controller for agent runs. The Flatpak cannot start a worker sandbox."));
             note.set_line_wrap(true);
@@ -757,8 +1088,57 @@ parent.postMessage('child-ran:' + typeof window.webkit?.messageHandlers?.entropy
             );
             assert!(!bar.borrow().active());
             server.join().unwrap();
+            change_controller_dialog_rejects_invalid_and_cancel_keeps_selection();
             crate::foreground::tests::foreground_control_uses_webkit_session_and_only_scoped_counts(
             );
+        }
+
+        // The change-controller form is driven under Xvfb on the bridge
+        // test's GTK thread: an invalid URL shows the syntax error and keeps
+        // the dialog open; Cancel verifies and saves nothing, so the old
+        // selection survives. GTK cannot be initialized independently on two
+        // test worker threads in the same process.
+        pub(crate) fn change_controller_dialog_rejects_invalid_and_cancel_keeps_selection() {
+            let dir = std::env::temp_dir().join(format!("entropy-change-{}", std::process::id()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            let path = dir.join("controller-url");
+            let (dialog, entry, error) = build_change_dialog("http://current.test");
+            assert_eq!(
+                entry.text(),
+                "http://current.test",
+                "the current URL is pre-filled"
+            );
+            let verified = Rc::new(Cell::new(false));
+            let flag = verified.clone();
+            let (dialog2, entry2, error2, path2) =
+                (dialog.clone(), entry.clone(), error.clone(), path.clone());
+            run_change_dialog(dialog2, entry2, error2, path2, move |_| flag.set(true));
+            let runner = glib::MainLoop::new(None, false);
+            let (press, typed) = (dialog.clone(), entry.clone());
+            glib::timeout_add_local_once(Duration::from_millis(200), move || {
+                typed.set_text("not a url");
+                press.response(gtk::ResponseType::Ok);
+            });
+            let (cancel, shown, clock, seen) = (
+                dialog.clone(),
+                error.clone(),
+                runner.clone(),
+                Rc::new(Cell::new(false)),
+            );
+            let record = seen.clone();
+            glib::timeout_add_local_once(Duration::from_millis(900), move || {
+                record.set(!shown.text().is_empty());
+                cancel.response(gtk::ResponseType::Cancel);
+                clock.quit();
+            });
+            runner.run();
+            assert!(
+                seen.get(),
+                "an invalid URL must show an error in the dialog"
+            );
+            assert!(!verified.get(), "cancel must not verify or save");
+            assert!(!path.exists(), "cancel must not save a new controller URL");
+            let _ = fs::remove_dir_all(dir);
         }
     }
 }

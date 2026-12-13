@@ -36,7 +36,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -97,12 +97,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             setup_local,
             setup_cancel,
             setup_state,
+            startup_error,
+            startup_retry,
+            startup_remote,
+            startup_cancel,
             mutes_load,
             mutes_save,
             mutes_close
         ])
         .setup(move |app| {
             app.manage(Pending::default());
+            app.manage(StartupFailure::default());
+            app.manage(StartupCancel::default());
+            app.manage(SetupGeneration::default());
             let path = app.path().app_config_dir()?.join("controller-url");
             let choice = match supplied {
                 Some(choice) => Some(choice),
@@ -114,8 +121,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 },
             };
             match choice {
-                Some(choice) => start_panel(app.handle().clone(), choice)
-                    .map_err(|error| io::Error::other(error.to_string()))?,
+                Some(Choice::Local) => start_local_async(app.handle())?,
+                Some(choice) => {
+                    let failed = failed_choice(&choice);
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    if let Err(error) = start_panel(app.handle().clone(), choice, &cancel) {
+                        // A failed startup keeps a persistent, actionable
+                        // window instead of only stderr.
+                        open_startup_error(app.handle(), failed, error.to_string())?;
+                    }
+                }
                 None => setup_window(app)?,
             }
             Ok(())
@@ -134,17 +149,30 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 /// First run without a saved choice: the form window decides, and the panel
 /// starts on the main thread when that window is destroyed.
 fn setup_window(app: &tauri::App) -> tauri::Result<()> {
+    open_setup_window(app.handle(), "Set up Entropy")
+}
+
+/// Opens the choice form. The same form serves the first run and the tray
+/// action that replaces a working choice; only the title differs.
+fn open_setup_window(app: &tauri::AppHandle, title: &str) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("setup") {
+        let _ = window.set_focus();
+        return Ok(());
+    }
     let window = tauri::webview::WebviewWindowBuilder::new(
         app,
         "setup",
         tauri::WebviewUrl::App("setup.html".into()),
     )
-    .title("Set up Entropy")
+    .title(title)
     .inner_size(480.0, 340.0)
     .resizable(false)
     .center()
     .build()?;
-    let app = app.handle().clone();
+    // Every freshly built form starts a new generation: submissions bound to
+    // an older generation are stale once this window exists.
+    app.state::<SetupGeneration>().next();
+    let app = app.clone();
     window.on_window_event(move |event| {
         if !matches!(event, WindowEvent::Destroyed) {
             return;
@@ -153,31 +181,112 @@ fn setup_window(app: &tauri::App) -> tauri::Result<()> {
             .try_state::<Pending>()
             .and_then(|pending| pending.0.lock().expect("pending choice lock").take());
         match choice {
-            Some(choice) => {
-                if let Err(error) = start_panel(app.clone(), choice) {
+            Some(Choice::Local) => {
+                // The bundled start runs off the main thread behind the
+                // progress window; failures open the error window there.
+                if let Err(error) = start_local_async(&app) {
                     eprintln!("Entropy desktop: {error}");
                     app.exit(1);
                 }
             }
-            None => app.exit(0),
+            Some(choice) => {
+                let failed = failed_choice(&choice);
+                let cancel = Arc::new(AtomicBool::new(false));
+                match start_panel(app.clone(), choice, &cancel) {
+                    Ok(()) => {
+                        if let Some(window) = app.get_webview_window("startup-error") {
+                            let _ = window.close();
+                        }
+                    }
+                    Err(error) => {
+                        if let Err(error) = open_startup_error(&app, failed, error.to_string()) {
+                            eprintln!("Entropy desktop: {error}");
+                            app.exit(1);
+                        }
+                    }
+                }
+            }
+            // A cancelled change or a cancelled remote pick returns to the
+            // window that is still open. A cancelled first run exits. The
+            // panel is a plain Window with a raw WebView2, not a Tauri
+            // webview window, so it must be looked up as a window.
+            None => {
+                if app.get_window("panel").is_none()
+                    && app.get_webview_window("startup-error").is_none()
+                    && app.get_webview_window("startup-progress").is_none()
+                {
+                    app.exit(0);
+                }
+            }
         }
     });
     Ok(())
 }
 
+/// One generation per opened setup form. A submission is bound to the
+/// generation it started in: after a cancel-and-reopen the late result of an
+/// older probe must not save or restart, even though a form exists.
+#[derive(Default)]
+struct SetupGeneration(AtomicU64);
+
+impl SetupGeneration {
+    fn next(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    fn current(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+    fn stale(&self, generation: u64) -> bool {
+        self.current() != generation
+    }
+}
+
 #[tauri::command]
-fn setup_connect(app: tauri::AppHandle, url: String) -> Result<(), String> {
+async fn setup_connect(app: tauri::AppHandle, url: String) -> Result<(), String> {
     let config = Config::parse(&url).map_err(|error| error.to_string())?;
+    if app.get_window("panel").is_some() {
+        // Replacing a working choice: verify the candidate before the write.
+        let generation = app.state::<SetupGeneration>().current();
+        entropy_desktop::verify_controller(config.url().as_str()).await?;
+        // The form must still be the one this submission started in: a
+        // cancel (or a newer form) during the verification makes this late
+        // result stale, and it must not save or restart.
+        let generations = app.state::<SetupGeneration>();
+        if generations.stale(generation) || app.get_webview_window("setup").is_none() {
+            return Ok(());
+        }
+        let path = app
+            .path()
+            .app_config_dir()
+            .map_err(|error| error.to_string())?
+            .join("controller-url");
+        config.save(&path).map_err(|error| error.to_string())?;
+        if let Some(window) = app.get_webview_window("setup") {
+            let _ = window.close();
+        }
+        restart_self(&app);
+        return Ok(());
+    }
     store_choice(&app, Choice::Remote(config))
 }
 
 #[tauri::command]
-fn setup_local(app: tauri::AppHandle) -> Result<(), String> {
+async fn setup_local(app: tauri::AppHandle) -> Result<(), String> {
     let (server, resources) = controller_layout(&app).map_err(|error| error.to_string())?;
     if !(server.is_file() && resources.join("web/index.html").is_file()) {
         return Err(
             "This desktop build has no bundled controller. Start with --controller URL.".into(),
         );
+    }
+    if app.get_window("panel").is_some() {
+        // The saved choice changes only once the fresh shell starts the
+        // bundled controller successfully: a failed switch keeps the working
+        // choice and starts no child process here.
+        if let Some(window) = app.get_webview_window("setup") {
+            let _ = window.close();
+        }
+        restart_self_with(&app, &["--local"]);
+        return Ok(());
     }
     store_choice(&app, Choice::Local)
 }
@@ -185,9 +294,252 @@ fn setup_local(app: tauri::AppHandle) -> Result<(), String> {
 /// Closes the form without a choice; the shell exits like a dialog cancel.
 #[tauri::command]
 fn setup_cancel(app: tauri::AppHandle) {
+    app.state::<SetupGeneration>().next();
     if let Some(window) = app.get_webview_window("setup") {
         let _ = window.close();
     }
+}
+
+/// The choice that failed to start, kept for the Retry action of the startup
+/// error window. The remote URL stays a plain string; the retry re-parses it.
+enum FailedChoice {
+    Local,
+    Remote(String),
+}
+
+fn failed_choice(choice: &Choice) -> FailedChoice {
+    match choice {
+        Choice::Local => FailedChoice::Local,
+        Choice::Remote(config) => FailedChoice::Remote(config.url().as_str().to_string()),
+    }
+}
+
+/// The recorded startup failure, read by the error window.
+#[derive(Default)]
+struct StartupFailure(Mutex<Option<(FailedChoice, String)>>);
+
+/// The cancel flag of a start in flight, set by the startup_cancel command.
+#[derive(Default)]
+struct StartupCancel(Mutex<Option<Arc<AtomicBool>>>);
+
+/// Stops a start in flight: the worker reaps the child and reports the
+/// failure window, so nothing keeps running.
+#[tauri::command]
+fn startup_cancel(app: tauri::AppHandle) {
+    if let Some(flag) = app
+        .state::<StartupCancel>()
+        .0
+        .lock()
+        .expect("cancel lock")
+        .clone()
+    {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Gives the error window its reason.
+#[tauri::command]
+fn startup_error(app: tauri::AppHandle) -> Result<String, String> {
+    let state = app.state::<StartupFailure>();
+    let guard = state.0.lock().expect("startup failure lock");
+    match guard.as_ref() {
+        Some((_, reason)) => Ok(reason.clone()),
+        None => Err("No startup failure recorded.".to_string()),
+    }
+}
+
+/// Retries the failed start in place. A local start runs off the main
+/// thread behind the progress window; a failed bundled start already stopped
+/// its child process. The command is async: synchronous WebView2 window
+/// creation on the main thread can deadlock the Windows shell.
+#[tauri::command]
+async fn startup_retry(app: tauri::AppHandle) -> Result<(), String> {
+    {
+        let state = app.state::<StartupCancel>();
+        if state.0.lock().expect("cancel lock").is_some() {
+            return Err("A start is already running.".into());
+        }
+    }
+    let failed = app
+        .state::<StartupFailure>()
+        .0
+        .lock()
+        .expect("startup failure lock")
+        .take()
+        .map(|(failed, _)| failed)
+        .ok_or_else(|| "No startup failure recorded.".to_string())?;
+    match failed {
+        FailedChoice::Local => start_local_async(&app).map_err(|error| error.to_string()),
+        FailedChoice::Remote(url) => {
+            let choice = Choice::Remote(Config::parse(&url).map_err(|error| error.to_string())?);
+            // The retry record must survive the move into start_panel.
+            let retry = failed_choice(&choice);
+            let cancel = Arc::new(AtomicBool::new(false));
+            // The raw WebView2 and its thread-local bridge belong to the UI
+            // thread, not the async command executor.
+            let handle = app.clone();
+            app.run_on_main_thread(move || match start_panel(handle.clone(), choice, &cancel) {
+                Ok(()) => {
+                    if let Some(window) = handle.get_webview_window("startup-error") {
+                        let _ = window.close();
+                    }
+                }
+                Err(error) => {
+                    if let Err(err) = open_startup_error(&handle, retry, error.to_string()) {
+                        eprintln!("Entropy desktop: {err}");
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())
+        }
+    }
+}
+
+/// Starts the bundled controller off the main thread so the progress window
+/// keeps responding. Cancel stops the wait and the worker reaps the child;
+/// the result returns to the main thread, which opens the panel or the
+/// failure window.
+fn start_local_async(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    *app.state::<StartupCancel>().0.lock().expect("cancel lock") = Some(cancel.clone());
+    if app.get_webview_window("startup-progress").is_none() {
+        let progress = tauri::webview::WebviewWindowBuilder::new(
+            app,
+            "startup-progress",
+            tauri::WebviewUrl::App("startup-progress.html".into()),
+        )
+        .title("Starting Entropy")
+        .inner_size(420.0, 220.0)
+        .resizable(false)
+        .center()
+        .build()?;
+        let flag = cancel.clone();
+        progress.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                // Leave the window alive until the worker has reaped the child.
+                // Programmatic destroy on successful startup is not a cancel.
+                api.prevent_close();
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+    let (server, resources) = controller_layout(app)?;
+    let state = app.path().app_data_dir()?.join("controller");
+    fs::create_dir_all(&state)?;
+    let (worker, app2) = (app.clone(), app.clone());
+    std::thread::spawn(move || {
+        let result = Local::start(&server, &resources, &state, &cancel);
+        let _ = worker.run_on_main_thread(move || {
+            let result = if cancel.load(Ordering::Relaxed) {
+                drop(result);
+                Err(io::Error::other("Startup canceled."))
+            } else {
+                result
+            };
+            let outcome: Result<(), String> = match result {
+                Ok((config, controller, warning)) => match app2.path().app_config_dir() {
+                    Ok(dir) => {
+                        let path = dir.join("controller-url");
+                        // The child is retained only once the panel is up:
+                        // a failure drops it with the window and frees the
+                        // state lock for a retry.
+                        let outcome = start_panel_window(app2.clone(), config, true, warning)
+                            .map_err(|error| error.to_string())
+                            .and_then(|()| {
+                                save_local(&path).map_err(|error| error.to_string())?;
+                                app2.manage(LocalController(Mutex::new(Some(controller))));
+                                Ok(())
+                            });
+                        if outcome.is_err() {
+                            rollback_panel(&app2);
+                        }
+                        outcome
+                    }
+                    Err(error) => Err(error.to_string()),
+                },
+                Err(error) => Err(error.to_string()),
+            };
+            match outcome {
+                Ok(()) => {
+                    if let Some(window) = app2.get_webview_window("startup-error") {
+                        let _ = window.close();
+                    }
+                }
+                Err(reason) => {
+                    if let Err(error) = open_startup_error(&app2, FailedChoice::Local, reason) {
+                        eprintln!("Entropy desktop: {error}");
+                        app2.exit(1);
+                    }
+                }
+            }
+            *app2.state::<StartupCancel>().0.lock().expect("cancel lock") = None;
+            // Install the successor window before destroying the last window.
+            if let Some(window) = app2.get_webview_window("startup-progress") {
+                let _ = window.destroy();
+            }
+        });
+    });
+    Ok(())
+}
+
+/// Opens the choice form from the startup error window. Async for the same
+/// WebView2 reason as [`startup_retry`].
+#[tauri::command]
+async fn startup_remote(app: tauri::AppHandle) -> Result<(), String> {
+    open_setup_window(&app, "Change controller").map_err(|error| error.to_string())
+}
+
+/// Shows the persistent startup failure window. Closing it ends the shell;
+/// any bundled child is already stopped by the exit path.
+fn open_startup_error(
+    app: &tauri::AppHandle,
+    failed: FailedChoice,
+    reason: String,
+) -> tauri::Result<()> {
+    *app.state::<StartupFailure>()
+        .0
+        .lock()
+        .expect("startup failure lock") = Some((failed, reason.clone()));
+    if let Some(window) = app.get_webview_window("startup-error") {
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    let window = tauri::webview::WebviewWindowBuilder::new(
+        app,
+        "startup-error",
+        tauri::WebviewUrl::App("startup-error.html".into()),
+    )
+    .title("Entropy could not start")
+    .inner_size(480.0, 320.0)
+    .resizable(false)
+    .center()
+    .build()?;
+    let app = app.clone();
+    window.on_window_event(move |event| {
+        // A programmatic destroy after a successful recovery must not exit;
+        // only a teardown with no panel and no progress window ends the
+        // shell. The panel is a plain Window, not a Tauri webview window.
+        if matches!(event, WindowEvent::Destroyed)
+            && app.get_window("panel").is_none()
+            && app.get_webview_window("startup-progress").is_none()
+        {
+            app.exit(1);
+        }
+    });
+    Ok(())
+}
+
+/// Starts a fresh shell on the saved choice, then exits this one. The exit
+/// path stops the bundled controller like every other close.
+fn restart_self(app: &tauri::AppHandle) {
+    restart_self_with(app, &[]);
+}
+
+fn restart_self_with(app: &tauri::AppHandle, args: &[&str]) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).args(args).spawn();
+    }
+    app.exit(0);
 }
 
 /// Tells the form whether this build stages a bundled controller.
@@ -347,32 +699,73 @@ fn store_choice(app: &tauri::AppHandle, choice: Choice) -> Result<(), String> {
     Ok(())
 }
 
-fn start_panel(app: tauri::AppHandle, choice: Choice) -> Result<(), Box<dyn Error>> {
-    // Smoke-test diagnostics on stderr; never changes behavior.
-    let smoke = std::env::var_os("ENTROPY_DESKTOP_SMOKE").is_some();
+fn start_panel(
+    app: tauri::AppHandle,
+    choice: Choice,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), Box<dyn Error>> {
     let path = app.path().app_config_dir()?.join("controller-url");
     let (server, resources) = controller_layout(&app)?;
     let bundled = server.is_file() && resources.join("web/index.html").is_file();
-    let (config, local, warning) = match choice {
+    match choice {
         Choice::Remote(config) => {
             config.save(&path)?;
-            (config, false, None)
+            let result = start_panel_window(app.clone(), config, false, None);
+            if result.is_err() {
+                rollback_panel(&app);
+            }
+            result
         }
         Choice::Local if bundled => {
             let state = app.path().app_data_dir()?.join("controller");
             fs::create_dir_all(&state)?;
-            let (config, controller, warning) = Local::start(&server, &resources, &state)?;
-            save_local(&path)?;
-            app.manage(LocalController(Mutex::new(Some(controller))));
-            (config, true, warning)
+            let (config, controller, warning) = Local::start(&server, &resources, &state, cancel)?;
+            // The child is retained only once the panel is up: a failed
+            // panel destroys its half-built window and drops the child, so
+            // the label and the state lock are free for a retry.
+            match start_panel_window(app.clone(), config, true, warning) {
+                Ok(()) => {
+                    if let Err(error) = save_local(&path) {
+                        drop(controller);
+                        rollback_panel(&app);
+                        return Err(error.into());
+                    }
+                    app.manage(LocalController(Mutex::new(Some(controller))));
+                    Ok(())
+                }
+                Err(error) => {
+                    drop(controller);
+                    rollback_panel(&app);
+                    Err(error)
+                }
+            }
         }
-        Choice::Local => {
-            return Err(io::Error::other(
-                "This desktop build has no bundled controller. Start with --controller URL.",
-            )
-            .into())
-        }
-    };
+        Choice::Local => Err(io::Error::other(
+            "This desktop build has no bundled controller. Start with --controller URL.",
+        )
+        .into()),
+    }
+}
+
+/// Releases a half-built panel: destroys its window so the label is free
+/// for a retry. The caller drops any retained child.
+fn rollback_panel(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_window("panel") {
+        let _ = window.destroy();
+    }
+}
+
+/// Builds the panel window for an already decided controller. It runs on the
+/// main thread; the bundled controller itself may have been started on a
+/// worker thread (see [`start_local_async`]).
+fn start_panel_window(
+    app: tauri::AppHandle,
+    config: Config,
+    local: bool,
+    warning: Option<String>,
+) -> Result<(), Box<dyn Error>> {
+    // Smoke-test diagnostics on stderr; never changes behavior.
+    let smoke = std::env::var_os("ENTROPY_DESKTOP_SMOKE").is_some();
     if let Some(ref warning) = warning {
         eprintln!("{warning}");
     }
@@ -859,6 +1252,7 @@ fn start_panel(app: tauri::AppHandle, choice: Choice) -> Result<(), Box<dyn Erro
     // Tray and foreground notifications. Windows has no portal layer; the
     // tray carries the status and the notification plugin raises toasts.
     let open = MenuItem::with_id(&app, "open", "Open Entropy", true, None::<&str>)?;
+    let change_item = MenuItem::with_id(&app, "change", "Change controller…", true, None::<&str>)?;
     // Parity with the Linux panel: the mute form belongs to an active
     // registration only, so it starts disabled and register() enables it.
     let mutes_item = MenuItem::with_id(&app, "mutes", "Mute projects…", false, None::<&str>)?;
@@ -871,7 +1265,10 @@ fn start_panel(app: tauri::AppHandle, choice: Choice) -> Result<(), Box<dyn Erro
         None::<&str>,
     )?;
     let quit = MenuItem::with_id(&app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(&app, &[&open, &mutes_item, &notify_item, &quit])?;
+    let menu = Menu::with_items(
+        &app,
+        &[&open, &change_item, &mutes_item, &notify_item, &quit],
+    )?;
     let tray_app = app.clone();
     let tray: Arc<dyn Fn(&str, Option<usize>) + Send + Sync> = Arc::new(move |text, count| {
         if let Some(tray) = tray_app.tray_by_id("entropy") {
@@ -911,6 +1308,11 @@ fn start_panel(app: tauri::AppHandle, choice: Choice) -> Result<(), Box<dyn Erro
                 if let Some(window) = app.get_window("panel") {
                     let _ = window.show();
                     let _ = window.set_focus();
+                }
+            }
+            "change" => {
+                if let Err(error) = open_setup_window(app, "Change controller") {
+                    eprintln!("Entropy desktop: {error}");
                 }
             }
             "mutes" => {
@@ -1394,4 +1796,29 @@ fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(i64::MAX, |t| t.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Existence is not identity: a submission bound to an older setup
+    /// generation is rejected even while a newer form is open, so a late
+    /// probe result from a cancelled form cannot save or restart.
+    #[test]
+    fn stale_setup_generation_is_rejected() {
+        let generations = SetupGeneration::default();
+        let first = generations.next();
+        assert!(!generations.stale(first), "a fresh generation is current");
+        // The form is cancelled and reopened: a newer generation exists.
+        let second = generations.next();
+        assert!(
+            generations.stale(first),
+            "an older generation is stale even while a newer form exists"
+        );
+        assert!(
+            !generations.stale(second),
+            "the current generation is fresh"
+        );
+    }
 }

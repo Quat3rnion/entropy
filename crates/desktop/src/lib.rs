@@ -145,6 +145,23 @@ impl Config {
     }
 }
 
+/// Probe a candidate controller URL before the shell replaces a working
+/// choice. The candidate must answer its auth-state endpoint; the scheme is
+/// never downgraded and the URL keeps its own origin and credentials rules.
+#[cfg(feature = "native")]
+pub async fn verify_controller(url: &str) -> Result<(), String> {
+    let client = entropy_client::Client::new(url, entropy_client::Auth::None)
+        .map_err(|_| "Could not verify the controller: invalid controller URL.".to_string())?;
+    client
+        .access()
+        .await
+        .map_err(|error| format!("Could not verify the controller: {error}"))?;
+    client
+        .check_panel()
+        .await
+        .map_err(|error| format!("Could not load the operator panel: {error}"))
+}
+
 #[derive(Default)]
 pub struct NotificationBackoff(u32);
 
