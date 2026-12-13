@@ -69,6 +69,21 @@ internal class StartupAttempt {
   }
 }
 
+/** Cadence of the status poll that watches the phone-local controller. */
+internal const val FAST_POLL_MS = 250L
+/** Longest delay between polls while the controller sits idle. */
+internal const val IDLE_POLL_CEILING_MS = 2000L
+
+/** Poll delay for [idleStreak] consecutive idle polls. Active controllers keep
+ *  the fast cadence so card-run protection stays prompt; idle polls back off
+ *  geometrically to the ceiling. Failures never reach this function: the error
+ *  path and startup readiness keep the fast cadence, so backoff cannot hide a
+ *  failing controller. */
+internal fun observeDelayMs(idleStreak: Int): Long {
+  if (idleStreak <= 0) return FAST_POLL_MS
+  return minOf(FAST_POLL_MS * (1L shl minOf(idleStreak, 3)), IDLE_POLL_CEILING_MS)
+}
+
 internal object PhoneController {
   data class Panel(val origin: URI, val token: String)
 
@@ -150,7 +165,7 @@ internal object PhoneController {
     }
   }
 
-  private fun observe(context: Context, running: Running) {
+  private fun observe(context: Context, running: Running, idleStreak: Int = 0) {
     if (child !== running) return
     if (!running.process.running()) {
       stop(context)
@@ -163,10 +178,13 @@ internal object PhoneController {
         return
       }
       service(context, activity.cards > 0)
+      val next = if (activity.idle) idleStreak + 1 else 0
+      worker.schedule({ observe(context, running, next) }, observeDelayMs(next), TimeUnit.MILLISECONDS)
     } catch (_: Exception) {
-      // Do not stop a running controller on a failed status request.
+      // Do not stop a running controller on a failed status request, and do not
+      // slow down: a controller that starts failing must be noticed promptly.
+      worker.schedule({ observe(context, running) }, FAST_POLL_MS, TimeUnit.MILLISECONDS)
     }
-    worker.schedule({ observe(context, running) }, 250, TimeUnit.MILLISECONDS)
   }
 
   private fun service(context: Context, needed: Boolean) {
@@ -253,8 +271,10 @@ internal object PhoneController {
         out.appendLine("-----END CERTIFICATE-----")
       }
     }
-    val panel = File(context.filesDir, "panel-${BuildConfig.VERSION_CODE}")
-    extract(context, "entropy-panel", panel)
+    val panel = File(context.filesDir.canonicalFile, "panel-${BuildConfig.VERSION_CODE}")
+    // Staging from an interrupted startup (any version) is never in use here.
+    removePanelStaging(context.filesDir)
+    ensurePanel(context, panel)
     // The new bundle is on disk; retire panels left by obsolete versions.
     retireObsoletePanels(context.filesDir, panel.name)
     val state = File(context.filesDir, "controller").apply { mkdirs() }
@@ -328,6 +348,60 @@ internal object PhoneController {
       children.forEach { name -> extract(context, "$src/$name", File(dest, name)) }
     }
   }
+
+  /** Realises the bundle directory without ever serving a partial copy: an
+   *  unchanged, complete panel is reused untouched; otherwise the assets are
+   *  staged beside the target and moved into place in one rename. The reuse
+   *  and staging rules are covered by the [panelUsable] and
+   *  [removePanelStaging] tests. */
+  private fun ensurePanel(context: Context, panel: File) {
+    // An APK replacement can change the split assets without bumping versionCode.
+    val installation = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime.toString()
+    check(panel.canonicalFile == panel) { "Invalid panel directory" }
+    if (panelUsable(panel, installation)) return
+    val staging = createPanelStaging(panel)
+    extract(context, "entropy-panel", staging)
+    check(staging.resolve("index.html").length() > 0) { "Missing panel entry point" }
+    File(staging, PANEL_MARKER).writeText(installation)
+    // Drop a partial or marker-less bundle before the atomic move.
+    panel.deleteRecursively()
+    if (!staging.renameTo(panel)) {
+      throw IllegalStateException("Cannot move panel ${panel.name} into place.")
+    }
+  }
+}
+
+/** Marker file written once a panel extraction finished completely. */
+internal const val PANEL_MARKER = ".entropy-panel-extracted"
+
+/** True when [panel] holds a complete bundle: the completion marker and the
+ *  panel entry point are both present and non-empty. A directory interrupted
+ *  mid-extraction, or one written before the marker existed, is not usable, so
+ *  startup re-extracts instead of serving a partial panel. Pure; JVM-tested. */
+internal fun panelUsable(panel: File, installation: String): Boolean {
+  val index = panel.resolve("index.html")
+  val marker = panel.resolve(PANEL_MARKER)
+  return index.isFile && index.length() > 0L && marker.isFile &&
+    marker.length() == installation.length.toLong() && marker.readText() == installation
+}
+
+internal fun createPanelStaging(panel: File): File {
+  val staging = File(panel.parentFile, "${panel.name}.tmp")
+  check(staging.mkdir()) { "Cannot create a fresh panel staging directory" }
+  return staging
+}
+
+/** Removes extraction staging (`panel-*.tmp`) left by an interrupted startup.
+ *  Only plain directories it owns are removed; symlinks, final panel
+ *  directories and unrelated state are kept. Pure; JVM-tested. */
+internal fun removePanelStaging(dir: File) {
+  val staging = Regex("panel-[0-9]+\\.tmp")
+  // /data/user/0 canonicalizes to /data/data inside the app: compare entries
+  // against the canonical root, never against the raw input path.
+  val root = dir.canonicalFile
+  root.listFiles { file ->
+    file.isDirectory && file.canonicalFile == file && staging.matches(file.name)
+  }?.forEach { it.deleteRecursively() }
 }
 
 private fun Process.running(): Boolean = try {
