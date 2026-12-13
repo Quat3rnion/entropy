@@ -14,6 +14,7 @@ let loaded = false;
 function render() {
   const query = search.value.trim().toLowerCase();
   list.textContent = "";
+  render.boxes = [];
   let shown = 0;
   for (const choice of render.choices) {
     if (query && !choice.name.toLowerCase().includes(query)) continue;
@@ -23,6 +24,8 @@ function render() {
     box.type = "checkbox";
     box.value = choice.id;
     box.checked = checked.has(choice.id);
+    box.disabled = saving;
+    render.boxes.push(box);
     label.append(box, document.createTextNode(` ${choice.name}`));
     list.append(label);
   }
@@ -35,6 +38,7 @@ function render() {
   }
 }
 render.choices = [];
+render.boxes = [];
 
 list.addEventListener("change", (event) => {
   const box = event.target;
@@ -63,11 +67,29 @@ invoke("mutes_load")
   });
 
 save.disabled = true;
+// One write at a time: while a save is pending every control stays locked,
+// so a double click cannot send two saves, mid-write edits cannot be
+// dropped, and Cancel cannot close the form under a late success. A failed
+// save unlocks everything for one explicit retry.
+let saving = false;
+function setSaving(state) {
+  saving = state;
+  save.disabled = state || !loaded;
+  cancel.disabled = state;
+  search.disabled = state;
+  for (const box of render.boxes) box.disabled = state;
+}
 save.addEventListener("click", () => {
+  if (saving) return;
+  setSaving(true);
   error.textContent = "";
-  invoke("mutes_save", { projects: [...checked] }).catch((cause) => {
-    error.textContent = String(cause);
-  });
+  invoke("mutes_save", { projects: [...checked] })
+    .catch((cause) => {
+      error.textContent = String(cause);
+    })
+    .finally(() => {
+      setSaving(false);
+    });
 });
 cancel.addEventListener("click", () => {
   invoke("mutes_close").catch(() => {});

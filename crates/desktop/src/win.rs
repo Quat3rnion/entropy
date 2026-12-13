@@ -26,7 +26,7 @@
 use crate::local::Local;
 use entropy_desktop::{
     window_bridge::{self, Edge, Load, Message, TitleBar, WindowCommand},
-    Config,
+    Config, NotificationBackoff,
 };
 use std::{
     cell::RefCell,
@@ -610,13 +610,14 @@ async fn mutes_load(app: tauri::AppHandle) -> Result<serde_json::Value, String> 
     }))
 }
 
-/// Saves the selected mutes for this installation. The form closes on Save,
-/// like the Linux dialog; the previous poll pauses before the write and its
-/// response cannot update the tray after the generation change.
+/// Saves the selected mutes for this installation. The form closes only
+/// once the write persisted: a failed save keeps the form open with the
+/// user's choices so one explicit retry can still save them. The previous
+/// poll keeps running until the write succeeds; its response cannot update
+/// the tray after the generation change on success.
 #[tauri::command]
 async fn mutes_save(app: tauri::AppHandle, projects: Vec<String>) -> Result<(), String> {
-    close_mutes_window(&app);
-    let (install, epoch) = {
+    let (install, epoch, stale) = {
         let fg = app.state::<Arc<Foreground>>();
         let install = fg
             .install
@@ -624,7 +625,11 @@ async fn mutes_save(app: tauri::AppHandle, projects: Vec<String>) -> Result<(), 
             .expect("install lock")
             .clone()
             .ok_or("Notifications are off.")?;
-        (install, fg.epoch.load(Ordering::SeqCst))
+        (
+            install,
+            fg.epoch.load(Ordering::SeqCst),
+            fg.mutes_stale.load(Ordering::SeqCst),
+        )
     };
     let config = app.state::<Arc<Foreground>>().config.clone();
     if read_session_cookie(&app, &config).as_ref() != Some(&install.cookie)
@@ -636,22 +641,22 @@ async fn mutes_save(app: tauri::AppHandle, projects: Vec<String>) -> Result<(), 
     prior.sort();
     let mut ordered = projects.clone();
     ordered.sort();
-    if prior == ordered {
+    // The no-change skip is only sound while the local snapshot is known to
+    // mirror the server: a PUT that committed with a lost response makes it
+    // untrusted, so write anyway and let the reply re-anchor the snapshot.
+    if !stale && prior == ordered {
         // Nothing changed: skip the write, like the Linux dialog.
+        close_mutes_window(&app);
         return Ok(());
-    }
-    let next = epoch + 1;
-    {
-        let fg = app.state::<Arc<Foreground>>();
-        fg.epoch.store(next, Ordering::SeqCst);
-        (fg.tray)("Updating muted projects…", None);
     }
     let updated = install
         .client
         .foreground_mutes(&install.reg.registration_id, &projects)
         .await;
     let fg = app.state::<Arc<Foreground>>();
-    if fg.epoch.load(Ordering::SeqCst) != next {
+    if fg.epoch.load(Ordering::SeqCst) != epoch {
+        // A newer generation owns the state: the late write result must not
+        // touch the tray, the form or the registration.
         return Ok(());
     }
     let reg = match updated {
@@ -661,11 +666,32 @@ async fn mutes_save(app: tauri::AppHandle, projects: Vec<String>) -> Result<(), 
         {
             reg
         }
+        Err(error) if authority_lost(&error) => {
+            fg.stop("Session ended. Enable to resume.");
+            return Err("Session ended. Enable to resume.".into());
+        }
+        // Transient failure: the form stays open with the kept choices and
+        // delivery continues with the saved mutes. This PUT may have
+        // committed with a lost response, so the snapshot is untrusted until
+        // a write confirms server state.
         _ => {
-            fg.stop("Could not save muted projects.");
+            fg.mutes_stale.store(true, Ordering::SeqCst);
             return Err("Could not save muted projects.".into());
         }
     };
+    // Commit the generation only while this save still owns it: a
+    // concurrent toggle or stop owns a newer generation, and this late
+    // success must not resume delivery.
+    let next = epoch + 1;
+    if fg
+        .epoch
+        .compare_exchange(epoch, next, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(());
+    }
+    fg.mutes_stale.store(false, Ordering::SeqCst);
+    (fg.tray)("Updating muted projects…", None);
     if let Some(stored) = fg.install.lock().expect("install lock").as_mut() {
         stored.reg = reg.clone();
     }
@@ -679,6 +705,8 @@ async fn mutes_save(app: tauri::AppHandle, projects: Vec<String>) -> Result<(), 
         (*fg).clone()
     };
     tauri::async_runtime::spawn(async move { poll(fg, next, install).await });
+    // The form closes only once the write persisted.
+    close_mutes_window(&app);
     Ok(())
 }
 
@@ -1296,6 +1324,8 @@ fn start_panel_window(
         mutes: UiMutes(mutes_item),
         epoch: AtomicU64::new(0),
         install: Mutex::new(None),
+        seen: Mutex::new(HashSet::new()),
+        mutes_stale: AtomicBool::new(false),
     });
     let foreground_state = foreground.clone();
     app.manage(foreground);
@@ -1386,6 +1416,24 @@ struct Foreground {
     mutes: UiMutes,
     epoch: AtomicU64,
     install: Mutex<Option<Install>>,
+    /// Notice ids already delivered for the current registration. It survives
+    /// a mute-save poll restart so the same ids are never delivered twice, and
+    /// is cleared only when a fresh registration starts.
+    seen: Mutex<HashSet<String>>,
+    /// True while a PUT may have committed with a lost response: the local
+    /// registration snapshot is untrusted and the no-change skip must not
+    /// fire until a write confirms server state.
+    mutes_stale: AtomicBool,
+}
+
+/// Maps a client error to the authority question: only an HTTP rejection or
+/// a vanished registration ends the install; everything else is a transient
+/// failure the poll may retry.
+fn authority_lost(error: &entropy_client::Error) -> bool {
+    matches!(
+        error,
+        entropy_client::Error::Http(status) if crate::foreground_guard::authority_status(*status)
+    )
 }
 
 #[derive(Clone)]
@@ -1411,6 +1459,15 @@ impl Foreground {
     }
 
     fn stop(&self, text: &str) {
+        // A stopped install owns no generation: invalidate it and drop the
+        // registration so a late in-flight response (poll or save) cannot
+        // resume delivery while the toggle is unchecked.
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let prior = self.install.lock().expect("install lock").take();
+        if let Some(install) = prior {
+            revoke(install.client, install.reg.registration_id);
+        }
+        self.mutes_stale.store(false, Ordering::SeqCst);
         let _ = self.toggle.0.set_checked(false);
         self.mute_ui_off();
         self.label(text, None);
@@ -1471,6 +1528,9 @@ async fn register(fg: Arc<Foreground>, epoch: u64) {
         reg,
     };
     *fg.install.lock().expect("install lock") = Some(install.clone());
+    // A fresh registration starts a fresh delivery memory and snapshot.
+    fg.seen.lock().expect("seen lock").clear();
+    fg.mutes_stale.store(false, Ordering::SeqCst);
     // Parity with the Linux panel: the mute form unlocks once the
     // registration is stored.
     let _ = fg.mutes.0.set_enabled(true);
@@ -1478,7 +1538,7 @@ async fn register(fg: Arc<Foreground>, epoch: u64) {
 }
 
 async fn poll(fg: Arc<Foreground>, epoch: u64, install: Install) {
-    let mut seen = HashSet::new();
+    let mut backoff = NotificationBackoff::default();
     while fg.epoch.load(Ordering::SeqCst) == epoch {
         let (client, id) = (install.client.clone(), install.reg.registration_id.clone());
         let response = client.foreground_inbox(&id).await;
@@ -1486,8 +1546,33 @@ async fn poll(fg: Arc<Foreground>, epoch: u64, install: Install) {
         if fg.epoch.load(Ordering::SeqCst) != epoch {
             return;
         }
-        let Ok(inbox) = response else {
-            return fg.stop("Foreground inbox unavailable. Enable to retry.");
+        // A failed read is an authority loss or a transient failure: only
+        // the authority ends the install. A transient failure degrades the
+        // tray and retries with backoff — but never with stale credentials:
+        // a changed or missing session, or an expired registration, ends
+        // the install even through an outage.
+        let inbox = match response {
+            Ok(inbox) => {
+                let _ = backoff.after_result(true);
+                inbox
+            }
+            Err(error) if authority_lost(&error) => {
+                return fg.stop("Session ended. Enable to resume.");
+            }
+            Err(_) => {
+                if !crate::foreground_guard::session_holds(
+                    token.as_deref(),
+                    &install.cookie,
+                    install.reg.expires_at,
+                    now(),
+                ) {
+                    return fg.stop("Session changed. Enable to resume.");
+                }
+                let wait = backoff.after_result(false);
+                fg.label("Inbox unavailable. Retrying…", None);
+                tokio::time::sleep(wait).await;
+                continue;
+            }
         };
         let reg = inbox.registration;
         let prior = &install.reg;
@@ -1518,7 +1603,13 @@ async fn poll(fg: Arc<Foreground>, epoch: u64, install: Install) {
             .filter(|n| !n.read)
             .map(|n| n.id.clone())
             .collect();
-        let fresh = unread.difference(&seen).count();
+        // The delivered-id memory survives a mute-save poll restart; the
+        // lock never crosses an await, and a late response from a dead
+        // generation cannot write it.
+        let fresh = {
+            let seen = fg.seen.lock().expect("seen lock");
+            unread.difference(&seen).count()
+        };
         fg.label(
             &format!("Eligible unread: {}", unread.len()),
             Some(unread.len()),
@@ -1527,7 +1618,7 @@ async fn poll(fg: Arc<Foreground>, epoch: u64, install: Install) {
         if fresh > 0 {
             (fg.notify)(fresh);
         }
-        seen = unread;
+        *fg.seen.lock().expect("seen lock") = unread;
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }

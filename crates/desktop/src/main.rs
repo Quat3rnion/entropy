@@ -1091,6 +1091,8 @@ parent.postMessage('child-ran:' + typeof window.webkit?.messageHandlers?.entropy
             change_controller_dialog_rejects_invalid_and_cancel_keeps_selection();
             crate::foreground::tests::foreground_control_uses_webkit_session_and_only_scoped_counts(
             );
+            crate::foreground::tests::foreground_transient_failure_degrades_and_failed_mute_keeps_choices(
+            );
         }
 
         // The change-controller form is driven under Xvfb on the bridge
