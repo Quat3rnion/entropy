@@ -79,23 +79,38 @@ export const PRIORITY_FILTERS = [
   {id: 'low', label: 'Low (< 0)'}
 ];
 
+// Every filter except owner. The owner of a card comes from the board metadata summary (3.01), which can be unavailable.
+function passesOtherFilters(c, f, q) {
+  // Archived cards are reachable (toggle or an explicit status filter) but not in the default view.
+  if (c.status === 'archived' && !f.showArchived && !f.status?.includes('archived')) return false;
+  if (f.status?.length && !f.status.includes(c.status)) return false;
+  if (f.priority === 'high' && !(c.priority > 0)) return false;
+  if (f.priority === 'normal' && c.priority !== 0) return false;
+  if (f.priority === 'low' && !(c.priority < 0)) return false;
+  if (q && !(`${c.title} ${c.id} ${c.body ?? ''}`.toLowerCase().includes(q))) return false;
+  return true;
+}
+const ownerFilter = f => !!f.owner && f.owner !== 'all';
+
+// A card whose owner is not known cannot match an owner filter. ownerUnknown counts those cards, so the view can say so.
 export function filterCards(cards, f, meta = {}) {
   const q = (f.search || '').trim().toLowerCase();
   return cards.filter(c => {
-    // Archived cards are reachable (toggle or an explicit status filter) but not in the default view.
-    if (c.status === 'archived' && !f.showArchived && !f.status?.includes('archived')) return false;
-    if (f.status?.length && !f.status.includes(c.status)) return false;
-    if (f.priority === 'high' && !(c.priority > 0)) return false;
-    if (f.priority === 'normal' && c.priority !== 0) return false;
-    if (f.priority === 'low' && !(c.priority < 0)) return false;
-    if (f.owner && f.owner !== 'all') {
+    if (!passesOtherFilters(c, f, q)) return false;
+    if (ownerFilter(f)) {
       const owner = meta[c.id]?.owner;
       if (owner === undefined) return false;
       if ((owner || 'unclaimed') !== f.owner) return false;
     }
-    if (q && !(`${c.title} ${c.id} ${c.body ?? ''}`.toLowerCase().includes(q))) return false;
     return true;
   });
+}
+
+/** Cards that match every other filter but are hidden only because their owner is not known. Zero without an owner filter. */
+export function ownerUnknown(cards, f, meta = {}) {
+  if (!ownerFilter(f)) return 0;
+  const q = (f.search || '').trim().toLowerCase();
+  return cards.filter(c => passesOtherFilters(c, f, q) && meta[c.id]?.owner === undefined).length;
 }
 
 export function activeFilterCount(f) {

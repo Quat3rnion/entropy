@@ -8,6 +8,25 @@ const RAW_ID = /card-[0-9a-f]{8}-[0-9a-f]{4}-/;
 const drawer = t => t.page.getByRole('complementary', {name: 'Card inspector'});
 
 module.exports = suite('board-ui', [
+  {name: 'Assigned owner finds card 81 with a single metadata read', needs: ['cards'], viewports:['desktop', 'mobile'], fn: async t => {
+    const cards = Array.from({length:100}, (_, i) => ({...t.data.cards[0], id:`card-${i+1}`, title:`Scoped item ${i+1}`, status:'todo', dependencies:[]}));
+    const meta = Object.fromEntries(cards.map((c, i) => [c.id, {owner:i === 80 ? 'X' : '', attempts:i === 80 ? 2 : 0}]));
+    let reads = 0, boardReads = 0, details = 0;
+    t.page.on('request', req => { if (/\/api\/cards\/[^/]+\/(workspace|attempts)$/.test(req.url())) details++; });
+    await fake(t.page).route(['GET /api/board'], r => { boardReads++; return json(r, {cards, decisions:[]}); });
+    await fake(t.page).route(['GET /api/board/meta'], r => {
+      reads++;
+      return json(r, {project:t.data.projectId, total:cards.length, cards:meta});
+    });
+    await t.open();
+    await t.expandFilters();
+    await t.page.locator('#owner-filter').selectOption('X');
+    const rows = t.page.locator('.board-panel [data-row]');
+    assert.deepEqual(await rows.allTextContents(), ['Scoped item 81']);
+    assert.equal(reads, boardReads);
+    assert.equal(details, 0);
+    await t.shot(`assigned-owner-${t.vpName}.png`);
+  }},
   {name: 'Unavailable board is not loading or empty and can be retried', needs: ['cards'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
     let offline = true;
     await fake(t.page).route(['GET /api/board'], r => offline ? r.abort('failed') : r.fallback());

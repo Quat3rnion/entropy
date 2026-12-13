@@ -3,6 +3,7 @@
   import NoProject from './NoProject.svelte';
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
+  import BoardMetaNote from './BoardMetaNote.svelte';
   import {ui, selectCard, dispatchTick, refreshBoard} from '../lib/store.svelte.js';
   const unavailable = $derived(ui.boardErrors.some(error => error.startsWith('board:')));
   import {queueRows, filterCards, redactText, shortId, STATUSES, STATUS_HELP} from '../lib/format.js';
@@ -33,6 +34,7 @@
       <div class="cluster"><label class="check"><input type="checkbox" bind:checked={grouped}> Group by status</label>
         <button class="btn primary" disabled={ui.busy || unavailable || !rows.length} onclick={dispatchTick}>Run dispatch tick</button></div></header>
     <FilterBar shown={visible.length} />
+    {#if ui.board}<div class="meta-note"><BoardMetaNote cards={rows.filter(r => r.card).map(r => r.card)} /></div>{/if}
     <div class="body flush">
       {#if !ui.board}{#if !unavailable}<p class="hint" style="padding: var(--s-4)">Loading queue...</p>{/if}
       {:else if !rows.length}<div class="empty"><h2>Queue is empty</h2><p>The dispatcher has no decisions. Cards must be ready before they join the plan.</p></div>
@@ -72,4 +74,6 @@
 
 <style>
   tr[aria-current='true'] { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+  .meta-note:not(:has(*)) { display: none; }
+  .meta-note { padding: 0 var(--s-3) var(--s-2); }
 </style>

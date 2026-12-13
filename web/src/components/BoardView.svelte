@@ -22,6 +22,8 @@
   import RoleNeed from './RoleNeed.svelte';
   const opNeed = $derived(need('POST', '/projects/id/cards'));
   import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions, closesDependency} from '../lib/format.js';
+  import {metaCell} from '../lib/boardMeta.js';
+  import BoardMetaNote from './BoardMetaNote.svelte';
   let title = $state(''), body = $state(''), priority = $state(0), deps = $state([]), open = $state(false), jump = $state(''), start = $state('triage');
   const choices = $derived(cardOptions(cardChoices()));
   const all = $derived(cards());
@@ -43,8 +45,10 @@
     const i = rows.indexOf(document.activeElement); if (i < 0) return;
     e.preventDefault(); rows[Math.max(0, Math.min(rows.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))].focus();
   }
-  const owner = c => { const m = ui.meta[c.id]; return m?.owner === undefined ? (m ? 'unknown' : 'loading') : (m.owner || 'unclaimed'); };
-  const attempts = c => { const m = ui.meta[c.id]; return m?.attempts === undefined ? (m ? 'unknown' : '...') : m.attempts; };
+  // 3.01: one project-scoped summary gives the owner and attempts of every card; loading and unavailable are explicit.
+  const owner = c => metaCell(ui.metaState, ui.meta, c.id, 'owner');
+  const attempts = c => metaCell(ui.metaState, ui.meta, c.id, 'attempts');
+  const metaFaint = v => ['loading', 'unavailable', 'unknown', 'not read yet', 'unassigned'].includes(v);
   const openDeps = c => c.dependencies.filter(d => !closesDependency(byId.get(d)?.status)).length;
 </script>
 
@@ -90,6 +94,7 @@
           placeholder="Search cards or open  ( / )" onchange={id => { if (id) { selectCard(id); jump = ''; ui.filters.search = ''; } }} />
       {/snippet}
     </FilterBar>
+    {#if ui.board}<div class="meta-note"><BoardMetaNote cards={all} /></div>{/if}
     <div class="body flush">
       {#if !ui.board}{#if !unavailable}<p class="hint" style="padding: var(--s-4)">Loading board...</p>{/if}
       {:else if !all.length}<div class="empty"><StateArt name="board" /><h2>No cards yet</h2><p>Create a card to start.</p></div><div class="pad"><Readiness variant="inline" why="While you have no cards, these steps get the controller ready to run them." /></div>
@@ -110,8 +115,8 @@
                     <td data-label="Priority"><span class="prio" title="Priority {c.priority}" class:hi={c.priority > 0} class:lo={c.priority < 0}>P{c.priority > 0 ? '+' : ''}{c.priority}</span></td>
                     <td data-label="Card" class="wrap"><button class="cell-title" data-row aria-pressed={ui.selected === c.id} onclick={e => { e.stopPropagation(); selectCard(c.id); }}>{c.title}</button>{#if c.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}<span class="cell-sub mono">{c.id.replace(/^card-/, '').slice(0, 8)}</span>{#if cardContextOf(c.id) || cardSpendingOf(c.id)}<span class="row-ctx"><ContextMeter compact snap={cardContextOf(c.id)} name="Card context" /><SpendMark row={cardSpendingOf(c.id)} badge /></span>{/if}{#if (ui.forgeLinks ?? []).some(l => l.card_id === c.id)}<span class="badges forge-cell"><ForgeBadges id={c.id} /></span>{/if}</td>
                     <td data-label="Status"><StatusMark status={c.status} /><StalledMark id={c.id} /><ForgeUnreadBadge count={c.forge_unread} /><PublishBadge publication={c.publish} />{#if c.waiting_on_forge && !c.publish}<ForgeWaitBadge wait={c.waiting_on_forge} />{/if}</td>
-                    <td data-label="Owner">{owner(c)}</td>
-                    <td data-label="Attempts" class="num">{attempts(c)}</td>
+                    <td data-label="Owner" class:faint={metaFaint(owner(c))}>{owner(c)}</td>
+                    <td data-label="Attempts" class="num" class:faint={metaFaint(attempts(c))}>{attempts(c)}</td>
                     <td data-label="Dependencies">{#if c.dependencies.length}{c.dependencies.length}{#if openDeps(c)} <span class="warn-t">({openDeps(c)} open)</span>{/if}{:else}<span class="faint">none</span>{/if}</td>
                     <td data-label="Queue position">{#if pos.get(c.id)}#{pos.get(c.id)}{:else}<span class="faint">none</span>{/if}</td>
                     <td data-label="Created" class="nowrap"><time datetime={c.created_at}>{relTime(c.created_at, ui.now)}</time></td>
@@ -140,4 +145,6 @@
   tr[aria-current='true'] { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
   /* ContextMeter and SpendMark render nothing when no data is measured; an empty box must not add a line to the row. */
   .row-ctx:not(:has(*)) { display: none; }
+  .meta-note:not(:has(*)) { display: none; }
+  .meta-note { padding: 0 var(--s-3) var(--s-2); }
 </style>

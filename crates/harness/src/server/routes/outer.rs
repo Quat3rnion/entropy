@@ -1520,6 +1520,9 @@ group! {
     GetBoard {
         ("GET", "/api/board", Viewer ; query ["project"]),
     }
+    GetBoardMeta {
+        ("GET", "/api/board/meta", Viewer ; query ["project"]),
+    }
 
     // checks
     GetChecksCard {

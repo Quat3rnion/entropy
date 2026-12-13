@@ -5872,6 +5872,43 @@
         ]
       }
     },
+    "/api/board/meta": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET board/meta",
+        "tags": [
+          "board"
+        ]
+      }
+    },
     "/api/boards": {
       "get": {
         "parameters": [],

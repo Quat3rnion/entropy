@@ -12,6 +12,7 @@ use tiny_http::{Header, Method, Response, StatusCode};
 
 mod acp;
 mod agents;
+mod board_meta;
 mod boards;
 mod cards;
 mod chat;

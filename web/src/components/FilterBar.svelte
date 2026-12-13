@@ -1,13 +1,16 @@
 <script>
   import {ui, cards} from '../lib/store.svelte.js';
   import {STATUSES, PRIORITY_FILTERS, activeFilterCount} from '../lib/format.js';
+  import {ownerOptions} from '../lib/boardMeta.js';
   let {showGroup = false, shown = null, search} = $props();
   let expanded = $state(false);
   const all = $derived(cards());
   const n = $derived(activeFilterCount(ui.filters) + (search && ui.filters.showArchived ? 1 : 0));
   const archivedCount = $derived(all.filter(c => c.status === 'archived').length);
   const counts = $derived(Object.fromEntries(STATUSES.map(s => [s, all.filter(c => c.status === s).length])));
-  const owners = $derived([...new Set(Object.values(ui.meta).map(m => (m.owner === undefined ? null : m.owner || 'unclaimed')).filter(Boolean))].sort());
+  // 3.01: every owner of the project comes from one summary read. While it is loading or unavailable, the select says so.
+  const owners = $derived(ownerOptions(ui.meta, ui.filters.owner, ui.metaState));
+  const metaState = $derived(ui.metaState?.state ?? 'idle');
   function toggleStatus(s) {
     const set = new Set(ui.filters.status);
     set.has(s) ? set.delete(s) : set.add(s);
@@ -32,9 +35,9 @@
   {/if}
   <div id={search ? 'board-filters' : undefined} class="filters" hidden={search && !expanded}>
   <label class="sel"><span class="sr">Owner</span>
-    <select bind:value={ui.filters.owner}>
-      <option value="all">Any owner</option>
-      {#each owners as o (o)}<option value={o}>{o}</option>{/each}
+    <select id="owner-filter" bind:value={ui.filters.owner} data-owner-state={metaState}>
+      <option value="all">{metaState === 'unavailable' ? 'Any owner (owners unavailable)' : metaState === 'ready' ? 'Any owner' : 'Any owner (reading owners)'}</option>
+      {#each owners as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
     </select></label>
   <label class="sel"><span class="sr">Priority</span>
     <select bind:value={ui.filters.priority}>{#each PRIORITY_FILTERS as p (p.id)}<option value={p.id}>{p.label}</option>{/each}</select></label>

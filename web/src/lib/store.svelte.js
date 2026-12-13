@@ -9,6 +9,7 @@ import {readinessTarget} from './catalog.js';
 import {cardContexts} from './context.js';
 import * as themes from './themes.js';
 import {doneWatcher} from './celebrate.js';
+import {metaCards} from './boardMeta.js';
 import {leaveDrafts} from './unsaved.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
@@ -35,7 +36,7 @@ export const ui = $state({
   customThemes: themes.loadCustom(storage), systemDark: systemQuery ? systemQuery.matches : true,
   rail: false, projectSwitcher: false, palette: false, cc: 'health',
   selected: urlProject && urlCard ? urlCard : '',
-  board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
+  board: null, settings: null, boardErrors: [], meta: {}, metaState: {state: 'idle', project: '', error: ''}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '',
   get session() { return navigation.session; },
   set session(value) { if (value !== navigation.session && leaveDrafts('session')) navigation.session = value; },
@@ -99,8 +100,6 @@ export function useTheme(t) { Object.assign(ui, themes.chooseFixed(themePrefs(),
 export function useMode(mode) { ui.themeFollow = false; ui.theme = mode === 'light' ? 'light' : 'dark'; }
 
 let boardToken = 0, detailToken = 0;
-const ACTIVE = new Set(['ready', 'running', 'paused', 'blocked', 'review']);
-const META_CAP = 60;
 
 // Card options come from GET /api/projects/:id/cards. The board payload is the fallback for display only.
 export const cards = () => ui.board?.cards ?? [];
@@ -240,22 +239,28 @@ export async function refreshAgents() {
   catch (e) { ui.agentsError = e.message; }
 }
 
-// Owner and attempt counts are not in the board payload. Read them per card,
-// bounded, and show "loading" or "unknown" until they arrive.
+// 3.01: owner and attempt counts are not in the board payload. One project-scoped summary read per board refresh gives them for
+// every card, so the number of reads does not depend on the number of cards. There is no per-card fallback: a failed read is
+// ui.metaState.state 'unavailable' with its error, and ui.meta is empty, so no view filters or shows an old project's owners.
+let metaToken = 0;
+const idleMeta = () => ({state: 'idle', project: '', error: ''});
+function resetMeta() { metaToken++; ui.meta = {}; ui.metaState = idleMeta(); }
 async function refreshMeta(project) {
-  const list = cards().slice(0, META_CAP);
-  await Promise.all(list.map(async card => {
-    const known = ui.meta[card.id];
-    if (known && !ACTIVE.has(card.status) && known.status === card.status) return;
-    const [ws, at] = await Promise.allSettled([api(`/cards/${enc(card.id)}/workspace`), api(`/cards/${enc(card.id)}/attempts`)]);
-    if (project !== ui.project) return;
-    ui.meta[card.id] = {
-      status: card.status,
-      owner: ws.status === 'fulfilled' ? (ws.value.file_owner ?? '') : undefined,
-      mode: ws.status === 'fulfilled' ? ws.value.mode : undefined,
-      attempts: at.status === 'fulfilled' ? at.value.length : undefined
-    };
-  }));
+  const my = ++metaToken, generation = accountGeneration;
+  // A poll keeps the current ready or unavailable state until the answer arrives, so cells do not flash to "loading".
+  if (ui.metaState.project !== project || ui.metaState.state === 'idle') ui.metaState = {state: 'loading', project, error: ''};
+  const current = () => my === metaToken && project === ui.project && generation === accountGeneration;
+  try {
+    const payload = await api(`/board/meta?project=${enc(project)}`);
+    if (!current()) return;
+    const meta = metaCards(payload, project);
+    if (!meta) throw new Error('The controller answered with metadata for another project or in an unknown format.');
+    ui.meta = meta; ui.metaState = {state: 'ready', project, error: ''};
+  } catch (e) {
+    if (!current()) return;
+    ui.meta = {};
+    ui.metaState = {state: 'unavailable', project, error: e.status === 404 ? 'This controller has no board metadata summary (GET /api/board/meta answered 404). Update the controller to see owners and attempts.' : e.message};
+  }
 }
 
 export async function refreshDetail() {
@@ -308,7 +313,7 @@ export function openProject(id, name = '') {
   ui.project = id; ui.recents = prefs.remember(ui.recents, id, name);
   if (changed) {
     doneWatch.reset(); ui.celebration = null;
-    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = ''; ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = null; ui.cardCtxError = ''; ui.interactions = null; ui.interactionsError = ''; ui.interactionsAbsent = false;
+    boardToken++; ui.board = null; ui.settings = null; resetMeta(); ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = ''; ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = null; ui.cardCtxError = ''; ui.interactions = null; ui.interactionsError = ''; ui.interactionsAbsent = false;
     selectCard(''); resetSessions();
     ui.cardSpending = null;
     refreshSessions();
@@ -335,7 +340,7 @@ export function closeProject() {
   if (!leaveDrafts()) return false;
   doneWatch.reset(); ui.celebration = null;
   resetSessions();
-  ui.project = ''; ui.board = null; ui.settings = null; ui.meta = {}; ui.cardList = null; ui.cardsError = ''; selectCard(''); rememberUrl();
+  ui.project = ''; ui.board = null; ui.settings = null; resetMeta(); ui.cardList = null; ui.cardsError = ''; selectCard(''); rememberUrl();
 }
 
 export const isBusy = key => Object.hasOwn(ui.pending, key);
@@ -631,7 +636,7 @@ const authEvent = ev => {
   if (next.principal?.id !== ui.auth.principal?.id || next.principal?.role !== ui.auth.principal?.role ||
       next.required !== ui.auth.required || ['signed-in', 'signed-out', 'unauthorized'].includes(ev.type)) {
     resetSessions();
-    accountGeneration++;
+    accountGeneration++; resetMeta();
     ui.pending = {}; ui.receipts = [];
   }
   ui.auth = next;

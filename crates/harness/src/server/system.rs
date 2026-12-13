@@ -181,6 +181,7 @@ impl Api {
                     .collect();
                 ok(json!({"cards": cards, "decisions": decisions}))
             }
+            GetBoardMeta => self.handle_board_meta(call),
             GetChecksCard => {
                 let card_id = &parts[2];
                 // A missing check is never reported as passed: absent rows
