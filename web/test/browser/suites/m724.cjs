@@ -58,9 +58,32 @@ module.exports = suite('m724', [
     await noOverflow(t); await e.scrollIntoViewIfNeeded(); await t.shot(`m724-search-empty-${t.vpName}.png`);
     await t.page.getByRole('button', {name: 'Clear search'}).click(); await list(t).waitFor();
     assert.equal((await titles(t)).length, 3, 'clear restores the full list'); assert.equal(await search(t).evaluate(el => el === document.activeElement), true, 'focus stays on the search field');
-    const n = st.searches.length; await search(t).fill('two words'); await t.page.waitForTimeout(500);
-    assert.equal(st.searches.length, n, 'text with a space is not sent: the controller does not decode it');
-    assert.match(await t.page.locator('[data-search-hint]').innerText(), /does not decode/);
+    await search(t).fill('two words'); await t.page.waitForTimeout(600);
+    assert.ok(st.searches.some(u => u.includes('q=two%20words')), 'the controller decodes the query, so text with a space is sent encoded: ' + st.searches.join(' '));
+    assert.match(await t.page.locator('[data-search-hint]').innerText(), /_ matches one/, 'the hint states the wildcard semantics');
+  }},
+  {name: 'm724 search pages: a full first page offers Load more, which continues exclusively from the last loaded row and appends the next page', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const p = t.data.projectId;
+    const at = '2026-12-01T10:00:00Z';
+    const page1 = Array.from({length: 50}, (_, i) => ({id: `ses-m724-p${i}`, agent: 'coder', project: p, profile_id: 'general', goal: `paged match ${i}`, status: 'completed', created_at: at, updated_at: at}));
+    const page2 = [{id: 'ses-m724-last', agent: 'coder', project: p, profile_id: 'general', goal: 'paged match last', status: 'completed', created_at: at, updated_at: at}];
+    const st = fakeSessions(t, {search: (r, q, st) => {
+      const cursor = new URL(r.request().url()).searchParams.get('cursor');
+      if (cursor) { assert.equal(cursor, `${at}|ses-m724-p49`, 'the continuation names the last loaded row'); return json(r, page2); }
+      assert.ok(new URL(r.request().url()).searchParams.has('limit'), 'the page asks for an explicit limit');
+      return json(r, page1);
+    }});
+    await t.open({view: 'sessions'}); await list(t).waitFor(); await search(t).fill('paged');
+    await t.page.waitForFunction(() => document.querySelectorAll('[aria-label="Sessions"] .rowbtn').length === 50);
+    const more = t.page.locator('[data-search-more] button'); await more.waitFor();
+    await more.click();
+    await t.page.waitForFunction(() => document.querySelectorAll('[aria-label="Sessions"] .rowbtn').length === 51);
+    assert.ok((await titles(t)).includes('paged match last'), 'the second page appends after the first');
+    try {
+      await t.page.waitForFunction(() => !document.querySelector('[data-search-more]'), null, {timeout: 3000});
+    } catch {
+      assert.fail('the button stays after a short page; requests: ' + st.searches.join(' '));
+    }
   }},
   {name: 'm724 search error: a failed controller search shows the error inline with Retry, and Retry shows the matches', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     let fail = true; fakeSessions(t, {search: (r, q, st) => (fail ? json(r, {error: 'session store is locked'}, 400) : json(r, st.list.slice(0, 1)))});

@@ -48,7 +48,7 @@
   import ToolGroup from './ToolGroup.svelte';
   import {api, post, enc, apiUrl} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionLabel, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
-  import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
+  import {sessionSearchPath, searchProblem, searchCursor, SESSION_SEARCH_PAGE, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
   import {stopReceiptMessage} from '../lib/stopReceipt.js';
   import StalledMark from './StalledMark.svelte';
 
@@ -66,7 +66,8 @@
   const reviewerSession = $derived(isReviewerSession(ui.session));
   const reconcileOutcomes = $derived(reviewerSession ? RECONCILE_OUTCOMES.filter(o => o !== 'completed') : RECONCILE_OUTCOMES);
   let q = $state(''), filter = $state('all');
-  // M7.24: with scope "This project" and raw-safe text, the controller's goal and transcript search replaces the list; otherwise the loaded list is filtered here.
+  // M7.24/6.03: with scope "This project" the controller's goal and transcript search replaces the list;
+  // otherwise the loaded list is filtered here. Controller search pages with an explicit continuation.
   const searchPath = $derived(scope === 'project' && ui.project ? sessionSearchPath(ui.project, q) : null);
   const searchNote = $derived(searchProblem(scope === 'project' ? ui.project : '', q));
   const rows = $derived(searchPath ? sessionRows(found, {filter, pinned: ui.pinned, archived: ui.archived}) : sessionRows(list, {q, filter, pinned: ui.pinned, archived: ui.archived}));
@@ -85,11 +86,22 @@
   const runChoices = $derived(runOptions(shownRuns, ui.board?.cards ?? []));
   const searchable = $derived(scope === 'project' && !!ui.project);
   let searchTok = 0;
-  async function runSearch(path) {
-    const tok = ++searchTok; found = null; foundErr = '';
-    try { const r = await api(path); if (tok === searchTok) found = r; } catch (e) { if (tok === searchTok) foundErr = e.message; }
+  let foundCursor = $state(null), foundMore = $state(false), loadingMore = $state(false);
+  async function runSearch(path, more = false) {
+    const tok = ++searchTok;
+    if (!more) { found = null; foundCursor = null; foundMore = false; }
+    foundErr = ''; loadingMore = more;
+    const url = more && foundCursor ? `${path}&cursor=${encodeURIComponent(foundCursor)}` : path;
+    try {
+      const r = await api(url);
+      if (tok !== searchTok) return;
+      found = more ? [...(found ?? []), ...r] : r;
+      foundCursor = searchCursor(r);
+      foundMore = r.length === SESSION_SEARCH_PAGE;
+    } catch (e) { if (tok === searchTok) foundErr = e.message; }
+    finally { if (tok === searchTok) loadingMore = false; }
   }
-  $effect(() => { const path = searchPath; searchTok++; found = null; foundErr = ''; if (!path) return; const t = setTimeout(() => runSearch(path), 250); return () => clearTimeout(t); });
+  $effect(() => { const path = searchPath; searchTok++; found = null; foundCursor = null; foundMore = false; foundErr = ''; if (!path) return; const t = setTimeout(() => runSearch(path), 250); return () => clearTimeout(t); });
   const clearSearch = () => { q = ''; document.getElementById('sess-q')?.focus(); };
   const queued = $derived(splitInjections(inj));
   const archivedCount = $derived((list ?? []).filter(s => ui.archived.includes(s.id)).length);
@@ -338,7 +350,7 @@
               <button type="button" aria-pressed={ui.sessionsGrouped} onclick={() => (ui.sessionsGrouped = true)}>By project</button>
               <button type="button" aria-pressed={!ui.sessionsGrouped} onclick={() => (ui.sessionsGrouped = false)}>Flat</button></div></div>
           </div>{/if}
-          <p id="sess-q-hint" class="hint xs" class:warn-t={!!searchNote} style="flex-basis:100%" data-search-hint aria-live="polite">{#if searchPath}Showing the controller's matches in goals and transcripts, including session titles. Clear the search to see every session.{:else if searchNote}{searchNote}{:else if searchable}Typing searches goals and transcripts of this project, including session titles.{:else}Choose scope "This project" to search transcripts too.{/if}</p>
+          <p id="sess-q-hint" class="hint xs" class:warn-t={!!searchNote} style="flex-basis:100%" data-search-hint aria-live="polite">{#if searchPath}Showing the controller's matches in goals and transcripts, including session titles. % matches any run of characters and _ matches one; clear the search to see every session.{:else if searchNote}{searchNote}{:else if searchable}Typing searches goals and transcripts of this project, including session titles. % and _ are wildcards.{:else}Choose scope "This project" to search transcripts too.{/if}</p>
           <p class="faint xs" style="flex-basis:100%">Pin and archive marks are saved in this browser only. The controller has no pin or archive endpoint, so the sessions themselves do not change.</p>
         </div>
         {#if listErr}<p class="note bad" role="alert" style="margin:var(--s-3)">{listErr}</p>{/if}
@@ -377,6 +389,9 @@
             {/if}
           {/if}
         </div>
+        {#if searchPath && foundMore}
+          <div class="body" data-search-more><button type="button" class="btn small" disabled={loadingMore} onclick={() => runSearch(searchPath, true)}>{loadingMore ? 'Loading more…' : `Load ${SESSION_SEARCH_PAGE} more matches`}</button></div>
+        {/if}
         {/if}
       </section>
 

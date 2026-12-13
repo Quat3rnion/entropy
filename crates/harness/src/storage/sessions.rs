@@ -991,8 +991,15 @@ impl SessionStorage for SurrealStorage {
         Ok(delivered)
     }
 
-    fn search(&self, project: &str, needle: &str) -> Result<Vec<Session>, SessionError> {
+    fn search_page(
+        &self,
+        project: &str,
+        needle: &str,
+        page: Option<SessionSearchPage>,
+    ) -> Result<Vec<Session>, SessionError> {
         // Preserve SQLite LIKE's ASCII-only case fold and % / _ wildcards.
+        // Ties break on id so the cursor order is total and pages never skip
+        // or repeat, matching the SQLite backend row for row.
         let mut pattern = String::from("(?s)");
         for ch in needle.chars() {
             if ch.is_ascii_alphabetic() {
@@ -1010,17 +1017,37 @@ impl SessionStorage for SurrealStorage {
                 }
             }
         }
+        // The continuation is exclusive: only rows sorting strictly after the
+        // last loaded (updated_at, id) continue the page.
+        let (gate, mut params) = match &page {
+            Some(SessionSearchPage {
+                before: Some(cursor),
+                ..
+            }) => (
+                " AND (updated < $bat OR (updated = $bat AND id < type::record('entropy_session', $bid)))",
+                json!({"bat": time(cursor.at), "bid": cursor.id}),
+            ),
+            _ => ("", json!({})),
+        };
+        let limit = match &page {
+            Some(SessionSearchPage { limit, .. }) => format!(" LIMIT {limit}"),
+            None => String::new(),
+        };
+        params["project"] = json!(project);
+        params["pattern"] = json!(pattern);
         let mut rows = self
             .db
             .read()
             .run(
-                "LET $matches = (SELECT VALUE sid FROM entropy_transcript
-                 WHERE project=$project AND string::matches(text,<regex>$pattern) GROUP BY sid);
-             SELECT VALUE data FROM entropy_session WHERE data.project=$project
-                 AND (data.id IN $matches OR string::matches(data.goal,<regex>$pattern)
-                      OR string::matches(data.title ?? '',<regex>$pattern))
-                 ORDER BY updated DESC, seq;",
-                json!({"project":project,"pattern":pattern}),
+                &format!(
+                    "LET $matches = (SELECT VALUE sid FROM entropy_transcript
+                     WHERE project=$project AND string::matches(text,<regex>$pattern) GROUP BY sid);
+                 SELECT VALUE data FROM entropy_session WHERE data.project=$project
+                     AND (data.id IN $matches OR string::matches(data.goal,<regex>$pattern)
+                          OR string::matches(data.title ?? '',<regex>$pattern)){gate}
+                     ORDER BY updated DESC, id DESC{limit};"
+                ),
+                params,
             )
             .map_err(SessionError::Io)?;
         take(&mut rows, 1).map_err(SessionError::Io)

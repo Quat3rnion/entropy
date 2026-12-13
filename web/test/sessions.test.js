@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {searchSafe, sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, reclaimFormError, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../src/lib/sessions.js';
+import {searchSafe, sessionSearchPath, searchProblem, searchCursor, SESSION_SEARCH_PAGE, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, reclaimFormError, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../src/lib/sessions.js';
 
 test('reclaim form validation mirrors the controller bounds before sending', () => {
   assert.equal(reclaimFormError(60, 2), '');
@@ -12,22 +12,29 @@ test('reclaim form validation mirrors the controller bounds before sending', () 
     assert.match(reclaimFormError(60, bad), /Failure limit/, String(bad));
 });
 
-test('m724 search path: raw-safe text and project go out unchanged, others are not sent', () => {
-  assert.equal(sessionSearchPath('prj-1', ' deploy '), '/sessions/search?project=prj-1&q=deploy');
-  assert.equal(sessionSearchPath('prj-1', 'web/src@main:v1.2_x+y~z'), '/sessions/search?project=prj-1&q=web/src@main:v1.2_x+y~z');
-  assert.equal(sessionSearchPath('prj-1', 'two words'), null);
-  for (const bad of ['a%20', 'a&b', 'a#b', 'a?b', 'a=b', 'é']) assert.equal(sessionSearchPath('prj-1', bad), null, bad);
+test('6.03 search path: any text and project go out percent-encoded, with an explicit page limit', () => {
+  assert.equal(sessionSearchPath('prj-1', ' deploy '), `/sessions/search?project=prj-1&q=deploy&limit=${SESSION_SEARCH_PAGE}`);
+  assert.equal(sessionSearchPath('prj-1', 'two words'), `/sessions/search?project=prj-1&q=two%20words&limit=${SESSION_SEARCH_PAGE}`);
+  assert.equal(sessionSearchPath('prj-1', 'café ünicøde'), `/sessions/search?project=prj-1&q=caf%C3%A9%20%C3%BCnic%C3%B8de&limit=${SESSION_SEARCH_PAGE}`);
+  // Wildcards stay intact for the controller's documented match.
+  assert.equal(sessionSearchPath('prj-1', '100%'), `/sessions/search?project=prj-1&q=100%25&limit=${SESSION_SEARCH_PAGE}`);
+  assert.equal(sessionSearchPath('prj-1', 'a+b'), `/sessions/search?project=prj-1&q=a%2Bb&limit=${SESSION_SEARCH_PAGE}`);
   assert.equal(sessionSearchPath('', 'x'), null);
-  assert.equal(sessionSearchPath('p&x', 'x'), null);
   assert.equal(sessionSearchPath('prj-1', '   '), null);
   assert.ok(searchSafe('abc') && !searchSafe(''));
 });
 
-test('m724 search problem explains why the controller search is not used', () => {
+test('6.03 search problem only withholds the controller search without a project', () => {
   assert.equal(searchProblem('prj-1', ''), '');
   assert.equal(searchProblem('prj-1', 'ok'), '');
+  assert.equal(searchProblem('prj-1', 'two words'), '');
   assert.match(searchProblem('', 'ok'), /needs a project/);
-  assert.match(searchProblem('prj-1', 'two words'), /does not decode/);
+});
+
+test('6.03 search cursor continues exclusively from the last loaded row', () => {
+  assert.equal(searchCursor([]), null);
+  assert.equal(searchCursor(null), null);
+  assert.equal(searchCursor([{updated_at: '2026-12-13T00:00:00Z', id: 'ses-1'}]), '2026-12-13T00:00:00Z|ses-1');
 });
 
 test('m724 reconcile: only unknown sessions, only three outcomes, status read from the response', () => {

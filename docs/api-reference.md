@@ -445,7 +445,7 @@ Android's TLS configuration is unchanged.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET, POST | `/api/sessions` | List or create sessions. |
-| GET | `/api/sessions/search`, `/api/sessions/:id`, `/api/sessions/:id/transcript`, `/api/sessions/:id/injections` | Session views. |
+| GET | `/api/sessions/search`, `/api/sessions/:id`, `/api/sessions/:id/transcript`, `/api/sessions/:id/injections` | Session views. Search matches goals, titles and transcripts; it folds ASCII case only and treats `%` as any run of characters and `_` as one character. `limit` (1–1000) pages results newest first; `cursor` continues exclusively from a previous page's last `updated_at|id` pair and needs a `limit`. |
 | GET | `/api/cards/:id/transcript?session=` | `{session, entries, runs}` for a card run; `null` if none was recorded. `runs` contains session IDs. An omitted or unknown `session` selects the latest run. |
 | POST | `/api/sessions/:id/{inject,stop,reconcile}` | Session control. |
 | GET | `/api/messages?project=&card=&session=&channel=&thread=&participant=&unread_for=` | List messages in a project. The project is required. Other filters are optional. Viewer. |

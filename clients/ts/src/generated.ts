@@ -22799,7 +22799,13 @@ export interface paths {
         /** GET sessions/search */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    project?: string;
+                    q?: string;
+                    needle?: string;
+                    limit?: string;
+                    cursor?: string;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;

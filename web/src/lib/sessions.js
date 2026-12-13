@@ -17,17 +17,28 @@ export function reclaimFormError(secs, limit) {
 export const isReviewerSession = id => typeof id === 'string' &&
   /^ses-review-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id);
 
-// The controller matches the search text raw: it does not percent-decode the query string, so a space or any
-// other character the browser encodes would be searched as its escape ("%20"). Only text made of these
-// characters reaches the controller unchanged.
+// The controller percent-decodes the query, so any text can be sent encoded.
+// Inside the match `%` is a wildcard for any run of characters and `_` for exactly one;
+// the search hint says so. Only text and a project reach the controller.
 export const searchSafe = v => /^[A-Za-z0-9._~/@:+-]+$/.test(String(v ?? ''));
 
-// GET path for the project-scoped search of goals and transcripts, or null when the text or project cannot
-// go out unchanged.
+// Page size for controller search results. A full page offers an explicit
+// continuation built from the last row's updated_at|id; a short page ends the search.
+export const SESSION_SEARCH_PAGE = 50;
+
+// The cursor that continues a search page exclusively: the last row's
+// `updated_at|id`, or null when the page holds no row.
+export const searchCursor = page => {
+  const last = page?.[page.length - 1];
+  return last ? `${last.updated_at}|${last.id}` : null;
+};
+
+// GET path for the project-scoped search of goals and transcripts, or null when
+// there is no project or no text to search.
 export function sessionSearchPath(project, text) {
   const needle = String(text ?? '').trim();
-  if (!project || !needle || !searchSafe(project) || !searchSafe(needle)) return null;
-  return `/sessions/search?project=${project}&q=${needle}`;
+  if (!project || !needle) return null;
+  return `/sessions/search?project=${encodeURIComponent(project)}&q=${encodeURIComponent(needle)}&limit=${SESSION_SEARCH_PAGE}`;
 }
 
 // Why the controller search is not used for this text, or '' when it is.
@@ -35,7 +46,6 @@ export function searchProblem(project, text) {
   const needle = String(text ?? '').trim();
   if (!needle) return '';
   if (!project) return 'Transcript search needs a project. Choose scope "This project"; until then only goal, agent, id and status are matched here.';
-  if (!searchSafe(needle)) return 'The controller matches search text exactly as sent and does not decode spaces or symbols. Use one word of letters, digits or . _ ~ - @ : / + to search transcripts; until then only goal, agent, id and status are matched here.';
   return '';
 }
 

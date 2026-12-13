@@ -94,6 +94,38 @@ pub struct Session {
 
 const AUTO_REVIEW_ID_PREFIX: &str = "ses-review-";
 
+/// A stable exclusive continuation of a paged session search: the last
+/// `(updated_at, id)` of the previous page. The next page holds only rows that
+/// sort strictly after this pair in `updated_at DESC, id DESC` order, so equal
+/// timestamps and new arrivals neither repeat nor skip a row.
+#[derive(Debug, Clone)]
+pub struct SessionSearchCursor {
+    pub at: DateTime<Utc>,
+    pub id: String,
+}
+
+impl SessionSearchCursor {
+    /// Parses the `updated_at|id` form the search API hands back to clients.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let (at, id) = raw.split_once('|')?;
+        if at.is_empty() || id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            at: at.parse().ok()?,
+            id: id.to_owned(),
+        })
+    }
+}
+
+/// One bounded page of search results: `limit` rows, continued exclusively
+/// after `before` when a previous page exists.
+#[derive(Debug, Clone)]
+pub struct SessionSearchPage {
+    pub limit: usize,
+    pub before: Option<SessionSearchCursor>,
+}
+
 /// Grouped session activity for one project, read by the project summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectActivity {
@@ -228,10 +260,26 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     pub fn injections(&self, session_id: &str) -> Result<Vec<Injection>, SessionError>;
     /// Search goals and transcript text in one project. Results carry the
     /// session id so the operator can open the exact context.
-    pub fn search(&self, project: &str, needle: &str) -> Result<Vec<Session>, SessionError>;
+    ///
+    /// The needle is a substring match that folds ASCII case only. `%` matches
+    /// any run of characters and `_` exactly one character; both backends apply
+    /// the same wildcards and return the same rows in the same order.
+    /// `None` reads every match; a [`SessionSearchPage`] bounds one page and
+    /// continues exclusively after a previous page's last row.
+    pub fn search_page(
+        &self,
+        project: &str,
+        needle: &str,
+        page: Option<SessionSearchPage>,
+    ) -> Result<Vec<Session>, SessionError>;
 }
 
 impl SessionRegistry {
+    /// Search all matching sessions without pagination.
+    pub fn search(&self, project: &str, needle: &str) -> Result<Vec<Session>, SessionError> {
+        self.search_page(project, needle, None)
+    }
+
     pub(crate) fn with_resources(mut self, store: Arc<crate::resource_guard::Store>) -> Self {
         self.resources = Some(store);
         self
@@ -2179,22 +2227,75 @@ impl SqliteSessionRegistry {
         }))
     }
 
-    fn search(&self, project: &str, needle: &str) -> Result<Vec<Session>, SessionError> {
+    fn search_page(
+        &self,
+        project: &str,
+        needle: &str,
+        page: Option<SessionSearchPage>,
+    ) -> Result<Vec<Session>, SessionError> {
+        // Wildcard semantics: `%` any run, `_` one character; ties break on id
+        // so the cursor order is total and pages never skip or repeat.
         let conn = self.lock()?;
         let pattern = format!("%{needle}%");
-        let mut stmt = conn
-            .prepare(
+        let (sql, limit) = match &page {
+            None => (
                 "SELECT DISTINCT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
                                  s.parent_id, c.card_id, s.profile_id, s.title
                  FROM sessions s LEFT JOIN transcript t ON t.session_id = s.id
                  LEFT JOIN card_sessions c ON c.session_id = s.id
                  WHERE s.project = ?1 AND (s.title LIKE ?2 OR s.goal LIKE ?2 OR t.text LIKE ?2)
-                 ORDER BY s.updated_at DESC",
-            )
+                 ORDER BY s.updated_at DESC, s.id DESC",
+                None,
+            ),
+            Some(SessionSearchPage {
+                limit,
+                before: Some(_),
+            }) => (
+                "SELECT DISTINCT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
+                                 s.parent_id, c.card_id, s.profile_id, s.title
+                 FROM sessions s LEFT JOIN transcript t ON t.session_id = s.id
+                 LEFT JOIN card_sessions c ON c.session_id = s.id
+                 WHERE s.project = ?1 AND (s.title LIKE ?2 OR s.goal LIKE ?2 OR t.text LIKE ?2)
+                   AND (s.updated_at < ?3 OR (s.updated_at = ?3 AND s.id < ?4))
+                 ORDER BY s.updated_at DESC, s.id DESC LIMIT ?5",
+                Some(*limit),
+            ),
+            Some(SessionSearchPage { limit, before: None }) => (
+                "SELECT DISTINCT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
+                                 s.parent_id, c.card_id, s.profile_id, s.title
+                 FROM sessions s LEFT JOIN transcript t ON t.session_id = s.id
+                 LEFT JOIN card_sessions c ON c.session_id = s.id
+                 WHERE s.project = ?1 AND (s.title LIKE ?2 OR s.goal LIKE ?2 OR t.text LIKE ?2)
+                 ORDER BY s.updated_at DESC, s.id DESC LIMIT ?3",
+                Some(*limit),
+            ),
+        };
+        let mut stmt = conn
+            .prepare(sql)
             .map_err(|e| SessionError::Io(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![project, pattern], Self::parse_session)
-            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let rows = match (&page, limit) {
+            (
+                Some(SessionSearchPage {
+                    before: Some(cursor),
+                    ..
+                }),
+                Some(limit),
+            ) => stmt.query_map(
+                params![
+                    project,
+                    pattern,
+                    cursor.at.to_rfc3339(),
+                    cursor.id,
+                    limit as i64
+                ],
+                Self::parse_session,
+            ),
+            (_, Some(limit)) => {
+                stmt.query_map(params![project, pattern, limit as i64], Self::parse_session)
+            }
+            _ => stmt.query_map(params![project, pattern], Self::parse_session),
+        }
+        .map_err(|e| SessionError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| SessionError::Io(e.to_string()))
     }

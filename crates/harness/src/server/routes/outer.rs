@@ -421,7 +421,7 @@ group! {
         ("GET", "/api/sessions", Viewer, NoBody, "200", "Session[]" ; query ["project"]),
     }
     GetSessionsSearch {
-        ("GET", "/api/sessions/search", Viewer),
+        ("GET", "/api/sessions/search", Viewer; query ["project", "q", "needle", "limit", "cursor"]),
     }
     GetSessionsSession {
         ("GET", "/api/sessions/{session}", Viewer, NoBody, "200", "Session"),

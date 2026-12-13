@@ -89,7 +89,30 @@ impl Api {
                 let needle = query_param_text(path, "q")
                     .or_else(|| query_param_text(path, "needle"))
                     .unwrap_or_default();
-                match self.controller.sessions.search(&project, &needle) {
+                // The wildcard match is unchanged; a limit pages the same order
+                // with an exclusive updated_at|id continuation.
+                let limit = match query_param(path, "limit") {
+                    None => None,
+                    Some(raw) => match raw.parse::<usize>() {
+                        Ok(n) if (1..=1000).contains(&n) => Some(n),
+                        _ => return bad("The limit must be a whole number from 1 to 1000."),
+                    },
+                };
+                let before = match query_param(path, "cursor") {
+                    None => None,
+                    Some(raw) => match crate::sessions::SessionSearchCursor::parse(&raw) {
+                        Some(cursor) => Some(cursor),
+                        None => return bad("The cursor must be a session's updated_at|id pair."),
+                    },
+                };
+                if before.is_some() && limit.is_none() {
+                    return bad("A cursor needs a limit.");
+                }
+                match self.controller.sessions.search_page(
+                    &project,
+                    &needle,
+                    limit.map(|limit| crate::sessions::SessionSearchPage { limit, before }),
+                ) {
                     Ok(sessions) => ok(json!(sessions)),
                     Err(err) => bad(&err.to_string()),
                 }
