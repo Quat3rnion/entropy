@@ -37,6 +37,10 @@
 </script>
 
 <form class="form" onsubmit={e => { e.preventDefault(); save(); }} aria-label={entry ? 'Edit memory entry' : 'New memory entry'}>
+  {#if problem}
+    <details class="disclosure"><summary class="hint" id="memory-requirement-{uid}" data-problem>Before saving: {problem}</summary>
+      <p class="dbody hint">Enter a title and the memory text. If the memory is not global, select the project, agent or session it belongs to.</p></details>
+  {/if}
   <label class="field"><span>Title <span class="faint xs" data-count="title">{chars(f.title, TITLE_MAX)}</span></span><input bind:value={f.title} required maxlength={TITLE_MAX + 20} autocomplete="off" aria-invalid={f.title && problem.startsWith('The title') ? 'true' : undefined}></label>
   <label class="field"><span>Memory <span class="faint xs" data-count="body">{chars(f.body, BODY_MAX)}</span></span><textarea rows="5" bind:value={f.body} required></textarea></label>
   <div class="split">
@@ -70,7 +74,6 @@
   </fieldset>
 
   {#if entry && entry.status !== 'active'}<p class="note warn" role="status">This entry is {entry.status}{entry.superseded_by ? ' (superseded by another entry)' : ''}. Saving keeps that status.</p>{/if}
-  <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem}>{entry ? 'Save changes' : 'Create entry'}</button><button type="button" class="btn" onclick={() => { if (!draft.dirty()) oncancel?.(); else allowDiscard(draft); }}>Cancel</button></div>
-  {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
+  <div class="cluster"><button class="btn primary" aria-describedby={problem ? `memory-requirement-${uid}` : undefined} disabled={ui.busy || !!problem}>{entry ? 'Save changes' : 'Create entry'}</button><button type="button" class="btn" onclick={() => { if (!draft.dirty()) oncancel?.(); else allowDiscard(draft); }}>Cancel</button></div>
   {#if err}<p class="note bad" role="alert" data-form-error>{err}</p>{/if}
 </form>

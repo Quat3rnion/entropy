@@ -36,7 +36,21 @@
   $effect(() => { if (gate === 'app') startUpdateCheck(); });
   const update = $derived(panelUpdate());
   // The inspector shows a card of the open project only. Without a project it does not open (SH-2).
-  const drawerOpen = $derived(!!ui.selected && !!ui.project && ['board', 'queue', 'activity'].includes(ui.view));
+  let planLink = $state.raw(null);
+  const planDrawer = $derived(ui.view === 'plans' && planLink?.project === ui.project && !!ui.selected);
+  const drawerOpen = $derived(!!ui.selected && !!ui.project && (planDrawer || ['board', 'queue', 'activity'].includes(ui.view)));
+  async function inspectGeneratedCard(id, opener) {
+    if (selectCard(id, 'overview') === false) return;
+    planLink = {project: ui.project, opener};
+    await tick();
+    drawerEl?.focus();
+  }
+  $effect(() => {
+    if (!planLink || planDrawer) return;
+    const {opener, project} = planLink;
+    planLink = null;
+    if (ui.view === 'plans' && project === ui.project) tick().then(() => opener.isConnected && opener.focus());
+  });
   // At 760px and narrower the rail and the inspector are full-height sheets over the page. While one is open it is modal: the rest of the
   // page is inert (no focus, hidden from assistive technology), so Tab stays in the sheet (SH-6, SH-7). The inspector sheet takes focus when it opens and gives it back when it closes.
   const NARROW = '(max-width: 760px)';
@@ -143,13 +157,14 @@
       {#if ui.view === 'chat'}
         {#key JSON.stringify([ui.project, chatScope(ui.auth, ui.project)])}<LazyView load={VIEW_LOADERS.chat} label={viewName} />{/key}
       {:else if ui.view === 'conversations'}<LazyView load={VIEW_LOADERS.conversations} label={viewName} page />
+      {:else if ui.view === 'plans'}<LazyView load={VIEW_LOADERS.plans} label={viewName} {inspectGeneratedCard} />
       {:else}
         {#key ui.view}<LazyView load={VIEW_LOADERS[ui.view] ?? VIEW_LOADERS.settings} label={viewName} />{/key}
       {/if}
     </div>
   </main>
   {#if drawerOpen}
-    <aside id="inspector" class="drawer" aria-label="Card inspector" bind:this={drawerEl} inert={railSheet} tabindex={cardSheet ? -1 : undefined}>
+    <aside id="inspector" class="drawer" aria-label="Card inspector" bind:this={drawerEl} inert={railSheet} tabindex="-1">
       {#if viewport > 1180}
         <span class="sr" id="splitter-help">Use Left or Right to resize. Home sets the minimum width and End sets the maximum.</span>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->

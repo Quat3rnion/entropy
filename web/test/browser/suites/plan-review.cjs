@@ -117,6 +117,56 @@ async function twoPlanLists(t, {work = [], knowledge = []} = {}) {
 }
 
 module.exports = suite('plan-review', [
+  ...[
+    ['plans', 'Draft a plan with agents', '[data-plan-new]', 'Title', 'Source prompt'],
+    ['board', 'New goal', '[data-goals] form', 'Goal title', 'Objective'],
+    ['memory', 'New entry', 'form[aria-label="New memory entry"]', /^Title/, /^Memory/],
+  ].map(([view, action, selector, first, second]) => ({
+    name: `5.10 ${view}: keyboard reaches neutral requirements and required fields`,
+    viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+      await t.open({view});
+      await t.page.getByRole('button', {name: action, exact: true}).first().click();
+      const form = t.page.locator(selector), reason = form.locator('[data-problem]');
+      await reason.scrollIntoViewIfNeeded(); await t.shot(`requirements-${view}-${t.vpName}.png`);
+      assert.equal(await reason.evaluate(el => el.classList.contains('bad-t')), false);
+      const title = form.getByLabel(first, {exact: typeof first === 'string'});
+      await title.focus(); await t.page.keyboard.press('Shift+Tab');
+      assert.ok(await reason.evaluate(el => el === document.activeElement));
+      await t.page.keyboard.press('Enter');
+      assert.ok(await form.locator('details[open]').isVisible());
+      await t.shot(`requirements-${view}-expanded-${t.vpName}.png`);
+      await t.page.keyboard.press('Tab'); assert.ok(await title.evaluate(el => el === document.activeElement));
+      await title.fill('Fixture'); await t.page.keyboard.press('Tab');
+      assert.ok(await form.getByLabel(second, {exact: typeof second === 'string'}).evaluate(el => el === document.activeElement));
+      assert.match(await reason.innerText(), /prompt|objective|body/i);
+    }
+  })),
+  {name: '5.10 generated card opens and closes on the same review with its draft intact', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
+    const card = t.data.cards[0];
+    await twoPlanLists(t, {work: [artifact({id: 'other', title: 'Other plan'}), artifact({project_id: t.data.projectId, state: 'approved',
+      generation: {cards: [card.id], revision: 'a1', at: iso()}})]});
+    await t.open({view: 'plans'}); await openPlanRow(t);
+    await t.page.getByRole('button', {name: 'Draft a plan with agents'}).click();
+    const title = t.page.locator('[data-plan-new]').getByLabel('Title', {exact: true});
+    await title.fill('Unfinished draft');
+    const generated = t.page.locator('[data-plan-generated]');
+    await generated.scrollIntoViewIfNeeded(); await t.shot(`generated-${t.vpName}.png`);
+    const link = generated.getByRole('link', {name: card.title, exact: true});
+    assert.equal(await link.count(), 1);
+    const target = new URL(await link.getAttribute('href'), t.page.url());
+    assert.equal(target.searchParams.get('project'), t.data.projectId); assert.equal(target.searchParams.get('card'), card.id);
+    await generated.getByRole('button', {name: 'Open the board'}).focus(); await t.page.keyboard.press('Shift+Tab');
+    assert.ok(await link.evaluate(el => el === document.activeElement)); await t.page.keyboard.press('Enter');
+    await t.page.locator('#inspector').getByRole('heading', {name: card.title, exact: true}).waitFor();
+    assert.ok(await t.page.locator('#inspector').evaluate(el => el.contains(document.activeElement)));
+    assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await t.shot(`generated-inspector-${t.vpName}.png`);
+    if (t.vpName === 'desktop') await t.page.locator('#inspector').getByRole('button', {name: 'Close inspector'}).press('Enter');
+    else await t.page.keyboard.press('Escape');
+    await t.page.locator('#inspector').waitFor({state: 'hidden'});
+    assert.ok(await link.evaluate(el => el === document.activeElement));
+    assert.equal(await title.inputValue(), 'Unfinished draft'); assert.equal(await t.page.locator('#plan-title').innerText(), TITLE);
+  }},
   ...['plans', 'knowledge'].map(view => ({
     name: `2.02 ${view}: open plan 30 and return to the same row`, viewports: ['mobile', 'desktop'], needs: ['project'], fn: async t => {
       const rows = Array.from({length: 35}, (_, i) => ({id: `plan-${i}`, title: `Plan ${i + 1}`, project_id: t.data.projectId}));
@@ -543,7 +593,8 @@ module.exports = suite('plan-review', [
       }
       assert.equal(cards.filter(c => String(c.id).startsWith('plan-')).length, 3, 'no card beyond the previewed tree');
       // The provenance names exactly those ids.
-      for (const id of expected) assert.ok(gtext.includes(id), `the provenance must name ${id}`);
+      const targets = await generated.getByRole('link').evaluateAll(links => links.map(link => new URL(link.href).searchParams.get('card')));
+      assert.deepEqual(targets.sort(), expected.sort());
       await t.shot('plans-cardgraph-generated-desktop.png');
     } finally {
       model.server.close();

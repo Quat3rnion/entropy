@@ -176,6 +176,10 @@
     {#if editing !== null}
       <form class="form narrow" onsubmit={saveGoal}>
         <h3 tabindex="-1" bind:this={panelFocus}>{editing ? 'Edit goal' : 'New standing goal'}</h3>
+        {#if payload.problem}
+          <details class="disclosure"><summary class="hint" id="goal-requirement" data-problem>Before saving: {payload.problem}</summary>
+            <p class="dbody hint">Give the goal a title, an objective and at least one success criterion. Select an owner from this project and set a heartbeat schedule.</p></details>
+        {/if}
         <label class="field"><span>Goal title</span><input required bind:value={draft.title} /></label>
         <label class="field"><span>Objective</span><textarea rows="3" required bind:value={draft.objective}></textarea></label>
         <label class="field"><span>Success criteria (one per line)</span><textarea rows="4" required bind:value={draft.criteria}></textarea></label>
@@ -190,8 +194,7 @@
           {:else}<label class="field"><span>Interval in seconds</span><input type="number" min="1" step="1" required bind:value={draft.seconds} /></label>{/if}
           <label class="field"><span>Spending limit (USD)</span><input inputmode="decimal" bind:value={draft.limit} placeholder="No limit" /></label>
         </div>
-        {#if payload.problem}<p data-problem class="hint bad-t">{payload.problem}</p>{/if}
-        <div class="cluster"><button class="btn primary" disabled={disabled || formBusy || !payload.data}>{formBusy ? 'Saving...' : 'Save goal'}</button>
+        <div class="cluster"><button class="btn primary" aria-describedby={payload.problem ? 'goal-requirement' : undefined} disabled={disabled || formBusy || !payload.data}>{formBusy ? 'Saving...' : 'Save goal'}</button>
           <button class="btn" type="button" onclick={cancelEdit}>Cancel edit</button></div>
       </form>
     {:else if detail}

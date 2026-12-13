@@ -17,7 +17,7 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import GraphView from './GraphView.svelte';
   import {onMount, tick} from 'svelte';
-  import {ui, need, submit, isBusy} from '../lib/store.svelte.js';
+  import {ui, need, submit, isBusy, cardChoices} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {redactText, shortId, relTime, clock} from '../lib/format.js';
   import {openPlanList, takePlanListFocus} from '../lib/planLists.js';
@@ -28,6 +28,13 @@
     canGenerate, cardGraphCards
   } from '../lib/planReview.js';
 
+  let {inspectGeneratedCard} = $props();
+  const cardTitles = $derived(new Map(cardChoices().map(card => [card.id, card.title])));
+  function followCard(event, id) {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    event.preventDefault();
+    inspectGeneratedCard(id, event.currentTarget);
+  }
   let plans = $state(null); // null: not loaded yet; array: the controller's list, full artifacts included
   let plansError = $state('');
   let selPlan = $state(''); // chosen only from the loaded rows; there is no ID entry anywhere
@@ -335,12 +342,15 @@
         </div>
         {#if showNew}
           <form class="body form" style="border-bottom:1px solid var(--line-soft)" data-plan-new onsubmit={e => { e.preventDefault(); createAndDraft(); }}>
-            <p class="hint">Creating a plan starts a draft: one planner agent turns the source prompt into the deliverable. The plan waits for your review afterwards.</p>
+             <p class="hint">Creating a plan starts a draft: one planner agent turns the source prompt into the deliverable. The plan waits for your review afterwards.</p>
+             {#if newProblem}
+               <details class="disclosure"><summary class="hint" id="plan-create-requirement" data-problem>Before drafting: {newProblem}</summary>
+                 <p class="dbody hint">A title and a source prompt are required. The spending ceiling is optional.</p></details>
+             {/if}
             <label class="field"><span>Title</span><input required bind:value={nTitle} disabled={creating}></label>
             <label class="field"><span>Source prompt</span><textarea rows="4" required bind:value={nPrompt} disabled={creating}></textarea></label>
             <label class="field"><span>Cost ceiling in USD (optional, per draft run)</span><input type="number" min="0" step="any" bind:value={nCeiling} disabled={creating}></label>
-            {#if newProblem}<p class="hint bad-t" data-problem>{newProblem}</p>{/if}
-            <div class="cluster"><button class="btn primary" disabled={creating || !!createNeed || !!newProblem}>{creating ? 'Creating...' : 'Create and draft'}</button>
+             <div class="cluster"><button class="btn primary" aria-describedby={newProblem ? 'plan-create-requirement' : undefined} disabled={creating || !!createNeed || !!newProblem}>{creating ? 'Creating...' : 'Create and draft'}</button>
               <button class="btn" type="button" disabled={creating} onclick={() => (showNew = false)}>Cancel</button></div>
             <RoleNeed need={createNeed} what="creating a plan" />
           </form>
@@ -444,7 +454,9 @@
                 <div class="note info" data-plan-generated>
                   <b>Generated.</b> {plan.generation.cards.length} cards from reviewed revision <code>{shortId(plan.generation.revision)}</code> on <time datetime={plan.generation.at} title={clock(plan.generation.at)}>{relTime(plan.generation.at)}</time>. Generating again changes nothing: the controller reuses the same card ids.
                   {#if plan.generation.cards.length}
-                    <ul class="plain">{#each plan.generation.cards as id (id)}<li><code class="wrap-any">{id}</code></li>{/each}</ul>
+                    <ul class="plain">{#each plan.generation.cards as id, index (id)}<li>
+                      <a class="link wrap-any" href="?project={enc(ui.project)}&amp;view=board&amp;card={enc(id)}&amp;tab=overview" onclick={event => followCard(event, id)}>{redactText(cardTitles.get(id) || `Generated card ${index + 1}`)}</a>
+                    </li>{/each}</ul>
                   {:else}<p class="hint">The plan has no steps, so no card ids were recorded.</p>{/if}
                   <button class="btn small" onclick={openBoard}>Open the board</button>
                 </div>
