@@ -24,8 +24,57 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+/** Why the phone-local controller never became ready. */
+internal enum class StartupFailure {
+  /** The readiness deadline passed; the child may still be starting. */
+  Timeout,
+  /** The child exited before reporting readiness. */
+  Exited,
+  /** Bundled files, libraries or the process itself could not be prepared. */
+  Bundle,
+}
+
+/** Maps a startup exception to the failure kind the UI explains. Pure; tested on the JVM. */
+internal fun startupFailureFor(error: Throwable): StartupFailure = when {
+  // Only the readiness future reports a deadline; it throws TimeoutException itself.
+  error is java.util.concurrent.TimeoutException -> StartupFailure.Timeout
+  // The readiness thread completes exceptionally when the child exits early.
+  error is java.util.concurrent.ExecutionException -> StartupFailure.Exited
+  else -> StartupFailure.Bundle
+}
+
+/** Ownership of one startup attempt: a cancel can only ever take the process
+ *  this attempt spawned, and a spawn that races a cancel is refused, never
+ *  handed to a later attempt. The monitor makes adopt/cancel linearizable so
+ *  the process handle cannot be lost between the two. */
+internal class StartupAttempt {
+  private var cancelled = false
+  private var process: Process? = null
+
+  val isCancelled: Boolean get() = synchronized(this) { cancelled }
+
+  /** Marks the attempt cancelled and returns its spawned process, if any. */
+  fun cancel(): Process? = synchronized(this) {
+    cancelled = true
+    process.also { process = null }
+  }
+
+  /** Adopts a spawned process; false means the attempt was already cancelled
+   *  and the caller must destroy the process instead of continuing. */
+  fun adopt(candidate: Process): Boolean = synchronized(this) {
+    if (cancelled) false else {
+      process = candidate
+      true
+    }
+  }
+}
+
 internal object PhoneController {
   data class Panel(val origin: URI, val token: String)
+
+  /** A startup error carrying the [StartupFailure] the UI explains and recovers from. */
+  class PhoneStartupException(val failure: StartupFailure, cause: Throwable?) : Exception(cause)
+
   private data class Running(val process: Process, val panel: Panel)
   private data class Activity(val cards: Int, val signIn: Boolean) {
     val idle get() = cards == 0 && !signIn
@@ -34,26 +83,56 @@ internal object PhoneController {
   private val ui = Handler(Looper.getMainLooper())
   @Volatile private var visible = false
   private var child: Running? = null
+  // Ownership of the one in-flight startup; null once it finished or was cancelled.
+  @Volatile private var currentAttempt: StartupAttempt? = null
   private var foreground = false
 
-  fun open(context: Context, callback: (Panel?) -> Unit) {
+  fun open(context: Context, callback: (Panel?, StartupFailure?) -> Unit) {
     val app = context.applicationContext
     visible = true
+    // Register the attempt synchronously so a cancel racing the queue still owns it.
+    val attempt = StartupAttempt()
+    currentAttempt = attempt
     worker.execute {
-      val panel = try {
-        val current = child?.takeIf { it.process.running() } ?: start(app).also { started ->
+      var panel: Panel? = null
+      var failure: StartupFailure? = null
+      try {
+        if (attempt.isCancelled) throw IllegalStateException("startup abandoned")
+        val current = child?.takeIf { it.process.running() } ?: start(app, attempt).also { started ->
+          if (attempt.isCancelled) {
+            // Never hand a cancelled startup over to the child slot.
+            killAttemptProcess(attempt.cancel())
+            throw IllegalStateException("startup abandoned")
+          }
           child = started
           worker.schedule({ observe(app, started) }, 0, TimeUnit.MILLISECONDS)
         }
         control(current, "resume", "POST")
-        current.panel
+        panel = current.panel
       } catch (error: Exception) {
         android.util.Log.e("EntropyPhone", "Cannot start local controller", error)
         if (child?.process?.running() != true) stop(app)
-        null
+        failure = (error as? PhoneStartupException)?.failure ?: StartupFailure.Bundle
+      } finally {
+        if (currentAttempt === attempt) currentAttempt = null
       }
-      ui.post { callback(panel) }
+      ui.post { callback(panel, failure) }
     }
+  }
+
+  /** Abandons the in-flight startup attempt. Only its own process is killed;
+   *  a reused child is kept: it may still serve the panel, an active card
+   *  run or a pending sign-in. A queued or already-finished startup is not
+   *  touched, so a cancel can never stop a later child. */
+  fun cancel() {
+    visible = false
+    val attempt = currentAttempt ?: return
+    killAttemptProcess(attempt.cancel())
+  }
+
+  private fun killAttemptProcess(process: Process?) {
+    if (process == null) return
+    if (Build.VERSION.SDK_INT >= 26) process.destroyForcibly() else process.destroy()
   }
 
   fun hide(context: Context) {
@@ -148,7 +227,7 @@ internal object PhoneController {
     }
   }
 
-  private fun start(context: Context): Running {
+  private fun start(context: Context, attempt: StartupAttempt): Running {
     val home = File(context.filesDir, "git").apply { mkdirs() }
     val bin = File(home, "bin").apply { mkdirs() }
     File(home, "empty").mkdirs()
@@ -180,6 +259,7 @@ internal object PhoneController {
     retireObsoletePanels(context.filesDir, panel.name)
     val state = File(context.filesDir, "controller").apply { mkdirs() }
     val scratch = File(state, "scratch").apply { mkdirs() }
+    if (attempt.isCancelled) throw IllegalStateException("startup abandoned")
     val token = UUID.randomUUID().toString() + UUID.randomUUID().toString()
     val command = ProcessBuilder(File(libs, "libentropy_controller.so").absolutePath).apply {
       directory(state)
@@ -197,23 +277,32 @@ internal object PhoneController {
       redirectErrorStream(true)
     }
     val process = command.start()
+    if (!attempt.adopt(process)) {
+      // The spawn raced a cancel: never adopt it, destroy it and abort.
+      if (Build.VERSION.SDK_INT >= 26) process.destroyForcibly() else process.destroy()
+      throw IllegalStateException("startup abandoned")
+    }
     val readiness = java.util.concurrent.CompletableFuture<URI>()
     Thread {
       var address: URI? = null
-      process.inputStream.bufferedReader().useLines { lines ->
-        for (line in lines) {
-          if (line.startsWith("entropy controller listening on ")) {
-            val host = line.removePrefix("entropy controller listening on ").substringBefore(' ')
-            if (host.matches(Regex("127\\.0\\.0\\.1:[1-9][0-9]{0,4}"))) address = URI("http://$host/")
-          } else if (line == "entropy controller ready") {
-            address?.let {
-              if (BuildConfig.DEBUG) android.util.Log.i("EntropyPhone", "Local controller ready at $it")
-              readiness.complete(it)
+      try {
+        process.inputStream.bufferedReader().useLines { lines ->
+          for (line in lines) {
+            if (line.startsWith("entropy controller listening on ")) {
+              val host = line.removePrefix("entropy controller listening on ").substringBefore(' ')
+              if (host.matches(Regex("127\\.0\\.0\\.1:[1-9][0-9]{0,4}"))) address = URI("http://$host/")
+            } else if (line == "entropy controller ready") {
+              address?.let {
+                if (BuildConfig.DEBUG) android.util.Log.i("EntropyPhone", "Local controller ready at $it")
+                readiness.complete(it)
+              }
+            } else {
+              android.util.Log.i("EntropyPhone", line)
             }
-          } else {
-            android.util.Log.i("EntropyPhone", line)
           }
         }
+      } catch (_: Exception) {
+        // A timeout or cancel destroys the child and closes this stream mid-read.
       }
       readiness.completeExceptionally(IllegalStateException("Local controller exited."))
     }.apply { isDaemon = true; start() }
@@ -226,7 +315,7 @@ internal object PhoneController {
       Running(process, Panel(origin, token))
     } catch (error: Exception) {
       if (Build.VERSION.SDK_INT >= 26) process.destroyForcibly() else process.destroy()
-      throw error
+      throw PhoneStartupException(startupFailureFor(error), error)
     }
   }
 

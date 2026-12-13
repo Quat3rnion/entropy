@@ -294,7 +294,7 @@ private fun panel(context: Context): LinearLayout = LinearLayout(context).apply 
   setPadding(pad, pad, pad, pad)
 }
 
-private fun primaryButton(context: Context, res: Int, onClick: () -> Unit): Button =
+internal fun primaryButton(context: Context, res: Int, onClick: () -> Unit): Button =
   actionButton(context, res, R.drawable.setup_button_primary, R.color.entropy_on_accent, onClick)
 
 internal fun secondaryButton(context: Context, res: Int, onClick: () -> Unit): Button =

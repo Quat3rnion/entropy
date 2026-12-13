@@ -3,6 +3,7 @@ package software.lumina.entropy
 import android.content.Context
 import android.view.View
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
@@ -117,5 +118,72 @@ internal object OnboardingScreen {
       LinearLayout.LayoutParams(-1, -2).also { it.topMargin = SetupUi.dp(context, 4) },
     )
     return card
+  }
+}
+
+/**
+ * Phone-local controller startup: progress while pending, then a persistent
+ * failure state that names the reason and offers Retry and a remote choice.
+ */
+internal class PhoneStartupScreen(
+  context: Context,
+  onRetry: () -> Unit,
+  onCancel: () -> Unit,
+  onRemote: () -> Unit,
+) {
+  private val message = TextView(context).apply {
+    accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+    setTextColor(SetupUi.color(context, R.color.entropy_text))
+    gravity = android.view.Gravity.CENTER_HORIZONTAL
+  }
+  private val progress = ProgressBar(context).apply {
+    contentDescription = context.getString(R.string.startup_starting)
+  }
+  private val retry = primaryButton(context, R.string.startup_retry, onRetry)
+  private val remote = secondaryButton(context, R.string.startup_remote, onRemote)
+  private val cancel = secondaryButton(context, R.string.startup_cancel, onCancel)
+
+  val view: View
+
+  init {
+    val root = scrollableColumn(context)
+    val content = root.getChildAt(0) as LinearLayout
+    val pad = SetupUi.dp(context, 24)
+    content.setPadding(pad, pad, pad, pad)
+    root.isFillViewport = true
+    content.gravity = android.view.Gravity.CENTER_VERTICAL
+    val size = SetupUi.dp(context, 40)
+    content.addView(progress, LinearLayout.LayoutParams(size, size).apply {
+      gravity = android.view.Gravity.CENTER_HORIZONTAL
+    })
+    content.addView(message, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = SetupUi.dp(context, 16) })
+    val gap = SetupUi.dp(context, 12)
+    content.addView(retry, LinearLayout.LayoutParams(-1, -2).apply { topMargin = gap })
+    content.addView(remote, LinearLayout.LayoutParams(-1, -2).apply { topMargin = gap })
+    content.addView(cancel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = gap })
+    view = root
+  }
+
+  fun renderStarting() {
+    progress.visibility = View.VISIBLE
+    message.setText(R.string.startup_starting)
+    retry.visibility = View.GONE
+    remote.visibility = View.GONE
+    cancel.visibility = View.VISIBLE
+  }
+
+  fun renderFailure(failure: StartupFailure) {
+    progress.visibility = View.GONE
+    message.setText(
+      when (failure) {
+        StartupFailure.Timeout -> R.string.err_startup_timeout
+        StartupFailure.Exited -> R.string.err_startup_exited
+        StartupFailure.Bundle -> R.string.err_startup_bundle
+      }
+    )
+    retry.visibility = View.VISIBLE
+    remote.visibility = View.VISIBLE
+    cancel.visibility = View.GONE
   }
 }

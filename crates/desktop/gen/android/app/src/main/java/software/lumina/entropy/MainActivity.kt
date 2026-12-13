@@ -80,6 +80,9 @@ class MainActivity : TauriActivity() {
   private var controller: URI? = null
   private var phoneToken: String? = null
   private var openingPhone = false
+  private var phoneStartup: PhoneStartupScreen? = null
+  private var phoneGeneration = 0L
+  private var modeBeforePhone: String? = null
   private var visible = false
   private var active = false
   private var initialized = false
@@ -135,21 +138,60 @@ class MainActivity : TauriActivity() {
 
   private fun showScreen(view: View) {
     stopPairing()
-    setupBack.isEnabled = view !== panelContainer && (panel != null || view === connectScreen?.view)
     root.removeAllViews()
     root.addView(view, FrameLayout.LayoutParams(-1, -1))
+    updateBackState()
+  }
+
+  /** Back is offered on setup screens and, while a panel is open, while it has
+   *  same-origin history to return to. Otherwise the system exit path applies. */
+  private fun updateBackState() {
+    val current = root.getChildAt(0)
+    setupBack.isEnabled = when {
+      current === panelContainer -> panel?.canGoBack() == true
+      current === connectScreen?.view -> true
+      current === phoneStartup?.view -> true
+      else -> panel != null
+    }
   }
 
   private val setupBack = object : OnBackPressedCallback(false) {
-    override fun handleOnBackPressed() = leaveSetup()
+    override fun handleOnBackPressed() {
+      val web = panel
+      if (web != null && root.getChildAt(0) === panelContainer && web.canGoBack()) {
+        web.goBack()
+      } else {
+        leaveSetup()
+      }
+    }
   }
 
   private fun leaveSetup() {
+    val startup = phoneStartup
+    phoneStartup = null
+    if (startup != null) abandonPhoneStartup()
     val container = panelContainer
     if (container == null) showOnboarding() else {
       connectScreen = null
       showScreen(container)
+      // A restored panel must not stay blocked from an earlier background.
+      panel?.let {
+        it.settings.blockNetworkLoads = false
+        it.onResume()
+      }
+      schedulePoll()
     }
+  }
+
+  /** Leaves phone mode without opening its panel: restores the earlier mode,
+   *  stops the pending startup child and invalidates late cookie callbacks. */
+  private fun abandonPhoneStartup() {
+    phoneGeneration++
+    val previous = modeBeforePhone
+    modeBeforePhone = null
+    if (previous == null) preferences.edit().remove("mode").apply()
+    else preferences.edit().putString("mode", previous).apply()
+    PhoneController.cancel()
   }
 
   private fun startUp() {
@@ -185,6 +227,8 @@ class MainActivity : TauriActivity() {
 
   private fun choosePhoneMode() {
     if (isPhone() && panel != null) return leaveSetup()
+    if (openingPhone) return // a previous startup is still unwinding
+    modeBeforePhone = preferences.getString("mode", null)
     preferences.edit().putString("mode", "phone").apply()
     switchPanel { openPhone() }
     askNotifications()
@@ -462,28 +506,51 @@ class MainActivity : TauriActivity() {
   private fun openPhone() {
     if (!visible || openingPhone) return
     openingPhone = true
-    PhoneController.open(this) { local ->
+    val startup = PhoneStartupScreen(this,
+      onRetry = { openPhone() },
+      onCancel = { leaveSetup() },
+      onRemote = {
+        phoneStartup = null
+        abandonPhoneStartup()
+        showConnect()
+      })
+    phoneStartup = startup
+    showScreen(startup.view)
+    startup.renderStarting()
+    PhoneController.open(this) { local, failure ->
       openingPhone = false
-      if (isDestroyed || !visible || !isPhone()) return@open
+      if (isDestroyed || !visible || !isPhone()) {
+        phoneStartup = null
+        return@open
+      }
+      // A cancel or a Retry replaced this screen; its outcome is stale.
+      if (phoneStartup !== startup) return@open
+      phoneStartup = null
       if (local == null) {
         closePanel()
-        showOnboarding()
-        Toast.makeText(this, "Cannot start the controller on this phone.", Toast.LENGTH_LONG).show()
-      } else {
-        if (phoneToken == local.token && panel != null) {
-          panel?.settings?.blockNetworkLoads = false
-          panel?.onResume()
-          refreshUpdateState()
-          schedulePoll()
-          return@open
-        }
-        closePanel()
-        phoneToken = local.token
-        CookieManager.getInstance().setCookie(local.origin.toString(),
-          "entropy_phone=${local.token}; Path=/; HttpOnly; SameSite=Strict") {
-          if (!isDestroyed && visible && isPhone()) {
-            openPanel(local.origin, getString(R.string.panel_phone), local.origin.toString(), encrypted = false)
-          }
+        phoneToken = null
+        startup.renderFailure(failure ?: StartupFailure.Bundle)
+        return@open
+      }
+      if (phoneToken == local.token && panel != null) {
+        val container = panelContainer ?: return@open
+        modeBeforePhone = null
+        showScreen(container)
+        panel?.settings?.blockNetworkLoads = false
+        panel?.onResume()
+        refreshUpdateState()
+        schedulePoll()
+        return@open
+      }
+      closePanel()
+      phoneToken = local.token
+      modeBeforePhone = null
+      val generation = phoneGeneration
+      CookieManager.getInstance().setCookie(local.origin.toString(),
+        "entropy_phone=${local.token}; Path=/; HttpOnly; SameSite=Strict") {
+        // An abandoned startup must not be overridden by a late cookie write.
+        if (!isDestroyed && visible && isPhone() && generation == phoneGeneration) {
+          openPanel(local.origin, getString(R.string.panel_phone), local.origin.toString(), encrypted = false)
         }
       }
     }
@@ -549,6 +616,33 @@ class MainActivity : TauriActivity() {
       setGeolocationEnabled(false)
       mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
     }
+    // Persistent main-frame failure state: names the problem and offers both
+    // ways out — retry this controller or choose another one.
+    val errorPanel = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      visibility = View.GONE
+      val pad = SetupUi.dp(this@MainActivity, 16)
+      setPadding(pad, pad, pad, pad)
+    }
+    errorPanel.addView(TextView(this).apply {
+      setText(R.string.panel_load_failed)
+      setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+      setTextColor(SetupUi.color(context, R.color.entropy_text))
+    })
+    val gap = SetupUi.dp(this, 12)
+    errorPanel.addView(primaryButton(this, R.string.startup_retry) {
+      errorPanel.visibility = View.GONE
+      if (isPhone()) {
+        // The local child may be dead; restart and validate it instead of
+        // reloading a port nothing listens on.
+        openPhone()
+      } else {
+        web.visibility = View.INVISIBLE
+        web.loadUrl(origin.toString())
+      }
+    }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = gap })
+    errorPanel.addView(secondaryButton(this, R.string.menu_switch) { showConnect() },
+      LinearLayout.LayoutParams(-1, -2).also { it.topMargin = gap })
     web.webViewClient = object : WebViewClient() {
       private var mainFrameFailed = false
       private var controllerRootCommitted = false
@@ -583,19 +677,24 @@ class MainActivity : TauriActivity() {
         }
       }
       override fun onPageCommitVisible(view: WebView, url: String) {
-        view.visibility = if (parseUri(url)?.let { sameOrigin(origin, it) } == true) View.VISIBLE else View.INVISIBLE
+        val committed = parseUri(url)?.let { sameOrigin(origin, it) } == true
+        view.visibility = if (committed) View.VISIBLE else View.INVISIBLE
+        // An HTTP error page can commit too; only a real load clears the panel.
+        if (committed && !mainFrameFailed) errorPanel.visibility = View.GONE
         controllerRootCommitted = !mainFrameFailed && isControllerRoot(origin, url)
         setUpdateRoot(view, controllerRootCommitted)
       }
       override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
         setUpdateRoot(view, controllerRootCommitted && isControllerRoot(origin, url))
+        if (panel === view) updateBackState()
       }
       override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
         if (request.isForMainFrame) {
           mainFrameFailed = true
           controllerRootCommitted = false
           setUpdateRoot(view, false)
-          Toast.makeText(this@MainActivity, "Cannot open the controller. Check the URL and connection.", Toast.LENGTH_LONG).show()
+          view.visibility = View.INVISIBLE
+          errorPanel.visibility = View.VISIBLE
         }
       }
       override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
@@ -603,11 +702,14 @@ class MainActivity : TauriActivity() {
           mainFrameFailed = true
           controllerRootCommitted = false
           setUpdateRoot(view, false)
+          view.visibility = View.INVISIBLE
+          errorPanel.visibility = View.VISIBLE
         }
       }
     }
     if (isPhone()) web.setDownloadListener { url, _, _, _, _ -> downloadPatch(web, origin, url) }
     web.visibility = View.INVISIBLE
+    container.addView(errorPanel)
     container.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
     showScreen(container)
     web.loadUrl(origin.toString())

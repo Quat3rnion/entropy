@@ -72,4 +72,14 @@
     <string name="unencrypted_message">This controller uses HTTP. Others on the network may read or change your data, including your sign-in details.</string>
     <string name="unencrypted_confirm">Connect anyway</string>
     <string name="unencrypted_cancel">Cancel</string>
+
+    <!-- Local controller startup and panel load failures -->
+    <string name="startup_starting">Starting the local controller…</string>
+    <string name="startup_retry">Try again</string>
+    <string name="startup_remote">Use a remote controller</string>
+    <string name="startup_cancel">Cancel</string>
+    <string name="err_startup_timeout">The local controller did not start in time. Try again.</string>
+    <string name="err_startup_exited">The local controller stopped before it was ready. Try again.</string>
+    <string name="err_startup_bundle">The app files are incomplete. Try again; if it persists, reinstall the app.</string>
+    <string name="panel_load_failed">Cannot load the controller page. Check the controller and the connection, then try again.</string>
 </resources>

@@ -1,15 +1,51 @@
 package software.lumina.entropy
 
-import com.sun.net.httpserver.HttpServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.net.InetSocketAddress
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Minimal stand-in for the JDK HttpServer on raw sockets: answers every
+ * request through the handler and records what arrived. The JDK server does
+ * not compile under the current test toolchain.
+ */
+private class RecordingHttpServer(
+  private val handler: (method: String, path: String, cookie: String?) -> String,
+) : Thread() {
+  val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+  val port: Int get() = server.localPort
+
+  override fun run() {
+    while (!isInterrupted) {
+      val socket = try { server.accept() } catch (_: Exception) { return }
+      socket.use { s ->
+        val reader = s.getInputStream().bufferedReader()
+        val requestLine = reader.readLine() ?: return
+        val headers = generateSequence { reader.readLine() }.takeWhile { it.isNotEmpty() }.toList()
+        val parts = requestLine.split(" ")
+        val cookie = headers.firstOrNull { it.startsWith("Cookie:", ignoreCase = true) }
+          ?.substringAfter(':')?.trim()
+        val reply = handler(parts.getOrNull(0) ?: "", (parts.getOrNull(1) ?: "").substringBefore('?'), cookie)
+        s.getOutputStream().write(reply.toByteArray())
+        s.getOutputStream().flush()
+      }
+    }
+  }
+
+  fun shutdown() {
+    interrupt()
+    runCatching { server.close() }
+  }
+}
+
+private const val ANSWER_401 = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
 class AppUpdatesTest {
   @Test
@@ -54,50 +90,42 @@ class AppUpdatesTest {
 
   @Test
   fun usesTheSelectedControllerPathAndCredentialsForEachCheck() {
-    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
     val received = AtomicReference<List<String?>>()
-    server.createContext("/") { request ->
-      request.use {
-        received.set(listOf(it.requestMethod, it.requestURI.path, it.requestHeaders.getFirst("Cookie")))
-        it.sendResponseHeaders(401, -1)
-      }
+    val server = RecordingHttpServer { method, path, cookie ->
+      received.set(listOf(method, path, cookie))
+      ANSWER_401
     }
     server.start()
     try {
-      val base = URI("http://127.0.0.1:${server.address.port}/controller/")
+      val base = URI("http://127.0.0.1:${server.port}/controller/")
       assertEquals(AppUpdates.Result.SignInRequired, AppUpdates.check(base, false, "entropy_session=test", false))
       assertEquals(listOf("GET", "/controller/api/updates", "entropy_session=test"), received.get())
       val phoneCookies = "entropy_phone=test; entropy_session=viewer"
       assertEquals(AppUpdates.Result.SignInRequired, AppUpdates.check(base, true, phoneCookies, true))
       assertEquals(listOf("POST", "/controller/api/updates/check", phoneCookies), received.get())
     } finally {
-      server.stop(0)
+      server.shutdown()
     }
   }
 
   @Test
   fun doesNotFollowRedirectsWithTheControllerCookie() {
-    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
     val escaped = AtomicBoolean()
-    server.createContext("/api/updates") { request ->
-      request.use {
-        it.responseHeaders.set("Location", "/outside-controller")
-        it.sendResponseHeaders(302, -1)
-      }
-    }
-    server.createContext("/outside-controller") { request ->
-      request.use {
+    val server = RecordingHttpServer { _, path, _ ->
+      if (path.startsWith("/outside-controller")) {
         escaped.set(true)
-        it.sendResponseHeaders(401, -1)
+        ANSWER_401
+      } else {
+        "HTTP/1.1 302 Found\r\nLocation: /outside-controller\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
       }
     }
     server.start()
     try {
-      val base = URI("http://127.0.0.1:${server.address.port}/")
+      val base = URI("http://127.0.0.1:${server.port}/")
       assertEquals(AppUpdates.Result.Unavailable, AppUpdates.check(base, false, "entropy_phone=test", true))
       assertFalse(escaped.get())
     } finally {
-      server.stop(0)
+      server.shutdown()
     }
   }
 }
