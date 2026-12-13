@@ -1,4 +1,5 @@
 <script>
+  import {tick} from 'svelte';
   import {ui} from '../lib/store.svelte.js';
   import {redactText} from '../lib/format.js';
   import StatusMark from './StatusMark.svelte';
@@ -39,6 +40,20 @@
       return Array.isArray(ids) && ids.every(id => typeof id === 'string' && id.trim()) ? ids : [];
     } catch { return []; }
   });
+  // 2.08: an outcome that asks for manual specification links to the Specify form, but only when the controller allows Specify now.
+  const MANUAL = new Set(['auto_triage.claimed', 'auto_triage.failed', 'auto_triage.clarification', 'auto_triage.stale']);
+  const canSpecify = $derived(!!result && MANUAL.has(result.kind) && !!card.allowed_actions?.includes('specify'));
+  async function specify() {
+    ui.tab = 'workflow';
+    if (ui.tab !== 'workflow') return; // the operator kept an unsaved draft on this card
+    for (let i = 0; i < 10; i++) {
+      await tick();
+      const field = document.querySelector('#insp-panel section[aria-label="Specify"] textarea');
+      if (field) { field.focus(); field.scrollIntoView({block: 'center'}); return; }
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+    document.getElementById('insp-panel')?.focus();
+  }
   function linked(id) {
     if (!card.project_id || card.project_id !== ui.project) return null;
     return ui.cardList?.find(c => c.id === id && c.project_id === card.project_id);
@@ -62,6 +77,10 @@
       {:else if result.detail}
         <p class="pre-wrap">{display(result.detail)}</p>
       {/if}
+    {/if}
+    {#if canSpecify}
+      <div class="cluster"><button type="button" class="btn small primary" onclick={specify} data-triage-specify>Specify this card</button>
+        <span class="hint xs">Opens the Specify form in Workflow.</span></div>
     {/if}
     {#if trackerNote}<p class="hint">Recorded tracker notice:</p><p class="pre-wrap">{display(trackerNote.detail)}</p>{/if}
     {#if (split || child) && !ids.length}

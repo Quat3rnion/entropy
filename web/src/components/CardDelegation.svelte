@@ -18,6 +18,21 @@
   const children = $derived(ui.detail?.children);
   const problem = $derived(ui.detail?.childrenError);
   const payload = $derived(splitChildren(rows, owners));
+  // 2.08: say which fields keep Create disabled, per child, in the order of the form. splitChildren stays the authority on the payload.
+  const uid = 'split-' + Math.random().toString(36).slice(2, 7);
+  const names = list => list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}`;
+  const missing = $derived.by(() => {
+    if (!open || payload) return '';
+    if (loading) return 'Loading agent profiles.';
+    if (ownerError) return 'Agent profiles could not be read. Retry profiles to choose owners.';
+    if (!owners.length) return 'This project has no agent profiles to own a child card.';
+    const known = new Set(owners.map(o => o.value));
+    const lines = rows.map((row, i) => {
+      const gaps = [!row.title.trim() && 'a title', !row.goal.trim() && 'a goal', !row.deliverable.trim() && 'a deliverable', !known.has(row.owner) && 'an owner'].filter(Boolean);
+      return gaps.length ? `Child ${i + 1} needs ${names(gaps)}.` : '';
+    }).filter(Boolean);
+    return lines.join(' ') || 'Add at least one child card.';
+  });
   const canSplit = $derived(!card.parent_id && !['running', 'paused', 'plan_ready', 'review', 'done', 'canceled', 'archived'].includes(card.status));
 
   async function loadOwners() {
@@ -108,10 +123,11 @@
           <p class="note bad slim" role="alert">{ownerError.message}</p>
           <button type="button" class="btn small" onclick={loadOwners}>Retry profiles</button>
         {/if}
-        {#if error}<p class="note bad slim" role="alert" data-row-error>{error}</p>{/if}
+        {#if error}<p class="note bad slim" role="alert" data-row-error>Child cards were not created: {error} Your rows are kept; correct them or press Create again.</p>{/if}
+        {#if missing}<p class="hint" id="{uid}-missing" data-split-problem aria-live="polite">{missing}</p>{/if}
         <div class="cluster">
           <button type="button" class="btn" bind:this={addButton} onclick={add} disabled={ui.busy || rows.length >= MAX_CHILDREN}>Add child card</button>
-          <button class="btn primary" disabled={ui.busy || !!role || !payload}>Create child cards</button>
+          <button class="btn primary" disabled={ui.busy || !!role || !payload} aria-describedby={missing ? `${uid}-missing` : undefined}>Create child cards</button>
           <button type="button" class="btn" onclick={close} disabled={ui.busy}>Cancel split</button>
         </div>
       </form>

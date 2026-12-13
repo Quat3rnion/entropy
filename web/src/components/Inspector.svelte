@@ -3,7 +3,7 @@
   import StatusMark from './StatusMark.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import EventGroups from './EventGroups.svelte';
-  import {ui, cards, selectCard, cardAction, releaseCard, cardContextOf, cardSpendingOf, isBusy} from '../lib/store.svelte.js';
+  import {ui, cards, selectCard, cardAction, releaseCard, cardContextOf, cardSpendingOf, isBusy, refreshDetail} from '../lib/store.svelte.js';
   const cardBusy = $derived(isBusy(`card:${ui.selected}`) || !!ui.moving[ui.selected]);
   import StalledMark from './StalledMark.svelte';
   import {api, enc} from '../lib/api.js';
@@ -87,6 +87,18 @@
   let artifacts = $state(null), artifactErr = $state(''), runs = $state({});
   let launching = $state('');
   let bestOfActive = $state(false);
+  // 2.08: a card that waits for a plan decision shows the plan above the detail tabs, so the decision is the first thing below the
+  // header (also on a phone). It stays there for this card after the decision, so the plan section is not remounted and keeps focus.
+  let planFirstFor = $state('');
+  $effect(() => { if (card?.status === 'plan_ready' && card.plan) planFirstFor = card.id; });
+  const planFirst = $derived(!!card?.plan && planFirstFor === card.id);
+  // 2.09: a failed detail read can be read again on request. Polling also retries; this does not change anything on the controller.
+  let retrying = $state(false);
+  async function retryDetail() {
+    retrying = true;
+    try { await refreshDetail(); } finally { retrying = false; }
+  }
+  let artifactRev = $state(0);
   function markLaunching(id, active) { if (active) launching = id; else if (launching === id) launching = ''; }
   // The card the operator started an automatic run on here. Its form stays mounted when the card turns running (BD-6), so the outcome the
   // controller sent (for example "Already running") stays readable instead of disappearing with the form.
@@ -94,9 +106,12 @@
   const markAutoRun = (id, active) => { if (active) autoRanOn = id; markLaunching(id, active); };
   $effect(() => {
     if (ui.tab !== 'knowledge' || !ui.selected || !ui.project) return;
+    artifactRev;
+    let active = true;
     const id = ui.selected; artifacts = null; artifactErr = '';
     api(`/knowledge/artifacts?project=${enc(ui.project)}&kind=card&owner=${enc(id)}`)
-      .then(r => { if (id === ui.selected) artifacts = r; }).catch(e => { artifactErr = e.message; });
+      .then(r => { if (active && id === ui.selected) artifacts = r; }).catch(e => { if (active) artifactErr = e.message; });
+    return () => { active = false; };
   });
   // GET /api/runs/{run_id} takes the run id, not the attempt id: find the attempt's run in the run list first.
   async function checkRun(attemptId) {
@@ -129,7 +144,8 @@
         </div>
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
     </div>
-    {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
+    {#if d?.errors?.length}<div class="note bad cluster between" role="alert" data-detail-errors><p>Some card details could not be read: {d.errors.join(' | ')}</p>
+      <button type="button" class="btn small" disabled={retrying} onclick={retryDetail}>{retrying ? 'Retrying...' : 'Retry'}</button></div>{/if}
     {#if card}
         {#if stall && bestOfActive}<p class="note warn" role="status" data-stalled-card><b>Best-of attempt stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. It will not retry automatically.</p>
         {:else if stall}<div class="note warn" role="status" data-stalled-card><p><b>Stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. Nothing works on this card, and it still takes a capacity slot. The controller does not release it by itself.</p>
@@ -145,6 +161,7 @@
         <CardInteractions {card} />
         {#if card.auto_dispatch_hold && card.status === 'ready'}<p class="note info" role="status" data-dispatch-hold>On hold: start it with Run. Automatic dispatch skips this card until you do.</p>{/if}
         {#if card.phone_workspace_notice}<p class="note info">{card.phone_workspace_notice}</p>{/if}
+      {#if planFirst}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
       <Tabs tabs={groups} value={group.id} onchange={openGroup} label="Card detail" idPrefix="insp-group" />
       <div id="insp-group-panel" role="tabpanel" aria-labelledby="insp-group-{group.id}">
       <Tabs tabs={pages} bind:value={ui.tab} label="{group.label} sections" idPrefix="insp" />
@@ -265,7 +282,8 @@
         {:else if ui.tab === 'files'}
           {#key card.id}<TransferredFiles project={card.project_id} card={card.id} />{/key}
         {:else if ui.tab === 'knowledge'}
-          {#if artifactErr}<p class="note bad" role="alert">{artifactErr}</p>
+          {#if artifactErr}<div class="note bad cluster between" role="alert" data-artifact-error><p>Artifacts could not be read: {artifactErr}</p>
+            <button type="button" class="btn small" onclick={() => artifactRev++}>Retry</button></div>
           {:else if !artifacts}<p class="hint">Loading artifacts...</p>
           {:else if !artifacts.length}<p class="hint">No artifacts are linked to this card (owner kind "card").</p>
           {:else}
@@ -275,7 +293,7 @@
         {/if}
       </div></section>
       </div>
-      {#if card.plan}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
+      {#if card.plan && !planFirst}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
       {#if !card.recipe && !card.phone_workspace_notice}{#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}{/if}
       {#if !bestOfActive && !card.waiting_on_model && (autoRunOffered(card.status) || autoRanOn === card.id)}<CardAutoRun {card} onrunning={markAutoRun} />
       {:else if !bestOfActive && card.status === 'running'}<p class="hint xs" data-autorun-hidden>A run is in progress, so an automatic run is not offered.</p>{/if}

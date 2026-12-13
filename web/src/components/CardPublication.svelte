@@ -1,7 +1,7 @@
 <script>
   import ConfirmButton from './ConfirmButton.svelte';
   import {post, enc} from '../lib/api.js';
-  import {ui, need, refreshBoard, refreshDetail} from '../lib/store.svelte.js';
+  import {ui, need, refreshBoard, refreshDetail, submit} from '../lib/store.svelte.js';
   import {safeHref} from '../lib/toolfmt.js';
   import {publicationLabel, canAbandonPublication} from '../lib/publication.js';
   let {card} = $props();
@@ -11,15 +11,30 @@
   const canOperate = $derived(!need('POST', path + '/retry'));
   const checks = $derived(publication?.check_details ?? card.waiting_on_forge?.check_details);
   const checkLabels = {success: 'Passed', failure: 'Failed', queued: 'Queued', running: 'Running', cancelled: 'Canceled', skipped: 'Skipped'};
-  let busy = $state(false), error = $state('');
+  let busy = $state(false), error = $state(''), receipt = $state('');
+  const ACTION = {retry: 'Retry publish', abandon: 'Abandon publish'};
 
+  // 2.09: one press sends one request and records one receipt: accepted with the state the controller answered, or the refusal.
+  // The local busy flag stays; a refresh only reads, so it cannot send the action again.
   async function act(action) {
-    error = ''; busy = true;
+    if (busy) return;
+    const id = card.id, title = card.title;
+    error = ''; receipt = ''; busy = true;
     try {
-      await post(`${path}/${action}`, {confirm: true});
+      const accepted = await submit(async () => {
+        try { return await post(`${path}/${action}`, {confirm: true}); }
+        catch (e) {
+          if (id === card.id) error = e.message;
+          throw e;
+        }
+      }, row => {
+        const text = `${ACTION[action]} accepted. ${publicationLabel(row?.state ? row : null)}.`;
+        if (id === card.id) receipt = text;
+        return text;
+      }, title, {key: `publication:${id}`, label: ACTION[action]});
+      if (!accepted || id !== card.id) return;
       await Promise.all([refreshBoard(), refreshDetail()]);
-    } catch (e) { error = e.message; }
-    finally { busy = false; }
+    } finally { busy = false; }
   }
 </script>
 
@@ -69,5 +84,6 @@
       {:else}<p class="hint">Only operators can retry or abandon publication.</p>{/if}
     {/if}
   {/if}
-  {#if error}<p role="alert" class="note bad">{error}</p>{/if}
+  {#if error}<p role="alert" class="note bad">{error}</p>
+  {:else if receipt}<p role="status" class="note ok slim" data-publish-receipt>{receipt}</p>{/if}
 </section>

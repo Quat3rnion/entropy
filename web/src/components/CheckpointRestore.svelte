@@ -5,11 +5,16 @@
   import {restoreModel} from '../lib/checkpoints.js';
   let {checkpoint, onclose, onrestored, onredo} = $props();
   const path = $derived(`/checkpoints/${enc(checkpoint.id)}`);
-  let data = $state(null), result = $state(null), error = $state(''), force = $state(false), busy = $state(false), redone = $state(false);
+  // 2.09: the diff read and the restore write keep separate errors. A failed read can be read again; a refused restore keeps the preview
+  // and the Confirm button, so the operator decides whether to send it again. Nothing is sent again without a press.
+  let data = $state(null), result = $state(null), readError = $state(''), error = $state(''), force = $state(false), busy = $state(false), redone = $state(false);
+  let reads = $state(0);
   const model = $derived(restoreModel(result ?? data));
   $effect(() => {
+    reads;
     let active = true;
-    api(`${path}/diff`).then(r => { if (active) data = r; }).catch(e => { if (active) error = e.message; });
+    readError = '';
+    api(`${path}/diff`).then(r => { if (active) data = r; }).catch(e => { if (active) readError = e.message; });
     return () => { active = false; };
   });
   function close() { if (!busy) onclose(); }
@@ -32,10 +37,14 @@
     {#if data && !result}<button type="button" class="btn danger" disabled={busy} onclick={restore}>Confirm restore</button>{/if}
     {#if result && !redone && onredo}<button type="button" class="btn" disabled={busy} onclick={redo}>Redo</button>{/if}
   {/snippet}
-  {#if error}<p class="note bad" role="alert">{error}</p>{/if}
-  {#if !data && !error}<p role="status">Loading the diff…</p>{/if}
+  {#if readError}
+    <div class="note bad cluster between" role="alert" data-diff-error><p>The restore preview could not be read: {readError}</p>
+      <button type="button" class="btn small" onclick={() => reads++}>Retry</button></div>
+  {/if}
+  {#if error}<p class="note bad" role="alert" data-restore-error>{result ? 'Redo was refused' : 'The restore was refused'}: {error} No files were reported as {result ? 'redone' : 'restored'}. {result ? '' : 'Review the preview, then confirm again or close.'}</p>{/if}
+  {#if !data && !readError}<p role="status">Loading the diff…</p>{/if}
   {#if data}
-    <p>{redone ? 'Redo complete.' : result ? 'Restore complete.' : 'Review these changes before you restore.'}</p>
+    <p role="status">{redone ? 'Redo complete.' : result ? 'Restore complete.' : 'Review these changes before you restore.'}</p>
     {#if model.files.length}<h3>{result ? 'Restored files' : 'Files to restore'}</h3><ul>{#each model.files as file}<li><code>{file}</code></li>{/each}</ul>{/if}
     {#if model.kept.length}<h3>{result ? 'Kept files' : 'Files to keep'}</h3><ul>{#each model.kept as file}<li><code>{file}</code></li>{/each}</ul>{/if}
     {#if model.conflicts.length}<h3>Conflicts</h3><ul>{#each model.conflicts as file}<li><code>{file}</code></li>{/each}</ul>{/if}
