@@ -1,6 +1,7 @@
 <script>
   import {onMount} from 'svelte';
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
+  import {listDetail} from '../lib/listDetail.js';
   // Conversations (M775): the agent message threads of a project, a card or a session. Left, the thread list (subject, channel, participants,
   // count, unread, last time) with filters; right, the selected thread in reading order with reply nesting, files and read state, and the
   // operator's composer (reply, or a new message with files: POST /api/messages, multipart, operator role). Reads GET /api/messages/threads and
@@ -93,7 +94,17 @@
     discard: cancel
   };
   onMount(() => registerDraft(messageDraft));
-  function pick(t) { if (!allowDiscard(messageDraft)) return; root = t.rootId; msgs = null; focusId = null; mode = ''; replyTo = null; sendErr = ''; sentNote = ''; loadThread(t.rootId); }
+  // 2.02: below the container breakpoint the thread stacks under the list. Opening a thread moves focus to its heading; Back returns
+  // focus and the list scroll position to the thread row. The unsaved-message guard runs first; Cancel there moves nothing.
+  const nav = listDetail();
+  let listPanel = $state(), detailPanel = $state(), revealed = $state(null);
+  async function pick(t, opener = null) {
+    if (!allowDiscard(messageDraft)) return;
+    root = t.rootId; msgs = null; focusId = null; mode = ''; replyTo = null; sendErr = ''; sentNote = ''; loadThread(t.rootId);
+    const id = t.rootId, ok = await nav.reveal({list: listPanel, detail: detailPanel, opener, selector: `[data-conversations="${pfx}"] [data-thread="${id}"]`, show: tick});
+    revealed = ok && root === id ? id : null;
+  }
+  function backToThreads() { revealed = null; nav.back(); }
 
   // Agents of this project, for the recipient and participant selects.
   async function loadAgents() {
@@ -105,7 +116,7 @@
     proj; card; session;
     untrack(() => {
       cancel(); recipient = body = sentNote = ''; browseThreads = false;
-      threads = root = msgs = focusId = flat = null;
+      threads = root = msgs = focusId = flat = revealed = null; nav.reset();
       channel = participant = tErr = mErr = '';
       grouped = unreadOnly = tAbsent = loading = false;
     });
@@ -198,7 +209,7 @@
   {/if}
   {#if !page || browseThreads}
   <div class="cv-grid">
-    <section class="panel cv-list" aria-labelledby="{pfx}-lh" aria-busy={loading}>
+    <section class="panel cv-list" aria-labelledby="{pfx}-lh" aria-busy={loading} bind:this={listPanel}>
       <header><h2 id="{pfx}-lh">Threads {#if threads}<span class="count" data-thread-count>{shown.length}{shown.length !== threads.length ? ` of ${threads.length}` : ''}</span>{/if}</h2>
         <span class="cluster">
           {#if !reviewerSession}<button type="button" class="btn small" data-new-message onclick={startNew} disabled={!!sendNeed}>New message</button><RoleNeed need={sendNeed} what="New message" />{/if}
@@ -219,7 +230,7 @@
           <ul class="rows cv-threads" aria-label="Threads">
             {#each shown as t (t.rootId)}
               <li class="rowitem" class:on={root === t.rootId}>
-                <button type="button" class="rowbtn cv-thread" aria-pressed={root === t.rootId} data-thread={t.rootId} onclick={() => pick(t)}>
+                <button type="button" class="rowbtn cv-thread" aria-pressed={root === t.rootId} data-thread={t.rootId} onclick={e => pick(t, e.currentTarget)}>
                   <span class="grow cv-t-main">
                     <span class="title cv-subj" data-thread-subject>{t.subject ? redactText(t.subject) : `Thread #${t.rootId}`}</span>
                     <span class="badges cv-parts">{#if t.channel}<span class="badge plain wrap" data-thread-channel>#{t.channel}</span>{/if}{#each t.participants as p (p)}<span class="badge plain wrap" data-participant>{p}</span>{/each}</span>
@@ -234,9 +245,10 @@
       </div>
     </section>
 
-    <section class="panel cv-detail" aria-labelledby="{pfx}-dh">
+    <section class="panel cv-detail" aria-labelledby="{pfx}-dh" bind:this={detailPanel}>
       <header><h2 id="{pfx}-dh" class="cv-dh">{mode === 'new' ? 'New message' : current ? (current.subject ? redactText(current.subject) : `Thread #${current.rootId}`) : root !== null ? `Thread #${root}` : 'Thread'}</h2>
-        {#if current?.channel}<span class="badge plain wrap">#{current.channel}</span>{/if}</header>
+        {#if current?.channel}<span class="badge plain wrap">#{current.channel}</span>{/if}
+        {#if revealed !== null && revealed === root}<button type="button" class="btn small" data-detail-back onclick={backToThreads}>Back to threads</button>{/if}</header>
       <div class="body cv-body">
         {#if sentNote}<p class="note ok slim" role="status" data-sent-note>{sentNote}</p>{/if}
         {#if mode !== 'new'}

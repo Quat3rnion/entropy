@@ -3,7 +3,8 @@
   // Rows open the commit detail. Paging: the controller's `since` cursor is used only where it is exact (first parent on, current branch);
   // otherwise the page asks again with a bigger limit, up to 200.
   import InfoNote from './InfoNote.svelte';
-  import {untrack} from 'svelte';
+  import {untrack, tick} from 'svelte';
+  import {listDetail, stacked} from '../lib/listDetail.js';
   import Combo from './Combo.svelte';
   import GitGraphCell from './GitGraphCell.svelte';
   import GitCommit from './GitCommit.svelte';
@@ -42,6 +43,20 @@
     try { const r = await api('/git/file_history' + gitQuery({project, path, limit: 50}), {timeout: 20000}); if (my === htoken) hist = Array.isArray(r) ? r : []; } catch (e) { if (my === htoken) histErr = e.message; }
   }
   const closeHistory = () => { history = ''; hist = null; };
+  // 2.02: below the container breakpoint the commit detail stacks under the long timeline. Opening a commit moves focus to its heading;
+  // Back (or Close) returns focus and the scroll position to the commit row.
+  const nav = listDetail();
+  let listPanel = $state(), detailBox = $state(), revealed = $state('');
+  const rowSel = sha => `[data-git-timeline] [data-commit="${CSS.escape(sha)}"] .git-open`;
+  async function openCommit(c, opener) {
+    // A second press toggles the commit off in the split view; on a stacked layout it shows the detail again.
+    if (sel?.sha === c.sha && !stacked(listPanel, detailBox)) { sel = null; revealed = ''; nav.reset(); return; }
+    sel = c;
+    const ok = await nav.reveal({list: listPanel, detail: () => detailBox, opener, selector: rowSel(c.short_sha), show: tick});
+    revealed = ok && sel?.sha === c.sha ? c.sha : '';
+  }
+  function closeCommit() { sel = null; revealed = ''; nav.back(); }
+  function backToCommits() { revealed = ''; nav.back(); }
   const capReached = $derived(!exact && commits && commits.length >= MAX_LIMIT && hasMore);
 </script>
 
@@ -49,7 +64,7 @@
   {@const st = commitStat(c, {history: inHistory})}
   <li class="git-row" class:sel={sel?.sha === c.sha} data-commit={c.short_sha}>
     {#if g}<GitGraphCell row={g} lanes={lay.lanes} clipped={lay.clipped} />{/if}
-    <button class="git-open" aria-pressed={sel?.sha === c.sha} onclick={() => (sel = sel?.sha === c.sha ? null : c)}>
+    <button class="git-open" aria-pressed={sel?.sha === c.sha} onclick={e => openCommit(c, e.currentTarget)}>
       <span class="git-line"><code class="git-sha">{c.short_sha}</code><span class="fr-title">{c.subject}</span></span>
       <span class="fr-meta"><span>{c.author}</span><time datetime={c.at} title={clock(c.at)}>{relTime(c.at, ui.now)}</time>
         {#if c.files_changed}<span data-stat data-lines={st.known ? 'counted' : 'unknown'}>{c.files_changed} {c.files_changed === 1 ? 'file' : 'files'} {#if st.known}<span class="git-ins">+{st.ins}</span> <span class="git-del">-{st.del}</span>{:else}<span class="faint">lines not counted</span>{/if}</span>{/if}
@@ -69,7 +84,7 @@
   {/if}
 
   <div class="git-grid">
-    <section class="panel" aria-labelledby="gt-h-{uid}">
+    <section class="panel" aria-labelledby="gt-h-{uid}" bind:this={listPanel}>
       {#if history}
         <header><h2 id="gt-h-{uid}">History of <code class="wrap-any" data-history-path>{history}</code></h2><button class="btn small" onclick={closeHistory} data-history-back>Back to the timeline</button></header>
         <div class="body">
@@ -95,7 +110,11 @@
         </div>
       {/if}
     </section>
-    {#if sel}<GitCommit {project} commit={sel} onclose={() => (sel = null)} onhistory={openHistory} />
-    {:else}<p class="hint" data-commit-hint>Choose a commit to see its files and patch.</p>{/if}
+    <div class="stack" bind:this={detailBox}>
+      {#if sel}
+        {#if revealed === sel.sha}<div><button type="button" class="btn small" data-detail-back onclick={backToCommits}>Back to commits</button></div>{/if}
+        <GitCommit {project} commit={sel} onclose={closeCommit} onhistory={p => { revealed = ''; nav.reset(); openHistory(p); }} />
+      {:else}<p class="hint" data-commit-hint>Choose a commit to see its files and patch.</p>{/if}
+    </div>
   </div>
 </div>

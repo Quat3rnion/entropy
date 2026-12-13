@@ -1,5 +1,6 @@
 <script>
-  import {untrack} from 'svelte';
+  import {untrack, tick} from 'svelte';
+  import {listDetail} from '../lib/listDetail.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import RoleNeed from './RoleNeed.svelte';
@@ -72,14 +73,21 @@
     return () => { readToken++; detailToken++; };
   });
 
-  async function inspect(path, seq, to = seq) {
+  // 2.02: the event details render below a list of up to 30 events (and above the facts). After a read, focus moves to the details
+  // heading and the details scroll into view; Close returns focus and the scroll position to the button that opened them.
+  const nav = listDetail();
+  let listEl = $state(), detailEl = $state();
+  async function inspect(path, seq, to = seq, opener = null, selector = '') {
     const token = ++detailToken;
-    detail = null; issue = '';
+    detail = null; issue = ''; nav.reset();
     try {
       const data = await api(`${path}/events?from=${seq}&to=${to}`);
-      if (token === detailToken) detail = data;
+      if (token !== detailToken) return;
+      detail = data;
+      await nav.reveal({list: listEl ?? opener, detail: () => detailEl, opener, selector, show: tick});
     } catch (e) { if (token === detailToken) issue = e.message; }
   }
+  function closeDetail() { detail = null; nav.back(); }
   async function write(fn, notice) {
     const token = readToken;
     issue = '';
@@ -125,7 +133,7 @@
         <RoleNeed need={boardRole} what="read board events" />
         {#if !rows.length}<p class="hint">{searched ? 'No results for this search.' : 'No events recorded for this selection.'}</p>
         {:else}
-          <ul class="plain stack tight">
+          <ul class="plain stack tight" aria-label="Events" bind:this={listEl}>
             {#each rows as row (`${row.seq}:${row.kind}`)}
               {@const purgePath = `${eventBase}/events/${row.seq}`}
               {@const purgeRole = need('DELETE', purgePath)}
@@ -133,7 +141,7 @@
                 <div class="between"><b>#{row.seq} · {row.kind}</b>{#if row.at}<time datetime={row.at} title={clock(row.at)}>{relTime(row.at, ui.now)}</time>{/if}</div>
                 {#if row.snippet}<p class="wrap-any">{row.snippet}</p>{/if}
                 <div class="cluster">
-                  {#if row.kind !== 'purged'}<button class="btn small" onclick={() => inspect(eventBase, row.seq)}>Read event</button>{/if}
+                  {#if row.kind !== 'purged'}<button class="btn small" data-read-event={row.seq} aria-label="Read event #{row.seq}" onclick={e => inspect(eventBase, row.seq, row.seq, e.currentTarget, `[data-read-event="${row.seq}"]`)}>Read event</button>{/if}
                   {#if row.kind !== 'purged' && row.kind !== 'episode' && !purgeRole && purgeSeq !== row.seq}
                     <button class="btn small danger" disabled={ui.busy} onclick={() => { purgeSeq = row.seq; purgeText = ''; }}>Purge</button>
                   {/if}
@@ -159,14 +167,14 @@
           {/if}
         {/if}
         {#if detail}
-          <div class="item-card">
-            <div class="between"><b>Event details</b><button class="btn small" onclick={() => (detail = null)}>Close</button></div>
+          <section class="item-card" aria-labelledby="em-detail-h" bind:this={detailEl} data-event-detail>
+            <div class="between"><h4 id="em-detail-h" tabindex="-1">Event details</h4><button class="btn small" data-detail-back onclick={closeDetail}>Close</button></div>
             {#each detail.hits as row (row.seq)}
               <b>#{row.seq} · {row.kind}</b>
               <pre class="wrap-any">{JSON.stringify(row.body, null, 2)}</pre>
             {:else}<p class="hint">No events in this range.</p>{/each}
             {#if detail.truncated}<p class="hint">Some content did not fit in this view.</p>{/if}
-          </div>
+          </section>
         {/if}
         <h3>Cited facts (L0)</h3>
         {#if !facts.length}<p class="hint">No facts for this profile.</p>{/if}
@@ -175,8 +183,8 @@
           <div class="item-card">
             <p class="wrap-any">{fact.text}</p>
             <div class="cluster"><span class="badge plain">{fact.status}</span>
-              {#each fact.citations as seq (seq)}<button class="btn small" onclick={() => inspect(base, seq)}>Read #{seq}</button>{/each}
-              {#if fact.stale_seq}<button class="btn small" onclick={() => inspect(base, fact.stale_seq)}>Read correction #{fact.stale_seq}</button>{/if}
+              {#each fact.citations as seq (seq)}<button class="btn small" onclick={e => inspect(base, seq, seq, e.currentTarget)}>Read #{seq}</button>{/each}
+              {#if fact.stale_seq}<button class="btn small" onclick={e => inspect(base, fact.stale_seq, fact.stale_seq, e.currentTarget)}>Read correction #{fact.stale_seq}</button>{/if}
             </div>
             <div class="cluster">
               {#if !need('PUT', factPath)}
@@ -202,7 +210,7 @@
             <b>{episode.card ? 'Card run' : 'Session'} · #{episode.from_seq}–#{episode.to_seq}</b>
             <p class="wrap-any">{episode.summary}</p>
             <span class="hint">Summary cost: {eventCost(episode.cost)}</span>
-            <button class="btn small" onclick={() => inspect(base, episode.from_seq, episode.to_seq)}>Read events</button>
+            <button class="btn small" onclick={e => inspect(base, episode.from_seq, episode.to_seq, e.currentTarget)}>Read events</button>
           </div>
         {:else}<p class="hint">No episode summaries for this profile.</p>{/each}
       {/if}

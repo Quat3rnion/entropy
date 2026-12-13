@@ -3,7 +3,9 @@
   import NoProject from './NoProject.svelte';
   // Tree browser for the open project's enrolled directory. Entries come from GET /api/fs/project, previews from GET /api/fs/read.
   // Every path is chosen from the tree; nothing is typed.
+  import {tick} from 'svelte';
   import {ui, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {listDetail} from '../lib/listDetail.js';
   import {api, enc} from '../lib/api.js';
   import {encPath, unsafePath, treeRows, crumbsOf, parentPath, humanSize, looksBinary, maskedCount, redactText, relTime} from '../lib/format.js';
   let dirs = $state({}), expanded = $state({}), selected = $state(''), focus = $state(''), preview = $state(null), rtoken = 0, project = '', checkout = null;
@@ -26,7 +28,7 @@
     const id = ui.project, dir = directory;
     if (id !== project || dir !== checkout) {
       project = id; checkout = dir; rtoken++;
-      dirs = {}; expanded = {}; selected = ''; focus = ''; preview = null;
+      dirs = {}; expanded = {}; selected = ''; focus = ''; preview = null; revealed = ''; nav.reset();
     }
     if (id && dir && !dirs['']) load('');
   });
@@ -39,10 +41,20 @@
     try { const r = await api(`/fs/read?project=${enc(id)}&path=${encPath(path)}`); if (t === rtoken) preview = {path, data: r}; }
     catch (e) { if (t === rtoken) preview = {path, error: e.message}; }
   }
-  async function choose(entry) {
+  // 2.02: on a narrow screen the preview stacks under the tree. Choosing a file moves focus to the preview heading; Back returns to the
+  // tree item. A directory only expands in place, so the tree keeps focus.
+  const nav = listDetail();
+  let treePanel = $state(), previewPanel = $state(), revealed = $state('');
+  async function choose(entry, opener = null) {
     selected = entry.path; focus = entry.path;
-    if (entry.kind === 'directory') { preview = null; await toggle(entry); } else await read(entry.path);
+    if (entry.kind === 'directory') { preview = null; revealed = ''; nav.reset(); await toggle(entry); return; }
+    const path = entry.path, loading = read(path);
+    const ok = await nav.reveal({list: treePanel, detail: previewPanel, opener: opener ?? document.querySelector(`[data-path="${CSS.escape(path)}"]`),
+      selector: `[data-path="${CSS.escape(path)}"]`, show: tick});
+    revealed = ok && selected === path ? path : '';
+    await loading;
   }
+  function backToTree() { revealed = ''; nav.back(); }
   async function pickDir(path) {
     // Breadcrumb: make sure the directory and its parents are open, then select it.
     let acc = ''; for (const c of crumbsOf(path)) { acc = c.path; if (!dirs[acc]) { const e = entryOf(acc); if (e) await toggle(e, true); } else expanded[acc] = true; }
@@ -73,7 +85,7 @@
     <p style="margin-top: var(--s-3)"><button class="btn" onclick={() => { ui.view = 'settings'; ui.cc = 'location'; }}>Open Project location</button></p></div></section>
 {:else}
   <div class="grid-2 wide-l">
-    <section class="panel" aria-labelledby="ft-h">
+    <section class="panel" aria-labelledby="ft-h" bind:this={treePanel}>
       <header><h2 id="ft-h">Files</h2><button class="btn small" onclick={() => { dirs = {}; load(''); for (const p of open) load(p); }} disabled={dirs['']?.loading}>Refresh</button></header>
       <div class="body">
         <p class="small muted" title={directory}>Project directory <code class="mono">{directory}</code></p>
@@ -93,7 +105,7 @@
                 {@const e = r.entry}
                 <li role="none"><div class="t-row" class:sel={selected === e.path} style="padding-left: calc(var(--s-2) + {r.depth} * 16px)" role="treeitem" tabindex={tabStop === e.path ? 0 : -1}
                   aria-level={r.depth + 1} aria-expanded={e.kind === 'directory' ? r.open : undefined} aria-selected={selected === e.path} data-path={e.path} data-kind={e.kind}
-                  onclick={() => choose(e)} onfocus={() => (focus = e.path)}>
+                  onclick={ev => choose(e, ev.currentTarget)} onfocus={() => (focus = e.path)}>
                   <span class="t-ico" class:dir={e.kind === 'directory'} class:openicon={r.open} aria-hidden="true"></span>
                   <span class="truncate grow" title={e.path}>{e.name}</span>
                   {#if e.kind === 'symlink'}<span class="badge plain xs">link</span>{/if}
@@ -108,8 +120,9 @@
       </div>
     </section>
 
-    <section class="panel" aria-labelledby="pv-h">
-      <header><h2 id="pv-h">{selEntry && selEntry.kind !== 'directory' ? 'Preview' : selEntry ? 'Directory' : 'Preview'}</h2>{#if selected}<code class="mono truncate" title={selected}>{selected}</code>{/if}</header>
+    <section class="panel" aria-labelledby="pv-h" bind:this={previewPanel}>
+      <header><h2 id="pv-h">{selEntry && selEntry.kind !== 'directory' ? 'Preview' : selEntry ? 'Directory' : 'Preview'}</h2>{#if selected}<code class="mono truncate" title={selected}>{selected}</code>{/if}
+        {#if revealed && revealed === selected}<button type="button" class="btn small" data-detail-back onclick={backToTree}>Back to files</button>{/if}</header>
       <div class="body">
         {#if !selected}<div class="empty left"><p>Choose a file in the tree to preview it, or a directory to list it. The controller returns a bounded, redacted text preview.</p></div>
         {:else if selEntry?.kind === 'directory'}

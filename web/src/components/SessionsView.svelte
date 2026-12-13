@@ -1,5 +1,6 @@
 <script>
   import {leaveDrafts} from '../lib/unsaved.js';
+  import {listDetail} from '../lib/listDetail.js';
   import StateArt from './StateArt.svelte';
   import PanelSkeleton from './PanelSkeleton.svelte';
   import InfoNote from './InfoNote.svelte';
@@ -141,6 +142,16 @@
   });
 
   // Reconcile resolves an unknown session to an outcome the operator confirmed. The badge follows the controller's answer, not the button pressed.
+  // 2.02: on a narrow screen the detail stacks under the long list. Opening a row moves focus to the detail heading; Back returns to the row.
+  const nav = listDetail();
+  let listPanel = $state(), revealedFor = $state('');
+  async function openSession(id, opener) {
+    ui.session = id;
+    const ok = await nav.reveal({list: listPanel, detail: () => document.getElementById('sd-h')?.closest('section'), opener,
+      selector: `[data-session-row="${CSS.escape(id)}"] > .rowbtn`, show: tick});
+    revealedFor = ok && ui.session === id ? id : '';
+  }
+  function backToSessions() { revealedFor = ''; nav.back(); }
   const reconcile = outcome => { const id = ui.session; rcErr = {id: '', msg: ''}; return submit(async () => {
     try {
       const st = reconciledStatus(await post(`/sessions/${enc(id)}/reconcile`, {status: outcome}));
@@ -208,7 +219,7 @@
 {#snippet srow(r)}
   {@const label = sessionLabel(r.s)}
   <li class="rowitem" class:on={ui.session === r.s.id} class:sub-child={r.depth > 0} style={r.depth > 0 ? `--depth:${r.depth}` : undefined} data-session-row={r.s.id} data-depth={r.depth}>
-    <button class="rowbtn" aria-pressed={ui.session === r.s.id} onclick={() => (ui.session = r.s.id)}>
+    <button class="rowbtn" aria-pressed={ui.session === r.s.id} onclick={e => openSession(r.s.id, e.currentTarget)}>
       <span class="grow"><span class="title truncate block">{#if r.pinned}<span class="pinmark" title="Pinned in this browser">Pinned</span>{' '}{/if}{#if r.subagent}<span class="badge plain" data-subagent-badge>subagent</span>{' '}{/if}{label}</span>
         <span class="sub truncate">{r.s.agent} | {r.s.project ? nameOf(r.s.project) : 'no project'} | {relTime(r.s.updated_at, ui.now)}{#if r.children} | {r.children} {r.children === 1 ? 'subagent' : 'subagents'}{/if}</span>
         {#if canReconcile(r.s)}<span class="sub warn-t" data-unknown-sub>Outcome unknown: open it to reconcile.</span>{/if}</span>
@@ -253,7 +264,7 @@
     <AcpPanel onstart={openAcp} />
   {:else if top === 'sessions'}
     <div class="grid-2 wide-r">
-      <section class="panel" aria-labelledby="sl-h">
+      <section class="panel" aria-labelledby="sl-h" bind:this={listPanel}>
         <header><span class="cluster"><h2 id="sl-h">Sessions {#if list}<span class="count" data-sessions-count>{filtered.length}</span>{/if}</h2><InfoNote topic="sessions" data-sessions-note>A session records an agent, its goal, its transcript and its status. <b>unknown</b> means the controller could not confirm how the session ended; it is not a success. Open the session and reconcile it to record the outcome. This page reads the list again every 3 seconds.</InfoNote></span>
           <div class="cluster">
             <label class="sel"><span class="sr">Scope</span><select bind:value={scope}><option value="all">All projects</option><option value="project" disabled={!ui.project}>This project</option></select></label>
@@ -338,7 +349,8 @@
                 <div style="min-width:0"><h2 id="sd-h" tabindex="-1" class="truncate">{sessionLabel(sel)}</h2>
                   <p class="sub">{sel.agent} | <code>{shortId(sel.id)}</code> | started {relTime(sel.created_at, ui.now)} | updated {relTime(sel.updated_at, ui.now)}</p></div>
               </div>
-              <span class="badge" data-session={sel.status} data-detail-status title={canReconcile(sel) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{sel.status}</span>
+              <span class="cluster"><span class="badge" data-session={sel.status} data-detail-status title={canReconcile(sel) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{sel.status}</span>
+                {#if revealedFor === sel.id}<button type="button" class="btn small" data-detail-back onclick={backToSessions}>Back to sessions</button>{/if}</span>
             </header>
             <div class="body">
               {#if sel.title && sel.goal && sel.goal !== sel.title}<p class="wrap-any"><b>Goal:</b> {sel.goal}</p>{/if}

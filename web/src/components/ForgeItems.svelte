@@ -2,7 +2,8 @@
   // Issues or merge requests of the configured GitLab project (GET /api/forge/issues or /api/forge/merge_requests), paged by the controller's `next`.
   // Row actions: Create card (POST /api/cards/:id/forge/import makes a NEW card that quotes the remote description) and Link to an existing card
   // (POST /api/cards/:card_id/forge/link). The iid is taken from the row; nothing is typed.
-  import {untrack} from 'svelte';
+  import {untrack, tick} from 'svelte';
+  import {listDetail, stacked} from '../lib/listDetail.js';
   import Combo from './Combo.svelte';
   import ForgeDetail from './ForgeDetail.svelte';
   import {ui, submit, cardChoices, refreshBoard, refreshForgeLinks, selectCard} from '../lib/store.svelte.js';
@@ -44,6 +45,20 @@
     if (!ok) setMsg(it.iid, {error: ui.failure});
   }
   const openCard = id => { ui.view = 'board'; selectCard(id, 'links'); };
+  // 2.02: below the container breakpoint the detail stacks under the long list. Opening an item moves focus to its heading;
+  // Back (or Close) returns focus and the scroll position to the item row.
+  const nav = listDetail();
+  let listPanel = $state(), detailBox = $state(), revealed = $state(null);
+  async function openItem(it, opener) {
+    // A second press toggles the item off in the split view; on a stacked layout it shows the detail again.
+    if (sel?.iid === it.iid && !stacked(listPanel, detailBox)) { sel = null; revealed = null; nav.reset(); return; }
+    sel = it;
+    const ok = await nav.reveal({list: listPanel, detail: () => detailBox, opener,
+      selector: `[data-forge-items="${kind}"] [data-item="${it.iid}"] .fr-open`, show: tick});
+    revealed = ok && sel?.iid === it.iid ? it.iid : null;
+  }
+  function closeItem() { sel = null; revealed = null; nav.back(); }
+  function backToItems() { revealed = null; nav.back(); }
 </script>
 
 <div class="stack" data-forge-items={kind}>
@@ -56,7 +71,7 @@
   <p class="hint xs">{IID_NOTE}</p>
 
   <div class="forge-grid">
-    <section class="panel" aria-labelledby="fl-h-{uid}">
+    <section class="panel" aria-labelledby="fl-h-{uid}" bind:this={listPanel}>
       <header><h2 id="fl-h-{uid}">{mr ? 'Merge requests' : 'Issues'} {#if items}<span class="count" data-item-count>{items.length}</span>{/if}</h2><span class="faint xs">{state}{label ? `, label ${label}` : ''}{pages > 1 ? `, ${pages} pages` : ''}</span></header>
       <div class="body">
         {#if err}<p class="note bad" role="alert" data-items-error>{mr ? 'Merge requests' : 'Issues'} could not be read: {err}</p>{/if}
@@ -67,7 +82,7 @@
             {#each items as it (it.iid)}
               {@const ls = linked(it)}{@const m = rowMsg[it.iid]}
               <li class="forge-row" class:sel={sel?.iid === it.iid} data-item={it.iid} data-state={stateLabel(it)}>
-                <button class="fr-open" aria-pressed={sel?.iid === it.iid} onclick={() => (sel = sel?.iid === it.iid ? null : it)}><span class="fr-ref">{ref(kind, it.iid)}</span><span class="fr-title">{it.title}</span></button>
+                <button class="fr-open" aria-pressed={sel?.iid === it.iid} onclick={e => openItem(it, e.currentTarget)}><span class="fr-ref">{ref(kind, it.iid)}</span><span class="fr-title">{it.title}</span></button>
                 <span class="fr-meta"><span class="badge" data-tone={stateTone(it)} data-item-state><span class="shape" aria-hidden="true"></span>{stateLabel(it)}</span>
                   {#if it.draft}<span class="badge" data-tone="warn" data-draft><span class="shape" aria-hidden="true"></span>draft</span>{/if}
                   {#if it.has_conflicts}<span class="badge" data-tone="bad" data-conflicts><span class="shape" aria-hidden="true"></span>conflicts</span>{/if}
@@ -97,7 +112,11 @@
         {/if}
       </div>
     </section>
-    {#if sel}<ForgeDetail item={sel} {kind} {project} {gitlab} onclose={() => (sel = null)} />
-    {:else}<p class="hint" data-detail-hint>Choose a {kindLabel(kind)} to read its description and comments.</p>{/if}
+    <div class="stack" bind:this={detailBox}>
+      {#if sel}
+        {#if revealed === sel.iid}<div><button type="button" class="btn small" data-detail-back onclick={backToItems}>Back to {mr ? 'merge requests' : 'issues'}</button></div>{/if}
+        <ForgeDetail item={sel} {kind} {project} {gitlab} onclose={closeItem} />
+      {:else}<p class="hint" data-detail-hint>Choose a {kindLabel(kind)} to read its description and comments.</p>{/if}
+    </div>
   </div>
 </div>
