@@ -3,7 +3,6 @@
   // Notifications: records the controller leaves when a run finishes, blocks, fails or asks a question (GET /api/notifications, POST /api/notifications/:id/read).
   import PushSettings from './PushSettings.svelte';
   import InfoNote from './InfoNote.svelte';
-  import {onMount} from 'svelte';
   import {ui, submit, selectCard} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, redactText, shortId} from '../lib/format.js';
@@ -14,11 +13,20 @@
   let token = 0;
   async function load() {
     const my = ++token; err = '';
-    try { const r = await api('/notifications' + notificationQuery(unread)); if (my === token) { list = r; countUnread(); } } catch (e) { if (my === token) { err = e.message; list = null; } }
+    try {
+      const r = await api('/notifications' + notificationQuery(unread));
+      if (my !== token) return;
+      list = r;
+      if (unread) onunread?.(r.length);
+      else void countUnread(my);
+    } catch (e) { if (my === token) { err = e.message; list = null; } }
   }
   // The nav shows how many are unread whatever the filter is, so the count is read from the controller's own unread list.
-  async function countUnread() { try { const r = await api('/notifications?unread=1'); onunread?.(r.length); } catch { onunread?.(null); } }
-  onMount(load);
+  async function countUnread(my) {
+    try { const r = await api('/notifications?unread=1'); if (my === token) onunread?.(r.length); }
+    catch { if (my === token) onunread?.(null); }
+  }
+  // 3.09: the effect also runs when the panel mounts, so it is the only first read (an onMount read doubled the list and the count).
   $effect(() => { unread; list = null; load(); });
   const rows = $derived(sortNotes(list));
   const missing = $derived(err && /\(404\)/.test(err));

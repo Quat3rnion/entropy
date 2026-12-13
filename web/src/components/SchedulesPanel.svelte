@@ -4,7 +4,6 @@
   // readied and dispatched, a prompt is sent to orchestrator chat. The controller answers {ok, detail}, and this panel shows that answer as it is. Agents can create
   // schedules too (the `schedule` tool); they appear in this list, but the controller records no creator, so the list cannot say who made one.
   import InfoNote from './InfoNote.svelte';
-  import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Markdown from './Markdown.svelte';
@@ -40,7 +39,7 @@
     const my = ++ctoken; cards = null; cardsErr = ''; if (!pid) return;
     try { const r = await api(`/projects/${enc(pid)}/cards`); if (my === ctoken) cards = r; } catch (e) { if (my === ctoken) cardsErr = e.message; }
   }
-  onMount(() => { load(); });
+  // 3.09: the effect also runs when the panel mounts, so it is the only first read (an onMount read doubled it).
   $effect(() => { project; load(); });
   $effect(() => { loadCards(project); });
   $effect(() => {

@@ -30,6 +30,7 @@
   const resetOrchNeed = $derived(need('POST', '/agents/global/reset'));
   const phaseNeed = $derived(need('PATCH', '/agents/phase-models'));
   import {api, post, put, del, enc} from '../lib/api.js';
+  import {sharedRead, accountKey} from '../lib/sharedRead.js';
   import {projectOptions} from '../lib/format.js';
   import {agentGroups, agentPayload, agentToForm, agentProblem, promptProblem, toolsOf} from '../lib/orchestrator.js';
 
@@ -70,7 +71,8 @@
   }
   // Providers feed the model selects (M7.22). Read once on mount; Retry reads again.
   let providers = $state(null), provErr = $state('');
-  async function loadProviders() { provErr = ''; providers = null; try { providers = await api('/providers'); } catch (e) { provErr = e.message; } }
+  // 3.09: Model routes below reads the same list when the section opens; sharedRead sends one request for both. Retry reads again.
+  async function loadProviders(fresh = false) { provErr = ''; providers = null; try { providers = await sharedRead('/providers', {account: accountKey(ui.auth), fresh}); } catch (e) { provErr = e.message; } }
   const reloadAll = async () => { await Promise.all([loadGlobals(), loadProject(true)]); refreshAgents(); };
   onMount(() => { loadOrch(); loadGlobals(); refreshAgents(); loadProviders(); });
   $effect(() => { pid; loadProject(); });
@@ -168,7 +170,7 @@
       {:else if !orch}<p class="hint">Loading...</p>
       {:else}
         <form class="form" onsubmit={e => { e.preventDefault(); saveOrch(); }} aria-label="Orchestrator">
-          <div class="split"><label class="field"><span>Name</span><input bind:value={o.name}></label><AgentModelField label="Orchestrator model" bind:value={o.model} {providers} error={provErr} onretry={loadProviders} /></div>
+          <div class="split"><label class="field"><span>Name</span><input bind:value={o.name}></label><AgentModelField label="Orchestrator model" bind:value={o.model} {providers} error={provErr} onretry={() => loadProviders(true)} /></div>
           <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={o.soul_md}></textarea></label>
           <label class="field"><span>System prompt</span><textarea rows="4" bind:value={o.system_prompt}></textarea></label>
           <RulePicker label="Tool allowlist" multiple bind:values={o.tools} bind:pending={oPending} mode="exact" placeholder="Search tools, or type a name" />
@@ -260,7 +262,7 @@
             </fieldset>
             <fieldset class="form" disabled={ui.busy || viewOnly}>
               <legend>Model</legend>
-              <AgentModelField label="Agent model" bind:value={a.model} {providers} error={provErr} onretry={loadProviders} onproviders={openProviders} />
+              <AgentModelField label="Agent model" bind:value={a.model} {providers} error={provErr} onretry={() => loadProviders(true)} onproviders={openProviders} />
             </fieldset>
             <fieldset class="form" disabled={ui.busy || viewOnly}>
               <legend>Tool permissions</legend>

@@ -10,6 +10,7 @@
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/model-routes'));
   import {api, post, del, enc} from '../lib/api.js';
+  import {sharedRead, accountKey} from '../lib/sharedRead.js';
   import {opener, revealEditor, returnFocus} from '../lib/reveal.js';
   import {projectOptions, redactText} from '../lib/format.js';
   import {authInfo} from '../lib/management.js';
@@ -29,14 +30,16 @@
   const missing = $derived(routesErr && /\(404\)/.test(routesErr));
 
   async function loadAuth(p) { try { auth[p.id] = {status: await api(`/providers/${enc(p.id)}/auth`)}; } catch (e) { auth[p.id] = {error: e.message}; } }
-  async function loadProviders() { try { providers = await api('/providers'); provErr = ''; providers.forEach(loadAuth); } catch (e) { provErr = e.message; providers = []; } }
+  // 3.09: the Agents panel above reads the same list when the section opens; sharedRead sends one request for both.
+  // Refresh and a model refresh read again (fresh), so a changed credential or model list is never taken from an older read.
+  async function loadProviders(fresh = false) { try { providers = await sharedRead('/providers', {account: accountKey(ui.auth), fresh}); provErr = ''; providers.forEach(loadAuth); } catch (e) { provErr = e.message; providers = []; } }
   async function loadRoutes() { try { routes = await api('/model-routes'); routesErr = ''; } catch (e) { routesErr = e.message; routes = []; } }
   onMount(() => { loadRoutes(); loadProviders(); });
 
   // Asks the endpoint for its models again (POST /api/providers/:id/models/refresh) and reads the providers so the select shows them.
   async function refreshModels(id) {
     if (!id) return; refresh[id] = {loading: true};
-    try { const r = await post(`/providers/${enc(id)}/models/refresh`, {}); refresh[id] = {result: r}; await loadProviders(); }
+    try { const r = await post(`/providers/${enc(id)}/models/refresh`, {}); refresh[id] = {result: r}; await loadProviders(true); }
     catch (e) { refresh[id] = {error: e.message}; }
   }
   const refreshNote = id => { const r = refresh[id]; return !r ? null : r.loading ? {tone: 'unknown', text: 'Refreshing...'} : r.error ? {tone: 'bad', text: `Refreshing failed: ${redactText(r.error)}`} : r.result.ok ? {tone: 'ok', text: `HTTP ${r.result.status}: ${(r.result.models ?? []).length} models found.`} : {tone: 'bad', text: `${r.result.status ? 'HTTP ' + r.result.status : 'No HTTP response'}: the refresh failed.${r.result.error ? ' ' + redactText(r.result.error) : ''}`}; };
@@ -110,7 +113,7 @@
 
 <section class="panel" aria-labelledby="mr-h">
   <header><span class="cluster"><h2 id="mr-h">Model routes {#if routes}<span class="count">{routes.length}</span>{/if}</h2><InfoNote topic="model routes" data-routes-note>A route names a <b>primary</b> target and ordered <b>fallbacks</b>. The controller uses the <b>first usable</b> target: its provider is enabled and has a credential, or needs none. Chat and card runs read the route <code>orchestrator</code> first, then the route keyed by the project id. Chat can also send another key, chosen in its Model list. When no route has a usable target, the controller uses the first enabled provider with a credential and a default model; with none, the call is an error. Card runs do not read routes keyed by an agent name. A project route applies in that project only.</InfoNote></span>
-    <div class="cluster"><button class="btn small" onclick={() => { loadRoutes(); loadProviders(); }}>Refresh</button>
+    <div class="cluster"><button class="btn small" onclick={() => { loadRoutes(); loadProviders(true); }}>Refresh</button>
       <button bind:this={addBtn} class="btn small primary" disabled={!providers?.length || !!adminNeed} onclick={e => open(null, e)} aria-label="Add model route">Add route</button><RoleNeed need={adminNeed} what="Add route" /></div></header>
   <div class="body">
     {#if provErr}<p class="note bad" role="alert">Providers could not be read, so routes cannot be edited: {provErr}</p>

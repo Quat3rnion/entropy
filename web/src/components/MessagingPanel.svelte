@@ -30,8 +30,12 @@
 
   onMount(() => {
     if (!restriction) load();
-    const timer = setInterval(() => { if (!restriction && !ui.busy && !reading) load(); }, 5000);
-    return () => { serial++; accessGeneration++; clearInterval(timer); };
+    // 3.09: a hidden tab does not poll. When the tab is visible again, one read brings the rows up to date at once.
+    const poll = () => { if (!document.hidden && !restriction && !ui.busy && !reading) load(); };
+    const timer = setInterval(poll, 5000);
+    const shown = () => { if (!document.hidden) poll(); };
+    document.addEventListener('visibilitychange', shown);
+    return () => { serial++; accessGeneration++; clearInterval(timer); document.removeEventListener('visibilitychange', shown); };
   });
   function select(value) {
     tab = value; pair = null; actionError = null; recipient = ''; role = 'viewer';

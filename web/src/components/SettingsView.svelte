@@ -113,7 +113,7 @@
   const lat = $derived(ui.health?.error ? 'bad' : level(ui.health?.ms, THRESHOLDS.latencyMs));
   const plain = typeof location !== 'undefined' && location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 
-  onMount(() => { refreshHealth(); refreshUsage(); loadAllSessions(); countUnread(); });
+  onMount(() => { refreshHealth(); refreshUsage(); loadAllSessions(); if (ui.cc !== 'notifications') countUnread(); });
 </script>
 
 <div class="stack">

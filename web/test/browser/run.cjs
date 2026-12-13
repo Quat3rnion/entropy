@@ -32,6 +32,7 @@ names.push('card-decisions');
 names.push('shell-destinations');
 names.push('tabs-context');
 names.push('sessions-follow');
+names.push('provider-reads');
 names.push('session-naming');
 names.push('agent-change');
 names.push('agent-policy');
