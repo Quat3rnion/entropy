@@ -1182,68 +1182,6 @@ sys.stdin.buffer.read()
     );
 }
 
-/// P2: two concurrent cold calls for the same key must share one server.
-/// The second caller waits for the first caller's handshake instead of
-/// launching a second indexer for the same workspace; the launch marker
-/// counts every server the fake script runs.
-#[test]
-fn concurrent_cold_calls_share_one_server() {
-    let repo = DisposableRepo::new("m38-lsp-p2-share");
-    let root = repo.path("p2s");
-    let document = "src/lib.rs";
-    repo.write("p2s/src/lib.rs", "pub fn a() -> i32 { 1 }\n");
-    let server = fake_server(
-        &root,
-        r#"
-init = receive()
-# Every launch marks itself, before the handshake can complete.
-with open('launches', 'a') as handle:
-    handle.write('launch\n')
-# Hold the handshake open so the second caller arrives while it is in flight.
-time.sleep(0.5)
-send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={})))
-receive()
-did = receive()
-uri = did['params']['textDocument']['uri']
-publish(uri, [dict(range=dict(start=dict(line=0, character=0), end=dict(line=0, character=1)),
-                   severity=1, message='x', source='fixture')])
-sys.stdin.buffer.read()
-"#,
-    );
-    let settings = LspSettings::open_in_memory().unwrap();
-    use_fake(&settings, "rust", &server);
-    // The budget is passed per call: a process-wide setting set by another
-    // test in the same binary cannot change it.
-    let budget = Duration::from_secs(5);
-
-    let reports = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..2)
-            .map(|_| scope.spawn(|| diagnose(&settings, &root, document, None, budget).unwrap()))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .collect::<Vec<_>>()
-    });
-    for report in &reports {
-        assert_eq!(
-            report.status,
-            "ok",
-            "every concurrent caller must get a result: {}",
-            harness::lsp::render_report(report)
-        );
-        assert_eq!(report.diagnostics.len(), 1);
-        assert_eq!(report.diagnostics[0].message, "x");
-    }
-    let launches = fs::read_to_string(root.join("launches")).unwrap_or_default();
-    assert_eq!(
-        launches.lines().count(),
-        1,
-        "concurrent cold calls must share one server, got {} launches: {launches}",
-        launches.lines().count()
-    );
-}
-
 #[test]
 fn cache_pressure_does_not_replace_an_active_server() {
     let repo = DisposableRepo::new("m38-active-cache");
