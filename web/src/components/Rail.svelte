@@ -3,7 +3,7 @@
   import Readiness from './Readiness.svelte';
   import RailNav from './RailNav.svelte';
   import Dialog from './Dialog.svelte';
-  import {ui, cards, dispatchTick, projectFocusTarget, openProject, closeProject, selectCard, projectRows, activeTheme, themePair, useMode} from '../lib/store.svelte.js';
+  import {ui, cards, dispatchTick, projectFocusTarget, openProject, closeProject, selectCard, projectRows, activeTheme, themePair, useMode, projectLabel} from '../lib/store.svelte.js';
   import {tick} from 'svelte';
   import {shortId, relTime, liveSession, shortPath, remoteLabel, filterProjects} from '../lib/format.js';
   // `inert`: App sets it while the inspector is a full-screen sheet (760px and narrower).
@@ -45,7 +45,27 @@
   function allProjects() { closeSwitcher(); ui.view = 'projects'; ui.rail = false; if (Array.isArray(ui.projects) && !ui.projects.length) ui.createOpen = true; }
   function openWork(id) { ui.view = 'board'; selectCard(id); ui.rail = false; }
   function openSession(id) { ui.view = 'sessions'; ui.session = id; ui.rail = false; }
+  // 2.13: icons-only hides the rail panels, so the project actions get their own icon group there.
+  const compact = $derived(ui.iconsOnly && !narrow);
+  // Closing the project removes its button. Focus goes to the project switcher: the header one when the rail list is hidden.
+  function close() {
+    if (closeProject() === false) return;
+    tick().then(() => (compact ? document.querySelector('.proj-now') : projectFocusTarget())?.focus());
+  }
+  // 2.13: below 761px the menu is a sheet taller than the screen. A cue at its bottom says more is below until the end is in view.
+  let more = $state(false);
+  $effect(() => {
+    const el = railEl;
+    if (!narrow || !ui.rail || !el) { more = false; return; }
+    const check = () => (more = el.scrollTop + el.clientHeight < el.scrollHeight - 8);
+    check();
+    el.addEventListener('scroll', check, {passive: true});
+    const ro = new ResizeObserver(check); ro.observe(el); for (const c of el.children) ro.observe(c);
+    return () => { el.removeEventListener('scroll', check); ro.disconnect(); };
+  });
 </script>
+
+{#snippet icon(d)}<svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path {d} /></svg>{/snippet}
 
 {#snippet projects()}
   <section class="panel" aria-labelledby="rail-projects">
@@ -79,7 +99,17 @@
 {/if}
 <nav class="rail" id="workspace" class:open={ui.rail} aria-label="Workspace" bind:this={railEl} {inert}>
   <div class="rail-close show-s"><button type="button" class="btn small ghost" onclick={() => (ui.rail = false)} data-rail-close>Close navigation</button></div>
-  <RailNav {narrow} compact={ui.iconsOnly && !narrow} />
+  <RailNav {narrow} {compact} />
+  {#if compact}
+    <div class="rail-actions" role="group" aria-label="Project actions">
+      <button type="button" class="btn small ghost icon" aria-label="Dispatch" disabled={ui.busy || !ui.project} onclick={dispatchTick}
+        title={ui.project ? 'Dispatch: start agent runs for eligible cards in this project' : 'Dispatch: open a project first'}>{@render icon('M6 4l10 6-10 6z')}</button>
+      <button type="button" class="btn small ghost icon" aria-label="Commands" aria-keyshortcuts={mac ? 'Meta+K' : 'Control+K'} onclick={() => (ui.palette = true)}
+        title="Commands: open the command palette ({mac ? 'Command+K' : 'Ctrl+K'})">{@render icon('M3 5h14v10H3z M6 8.5h.01 M10 8.5h.01 M14 8.5h.01 M6.5 12h7')}</button>
+      {#if ui.project}<button type="button" class="btn small ghost icon" aria-label="Close project" onclick={close}
+        title="Close project {projectLabel(ui.project)}">{@render icon('M2 5h6l2 2h8v10H2z M8 10l4 4 M12 10l-4 4')}</button>{/if}
+    </div>
+  {/if}
   {#if !ui.projectSwitcher}{@render projects()}{/if}
 
   <!-- SH-9: below Projects, so the project list stays near the top; not shown while the main panel already shows the full list (NoProject). -->
@@ -138,6 +168,23 @@
   </div>
   <div class="cluster rail-foot">
     <button class="btn small ghost" onclick={() => { ui.rail = false; ui.palette = true; }} aria-keyshortcuts={mac ? 'Meta+K' : 'Control+K'} title="Open the command palette ({mac ? 'Command+K' : 'Ctrl+K'})">Commands <kbd>{mac ? '\u2318K' : 'Ctrl K'}</kbd></button>
-    {#if ui.project}<button class="btn small ghost" onclick={closeProject}>Close project</button>{/if}
+    {#if ui.project}<button class="btn small ghost" onclick={close}>Close project</button>{/if}
   </div>
+  {#if narrow}<div class="rail-cue" data-rail-cue={more ? 'on' : 'off'} aria-hidden="true"><span>More below{@render icon('m5 8 5 5 5-5')}</span></div>{/if}
 </nav>
+
+<style>
+  /* Icons only: style.css hides every rail child but the view list; these keep the project actions (2.13). */
+  /* Sticky at the bottom edge, so the actions stay in view when the view list is taller than the window. */
+  :global(.app.icons-only) .rail > .rail-actions { display: flex; flex-direction: column; align-items: center; gap: var(--s-1); position: sticky; bottom: calc(-1 * var(--s-3)); z-index: 1;
+    margin: 0 calc(-1 * var(--s-2)) calc(-1 * var(--s-3)); padding: var(--s-2) var(--s-2) var(--s-3); border-top: 1px solid var(--line); background: var(--bg); }
+  .rail-actions .btn { width: 100%; min-height: var(--ctl); padding: 0; color: var(--text-2); }
+  .rail-actions .btn:hover:not(:disabled) { color: var(--text); background: var(--surface-2); }
+  /* Phone menu: a zero-height sticky line at the end of the sheet. Its label hangs above it, pinned to the bottom edge while more is below. */
+  .rail-cue { position: sticky; bottom: calc(-1 * var(--s-3)); height: 0; margin-top: calc(-1 * var(--s-3)); pointer-events: none; }
+  .rail-cue > span { position: absolute; left: calc(-1 * var(--s-3)); right: calc(-1 * var(--s-3)); bottom: 0; display: flex; align-items: flex-end; justify-content: center; gap: var(--s-1);
+    height: calc(var(--s-6) + var(--s-3)); padding-bottom: var(--s-2); background: linear-gradient(to bottom, transparent, var(--surface) 60%);
+    color: var(--text-2); font-size: var(--fs-xs); font-weight: 600; opacity: 0; visibility: hidden; transition: opacity 150ms var(--ease), visibility 0s 150ms; }
+  .rail-cue[data-rail-cue='on'] > span { opacity: 1; visibility: visible; transition: opacity 150ms var(--ease); }
+  .rail-cue svg { width: 14px; height: 14px; }
+</style>

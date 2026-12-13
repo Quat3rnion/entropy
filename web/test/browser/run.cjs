@@ -29,6 +29,7 @@ names.push('desktop-forms');
 names.push('reveal-editors');
 names.push('list-detail');
 names.push('card-decisions');
+names.push('shell-destinations');
 names.push('session-naming');
 names.push('agent-change');
 names.push('agent-policy');

@@ -43,32 +43,12 @@
   import {PUBLISH_POLICIES} from '../lib/review.js';
   import {fireworkAudio} from '../lib/fireworkAudio.js';
   import SettingsActions from './SettingsActions.svelte';
-  // Every group says whose setting it is.
-  const GROUPS = [
-    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['updates', 'Updates'], ['security', 'Security'], ['pairing', 'Connect a phone'], ['auth', 'Access'], ['notifications', 'Notifications'], ['messaging', 'Messaging'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['resources', 'Resource guard'], ['lsp', 'Language servers'], ['plugins', 'Plugins']]],
-    ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Projects can override agents and opt out of automatic names.', [['providers', 'Providers'], ['naming', 'Session naming'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
-    ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Project workflow'], ['forge-activity', 'Forge activity'], ['environments', 'Environments'], ['spending', 'Spending limits'], ['profiles', 'Profiles'], ['schedules', 'Schedules']]],
-    ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
-  ];
+  import {CC_GROUPS, sectionTopics, subsectionFor, focusSection} from '../lib/settingsSections.js';
+  // Every group says whose setting it is (lib/settingsSections.js; the command palette lists the same sections).
+  const GROUPS = CC_GROUPS;
   // Sections whose changes need the admin role while sign-in is on (lib/auth.js mirrors the controller's table).
   const ADMIN_CC = ['providers', 'agents', 'permissions', 'lsp', 'schedules'];
-  // Index setting names too: panels are mounted on demand, so DOM search misses them.
-  const workflowTopics = [
-    ['run-budget-settings', 'run budget turns minutes cost'],
-    ['repo-map-settings', 'repository map budget tokens']
-  ];
-  const topics = {
-    health: 'latency polling thresholds', updates: 'version release', security: 'trust connection log redaction',
-    pairing: 'mobile QR', auth: 'sign-in login password users roles owner', notifications: 'inbox unread',
-    messaging: 'channels', usage: 'tokens cost prices export session', runtime: 'workers concurrency',
-    resources: 'memory CPU disk', lsp: 'LSP diagnostics', plugins: 'extensions',
-    providers: 'API keys OAuth model catalog', agents: 'models skills', permissions: 'allow deny ask rules',
-    naming: 'automatic chat session names titles small model provider project',
-    location: 'directory repository SSH', project: `publication policy review sandbox plan mode ${workflowTopics.map(([, words]) => words).join(' ')}`,
-    'forge-activity': 'feed', environments: 'variables', spending: 'daily cost limits', profiles: 'memory skills',
-    schedules: 'interval daily prompt', display: 'theme dark light density compact chat fireworks sounds volume',
-    receipts: 'history actions'
-  };
+  // Setting names are indexed too: panels are mounted on demand, so DOM search misses them.
   const activeGroup = $derived(GROUPS.find(g => g[3].some(([id]) => id === ui.cc)));
   const scope = $derived(['providers', 'permissions'].includes(ui.cc) ? 'Global' : activeGroup?.[1]);
   const access = $derived.by(() => {
@@ -82,21 +62,15 @@
   const terms = $derived(query.trim().toLowerCase().split(/\s+/));
   const matches = $derived(GROUPS.map(([name, scope, why, items]) => [
     name, scope, why, items.filter(([id, label]) => terms.every(term =>
-      `${name} ${scope} ${label} ${id} ${topics[id] ?? ''}`.toLowerCase().includes(term)))
+      `${name} ${scope} ${label} ${id} ${sectionTopics(id)}`.toLowerCase().includes(term)))
   ]).filter(([, , , items]) => items.length));
   function findSetting() { search.focus(); search.select(); search.scrollIntoView({block: 'nearest'}); }
   function clearSearch() { query = ''; findSetting(); }
   async function chooseSection(id) {
     ui.cc = id;
     await tick();
-    if (id === 'updates') document.getElementById('updates-heading')?.focus();
-    else {
-      const target = id === 'project' && query.trim() && workflowTopics.find(([, words]) =>
-        terms.some(term => words.includes(term)) && terms.every(term => `project workflow ${words}`.includes(term)));
-      const panel = (target && document.getElementById(target[0])) || document.getElementById('cc-panel');
-      panel?.focus({preventScroll: true});
-      panel?.scrollIntoView({block: 'start'});
-    }
+    // A search that names one panel of the section (run budget, repository map, ...) moves focus to that panel (2.13).
+    focusSection(id, query.trim() ? subsectionFor(id, terms) : undefined);
   }
   function searchKey(e) {
     if (e.isComposing) return;
