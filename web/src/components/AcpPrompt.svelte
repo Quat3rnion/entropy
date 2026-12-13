@@ -7,7 +7,7 @@
   import Combo from './Combo.svelte';
   import RoleNeed from './RoleNeed.svelte';
 
-  let {project, session = null, agents = null, registryError = '', onstart} = $props();
+  let {project, session = null, agents = null, registryError = '', onstart, onregister = null} = $props();
   let agent = $state(''), profile = $state(''), prompt = $state(''), error = $state('');
   let profiles = $state(null), profileError = $state('');
   const path = $derived(`/projects/${enc(project)}/acp/prompt`);
@@ -44,6 +44,16 @@
       <p class="hint wrap-any">{#if session}Continue with <b>{session.agent}</b> in <b>{projectLabel(project)}</b> using the same profile.
         {:else}Run an external agent in the sandbox for <b>{projectLabel(project)}</b>. Follow its progress in Sessions.{/if}</p>
       {#if !session}
+        {#if agents?.length === 0 && !registryError}
+          <div class="note info" data-acp-empty>
+            No ACP agent is available.
+            {#if onregister}
+              <button type="button" class="btn small" disabled={ui.busy} onclick={onregister}>Set up an ACP agent</button>
+            {:else}
+              <span>Ask an administrator to register an agent.</span>
+            {/if}
+          </div>
+        {/if}
         <Combo label="ACP agent" bind:value={agent} {options} loading={!agents && !registryError} error={registryError}
           placeholder="Search registered agents" empty="No ACP agents registered." disabled={ui.busy} />
         <Combo label="Profile" bind:value={profile} clearable options={profileOptions(profiles)} loading={!profiles && !profileError}

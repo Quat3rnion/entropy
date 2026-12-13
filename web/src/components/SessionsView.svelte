@@ -172,7 +172,8 @@
   const topTabs = [{id: 'sessions', label: 'Sessions'}, {id: 'acp', label: 'ACP'}, {id: 'traces', label: 'Traces'}, {id: 'runs', label: 'Runs'}, {id: 'broadcast', label: 'Broadcast'}];
   const continuation = $derived(acpContinuation(sel?.status, transcript));
   async function openAcp(id) {
-    scope = 'all'; projFilter = ''; filter = 'all'; q = '';
+    // Detail resolves from the complete scoped list, not the visible search
+    // results. A new ACP session need not replace the operator's filters.
     ui.session = id; top = 'sessions'; sTab = 'transcript';
     await Promise.all([loadList(), loadTranscript()]);
     await tick();

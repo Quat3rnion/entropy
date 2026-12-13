@@ -18,6 +18,8 @@ module.exports = suite('acp', [
     await fake(t).json('GET /api/acp/agents', []);
     await open(t);
     await t.page.getByText(/No agents registered/).waitFor();
+    await t.page.locator('[data-acp-empty]').getByText(/administrator/i).waitFor({timeout: 2000});
+    assert.equal(await button(t, 'Set up an ACP agent').count(), 0);
     assert.ok(await t.page.getByRole('button', {name: 'Register agent'}).isDisabled());
     assert.ok(await t.page.getByRole('button', {name: 'Start session'}).isDisabled());
     await t.shot(`acp-empty-${t.vpName}.png`);
@@ -56,8 +58,12 @@ module.exports = suite('acp', [
       sessions[0].status = 'stopped';
       return json(r, {id: 'stop', session_id: id, kind: 'stop', state: 'delivered', created_at: at, text: ''}, 201);
     });
-    await open(t);
-    await button(t, 'Register agent').click();
+    await t.open({view: 'sessions'});
+    await page.locator('#sess-q').fill('previous search');
+    await page.getByRole('button', {name: /^Archived/}).first().click();
+    await page.locator('#st-acp').click();
+    await button(t, 'Set up an ACP agent').click({timeout: 2500});
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'acp-name');
     await page.keyboard.type('test-agent');
     await page.keyboard.press('Tab');
     await page.keyboard.type('example');
@@ -81,6 +87,9 @@ module.exports = suite('acp', [
     await t.shot(`acp-${t.vpName}.png`);
     await button(t, 'Start session').click();
     await page.locator('[data-detail-status][data-session=running]').waitFor();
+    assert.equal(await page.locator('#sess-q').inputValue(), 'previous search');
+    assert.equal(await page.getByRole('combobox', {name: 'Scope', exact: true}).inputValue(), 'project');
+    assert.equal(await page.getByRole('group', {name: 'Session filter'}).getByRole('button', {name: /^Archived/}).getAttribute('aria-pressed'), 'true');
     assert.deepEqual(requests, [{agent: 'test-agent', prompt: 'Check changes'}]);
     transcript.push({role: 'assistant', at, text: 'Checks finished.'});
     sessions[0].status = 'completed';

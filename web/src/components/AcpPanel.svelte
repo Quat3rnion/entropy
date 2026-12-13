@@ -43,7 +43,8 @@
 </script>
 
 <div class="grid-2">
-  {#key ui.project}<AcpPrompt project={ui.project} {agents} registryError={error} {onstart} />{/key}
+  {#key ui.project}<AcpPrompt project={ui.project} {agents} registryError={error} {onstart}
+    onregister={saveNeed ? null : () => draft ? document.getElementById('acp-name')?.focus() : edit()} />{/key}
   <section class="panel" aria-labelledby="acp-registry">
     <header><h2 id="acp-registry">Registered agents {#if agents}<span class="count">{agents.length}</span>{/if}</h2>
       {#if !draft}<button class="btn small" disabled={!agents || ui.busy || !!saveNeed} onclick={() => edit()}>Register agent</button>{/if}
