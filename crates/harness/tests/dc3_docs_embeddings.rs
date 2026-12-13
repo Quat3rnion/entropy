@@ -10,8 +10,7 @@
 use harness::controller::Controller;
 use harness::docs_cache::embed::{configure, EmbedInput};
 use harness::docs_cache::store::VersionState;
-use harness::docs_cache::{DocsStore, FetchConfig, JobKind, JobState, SourceKind};
-use harness::tools::{NetworkPolicy, ToolContext, ToolEgress, ToolRegistry, ToolServices};
+use harness::docs_cache::{FetchConfig, JobKind, JobState, SourceKind};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -77,8 +76,6 @@ impl DocSite {
 /// One request the stub embedding provider saw.
 #[derive(Clone, Debug)]
 struct StubRequest {
-    model: String,
-    inputs: usize,
     auth: Option<String>,
 }
 
@@ -201,11 +198,10 @@ fn embeddings_reply(
             .collect(),
         None => vec![parsed["input"].as_str().unwrap_or_default().to_string()],
     };
-    requests.lock().unwrap().push(StubRequest {
-        model: model.clone(),
-        inputs: inputs.len(),
-        auth: auth.clone(),
-    });
+    requests
+        .lock()
+        .unwrap()
+        .push(StubRequest { auth: auth.clone() });
     let data: Vec<serde_json::Value> = inputs
         .iter()
         .enumerate()
@@ -301,36 +297,6 @@ fn run_jobs(controller: &Controller, config: &FetchConfig) -> Result<(), String>
     Ok(())
 }
 
-fn context(docs: Arc<DocsStore>) -> ToolContext<'static> {
-    let root = harness::types::scratch_root();
-    ToolContext {
-        root: root.clone(),
-        workspace: Arc::new(harness::workspace::Workspace::new(root)),
-        card_id: "dc3-docs".to_string(),
-        owner: "test".to_string(),
-        services: ToolServices {
-            docs: Some(docs),
-            ..ToolServices::default()
-        },
-        board: None,
-        journal: None,
-    }
-}
-
-fn search_tool(controller: &Controller, query: &str) -> String {
-    ToolRegistry::builtins()
-        .call(
-            "docs_search",
-            &json!({"query": query}),
-            &context(controller.docs.clone()),
-            &ToolEgress {
-                policy: NetworkPolicy::Online,
-            },
-        )
-        .unwrap()
-        .output
-}
-
 fn stub_settings(model: &str) -> EmbedInput {
     EmbedInput {
         provider: STUB_PROVIDER.to_string(),
@@ -358,83 +324,6 @@ fn usage_rows_with_model(controller: &Controller, model_label: &str) -> Vec<serd
         .into_iter()
         .filter(|row| row["model"].as_str() == Some(model_label))
         .collect()
-}
-
-#[test]
-fn hybrid_search_finds_a_semantic_hit_that_full_text_misses() {
-    // Plain install: no provider, so search is full-text only.
-    let plain = controller_for("dc3-plain");
-    let plain_site = DocSite::start(fixture_pages());
-    let plain_library = plain
-        .docs
-        .add_library("plain-site", SourceKind::Website, &plain_site.url("/"))
-        .unwrap();
-    plain
-        .docs
-        .create_job(JobKind::Fetch, plain_library.id, None)
-        .unwrap();
-    run_jobs(&plain, &site_config(&plain_site)).unwrap();
-    let full_text = search_tool(&plain, "feline care");
-    assert!(full_text.contains("mode: fts_only"), "{full_text}");
-    assert!(full_text.contains("/x.md"), "{full_text}");
-    assert!(
-        !full_text.contains("/y.md"),
-        "full text must not invent the semantic page: {full_text}"
-    );
-    plain_site.stop();
-
-    // The same fixture with a configured provider searches in hybrid mode.
-    let hybrid = controller_for("dc3-hybrid");
-    let stub = StubEmbed::start();
-    let mut input = stub_settings("embed-model-a");
-    input.base_url = stub.url();
-    configure(&hybrid.docs, Some(hybrid.secrets.as_ref()), input).unwrap();
-    let site = DocSite::start(fixture_pages());
-    let library = hybrid
-        .docs
-        .add_library("hybrid-site", SourceKind::Website, &site.url("/"))
-        .unwrap();
-    hybrid
-        .docs
-        .create_job(JobKind::Fetch, library.id, None)
-        .unwrap();
-    run_jobs(&hybrid, &site_config(&site)).unwrap();
-    let result = search_tool(&hybrid, "feline care");
-    assert!(result.contains("mode: hybrid"), "{result}");
-    assert!(
-        result.contains("/x.md"),
-        "the full-text hit must survive: {result}"
-    );
-    assert!(
-        result.contains("/y.md"),
-        "hybrid search must find the semantic hit: {result}"
-    );
-    site.stop();
-    stub.stop();
-}
-
-#[test]
-fn search_without_a_provider_stays_fts_only_and_honest() {
-    let controller = controller_for("dc3-noprovider");
-    assert!(controller.docs.embed_settings().unwrap().is_none());
-    let site = DocSite::start(fixture_pages());
-    let library = controller
-        .docs
-        .add_library("quiet-site", SourceKind::Website, &site.url("/"))
-        .unwrap();
-    controller
-        .docs
-        .create_job(JobKind::Fetch, library.id, None)
-        .unwrap();
-    run_jobs(&controller, &site_config(&site)).unwrap();
-    let output = search_tool(&controller, "cat care");
-    assert!(output.contains("mode: fts_only"), "{output}");
-    assert!(
-        output.contains("no embedding provider is configured"),
-        "the reason must be stated: {output}"
-    );
-    assert!(output.contains("/y.md"), "{output}");
-    site.stop();
 }
 
 #[test]
@@ -470,11 +359,6 @@ fn a_model_change_marks_vectors_stale_and_queues_a_reembed() {
     assert_eq!(coverage(&controller, "embed-model-b"), (0, 2));
     let versions = controller.docs.versions(library.id).unwrap();
     assert_eq!(versions[0].state, VersionState::Stale);
-    let output = search_tool(&controller, "feline care");
-    assert!(
-        output.contains("vectors cover 0 of 2"),
-        "the coverage gap must be stated: {output}"
-    );
 
     // The re-embed job restores coverage for the new model.
     run_jobs(&controller, &site_config(&site)).unwrap();

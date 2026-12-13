@@ -2154,6 +2154,7 @@ impl Builtin {
                 args,
                 ctx.services.docs.as_deref(),
                 ctx.services.secrets.as_deref(),
+                run.and_then(|run| run.spending),
                 registry.preview_limit(),
             ),
             Self::DocsRead => crate::docs_cache::tools::docs_read(

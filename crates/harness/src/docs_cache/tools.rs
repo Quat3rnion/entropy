@@ -119,6 +119,7 @@ pub(crate) fn docs_search(
     args: &serde_json::Value,
     docs: Option<&DocsStore>,
     secrets: Option<&SecretStore>,
+    spend: Option<&crate::spending::RunSpend<'_>>,
     preview_limit: usize,
 ) -> Result<ToolResult, ToolError> {
     let Some(docs) = docs else {
@@ -165,6 +166,7 @@ pub(crate) fn docs_search(
                     version,
                     &settings,
                     key.as_deref(),
+                    spend,
                     limit,
                 )
                 .map_err(ToolError::Workspace)?,
@@ -182,12 +184,14 @@ pub(crate) fn docs_search(
         out.push_str(&format!("coverage: {coverage}\n"));
     }
     let filters = match (library, version) {
-        (Some(library), Some(version)) => format!(", library {library}, version {version}"),
-        (Some(library), None) => format!(", library {library}"),
-        (None, Some(version)) => format!(", version {version}"),
+        (Some(library), Some(version)) => format!("library {library}, version {version}"),
+        (Some(library), None) => format!("library {library}"),
+        (None, Some(version)) => format!("version {version}"),
         (None, None) => String::new(),
     };
-    out.push_str(&format!("query: {query:?}{filters}\n"));
+    if !filters.is_empty() {
+        out.push_str(&format!("filters: {filters}\n"));
+    }
     let total = outcome.hits.len();
     let shown = total.min(limit);
     if shown == 0 {

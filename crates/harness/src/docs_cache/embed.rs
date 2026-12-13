@@ -143,7 +143,8 @@ pub fn probe(settings: &EmbedSettings, key: Option<&str>) -> Result<u32, String>
         &settings.model,
         key,
         &[PROBE_INPUT.to_string()],
-    )?;
+    )
+    .map_err(|failure| failure.message)?;
     let vector = vectors
         .into_iter()
         .next()
@@ -166,6 +167,21 @@ pub struct EmbedUsage {
     pub prompt_tokens: Option<u64>,
 }
 
+/// The failure of one embedding call. `category` is a short safe label for
+/// diagnostics: a provider message can echo the query back, so callers that
+/// surface the failure to models or logs use the category, never the text.
+/// `usage` is what the provider reported before the reply was rejected; a
+/// 200 reply with a wrong dimension or a broken body still counts as a
+/// charged attempt, so the usage is preserved when it was reported.
+pub struct EmbedFailure {
+    /// A safe short category, e.g. `transport`, `http 500`, `invalid reply`.
+    pub category: String,
+    /// The full reason, for internal error paths only.
+    pub message: String,
+    /// The provider's usage report, when it reported anything.
+    pub usage: EmbedUsage,
+}
+
 /// Embed a batch of texts with the configured model. Every returned vector
 /// must have the dimension the probe recorded, and the provider's usage
 /// report (when it sends one) comes back with the vectors.
@@ -174,14 +190,29 @@ pub fn embed_texts(
     key: Option<&str>,
     texts: &[String],
 ) -> Result<(Vec<Vec<f32>>, EmbedUsage), String> {
+    embed_texts_tracked(settings, key, texts).map_err(|failure| failure.message)
+}
+
+/// Embed like [`embed_texts`], but a rejected reply comes back with the
+/// provider's usage report attached, so a settled attempt never loses a
+/// charge the provider already reported.
+pub(crate) fn embed_texts_tracked(
+    settings: &EmbedSettings,
+    key: Option<&str>,
+    texts: &[String],
+) -> Result<(Vec<Vec<f32>>, EmbedUsage), EmbedFailure> {
     let (vectors, usage) = embed_texts_raw(&settings.base_url, &settings.model, key, texts)?;
     for vector in &vectors {
         if vector.len() != settings.dim as usize {
-            return Err(format!(
-                "the embedding model returned {}-dimensional vectors; the configured model is {}-dimensional",
-                vector.len(),
-                settings.dim
-            ));
+            return Err(EmbedFailure {
+                category: "dimension mismatch".into(),
+                message: format!(
+                    "the embedding model returned {}-dimensional vectors; the configured model is {}-dimensional",
+                    vector.len(),
+                    settings.dim
+                ),
+                usage,
+            });
         }
     }
     Ok((vectors, usage))
@@ -194,7 +225,7 @@ fn embed_texts_raw(
     model: &str,
     key: Option<&str>,
     texts: &[String],
-) -> Result<(Vec<Vec<f32>>, EmbedUsage), String> {
+) -> Result<(Vec<Vec<f32>>, EmbedUsage), EmbedFailure> {
     let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
     let client = reqwest::blocking::Client::builder()
         .timeout(EMBED_TIMEOUT)
@@ -202,25 +233,36 @@ fn embed_texts_raw(
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("entropy-harness docs-embed")
         .build()
-        .map_err(|err| format!("embedding client: {err}"))?;
+        .map_err(|err| EmbedFailure {
+            category: "client".into(),
+            message: format!("embedding client: {err}"),
+            usage: EmbedUsage::default(),
+        })?;
     let mut request = client
         .post(&url)
         .json(&json!({"model": model, "input": texts}));
     if let Some(key) = key.filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key);
     }
-    let response = request
-        .send()
-        .map_err(|err| format!("embedding request to {url} failed: {err}"))?;
+    let response = request.send().map_err(|err| EmbedFailure {
+        category: "transport".into(),
+        message: format!("embedding request to {url} failed: {err}"),
+        usage: EmbedUsage::default(),
+    })?;
     let status = response.status();
-    let body = response
-        .text()
-        .map_err(|err| format!("embedding response could not be read: {err}"))?;
+    let body = response.text().map_err(|err| EmbedFailure {
+        category: "transport".into(),
+        message: format!("embedding response could not be read: {err}"),
+        usage: EmbedUsage::default(),
+    })?;
     if !status.is_success() {
         return Err(provider_error(status.as_u16(), &body));
     }
-    let parsed: Value = serde_json::from_str(&body)
-        .map_err(|_| format!("embedding provider replied with invalid JSON ({body})"))?;
+    let parsed: Value = serde_json::from_str(&body).map_err(|_| EmbedFailure {
+        category: "invalid reply".into(),
+        message: format!("embedding provider replied with invalid JSON ({body})"),
+        usage: EmbedUsage::default(),
+    })?;
     // The usage field is optional: a provider that reports nothing leaves
     // prompt_tokens None, and the usage row says so.
     let usage = EmbedUsage {
@@ -230,34 +272,46 @@ fn embed_texts_raw(
             .and_then(|usage| usage.get("prompt_tokens"))
             .and_then(Value::as_u64),
     };
+    let invalid_reply = |message: String| EmbedFailure {
+        category: "invalid reply".into(),
+        message,
+        usage,
+    };
     let data = parsed
         .get("data")
         .and_then(Value::as_array)
-        .ok_or("the embedding provider reply has no data array")?;
+        .ok_or_else(|| invalid_reply("the embedding provider reply has no data array".into()))?;
     if data.len() != texts.len() {
-        return Err(format!(
+        return Err(invalid_reply(format!(
             "the embedding provider returned {} vectors for {} inputs",
             data.len(),
             texts.len()
-        ));
+        )));
     }
     let mut indexed: Vec<(i64, Vec<f32>)> = Vec::with_capacity(data.len());
     for item in data {
-        let index = item
-            .get("index")
-            .and_then(Value::as_i64)
-            .ok_or("the embedding provider reply has an entry without an index")?;
+        let index = item.get("index").and_then(Value::as_i64).ok_or_else(|| {
+            invalid_reply("the embedding provider reply has an entry without an index".into())
+        })?;
         let embedding = item
             .get("embedding")
             .and_then(Value::as_array)
-            .ok_or("the embedding provider reply has an entry without an embedding")?;
+            .ok_or_else(|| {
+                invalid_reply(
+                    "the embedding provider reply has an entry without an embedding".into(),
+                )
+            })?;
         let mut vector = Vec::with_capacity(embedding.len());
         for value in embedding {
-            let value = value
-                .as_f64()
-                .ok_or("the embedding provider reply holds a non-numeric vector element")?;
+            let value = value.as_f64().ok_or_else(|| {
+                invalid_reply(
+                    "the embedding provider reply holds a non-numeric vector element".into(),
+                )
+            })?;
             if !value.is_finite() {
-                return Err("the embedding provider reply holds a non-finite vector".into());
+                return Err(invalid_reply(
+                    "the embedding provider reply holds a non-finite vector".into(),
+                ));
             }
             vector.push(value as f32);
         }
@@ -270,15 +324,20 @@ fn embed_texts_raw(
     ))
 }
 
-/// Surface the provider's own reason from an error reply.
-fn provider_error(status: u16, body: &str) -> String {
+/// Surface the provider's own reason from an error reply. The category stays
+/// safe: the status code only, never the body text, which can echo the query.
+fn provider_error(status: u16, body: &str) -> EmbedFailure {
     let parsed: Value = serde_json::from_str(body).unwrap_or_default();
     let message = parsed
         .pointer("/error/message")
         .and_then(Value::as_str)
         .filter(|message| !message.trim().is_empty())
         .unwrap_or(body);
-    format!("embedding provider returned HTTP {status}: {message}")
+    EmbedFailure {
+        category: format!("http {status}"),
+        message: format!("embedding provider returned HTTP {status}: {message}"),
+        usage: EmbedUsage::default(),
+    }
 }
 
 /// Honest report of one embeddings run. Every number is actual work done.

@@ -17,6 +17,9 @@ pub(crate) mod fetch;
 pub(crate) mod index;
 pub(crate) mod search;
 
+#[cfg(test)]
+mod search_tests;
+
 pub use jobs::{
     hold_docs_slots, page_effect_key, FetchConfig, HeldDocsSlots, Job, JobContext, JobKind,
     JobState,

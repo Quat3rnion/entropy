@@ -5,9 +5,14 @@
 //! vector retrieval and fuses both rankings with reciprocal rank fusion.
 //! The mode, the reason, and any coverage gap are always stated.
 
+use crate::agent::{AgentError, InferenceMeasurements};
 use crate::docs_cache::store::{DocsStore, EmbedSettings, RawHit};
+use crate::spending::RunSpend;
+use crate::usage::{UsageDetails, UsageRecord, UsageSample};
+use chrono::Utc;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::time::Instant;
 
 /// The full-text retrieval cap from the design: top 50 hits per query.
 pub(crate) const FTS_FETCH_LIMIT: usize = 50;
@@ -83,6 +88,17 @@ pub(crate) fn search(
 /// with rank constant 60 produces one ranking, and the top `limit` hits
 /// are returned. When the query embedding fails, the search degrades to
 /// the honest full-text floor with the provider's reason.
+///
+/// The query embedding is a paid provider attempt. It is sent only with the
+/// calling run's spending identity, so the ledger row carries the run
+/// attribution (session, attempt, agent, project) and the attempt can be
+/// checked against the run's limits. The row is a durable intent written
+/// before the dispatch: when the ledger is missing or the insert fails, the
+/// query is never sent and the search states the fallback. Settlement uses
+/// the provider's report: an unknown amount stays unpriced (never zero),
+/// latency is recorded even without tokens, and a failed settlement keeps
+/// the intent pending, degrades to the floor and never resends. Diagnostics
+/// carry no query text and no provider body text.
 pub(crate) fn search_hybrid(
     store: &DocsStore,
     query: &str,
@@ -90,6 +106,7 @@ pub(crate) fn search_hybrid(
     version: Option<&str>,
     settings: &EmbedSettings,
     key: Option<&str>,
+    spend: Option<&RunSpend<'_>>,
     limit: usize,
 ) -> Result<SearchOutcome, String> {
     let expr = match_expression(query);
@@ -104,73 +121,208 @@ pub(crate) fn search_hybrid(
         });
     }
     let full_text = store.fts_query(&expr, library, version, FTS_FETCH_LIMIT)?;
-    let query_vector =
-        match crate::docs_cache::embed::embed_texts(settings, key, &[query.to_string()]) {
-            // The query embedding has no usage ledger to settle against;
-            // the search path records no spend row.
-            Ok((mut vectors, _usage)) => vectors.pop(),
-            Err(err) => {
-                // The vector retrieval failed: fall back to the floor and say
-                // why, rather than pretending hybrid search ran.
-                return Ok(SearchOutcome {
-                    mode: SearchMode::FtsOnly,
-                    reason: Some(format!(
-                        "embedding provider failed: {err}; results are full-text only"
-                    )),
-                    coverage: None,
-                    hits: full_text,
-                });
-            }
-        };
-    let query_vector = query_vector.unwrap_or_default();
-    let candidates = store.vectors_for_model(&settings.model_label(), library, version)?;
-    let mut scored: Vec<(f64, i64)> = candidates
-        .iter()
-        .map(|(chunk_id, vector)| (cosine_similarity(&query_vector, vector), *chunk_id))
-        .collect();
-    scored.sort_by(|left, right| {
-        right
-            .0
-            .partial_cmp(&left.0)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| left.1.cmp(&right.1))
-    });
-    scored.truncate(VECTOR_FETCH_LIMIT);
-    let fused = fuse_ranks(
-        full_text.iter().map(|hit| hit.chunk_id),
-        scored.iter().map(|(_, chunk_id)| *chunk_id),
+    // A paid dispatch needs a durable, attributed intent: the calling run's
+    // spending identity carries the ledger and the attribution. Without one
+    // the query is never sent, and the fallback is stated honestly.
+    let Some(spend) = spend else {
+        return Ok(full_text_floor(
+            "no spending identity; the query embedding was not sent; results are full-text only",
+            full_text,
+            limit,
+        ));
+    };
+    let usage_id = format!(
+        "capability-request-docs-query-embed-{}",
+        uuid::Uuid::new_v4()
     );
-    let by_chunk: HashMap<i64, RawHit> = full_text
-        .into_iter()
-        .map(|hit| (hit.chunk_id, hit))
-        .collect();
-    let mut hits = Vec::with_capacity(fused.len().min(limit));
-    for chunk_id in fused.into_iter().take(limit) {
-        match by_chunk.get(&chunk_id) {
-            Some(hit) => hits.push(hit.clone()),
-            None => {
-                // A vector hit full text missed: show it with its own
-                // chunk data, never a fabricated excerpt.
-                if let Some(hit) = store.hit_for_chunk(chunk_id)? {
-                    hits.push(hit);
+    let record = UsageRecord {
+        id: usage_id.clone(),
+        session_id: spend.session.into(),
+        attempt_id: spend.attempt.into(),
+        agent: spend.agent.into(),
+        model: settings.model_label(),
+        sample: UsageSample::default(),
+        recorded_at: Utc::now(),
+    };
+    let details = UsageDetails {
+        model_id: Some(settings.model_label()),
+        errors: 1,
+        ..spend.details.clone()
+    };
+    // Admission: the existing spending policy gates the paid dispatch under
+    // the spend gate, exactly like other capability requests. A refusal or
+    // a failed durable intent skips the send and keeps the floor.
+    let admission = {
+        let _guard = spend
+            .controller
+            .spend_gate
+            .lock()
+            .map_err(|err| format!("spend gate: {err}"))?;
+        crate::card_run_lifecycle::permit(
+            spend.controller,
+            spend.project,
+            spend.card,
+            Some(spend.session),
+            Utc::now(),
+        )
+        .map_err(|err| match err {
+            AgentError::SpendingPaused(reason) => format!("spending policy: {reason}"),
+            other => other.to_string(),
+        })
+        .and_then(|()| {
+            spend
+                .controller
+                .usage
+                .record_with_details(&record, &details)
+        })
+    };
+    if let Err(reason) = admission {
+        // No admission or no durable intent: do not spend. Keep the local
+        // hits and say so.
+        return Ok(full_text_floor(
+            format!("the query embedding was not sent ({reason}); results are full-text only"),
+            full_text,
+            limit,
+        ));
+    }
+    let started = Instant::now();
+    match crate::docs_cache::embed::embed_texts_tracked(settings, key, &[query.to_string()]) {
+        Ok((mut vectors, provider_usage)) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            // Settle with what the provider reported. Cost stays unknown
+            // (None) when no price is known, never zero; latency is
+            // recorded even when the provider reports no tokens. A failed
+            // settlement keeps the intent pending, degrades to the floor
+            // and never resends.
+            let sample = UsageSample {
+                input_tokens: provider_usage.prompt_tokens.unwrap_or(0),
+                latency_ms,
+                ..UsageSample::default()
+            };
+            if let Err(err) = spend.controller.usage.finish_request(
+                &usage_id,
+                &sample,
+                InferenceMeasurements {
+                    requests: 1,
+                    ..InferenceMeasurements::default()
+                },
+            ) {
+                return Ok(accounting_warning(err, full_text, limit));
+            }
+            let query_vector = vectors.pop();
+            let query_vector = query_vector.unwrap_or_default();
+            let candidates = store.vectors_for_model(&settings.model_label(), library, version)?;
+            let mut scored: Vec<(f64, i64)> = candidates
+                .iter()
+                .map(|(chunk_id, vector)| (cosine_similarity(&query_vector, vector), *chunk_id))
+                .collect();
+            scored.sort_by(|left, right| {
+                right
+                    .0
+                    .partial_cmp(&left.0)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| left.1.cmp(&right.1))
+            });
+            scored.truncate(VECTOR_FETCH_LIMIT);
+            let fused = fuse_ranks(
+                full_text.iter().map(|hit| hit.chunk_id),
+                scored.iter().map(|(_, chunk_id)| *chunk_id),
+            );
+            let by_chunk: HashMap<i64, RawHit> = full_text
+                .into_iter()
+                .map(|hit| (hit.chunk_id, hit))
+                .collect();
+            let mut hits = Vec::with_capacity(fused.len().min(limit));
+            for chunk_id in fused.into_iter().take(limit) {
+                match by_chunk.get(&chunk_id) {
+                    Some(hit) => hits.push(hit.clone()),
+                    None => {
+                        // A vector hit full text missed: show it with its own
+                        // chunk data, never a fabricated excerpt.
+                        if let Some(hit) = store.hit_for_chunk(chunk_id)? {
+                            hits.push(hit);
+                        }
+                    }
                 }
             }
+            let (covered, total) =
+                store.vector_coverage(&settings.model_label(), library, version)?;
+            let coverage = (covered < total).then(|| {
+                format!(
+                    "vectors cover {covered} of {total} chunks for model {}; \
+                     the rest are matched by full text only",
+                    settings.model_label()
+                )
+            });
+            Ok(SearchOutcome {
+                mode: SearchMode::Hybrid,
+                reason: None,
+                coverage,
+                hits,
+            })
+        }
+        Err(failure) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            // A rejected reply still counts as the attempt: settle it with
+            // the usage the provider reported, at an unknown cost, never a
+            // proven zero. A transport failure cannot prove no charge.
+            let sample = UsageSample {
+                input_tokens: failure.usage.prompt_tokens.unwrap_or(0),
+                latency_ms,
+                ..UsageSample::default()
+            };
+            if let Err(err) = spend.controller.usage.finish_request(
+                &usage_id,
+                &sample,
+                InferenceMeasurements {
+                    requests: 1,
+                    errors: 1,
+                    ..InferenceMeasurements::default()
+                },
+            ) {
+                return Ok(accounting_warning(err, full_text, limit));
+            }
+            // The vector retrieval failed: fall back to the floor and say
+            // why, with the safe category only. The provider's message can
+            // echo the query, so it never reaches the diagnostic.
+            Ok(full_text_floor(
+                format!(
+                    "embedding provider failed ({}); results are full-text only",
+                    failure.category
+                ),
+                full_text,
+                limit,
+            ))
         }
     }
-    let (covered, total) = store.vector_coverage(&settings.model_label(), library, version)?;
-    let coverage = (covered < total).then(|| {
+}
+
+/// The honest full-text floor: the fallback always respects the caller's hit
+/// limit, states its reason and never carries query text.
+fn full_text_floor(
+    reason: impl Into<String>,
+    full_text: Vec<RawHit>,
+    limit: usize,
+) -> SearchOutcome {
+    SearchOutcome {
+        mode: SearchMode::FtsOnly,
+        reason: Some(reason.into()),
+        coverage: None,
+        hits: full_text.into_iter().take(limit).collect(),
+    }
+}
+
+/// A settlement that failed keeps its durable intent pending: the search
+/// degrades to the honest full-text floor, names the accounting problem and
+/// never resends the paid call.
+fn accounting_warning(err: String, full_text: Vec<RawHit>, limit: usize) -> SearchOutcome {
+    full_text_floor(
         format!(
-            "vectors cover {covered} of {total} chunks for model {}; \
-             the rest are matched by full text only",
-            settings.model_label()
-        )
-    });
-    Ok(SearchOutcome {
-        mode: SearchMode::Hybrid,
-        reason: None,
-        coverage,
-        hits,
-    })
+            "query embedding accounting failed: {err}; the ledger row stays pending; results are full-text only"
+        ),
+        full_text,
+        limit,
+    )
 }
 
 /// Reciprocal rank fusion: each list contributes 1/(60 + rank) per hit,
@@ -301,6 +453,80 @@ mod tests {
         // A query with no words returns no hits, never a fake result.
         let outcome = search(&store, "???", None, None).unwrap();
         assert!(outcome.hits.is_empty());
+    }
+
+    #[test]
+    fn a_locked_ledger_skips_the_paid_dispatch_and_keeps_the_hits() {
+        // A paid dispatch needs a durable, attributed intent. When the
+        // ledger cannot record it, the query is never sent and the local
+        // full-text hits survive with the fallback stated.
+        let dir = crate::controller::Controller::scratch("search-locked-ledger");
+        let controller = crate::controller::Controller::open_fixture(&dir, 1).unwrap();
+        let blocker = rusqlite::Connection::open(dir.join("usage.db")).unwrap();
+        blocker
+            .execute("BEGIN EXCLUSIVE", [])
+            .expect("the blocker takes the write lock");
+        let store = DocsStore::open_in_memory().unwrap();
+        let library = store
+            .add_library("locked", SourceKind::Local, "/nowhere")
+            .unwrap();
+        let version = store
+            .ensure_version(
+                library.id,
+                "local",
+                VersionState::Indexed,
+                VersionOrigin::Manual,
+            )
+            .unwrap();
+        store
+            .store_page(
+                version,
+                "a.md",
+                "text/markdown",
+                "A",
+                "# A\n\nThe fixture cache works offline.\n",
+                None,
+                None,
+                CheckState::Ok,
+            )
+            .unwrap();
+        let settings = EmbedSettings {
+            provider: "dead".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            model: "m".into(),
+            secret_name: None,
+            dim: 4,
+            probed_at: Utc::now(),
+        };
+        let spend = RunSpend {
+            controller: &controller,
+            project: "locked-project",
+            card: None,
+            session: "locked-session",
+            attempt: "locked-attempt",
+            agent: "docs-cache",
+            call_budget: None,
+            details: UsageDetails::default(),
+        };
+        let outcome = search_hybrid(
+            &store,
+            "offline",
+            None,
+            None,
+            &settings,
+            None,
+            Some(&spend),
+            10,
+        )
+        .unwrap();
+        assert_eq!(outcome.mode, SearchMode::FtsOnly);
+        let reason = outcome.reason.expect("the fallback reason");
+        assert!(
+            reason.contains("was not sent"),
+            "the skipped dispatch must be stated: {reason}"
+        );
+        assert_eq!(outcome.hits.len(), 1, "the local hits survive");
+        drop(blocker);
     }
 
     #[test]
