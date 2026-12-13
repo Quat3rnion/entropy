@@ -8,6 +8,16 @@ const RAW_ID = /card-[0-9a-f]{8}-[0-9a-f]{4}-/;
 const drawer = t => t.page.getByRole('complementary', {name: 'Card inspector'});
 
 module.exports = suite('board-ui', [
+  {name: 'Unavailable board is not loading or empty and can be retried', needs: ['cards'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
+    let offline = true;
+    await fake(t.page).route(['GET /api/board'], r => offline ? r.abort('failed') : r.fallback());
+    await t.open();
+    await t.page.getByRole('alert').filter({hasText: 'board:'}).first().waitFor();
+    assert.equal(await t.page.getByText(/Loading board|No cards yet/).count(), 0);
+    offline = false;
+    await t.page.getByRole('button', {name: 'Retry board'}).click();
+    await t.page.locator('.board-panel [data-card], .board-panel [data-row]').first().waitFor();
+  }},
   {name: 'Compact board: search filters and opens a card, grouped inspector stays accessible', boardMode: 'kanban', viewports: ['desktop', 'laptop', 'mobile'], needs: ['cards'], fn: async t => {
     await t.open();
     const first = t.page.locator('.k-card').first();

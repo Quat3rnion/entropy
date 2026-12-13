@@ -17,7 +17,8 @@
   import GraphView from './GraphView.svelte';
   import SectionManager from './SectionManager.svelte';
   import Goals from './Goals.svelte';
-  import {ui, need, cards, cardChoices, createCard, createTriage, selectCard, cardContextOf, cardSpendingOf} from '../lib/store.svelte.js';
+  import {ui, need, cards, cardChoices, createCard, createTriage, selectCard, cardContextOf, cardSpendingOf, refreshBoard} from '../lib/store.svelte.js';
+  const unavailable = $derived(ui.boardErrors.some(error => error.startsWith('board:')));
   import RoleNeed from './RoleNeed.svelte';
   const opNeed = $derived(need('POST', '/projects/id/cards'));
   import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions, closesDependency} from '../lib/format.js';
@@ -50,7 +51,13 @@
 {#if !ui.project}
   <NoProject text="The board shows the cards of one project." />
 {:else}
-  {#if ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
+  {#if ui.boardErrors.length}
+    <p class="note bad" role="alert">
+      {#if unavailable}<b>Board unavailable.</b> {ui.board ? 'Showing the last successful read.' : ''}{/if}
+      {ui.boardErrors.join(' | ')}
+      <button class="btn small" onclick={refreshBoard}>Retry board</button>
+    </p>
+  {/if}
 
   <section class="panel board-panel" aria-labelledby="board-h">
     <header><h2 id="board-h">Cards {#if ui.board}<span class="count">{shown.length}</span>{/if}</h2>
@@ -84,7 +91,7 @@
       {/snippet}
     </FilterBar>
     <div class="body flush">
-      {#if !ui.board}<p class="hint" style="padding: var(--s-4)">Loading board...</p>
+      {#if !ui.board}{#if !unavailable}<p class="hint" style="padding: var(--s-4)">Loading board...</p>{/if}
       {:else if !all.length}<div class="empty"><StateArt name="board" /><h2>No cards yet</h2><p>Create a card to start.</p></div><div class="pad"><Readiness variant="inline" why="While you have no cards, these steps get the controller ready to run them." /></div>
       {:else if !shown.length && ui.boardMode !== 'kanban'}<div class="empty"><StateArt name="search" /><h2>No cards match the filters</h2><p>{all.length} cards hidden. Clear the filters above.</p></div>
       {:else if ui.boardMode === 'kanban'}<KanbanBoard cards={shown} {byId} />

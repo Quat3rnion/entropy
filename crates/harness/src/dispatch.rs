@@ -4,7 +4,7 @@
 
 use crate::board::review::{automation::Admission, rework::Snapshot};
 use crate::board::run_binding::Pending;
-use crate::board::{Attempt, Board, BoardError, Card, CardStatus};
+use crate::board::{Attempt, Board, BoardError, Card, CardStatus, DispatchSnapshot};
 use crate::card_run_lifecycle::split_base::SplitBase;
 use crate::lifecycle::Lifecycle;
 use crate::sandbox::ProjectSettings;
@@ -76,6 +76,14 @@ impl Dispatcher {
         self.plan_for(project_id, None, false)
     }
 
+    /// Read-only decision preview for board reads (audit 1.12): every
+    /// decision input comes from one snapshot captured in a single
+    /// transaction, so no promotion happens and no decision can mix two
+    /// board states.
+    pub(crate) fn plan_read_only(&self, snapshot: &DispatchSnapshot) -> Vec<Decision> {
+        decide(snapshot, self.capacity, None, false)
+    }
+
     pub(crate) fn plan_for(
         &self,
         project_id: &str,
@@ -83,93 +91,8 @@ impl Dispatcher {
         manual: bool,
     ) -> Result<Vec<Decision>, BoardError> {
         self.board.promote_ready(project_id)?;
-        let cards = self.board.cards(project_id)?;
-        let active = self.board.active_dispatch_slots(project_id)?;
-        let by_id: std::collections::HashMap<&str, &Card> =
-            cards.iter().map(|c| (c.id.as_str(), c)).collect();
-        let mut reserved = 0usize;
-        let mut decisions = Vec::new();
-
-        for card in &cards {
-            if target.is_some_and(|id| id != card.id) {
-                continue;
-            }
-            // Recipes have their own controller runner. The generic
-            // dispatcher must not hand the pinned workflow to a worker as prose.
-            if card.recipe.is_some() {
-                continue;
-            }
-            if !matches!(card.status, CardStatus::Ready | CardStatus::Todo) {
-                decisions.push(Decision::Waiting {
-                    card_id: card.id.clone(),
-                    reason: WaitReason::NotReady(card.status),
-                });
-                continue;
-            }
-            let mut unfinished: Vec<String> = card
-                .dependencies
-                .iter()
-                .filter(|dep| {
-                    by_id
-                        .get(dep.as_str())
-                        .map(|c| !matches!(c.status, CardStatus::Done | CardStatus::Archived))
-                        .unwrap_or(true)
-                })
-                .cloned()
-                .collect();
-            unfinished.extend(self.board.pending_children(&card.id)?);
-            if !unfinished.is_empty() {
-                decisions.push(Decision::Waiting {
-                    card_id: card.id.clone(),
-                    reason: WaitReason::UnfinishedDependencies(unfinished),
-                });
-                continue;
-            }
-            if card.status == CardStatus::Todo {
-                decisions.push(Decision::Waiting {
-                    card_id: card.id.clone(),
-                    reason: WaitReason::NotReady(card.status),
-                });
-                continue;
-            }
-            if !manual
-                && self
-                    .board
-                    .awaits_autonomous_dispatch(project_id, &card.id)?
-            {
-                decisions.push(Decision::Waiting {
-                    card_id: card.id.clone(),
-                    reason: WaitReason::AutonomousDispatch,
-                });
-                continue;
-            }
-            if self.board.best_of_active(&card.id)?
-                || self
-                    .board
-                    .attempts(&card.id)?
-                    .iter()
-                    .any(|attempt| attempt.finished_at.is_none())
-            {
-                decisions.push(Decision::Waiting {
-                    card_id: card.id.clone(),
-                    reason: WaitReason::AlreadyRunning,
-                });
-                continue;
-            }
-            if active + reserved >= self.capacity {
-                decisions.push(Decision::Waiting {
-                    card_id: card.id.clone(),
-                    reason: WaitReason::CapacityFull {
-                        active,
-                        capacity: self.capacity,
-                    },
-                });
-                continue;
-            }
-            reserved += 1;
-            decisions.push(Decision::candidate(card.id.clone()));
-        }
-        Ok(decisions)
+        let snapshot = self.board.dispatch_snapshot(project_id, target, manual)?;
+        Ok(decide(&snapshot, self.capacity, target, manual))
     }
 
     /// Claim eligible cards and store their lifecycle runs in the board DB.
@@ -559,4 +482,92 @@ impl Dispatcher {
         tx.commit().map_err(db_error)?;
         Ok(Some(attempt))
     }
+}
+
+/// The decision rules, evaluated over gathered gate values. Pure: it
+/// touches no board state, so the read-only projection and the dispatch
+/// preview cannot disagree about the rules.
+fn decide(
+    snapshot: &DispatchSnapshot,
+    capacity: usize,
+    target: Option<&str>,
+    manual: bool,
+) -> Vec<Decision> {
+    let cards = &snapshot.cards;
+    let active = snapshot.active_slots;
+    let by_id: std::collections::HashMap<&str, &Card> =
+        cards.iter().map(|c| (c.id.as_str(), c)).collect();
+    let mut reserved = 0usize;
+    let mut decisions = Vec::new();
+
+    for card in cards {
+        if target.is_some_and(|id| id != card.id) {
+            continue;
+        }
+        // Recipes have their own controller runner. The generic
+        // dispatcher must not hand the pinned workflow to a worker as prose.
+        if card.recipe.is_some() {
+            continue;
+        }
+        if !matches!(card.status, CardStatus::Ready | CardStatus::Todo) {
+            decisions.push(Decision::Waiting {
+                card_id: card.id.clone(),
+                reason: WaitReason::NotReady(card.status),
+            });
+            continue;
+        }
+        let mut unfinished: Vec<String> = card
+            .dependencies
+            .iter()
+            .filter(|dep| {
+                !by_id
+                    .get(dep.as_str())
+                    .is_some_and(|c| matches!(c.status, CardStatus::Done | CardStatus::Archived))
+            })
+            .cloned()
+            .collect();
+        if let Some(children) = snapshot.pending_children.get(&card.id) {
+            unfinished.extend_from_slice(children);
+        }
+        if !unfinished.is_empty() {
+            decisions.push(Decision::Waiting {
+                card_id: card.id.clone(),
+                reason: WaitReason::UnfinishedDependencies(unfinished),
+            });
+            continue;
+        }
+        if card.status == CardStatus::Todo {
+            decisions.push(Decision::Waiting {
+                card_id: card.id.clone(),
+                reason: WaitReason::NotReady(card.status),
+            });
+            continue;
+        }
+        if !manual && snapshot.awaiting_autonomous.contains(&card.id) {
+            decisions.push(Decision::Waiting {
+                card_id: card.id.clone(),
+                reason: WaitReason::AutonomousDispatch,
+            });
+            continue;
+        }
+        if snapshot.best_of_active.contains(&card.id)
+            || snapshot.running_attempts.contains(&card.id)
+        {
+            decisions.push(Decision::Waiting {
+                card_id: card.id.clone(),
+                reason: WaitReason::AlreadyRunning,
+            });
+            continue;
+        }
+        if active + reserved >= capacity {
+            decisions.push(Decision::Waiting {
+                card_id: card.id.clone(),
+                reason: WaitReason::CapacityFull { active, capacity },
+            });
+            continue;
+        }
+        reserved += 1;
+        decisions.push(Decision::candidate(card.id.clone()));
+    }
+    decisions
 }

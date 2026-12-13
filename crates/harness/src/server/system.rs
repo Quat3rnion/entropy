@@ -143,12 +143,27 @@ impl Api {
             }
             GetBoard => {
                 let project_id = crate::server::query_param(path, "project").unwrap_or_default();
-                let cards = self.controller.board.cards(&project_id).unwrap_or_default();
+                // Read-only, consistent projection (audit 1.12): one
+                // snapshot from a single transaction feeds every decision
+                // input. A failed read is reported as unavailable with a
+                // stable message — never as an empty board and never with
+                // internal storage errors.
+                let snapshot =
+                    match self
+                        .controller
+                        .board
+                        .dispatch_snapshot(&project_id, None, false)
+                    {
+                        Ok(snapshot) => snapshot,
+                        Err(err) => {
+                            eprintln!("board read failed: {err}");
+                            return (500, json!({"error": "Board is unavailable."}).to_string());
+                        }
+                    };
                 let decisions: Vec<Value> = self
                     .controller
                     .dispatcher
-                    .plan(&project_id)
-                    .unwrap_or_default()
+                    .plan_read_only(&snapshot)
                     .into_iter()
                     .map(|d| match d {
                         Decision::Reserved { card_id, .. } => {
@@ -159,7 +174,8 @@ impl Api {
                         }
                     })
                     .collect();
-                let cards: Vec<_> = cards
+                let cards: Vec<_> = snapshot
+                    .cards
                     .iter()
                     .map(|card| self.card_with_forge_wait(card))
                     .collect();

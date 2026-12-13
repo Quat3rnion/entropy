@@ -334,6 +334,7 @@ impl Board {
         rows(&db, parent)
     }
 
+    #[cfg(test)]
     pub(crate) fn pending_children(&self, parent: &str) -> Result<Vec<String>, BoardError> {
         Self::pending_children_in(&*self.lock()?, parent)
     }

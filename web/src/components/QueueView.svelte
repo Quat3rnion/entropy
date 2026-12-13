@@ -3,7 +3,8 @@
   import NoProject from './NoProject.svelte';
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
-  import {ui, selectCard, dispatchTick} from '../lib/store.svelte.js';
+  import {ui, selectCard, dispatchTick, refreshBoard} from '../lib/store.svelte.js';
+  const unavailable = $derived(ui.boardErrors.some(error => error.startsWith('board:')));
   import {queueRows, filterCards, redactText, shortId, STATUSES, STATUS_HELP} from '../lib/format.js';
   import {queueDecision} from '../lib/boardText.js';
   const rows = $derived(queueRows(ui.board));
@@ -20,17 +21,20 @@
 
 {#if !ui.project}<NoProject text="The dispatch plan belongs to a project." />
 {:else}
-  {#if ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
+  {#if ui.boardErrors.length}<p class="note bad" role="alert">
+    {#if unavailable}<b>Dispatch plan unavailable.</b> {ui.board ? 'Showing the last successful read.' : ''}{/if}
+    {ui.boardErrors.join(' | ')} <button class="btn small" onclick={refreshBoard}>Retry board</button>
+  </p>{/if}
   {#if tick}
     <p class="note ok" role="status"><b>Last dispatch tick</b> {tick.at.slice(11, 19)}Z from this tab: started {tick.reserved.length} {tick.reserved.length === 1 ? 'card' : 'cards'}{#if tick.reserved.length}: {tick.reserved.map(id => title(typeof id === 'string' ? id : id?.card_id ?? '')).join(', ')}{/if}.</p>
   {/if}
   <section class="panel" aria-labelledby="queue-h">
     <header><span class="cluster"><h2 id="queue-h">Dispatch plan {#if ui.board}<span class="count">{visible.length}</span>{/if}</h2><InfoNote topic="the dispatch plan" data-queue-note>The rows show the controller's current plan. A row marked <b>next</b> is a candidate to start on the next tick. A <b>waiting</b> row can start later, for example when its dependencies finish or capacity is free. A <b>not eligible</b> row has a status that prevents dispatch, for example draft, running or done. The controller checks eligibility again before each run.</InfoNote></span>
       <div class="cluster"><label class="check"><input type="checkbox" bind:checked={grouped}> Group by status</label>
-        <button class="btn primary" disabled={ui.busy || !rows.length} onclick={dispatchTick}>Run dispatch tick</button></div></header>
+        <button class="btn primary" disabled={ui.busy || unavailable || !rows.length} onclick={dispatchTick}>Run dispatch tick</button></div></header>
     <FilterBar shown={visible.length} />
     <div class="body flush">
-      {#if !ui.board}<p class="hint" style="padding: var(--s-4)">Loading queue...</p>
+      {#if !ui.board}{#if !unavailable}<p class="hint" style="padding: var(--s-4)">Loading queue...</p>{/if}
       {:else if !rows.length}<div class="empty"><h2>Queue is empty</h2><p>The dispatcher has no decisions. Cards must be ready before they join the plan.</p></div>
       {:else if !visible.length}<div class="empty"><h2>No queue rows match the filters</h2></div>
       {:else}

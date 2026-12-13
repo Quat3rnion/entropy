@@ -5,6 +5,7 @@ use crate::types::scratch_root;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, Weak};
@@ -400,6 +401,19 @@ pub struct Board {
     project_locations: Mutex<()>,
     child_sessions: OnceLock<Weak<crate::sessions::SessionRegistry>>,
     pub(crate) formatter_notices: crate::formatters::MissingNotices,
+}
+
+/// Every dispatch decision input for one project, captured in one
+/// transaction (audit 1.12 follow-up, t_250a2649). A read-only board
+/// projection is evaluated from this snapshot alone, so no decision can
+/// mix two board states and the read writes nothing.
+pub(crate) struct DispatchSnapshot {
+    pub(crate) cards: Vec<Card>,
+    pub(crate) active_slots: usize,
+    pub(crate) awaiting_autonomous: HashSet<String>,
+    pub(crate) best_of_active: HashSet<String>,
+    pub(crate) running_attempts: HashSet<String>,
+    pub(crate) pending_children: HashMap<String, Vec<String>>,
 }
 
 type ProjectConfiguration = (
@@ -2093,7 +2107,10 @@ impl Board {
 
     /// All cards in a project, newest first.
     pub fn cards(&self, project_id: &str) -> Result<Vec<Card>, BoardError> {
-        let conn = self.lock()?;
+        Self::cards_in(&*self.lock()?, project_id)
+    }
+
+    fn cards_in(conn: &Connection, project_id: &str) -> Result<Vec<Card>, BoardError> {
         let mut stmt = conn
             .prepare(
                 "SELECT payload FROM cards WHERE project_id = ?1
@@ -2108,6 +2125,84 @@ impl Board {
             .map_err(|e| BoardError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| BoardError::Io(e.to_string()))
+    }
+
+    /// Read cards and every per-card decision input in one transaction.
+    pub(crate) fn dispatch_snapshot(
+        &self,
+        project_id: &str,
+        target: Option<&str>,
+        manual: bool,
+    ) -> Result<DispatchSnapshot, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(board_io)?;
+        let cards = Self::cards_in(&tx, project_id)?;
+        let finished: HashSet<_> = cards
+            .iter()
+            .filter(|c| matches!(c.status, CardStatus::Done | CardStatus::Archived))
+            .map(|c| c.id.as_str())
+            .collect();
+        let mut candidates = Vec::new();
+        let active_slots = best_of::active_slots(&tx, project_id)?;
+        let mut awaiting_autonomous = HashSet::new();
+        let mut best_of_active = HashSet::new();
+        let mut pending_children = HashMap::new();
+        for card in &cards {
+            if target.is_some_and(|id| id != card.id)
+                || card.recipe.is_some()
+                || !matches!(card.status, CardStatus::Todo | CardStatus::Ready)
+            {
+                continue;
+            }
+            let children = Self::pending_children_in(&tx, &card.id)?;
+            if !children.is_empty() {
+                pending_children.insert(card.id.clone(), children);
+                continue;
+            }
+            if card.status != CardStatus::Ready
+                || card
+                    .dependencies
+                    .iter()
+                    .any(|id| !finished.contains(id.as_str()))
+            {
+                continue;
+            }
+            if !manual && Self::awaits_autonomous_dispatch_in(&tx, project_id, &card.id)? {
+                awaiting_autonomous.insert(card.id.clone());
+            } else if best_of::active(&tx, &card.id)? {
+                best_of_active.insert(card.id.clone());
+            } else {
+                candidates.push(&card.id);
+            }
+        }
+        // Validate completion evidence only for eligible candidates. A bad
+        // timestamp must not turn an unknown outcome into permission to run.
+        let mut running_attempts = HashSet::new();
+        if !candidates.is_empty() {
+            let mut stmt = tx
+                .prepare("SELECT card_id, payload FROM attempts WHERE card_id IN (SELECT value FROM json_each(?1))")
+                .map_err(board_io)?;
+            let mut rows = stmt
+                .query([serde_json::json!(candidates).to_string()])
+                .map_err(board_io)?;
+            while let Some(row) = rows.next().map_err(board_io)? {
+                let payload: String = row.get(1).map_err(board_io)?;
+                let attempt: Attempt = serde_json::from_str(&payload)
+                    .map_err(|_| BoardError::Io("invalid attempt record".into()))?;
+                if attempt.finished_at.is_none() {
+                    running_attempts.insert(row.get(0).map_err(board_io)?);
+                }
+            }
+        }
+        tx.commit().map_err(board_io)?;
+        Ok(DispatchSnapshot {
+            cards,
+            active_slots,
+            awaiting_autonomous,
+            best_of_active,
+            running_attempts,
+            pending_children,
+        })
     }
 
     fn reaches(conn: &Connection, from: &str, target: &str, seen: &mut Vec<String>) -> bool {
