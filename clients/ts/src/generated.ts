@@ -19359,6 +19359,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/providers/oauth/attempts/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST providers/oauth/attempts/{id}/cancel
+         * @description Requires an authenticated operator. Credentials are never part of the response.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProviderSignIn"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/providers/oauth/attempts/{id}/paste": {
         parameters: {
             query?: never;
@@ -25752,8 +25802,9 @@ export interface components {
             models?: string[];
             paste_code?: boolean;
             provider_id?: string;
+            slow_down?: boolean;
             /** @enum {string} */
-            status: "pending" | "complete" | "expired" | "denied" | "failed";
+            status: "pending" | "complete" | "expired" | "denied" | "failed" | "cancelled";
             user_code?: string;
             /** Format: uri */
             verification_url?: string;

@@ -3371,13 +3371,17 @@
           "provider_id": {
             "type": "string"
           },
+          "slow_down": {
+            "type": "boolean"
+          },
           "status": {
             "enum": [
               "pending",
               "complete",
               "expired",
               "denied",
-              "failed"
+              "failed",
+              "cancelled"
             ],
             "type": "string"
           },
@@ -22466,6 +22470,55 @@
           }
         ],
         "summary": "GET providers/oauth/attempts/{id}",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
+    "/api/providers/oauth/attempts/{id}/cancel": {
+      "post": {
+        "description": "Requires an authenticated operator. Credentials are never part of the response.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderSignIn"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "POST providers/oauth/attempts/{id}/cancel",
         "tags": [
           "providers"
         ]

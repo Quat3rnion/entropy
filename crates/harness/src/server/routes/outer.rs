@@ -1425,6 +1425,9 @@ group! {
     GetProvidersOauthAttemptsId {
         ("GET", "/api/providers/oauth/attempts/{id}", Operator, NoBody, "200", "ProviderSignIn"),
     }
+    PostProvidersOauthAttemptsIdCancel {
+        ("POST", "/api/providers/oauth/attempts/{id}/cancel", Operator, NoBody, "200", "ProviderSignIn"),
+    }
     PostProvidersOauthAttemptsIdPaste {
         ("POST", "/api/providers/oauth/attempts/{id}/paste", Operator, Json("ProviderSignInPaste"), "200", "ProviderSignIn"),
     }

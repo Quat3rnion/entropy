@@ -45,6 +45,10 @@ pub struct SignInKind {
     pub unofficial: bool,
     pub registered_app: bool,
     pub paste_code: bool,
+    /// False when a completed sign-in can never add a provider: no supported
+    /// models endpoint and no exact models.dev fallback. The panel must not
+    /// offer such a sign-in as working (t_1ccc9771).
+    pub models_available: bool,
 }
 
 pub(crate) fn sign_in_kind(preset: &str) -> Option<SignInKind> {
@@ -53,6 +57,7 @@ pub(crate) fn sign_in_kind(preset: &str) -> Option<SignInKind> {
         unofficial: spec.unofficial(),
         registered_app: spec.registration(),
         paste_code: matches!(spec.flow, Flow::Browser { paste: Some(_), .. }),
+        models_available: spec.catalogue_available(),
     })
 }
 
@@ -113,6 +118,7 @@ pub(crate) enum Error {
     NoModels,
     Expired,
     Denied,
+    Cancelled,
     Missing,
     State,
 }
@@ -130,6 +136,7 @@ impl std::fmt::Display for Error {
             }
             Self::Expired => "Sign-in expired. Sign in again.",
             Self::Denied => "The provider did not approve sign-in.",
+            Self::Cancelled => "Sign-in was cancelled.",
             Self::Missing => "No active sign-in was found.",
             Self::State => "The redirect does not match this sign-in.",
         })
@@ -549,6 +556,9 @@ enum Progress {
         user_code: String,
         url: Url,
         interval: Duration,
+        /// The vendor answered slow_down at least once; the panel says so
+        /// instead of letting a growing interval look like normal pacing.
+        slowed: bool,
     },
     Browser(Box<Browser>),
     Exchanging,
@@ -602,10 +612,17 @@ impl Attempt {
                 user_code,
                 url,
                 interval,
-            } => json!({
-                "status":"pending", "method":"device", "user_code":user_code, "verification_url":url.as_str(),
-                "interval":interval.as_secs(),
-            }),
+                slowed,
+            } => {
+                let mut device = json!({
+                    "status":"pending", "method":"device", "user_code":user_code, "verification_url":url.as_str(),
+                    "interval":interval.as_secs(),
+                });
+                if *slowed {
+                    device["slow_down"] = json!(true);
+                }
+                device
+            }
             Progress::Browser(browser) => json!({
                 "status":"pending", "method":"pkce", "authorize_url":browser.start_url.as_str(),
                 "paste_code":browser.paste_code,
@@ -622,7 +639,12 @@ impl Attempt {
                 complete
             }
             Progress::Failed(err) => json!({
-                "status": match err { Error::Expired => "expired", Error::Denied => "denied", _ => "failed" },
+                "status": match err {
+                    Error::Expired => "expired",
+                    Error::Denied => "denied",
+                    Error::Cancelled => "cancelled",
+                    _ => "failed",
+                },
                 "message": err.to_string(),
             }),
         };
@@ -760,6 +782,7 @@ impl Attempts {
                         user_code: device.user_code.clone(),
                         url: device.verification.clone(),
                         interval: device.interval,
+                        slowed: false,
                     };
                 }
                 let attempts = self.clone();
@@ -769,6 +792,7 @@ impl Attempts {
                     .name("provider-device-sign-in".into())
                     .spawn(move || {
                         let mut interval = device.interval;
+                        let mut slowed = false;
                         let result = loop {
                             let sleep = device
                                 .deadline
@@ -790,7 +814,10 @@ impl Attempts {
                             }
                             match store.oauth_transport.poll(spec, &registration, &device) {
                                 Ok(Poll::Pending) => {}
-                                Ok(Poll::SlowDown) => interval += Duration::from_secs(5),
+                                Ok(Poll::SlowDown) => {
+                                    interval += Duration::from_secs(5);
+                                    slowed = true;
+                                }
                                 Err(Error::Network) => interval *= 2,
                                 Ok(Poll::Tokens(tokens)) => {
                                     let result = attempts.commit(
@@ -807,7 +834,7 @@ impl Attempts {
                                 }
                                 Err(err) => break Err(err),
                             }
-                            attempts.set_poll_interval(&attempt_id, interval);
+                            attempts.set_poll_interval(&attempt_id, interval, slowed);
                         };
                         let _ = attempts.finish(&attempt_id, result);
                     })
@@ -821,14 +848,18 @@ impl Attempts {
         }
     }
 
-    fn set_poll_interval(&self, id: &str, new: Duration) {
+    fn set_poll_interval(&self, id: &str, new: Duration, vendor_slowed: bool) {
         if let Ok(mut rows) = self.0.lock() {
             if let Some(Attempt {
-                progress: Progress::Device { interval, .. },
+                progress:
+                    Progress::Device {
+                        interval, slowed, ..
+                    },
                 ..
             }) = rows.get_mut(id)
             {
                 *interval = new;
+                *slowed = vendor_slowed;
             }
         }
     }
@@ -841,6 +872,45 @@ impl Attempts {
             .ok_or(Error::Missing)?;
         row.expire();
         Ok(row.view(id))
+    }
+
+    /// Stop a pending sign-in. A finished attempt keeps its outcome, so a late
+    /// cancel never rewrites a completion. The vendor thread checks the progress
+    /// before each poll and `commit` re-checks it before onboarding, discovery
+    /// and saving, so a cancelled attempt stops polling and cannot add a
+    /// provider afterwards. An attempt past its deadline is expired, not
+    /// cancelled: the deadline is the controller's own fact.
+    pub(crate) fn cancel(&self, id: &str, principal: &str) -> Result<Value, Error> {
+        let mut rows = self.0.lock().map_err(|_| Error::Storage)?;
+        let row = rows
+            .get_mut(id)
+            .filter(|row| row.principal == principal)
+            .ok_or(Error::Missing)?;
+        row.expire();
+        if !matches!(
+            row.progress,
+            Progress::Failed(_) | Progress::Complete { .. }
+        ) {
+            row.finish(Err(Error::Cancelled));
+        }
+        Ok(row.view(id))
+    }
+
+    /// True while the attempt is not finished. Vendor follow-up work (onboarding,
+    /// discovery, their polls) checks this before it sends another request.
+    fn active(&self, id: &str) -> bool {
+        matches!(self.terminal_view(id), Ok(None))
+    }
+
+    /// The view of an already finished attempt, when there is one.
+    fn terminal_view(&self, id: &str) -> Result<Option<Value>, Error> {
+        let mut rows = self.0.lock().map_err(|_| Error::Storage)?;
+        let row = rows.get_mut(id).ok_or(Error::Missing)?;
+        row.expire();
+        Ok(match &row.progress {
+            Progress::Failed(_) | Progress::Complete { .. } => Some(row.view(id)),
+            _ => None,
+        })
     }
 
     fn finish(&self, id: &str, result: Result<ProviderConfig, Error>) -> Result<Value, Error> {
@@ -868,14 +938,22 @@ impl Attempts {
         if !caller.allowed() {
             return self.finish(id, Err(Error::Denied));
         }
+        // Cancellation (or any earlier finish) stops all follow-on vendor work.
+        if let Some(view) = self.terminal_view(id)? {
+            return Ok(view);
+        }
         if spec.vendor == Vendor::Gemini {
-            match store
-                .oauth_transport
-                .code_assist_project(&tokens.access, target.project.as_deref())
-            {
+            match store.oauth_transport.code_assist_project(
+                &tokens.access,
+                target.project.as_deref(),
+                &|| self.active(id),
+            ) {
                 Ok(project) => target.project = Some(project),
                 Err(err) => return self.finish(id, Err(err)),
             }
+        }
+        if let Some(view) = self.terminal_view(id)? {
+            return Ok(view);
         }
         // Fetch models only for a new connection, outside the global attempt
         // lock. A reconnect never changes the configured model or catalogue.

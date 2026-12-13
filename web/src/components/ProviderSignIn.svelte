@@ -22,6 +22,10 @@
   const denied = $derived(!ui.auth?.principal || !!need('POST', `${route}/start`, {signedIn: true}));
   const needsApp = $derived(preset?.sign_in?.registered_app && !settings?.apps?.[choice]);
   const claudeOff = $derived(choice === 'claude' && !settings?.allow_claude);
+  // 5.04: a preset whose sign-in can never supply a model catalogue must not be offered as
+  // working (t_1ccc9771). Reconnecting an existing provider skips discovery, so the retry
+  // flow stays available for a preset the controller marks unavailable.
+  const unavailable = $derived(!!preset?.sign_in && preset.sign_in.models_available === false && !retry);
   const qr = $derived.by(() => {
     if (!safeLink(attempt?.verification_url)) return '';
     try {
@@ -77,6 +81,8 @@
     error = ''; notice = ''; attempt = null; pasted = '';
   }
   async function progress(next) {
+    // The poll and Cancel can both return the same completed attempt.
+    if (attempt?.status === 'complete' && attempt.id === next.id) return;
     attempt = next;
     if (next.status === 'complete') {
       const count = Array.isArray(next.models) ? next.models.length : null;
@@ -105,6 +111,18 @@
   const paste = () => act(async () => {
     const value = pasted.trim(); pasted = '';
     await progress(await post(`${route}/attempts/${enc(attempt.id)}/paste`, {redirect: value}, 90000));
+  });
+  // 5.04: cancellation is explicit. The controller stops the attempt; the panel stops polling.
+  // The controller may have finished the sign-in while this cancel was in flight: honour the
+  // real outcome. Completion refreshes once and offers no duplicate retry; other terminal
+  // outcomes render the controller's reason instead of a cancellation that lost the race.
+  const cancel = () => act(async () => {
+    const outcome = await post(`${route}/attempts/${enc(attempt.id)}/cancel`, {}, 9000);
+    if (outcome.status === 'complete') await progress(outcome);
+    else if (outcome.status === 'cancelled') {
+      attempt = null;
+      notice = 'Sign-in cancelled.';
+    } else attempt = outcome;
   });
   const configure = () => act(async () => {
     try {
@@ -164,6 +182,9 @@
           {#if preset.sign_in?.unofficial}
             <p class="note warn">This unofficial sign-in uses the vendor's CLI or editor client ID. It can stop working or conflict with the vendor's terms.</p>
           {/if}
+          {#if unavailable}
+            <p class="note warn" data-signin-unavailable>Sign-in is unavailable: the controller has no way to list this provider's models. A completed sign-in would not add a provider.</p>
+          {/if}
           {#if choice === 'claude'}
             <div class="note warn stack tight">
               <p>Anthropic states: <q>Anthropic does not permit third-party developers to offer Claude.ai login into their own applications, or to route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users.</q>
@@ -204,7 +225,7 @@
             {#if choice === 'google_vertex'}<label class="field"><span>Google Cloud project ID</span><input bind:value={project} autocomplete="off"></label>{/if}
             {#if choice === 'gemini-cli' || choice === 'gemini_cli'}<label class="field"><span>Google Cloud project ID (if required by your account)</span><input bind:value={project} autocomplete="off"></label>{/if}
           {:else}<p>Connect {retry.name} again.</p>{/if}
-          <button class="btn primary" disabled={busy || denied || needsApp || claudeOff || attempt?.status === 'pending'} onclick={start}>
+          <button class="btn primary" disabled={busy || denied || needsApp || claudeOff || unavailable || attempt?.status === 'pending'} onclick={start}>
             {retry ? 'Start sign-in again' : 'Start sign-in'}</button>
         {/if}
         {#if attempt?.status === 'pending' && attempt.method === 'device'}
@@ -216,8 +237,12 @@
                 <a class="btn small" href={attempt.verification_url} target="_blank" rel="noreferrer">Open verification page</a>
                 <button class="btn small" onclick={() => copy(attempt.verification_url, 'verification link')}>Copy verification link</button>
               {/if}
+              <button class="btn small" disabled={busy || denied} onclick={cancel}>Cancel sign-in</button>
             </div>
             {#if qr}<img src={qr} alt="QR code for the provider verification page" class="qr">{/if}
+            {#if attempt.slow_down}
+              <p class="note warn" data-slow-down>The provider asked the controller to slow down. It checks less often now.</p>
+            {/if}
             <p role="status">Waiting for the provider. The controller checks every {attempt.interval} seconds.</p>
           </div>
         {:else if attempt?.status === 'pending' && attempt.method === 'pkce'}
@@ -225,12 +250,19 @@
             {#if safeLink(attempt.authorize_url)}<a class="btn small" href={attempt.authorize_url} target="_blank" rel="noreferrer">Open provider sign-in</a>{/if}
             <p>{attempt.paste_code ? 'Copy the code from the provider page.' : 'If the callback cannot reach the controller, copy the full redirect address from the browser.'}</p>
             <label class="field"><span>{attempt.paste_code ? 'Authorization code' : 'Redirect address'}</span>
-              <input type="password" bind:value={pasted} autocomplete="off" spellcheck="false">
+              <input type="password" bind:value={pasted} autocomplete="off" spellcheck="false"
+                onkeydown={e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (!busy && pasted.trim()) paste(); } }}>
             </label>
-            <button class="btn small" disabled={busy || !pasted.trim()} onclick={paste}>Finish sign-in</button>
+            <div class="cluster">
+              <button class="btn small" disabled={busy || !pasted.trim()} onclick={paste}>Finish sign-in</button>
+              <button class="btn small" disabled={busy || denied} onclick={cancel}>Cancel sign-in</button>
+            </div>
           </div>
         {:else if attempt?.message}
-          <p role="alert" class="note bad">{attempt.message}</p>
+          <div class="note bad stack tight" role="alert" data-signin-status={attempt.status}>
+            <p>{attempt.message}</p>
+            <p class="hint">You can start sign-in again from this form.</p>
+          </div>
         {/if}
       </div>
     {/if}

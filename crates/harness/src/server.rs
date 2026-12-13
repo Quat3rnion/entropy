@@ -644,6 +644,14 @@ impl Api {
                 };
                 oauth_result(oauth.status(id, &caller.principal))
             }
+            PostProvidersOauthAttemptsIdCancel => {
+                let id = &parts[4];
+                let caller = match caller() {
+                    Ok(c) => c,
+                    Err(refusal) => return refusal,
+                };
+                oauth_result(oauth.cancel(id, &caller.principal))
+            }
             PostProvidersOauthAttemptsIdPaste => {
                 let id = &parts[4];
                 let caller = match caller() {

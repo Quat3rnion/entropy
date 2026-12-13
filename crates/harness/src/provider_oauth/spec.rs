@@ -128,6 +128,14 @@ impl Spec {
         matches!(self.vendor, Vendor::Hf | Vendor::Entra | Vendor::Vertex)
     }
 
+    /// Whether a completed new sign-in can supply a model catalogue: a supported
+    /// models probe endpoint or an exact models.dev fallback. Gemini CLI and
+    /// Antigravity have neither, so their sign-in can never add a provider.
+    pub fn catalogue_available(self) -> bool {
+        self.models_dev_key().is_some()
+            || !matches!(self.vendor, Vendor::Gemini | Vendor::Antigravity)
+    }
+
     pub(super) fn models_dev_key(self) -> Option<&'static str> {
         // Match the exact service, not another endpoint with the same brand.
         // Azure uses resource-specific deployment IDs, not catalogue model IDs.

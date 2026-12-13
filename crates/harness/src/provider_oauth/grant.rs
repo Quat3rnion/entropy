@@ -341,6 +341,7 @@ impl Transport {
         &self,
         access: &str,
         project: Option<&str>,
+        active: &dyn Fn() -> bool,
     ) -> Result<String, Error> {
         const ROOT: &str = "https://cloudcode-pa.googleapis.com/v1internal";
         let metadata = json!({"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"});
@@ -383,6 +384,11 @@ impl Transport {
             if tier == "free-tier" {
                 body = json!({"tierId":tier, "metadata":metadata});
             }
+            // A cancel during onboarding stops every follow-up request: the
+            // probe before the POST and the checks around each poll below.
+            if !active() {
+                return Err(Error::Cancelled);
+            }
             let (status, mut result) = response(
                 self.request(reqwest::Method::POST, &format!("{ROOT}:onboardUser"))?
                     .bearer_auth(access)
@@ -402,7 +408,13 @@ impl Transport {
                 {
                     return Err(Error::Protocol);
                 }
+                if !active() {
+                    return Err(Error::Cancelled);
+                }
                 std::thread::sleep(Duration::from_secs(5));
+                if !active() {
+                    return Err(Error::Cancelled);
+                }
                 let (status, next) = response(
                     self.request(reqwest::Method::GET, &format!("{ROOT}/{name}"))?
                         .bearer_auth(access),

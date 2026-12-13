@@ -575,7 +575,13 @@ fn device_poll_honors_pending_slow_down_expiry_and_denial() {
             break;
         }
         assert_eq!(value["status"], "pending", "{value}");
-        slowed |= value["interval"] == 6;
+        if value["interval"] == 6 {
+            assert_eq!(
+                value["slow_down"], true,
+                "the vendor slow-down is not reported to the panel: {value}"
+            );
+            slowed = true;
+        }
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1183,4 +1189,384 @@ fn model_echoes_cannot_put_oauth_credentials_in_chat_or_the_transcript() {
             .windows(ACCESS.len())
             .any(|chunk| chunk == ACCESS.as_bytes()));
     }
+}
+
+#[test]
+fn presets_report_model_catalogue_availability() {
+    let (api, operator) = fixture();
+    let flows = ok(
+        &api,
+        &operator,
+        "GET",
+        "/api/providers/presets/oauth",
+        Value::Null,
+    );
+    let list = flows.as_array().unwrap();
+    let kind = |preset: &str| {
+        list.iter()
+            .find(|p| p["id"] == preset)
+            .unwrap_or_else(|| panic!("preset {preset} is missing from the sign-in catalog"))
+            ["sign_in"]
+            .clone()
+    };
+    // Gemini CLI/Code Assist has neither an authenticated models probe nor an exact
+    // models.dev fallback: a new sign-in can never add a provider (t_1ccc9771).
+    for preset in ["gemini-cli", "gemini_cli"] {
+        assert_eq!(kind(preset)["models_available"], false, "{preset}");
+    }
+    for preset in [
+        "openrouter",
+        "claude",
+        "codex",
+        "github_copilot",
+        "hugging_face",
+        "entra",
+        "google_vertex",
+        "qwen_code",
+        "kimi_code",
+    ] {
+        assert_eq!(kind(preset)["models_available"], true, "{preset}");
+    }
+}
+
+#[test]
+fn cancel_stops_a_pending_sign_in_and_keeps_finished_ones() {
+    let polls = Arc::new(Mutex::new(0u32));
+    let counted = polls.clone();
+    let origin = mock(move |path, _, _| match path {
+        "/oauth/device" => (
+            200,
+            json!({"device_code":DEVICE,"user_code":"ABCD-EFGH",
+            "verification_uri":"https://huggingface.co/oauth/authorize","interval":1,"expires_in":60}),
+        ),
+        "/oauth/token" => {
+            *counted.lock().unwrap() += 1;
+            (400, json!({"error":"authorization_pending"}))
+        }
+        "/api/v1/auth/keys" => (200, json!({"key":ACCESS})),
+        "/api/v1/models/user" => (200, json!({"data":[{"id":"vendor/mock"}]})),
+        _ => panic!("unexpected fixture request {path}"),
+    });
+    let (api, operator) = fixture();
+    let api = api.with_provider_oauth_mock(&origin);
+    api.controller
+        .auth
+        .set_password("viewer", Role::Viewer, "m97-cancel-viewer")
+        .unwrap();
+    let viewer = api
+        .controller
+        .auth
+        .authenticate("viewer", "m97-cancel-viewer")
+        .unwrap()
+        .unwrap();
+    api.controller
+        .auth
+        .set_password("other", Role::Operator, "m97-cancel-other")
+        .unwrap();
+    let other = api
+        .controller
+        .auth
+        .authenticate("other", "m97-cancel-other")
+        .unwrap()
+        .unwrap();
+    let status_path = |attempt: &Value| format!("{BASE}/attempts/{}", id(attempt));
+    let cancel_path = |attempt: &Value| format!("{}/cancel", status_path(attempt));
+    // Only the operator role may cancel, and only the starting operator may cancel their attempt.
+    assert_eq!(
+        call(
+            &api,
+            &viewer.token,
+            "POST",
+            &format!("{BASE}/attempts/x/cancel"),
+            Value::Null
+        )
+        .0,
+        403
+    );
+    ok(
+        &api,
+        &operator,
+        "PUT",
+        &format!("{BASE}/apps/hugging_face"),
+        json!({"client_id":"fixture-hf-client","client_secret":CLIENT_SECRET}),
+    );
+    let attempt = start(&api, &operator, "hugging_face");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while *polls.lock().unwrap() == 0 {
+        assert!(Instant::now() < deadline, "the device thread never polled");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        call(
+            &api,
+            &other.token,
+            "POST",
+            &cancel_path(&attempt),
+            Value::Null
+        )
+        .0,
+        404
+    );
+    let cancelled = ok(&api, &operator, "POST", &cancel_path(&attempt), Value::Null);
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(
+        ok(&api, &operator, "GET", &status_path(&attempt), Value::Null)["status"],
+        "cancelled"
+    );
+    let after = *polls.lock().unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        *polls.lock().unwrap(),
+        after,
+        "the device thread kept polling after cancellation"
+    );
+    assert_eq!(
+        ok(&api, &operator, "GET", "/api/providers", Value::Null),
+        json!([])
+    );
+    assert_eq!(
+        call(
+            &api,
+            &operator,
+            "POST",
+            &format!("{}/paste", status_path(&attempt)),
+            json!({"redirect":"x"})
+        )
+        .0,
+        404
+    );
+    // A finished sign-in is not rewritten by a late cancel.
+    let done = start(&api, &operator, "openrouter");
+    let authorize = Url::parse(done["authorize_url"].as_str().unwrap()).unwrap();
+    // The Router vendor carries the state inside its tagged callback address.
+    let redirect = authorize
+        .query_pairs()
+        .find(|(key, _)| key == "callback_url")
+        .unwrap()
+        .1;
+    let mut redirect = Url::parse(&redirect).unwrap();
+    redirect.query_pairs_mut().append_pair("code", "done");
+    let complete = ok(
+        &api,
+        &operator,
+        "POST",
+        &format!("{}/paste", status_path(&done)),
+        json!({"redirect":redirect.as_str()}),
+    );
+    assert_eq!(complete["status"], "complete");
+    assert_eq!(
+        ok(&api, &operator, "POST", &cancel_path(&done), Value::Null)["status"],
+        "complete"
+    );
+    assert_eq!(
+        ok(&api, &operator, "GET", "/api/providers", Value::Null)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn cancel_after_the_deadline_reports_expiry_not_cancellation() {
+    // The device thread is inside a slow poll when the deadline passes: an
+    // expired attempt must not be rewritten as cancelled by a late cancel.
+    let origin = mock(move |path, _, _| match path {
+        "/oauth/device" => (
+            200,
+            json!({"device_code":DEVICE,"user_code":"ABCD-EFGH",
+            "verification_uri":"https://huggingface.co/oauth/authorize","interval":1,"expires_in":3}),
+        ),
+        "/oauth/token" => {
+            std::thread::sleep(Duration::from_millis(4000));
+            (400, json!({"error":"authorization_pending"}))
+        }
+        _ => panic!("unexpected fixture request {path}"),
+    });
+    let (api, operator) = fixture();
+    let api = api.with_provider_oauth_mock(&origin);
+    ok(
+        &api,
+        &operator,
+        "PUT",
+        &format!("{BASE}/apps/hugging_face"),
+        json!({"client_id":"fixture-hf-client","client_secret":CLIENT_SECRET}),
+    );
+    let attempt = start(&api, &operator, "hugging_face");
+    // Deadline at +3 s; the poll holds until +5 s; cancel at +4 s.
+    std::thread::sleep(Duration::from_millis(4000));
+    let cancelled = ok(
+        &api,
+        &operator,
+        "POST",
+        &format!("{BASE}/attempts/{}/cancel", id(&attempt)),
+        Value::Null,
+    );
+    assert_eq!(
+        cancelled["status"], "expired",
+        "cancel after the deadline must report expiry: {cancelled}"
+    );
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(
+        ok(
+            &api,
+            &operator,
+            "GET",
+            &format!("{BASE}/attempts/{}", id(&attempt)),
+            Value::Null
+        )["status"],
+        "expired"
+    );
+    assert_eq!(
+        ok(&api, &operator, "GET", "/api/providers", Value::Null),
+        json!([])
+    );
+}
+
+#[test]
+fn cancel_during_code_assist_onboarding_stops_follow_up_vendor_requests() {
+    let onboard = Arc::new(Mutex::new(0u32));
+    let polls = Arc::new(Mutex::new(0u32));
+    let onb = onboard.clone();
+    let pol = polls.clone();
+    let origin = mock(move |path, _, _| match path {
+        "/token" => (
+            200,
+            json!({"access_token":ACCESS,"refresh_token":REFRESH,"expires_in":3600}),
+        ),
+        "/v1internal:loadCodeAssist" => {
+            std::thread::sleep(Duration::from_millis(1200));
+            (
+                200,
+                json!({"allowedTiers":[{"isDefault":true,"id":"free-tier"}]}),
+            )
+        }
+        "/v1internal:onboardUser" => {
+            *onb.lock().unwrap() += 1;
+            (
+                200,
+                json!({"done":true,"response":{"cloudaicompanionProject":{"id":"fixture-project"}}}),
+            )
+        }
+        path if path.starts_with("/v1internal/operations/") => {
+            *pol.lock().unwrap() += 1;
+            (
+                200,
+                json!({"done":true,"response":{"cloudaicompanionProject":{"id":"fixture-project"}}}),
+            )
+        }
+        _ => panic!("unexpected fixture request {path}"),
+    });
+    let (api, operator) = fixture();
+    let api = api.with_provider_oauth_mock(&origin);
+    let attempt = start(&api, &operator, "gemini-cli");
+    assert_eq!(attempt["paste_code"], true);
+    let (status, body) = std::thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            api.handle_with_auth(
+                "POST",
+                &format!("{BASE}/attempts/{}/paste", id(&attempt)),
+                &json!({"redirect":"gemini-code"}).to_string(),
+                Some(&operator),
+            )
+        });
+        // The cancel lands while loadCodeAssist is in flight.
+        std::thread::sleep(Duration::from_millis(300));
+        let cancelled = api.handle_with_auth(
+            "POST",
+            &format!("{BASE}/attempts/{}/cancel", id(&attempt)),
+            "",
+            Some(&operator),
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&cancelled.1).unwrap()["status"],
+            "cancelled"
+        );
+        request.join().unwrap()
+    });
+    assert_eq!(status, 200);
+    let outcome: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        outcome["status"], "cancelled",
+        "the paste result must be the terminal cancelled outcome: {outcome}"
+    );
+    assert_eq!(
+        *onboard.lock().unwrap(),
+        0,
+        "onboardUser was sent after cancellation"
+    );
+    assert_eq!(
+        *polls.lock().unwrap(),
+        0,
+        "an onboarding poll ran after cancellation"
+    );
+    assert_eq!(
+        ok(&api, &operator, "GET", "/api/providers", Value::Null),
+        json!([])
+    );
+}
+
+#[test]
+fn cancel_during_the_token_poll_stops_the_discovery_probe() {
+    let probes = Arc::new(Mutex::new(0u32));
+    let counted = probes.clone();
+    let origin = mock(move |path, _, _| match path {
+        "/oauth/device" => (
+            200,
+            json!({"device_code":DEVICE,"user_code":"ABCD-EFGH",
+            "verification_uri":"https://huggingface.co/oauth/authorize","interval":1,"expires_in":30}),
+        ),
+        "/oauth/token" => {
+            std::thread::sleep(Duration::from_millis(2000));
+            (
+                200,
+                json!({"access_token":ACCESS,"refresh_token":REFRESH,"expires_in":3600}),
+            )
+        }
+        "/v1/models" => {
+            *counted.lock().unwrap() += 1;
+            (200, json!({"data":[{"id":"vendor/mock"}]}))
+        }
+        _ => panic!("unexpected fixture request {path}"),
+    });
+    let (api, operator) = fixture();
+    let api = api.with_provider_oauth_mock(&origin);
+    ok(
+        &api,
+        &operator,
+        "PUT",
+        &format!("{BASE}/apps/hugging_face"),
+        json!({"client_id":"fixture-hf-client","client_secret":CLIENT_SECRET}),
+    );
+    let attempt = start(&api, &operator, "hugging_face");
+    // Poll #1 runs from +1 s to +3 s; the cancel lands at +2 s, before tokens.
+    std::thread::sleep(Duration::from_millis(2000));
+    let cancelled = ok(
+        &api,
+        &operator,
+        "POST",
+        &format!("{BASE}/attempts/{}/cancel", id(&attempt)),
+        Value::Null,
+    );
+    assert_eq!(cancelled["status"], "cancelled");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        *probes.lock().unwrap(),
+        0,
+        "discovery probed the vendor after cancellation"
+    );
+    assert_eq!(
+        ok(&api, &operator, "GET", "/api/providers", Value::Null),
+        json!([])
+    );
+    assert_eq!(
+        ok(
+            &api,
+            &operator,
+            "GET",
+            &format!("{BASE}/attempts/{}", id(&attempt)),
+            Value::Null
+        )["status"],
+        "cancelled"
+    );
 }
