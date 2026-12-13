@@ -195,8 +195,15 @@ fn generate(controller: &Controller, session_id: &str, excerpt: &str) -> Result<
     if excerpt.trim().is_empty() {
         return Ok(());
     }
-    let request = ModelOnlyTurn::new(restricted, &provider)
-        .map_err(|_| "the naming model connection could not be prepared")?;
+    let request = ModelOnlyTurn::new(
+        restricted,
+        &provider,
+        Some(&crate::subagents::Cancellation::new(
+            &controller.sessions,
+            session_id,
+        )),
+    )
+    .map_err(|_| "the naming model connection could not be prepared")?;
     let spend = RunSpend {
         controller,
         project: &project,

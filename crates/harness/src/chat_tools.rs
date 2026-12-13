@@ -492,7 +492,9 @@ impl<'a> RequestIo<'a> {
 }
 
 /// A single bounded text-only model request with no callbacks or follow-up.
-pub(crate) struct ModelOnlyTurn(RequestIo<'static>);
+/// The optional cancellation token guards the retry backoff only: a stopped
+/// run ends the turn during the wait instead of sleeping through it.
+pub(crate) struct ModelOnlyTurn(RequestIo<'static>, Option<crate::subagents::Cancellation>);
 
 #[derive(Debug)]
 pub(crate) enum ModelOnlyRequestError {
@@ -562,6 +564,7 @@ impl ModelOnlyTurn {
     pub(crate) fn new(
         no_proxy: bool,
         provider: &ProviderConfig,
+        cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<Self, ModelOnlyRequestError> {
         // A model-only turn stays short by default; the provider's own request
         // timeout and local TLS opt-in layer on top, so a configured provider
@@ -574,9 +577,9 @@ impl ModelOnlyTurn {
         if no_proxy {
             client = client.no_proxy();
         }
-        RequestIo::build(None, client, Some(256 * 1024))
-            .map(Self)
-            .map_err(|_| ModelOnlyRequestError::Unavailable)
+        let io = RequestIo::build(None, client, Some(256 * 1024))
+            .map_err(|_| ModelOnlyRequestError::Unavailable)?;
+        Ok(Self(io, cancellation.cloned()))
     }
 
     /// Return usage but no text for a reply containing unrequested tools or
@@ -628,7 +631,10 @@ impl ModelOnlyTurn {
                     let delay = transient_delay(&error, retries, RetryPolicy::of(provider))
                         .ok_or(ModelOnlyRequestError::NotSent)?;
                     drop(permit);
-                    std::thread::sleep(delay);
+                    // The backoff yields to cancellation: a stop ends the
+                    // turn here instead of sleeping through and re-sending.
+                    wait_for_retry(delay, self.1.as_ref())
+                        .map_err(|_| ModelOnlyRequestError::RetryDenied)?;
                     permit = wait_provider_slot(gate, Some(queue), provider, || {
                         send_allowed(true).then_some(()).ok_or_else(|| {
                             AgentError::Tool("The request is no longer admitted.".into())
@@ -978,7 +984,7 @@ pub(crate) mod provider_recovery_tests {
         // outlast the fixture's 200 ms listener start.
         provider.max_retries = Some(1);
         provider.retry_base_delay_ms = Some(300);
-        let turn = ModelOnlyTurn::new(true, &provider).unwrap();
+        let turn = ModelOnlyTurn::new(true, &provider, None).unwrap();
         let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
         let permit = gate.try_acquire_owned(&provider.id).unwrap();
         std::thread::scope(|scope| {
@@ -1085,6 +1091,172 @@ pub(crate) mod provider_recovery_tests {
             );
         }
     }
+
+    /// A cancelled backoff ends the turn during the wait: the requested
+    /// Retry-After still decides the delay, but a stop releases promptly and
+    /// the request is never re-sent.
+    #[test]
+    fn provider_retry_backoff_stops_on_cancellation_without_resending() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let mut provider = recovery_policy_fixture(Some(1), Some(5));
+        provider.endpoint = Some(endpoint);
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = served.clone();
+        std::thread::spawn(move || {
+            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(30)) {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let _ = request.respond(
+                    tiny_http::Response::from_string(r#"{"error":{"message":"slow down"}}"#)
+                        .with_status_code(tiny_http::StatusCode(429))
+                        .with_header(tiny_http::Header::from_bytes("retry-after", "3").unwrap()),
+                );
+            }
+        });
+        let sessions = crate::sessions::SessionRegistry::open_in_memory().unwrap();
+        let session = sessions.create("test", "project", "Retry").unwrap();
+        let token = crate::subagents::Cancellation::new(&sessions, &session.id);
+        let io = RequestIo::build(
+            Some(&token),
+            RequestIo::provider_client_for(Some(&provider)),
+            None,
+        )
+        .unwrap();
+        let start = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                sessions.stop(&session.id, None).unwrap();
+            });
+            converse_with_provider_retry(
+                &io,
+                &provider,
+                None,
+                &[ModelMessage::User("hello".into())],
+                &[],
+                &mut |_| {},
+            )
+        });
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cancellation must interrupt the Retry-After wait, not sleep through it"
+        );
+        assert!(
+            matches!(result, Err(ChatModelError::Http(_))),
+            "a cancelled backoff must end the turn with the cancellation"
+        );
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            1,
+            "a cancelled backoff must not re-send"
+        );
+    }
+
+    /// The same guarantee for the durable model-only path: a stop during the
+    /// connector backoff ends the turn without a second connect attempt.
+    #[test]
+    fn model_only_turn_backoff_stops_on_cancellation_without_resending() {
+        // Reserve this port without listening: every connect attempt is
+        // refused, so the only retry is the NotSent backoff.
+        let (_socket, endpoint) = paused_listener();
+        let mut provider = ProviderStore::open_in_memory()
+            .unwrap()
+            .create(
+                "fixture",
+                ProviderKind::Local,
+                "model",
+                Some(&endpoint),
+                crate::provider_config::AuthSource::None,
+            )
+            .unwrap();
+        provider.max_retries = Some(1);
+        provider.retry_base_delay_ms = Some(3000);
+        let sessions = crate::sessions::SessionRegistry::open_in_memory().unwrap();
+        let session = sessions.create("test", "project", "Model only").unwrap();
+        let token = crate::subagents::Cancellation::new(&sessions, &session.id);
+        let turn = ModelOnlyTurn::new(true, &provider, Some(&token)).unwrap();
+        let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
+        let permit = gate.try_acquire_owned(&provider.id).unwrap();
+        let start = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                sessions.stop(&session.id, None).unwrap();
+            });
+            turn.run(
+                &provider,
+                None,
+                "system",
+                "data".into(),
+                &gate,
+                &crate::provider_queue::ProviderQueue::open_in_memory().unwrap(),
+                permit,
+                |_| true,
+                || Ok(()),
+                || Ok(()),
+            )
+        });
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cancellation must interrupt the connector backoff, not sleep through it"
+        );
+        assert!(
+            matches!(result, Err(ModelOnlyRequestError::RetryDenied)),
+            "a cancelled backoff must end the turn without re-sending"
+        );
+    }
+
+    /// Provider output blocks a replay even when the stream then fails: the
+    /// partial turn stands and the error is returned.
+    #[test]
+    fn provider_retry_never_resends_after_provider_output() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let mut provider = recovery_policy_fixture(Some(2), Some(5));
+        provider.endpoint = Some(endpoint);
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = served.clone();
+        std::thread::spawn(move || {
+            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(30)) {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                // One content delta, then the body ends without [DONE]: a
+                // partial stream that must never be replayed.
+                let _ = request.respond(
+                    tiny_http::Response::from_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                    )
+                    .with_header(
+                        tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+                    ),
+                );
+            }
+        });
+        let io =
+            RequestIo::build(None, RequestIo::provider_client_for(Some(&provider)), None).unwrap();
+        let result = converse_with_provider_retry(
+            &io,
+            &provider,
+            None,
+            &[ModelMessage::User("hello".into())],
+            &[],
+            &mut |_| {},
+        );
+        assert!(
+            matches!(result, Err(ChatModelError::StreamIncomplete)),
+            "a stream that ended after its first delta must fail: {result:?}"
+        );
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            1,
+            "provider output blocks any replay"
+        );
+    }
 }
 
 pub(crate) fn transport_error(err: reqwest::Error) -> ChatModelError {
@@ -1169,8 +1341,10 @@ pub fn converse(
 /// replayed even though the caller saw nothing. A provider Retry-After wins
 /// over the configured backoff; a response that forbids a retry is never
 /// re-sent. Once an event has been emitted the partial turn stands and the
-/// error is returned — a partial stream is never replayed. An unset retry
-/// policy means one attempt, the previous behaviour.
+/// error is returned — a partial stream is never replayed. The wait itself
+/// yields to cancellation: a stop ends the turn during the backoff without
+/// a re-send. An unset retry policy means one attempt, the previous
+/// behaviour.
 fn converse_with_provider_retry(
     io: &RequestIo<'_>,
     provider: &ProviderConfig,
@@ -1230,7 +1404,12 @@ fn converse_with_provider_retry(
                 if let Some(requested) = requested {
                     delay = delay.max(requested);
                 }
-                std::thread::sleep(delay);
+                // The wait yields to cancellation: a stop ends the turn here
+                // instead of sleeping through the delay and re-sending.
+                wait_for_retry(delay, io.cancellation).map_err(|error| match error {
+                    AgentError::Tool(reason) => ChatModelError::Http(reason),
+                    other => ChatModelError::Http(other.to_string()),
+                })?;
             }
             Err(error) => return Err(error),
         }
