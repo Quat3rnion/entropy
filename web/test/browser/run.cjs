@@ -70,6 +70,7 @@ names.push('knowledge-history');
 names.push('messaging-recovery');
 names.push('approval-grant');
 names.push('palette-search');
+names.push('shared-controls');
 names.push('m3-perf'); // opt-in: the M3 measurement suite reports SKIP unless M3_MEASURE=1
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 if (requested.includes('readme')) names.push('readme');

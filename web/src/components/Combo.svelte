@@ -31,26 +31,62 @@
   const none = $derived(!loading && !error && options.length === 0);
   const reason = $derived(error ? `Could not load: ${error}` : loading ? 'Loading...' : none ? empty : '');
 
+  const fieldBox = () => root?.querySelector('.combo-box')?.getBoundingClientRect();
+  // The part of the layout viewport that is visible. A soft keyboard makes the visual viewport shorter and can move it.
+  function seen() { const v = window.visualViewport; return v ? {top: v.offsetTop, bottom: v.offsetTop + v.height} : {top: 0, bottom: window.innerHeight}; }
   function place() {
-    const box = root?.querySelector('.combo-box')?.getBoundingClientRect(); if (!box) return;
-    const vw = window.innerWidth, vh = window.innerHeight, gap = 4, margin = 8;
+    const box = fieldBox(); if (!box) return;
+    const vw = window.innerWidth, vh = window.innerHeight, gap = 4, margin = 8, view = seen();
     const width = Math.min(Math.max(box.width, sheet ? 288 : 0), vw - 2 * margin);
     const left = Math.max(margin, Math.min(box.left, vw - width - margin));
     // Keep clear of the health footer: it is a sticky layer the list must not cover.
-    const floor = Math.min(vh, document.querySelector('.foot')?.getBoundingClientRect().top ?? vh);
-    const below = floor - box.bottom - gap - margin, above = box.top - gap - margin;
+    const floor = Math.min(view.bottom, document.querySelector('.foot')?.getBoundingClientRect().top ?? view.bottom);
+    const below = floor - box.bottom - gap - margin, above = box.top - view.top - gap - margin;
     const flip = below < 180 && above > below, room = Math.max(96, Math.min(280, flip ? above : below));
     pos = `left:${left}px;width:${width}px;max-height:${room}px;` + (flip ? `bottom:${vh - box.top + gap}px;` : `top:${box.bottom + gap}px;`);
   }
-  function show() { if (disabled || options.length === 0) return; place(); open = true; q = ''; remote = null; active = Math.max(0, matches.findIndex(o => chosen.includes(o.value))); }
+  let openWidth = 0, away = $state(false);
+  function show() { if (disabled || options.length === 0) return; place(); openWidth = window.innerWidth; open = true; q = ''; remote = null; active = Math.max(0, matches.findIndex(o => chosen.includes(o.value))); }
+  // The list is fixed, so it follows its field. A soft keyboard opening changes only the viewport height, and the browser then scrolls
+  // the focused field into view, in steps. The list stays open and is placed again; while the field is out of the visible area the
+  // list is hidden, not closed. The list closes when the operator scrolls (wheel or touch outside the list and the field), presses
+  // outside, leaves the field, or the width changes (rotation, window resize).
   $effect(() => {
-    if (!open) return;
+    if (!open) { away = false; return; }
     const outside = e => { if (!root?.contains(e.target) && !listEl?.contains(e.target)) hide(); };
-    const scrolled = e => { if (!listEl?.contains(e.target)) hide(); };
+    // Shortly after the viewport height changed (a keyboard opens or closes), the browser can still be bringing the field into view:
+    // a field out of view then only hides the list. Otherwise a field that is out of the page or covered (under the sticky header)
+    // closes the list.
+    let settle = 0, recheck;
+    const covered = box => {
+      const x = box.left + Math.min(24, box.width / 2), y = box.top + box.height / 2;
+      if (y < 0 || y > window.innerHeight) return true;
+      const top = document.elementFromPoint(x, y); return !top || !(root?.contains(top) || listEl?.contains(top));
+    };
+    const follow = () => {
+      const box = fieldBox(), view = seen();
+      if (!box) { hide(); return; }
+      const out = box.bottom <= view.top || box.top >= view.bottom || covered(box);
+      if (out && performance.now() > settle) { hide(); return; }
+      away = out; if (!away) place();
+    };
+    const scrolled = e => { if (!listEl?.contains(e.target)) follow(); };
+    const heightChanged = () => { settle = performance.now() + 700; clearTimeout(recheck); recheck = setTimeout(follow, 750); follow(); };
+    const resized = () => { if (window.innerWidth !== openWidth) hide(); else heightChanged(); };
+    const gesture = e => { if (!listEl?.contains(e.target) && !root?.contains(e.target)) hide(); };
+    const vv = window.visualViewport;
     window.addEventListener('pointerdown', outside, true);
     window.addEventListener('scroll', scrolled, true);
-    window.addEventListener('resize', hide);
-    return () => { window.removeEventListener('pointerdown', outside, true); window.removeEventListener('scroll', scrolled, true); window.removeEventListener('resize', hide); };
+    window.addEventListener('resize', resized);
+    window.addEventListener('wheel', gesture, {capture: true, passive: true});
+    window.addEventListener('touchmove', gesture, {capture: true, passive: true});
+    vv?.addEventListener('resize', heightChanged); vv?.addEventListener('scroll', follow);
+    return () => {
+      clearTimeout(recheck);
+      window.removeEventListener('pointerdown', outside, true); window.removeEventListener('scroll', scrolled, true); window.removeEventListener('resize', resized);
+      window.removeEventListener('wheel', gesture, {capture: true}); window.removeEventListener('touchmove', gesture, {capture: true});
+      vv?.removeEventListener('resize', heightChanged); vv?.removeEventListener('scroll', follow);
+    };
   });
   function hide() { open = false; q = ''; remote = null; clearTimeout(timer); }
   function pick(o) {
@@ -61,7 +97,7 @@
   }
   function clear() { if (multiple) values = []; else value = ''; onchange?.(multiple ? values : ''); }
   function typed() {
-    if (!open) place();
+    if (!open) { place(); openWidth = window.innerWidth; }
     open = true; active = 0; clearTimeout(timer);
     if (onquery && q.trim()) timer = setTimeout(async () => { const t = q; try { const ids = await onquery(t); if (t === q) remote = ids; } catch { remote = null; } }, 250);
     else remote = null;
@@ -104,7 +140,7 @@
     {#if clearable && chosen.length && !multiple}<button type="button" class="clear" aria-label="Clear {label}" onclick={clear}>x</button>{/if}
   </div>
   {#if open && options.length}
-    <ul class="combo-list" use:portal bind:this={listEl} style={pos} id="{uid}-l" role="listbox" aria-label={label} aria-multiselectable={multiple || undefined}>
+    <ul class="combo-list" use:portal bind:this={listEl} style={pos + (away ? 'visibility:hidden;' : '')} id="{uid}-l" role="listbox" aria-label={label} aria-multiselectable={multiple || undefined}>
       {#each matches as o, i (o.value)}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <li id="{uid}-o{i}" role="option" aria-selected={chosen.includes(o.value)} class:on={i === active} class:sel={chosen.includes(o.value)}
