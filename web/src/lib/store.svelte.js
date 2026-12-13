@@ -297,7 +297,7 @@ export function openProject(id, name = '') {
   if (changed) {
     doneWatch.reset(); ui.celebration = null;
     boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = ''; ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = null; ui.cardCtxError = ''; ui.interactions = null; ui.interactionsError = ''; ui.interactionsAbsent = false;
-    selectCard(''); ui.sessions = null; ui.session = '';
+    selectCard(''); resetSessions();
     ui.cardSpending = null;
     refreshSessions();
     ui.notice = ui.failure = '';
@@ -321,6 +321,7 @@ export function focusProjects() {
 
 export function closeProject() {
   doneWatch.reset(); ui.celebration = null;
+  resetSessions();
   ui.project = ''; ui.board = null; ui.settings = null; ui.meta = {}; ui.cardList = null; ui.cardsError = ''; selectCard(''); rememberUrl();
 }
 
@@ -526,11 +527,20 @@ export const dispatchTick = () => submit(async () => {
   return r;
 }, r => `Dispatch tick complete. Started: ${r?.reserved?.length ?? 0}.`, ui.project ? projectLabel(ui.project) : '');
 
+let sessionsToken = 0;
+function resetSessions() {
+  sessionsToken++;
+  ui.sessions = null; ui.sessionsError = ''; ui.session = '';
+}
+
 export async function refreshSessions() {
+  const token = ++sessionsToken, project = ui.project, account = ui.auth.principal?.id;
+  const current = () => token === sessionsToken && project === ui.project && account === ui.auth.principal?.id;
   try {
-    const q = ui.project ? `?project=${enc(ui.project)}` : '';
-    ui.sessions = await api('/sessions' + q); ui.sessionsError = '';
-  } catch (e) { ui.sessionsError = e.message; }
+    const q = project ? `?project=${enc(project)}` : '';
+    const rows = await api('/sessions' + q);
+    if (current()) { ui.sessions = rows; ui.sessionsError = ''; }
+  } catch (e) { if (current()) ui.sessionsError = e.message; }
 }
 
 // Controller health, measured by the browser: round-trip time of GET /api/health.
@@ -591,7 +601,14 @@ export function toggleArchive(id) {
 
 // ---- optional panel sign-in (M7.30) ----
 // The store keeps the last GET /api/auth/state. The controller decides every request; the page only gates its own display.
-const authEvent = ev => { ui.auth = authReduce(ui.auth, ev); };
+const authEvent = ev => {
+  const next = authReduce(ui.auth, ev);
+  if (next.principal?.id !== ui.auth.principal?.id || next.principal?.role !== ui.auth.principal?.role ||
+      next.required !== ui.auth.required || ['signed-in', 'signed-out', 'unauthorized'].includes(ev.type)) {
+    resetSessions();
+  }
+  ui.auth = next;
+};
 onUnauthorized(() => { if (ui.auth.principal) void clearPush(); authEvent({type: 'unauthorized'}); });
 export async function loadAuth() {
   try {
