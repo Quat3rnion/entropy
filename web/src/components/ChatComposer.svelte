@@ -4,7 +4,7 @@
   // Uploads need a recorded session (the endpoint stores files per session id; an id is never typed or invented). The controller never returns stored bytes,
   // so an attachment preview uses the bytes this page still holds. Command previews show unexpanded templates from the controller.
   // M7.32: chips are sent as attachment_ids (serializeInput removes them from the text); the controller tells the model about the files itself.
-  import {tick} from 'svelte';
+  import {tick, untrack} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import InfoNote from './InfoNote.svelte';
   import Dialog from './Dialog.svelte';
@@ -23,7 +23,7 @@
 
   let {text = $bindable(''), draft = null, sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
     onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
-    conversation, agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject} = $props();
+    conversation, agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject, jump = null} = $props();
   let injecting = $state(false);
 
   let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
@@ -93,6 +93,17 @@
     for (const chip of chips) while (plain.includes(chip.token)) plain = removeToken(plain, chip.token).text;
     if (plain !== draft.text) draft.edit(plain);
   }
+  // 2.11: put the text of an interrupted turn back into the message box. It never sends and never replaces
+  // other text: a newer draft, a draft that is still loading or a send in flight wins.
+  export function restoreText(value) {
+    if (locked || opNeed || !project) return 'locked';
+    if (sending || injecting || draftState === 'loading') return 'newer';
+    if (text === value) { area?.focus(); return 'same'; }
+    if (text.trim() || chips.length) return 'newer';
+    dismissed = true; hist = {index: null, draft: ''};
+    void put(value, value.length);
+    return 'restored';
+  }
   export function discardDraft() {
     if (draft && !need('DELETE', '/sessions/id/draft') && (draft.present || draftState === 'loading')) draft.discard();
     text = ''; chips = []; undo = null; caret = 0; hist = {index: null, draft: ''}; area?.focus();
@@ -107,7 +118,7 @@
     if (!sid) { records = null; recErr = ''; return; } const id = sid;
     try { const r = await api(`/chat/attachments?session=${enc(id)}`); if (id === sid) { records = r; recErr = ''; } } catch (e) { if (id === sid) recErr = e.message; }
   }
-  $effect(() => { sid; chips = []; undo = null; uploadErr = ''; local.forEach(v => v.url && URL.revokeObjectURL(v.url)); local.clear(); records = null; loadRecords(); });
+  $effect(() => { sid; untrack(() => { if (!holdBusy) { held = null; holdErr = ''; } }); chips = []; undo = null; uploadErr = ''; local.forEach(v => v.url && URL.revokeObjectURL(v.url)); local.clear(); records = null; loadRecords(); });
   $effect(() => () => local.forEach(v => v.url && URL.revokeObjectURL(v.url)));
 
   const sync = () => { caret = area?.selectionStart ?? text.length; };
@@ -182,14 +193,39 @@
 
   // ---- upload ----
   const toBase64 = file => new Promise((res, rej) => { const fr = new FileReader(); fr.onerror = () => rej(new Error('The file could not be read.')); fr.onload = () => res(String(fr.result).split(',')[1] ?? ''); fr.readAsDataURL(file); });
+  // 2.11: files pasted, dropped or picked before a recorded session exists stay in this tab's memory (never in browser
+  // storage) until the operator confirms starting a session for them. Cancel drops them; nothing is uploaded or sent.
+  let held = $state.raw(null), holdBusy = $state(false), holdErr = $state(''), holdEl = $state();
   function addFiles(files) {
     uploadErr = ''; const list = [...(files ?? [])];
     if (!list.length) return;
-    if (!sid) { uploadErr = 'Files are stored per recorded session. Start a recorded session first, then attach.'; return; }
     const queue = []; for (const f of list) { const p = fileProblem(f); if (p) { uploadErr = p; continue; } queue.push(f); }
+    if (!sid) {
+      if (queue.length) { held = [...(held ?? []).filter(h => !queue.some(f => f.name === h.name && f.size === h.size)), ...queue]; holdErr = ''; tick().then(() => holdEl?.focus()); }
+      return;
+    }
+    attachNow(queue);
+  }
+  function attachNow(queue) {
     const first = queue.find(f => officeKind(f.name, f.type));
     if (first) { office = {file: first, rest: queue.filter(f => f !== first)}; return; }
     queue.forEach(upload);
+  }
+  function cancelHeld() { held = null; holdErr = ''; area?.focus(); }
+  async function confirmHeld() {
+    if (!held || holdBusy || sid) return;
+    const files = held;
+    holdBusy = true; holdErr = '';
+    try {
+      const r = await onstart?.();
+      if (!r?.id) { holdErr = `No session was started, so nothing was attached: ${r?.error || 'the controller did not answer'}. The files stay here until you try again or cancel.`; return; }
+      // The new session reaches this composer as the sid prop; its effects reset the chips and the draft epoch first.
+      await tick();
+      if (held !== files) return;
+      if (sid !== r.id) { holdErr = 'Chat changed to another session before the files could be attached. Nothing was uploaded.'; return; }
+      held = null;
+      attachNow(files);
+    } finally { holdBusy = false; }
   }
   async function upload(file) {
     const key = uid + Math.random(), session = sid, visit = epoch;
@@ -258,8 +294,9 @@
 </script>
 
 <form class="composer" class:drag={dragOver} onsubmit={e => { e.preventDefault(); send(); }} aria-label="Message composer" ondragover={dragover} ondragleave={() => (dragOver = false)} ondrop={drop}>
-  <div class="composer-head">
+  <div class="composer-head" class:has-jump={!!jump}>
     <ChatInputDivider {area} {conversation} controls="message-{uid}" />
+    {#if jump}<span class="head-jump">{@render jump()}</span>{/if}
     <details class="chat-usage">
       <summary data-speed data-state={sp.state} data-source={sp.source} title={usageErr ? usageErr : `${sp.why} Scope: ${usageNote}.`}>
         <span class="think-chev" aria-hidden="true"></span>
@@ -292,6 +329,20 @@
       {/each}
       {#if undo}<li class="att-undo" role="status"><span class="xs">Removed {undo.chip.name} from the message.</span> <button type="button" class="link xs" onclick={undoRemove}>Undo</button></li>{/if}
     </ul>
+  {/if}
+  {#if held}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div class="note info slim stack tight held" role="group" aria-labelledby="held-{uid}" tabindex="-1" bind:this={holdEl} data-held-files
+      onkeydown={e => { if (e.key === 'Escape' && !holdBusy) { e.preventDefault(); e.stopPropagation(); cancelHeld(); } }}>
+      <b id="held-{uid}">Attach {held.length === 1 ? held[0].name : `${held.length} files`}?</b>
+      <p class="xs wrap-any">Files are stored per recorded session, and this chat is not recorded yet. {held.length === 1 ? 'The file waits' : 'The files wait'} in this tab only. Start a session to upload {held.length === 1 ? 'it' : 'them'}. Nothing is sent to the model until you press Send.</p>
+      {#if held.length > 1}<ul class="plain xs held-names">{#each held as f, i (i)}<li class="truncate">{f.name} <span class="faint">{humanSize(f.size)}</span></li>{/each}</ul>{/if}
+      {#if holdErr}<p class="xs bad-t" role="alert">{holdErr}</p>{/if}
+      <div class="cluster">
+        <button type="button" class="btn small primary" disabled={holdBusy || !!opNeed || !!locked} aria-busy={holdBusy} onclick={confirmHeld}>{holdBusy ? 'Starting...' : 'Start a session and attach'}</button>
+        <button type="button" class="btn small ghost" disabled={holdBusy} onclick={cancelHeld}>Cancel</button>
+      </div>
+    </div>
   {/if}
   {#if uploading.length}<p class="hint xs" role="status" data-uploading>Uploading {uploading.map(u => u.name).join(', ')}...</p>{/if}
 
@@ -374,7 +425,7 @@
     <div class="session-tools">
       {#if draft && !locked && ((text && draft.present) || draftState === 'local' || draftState === 'loading')}
         <div class="cluster">
-          <span class="hint xs" role="status">{draftState === 'loading' ? 'Loading draft…' : draftState === 'local' ? 'Draft storage unavailable. Edits stay in this tab.' : need('PUT', '/sessions/id/draft') ? 'Read-only draft.' : draftState === 'saving' ? 'Saving draft…' : 'Draft saved.'}</span>
+          <span class="hint xs" role="status" data-draft-status>{draftState === 'loading' ? 'Loading draft…' : draftState === 'local' ? 'Draft storage unavailable. Edits stay in this tab.' : need('PUT', '/sessions/id/draft') ? 'Read-only draft.' : draftState === 'saving' ? 'Saving draft…' : 'Draft saved.'}</span>
           {#if text && !need('DELETE', '/sessions/id/draft')}<ConfirmButton label="Discard draft" confirmLabel="Confirm discard" small disabled={sending || injecting} onconfirm={discardDraft} />{/if}
         </div>
       {/if}
@@ -418,6 +469,11 @@
   .session-tools details[open] { flex-basis: 100%; }
   .session-tools summary { padding-block: var(--s-1); }
   .command-hint { margin: 0 var(--s-3); }
+  /* 2.10: Jump to latest shares the divider row, so it takes no transcript space and covers nothing. */
+  .composer-head.has-jump { grid-template-columns: minmax(var(--ctl), 1fr) auto auto; }
+  .head-jump { grid-row: 1; grid-column: 2; display: inline-flex; min-width: 0; }
+  .held { margin: 0; }
+  .held-names { margin: 0; max-height: 6.5em; overflow: auto; }
   /* While a turn streams, the right group holds the meter, Steer, Queue and Stop. On a narrow composer it may shrink and wrap, so Stop stays
      inside the surface. */
   .c-bar-r { flex-shrink: 1; max-width: 100%; justify-content: flex-end; }

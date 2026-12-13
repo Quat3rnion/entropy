@@ -355,9 +355,25 @@
     follow = atBottom(listEl);
     if (eff && (history || recorded)) bookmark(scope, eff, follow ? null : listEl.scrollTop);
   }
-  async function jumpLatest() { follow = true; await scroll(); }
+  async function jumpLatest() { follow = true; unseen = false; await scroll(); }
   // Follow the stream only while the operator is at the bottom of the list.
   $effect(() => { rev; turns.length; listHeight; if (follow) scroll(); });
+  // 2.10: output that arrives while the operator reads above is counted, never scrolled to.
+  let unseen = $state(false);
+  let seenRev = 0;
+  $effect(() => { const r = rev; untrack(() => { if (r !== seenRev && !follow) unseen = true; seenRev = r; }); });
+  $effect(() => { if (follow) untrack(() => { unseen = false; }); });
+  // 2.11: an operator turn that ended without the controller's answer (the stream broke or was stopped) can put its
+  // text back in the message box. Nothing is sent: only Send leaves again, and attachments are never replayed.
+  let putBack = $state({});
+  const canPutBack = t => !t.streaming && !t.done && !t.unknown && !t.error && !t.delivered && !t.inputRole && !!t.input?.trim() && !!(t.streamError || t.stopped);
+  function putBackText(t) {
+    const r = composer?.restoreText(t.input);
+    putBack[t.id] = r === 'restored' || r === 'same'
+      ? `The message is back in the message box. It was not sent${t.attachments?.length ? '; its attachments were not put back' : ''}. Edit it, then press Send to try again.`
+      : r === 'newer' ? 'The message box has newer text, so it was kept. Send or clear that text first, then put this message back.'
+      : 'The message box is not available now.';
+  }
 
   // Frames of a stream left running by a previous instance of this view keep landing (a reopened view renders
   // them); writes for keys no reader tracks any more are dropped.
@@ -529,16 +545,18 @@
   function openChild(id) { if (id) { selectSession(id); loadSessions(); } }
   const thinkShown = (t, i, p) => thinkOpen[t.id + ':' + i] ?? (p.endedAt === null && p.startedAt !== null);
   const lastIsText = t => t.parts?.at(-1)?.kind === 'text';
+  // Resolves to {id} of the selected new session, or {error} when none was started. The composer waits on it
+  // before it uploads files it held in memory.
   async function startSession() {
-    if (starting || !ui.project) return; starting = true;
+    if (starting || !ui.project) return {error: 'A session is already starting.'}; starting = true;
     try {
       const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat', ...(profileId ? {profile_id: profileId} : {})});
-      if (mounted) {
-        if (!eff && text && !need('PUT', '/sessions/id/draft')) sessionDraft(s.id)?.edit(text);
-        sessions = [...(sessions ?? []), s]; selectSession(s.id); await loadSessions();
-      }
+      if (!mounted) return {error: 'Chat was closed.'};
+      if (!eff && text && !need('PUT', '/sessions/id/draft')) sessionDraft(s.id)?.edit(text);
+      sessions = [...(sessions ?? []), s]; selectSession(s.id); await loadSessions();
+      return {id: s.id};
     }
-    catch (e) { sessErr = e.message; } finally { starting = false; }
+    catch (e) { sessErr = e.message; return {error: e.message}; } finally { starting = false; }
   }
   // Persisted transcript entries (M7.28): tool rows recorded between a message and the answer sit inside the answer, as in the live stream; an
   // "echo" mark when the controller's answer repeats the message before it.
@@ -593,6 +611,22 @@
   /* The session value says what it is ("not recorded", "recorded ...", a goal), and the button name keeps "Session", so a phone drops the key. */
   @media (max-width: 420px) { .c-head :global([data-sess-key]) { display: none; } }
   .console :global(.m-foot) { display: flex; justify-content: flex-end; margin-top: var(--s-2); }
+  /* 2.10: Jump to latest is part of the composer's divider row, never a float over the transcript. On a phone the
+     button reads "Latest" (its name stays "Jump to latest") and unseen output is an accent dot with a spoken status. */
+  .jump-row { display: flex; flex: none; justify-content: center; padding: var(--s-1) var(--s-3); border-top: 1px solid var(--line-soft); background: var(--surface); }
+  .jump { display: inline-flex; align-items: center; gap: var(--s-2); min-width: 0; }
+  .jump > .btn { border-color: var(--accent); }
+  .jl-short { display: none; }
+  .ju { display: inline-flex; align-items: center; gap: var(--s-1); }
+  .ju-t { color: var(--text); white-space: nowrap; }
+  .ju-dot { width: 8px; height: 8px; flex: none; border-radius: var(--r-pill); background: var(--accent); }
+  @media (max-width: 560px) {
+    .jl-long, .ju-t { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+    .jl-short { display: inline; }
+    .jump { gap: var(--s-1); }
+  }
+  .put-back { margin-top: var(--s-1); }
+  .put-back .hint { margin: 0; }
 </style>
 
 {#snippet restoreButton(turn)}
@@ -689,6 +723,12 @@
 {#snippet zenAsks(asks)}{#each asks as a (a.part.id + ':' + a.index)}<p class="hint xs">From subagent <b>{a.agent || 'subagent'}</b>:</p>{@render part(a.owner, a.part, a.index)}{/each}{/snippet}
 {#snippet histCall(c, readOnly)}
   {#if c.kind === 'approval'}{@render approval(c, readOnly)}{:else if c.kind === 'subagent'}<SubagentBlock part={c} onopen={openChild} {cardTitle} />{:else if c.kind === 'message'}<MessageRow msg={c} readBy={chatReads?.get(c.id)} />{:else if c.kind === 'child_card'}<ChildCardBlock child={c} />{:else if isMessagingLine(c)}<MessageCall call={c} reads={chatReads} />{:else}<ToolCallRow call={c} {cardTitle} />{/if}
+{/snippet}
+{#snippet jump()}
+  <span class="jump" data-jump>
+    <button type="button" class="btn small" data-jump-latest onclick={jumpLatest}><span class="jl-long">Jump to latest{streaming ? ' (streaming)' : ''}</span><span class="jl-short" aria-hidden="true">Latest</span></button>
+    {#if unseen}<span class="ju" role="status" data-jump-unseen><span class="ju-dot" aria-hidden="true"></span><span class="ju-t hint xs">New output below</span></span>{/if}
+  </span>
 {/snippet}
 {#snippet meter()}
   {#if ctxErr}<span class="cm cm-err xs" data-context-error title={ctxErr}><span class="truncate">Context: {ctxErr}</span></span>
@@ -862,6 +902,10 @@
                   {#if t.interrupted}<p class="hint xs" data-interrupted>Interrupted by the operator.</p>{/if}
                   {#if t.stopped && t.stopVia === 'controller'}<p class="hint xs" data-stopped-note data-stop-via="controller">Stopped by you. The controller stopped the run and its subagents; what arrived is kept.</p>
                   {:else if t.stopped}<p class="hint xs" data-stopped-note>Stopped by you. What arrived is kept{t.done ? '' : '; the controller may still finish the run, but this page no longer listens'}.</p>{/if}
+                  {#if canPutBack(t) && !reviewerSession}<div class="cluster put-back" data-put-back>
+                    <button type="button" class="btn small" onclick={() => putBackText(t)}>Put the message back</button>
+                    {#if putBack[t.id]}<p class="hint xs" role="status" data-restore-note>{putBack[t.id]}</p>{:else}<span class="hint xs">Copies your message into the message box. Nothing is sent.</span>{/if}
+                  </div>{/if}
                   {#if dense && (t.streaming || (t.stopped && !t.done) || mi.state === 'echo' || t.commands?.length || t.skills?.length)}<div class="cl-tags" data-line-tags>
                     {#if t.streaming}<span class="badge" data-tone="info" data-stream-state="streaming"><span class="shape" aria-hidden="true"></span>streaming</span>
                     {:else if t.stopped && !t.done}<span class="badge" data-tone="warn" data-stream-state="stopped"><span class="shape" aria-hidden="true"></span>stopped</span>
@@ -920,7 +964,9 @@
         </li>
       {/each}
     </ol>
-    {#if !follow}<button type="button" class="btn small jump-latest" data-jump-latest onclick={jumpLatest}>Jump to latest{streaming ? ' (streaming)' : ''}</button>{/if}
+    <!-- 2.10: Jump to latest never floats over the transcript. It sits in the composer's divider row (no extra height on a
+         short phone); a read-only transcript without a composer gives it a row of its own. -->
+    {#if !follow && reviewerSession}<div class="jump-row">{@render jump()}</div>{/if}
     </div>
 
     {#if modelErr}<p class="note bad slim c-model-err" role="alert" data-model-error>The model choices could not be fully loaded. {modelErr}</p>{/if}
@@ -929,7 +975,7 @@
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
     {#if injectErr}<p class="note bad slim" role="alert" data-inject-error>{injectErr}</p>{/if}
     {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
-    {:else}<ChatComposer bind:this={composer} draft={promptDraft} bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
+    {:else}<ChatComposer bind:this={composer} draft={promptDraft} bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} jump={follow ? null : jump} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
       onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
     {/if}
     {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>

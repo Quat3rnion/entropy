@@ -4,7 +4,10 @@
   import StateArt from './StateArt.svelte';
   import PanelSkeleton from './PanelSkeleton.svelte';
   import InfoNote from './InfoNote.svelte';
-  import {onMount, tick} from 'svelte';
+  import {onMount, tick, untrack} from 'svelte';
+  import {atBottom} from '../lib/chatstream.js';
+  import {pendingQueue} from '../lib/steering.js';
+  import {detailPolls, detailChanged, unreadCount, newEntriesText, sameEntries} from '../lib/sessionFollow.js';
   import AcpPanel from './AcpPanel.svelte';
   import AcpPrompt from './AcpPrompt.svelte';
   import {acpContinuation} from '../lib/acp.js';
@@ -108,8 +111,8 @@
   }
   async function loadTranscript() {
     const id = ui.session; if (!id) return;
-    try { const t = await api(`/sessions/${enc(id)}/transcript`); if (id === ui.session) { transcript = t; trErr = ''; } }
-    catch (e) { trErr = e.message; }
+    try { const t = await api(`/sessions/${enc(id)}/transcript`); if (id === ui.session) { if (!sameEntries(transcript, t)) transcript = t; trErr = ''; } }
+    catch (e) { if (id === ui.session) trErr = e.message; }
   }
   async function loadUsage() {
     const id = ui.session; usage = null; usageErr = ''; if (!id) return;
@@ -132,14 +135,43 @@
   }
   async function loadTraces() { try { traces = await api('/traces'); traceErr = ''; } catch (e) { traceErr = e.message; } }
   $effect(() => { scope; ui.project; loadList(); });
-  $effect(() => { ui.session; rcErr = {id: '', msg: ''}; transcript = null; trErr = ''; inj = null; injErr = ''; loadTranscript(); loadUsage(); loadInj(); loadSessCtx(); });
+  $effect(() => { ui.session; rcErr = {id: '', msg: ''}; transcript = null; trErr = ''; inj = null; injErr = ''; follow = true; seen = 0; loadTranscript(); loadUsage(); loadInj(); loadSessCtx(); });
   $effect(() => { if (top === 'runs') loadRuns(); });
   $effect(() => { if (top === 'traces' || (top === 'sessions' && ui.session)) loadTraces(); });
+  // 3.06: the list poll carries every session's status and updated_at. Only a live session polls the detail panels on screen; a finished
+  // one is read again on Refresh, or once when its summary changes (the run ended, was resumed or reconciled, or wrote after it ended).
   onMount(() => {
     refreshAgents();
-    const t = setInterval(() => { if (document.hidden) return; loadList(); if (sel) { loadInj(); loadTranscript(); } if (top === 'runs') loadRuns(); }, 3000);
+    const t = setInterval(() => {
+      if (document.hidden) return;
+      loadList();
+      const p = detailPolls({session: sel, view: top, tab: sTab});
+      if (p.injections) loadInj();
+      if (p.transcript) loadTranscript();
+      if (top === 'runs') loadRuns();
+    }, 3000);
     return () => clearInterval(t);
   });
+  let lastSummary = null, refreshing = $state(false);
+  $effect(() => {
+    const next = sel ? {id: sel.id, status: sel.status, updated_at: sel.updated_at} : null;
+    if (detailChanged(lastSummary, next)) untrack(() => { loadTranscript(); loadInj(); });
+    lastSummary = next;
+  });
+  async function refreshDetail() {
+    if (refreshing) return;
+    refreshing = true;
+    try { await Promise.all([loadTranscript(), loadInj()]); } finally { refreshing = false; }
+  }
+
+  // 2.10: the transcript follows new entries only while the reader is at its end. Scrolled up, new entries never move the transcript or the
+  // page; Jump to latest counts them and returns to the end.
+  let trEl = $state(), follow = $state(true), seen = $state(0);
+  const unread = $derived(follow ? 0 : unreadCount(transcript?.length, seen));
+  function toEnd() { if (!trEl) return; trEl.scrollTop = trEl.scrollHeight; seen = transcript?.length ?? 0; }
+  function onTrScroll() { follow = atBottom(trEl); if (follow) seen = transcript?.length ?? 0; }
+  $effect(() => { transcript?.length; const el = trEl; if (el && untrack(() => follow)) tick().then(() => { if (el === trEl && follow) toEnd(); }); });
+  function jumpLatest() { follow = true; toEnd(); trEl?.focus({preventScroll: true}); }
 
   // Reconcile resolves an unknown session to an outcome the operator confirmed. The badge follows the controller's answer, not the button pressed.
   // 2.02: on a narrow screen the detail stacks under the long list. Opening a row moves focus to the detail heading; Back returns to the row.
@@ -387,15 +419,17 @@
               <div class="seg small" role="group" aria-label="Transcript view"><button aria-pressed={!trSource} onclick={() => (trSource = false)}>Rendered</button><button aria-pressed={trSource} onclick={() => (trSource = true)}>Source</button></div>
               <ChatDensityToggle />
               <ZenToggle note={false} />
-              {#if live(sel)}<span class="faint small">Live: refreshes every 3 seconds. Markdown is rendered safely; secrets are redacted.</span>{:else}<span class="faint small">Markdown is rendered safely; secrets are redacted.</span>{/if}</header>
+              <button type="button" class="btn small" data-tr-refresh aria-busy={refreshing} onclick={refreshDetail}>{refreshing ? 'Refreshing...' : 'Refresh transcript'}</button>
+              <span class="faint small" data-tr-hint>{#if live(sel)}Live: read again every 3 seconds.{:else}This session is {sel.status}: read once. Refresh reads it again.{/if} Markdown is rendered safely; secrets are redacted.</span></header>
             <div class="body flush">
               {#if trErr}<p class="note bad" role="alert" style="margin:var(--s-3)">{trErr}</p>{/if}
               {#if !transcript}
                 {#if !trErr}<PanelSkeleton label="Loading transcript..." />{/if}
               {:else if !transcript.length}<p class="hint" style="padding:var(--s-4)">The transcript is empty.</p>
               {:else}
+                <div class="tr-wrap">
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-                <ol class="transcript" aria-label="Transcript" tabindex="0" data-chat-density={ui.chatDensity === 'compact' ? 'compact' : undefined}>
+                <ol class="transcript" aria-label="Transcript" tabindex="0" bind:this={trEl} onscroll={onTrScroll} data-chat-density={ui.chatDensity === 'compact' ? 'compact' : undefined}>
                   {#if ui.zen && !trSource}
                     {#each zenRuns(shown(transcript), x => x.role === 'tool' || isSubEntry(x) || isMsgEntry(x)) as g (g.key)}
                       {#if g.work}{@const calls = g.items.map(x => entryCall(x.item))}<li data-role="tool" data-zen-group><ZenWork stats={callStats(calls)} images={callImages(calls.filter(c => c.kind !== 'subagent' && c.kind !== 'message'))}>{#each calls as c, k (k)}{#if c.kind === 'subagent'}<SubagentBlock part={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{:else if c.kind === 'message'}<MessageRow msg={c} readBy={sReads?.get(c.id)} />{:else if isMessagingLine(c)}<MessageCall call={c} reads={sReads} />{:else}<ToolCallRow call={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{/if}{/each}</ZenWork></li>
@@ -411,6 +445,8 @@
                     {/each}
                   {/if}
                 </ol>
+                {#if !follow}<button type="button" class="btn small tr-jump" data-tr-jump onclick={jumpLatest}>Jump to latest{#if unread}{' '}<span class="tr-unread" data-tr-unread>{newEntriesText(unread)}</span>{/if}</button>{/if}
+                </div>
               {/if}
             </div>
           </section>
@@ -428,7 +464,7 @@
 
           <section class="panel" aria-labelledby="qi-h">
             <header><h2 id="qi-h">Queued injections {#if inj}<span class="count">{queued.pending.length} pending</span>{/if}</h2>
-              <span class="faint small">Read from the controller every 3 seconds</span></header>
+              <span class="faint small">{live(sel) ? 'Read from the controller every 3 seconds' : 'Read when the session changes or on Refresh transcript'}</span></header>
             <div class="body">
               {#if injErr}<p class="note bad" role="alert">{injErr}</p>{/if}
               {#if !inj && !injErr}<p class="hint">Loading injections...</p>
@@ -462,7 +498,7 @@
             <header><h2 id="ct-h">Steer or queue a message</h2></header>
             <div class="body">
               {#if live(sel)}{#key sel.id}<RunGuidance session={sel.id} showStop={false} />{/key}
-              {:else}<PendingQueue session={sel.id} /><p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
+              {:else}{#if pendingQueue(inj).length}<PendingQueue session={sel.id} />{/if}<p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
               <InfoNote topic="steer, queue and stop">Steer interrupts the current turn. Queue starts a new turn after the current turn ends. Stop ends the session.</InfoNote>
             </div>
           </section>{/if}
@@ -600,6 +636,11 @@
   .run-state { display: inline-flex; align-items: center; gap: var(--s-2); flex: none; }
   /* Pin and Archive are equal actions: the same tone until a session is pinned. */
   .acts .pin:not([aria-pressed='true']) { color: var(--text); }
+  /* 2.10: Jump to latest floats inside the transcript box, so it never covers the composer or the page below. */
+  .tr-wrap { position: relative; }
+  .tr-jump { position: absolute; left: 50%; bottom: var(--s-3); transform: translateX(-50%); z-index: var(--z-sticky); max-width: calc(100% - 2 * var(--s-3));
+    border-color: var(--accent); background: var(--surface); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tr-unread { color: var(--accent); font-weight: 600; }
   /* On a narrow screen the row actions go to their own line, so the goal and the meta line keep the full width. */
   @media (max-width: 560px) {
     .rowitem { flex-wrap: wrap; }

@@ -192,4 +192,164 @@ module.exports = suite('chat-replay', [
     await conv(t).getByText('The first answer.').first().waitFor({timeout: 4000});
     assert.deepEqual(st.calls, [], 'the session check sent the message');
   }}
+,
+  // ---- 2.10 and 2.11 (t_c6c0edb9): reading position, approval clearance, interrupted text and file intent ----
+  ...[570, 800].map(height => ({...spec, viewports: ['mobile'], name: `chat-intent: at 360x${height} a late approval stays readable and actionable while reading; new output never moves the list and Jump to latest covers nothing`, fn: async t => {
+    await t.page.setViewportSize({width: 360, height});
+    const denied = [];
+    await controller(t.page, 'chat-replay').route(['POST /api/permissions/approvals/{id}/deny'], r => { denied.push(r.params.id); return json(r, {id: r.params.id, state: 'denied'}); });
+    const session = H.SESS('ses-read', 'Reading review', 'running');
+    const st = H.fakeChat(t, {sessions: [session], transcript: {[session.id]: []}});
+    await t.page.addInitScript(STREAM);
+    await chatOpen(t);
+    await H.pick(t, 'Record in session', /Reading review/);
+    await conv(t).getByText('The transcript is empty.').waitFor();
+    await ask(t, 'long run');
+    for (let i = 0; i < 30; i++) await ev(t, 'delta', `Line ${i} of a long answer.\n\n`);
+    await t.page.waitForTimeout(250);
+    // The operator reads from the top. A late approval and more output arrive below.
+    await conv(t).evaluate(e => { e.scrollTop = 0; e.dispatchEvent(new Event('scroll')); });
+    const jump = t.page.locator('[data-jump-latest]'); await jump.waitFor();
+    await ev(t, 'approval', {id: 'c-late', name: 'bash', request_id: 'apr-late', arguments: {command: 'make deploy'}, resources: [{command: 'make deploy'}]});
+    for (let i = 0; i < 4; i++) await ev(t, 'delta', `After the approval ${i}.\n\n`);
+    await t.page.waitForTimeout(300);
+    assert.equal(await conv(t).evaluate(e => e.scrollTop), 0, 'new output moved the list while the operator read above');
+    assert.match(await t.page.locator('[data-jump-unseen]').innerText(), /New output below/);
+    // Jump to latest has its own space: it never lies over the transcript.
+    const overlap = await t.page.evaluate(() => { const a = document.querySelector('.chat').getBoundingClientRect(), b = document.querySelector('[data-jump-latest]').getBoundingClientRect();
+      return Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) * Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)); });
+    assert.equal(overlap, 0, 'Jump to latest covers the transcript');
+    // Sweep reading positions with the approval near the bottom edge: every visible point of it must be hit-testable.
+    const bad = [];
+    for (const k of [0, 16, 32, 48, 64, 96]) {
+      bad.push(...await conv(t).evaluate((list, k) => {
+        const card = list.querySelector('[data-chat-approval=apr-late]');
+        list.scrollTop += card.getBoundingClientRect().bottom - (list.getBoundingClientRect().bottom - k);
+        list.dispatchEvent(new Event('scroll'));
+        const lr = list.getBoundingClientRect(), out = [];
+        for (const el of card.querySelectorAll('button, p, b, code, li')) {
+          const r = el.getBoundingClientRect();
+          for (const [fx, fy] of [[0.1, 0.5], [0.5, 0.5], [0.9, 0.5]]) {
+            const x = r.left + r.width * fx, y = r.top + r.height * fy;
+            if (!r.width || y < lr.top + 1 || y > lr.bottom - 1 || y > innerHeight - 1) continue;
+            const hit = document.elementFromPoint(x, y);
+            if (hit && !card.contains(hit)) out.push(`${k}: ${el.tagName} covered by ${hit.className || hit.tagName}`);
+          }
+        }
+        return out;
+      }, k));
+    }
+    assert.deepEqual(bad, [], 'the approval is covered while reading');
+    const card = conv(t).locator('[data-chat-approval=apr-late]');
+    await card.scrollIntoViewIfNeeded();
+    await t.shot(`chat-approval-reading-360x${height}.png`);
+    // The draft controls stay visible beside the run, and the decision is one tap.
+    await composer(t).fill('draft while reading');
+    const saved = t.page.getByText('Draft saved.', {exact: true}); await saved.waitFor({timeout: 3000});
+    // A short phone scrolls the page to the composer (the console keeps a readable transcript); then the toolbar, the
+    // draft status and the Jump control are visible together, clear of the sticky header and the footer.
+    await t.page.locator('form.composer').evaluate(f => f.scrollIntoView({block: 'end'}));
+    const fit = await t.page.evaluate(() => { const foot = document.querySelector('.foot')?.getBoundingClientRect().top ?? innerHeight, top = document.querySelector('.topbar')?.getBoundingClientRect().bottom ?? 0;
+      return ['[data-composer-toolbar]', '[data-draft-status]', '[data-jump-latest]'].map(s => { const r = document.querySelector(s)?.getBoundingClientRect(); return r ? r.bottom <= foot + 1 && r.top >= top - 1 : false; }); });
+    await t.shot(`chat-draft-reading-360x${height}.png`);
+    assert.deepEqual(fit, [true, true, true], 'the composer toolbar, the draft status or Jump to latest is outside the visible page');
+    assert.ok(await conv(t).evaluate(e => e.clientHeight) >= 80, 'the transcript lost its readable minimum');
+    await card.locator('[data-deny]').click();
+    await card.locator('[data-decision]').waitFor();
+    assert.deepEqual(denied, ['apr-late']);
+    // Back to reading: the control returns, and the keyboard reaches it.
+    await conv(t).evaluate(e => { e.scrollTop = 0; e.dispatchEvent(new Event('scroll')); }); await jump.waitFor();
+    assert.equal(await t.page.getByRole('button', {name: /^Jump to latest/}).count(), 1, 'the short phone label changed the accessible name');
+    await jump.focus(); await t.page.keyboard.press('Enter'); await jump.waitFor({state: 'detached'});
+    assert.ok(await conv(t).evaluate(e => e.scrollHeight - e.scrollTop - e.clientHeight <= 32));
+    await ev(t, 'done', DONE('Finished.'));
+    await t.page.waitForFunction(() => !document.querySelector('[data-streaming]'), null, {timeout: 4000});
+    assert.equal(await t.page.evaluate(() => window.__sse.calls.length), 1);
+    assert.deepEqual(st.calls, []);
+    await H.noOverflow(t);
+  }})),
+  {...spec, name: 'chat-intent: an interrupted reply offers the sent text back without sending it, never over a newer draft', viewports: ['desktop', 'mobile'], fn: async t => {
+    const st = H.fakeChat(t);
+    await t.page.addInitScript(STREAM);
+    await chatOpen(t);
+    await ask(t, 'the interrupted question');
+    await ev(t, 'delta', 'Partial.');
+    await t.page.evaluate(() => window.__sse.ctl.error(new TypeError('network changed')));
+    const first = conv(t).locator('.turn').last();
+    await first.locator('[data-stream-error]').waitFor();
+    const restore = first.getByRole('button', {name: 'Put the message back'});
+    await restore.waitFor({timeout: 3000});
+    assert.equal(await composer(t).inputValue(), '');
+    await composer(t).fill('a newer draft');
+    await restore.click();
+    const note = first.locator('[data-restore-note]'); await note.waitFor();
+    assert.match(await note.innerText(), /newer text/);
+    assert.equal(await composer(t).inputValue(), 'a newer draft', 'the restore overwrote a newer draft');
+    await composer(t).fill('');
+    await restore.focus(); await t.page.keyboard.press('Enter');
+    await t.page.waitForFunction(() => document.querySelector('textarea[role=combobox]')?.value === 'the interrupted question', null, {timeout: 2000});
+    assert.match(await note.innerText(), /not sent/);
+    assert.equal(await t.page.evaluate(() => document.activeElement?.getAttribute('role')), 'combobox');
+    await t.page.waitForTimeout(300);
+    assert.equal(await t.page.evaluate(() => window.__sse.calls.length), 1, 'the restore sent the message');
+    assert.equal(await t.page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('interrupted question')), false, 'the prompt went to browser storage');
+    await H.noOverflow(t); await t.shot(`chat-restore-text-${t.vpName}.png`);
+    // A Stop also ends the turn without an answer. Only an explicit Send leaves again.
+    await t.page.keyboard.press('Enter');
+    await t.page.waitForFunction(() => window.__sse.calls.length === 2 && document.querySelector('textarea[role=combobox]')?.value === '', null, {timeout: 4000});
+    await t.page.locator('[data-stop]').click();
+    const second = conv(t).locator('.turn').last();
+    await second.locator('[data-stopped-note]').waitFor();
+    await second.getByRole('button', {name: 'Put the message back'}).waitFor();
+    // A completed turn offers nothing.
+    await ask(t, 'answered');
+    await ev(t, 'done', DONE('Answered.'));
+    await t.page.waitForFunction(() => !document.querySelector('[data-streaming]'), null, {timeout: 4000});
+    assert.equal(await conv(t).locator('.turn').last().getByRole('button', {name: 'Put the message back'}).count(), 0);
+    assert.equal(await t.page.evaluate(() => window.__sse.calls.length), 3);
+    assert.deepEqual(st.calls, []);
+  }},
+  {...spec, name: 'chat-intent: a file pasted or dropped before recording waits in memory for explicit confirmation; Cancel and a failed start send nothing', viewports: ['desktop', 'mobile'], fn: async t => {
+    const rows = [], st = H.fakeChat(t, {sessions: rows}), fx = {posts: [], made: 0, fail: true, list: []};
+    const fc = controller(t.page, 'chat-replay');
+    await fc.route(['POST /api/sessions'], r => {
+      fx.made++;
+      if (fx.fail) return json(r, {error: 'session store is busy'}, 503);
+      const row = {...H.SESS('ses-held', 'Operator chat'), project: t.data.projectId}; rows.push(row); return json(r, row, 201);
+    });
+    await fc.route(['GET /api/chat/attachments', 'POST /api/chat/attachments'], r => {
+      if (r.request().method() === 'GET') return json(r, fx.list.filter(x => x.session_id === new URL(r.request().url()).searchParams.get('session')));
+      const body = r.request().postDataJSON(); fx.posts.push(body);
+      const rec = {id: 'att-held-' + fx.posts.length, session_id: body.session_id, name: body.name, mime: body.mime, size: Buffer.from(body.data, 'base64').length, sha256: 'c'.repeat(64), path: `/state/attachments/${body.session_id}/att-held`, created_at: new Date().toISOString()};
+      fx.list.push(rec); return json(r, rec, 201);
+    });
+    await chatOpen(t);
+    await composer(t).fill('look at this');
+    await composer(t).evaluate(el => { const d = new DataTransfer(); d.items.add(new File(['held bytes'], 'notes.txt', {type: 'text/plain'})); el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: d, bubbles: true, cancelable: true})); });
+    const held = t.page.locator('[data-held-files]'); await held.waitFor({timeout: 3000});
+    assert.match(await held.innerText(), /notes\.txt/);
+    assert.equal(fx.made + fx.posts.length, 0, 'a held file started a session or an upload');
+    await held.getByRole('button', {name: 'Cancel', exact: true}).focus(); await t.page.keyboard.press('Enter');
+    await held.waitFor({state: 'detached'});
+    assert.equal(await composer(t).inputValue(), 'look at this');
+    await t.page.waitForTimeout(250);
+    assert.equal(fx.made + fx.posts.length, 0, 'Cancel sent something');
+    await t.page.locator('form.composer').evaluate(f => { const d = new DataTransfer(); d.items.add(new File(['held bytes'], 'drop.txt', {type: 'text/plain'})); f.dispatchEvent(new DragEvent('drop', {dataTransfer: d, bubbles: true, cancelable: true})); });
+    await held.waitFor();
+    await H.noOverflow(t); await t.shot(`chat-held-file-${t.vpName}.png`);
+    const confirm = held.getByRole('button', {name: 'Start a session and attach'});
+    await confirm.focus(); await t.page.keyboard.press('Enter');
+    await held.locator('[role=alert]').waitFor();
+    await t.page.waitForTimeout(300);
+    assert.equal(fx.made, 1); assert.equal(fx.posts.length, 0, 'a failed start uploaded the file');
+    fx.fail = false;
+    await confirm.click();
+    await t.page.locator('[data-chip="drop.txt"]').waitFor({timeout: 4000});
+    await held.waitFor({state: 'detached'});
+    assert.equal(fx.made, 2);
+    assert.deepEqual(fx.posts.map(p => [p.session_id, p.name, p.data]), [['ses-held', 'drop.txt', Buffer.from('held bytes').toString('base64')]]);
+    assert.match(await composer(t).inputValue(), /^look at this/);
+    assert.equal(await t.page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('held bytes')), false);
+    assert.deepEqual(st.calls, [], 'a held file sent a message');
+  }}
 ]);
