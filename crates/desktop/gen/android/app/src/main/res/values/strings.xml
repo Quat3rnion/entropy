@@ -29,6 +29,7 @@
     <string name="search_active">Looking for controllers on this network…</string>
     <string name="search_empty">No controllers found. Check that both devices use the same network and discovery is enabled.</string>
     <string name="search_failed">Could not search this network. Check Wi-Fi and app permissions, or enter the address.</string>
+    <string name="pairing_stale">Earlier results — no longer live. Use Find nearby to search again.</string>
     <string name="nearby_choose">Select a nearby controller to check its address.</string>
     <string name="nearby_row">%1$s\n%2$s</string>
     <string name="connect_connect">Connect</string>

@@ -278,11 +278,12 @@ class MainActivity : TauriActivity() {
     discovery?.start()
   }
 
-  private fun stopSearch(message: Int = 0) {
+  private fun stopSearch(message: Int = 0, keepEntries: Boolean = false) {
     val search = discovery ?: return
     discovery = null
     search.stop()
-    connectScreen?.pairingState(message)
+    // A manual check must not discard the other results the user can still pick.
+    if (!keepEntries) connectScreen?.pairingState(message)
   }
 
   private fun startScanner(screen: ConnectScreen) {
@@ -302,8 +303,9 @@ class MainActivity : TauriActivity() {
   private fun checkAddress(raw: String) {
     val screen = connectScreen ?: return
     val generation = ++probeGeneration
-    stopSearch()
-    screen.pairingState()
+    stopSearch(keepEntries = true)
+    // Reset the probe area without discarding other discovery results.
+    screen.pairingState(0, clearEntries = false)
     lastProbe = null
     val address = parseControllerAddress(raw)
     if (address == null) {

@@ -508,12 +508,71 @@ def scenario_back(base_apk, server_bin, panel_dir):
         scratch.stop()
 
 
+def scenario_a11y(base_apk, server_bin, panel_dir):
+    """4.04/4.08: focusable saved rows with named actions, D-pad focus, large text."""
+    print(adb("install", "-r", "-g", str(base_apk)), flush=True)
+    mock = MockController("refuse")
+    mock.start()
+    time.sleep(0.5)
+    try:
+        reset()
+        connect_to(mock.port, "a11y")
+        # Open the saved-controllers list through the top bar menu.
+        menu = find("a11y-menu", "Controller menu", "content-desc", exact=True)
+        if menu is None:
+            return False, "controller menu button not found"
+        tap(menu)
+        time.sleep(0.6)
+        tap_text("a11y-saved", "Saved controllers")
+        host = f"10.0.2.2"
+        row = find("a11y-row", f"Switch controller: {host}", "content-desc")
+        if row is None:
+            return False, "saved row switch control missing its description"
+        problems = []
+        for action in ("Rename", "Remove"):
+            node = find("a11y-row", f"{action} {host}", "content-desc")
+            if node is None:
+                problems.append(f"{action} button has no controller-specific name")
+        # D-pad focus must land on real controls, not dead space.
+        for _ in range(6):
+            adb("shell", "input", "keyevent", "KEYCODE_DPAD_DOWN")
+            time.sleep(0.3)
+        focused = [n for n in nodes(dump("a11y-dpad")) if n.get("focused") == "true"]
+        if not focused and app_alive():
+            problems.append("D-pad focus never landed on a control")
+        # 200% text: controls stay reachable and tappable. A saved controller
+        # makes the app resume its panel, so reach the connect screen via the menu.
+        adb("shell", "settings", "put", "system", "font_scale", "2.0")
+        adb("shell", "am", "force-stop", PKG)
+        adb("shell", "am", "start", "-W", "-n", f"{PKG}/.MainActivity")
+        time.sleep(2.5)
+        menu = find("a11y-large", "Controller menu", "content-desc", exact=True)
+        if menu is None:
+            problems.append("panel top bar unreachable at 200% text")
+        else:
+            tap(menu)
+            time.sleep(0.6)
+            tap_text("a11y-large", "Saved controllers")
+            big = ensure_visible("a11y-large", "Check address")
+            if big is None:
+                problems.append("Check address unreachable at 200% text")
+        adb("shell", "settings", "delete", "system", "font_scale")
+        talkback = "talkback" in adb("shell", "pm", "list", "packages", fail=False).casefold()
+        note = "; ".join(problems) if problems else "saved rows named, D-pad focusable, 200% text usable"
+        if not talkback:
+            note += " [TalkBack NOT_RUN: not installed]"
+        return not problems, note
+    finally:
+        adb("shell", "settings", "delete", "system", "font_scale", fail=False)
+        mock.stop()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("apk")
     parser.add_argument("--scenario", default="all",
                         choices=["all", "variants", "startup-exit", "startup-timeout",
-                                 "startup-nobundle", "cancel", "mainframe", "back"])
+                                 "startup-nobundle", "cancel", "mainframe", "back", "a11y"])
     parser.add_argument("--server", default="/home/quaternion/Projects/Entropy/target/release/entropy-server")
     parser.add_argument("--panel", default="/home/quaternion/Projects/Entropy/web/dist")
     args = parser.parse_args()
@@ -539,8 +598,11 @@ def main():
         "startup-timeout": lambda: scenario_startup_failure(variants_dir / "variant-slow.apk", timeout_case=True),
         "mainframe": lambda: scenario_mainframe(base_apk, args.server, args.panel),
         "back": lambda: scenario_back(base_apk, args.server, args.panel),
+        "a11y": lambda: scenario_a11y(base_apk, args.server, args.panel),
     }
     names = list(scenarios) if args.scenario == "all" else [args.scenario]
+    if args.scenario == "all":
+        names.remove("a11y")  # a11y runs standalone (it changes font_scale)
     failures = 0
     for name in names:
         try:

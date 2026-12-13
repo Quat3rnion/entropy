@@ -11,6 +11,25 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 
+/** Pure decision for the pairing/results area, so the retained-results rule
+ *  is testable on the JVM without an Android UI. */
+internal object PairingUi {
+  data class State(
+    val showMessage: Boolean,
+    val messageRes: Int,
+    val rebuildList: Boolean,
+    val showStaleHint: Boolean,
+  )
+
+  fun state(messageRes: Int, clearEntries: Boolean, rowCount: Int): State = State(
+    showMessage = messageRes != 0,
+    messageRes = messageRes,
+    rebuildList = clearEntries,
+    // Retained rows are no longer live: mark them stale, but never hint at an empty list.
+    showStaleHint = !clearEntries && rowCount > 0,
+  )
+}
+
 /** The connect screen: an address field with a live probe, and the saved controllers list. */
 internal class ConnectScreen(private val context: Context, private val actions: ConnectActions) {
   private val addressField: EditText
@@ -22,6 +41,10 @@ internal class ConnectScreen(private val context: Context, private val actions: 
   private val nearbyButton = secondaryButton(context, R.string.find_nearby) { actions.onFindNearby() }
   private val nearbyList = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
   private val pairingStatus = label(context, R.string.search_active).apply {
+    accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+    visibility = View.GONE
+  }
+  private val freshnessHint = label(context, R.string.pairing_stale).apply {
     accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     visibility = View.GONE
   }
@@ -58,6 +81,7 @@ internal class ConnectScreen(private val context: Context, private val actions: 
     methods.addView(nearbyButton, methodSize())
     content.addView(methods, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 2 * gap })
     content.addView(pairingStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = gap })
+    content.addView(freshnessHint, LinearLayout.LayoutParams(-1, -2).apply { topMargin = gap })
     content.addView(nearbyList, LinearLayout.LayoutParams(-1, -2))
     content.addView(
       label(context, R.string.connect_address_label),
@@ -128,19 +152,32 @@ internal class ConnectScreen(private val context: Context, private val actions: 
     view.post { view.scrollTo(0, 0) }
   }
 
-  fun pairingState(message: Int = 0, searching: Boolean = false, entries: List<NearbyController> = emptyList()) {
+  fun pairingState(message: Int = 0, searching: Boolean = false,
+                    entries: List<NearbyController> = emptyList(), clearEntries: Boolean = true) {
     nearbyButton.setText(if (searching) R.string.stop_search else R.string.find_nearby)
-    pairingStatus.visibility = if (message == 0) View.GONE else View.VISIBLE
-    if (message != 0) pairingStatus.setText(message)
-    nearbyList.removeAllViews()
-    for (entry in entries) {
-      val button = secondaryButton(context, R.string.connect_check) { checkCandidate(entry.url) }
-      button.text = context.getString(R.string.nearby_row, entry.name, entry.url)
-      button.gravity = Gravity.START or Gravity.CENTER_VERTICAL
-      button.isSingleLine = false
-      val pad = SetupUi.dp(context, 12)
-      button.setPadding(pad, pad, pad, pad)
-      nearbyList.addView(button, LinearLayout.LayoutParams(-1, -2).apply { topMargin = SetupUi.dp(context, 8) })
+    val state = PairingUi.state(message, clearEntries, nearbyList.childCount)
+    pairingStatus.visibility = if (state.showMessage) View.VISIBLE else View.GONE
+    if (state.showMessage) pairingStatus.setText(state.messageRes)
+    if (state.rebuildList) {
+      nearbyList.removeAllViews()
+      for (entry in entries) {
+        val button = secondaryButton(context, R.string.connect_check) { checkCandidate(entry.url) }
+        // Keep an insecure discovery unmistakable in the list itself, using the
+        // existing localized warning resource.
+        val shown = entry.url +
+          if (entry.url.startsWith("http://")) "  " + context.getString(R.string.probe_not_encrypted) else ""
+        button.text = context.getString(R.string.nearby_row, entry.name, shown)
+        button.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        button.isSingleLine = false
+        val pad = SetupUi.dp(context, 12)
+        button.setPadding(pad, pad, pad, pad)
+        nearbyList.addView(button, LinearLayout.LayoutParams(-1, -2).apply { topMargin = SetupUi.dp(context, 8) })
+      }
+      freshnessHint.visibility = View.GONE
+    } else {
+      // Retained rows from an earlier search: show the staleness cue only when
+      // there are rows to mark, and never fabricate a hint for an empty list.
+      freshnessHint.visibility = if (state.showStaleHint) View.VISIBLE else View.GONE
     }
   }
 
@@ -230,7 +267,8 @@ internal class ConnectScreen(private val context: Context, private val actions: 
     )
     textColumn.addView(
       TextView(context).apply {
-        text = controller.origin + if (controller.encrypted) "" else "  (not encrypted)"
+        text = controller.origin +
+          if (controller.encrypted) "" else "  " + context.getString(R.string.probe_not_encrypted)
         setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
         setTextColor(SetupUi.color(context, if (controller.encrypted) R.color.entropy_text2 else R.color.entropy_warn))
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -239,13 +277,19 @@ internal class ConnectScreen(private val context: Context, private val actions: 
     )
     textColumn.isFocusable = true
     textColumn.minimumHeight = SetupUi.dp(context, 48)
+    // Visible press and focus cues for the switch target (D-pad/keyboard).
+    textColumn.setBackgroundResource(R.drawable.setup_row)
     textColumn.contentDescription = "${context.getString(R.string.menu_switch)}: ${controller.label}, ${controller.origin}, " +
       context.getString(if (controller.encrypted) R.string.probe_encrypted else R.string.probe_not_encrypted)
     textColumn.setOnClickListener { actions.onSwitchToSaved(controller) }
     row.addView(textColumn)
     val controls = LinearLayout(context)
-    controls.addView(textButton(context, R.string.saved_rename) { actions.onRenameSaved(controller) }, LinearLayout.LayoutParams(0,-2,1f))
+    val rename = textButton(context, R.string.saved_rename) { actions.onRenameSaved(controller) }
+    // Name the action's target so a screen reader never guesses which row it serves.
+    rename.contentDescription = "${context.getString(R.string.saved_rename)} ${controller.label}"
+    controls.addView(rename, LinearLayout.LayoutParams(0,-2,1f))
     val remove = textButton(context, R.string.saved_remove) { actions.onRemoveSaved(controller) }
+    remove.contentDescription = "${context.getString(R.string.saved_remove)} ${controller.label}"
     remove.setTextColor(SetupUi.color(context, R.color.entropy_bad))
     controls.addView(remove, LinearLayout.LayoutParams(0,-2,1f))
     row.addView(controls)
