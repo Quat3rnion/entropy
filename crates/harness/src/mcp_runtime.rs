@@ -14,7 +14,7 @@
 use crate::plugins::McpTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 // The worker child is a std process on Unix and a confined-process shim on
 // Windows; both expose the same fields and methods the transport needs.
 #[cfg(windows)]
@@ -22,11 +22,64 @@ use crate::windows_isolation::{ConfinedChild as Child, ConfinedChildStdin as Chi
 #[cfg(not(windows))]
 use std::process::{Child, ChildStdin};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 const VERSION: &str = "2025-11-25";
+/// One absolute deadline per exchange, never extended by unrelated output.
 const TIMEOUT: Duration = Duration::from_secs(25);
+/// Upper bound for one JSON-RPC answer: a single stdio line or one complete
+/// HTTP body. An answer beyond it fails the exchange instead of growing
+/// memory without bound.
+const MESSAGE_LIMIT: usize = 8 * 1024 * 1024;
+const MESSAGE_LIMIT_TEXT: &str = "8 MiB";
+
+/// Names malformed lines skipped on the way to an answer, so a failure can
+/// say how much of the stream was unreadable.
+fn malformed_note(ignored: usize) -> String {
+    if ignored == 0 {
+        String::new()
+    } else {
+        format!(
+            "; ignored {ignored} malformed line{}",
+            if ignored == 1 { "" } else { "s" }
+        )
+    }
+}
+
+/// One capped line read: a line, an over-long line, or end of stream.
+enum CappedLine {
+    Line(Vec<u8>),
+    TooLong,
+    End,
+}
+
+/// Read one newline-terminated line, capped at `limit` bytes. A server that
+/// never ends a line cannot grow memory without bound.
+fn read_line_capped<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Result<CappedLine> {
+    // Leave subsequent lines in the shared buffer and count delimiters too.
+    let mut line = Vec::new();
+    let count = reader.take(limit as u64 + 1).read_until(b'\n', &mut line)?;
+    Ok(match count {
+        0 => CappedLine::End,
+        n if n > limit => CappedLine::TooLong,
+        _ => CappedLine::Line(line),
+    })
+}
+
+/// Classify a failed body read: a deadline stays a deadline, anything else
+/// is a disconnect. Never a clean answer.
+fn read_failed(err: std::io::Error, ignored: usize) -> String {
+    let text = err.to_string().to_ascii_lowercase();
+    if err.kind() == std::io::ErrorKind::TimedOut
+        || text.contains("timed out")
+        || text.contains("timeout")
+    {
+        format!("server did not answer in time{}", malformed_note(ignored))
+    } else {
+        format!("server closed the stream before answering: {err}")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpProbe {
@@ -52,7 +105,9 @@ impl McpProbe {
 struct StdioTransport {
     child: Child,
     stdin: ChildStdin,
-    lines: Receiver<String>,
+    /// Reader-thread outcomes: a line, a bounded-read failure, or channel
+    /// close when the server reaches end of output.
+    lines: Receiver<Result<String, String>>,
 }
 
 impl Drop for StdioTransport {
@@ -74,12 +129,37 @@ impl McpTransport for StdioTransport {
         let Some(wanted) = wanted else {
             return Ok(None);
         };
+        // One absolute deadline for the whole exchange: unrelated and
+        // malformed lines consume time, they never extend it.
+        let deadline = Instant::now() + TIMEOUT;
+        let mut ignored = 0usize;
         loop {
-            let raw = self
-                .lines
-                .recv_timeout(TIMEOUT)
-                .map_err(|_| "server did not answer in time".to_string())?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // recv_timeout(0) still delivers a queued message.
+            if remaining.is_zero() {
+                return Err(format!(
+                    "server did not answer in time{}",
+                    malformed_note(ignored)
+                ));
+            }
+            let raw = match self.lines.recv_timeout(remaining) {
+                Ok(Ok(line)) => line,
+                Ok(Err(reason)) => return Err(reason),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "server did not answer in time{}",
+                        malformed_note(ignored)
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(format!(
+                        "server closed its output before answering{}",
+                        malformed_note(ignored)
+                    ));
+                }
+            };
             let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                ignored += 1;
                 continue;
             };
             if value.get("id") == Some(&wanted) {
@@ -141,20 +221,55 @@ impl McpTransport for HttpTransport {
             .get("content-type")
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.contains("text/event-stream"));
-        let body = response.text().map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(response);
         if is_stream {
-            for line in body.lines() {
-                if let Some(data) = line.strip_prefix("data:") {
-                    if let Ok(value) = serde_json::from_str::<Value>(data.trim()) {
-                        if value.get("id") == Some(&wanted) {
-                            return Ok(Some(value));
-                        }
+            // Match events while they stream: a matching answer returns
+            // before the stream closes, and no more than MESSAGE_LIMIT is
+            // buffered.
+            let mut seen = 0usize;
+            let mut ignored = 0usize;
+            loop {
+                let line = match read_line_capped(&mut reader, MESSAGE_LIMIT - seen) {
+                    Ok(CappedLine::Line(line)) => line,
+                    Ok(CappedLine::TooLong) => {
+                        return Err(format!(
+                            "server answer exceeds the {MESSAGE_LIMIT_TEXT} limit"
+                        ));
                     }
+                    Ok(CappedLine::End) => break,
+                    Err(err) => return Err(read_failed(err, ignored)),
+                };
+                seen += line.len();
+                let text = String::from_utf8_lossy(&line);
+                let Some(data) = text.strip_prefix("data:") else {
+                    continue;
+                };
+                match serde_json::from_str::<Value>(data.trim()) {
+                    Ok(value) if value.get("id") == Some(&wanted) => return Ok(Some(value)),
+                    Ok(_) => {}
+                    Err(_) => ignored += 1,
                 }
             }
-            return Err("server stream held no matching answer".to_string());
+            return Err(format!(
+                "server stream held no matching answer{}",
+                malformed_note(ignored)
+            ));
         }
-        serde_json::from_str(&body)
+        let mut body = Vec::new();
+        match reader
+            .by_ref()
+            .take((MESSAGE_LIMIT + 1) as u64)
+            .read_to_end(&mut body)
+        {
+            Ok(_) => {}
+            Err(err) => return Err(read_failed(err, 0)),
+        }
+        if body.len() > MESSAGE_LIMIT {
+            return Err(format!(
+                "server answer exceeds the {MESSAGE_LIMIT_TEXT} limit"
+            ));
+        }
+        serde_json::from_slice(&body)
             .map(Some)
             .map_err(|e| format!("server answer could not be read: {e}"))
     }
@@ -252,11 +367,28 @@ fn open_transport(
     };
     let stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
+        let mut reader = BufReader::new(stdout);
+        loop {
+            match read_line_capped(&mut reader, MESSAGE_LIMIT) {
+                Ok(CappedLine::Line(line)) => {
+                    let line = String::from_utf8_lossy(&line).into_owned();
+                    if tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Ok(CappedLine::TooLong) => {
+                    let _ = tx.send(Err(format!(
+                        "server answer exceeds the {MESSAGE_LIMIT_TEXT} limit"
+                    )));
+                    break;
+                }
+                Ok(CappedLine::End) => break,
+                Err(err) => {
+                    let _ = tx.send(Err(format!("server output could not be read: {err}")));
+                    break;
+                }
             }
         }
     });
