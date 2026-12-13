@@ -106,12 +106,12 @@
     if (editing) saved = await api(editPath(form), {method: 'PATCH', body: JSON.stringify(payload)});
     else saved = await post(scope === 'project' ? projectCreatePath(project) : globalCreatePath, payload);
     await reloadAll(); return scope;
-  }, s => `${s === 'global' ? 'Global' : 'Project'} agent ${nm} saved.`, nm);
+  }, s => `${s === 'global' ? 'Global' : 'Project'} agent ${nm} saved. Only the definition was written.`, nm);
     if (ed !== form) return;
     if (!ok) { saveError = ui.failure; return; }
     if (form.name && !policyDirty) { close(); return; }
     aPending = []; a = agentToForm(saved);
-    ed = {...form, name: saved.name, created: form.created || !form.name, initial: JSON.stringify(a)};
+    ed = {...form, name: saved.name, created: !form.name, saved: true, initial: JSON.stringify(a)};
   };
   const remove = (d, scope) => submit(async () => { await removeChecked(d.name, scope === 'global' ? 'global' : pid); if (ed?.name === d.name && ed.scope === (scope === 'global' ? 'global' : 'project')) close(); await reloadAll(); },
     scope === 'global' ? `Global agent ${d.name} removed.` : `Project agent ${d.name} removed.`, d.name);
@@ -284,14 +284,16 @@
            {/if}
         </div>
         <div class="agent-editor-actions">
-          {#if ed.created}<p class="hint" role="status">Agent created. Its definition and controller policy are saved separately.</p>{/if}
-          {#if saveError}<p class="note bad" role="alert">{saveError}</p>{/if}
+          {#if ed.saved && ed.initial === JSON.stringify(a) && !aPending.length}
+            <p class="hint" role="status">{ed.created ? 'Agent created.' : 'Definition saved.'}{policyDirty ? ' The policy still has unsaved changes.' : ''}</p>
+          {:else if !viewOnly}<p class="hint">The definition contains the prompts, model, and tool allowlist. Saving it does not save the tool policy.</p>{/if}
+          {#if saveError}<p class="note bad" role="alert">Definition save was not confirmed: {saveError}</p>{/if}
           {#if formProblem && (a.name || ed.name)}<p class="hint" class:bad-t={a.name && !ed.name && /Use letters/.test(formProblem)}>Not ready: {formProblem}</p>{/if}
           {#if viewOnly}
             <p class="hint" data-agent-view-only>Read-only. {#if formNeed === 'sign-in'}<RoleNeed need="sign-in" role={editRole(ed.scope)} what="saving changes to this agent" />{:else}<RoleNeed need={formNeed} what="saving this agent" />{/if}</p>
             <div class="cluster"><button type="button" class="btn" onclick={dismiss}>Close</button></div>
           {:else}
-            <div class="cluster"><button form="agent-definition" class="btn primary" disabled={ui.busy || !!formProblem || nameClash || projClash || !!formNeed}>{ui.busy ? 'Saving…' : ed.name ? 'Save changes' : 'Create agent'}</button>{#if formNeed === 'sign-in'}<RoleNeed need="sign-in" role="operator" what="creating this agent" />{:else}<RoleNeed need={formNeed} what="saving this agent" />{/if}<button type="button" class="btn" disabled={ui.busy} onclick={dismiss}>Cancel</button></div>
+            <div class="cluster"><button form="agent-definition" class="btn primary" disabled={ui.busy || !!formProblem || nameClash || projClash || !!formNeed}>{ed.name ? 'Save changes to definition' : 'Create agent'}</button>{#if formNeed === 'sign-in'}<RoleNeed need="sign-in" role="operator" what="creating this agent" />{:else}<RoleNeed need={formNeed} what="saving this agent" />{/if}<button type="button" class="btn" disabled={ui.busy} onclick={dismiss}>Cancel</button></div>
           {/if}
 
         </div>

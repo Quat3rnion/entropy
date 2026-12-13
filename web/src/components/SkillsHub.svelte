@@ -1,4 +1,6 @@
 <script>
+  import {takeFailure} from '../lib/inlineFailure.js';
+  import {needText} from '../lib/auth.js';
   import {untrack} from 'svelte';
   import {api, del, enc, post} from '../lib/api.js';
   import {need, submit, ui} from '../lib/store.svelte.js';
@@ -9,7 +11,6 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import GitDiff from './GitDiff.svelte';
   import InfoNote from './InfoNote.svelte';
-  import RoleNeed from './RoleNeed.svelte';
   import Tabs from './Tabs.svelte';
 
   let tab = $state('catalogue'), profiles = $state(null), data = $state(null), readError = $state(null);
@@ -52,7 +53,7 @@
     errors[key] = '';
     const ok = await submit(fn, message, 'Skills Hub');
     if (path !== base) return;
-    if (!ok) errors[key] = ui.failure;
+    if (!ok) errors[key] = takeFailure();
     else { closeReview(); if (reviewed) returnFocus(trigger, `#hub-${tab}`); await read(path); }
     return ok;
   }
@@ -79,6 +80,10 @@
   };
   async function addSource(e) {
     e.preventDefault();
+    if (disabled) return;
+    if (kind === 'git' && /^https?:\/\/[^/?#]*@/i.test(location.trim())) {
+      location = ''; errors.source = 'Enter a Git URL without a user name or password.'; return;
+    }
     const ok = await write('source', () => post(`${base}/sources`, {kind, location: location.trim()}), 'Source added. Refresh it to load skills.');
     if (ok) location = '';
   }
@@ -98,7 +103,7 @@
     </header>
     <div class="body">
       {#if !base}<div class="empty left"><h3>No project selected</h3><p>Open a project to use its catalogue and profile grants.</p></div>
-      {:else if role}<p class="note warn" role="status">Needs the operator role.</p><RoleNeed need={role} what="Skills Hub" />
+      {:else if role}<p class="note warn" role="status" data-role-reason>{needText(role)}</p>
       {:else if readError}<p class="note {readError.status === 404 ? 'warn' : 'bad'}" role={readError.status === 404 ? 'status' : 'alert'}>{readError.status === 404 ? 'This controller has no Skills Hub endpoint. ' : ''}{readError.message}</p>
       {:else if !data}<p class="hint">Loading skills...</p>
       {:else}
@@ -109,11 +114,11 @@
             <form class="form narrow" onsubmit={addSource}>
               <div class="split">
                 <label class="field"><span>Source type</span><select bind:value={kind}><option value="local">Local directory</option><option value="git">Git URL</option></select></label>
-                <label class="field"><span>{kind === 'local' ? 'Absolute path on the controller' : 'Git repository URL'}</span><input bind:value={location} required spellcheck="false"></label>
+                <label class="field"><span>{kind === 'local' ? 'Absolute path on the controller' : 'Git repository URL'}</span><input bind:value={location} aria-invalid={errors.source ? true : undefined} aria-describedby={errors.source ? "hub-source-error" : undefined} required spellcheck="false"></label>
               </div>
               <div><button class="btn" disabled={disabled || !location.trim()}>Add source</button></div>
             </form>
-            {#if errors.source}<p data-row-error class="note bad" role="alert">{errors.source}</p>{/if}
+            {#if errors.source}<p id="hub-source-error" data-source-error data-row-error class="note bad" role="alert">{errors.source}</p>{/if}
             {#if !data.sources.length}<p class="hint">No catalogue sources. Add a directory or Git repository that contains SKILL.md files.</p>{/if}
             <ul class="plain stack tight">
               {#each data.sources as source (source.id)}

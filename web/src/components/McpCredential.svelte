@@ -17,6 +17,21 @@
   import {mcpView} from '../lib/catalog.js';
   import {normalizeStatus, headerProblem, valueProblem, scopeLabel, mcpSecretPath, mcpSecretRotatePath} from '../lib/mcpSecrets.js';
 
+  // Only fixed controller messages can be shown for a credential write. An unknown message could contain its value.
+  const writeReasons = new Set([
+    'The header name must be non-empty and at most 256 bytes',
+    'The header name must be one RFC 7230 token without spaces or separators',
+    'secret must be nonempty, at most 32768 bytes, and contain no NUL',
+    'this MCP server already has a credential binding; rotate it instead',
+    'this MCP server has no credential binding; set one first',
+    'this MCP server has no credential binding',
+    'this MCP credential binding was removed; set a new binding instead',
+    'this MCP server no longer matches the stored binding; remove it and set a new binding under the new identity',
+    'this MCP credential binding is already removed',
+    'this MCP record declares no http(s) endpoint; bindings are for remote HTTP servers',
+    'this MCP server is not trusted yet; review it and trust it before storing a credential',
+    'the admin role is required', 'sign in required',
+  ]);
   let {rec} = $props();
   const uid = 'mcb-' + Math.random().toString(36).slice(2, 7);
   const mv = $derived(mcpView(rec));
@@ -69,24 +84,29 @@
   async function reload() {
     if (busy) return;
     busy = true;
+    const draft = {mode, header};
     await load();
+    if (live && draft.mode === 'set' && ['none', 'removed'].includes(status?.kind)) { mode = draft.mode; header = draft.header; }
     if (!live) return;
     busy = false;
     // Keep the keyboard user on a control: the refresh button is gone once the error is.
-    (document.getElementById(mode === 'rotate' ? `${uid}-rotate` : `${uid}-set`) ?? retryRef)?.focus();
+    await tick();
+    (mode === 'set' ? valueInput : document.getElementById(`${uid}-${status?.kind === 'active' ? 'rotate' : 'set'}`) ?? retryRef)?.focus();
   }
   // One write path for set, rotate and remove. The value is copied into `body` and wiped from the box
   // before the answer arrives; `expect` is the state the controller must confirm, or this is an error.
   async function send(method, url, body, expect) {
-    if (!live || busy || ui.busy || err) return;
+    if (!live || busy || ui.busy || err || need(method, url)) return;
     busy = true;
     try {
+      const payload = body ? JSON.stringify(body) : undefined;
+      if (valueInput) valueInput.value = '';
+      filled = false;
       const pending = fetch('/api' + url, {
         method, cache: 'no-store', redirect: 'error', credentials: 'same-origin',
         signal: AbortSignal.timeout(30000),
-        ...(body ? {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {}),
+        ...(payload ? {headers: {'Content-Type': 'application/json'}, body: payload} : {}),
       });
-      clear();
       const res = await pending;
       if (!live) return;
       if (!res.ok) {
@@ -94,12 +114,12 @@
         if (res.status === 404 || res.status === 405) { unsupported = true; status = null; return; }
         if (res.status === 413) { err = 'The request is too large for the controller (128 KiB per request).'; return; }
         const out = await res.json().catch(() => ({}));
-        err = redactText(String(out.error ?? '')) || `The controller refused the change (HTTP ${res.status}).`;
+        err = writeReasons.has(out.error) ? out.error : `The controller refused the change (HTTP ${res.status}).`;
         return;
       }
       const r = normalizeStatus(await res.json().catch(() => null));
       if (!r.ok) { err = 'The controller did not confirm the change. Refresh the binding status before trying again.'; return; }
-      status = r.view;
+      clear(); status = r.view;
       if (r.view.kind !== expect) err = 'The controller did not confirm the change. Refresh the binding status before trying again.';
     } catch (e) {
       if (live) err = e?.name === 'TimeoutError' ? 'The controller did not answer within 30 seconds.'
@@ -116,6 +136,7 @@
     await tick(); if (live) valueInput?.focus();
   }
   async function doSet() {
+    if (setNeed || busy || ui.busy || err) return;
     const hp = headerProblem(header.trim()), vp = valueProblem(valueInput?.value ?? '');
     if (hp || vp) { formErr = hp || vp; return; }
     formErr = '';
@@ -123,6 +144,7 @@
     await send('PUT', path, body, 'active');
   }
   async function doRotate() {
+    if (rotateNeed || busy || ui.busy || err) return;
     if (valueProblem(valueInput?.value ?? '')) { formErr = valueProblem(valueInput?.value ?? ''); return; }
     formErr = '';
     const body = {value: valueInput.value};
@@ -152,14 +174,14 @@
         {#if mode === 'set'}
           <form class="form" aria-label="Set credential binding for {rec.name}" onsubmit={e => { e.preventDefault(); doSet(); }} data-cred-set-form>
             <label class="field"><span>Header name</span>
-              <input bind:value={header} id="{uid}-header" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="{uid}-header-hint">
+              <input bind:value={header} id="{uid}-header" autocomplete="off" autocapitalize="off" spellcheck="false" disabled={busy || !!setNeed} aria-describedby={`${uid}-header-hint${err ? ` ${uid}-write-error` : ''}${formErr ? ` ${uid}-form-error` : ''}`}>
             </label>
             <p class="hint xs" id="{uid}-header-hint" data-cred-header-hint>One HTTP header name, no spaces: the exact header the controller will send, for example <code>Authorization</code> or <code>X-API-Key</code>. {header.trim() ? (headerProblem(header.trim()) || 'Valid name.') : ''}</p>
             <label class="field"><span>Secret value</span>
-              <input type="password" use:wipe bind:this={valueInput} autocomplete="off" autocapitalize="off" spellcheck="false" oninput={e => filled = !!e.currentTarget.value}>
+              <input type="password" disabled={busy || !!(mode === 'set' ? setNeed : rotateNeed)} aria-describedby={err ? `${uid}-write-error` : formErr ? `${uid}-form-error` : undefined} use:wipe bind:this={valueInput} autocomplete="off" autocapitalize="off" spellcheck="false" oninput={e => filled = !!e.currentTarget.value}>
             </label>
             <p class="hint xs">Stored encrypted on the controller. Never shown again, logged or kept in this browser.</p>
-            {#if formErr}<p class="hint xs" data-cred-form-problem>{formErr}</p>{/if}
+            {#if formErr}<p class="hint xs" role="alert" id="{uid}-form-error" data-cred-form-problem>{formErr}</p>{/if}
             <div class="cluster">
               <button type="submit" class="btn primary small" disabled={busy || ui.busy || !!err || !!setNeed || !header.trim() || !filled}>Store binding</button>
               <button type="button" class="btn small" onclick={() => { clear(); document.getElementById(`${uid}-set`)?.focus(); }}>Cancel</button>
@@ -180,10 +202,10 @@
         {#if mode === 'rotate'}
           <form class="form" aria-label="Rotate credential value for {rec.name}" onsubmit={e => { e.preventDefault(); doRotate(); }} data-cred-rotate-form>
             <label class="field"><span>New secret value</span>
-              <input type="password" use:wipe bind:this={valueInput} autocomplete="off" autocapitalize="off" spellcheck="false" oninput={e => filled = !!e.currentTarget.value}>
+              <input type="password" disabled={busy || !!(mode === 'set' ? setNeed : rotateNeed)} aria-describedby={err ? `${uid}-write-error` : formErr ? `${uid}-form-error` : undefined} use:wipe bind:this={valueInput} autocomplete="off" autocapitalize="off" spellcheck="false" oninput={e => filled = !!e.currentTarget.value}>
             </label>
             <p class="hint xs">Rotation keeps the approved header and endpoint. The new value is stored encrypted and is never shown again.</p>
-            {#if formErr}<p class="hint xs" data-cred-form-problem>{formErr}</p>{/if}
+            {#if formErr}<p class="hint xs" role="alert" id="{uid}-form-error" data-cred-form-problem>{formErr}</p>{/if}
             <div class="cluster">
               <button type="submit" class="btn primary small" disabled={busy || ui.busy || !!err || !!rotateNeed || !filled}>Store new value</button>
               <button type="button" class="btn small" onclick={() => { clear(); document.getElementById(`${uid}-rotate`)?.focus(); }}>Cancel</button>
@@ -193,9 +215,9 @@
         {:else}
           <div class="cluster">
             <button type="button" class="btn small" id="{uid}-rotate" disabled={busy || ui.busy || !!err || !!rotateNeed} onclick={openRotate}>Rotate value</button>
-            <RoleNeed need={rotateNeed} what="rotating the credential value" />
             <ConfirmButton small label="Remove binding" confirmLabel="Confirm remove binding" disabled={busy || ui.busy || !!err || !!removeNeed} onconfirm={doRemove} />
-            <RoleNeed need={removeNeed} what="removing the credential binding" />
+            {#if rotateNeed && rotateNeed !== removeNeed}<RoleNeed need={rotateNeed} what="rotating the credential value" />{/if}
+            <RoleNeed need={removeNeed} what={rotateNeed === removeNeed ? "rotating or removing the binding" : "removing the credential binding"} />
           </div>
         {/if}
       </div>
@@ -214,14 +236,14 @@
         {#if mode === 'set'}
           <form class="form" aria-label="Set credential binding for {rec.name}" onsubmit={e => { e.preventDefault(); doSet(); }} data-cred-set-form>
             <label class="field"><span>Header name</span>
-              <input bind:value={header} id="{uid}-header" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="{uid}-header-hint">
+              <input bind:value={header} id="{uid}-header" autocomplete="off" autocapitalize="off" spellcheck="false" disabled={busy || !!setNeed} aria-describedby={`${uid}-header-hint${err ? ` ${uid}-write-error` : ''}${formErr ? ` ${uid}-form-error` : ''}`}>
             </label>
             <p class="hint xs" id="{uid}-header-hint" data-cred-header-hint>One HTTP header name, no spaces: the exact header the controller will send, for example <code>Authorization</code> or <code>X-API-Key</code>. {header.trim() ? (headerProblem(header.trim()) || 'Valid name.') : ''}</p>
             <label class="field"><span>Secret value</span>
-              <input type="password" use:wipe bind:this={valueInput} autocomplete="off" autocapitalize="off" spellcheck="false" oninput={e => filled = !!e.currentTarget.value}>
+              <input type="password" disabled={busy || !!(mode === 'set' ? setNeed : rotateNeed)} aria-describedby={err ? `${uid}-write-error` : formErr ? `${uid}-form-error` : undefined} use:wipe bind:this={valueInput} autocomplete="off" autocapitalize="off" spellcheck="false" oninput={e => filled = !!e.currentTarget.value}>
             </label>
             <p class="hint xs">This is an explicit re-approval: the new binding replaces the tombstone. Stored encrypted, never shown again, logged or kept in this browser.</p>
-            {#if formErr}<p class="hint xs" data-cred-form-problem>{formErr}</p>{/if}
+            {#if formErr}<p class="hint xs" role="alert" id="{uid}-form-error" data-cred-form-problem>{formErr}</p>{/if}
             <div class="cluster">
               <button type="submit" class="btn primary small" disabled={busy || ui.busy || !!err || !!setNeed || !header.trim() || !filled}>Store binding</button>
               <button type="button" class="btn small" onclick={() => { clear(); document.getElementById(`${uid}-set`)?.focus(); }}>Cancel</button>
@@ -238,7 +260,7 @@
     {/if}
     {#if busy}<p class="hint" role="status" data-cred-busy>Updating the binding.</p>{/if}
     {#if err}
-      <div class="note warn" role="alert" data-cred-error>{err}
+      <div class="note warn" role="alert" id="{uid}-write-error" data-cred-error>{err}
         <button type="button" class="btn small" bind:this={retryRef} disabled={busy} onclick={reload}>Refresh binding status</button>
       </div>
     {/if}

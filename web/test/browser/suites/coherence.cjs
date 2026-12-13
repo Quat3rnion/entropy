@@ -69,6 +69,38 @@ function fakeReady(t, body, status = 200) { const st = {body, gets: 0}; fake(t.p
 const PERM_AGENTS = ['reviewer', 'worker'];
 
 module.exports = suite('coherence', [
+  {name: '5.06: expand a long plugin panel and scroll to its last setting without losing input', viewports: ['mobile', 'desktop'], needs: ['project'], noWaitRows: true, fn: async t => {
+    const p = PL('panel-test', {enabled: true, trusted: true, status: 'enabled', granted: ['ui:panels']});
+    Object.assign(p, {revision: 'rev-1', runtime: 'ts-wasm', panels: [{id: 'form', kind: 'view', title: 'Settings', html: '<label>First <input></label><div style="height:2000px"></div><label>Last <input></label>'}]});
+    fakePlugins(t, {plugins: [p]});
+    await open(t, 'plugins'); await t.page.getByRole('button', {name: 'Open panel'}).click();
+    const frame = t.page.locator('[data-plugin-frame]'), doc = frame.contentFrame();
+    assert.equal(await frame.getAttribute('sandbox'), 'allow-scripts');
+    await doc.getByLabel('First').fill('keep me');
+    await frame.scrollIntoViewIfNeeded(); await t.shot(`plugin-panel-${t.vpName}.png`);
+    const toggle = t.page.getByRole('button', {name: 'Expand Settings'});
+    const compact = (await frame.boundingBox()).height;
+    await toggle.press('Enter', {timeout: 2500});
+    assert.ok((await frame.boundingBox()).height > compact);
+    if (t.vpName === 'mobile') {
+      await frame.evaluate(e => e.scrollIntoView({block: 'center'}));
+      const box = await frame.boundingBox(), x = box.x + box.width / 2, y = Math.min(t.vp.height - 140, box.y + box.height - 30);
+      const touch = await t.ctx.newCDPSession(t.page);
+      await touch.send('Emulation.setTouchEmulationEnabled', {enabled: true});
+      for (const [type, delta] of [['touchStart', 0], ['touchMove', 50], ['touchMove', 150], ['touchMove', 220], ['touchEnd', 220]]) {
+        await touch.send('Input.dispatchTouchEvent', {type, touchPoints: type === 'touchEnd' ? [] : [{x, y: y - delta}]});
+      }
+      await doc.locator('html').evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+      assert.ok(await doc.locator('html').evaluate(() => scrollY > 0), 'a swipe inside the panel scrolls its content');
+      await touch.detach();
+    }
+    await doc.getByLabel('First').focus(); await t.page.keyboard.press('Tab');
+    assert.ok(await doc.getByLabel('Last').evaluate(e => document.activeElement === e && scrollY > 0 && e.getBoundingClientRect().bottom <= innerHeight));
+    await t.shot(`plugin-panel-last-${t.vpName}.png`);
+    await t.page.getByRole('button', {name: 'Reduce Settings'}).press('Enter');
+    assert.equal(await doc.getByLabel('First').inputValue(), 'keep me');
+    await noOverflow(t);
+  }},
   // ================= plugins =================
   {name: 'plugins: a proposal, an enabled and a disabled plugin show manifest, scope, status and granted capabilities; a proposal has no granted capabilities and says so; docs/plugin-api.md is named', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakePlugins(t, {plugins: [PL('alpha-plugin', {status: 'proposed'}), PL('beta-plugin', {status: 'enabled', enabled: true, trusted: true, granted: ['hooks:observe', 'storage'], scope: {type: 'project', id: P(t)}}), PL('gamma-plugin', {status: 'disabled', trusted: true, granted: ['storage']})]});

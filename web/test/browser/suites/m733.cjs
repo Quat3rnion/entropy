@@ -2,7 +2,7 @@
 // are mocked with page.route, so the read-only pass writes nothing (PUT/DELETE/POST are answered by the mock before the harness guard).
 // The fixture is realistic: 30 UTC days with weekend gaps, 3 models (one unpriced), 2 projects plus unassigned work, a mixed-cost day and
 // an all-unpriced day. The live test only reads: on a controller without /api/stats it checks the honest 404 state.
-const {suite, assert} = require('../lib.cjs');
+const {suite, assert, BASE, blockWrites} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'm733');
 const {json} = require('./_shared.cjs');
@@ -104,6 +104,67 @@ const moreFilters = t => t.page.locator('[data-stats-more]');
 const showFilters = async t => { const b = moreFilters(t); if (await b.count() && await b.getAttribute('aria-expanded') === 'false') await b.click(); };
 
 module.exports = suite('m733', [
+  {name: '5.14 stats: a delayed project change never relabels the previous totals', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+    const st = mock(t); await open(t); await ready(t);
+    const gate = Promise.withResolvers();
+    await fake(t.page).route(['GET /api/stats'], async r => {
+      await gate.promise;
+      return json(r, {...st.fx, totals: {...st.fx.totals, requests: 73}});
+    });
+    try {
+      const pending = t.page.waitForRequest(r => new URL(r.url()).searchParams.get('project') === INFRA.id && new URL(r.url()).pathname === '/api/stats');
+      await t.page.locator(`[data-project-filter="${INFRA.id}"]`).click(); await pending;
+      assert.match(await t.page.locator('[data-stats-scope]').innerText(), /Infra scripts/);
+      await t.shot(`scope-pending-${t.vpName}.png`);
+      assert.equal(await tile(t, 'requests').count(), 0, 'previous request total under new project');
+      assert.doesNotMatch(await t.page.locator('[data-stats-scope]').innerText(), /read /);
+      assert.ok(await t.page.locator('[data-stats-loading]').isVisible());
+    } finally { gate.resolve(); }
+    await ready(t); assert.equal(await tile(t, 'requests').locator('[data-value]').innerText(), '73');
+    assert.match(await tile(t, 'cost').innerText(), /unpriced requests not included/);
+  }},
+  {name: '5.14 stats: tap a day to inspect, then explicitly filter', viewports: ['mobile'], needs: ['project'], fn: async t => {
+    const ctx = await t.browser.newContext({viewport: t.vp, hasTouch: true, isMobile: true});
+    await blockWrites(ctx, t.writes);
+    try {
+      const page = await ctx.newPage(), st = mock({...t, page});
+      page.on('pageerror', e => t.errors.push(e.message));
+      await page.goto(`${BASE}?project=${encodeURIComponent(t.data.projectId)}&view=stats`);
+      const row = st.fx.heatmap.find(r => r.cost === null);
+      const day = page.locator(`[data-heatmap] [data-date="${row.date}"]`); await day.waitFor();
+      const before = st.urls.length; await day.tap();
+      assert.equal(new URL(page.url()).searchParams.get('range'), null, 'tap applied a filter');
+      assert.equal(st.urls.length, before);
+      assert.match(await page.locator('[data-day-inspect]').innerText(), /unknown/);
+      const rect = await day.boundingBox(); assert.ok(rect.width >= 40 && rect.height >= 40);
+      if (process.env.SHOT_DIR) {
+        require('node:fs').mkdirSync(process.env.SHOT_DIR, {recursive: true});
+        await page.locator('[data-day-inspect]').scrollIntoViewIfNeeded();
+        await page.screenshot({path: require('node:path').join(process.env.SHOT_DIR, 'day-inspect-touch.png')});
+      }
+      await page.getByRole('button', {name: 'Filter to this day'}).tap();
+      await waitQuery({page}, st, p => p.get('from') === `${row.date}T00:00:00.000Z`, 'touch day');
+    } finally { await ctx.close(); }
+  }},
+  {name: '5.14 stats: a late project response cannot replace the current project error', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const st = mock(t); await open(t); await ready(t);
+    const gate = Promise.withResolvers(), pending = Promise.withResolvers();
+    await fake(t.page).route(['GET /api/stats'], async r => {
+      if (new URL(r.request().url()).searchParams.get('project') !== INFRA.id)
+        return json(r, {error: 'Statistics unavailable'}, 500);
+      pending.resolve(); await gate.promise; return json(r, st.fx);
+    });
+    try {
+      await pick(t, 'Project', /Infra scripts/); await pending.promise;
+      await t.page.locator('[data-this-project]').click();
+      await t.page.locator('[data-stats-error]').waitFor();
+      const late = t.page.waitForResponse(r => new URL(r.url()).pathname === '/api/stats' && new URL(r.url()).searchParams.get('project') === INFRA.id);
+      gate.resolve(); await (await late).finished();
+      await t.page.evaluate(() => new Promise(requestAnimationFrame));
+      assert.match(await t.page.locator('[data-stats-error]').innerText(), /Statistics unavailable/);
+      assert.equal(await tile(t, 'requests').count(), 0);
+    } finally { gate.resolve(); }
+  }},
   {name: 'Panel polish: a Stats poll keeps the current summary and refresh control stable', viewports: ['mobile'], needs: ['project'], fn: async t => {
     await t.page.clock.install();
     const st = mock(t);
@@ -161,7 +222,7 @@ module.exports = suite('m733', [
     const day = hm.locator(`[data-date="${date}"]`);
     await day.focus();
     assert.match(await day.getAttribute('aria-label'), estimate);
-    assert.match(await hm.locator('[data-heatmap-tip]').innerText(), estimate);
+    assert.match(await hm.locator('[data-day-inspect]').innerText(), estimate);
     await hm.locator('[data-chart-table] summary').click();
     assert.match(await hm.locator('[data-chart-table] tbody').innerText(), estimate);
     await cost.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`estimate-stats-${t.vpName}.png`);
@@ -219,6 +280,7 @@ module.exports = suite('m733', [
     let q = await waitQuery(t, st, p => p.get('from') === '2026-11-20T00:00:00.000Z', 'custom from'); assert.equal(q.get('to'), '2026-11-25T23:59:59.999Z', 'the end day is included');
     const s = new URLSearchParams(await t.page.evaluate(() => location.search)); assert.deepEqual([s.get('range'), s.get('from'), s.get('to')], ['custom', '2026-11-20', '2026-11-25']);
     const day = st.fx.heatmap[3].date; await t.page.locator(`[data-heatmap] [data-date="${day}"]`).click();
+    await t.page.getByRole('button', {name: 'Filter to this day'}).click();
     q = await waitQuery(t, st, p => p.get('from') === `${day}T00:00:00.000Z`, 'heatmap day'); assert.equal(Date.parse(q.get('to')) - Date.parse(q.get('from')), DAY - 1);
   }},
   {name: 'm733 tiles: cost is the known subtotal with the unpriced count in warning tone; unknown values say unknown, never 0; the cost note names the price source', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
@@ -312,7 +374,7 @@ module.exports = suite('m733', [
     assert.ok(await p.locator('[data-role-need=admin]').count() >= 2); assert.match(await p.locator('[data-role-need=admin] [data-info-pop]').first().textContent(), /Needs the admin role/);
     assert.ok(await t.page.locator('[data-set-price]').isEnabled(), 'Set price still opens the form to read the price');
   }},
-  {name: 'm733 keyboard: presets, the chart plot (arrows read buckets), the calendar (arrows move days, Enter narrows), sort headers and the project select work without a mouse', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'm733 keyboard: presets, the chart plot (arrows read buckets), the calendar (arrows inspect days, Tab reaches Filter), sort headers and the project select work without a mouse', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = mock(t); await open(t); await ready(t);
     await showFilters(t); await t.page.locator('[data-preset="30d"]').focus(); await t.page.keyboard.press('Enter'); await waitQuery(t, st, p => Math.abs(Date.parse(p.get('to')) - Date.parse(p.get('from')) - 30 * DAY) < 5000, '30d by key');
     const plot = t.page.locator('[data-stats-chart=usage] [data-chart-plot]'); await plot.focus();
@@ -323,8 +385,11 @@ module.exports = suite('m733', [
     const lastDay = (await t.page.locator('[data-heatmap] .hm-grid .hm-cell').evaluateAll(l => l.map(e => e.dataset.date))).sort().pop(); assert.equal(d0, lastDay, 'the calendar starts on the last day');
     await t.page.keyboard.press('ArrowUp'); const d1 = await t.page.evaluate(() => document.activeElement.dataset.date); assert.equal(Date.parse(d0) - Date.parse(d1), DAY);
     await t.page.keyboard.press('ArrowLeft'); const d2 = await t.page.evaluate(() => document.activeElement.dataset.date); assert.equal(Date.parse(d1) - Date.parse(d2), 7 * DAY);
-    assert.match(await t.page.locator('[data-heatmap-tip]').innerText(), /requests/);
-    await t.page.keyboard.press('Enter'); await waitQuery(t, st, p => p.get('from') === `${d2}T00:00:00.000Z`, 'Enter on a day');
+    assert.match(await t.page.locator('[data-day-inspect]').innerText(), /requests/);
+    const before = st.urls.length;
+    await t.page.keyboard.press('Enter'); assert.equal(st.urls.length, before, 'inspecting changes filters');
+    await t.page.keyboard.press('Tab'); assert.equal(await t.page.evaluate(() => document.activeElement.textContent.trim()), 'Filter to this day');
+    await t.page.keyboard.press('Enter'); await waitQuery(t, st, p => p.get('from') === `${d2}T00:00:00.000Z`, 'filter inspected day');
     const th = t.page.locator('[data-stats-table=model] [data-sort-key=requests]'); await th.focus(); await t.page.keyboard.press('Enter');
     assert.equal(await t.page.locator('[data-stats-table=model] th[aria-sort]').innerText().then(s => s.trim().startsWith('Requests')), true);
     await showFilters(t); const combo = t.combo('Project'); await combo.scrollIntoViewIfNeeded(); await t.page.waitForTimeout(250); await combo.focus(); await t.page.locator('ul[role=listbox]').waitFor(); await t.page.keyboard.type('Infra'); await t.page.waitForTimeout(100);

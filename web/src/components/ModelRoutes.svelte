@@ -1,4 +1,5 @@
 <script>
+  import {takeFailure} from '../lib/inlineFailure.js';
   // Model routes in Agents: which provider and model answers for an agent, with ordered fallbacks (GET/POST /api/model-routes, DELETE /api/model-routes/:key).
   // Providers, projects, agent keys and models are chosen from loaded data; this page types no id. The controller takes the first usable target and
   // answers with an error when none is usable. It stores no secret in a route.
@@ -57,17 +58,18 @@
 
   // 2.03: the form opens below every route. Edit and Add move the focus to its heading (its first fields are searchable selects,
   // which open their list on focus); Cancel, Save and Delete give the focus back to the trigger, or to Add route.
+  let saveError = $state('');
   let trigger = null, addBtn = $state();
-  const open = (r, event) => { trigger = opener(event); ed = {key: r?.key ?? ''}; f = r ? routeToForm(r) : blankRoute(); revealEditor('mr-form', ['#mf-h']); };
+  const open = (r, event) => { if (adminNeed || ui.busy) return; saveError = ''; trigger = opener(event); ed = {key: r?.key ?? ''}; f = r ? routeToForm(r) : blankRoute(); revealEditor('mr-form', ['#mf-h']); };
   const close = () => { ed = null; f = blankRoute(); returnFocus(trigger, addBtn); };
   const setProvider = (t, id) => { t.model = provider(id)?.model ?? ''; };
   const addFallback = () => { f.fallbacks = [...f.fallbacks, blankTarget()]; };
   const dropFallback = i => { f.fallbacks = f.fallbacks.filter((_, k) => k !== i); };
   const move = (i, d) => { f.fallbacks = moveItem(f.fallbacks, i, i + d); };
 
-  const save = () => { const key = f.key.trim(); return submit(async () => {
+  const save = async () => { if (adminNeed || ui.busy || problem) return; saveError = ''; const key = f.key.trim(); const ok = await submit(async () => {
     await post('/model-routes', routePayload(f)); close(); await loadRoutes(); return key;
-  }, k => `Route for ${k} saved.`, key); };
+  }, k => `Route for ${k} saved.`, key); if (!ok) saveError = takeFailure(); };
   const remove = r => submit(async () => {
     await del(`/model-routes/${enc(r.key)}`); await loadRoutes();
     if ((routes ?? []).some(x => x.key === r.key)) throw new Error(`The controller answered but the route for "${r.key}" is still listed.`);
@@ -105,7 +107,7 @@
     </ol>
     {#if !r.fallbacks.length}<p class="hint xs">No fallback. If the primary target is not usable, the controller tries the next route.</p>{/if}
     <div class="cluster" style="margin-top:var(--s-2)">
-      <button class="btn small" disabled={ui.busy} onclick={e => open(r, e)} aria-label="Edit the route for {r.key}">Edit</button>
+      <button class="btn small" disabled={ui.busy || !!adminNeed} onclick={e => open(r, e)} aria-label="Edit the route for {r.key}">Edit</button>
       <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(r)} />
     </div>
   </li>
@@ -114,7 +116,7 @@
 <section class="panel" aria-labelledby="mr-h">
   <header><span class="cluster"><h2 id="mr-h">Model routes {#if routes}<span class="count">{routes.length}</span>{/if}</h2><InfoNote topic="model routes" data-routes-note>A route names a <b>primary</b> target and ordered <b>fallbacks</b>. The controller uses the <b>first usable</b> target: its provider is enabled and has a credential, or needs none. Chat and card runs read the route <code>orchestrator</code> first, then the route keyed by the project id. Chat can also send another key, chosen in its Model list. When no route has a usable target, the controller uses the first enabled provider with a credential and a default model; with none, the call is an error. Card runs do not read routes keyed by an agent name. A project route applies in that project only.</InfoNote></span>
     <div class="cluster"><button class="btn small" onclick={() => { loadRoutes(); loadProviders(true); }}>Refresh</button>
-      <button bind:this={addBtn} class="btn small primary" disabled={!providers?.length || !!adminNeed} onclick={e => open(null, e)} aria-label="Add model route">Add route</button><RoleNeed need={adminNeed} what="Add route" /></div></header>
+      <button bind:this={addBtn} class="btn small primary" disabled={!providers?.length || !!adminNeed} onclick={e => open(null, e)} aria-label="Add model route">Add route</button><RoleNeed need={adminNeed} what="changing model routes" /></div></header>
   <div class="body">
     {#if provErr}<p class="note bad" role="alert">Providers could not be read, so routes cannot be edited: {provErr}</p>
     {:else if providers && !providers.length}<p class="note warn" role="status">The controller lists no providers. Add one under Providers first; a route chooses among them.</p>{/if}
@@ -132,7 +134,7 @@
   </div>
 </section>
 
-{#if ed}
+{#if ed && !adminNeed}
   <section class="panel" id="mr-form" aria-labelledby="mf-h">
     <header><h2 id="mf-h" tabindex="-1">{ed.key ? `Edit the route for ${ed.key}` : 'Add model route'}</h2></header>
     <form class="body form narrow" onsubmit={e => { e.preventDefault(); if (!problem) save(); }} aria-label="Model route">
@@ -150,6 +152,7 @@
           empty="The controller has no projects." placeholder="Search projects" />
       {/if}
 
+      <p class="hint">Saving this route changes the primary target and fallbacks for the selected scope. It does not change the agent definition or tool policy.</p>
       <fieldset class="targets"><legend>Targets, first usable wins</legend>
         <div class="tgt" data-form-target="0">
           <p class="eyebrow">Primary</p>
@@ -173,7 +176,8 @@
         <p class="hint xs">Recorded and discovered models.<InfoNote topic="model lists">Models are the one on the provider record plus the ones the controller discovered from its endpoint. Refresh asks the endpoint again.</InfoNote></p>
       </fieldset>
 
-      <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !!adminNeed}>{ed.key ? 'Save changes' : existing ? 'Replace route' : 'Save route'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>
+      <div class="cluster"><button class="btn primary" aria-describedby={saveError ? `route-error-${uid}` : undefined} disabled={ui.busy || !!problem || !!adminNeed}>{ed.key ? 'Save changes' : existing ? 'Replace route' : 'Save route'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>
+      {#if saveError}<p class="note bad" role="alert" id="route-error-{uid}" data-route-error>{saveError}</p>{/if}
       {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
     </form>
   </section>

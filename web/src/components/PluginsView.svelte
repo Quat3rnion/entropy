@@ -11,6 +11,7 @@
   import PluginFrame from './PluginFrame.svelte';
   import PluginSettingsForm from './PluginSettingsForm.svelte';
   import {pluginTrust} from '../lib/plugin-panels.js';
+  import {invalidateCatalogue} from '../lib/catalogueReads.js';
   import {ui, submit, isBusy, need, projectRows, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/plugins'));
@@ -37,6 +38,10 @@
   async function loadRc(id) { receipts[id] = {loading: true}; try { receipts[id] = {list: await api(`/plugins/${enc(id)}/receipts?limit=30`)}; } catch (e) { receipts[id] = {error: e.message}; } }
   onMount(() => { load(); loadAll(); });
   const setErr = (id, m) => { rowErr[id] = m; };
+  // Only enabled, trusted packages with the tools grant can contribute dispatch names.
+  function registrationChanged(p) {
+    if (p?.revision && p.enabled && grantedCaps(p).includes('tools')) invalidateCatalogue(pluginScope(p).id);
+  }
   // 1.06: scoped keys. Each plugin holds its own key, an install holds the install key and an emit holds the emit key. A package
   // build that runs for minutes does not block the rest of the app or another plugin; a second press on the same target starts nothing.
   const pluginKey = id => `plugin:${id}`, INSTALL = 'plugins:install', EMIT = 'plugins:emit';
@@ -54,7 +59,7 @@
     const id = p.manifest.id;
     if (isBusy(pluginKey(id))) return false;
     setErr(id, '');
-    return scoped(pluginKey(id), label, p.manifest.name, async () => { await fn(); await load(); if (openRc === id) await loadRc(id); await loadAll(); }, msg, m => setErr(id, m));
+    return scoped(pluginKey(id), label, p.manifest.name, async () => { const saved = await fn(); registrationChanged(p); registrationChanged(saved); await load(); if (openRc === id) await loadRc(id); await loadAll(); }, msg, m => setErr(id, m));
   }
   let installErr = $state('');
   const install = () => { installErr = ''; const name = f.name.trim(); return scoped(INSTALL, `Installing plugin ${name}`, name, async () => { const r = await post('/plugins', pluginPayload(f)); showForm = false; f = blankPlugin(); await load(); return r; }, r => `Installed ${r.manifest.name} as a proposal. It is not trusted and not running.`, m => { installErr = m; }); };
@@ -62,6 +67,7 @@
     installErr = ''; const source = location.trim();
     return scoped(INSTALL, `Installing plugin from ${installKind === 'git_url' ? 'Git' : 'a local package'}`, source, async () => {
       const r = await post('/plugins/install', {[installKind]: source}, 600000);
+      registrationChanged(list?.find(p => p.manifest.id === r.manifest.id));
       showForm = false; location = ''; await load(); return r;
     }, r => `Installed ${r.manifest.name} as a proposal. Review its grants to enable it.`, m => { installErr = m; });
   };
@@ -84,6 +90,7 @@
       if (g.p.revision) Object.assign(request, {revision: g.p.revision, allow_process: g.process});
       const r = await post(`/plugins/${enc(g.p.manifest.id)}/enable`, request, g.p.revision ? 300000 : undefined);
       if (!r?.enabled) throw new Error('The controller kept this plugin as a proposal: it was not enabled.');
+      return r;
     }, `${g.p.manifest.name} enabled with ${g.caps.length} ${g.caps.length === 1 ? 'capability' : 'capabilities'}.`, `Enabling ${g.p.manifest.name}`);
     failure = rowErr[g.p.manifest.id] ?? '';
     if (grant !== g) return;

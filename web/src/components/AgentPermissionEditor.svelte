@@ -1,7 +1,7 @@
 <script>
   // The controller evaluates and enforces the rules. The preview below only mirrors its rule so the operator can see which rule would win.
   import InfoNote from './InfoNote.svelte';
-  import {untrack} from 'svelte';
+  import {tick, untrack} from 'svelte';
   import RulePicker from './RulePicker.svelte';
   import {isAgentChange} from '../lib/agentChangeReview.js';
   import {ui, submit, need, projectLabel} from '../lib/store.svelte.js';
@@ -21,7 +21,7 @@
   let saved = $state(null), setErr = $state(''), saveError = $state(''), saveNotice = $state(''), def = $state('deny'), rules = $state([]);
   let savedFlag = $state('unknown'), savedErr = $state(''), defSel = $state();
   let blockedSave = $state(''), reloadingDraft = $state(false);
-  let probe = $state(''), sums = $state([]);
+  let probe = $state('');
   const order = $derived(permissionOrder(rules, saved?.order));
   const draft = $derived({default: def, rules, order});
   const firstSave = $derived(savedFlag === 'unsaved');
@@ -106,7 +106,14 @@
     rules = [...prior, {tool: '', permission: 'ask'}];
   }
   const dropRule = i => (rules = rules.filter((_, j) => j !== i));
-  const move = (i, d) => { const j = i + d; if (j < 0 || j >= rules.length) return; const x = [...rules]; [x[i], x[j]] = [x[j], x[i]]; rules = x; };
+  async function move(i, d, button) {
+    const j = i + d;
+    if (j < 0 || j >= rules.length) return;
+    const row = button.closest('.rule-acts'), x = [...rules];
+    [x[i], x[j]] = [x[j], x[i]]; rules = x;
+    await tick();
+    (button.disabled ? row.querySelector('button:not(:disabled)') : button)?.focus();
+  }
   const tone = p => (p === 'allow' ? 'ok' : p === 'ask' ? 'warn' : 'bad');
 </script>
 
@@ -144,23 +151,23 @@
     <h3 class="eyebrow">Rules {rules.length ? `(${rules.length})` : ''}</h3>
     {#if !rules.length}<p class="hint">No rules. Every tool gets the default.</p>{/if}
     <ol class="plain rules" aria-label="Rules for {agent}">
-      {#each rules as r, i (i)}
+      {#each rules as r, i (r)}
         {@const legacy = typeof r.pattern === 'string'}
         {@const bad = legacy ? patternProblem(r.pattern) : ''}
         <li class="rule" data-rule={i}>
           {#if legacy}
-            <RulePicker project={scope} class="grow" label="Tool pattern" note="(legacy)" bind:value={r.pattern} mode="legacy" placeholder="read* or read_file" invalid={r.pattern !== '' && !!bad} summaryId="rm-{i}" bind:summary={sums[i]} />
+            <RulePicker project={scope} class="grow" label="Tool pattern" note="(legacy)" bind:value={r.pattern} mode="legacy" placeholder="read* or read_file" invalid={r.pattern !== '' && !!bad} summaryId="rm-{i}" bind:summary={r.summary} />
           {:else}
-            <RulePicker project={scope} class="grow" label="Tool pattern" bind:value={r.tool} mode={r.literal ? 'literal' : 'glob'} readonly={r.literal} placeholder="read, read* or mcp" summaryId="rm-{i}" bind:summary={sums[i]} />
+            <RulePicker project={scope} class="grow" label="Tool pattern" bind:value={r.tool} mode={r.literal ? 'literal' : 'glob'} readonly={r.literal} placeholder="read, read* or mcp" summaryId="rm-{i}" bind:summary={r.summary} />
           {/if}
           <label class="field"><span>Permission</span>
             <select bind:value={r.permission}>{#each PERMISSIONS as p (p)}<option value={p}>{p}</option>{/each}</select></label>
           <span class="cluster rule-acts">
-            <button type="button" class="btn small ghost" disabled={i === 0} onclick={() => move(i, -1)} aria-label="Move rule {i + 1} up">Up</button>
-            <button type="button" class="btn small ghost" disabled={i === rules.length - 1} onclick={() => move(i, 1)} aria-label="Move rule {i + 1} down">Down</button>
+            <button type="button" class="btn small ghost" disabled={i === 0} onclick={e => move(i, -1, e.currentTarget)} aria-label="Move rule {i + 1} up">Up</button>
+            <button type="button" class="btn small ghost" disabled={i === rules.length - 1} onclick={e => move(i, 1, e.currentTarget)} aria-label="Move rule {i + 1} down">Down</button>
             <button type="button" class="btn small" onclick={() => dropRule(i)} aria-label="Remove rule {i + 1}">Remove</button></span>
           {#if r.pattern !== '' && bad}<p class="hint bad-t">{bad}</p>{/if}
-          <p class="hint" id="rm-{i}" class:bad-t={sums[i]?.tone === 'bad'} data-matches>{sums[i]?.text ?? ''}{#if sums[i]?.retry}{' '}<button type="button" class="link" onclick={sums[i].retry}>Retry</button>{/if}</p>
+          <p class="hint" id="rm-{i}" class:bad-t={r.summary?.tone === 'bad'} data-matches>{r.summary?.text ?? ''}{#if r.summary?.retry}{' '}<button type="button" class="link" onclick={r.summary.retry}>Retry</button>{/if}</p>
           {#if !legacy}
             <details class="rule-resource" open={PERMISSION_FIELDS.some(field => !!r[field])}>
               <summary class="small">Resource matchers{r.literal ? ' (exact approval)' : ''}{r.project ? ` · ${projectLabel(r.project)}` : ''}</summary>
@@ -193,10 +200,10 @@
   </fieldset>
   {#if blockedSave}
     <div class="note warn">
-      <p role="alert">{blockedSave} Nothing was saved. Reloading replaces this draft.</p>
+      <div role="alert"><p>{blockedSave}</p><p>No policy changes were sent. Reloading replaces only the policy draft.</p></div>
       <button type="button" class="btn small" disabled={ui.busy || reloadingDraft} onclick={() => reload(true)}>Reload current policy</button>
     </div>
-  {:else if embedded && saveError}<p class="note bad" role="alert">{saveError}</p>
+  {:else if embedded && saveError}<p class="note bad" role="alert">Policy save was not confirmed: {saveError}</p>
   {:else if embedded && saveNotice && !dirty}<p class="note ok" role="status">{saveNotice}</p>{/if}
 
   <div class="item-card" data-preview>

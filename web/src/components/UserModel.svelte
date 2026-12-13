@@ -1,4 +1,6 @@
 <script>
+  import {takeFailure} from '../lib/inlineFailure.js';
+  import {needText} from '../lib/auth.js';
   import {untrack} from 'svelte';
   import {api, del, enc, post, put} from '../lib/api.js';
   import {need, submit, ui} from '../lib/store.svelte.js';
@@ -7,11 +9,11 @@
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import InfoNote from './InfoNote.svelte';
-  import RoleNeed from './RoleNeed.svelte';
 
   let profiles = $state(null), sessions = $state([]), profile = $state(''), session = $state('');
   let model = $state(null), error = $state(null), sourceError = $state(null), rowError = $state({}), loading = $state(false);
   let editing = $state(''), text = $state(''), merge = $state('');
+  let confirmAuto = $state(false);
   let readToken = 0, sourceToken = 0;
   const base = $derived(ui.project && profile ? modelPath(ui.project, profile) : '');
   const role = $derived(need('GET', base || '/projects/selected/profiles/general/user-model'));
@@ -34,7 +36,7 @@
   }
   async function read(path, reset = false) {
     const token = ++readToken;
-    if (reset) { model = null; session = ''; editing = ''; rowError = {}; }
+    if (reset) { confirmAuto = false; model = null; session = ''; editing = ''; rowError = {}; }
     error = null;
     if (!path || role) return;
     if (reset) loading = true;
@@ -66,8 +68,8 @@
     rowError[id] = '';
     const ok = await submit(fn, notice, 'Operator facts');
     if (path !== base) return;
-    if (!ok) rowError[id] = ui.failure;
-    else { editing = ''; await read(path); }
+    if (!ok) rowError[id] = takeFailure();
+    else { editing = ''; if (id === 'auto') confirmAuto = false; await read(path); }
   }
   const factPath = fact => `${base}/facts/${enc(fact.id)}`;
   const edit = (fact, changes) => write(fact.id, () => put(factPath(fact), changes), 'Fact updated.');
@@ -83,7 +85,7 @@
   </header>
   <div class="body">
     {#if !ui.project}<p class="hint">Open a project to inspect facts about its operator.</p>
-    {:else if role}<p class="note warn" role="status">Needs the operator role.</p><RoleNeed need={role} what="operator facts" />
+    {:else if role}<p class="note warn" role="status" data-role-reason>{needText(role)}</p>
     {:else if sourceError}<p class="note {sourceError.status === 404 ? 'warn' : 'bad'}" role={sourceError.status === 404 ? 'status' : 'alert'}>{sourceError.message}</p>
     {:else}
       <Combo label="Fact profile" options={profileChoices} bind:value={profile} loading={!profiles} empty="No active profiles." />
@@ -96,8 +98,12 @@
             <button class="btn" disabled={disabled || !session} onclick={() => write('extract', () => post(`${base}/extract`, {session_id: session}), 'Extraction queued.')}>Propose facts</button>
           </div>
           <p class="hint">Extraction sends recent operator messages to the profile's configured model. It skips turns from before a profile switch or from before this feature was available.</p>
-          <label class="check"><input type="checkbox" checked={model.auto_accept} disabled={disabled}
-            onchange={e => { const value = e.currentTarget.checked; e.currentTarget.checked = model.auto_accept; write('extract', () => put(base, {auto_accept: value}), 'Fact acceptance setting saved.'); }} /> Automatically accept new facts for this profile</label>
+          <p class="hint" id="facts-auto-hint">When automatic acceptance is on, new facts enter future requests for this profile without review. Existing proposals do not change.</p>
+          <label class="check"><input type="checkbox" checked={model.auto_accept || confirmAuto} disabled={disabled} aria-describedby={rowError.auto ? 'facts-auto-hint facts-auto-error' : 'facts-auto-hint'}
+            onchange={e => { if (model.auto_accept) { e.currentTarget.checked = true; write('auto', () => put(base, {auto_accept: false}), 'Fact acceptance setting saved.'); } else confirmAuto = e.currentTarget.checked; }} /> Automatically accept new facts for this profile</label>
+          {#if confirmAuto}<div class="stack tight" data-auto-accept-confirm><p class="hint">After you turn this on, new facts are accepted immediately, without review.</p>
+            <div class="cluster"><button class="btn" {disabled} onclick={() => write('auto', () => put(base, {auto_accept: true}), 'Fact acceptance setting saved.')}>Turn on automatic acceptance</button><button class="btn" {disabled} onclick={() => confirmAuto = false}>Cancel</button></div></div>{/if}
+          {#if rowError.auto}<p class="note bad" role="alert" id="facts-auto-error">{rowError.auto}</p>{/if}
           {#if rowError.extract}<p data-row-error class="note bad" role="alert">{rowError.extract}</p>{/if}
           {#if model.jobs?.length}
             <details class="disclosure" open={pending}><summary>Extraction jobs</summary><div class="dbody">
@@ -128,7 +134,7 @@
                 </div>
                 {#if editing === fact.id}
                   <div class="form narrow">
-                    <label class="field"><span>Fact text</span><textarea rows="2" maxlength="500" bind:value={text}></textarea></label>
+                    <label class="field"><span>Fact text</span><textarea rows="2" maxlength="500" bind:value={text} aria-describedby={rowError[fact.id] ? `fact-error-${fact.id}` : undefined}></textarea></label>
                     <Combo label="Merge evidence from another fact" options={mergeOptions(fact)} bind:value={merge} clearable empty="No other facts in this profile." />
                     <div class="cluster">
                       {#if merge}<ConfirmButton small label="Merge and save" confirmLabel="Confirm merge" disabled={disabled || !text.trim()} onconfirm={() => edit(fact, {text, merge_id: merge})} />
@@ -137,7 +143,7 @@
                     </div>
                   </div>
                 {/if}
-                {#if rowError[fact.id]}<p data-row-error class="note bad" role="alert">{rowError[fact.id]}</p>{/if}
+                {#if rowError[fact.id]}<p id="fact-error-{fact.id}" data-row-error class="note bad" role="alert">{rowError[fact.id]}</p>{/if}
               </li>
             {/each}
           </ul>

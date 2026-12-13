@@ -5,7 +5,7 @@
   //  - an MCP server can then be connected (POST /api/mcp/:id/connect) and each tool classified read-only or blocked (PUT /api/mcp/:id/access).
   // The API path is /api/extensions; the interface calls these skills and MCP servers.
   import InfoNote from './InfoNote.svelte';
-  import {onMount} from 'svelte';
+  import {invalidateCatalogue} from '../lib/catalogueReads.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import ConfigEditor from './ConfigEditor.svelte';
@@ -35,22 +35,30 @@
   const scopeOpts = $derived([{value: 'all', label: 'All scopes'}, {value: 'user', label: 'User (every project)'}, ...rows.map(p => ({value: p.id, label: `Project ${p.name || shortId(p.id)}`, sub: shortId(p.id)}))]);
   const addScopeOpts = $derived([{value: 'user', label: 'User (every project)'}, ...rows.map(p => ({value: `project:${p.id}`, label: `Project ${p.name || shortId(p.id)}`, sub: shortId(p.id)}))]);
   const problem = $derived(manualProblem(kind, f, looksLikeSecret));
-  let token = 0;
+  let token = 0, reading = false;
   async function load() {
     const my = ++token;
+    reading = true;
     try { const r = await api(mcp ? '/mcp' : '/skills'); if (my === token) { for (const x of r) trust[x.id] ??= {ok: false, note: ''}; list = r; err = ''; } } catch (e) { if (my === token) { err = e.message; list = null; } }
+    finally { if (my === token) reading = false; }
   }
-  onMount(load);
   $effect(() => { reloadKey; load(); });
   const setErr = (id, m) => { rowErr[id] = m; };
-  async function act(r, fn, msg) { setErr(r.id, ''); const ok = await submit(async () => { await fn(); await load(); onchanged?.(); }, msg, r.name); if (!ok) setErr(r.id, ui.failure); return ok; }
-  const install = r => act(r, async () => { const x = trust[r.id]; await post(`/extensions/${enc(r.id)}/install`, {trusted: x.ok, note: x.note.trim()}); trust[r.id] = {ok: false, note: ''}; }, `Approved ${r.name} with your note. It is not enabled yet.`);
+  const changed = r => { if (mcp) invalidateCatalogue(scopeOf(r).id); };
+  function accept(r, saved) {
+    changed(r);
+    // A Refresh or Connect in flight may also have changed other rows.
+    if (reading || !list || saved?.id !== r.id || (!saved.deleted && saved.kind !== kind)) return load();
+    list = saved.deleted ? list.filter(x => x.id !== r.id) : list.map(x => x.id === r.id ? saved : x);
+  }
+  async function act(r, fn, msg) { setErr(r.id, ''); const ok = await submit(async () => { const saved = await fn(); await accept(r, saved); onchanged?.(); }, msg, r.name); if (!ok) setErr(r.id, ui.failure); return ok; }
+  const install = r => act(r, async () => { const x = trust[r.id]; const saved = await post(`/extensions/${enc(r.id)}/install`, {trusted: x.ok, note: x.note.trim()}); trust[r.id] = {ok: false, note: ''}; return saved; }, `Approved ${r.name} with your note. It is not enabled yet.`);
   const enable = (r, on) => act(r, () => post(`/extensions/${enc(r.id)}/enable`, {enabled: on}), `${r.name} ${on ? 'enabled' : 'disabled'}.`);
   const remove = r => act(r, () => del(`/extensions/${enc(r.id)}`), `Removed ${r.name}.`);
   const addIt = () => submit(async () => { const r = await post('/extensions', manualPayload(kind, f)); f = mcp ? blankMcp() : blankSkill(); showAdd = false; await load(); onchanged?.(); return r; }, r => `Added ${r.name} as an untrusted proposal. It is not approved and not enabled.`, f.name.trim());
   async function connect(r) {
     setErr(r.id, ''); conn[r.id] = {loading: true};
-    try { const res = connectOutcome(await post(`/mcp/${enc(r.id)}/connect`, {})); conn[r.id] = {res}; if (res.ok) await load(); }
+    try { const res = connectOutcome(await post(`/mcp/${enc(r.id)}/connect`, {})); conn[r.id] = {res}; if (res.ok) { changed(r); await load(); } }
     catch (e) { conn[r.id] = {error: e.message}; }
   }
   const setAccess = (r, tool, access) => act(r, () => put(`/mcp/${enc(r.id)}/access`, {tool, access}), `${tool}: ${access === 'read_only' ? 'read-only, agents may call it' : 'blocked'}.`);
@@ -166,7 +174,7 @@
                 <McpCredential rec={r} />
               {/if}
 
-              {#if openId === r.id && isTrusted(r)}<ConfigEditor rec={r} onsaved={load} />{/if}
+               {#if openId === r.id && isTrusted(r)}<ConfigEditor rec={r} onsaved={saved => accept(r, saved)} />{/if}
               {#if rowErr[r.id]}<p class="note bad" role="alert" data-row-error>{rowErr[r.id]}</p>{/if}
             </li>
           {/each}

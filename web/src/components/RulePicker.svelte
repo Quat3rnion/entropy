@@ -1,22 +1,10 @@
-<script module>
-  // One read per scope and page load, shared by the tool and MCP fields.
-  import {api} from '../lib/api.js';
-  const cache = new Map();
-  function read(path) {
-    if (!cache.has(path)) cache.set(path, api(path).catch(e => { cache.delete(path); throw e; }));
-    return cache.get(path);
-  }
-  // Retry in one picker reads the list again for every picker in that scope.
-  const listeners = new Set();
-  function reread(path) { cache.delete(path); listeners.forEach(fn => fn(path)); }
-</script>
-
 <script>
   // Rule and allowlist picker (M7.40): an editable ARIA combobox. The list shows the tools the controller reports, grouped by source,
   // and filters as you type. The typed text is the value (a rule pattern can name tools that are not listed yet); the first entry,
   // "Use pattern ...", keeps it and says what it matches now. The matching mirrors the controller (lib/toolcatalog.js).
   // With `multiple`, Enter adds the active entry as a chip (an allowlist); typed text without Enter is reported through `pending` and the page saves it too.
   import {untrack} from 'svelte';
+  import {readCatalogue, watchCatalogue, retryCatalogue} from '../lib/catalogueReads.js';
   import {catalogueOptions, matchSummary, pickerMatches, customEntry, splitNames} from '../lib/toolcatalog.js';
   import {ui} from '../lib/store.svelte.js';
 
@@ -43,22 +31,21 @@
   async function load(request, current) {
     loadErr = null;
     data = null;
-    try { const rows = await read(request); if (current()) data = rows; }
+    try { const rows = await readCatalogue(request); if (current()) data = rows; }
     catch (e) { if (current()) loadErr = e; }
   }
   $effect(() => {
     const request = path;
     let generation = 0;
-    const fn = key => {
-      if (key !== request) return;
+    const fn = () => {
       const readId = ++generation;
       load(request, () => readId === generation);
     };
-    fn(request);
-    listeners.add(fn);
-    return () => { generation++; listeners.delete(fn); };
+    fn();
+    const stop = watchCatalogue(request, fn);
+    return () => { generation++; stop(); };
   });
-  const retry = () => reread(path);
+  const retry = () => retryCatalogue(path);
 
   const options = $derived(catalogueOptions(data, source, serverPattern, mode));
   const names = $derived(options.map(o => o.value));

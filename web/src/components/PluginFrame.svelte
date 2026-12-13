@@ -6,6 +6,7 @@
 
   let {plugin, panel, grants} = $props();
   let frame = $state();
+  let expanded = $state(false);
   const channel = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
   const doc = $derived(pluginPanelDocument(panel.html, channel));
   onMount(() => {
@@ -38,5 +39,7 @@
   });
 </script>
 
-<iframe bind:this={frame} class="ia-frame" sandbox={SANDBOX} srcdoc={doc} title={panel.title}
-  style:height={panel.kind === 'card' ? '160px' : '300px'} referrerpolicy="no-referrer" data-plugin-frame></iframe>
+<button type="button" class="btn small" aria-controls={'panel-' + channel} aria-pressed={expanded}
+  onclick={() => expanded = !expanded}>{expanded ? 'Reduce' : 'Expand'} {panel.title}</button>
+<iframe bind:this={frame} id={'panel-' + channel} class="ia-frame" sandbox={SANDBOX} srcdoc={doc} title={panel.title}
+  style:height={expanded ? 'max(300px, calc(100dvh - var(--chrome-h) - var(--foot-h) - 2 * var(--ctl)))' : panel.kind === 'card' ? '160px' : '300px'} referrerpolicy="no-referrer" data-plugin-frame></iframe>

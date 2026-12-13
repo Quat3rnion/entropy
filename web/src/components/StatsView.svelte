@@ -62,7 +62,13 @@
       if (e.status === 404) { absent = true; data = null; err = ''; } else { absent = false; err = e.message; }
     } finally { if (t === token) loading = false; }
   }
-  $effect(() => { JSON.stringify(filters); untrack(load); });
+  $effect(() => {
+    JSON.stringify(filters);
+    // Only retain the last successful read for refreshes of the same filters.
+    ++token;
+    data = null; loadedAt = 0; absent = false; err = ''; loading = false;
+    untrack(load);
+  });
   onMount(() => {
     api('/providers').then(p => { providers = Array.isArray(p) ? p : []; }, e => { providersError = e.status === 404 ? 'this controller has no providers endpoint (404)' : e.message; });
     const id = setInterval(() => { if (!document.hidden && !absent && !ui.busy && !loading) load({background: true}); }, POLL_MS);
@@ -71,8 +77,8 @@
 
   function preset(id) { filters.range = id; filters.from = ''; filters.to = ''; customOpen = false; }
   function applyCustom() { if (cProblem) return; filters.from = cFrom; filters.to = cTo; filters.range = 'custom'; }
-  function pickDay(d) { cFrom = d; cTo = d; customOpen = true; filters.from = d; filters.to = d; filters.range = 'custom'; }
-  function filterProject(id) { filters.project = id; document.getElementById('stats-h')?.scrollIntoView({block: 'start'}); }
+  function pickDay(d) { cFrom = d; cTo = d; customOpen = true; filters.from = d; filters.to = d; filters.range = 'custom'; document.getElementById('stats-h')?.focus(); }
+  function filterProject(id) { filters.project = id; document.getElementById('stats-h')?.focus(); }
   function setPrice(m) { prefill = {provider_id: m.provider_id, model_id: m.model_id, n: Date.now()}; }
 
   const projectOpts = $derived([{value: 'all', label: 'All projects', sub: 'every project and unassigned work'}, ...(ui.projects ?? []).map(p => ({value: p.id, label: p.name || p.id, sub: p.id}))]);
@@ -136,7 +142,7 @@
 </script>
 
 <div class="stack" data-stats>
-  <div class="view-head"><h2 id="stats-h" style="font-size:var(--fs-lg)">Statistics</h2><InfoNote topic="the Stats view">Requests, tokens, cache use, cost, speed and tool calls that the controller recorded, for a range and for one project or all. Cost uses models.dev prices or an override; a request without a price is <b>unpriced</b>, and its cost is unknown, never $0. Buckets of a day or a week are UTC days; hour buckets show in {tz}.</InfoNote></div>
+  <div class="view-head"><h2 id="stats-h" tabindex="-1" style="font-size:var(--fs-lg)">Statistics</h2><InfoNote topic="the Stats view">Requests, tokens, cache use, cost, speed and tool calls that the controller recorded, for a range and for one project or all. Cost uses models.dev prices or an override; a request without a price is <b>unpriced</b>, and its cost is unknown, never $0. Buckets of a day or a week are UTC days; hour buckets show in {tz}.</InfoNote></div>
 
   <section class="panel" aria-labelledby="sf-h" data-stats-filters>
     <header><span class="cluster"><h2 id="sf-h">Filters</h2><span class="hint xs" data-stats-scope>{scopeText} · {rangeText}{loadedAt ? ` · read ${relTime(new Date(loadedAt).toISOString(), ui.now)}` : ''}</span></span>
@@ -235,7 +241,7 @@
         </div>
       </section>
       <section class="panel" aria-labelledby="st-heat-h" data-stats-heatmap>
-        <header><span class="cluster"><h2 id="st-heat-h">Daily activity</h2><InfoNote topic="the activity calendar">One square per UTC day, one column per week (Monday first). Darker means more. Choose a day to narrow the page to it.</InfoNote></span>
+        <header><span class="cluster"><h2 id="st-heat-h">Daily activity</h2><InfoNote topic="the activity calendar">One square per UTC day, one column per week (Monday first). Darker means more. Choose a day to inspect its activity, then filter to that day if needed.</InfoNote></span>
           <div class="seg" role="group" aria-label="Intensity" data-heat-metric>
             <button type="button" aria-pressed={heatMetric === 'requests'} onclick={() => (heatMetric = 'requests')}>Requests</button>
             <button type="button" aria-pressed={heatMetric === 'tokens'} onclick={() => (heatMetric = 'tokens')}>Tokens</button></div></header>

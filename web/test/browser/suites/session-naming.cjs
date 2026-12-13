@@ -65,7 +65,7 @@ module.exports = suite('session-naming', [
   }},
   {...spec, viewports: ['desktop'], name: 'A viewer cannot change naming or project preferences', fn: async t => {
     const writes = await settings(t, [], 'viewer');
-    await t.page.getByText('Only admins can change the naming model.').waitFor();
+    await t.page.locator('section[aria-labelledby=naming-heading] [data-role-need=admin]').waitFor();
     assert.ok(await t.page.getByLabel('Name new chats and sessions automatically').isDisabled());
     assert.ok(await t.page.getByLabel('Use automatic names in this project').isDisabled());
     assert.deepEqual(writes, []);

@@ -15,7 +15,7 @@
   const reset = () => { const d = d0(); text = d.text; hidden = d.hidden; err = ''; };
   async function save() {
     if (parsed.error || ui.busy) return; err = ''; done = null; const before = {trusted: rec.trusted, status: rec.status, note: rec.note ?? ''};
-    const ok = await submit(async () => { const r = await put(`/extensions/${enc(rec.id)}/config`, {config: parsed.value}); done = {same: before.trusted === r.trusted && before.status === r.status && before.note === (r.note ?? '')}; await onsaved?.(); return r; }, r => `Configuration of ${r.name} saved. Trust and enabled state were not changed.`, rec.name);
+    const ok = await submit(async () => { const r = await put(`/extensions/${enc(rec.id)}/config`, {config: parsed.value}); done = {same: before.trusted === r.trusted && before.status === r.status && before.note === (r.note ?? '')}; await onsaved?.(r); return r; }, r => `Configuration of ${r.name} saved. Trust and enabled state were not changed.`, rec.name);
     if (!ok) err = ui.failure; else hidden = false;
   }
 </script>

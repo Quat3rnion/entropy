@@ -70,6 +70,45 @@ const tab = (t, name) => t.page.getByRole('tab', {name, exact: true});
 const noExtensions = async t => { const txt = await t.page.locator('main').innerText(); assert.doesNotMatch(txt, /\bExtensions?\b/, 'the word Extensions is shown: ' + (txt.match(/.{0,40}\bExtensions?\b.{0,40}/)?.[0] ?? '')); };
 
 module.exports = suite('catalog', [
+  {name: '5.06: a cached permission picker follows MCP registration without reloading the page', viewports: ['desktop'], needs: ['project'], noWaitRows: true, fn: async t => {
+    const st = fakeCatalog(t, {mcp: [MC(1, {scope: {project: P(t)}})]});
+    const reads = [];
+    await fake(t.page).route(['GET /api/tools/catalogue'], r => {
+      const server = st.mcp[0], project = new URL(r.request().url()).searchParams.get('project');
+      reads.push(project);
+      const rows = project === P(t) && server.status === 'enabled' && server.config.access.search_docs === 'read_only'
+        ? [{name: 'search_docs', description: '', source: {kind: 'mcp', id: server.id, label: server.name}, input_schema: {}}] : [];
+      return json(r, rows);
+    });
+    H.fakePerm(t, {sets: {reviewer: {default: 'deny', rules: [{tool: 'mcp', server: 'Server 1', permission: 'allow'}]}}});
+    await t.open();
+    async function picker() {
+      await t.go('settings'); await t.page.locator('.cc-nav').getByRole('button', {name: 'Tool permissions', exact: true}).click();
+      await H.pick(t, 'Agent', /reviewer/);
+      return t.page.locator('[data-rule-picker=mcp-tools] [data-matches]').first();
+    }
+    assert.match(await (await picker()).innerText(), /No known MCP tools/);
+    await t.go('mcp');
+    const row = rec(t, 'ext-m1');
+    await row.getByRole('checkbox').check(); await row.getByLabel(/^Note/).fill('Reviewed local fixture.');
+    await row.getByRole('button', {name: 'Approve MCP server'}).click();
+    await row.getByRole('button', {name: 'Enable Server 1'}).click();
+    await row.locator('[data-connect]').click();
+    await row.locator('[data-tool=search_docs]').waitFor();
+    const beforeAccess = st.gets.length;
+    await row.locator('[data-tool=search_docs]').getByRole('button', {name: 'Read-only'}).click();
+    await row.locator('[data-tool=search_docs][data-access=read_only]').waitFor();
+    assert.equal(st.gets.length, beforeAccess, 'changing one tool does not read every registration again');
+    assert.match(await (await picker()).innerText(), /1 known MCP tools/);
+    await t.page.getByRole('combobox', {name: 'MCP tool name'}).press('ArrowDown');
+    await t.page.getByRole('option', {name: /search_docs/}).waitFor();
+    await t.page.keyboard.press('Escape');
+    await t.go('mcp'); await row.getByRole('button', {name: 'Disable Server 1'}).click();
+    await row.locator('[data-state]', {hasText: 'disabled'}).waitFor();
+    assert.match(await (await picker()).innerText(), /No known MCP tools/);
+    assert.deepEqual(reads, [P(t), P(t), P(t)], 'one shared catalogue read per visit after a registration change');
+    assert.ok(!st.gets.includes('skills'), 'no unrelated skill read');
+  }},
   {name: 'Registry state: switching sources during sync keeps the cursor and receipt on the original source', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
     fakeCatalog(t); fakeRegistry(t, {stats: STATS_READY});
     const {promise, resolve} = Promise.withResolvers();

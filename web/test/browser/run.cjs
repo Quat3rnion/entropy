@@ -58,6 +58,7 @@ names.push('auto-dispatch');
 names.push('sandbox-mode');
 names.push('settings-drafts');
 names.push('mcp-secrets');
+names.push('config-access');
 names.push('plan-review');
 names.push('pillnav');
 names.push('pairing');

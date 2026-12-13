@@ -44,6 +44,32 @@ async function openAgents(t, role, isNew = false) {
 }
 
 module.exports = suite('agent-policy', [
+  {name: 'agent editor: moving a populated rule keeps its picker, focus, preview and save scope', needs: ['project'], noWaitRows: true, viewports: ['desktop', 'mobile'], fn: async t => {
+    const fixture = await openAgents(t, 'admin');
+    const broad = {tool: 'read*', permission: 'allow'}, exact = {tool: 'read', permission: 'ask'};
+    fixture.policy.rules = [broad, exact];
+    await controller(t.page, 'agent-policy').json('GET /api/tools/catalogue', ['read', 'read_file'].map(name => ({name, description: '', source: {kind: 'builtin'}, input_schema: {type: 'object'}})));
+    await t.page.getByRole('button', {name: 'Edit project agent checker'}).click();
+    const dialog = t.page.getByRole('dialog'), rows = dialog.locator('[data-rule]');
+    const picker = i => rows.nth(i).getByLabel('Tool pattern');
+    const id = await picker(0).getAttribute('id');
+    await dialog.getByLabel(/System prompt/).fill('Draft definition.');
+    const probe = dialog.getByRole('combobox', {name: 'Tool name', exact: true});
+    await probe.fill('read'); await probe.press('Escape');
+    assert.match(await dialog.locator('[data-verdict]').innerText(), /ask: last matching rule 2/);
+    const down = rows.first().getByRole('button', {name: 'Move rule 1 down'});
+    await down.focus(); await down.press('Enter');
+    await t.shot(`moved-policy-${t.vpName}.png`);
+    assert.equal(await picker(1).getAttribute('id'), id, 'the moved rule lost its picker');
+    assert.ok(await rows.nth(1).getByRole('button', {name: 'Move rule 2 up'}).evaluate(el => el === document.activeElement));
+    assert.match(await rows.nth(1).locator('p[data-matches]').first().innerText(), /Matches 2 known tools/);
+    assert.match(await dialog.locator('[data-verdict]').innerText(), /allow: last matching rule 2/);
+    await dialog.getByRole('button', {name: 'Save policy'}).click();
+    await dialog.getByText('Permissions saved for checker.', {exact: true}).waitFor();
+    assert.deepEqual(fixture.calls, ['PUT policy']);
+    assert.deepEqual(fixture.policy.rules, [exact, broad]);
+    assert.equal(await dialog.getByLabel(/System prompt/).inputValue(), 'Draft definition.');
+  }},
   {name: 'agent editor: a newer policy is not overwritten by an open draft', needs: ['project'], noWaitRows: true, viewports: ['desktop', 'mobile'], fn: async t => {
     const fixture = await openAgents(t, 'admin');
     await t.page.getByRole('button', {name: 'Edit project agent checker'}).click();
@@ -101,7 +127,7 @@ module.exports = suite('agent-policy', [
     assert.equal(await decision.inputValue(), 'allow');
     assert.deepEqual(fixture.calls, []);
   }},
-  {name: 'agent editor: a definition save keeps an unsaved policy draft', needs: ['project'], noWaitRows: true, viewports: ['desktop', 'mobile'], fn: async t => {
+  {name: 'agent editor: a definition save keeps an unsaved policy draft', needs: ['project'], noWaitRows: true, allowResourceErrors: true, viewports: ['desktop', 'mobile'], fn: async t => {
     const fixture = await openAgents(t, 'admin');
     const edit = t.page.getByRole('button', {name: 'Edit project agent checker'});
     await edit.click();
@@ -111,10 +137,20 @@ module.exports = suite('agent-policy', [
     const decision = policy.locator('[data-rule] select');
     await decision.selectOption('allow');
     await dialog.getByLabel(/System prompt/).fill('Check the exact result.');
-    await dialog.getByRole('button', {name: 'Save changes'}).click();
+    await dialog.getByRole('button', {name: 'Save changes to definition'}).click();
+    const savedDefinition = dialog.getByRole('status').filter({hasText: 'Definition saved. The policy still has unsaved changes.'});
+    await savedDefinition.waitFor();
     await dialog.getByRole('button', {name: 'Save policy'}).waitFor();
     assert.equal(await decision.inputValue(), 'allow');
     assert.deepEqual(fixture.calls, ['PATCH definition']);
+    fixture.saved = null;
+    await dialog.getByRole('button', {name: 'Save policy'}).click();
+    await dialog.getByRole('alert').filter({hasText: 'No policy changes were sent'}).waitFor();
+    assert.ok(await savedDefinition.isVisible());
+    assert.equal(await decision.inputValue(), 'allow');
+    assert.deepEqual(fixture.calls, ['PATCH definition']);
+    await t.shot(`partial-policy-${t.vpName}.png`);
+    fixture.saved = true;
     fixture.policy = {rules: fixture.policy.rules, order: 'last_match', default: 'deny'};
     await dialog.getByRole('button', {name: 'Save policy'}).click({timeout: 3500})
       .catch(async error => { throw new Error(`${error.message}\n${await dialog.innerText()}`); });

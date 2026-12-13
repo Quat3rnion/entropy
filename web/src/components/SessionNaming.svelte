@@ -1,4 +1,5 @@
 <script>
+  import {takeFailure} from '../lib/inlineFailure.js';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import RoleNeed from './RoleNeed.svelte';
@@ -41,7 +42,7 @@
     const target = enabled ? {provider_id: provider, model} : null;
     const ok = await submit(() => put(path, {model: target}), 'Naming model saved.');
     if (ok) saved = target;
-    else saveError = ui.failure;
+    else saveError = takeFailure();
   }
 
   const projectPath = $derived(`/projects/${enc(ui.project)}/settings`);
@@ -57,7 +58,7 @@
       await api(url, {method: 'PATCH', body: JSON.stringify({session_naming_enabled: allow})});
       await refreshBoard();
     }, 'Project naming preference saved.', projectLabel(ui.project));
-    if (!ok && url === projectPath) projectError = ui.failure;
+    if (!ok && url === projectPath) projectError = takeFailure();
   }
 </script>
 
@@ -72,7 +73,7 @@
     {:else}
       <div class="form">
         <p class="small wrap-any" role="status">Naming model: <b>{saved ? `${choices.find(p => p.value === saved.provider_id)?.label ?? saved.provider_id} / ${saved.model}` : 'Off by default'}</b></p>
-        <label class="check"><input type="checkbox" bind:checked={enabled} disabled={locked}> Name new chats and sessions automatically</label>
+        <label class="check"><input type="checkbox" bind:checked={enabled} aria-describedby={saveError ? "naming-save-error" : undefined} disabled={locked}> Name new chats and sessions automatically</label>
         <p class="hint">A small model receives a short, redacted excerpt of the first user message. It receives no attachments or tool output. Your chat model, session goals and existing names stay unchanged.</p>
         {#if enabled}
           <div class="split">
@@ -86,9 +87,9 @@
         {/if}
         <div class="cluster">
           <button class="btn primary" disabled={locked || !changed} onclick={saveModel}>Save naming model</button>
-          {#if admin}<span class="hint">Only admins can change the naming model.</span><RoleNeed need={admin} what="changing the naming model" />{/if}
+          <RoleNeed need={admin} what="changing the naming model" />
         </div>
-        {#if saveError}<p class="note bad" role="alert">{saveError}</p>{/if}
+        {#if saveError}<p class="note bad" role="alert" id="naming-save-error">{saveError}</p>{/if}
       </div>
     {/if}
   </div>
@@ -103,13 +104,13 @@
     {:else if typeof current !== 'boolean'}<p class="hint" role="status">This controller did not report a naming preference for this project.</p>
     {:else}
       <div class="form">
-        <label class="check"><input type="checkbox" bind:checked={allow} disabled={ui.busy || !!projectRole}> Use automatic names in this project</label>
+        <label class="check"><input type="checkbox" bind:checked={allow} aria-describedby={projectError ? "naming-project-error" : undefined} disabled={ui.busy || !!projectRole}> Use automatic names in this project</label>
         <p class="hint wrap-any">Clear this option to keep messages from <b>{projectLabel(ui.project)}</b> out of the naming model, even if an admin enables it later.</p>
         <div class="cluster">
           <button class="btn" disabled={ui.busy || !!projectRole || allow === current} onclick={saveProject}>Save project preference</button>
           <RoleNeed need={projectRole} what="changing the project preference" />
         </div>
-        {#if projectError}<p class="note bad" role="alert">{projectError}</p>{/if}
+        {#if projectError}<p class="note bad" role="alert" id="naming-project-error">{projectError}</p>{/if}
       </div>
     {/if}
   </div>
