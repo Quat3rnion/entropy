@@ -41,7 +41,8 @@
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
   import {chatSkillRecords, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
-  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText} from '../lib/chatstream.js';
+  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText, streamOutcome} from '../lib/chatstream.js';
+  import {liveStream, liveSid, trackStream, noteStreamSession, releaseStream} from '../lib/chatLive.js';
   import {deliveredRole} from '../lib/steering.js';
   import ApprovalChoices from './ApprovalChoices.svelte';
   import AgentChangeReview from './AgentChangeReview.svelte';
@@ -95,7 +96,9 @@
   const draftKey = JSON.stringify([scope || uid, '']);
   const key = $derived(sid ? JSON.stringify([scope || uid, sid]) : draftKey);
   let mounted = true;
-  onDestroy(() => { mounted = false; if (recorded) delete ui.chat[draftKey]; });
+  // A recorded draft whose turn the controller is still answering stays in the store: dropping it here would
+  // lose the turn, and a reopened view adopts the live stream instead of reading the transcript once.
+  onDestroy(() => { mounted = false; if (recorded && !liveStream(draftKey)) delete ui.chat[draftKey]; });
   const turns = $derived(ui.chat[key] ?? []);
   const catalogLine = $derived(specialist ? `${scopedSkills?.length ?? 0} skills granted to ${activeProfile.name}.` : scopedSkills ? `${commands ? `${commands.length} commands` : 'Type / to load commands'}, ${scopedSkills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
   const modelOpts = $derived(chatModelOptions((routes ?? []).filter(r => !r.project_id || r.project_id === ui.project), providers));
@@ -202,13 +205,19 @@
     recorded = ''; text = ''; draftProfile = ''; sessOpen = false;
     delete ui.chat[draftKey];
   }
-  let pendingRestore = $state(ui.reopenChat ? lastChat(scope) : ''), restoring = $state(''), restoreNote = $state('');
+  // A stream a previous instance of this view left running keeps the chat open where the turn lives:
+  // restoring the remembered session instead would hide the in-flight turn and read the transcript once.
+  let pendingRestore = $state(ui.reopenChat && !liveStream(draftKey) ? lastChat(scope) : ''), restoring = $state(''), restoreNote = $state('');
   function fallback(reason, forget) {
     if (forget) rememberChat(scope, '');
     pendingRestore = ''; restoring = ''; sid = ''; recorded = '';
     restoreNote = reason;
     delete ui.chat[draftKey];
   }
+  // The session check on an unknown-outcome turn: read the controller again so the operator can see whether
+  // the message was answered. A lost response never rewinds anything and never sends the message again.
+  // The session an auto-recorded turn made is read too: it is the known transcript of that turn.
+  async function checkUnknownTurn() { await loadSessions(); if (sid) await loadHistory(); else if (recorded) selectSession(recorded); }
   async function loadSessions() {
     if (!ui.project) return;
     const project = ui.project;
@@ -231,10 +240,19 @@
   async function loadHistory() {
     history = null; histErr = ''; if (!sid) return; const id = sid;
     try {
-      const h = await api(`/sessions/${enc(id)}/transcript`);
+      let h = await api(`/sessions/${enc(id)}/transcript`);
       if (!mounted || id !== sid) return;
       const top = restoring === id ? readingPosition(scope, id) : null;
-      history = h; ui.chat[key] = [];
+      // A turn the controller is still answering stays on the page: clearing it here would drop Stop, let a
+      // second send fork the run and duplicate the user line when the next frame folds. The transcript
+      // repeats the in-flight message; the live turn draws it once, so the repeated row goes.
+      const liveTurn = liveStream(key)?.turn ?? null;
+      const keep = liveTurn ? (ui.chat[key] ?? []).filter(t => t.id === liveTurn.id) : [];
+      if (keep.length) {
+        const last = h.at(-1);
+        if (last?.role === 'user' && last.text === liveTurn.input) h = h.slice(0, -1);
+        history = h; ui.chat[key] = keep;
+      } else { history = h; ui.chat[key] = []; }
       await tick();
       if (!mounted || id !== sid) return;
       if (listEl) listEl.scrollTop = top ?? listEl.scrollHeight;
@@ -309,6 +327,27 @@
   $effect(() => { sid; untrack(loadHistory); });
   $effect(() => { sid; restore = null; snapshots = []; rewindNote = ''; rewindError = ''; checkpointError = ''; if (sid && canRestore) loadCheckpoints(); });
   $effect(() => { sid; usage = null; loadUsage(); });
+  // A stream a previous instance of this view left running (navigated away and back while the controller was
+  // still answering): adopt it so the turn keeps rendering, Stop keeps working and a second send stays
+  // blocked, instead of dropping the turn. The reader releases the entry when the turn settles.
+  let adopted = null;
+  $effect(() => {
+    const k = key, entry = liveStream(k);
+    if (!entry || entry.owner === uid) return;
+    adopted = entry;
+    streaming = true; abortCtl = entry.ctl; streamKey = k; stopErr = ''; injectErr = '';
+    entry.viewer = uid;
+    return () => {
+      if (entry.viewer === uid) entry.viewer = null;
+      adopted = null; streaming = false; abortCtl = null; streamSid = ''; streamKey = ''; clearTimeout(stopTimer); stopping = false;
+    };
+  });
+  $effect(() => {
+    const k = key, made = liveSid(k), entry = liveStream(k);
+    if (!made || !entry || entry.owner === uid) return;
+    streamSid = made;
+    untrack(() => bindRecorded(k, made, entry.turn, ''));
+  });
 
   async function scroll() { await tick(); if (listEl) listEl.scrollTop = !sid && !turns.length ? 0 : listEl.scrollHeight; }
   function onListScroll() {
@@ -320,8 +359,12 @@
   // Follow the stream only while the operator is at the bottom of the list.
   $effect(() => { rev; turns.length; listHeight; if (follow) scroll(); });
 
-  const store = (k, turn) => { if (!mounted && k === draftKey && recorded) return; const list = ui.chat[k] ?? []; ui.chat[k] = list.some(x => x.id === turn.id) ? list.map(x => (x.id === turn.id ? structuredClone(turn) : x)) : [...list, structuredClone(turn)]; rev++; };
+  // Frames of a stream left running by a previous instance of this view keep landing (a reopened view renders
+  // them); writes for keys no reader tracks any more are dropped.
+  // force keeps a completed write (a JSON fallback answer) even when this view is gone and no stream tracks the key.
+  const store = (k, turn, force) => { if (!force && !mounted && !liveStream(k)) return; const list = ui.chat[k] ?? []; ui.chat[k] = list.some(x => x.id === turn.id) ? list.map(x => (x.id === turn.id ? structuredClone(turn) : x)) : [...list, structuredClone(turn)]; rev++; };
   const refusal = (k, at, input, message, attachments = []) => { ui.chat[k] = [...(ui.chat[k] ?? []), {id: at + 'e', at, input, error: message, actions: [], tools: [], text: '', parts: [], attachments}]; };
+  const unknownOutcome = (k, at, input, attachments = []) => { ui.chat[k] = [...(ui.chat[k] ?? []), {id: at + 'u', at, input, unknown: true, actions: [], tools: [], text: '', parts: [], attachments}]; };
   const now = () => performance.now();
   function bindRecorded(k, made, turn, submitted) {
     if (!mounted || k !== key || k !== draftKey || eff || typeof made !== 'string' || !made) return;
@@ -333,7 +376,8 @@
 
   // A message goes to POST /api/chat/stream. Events are folded into a plain turn object and copied to the page once per animation frame, so a fast
   // stream re-renders the Markdown at most once per frame. The promise resolves when the controller accepted the message (the stream opened), so the
-  // composer clears then; the rest arrives in the background. POST /api/chat is used only when the stream endpoint is absent (404/405) or cannot be opened.
+  // composer clears then; the rest arrives in the background. POST /api/chat answers only when the stream route is definitively unsupported (404/405);
+  // a lost or unreadable response keeps the draft and says the outcome is unknown instead of resending.
   // M7.32: att = {ids, records} of the files sent with the message (from the composer chips). Their IDs go out as attachment_ids, and the turn
   // keeps the records for the thumbnails under the message.
   async function send(input, att = null, cleanup = null) {
@@ -342,7 +386,7 @@
     if (!specialist && (input.trim() === '/undo' || input.trim() === '/redo')) return rewind(input.trim().slice(1));
     // The records come from the composer's state; a plain copy, because the turn is stored with structuredClone.
     const ids = Array.isArray(att?.ids) ? [...att.ids] : [], recs = ids.length ? $state.snapshot(att.records ?? []) : [];
-    if ((!input && !ids.length) || sending || streaming || !ui.project || parentOf || cardRun) return false;
+    if ((!input && !ids.length) || sending || streaming || liveStream(key) || !ui.project || parentOf || cardRun) return false;
     const mention = profileMention(input, profiles);
     if (mention) {
       if (!(await switchProfile(mention))) return false;
@@ -354,32 +398,51 @@
     const body = {project_id: ui.project, ...(eff ? {session_id: eff} : !input.trimStart().startsWith('/') ? {record_session: true} : {}), ...(selectedProfile ? {profile_id: selectedProfile} : {}), ...(!activeProfile?.model ? chatModelFields(modelSel, modelOpts) : {}), input, ...(ids.length ? {attachment_ids: ids} : {})};
     if (ids.length) rememberRecords(recs);
     const withAtt = turn => (ids.length ? Object.assign(turn, {attachments: recs}) : turn);
-    const ctl = new AbortController(); let res = null;
+    const ctl = new AbortController();
+    // Reserve the key before the request leaves: a navigation away and back must adopt the pending turn
+    // instead of letting a second send fork the run, and every release below names this reader's entry.
+    const turn = withAtt(streamTurn(input, at, id));
+    const entry = {turn, ctl, sid: eff, owner: uid};
+    trackStream(k, entry);
+    let res = null, threw = false;
     try { res = await fetch('/api/chat/stream', {method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'text/event-stream'}, body: JSON.stringify(body), signal: ctl.signal}); }
-    catch { res = null; }
-    if (!res || res.status === 404 || res.status === 405 || !res.body) {
+    catch { threw = true; }
+    const outcome = streamOutcome(res, threw);
+    if (outcome === 'json') {
+      // The stream route is definitively unsupported (404/405): nothing ran, so the JSON answer cannot duplicate a turn.
       try {
-        const r = await post('/chat', body, 120000), turn = finishTurn(withAtt(streamTurn(input, at, id)), r, now());
-        bindRecorded(k, r?.session_id, turn, submitted); store(k, turn);
+        const r = await post('/chat', body, 120000), done = finishTurn(turn, r, now());
+        bindRecorded(k, r?.session_id, done, submitted);
+        // A completed fallback answer is stored even when the view is gone: the turn must not be lost by navigation.
+        store(k, done, true);
+        if (!mounted && r?.session_id && ui.reopenChat) rememberChat(scope, r.session_id);
         // A completed response is a terminal acceptance: the draft may be cleaned up.
         cleanup?.();
         if (r?.context && k === key) ctx = r.context; if (sid) loadSessions(); return true;
       }
       catch (e) { refusal(k, at, input, e.message, recs); return false; }
-      finally { sending = false; await scroll(); loadUsage(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory(); }
+      finally { releaseStream(k, entry); sending = false; await scroll(); loadUsage(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory(); }
+    }
+    if (outcome === 'unknown') {
+      // The response was lost or unreadable after the request may have been accepted. Resending could run the
+      // turn twice, so the draft stays and the turn says the outcome is unknown, with a session check.
+      releaseStream(k, entry);
+      unknownOutcome(k, at, input, recs);
+      sending = false; await scroll(); return false;
     }
     if (!res.ok) {
+      releaseStream(k, entry);
       noteStatus('/chat/stream', res.status);
       const detail = await res.json().catch(() => ({})); refusal(k, at, input, `/chat/stream: ${detail.error || res.statusText || 'request failed'} (${res.status})`, recs);
       sending = false; await scroll(); return false;
     }
-    const turn = withAtt(streamTurn(input, at, id)); store(k, turn); abortCtl = ctl; streaming = true; sending = false; streamSid = eff; streamKey = k; stopErr = ''; injectErr = '';
-    streamTurnRef = turn; read(res, turn, k, ctl, submitted, cleanup);
+    store(k, turn); abortCtl = ctl; streaming = true; sending = false; streamSid = eff; streamKey = k; stopErr = ''; injectErr = '';
+    streamTurnRef = turn; read(res, turn, k, ctl, entry, submitted, cleanup);
     return true;
   }
   // cleanup is the composer's draft handoff: it runs only after the turn reaches its end with the controller's done answer,
   // never while the stream is still running or when it broke, so a failed send keeps the draft.
-  async function read(res, turn, k, ctl, submitted, cleanup) {
+  async function read(res, turn, k, ctl, entry, submitted, cleanup) {
     let frame = 0;
     const flush = () => { frame = 0; store(k, turn); };
     const later = () => { if (!frame) frame = requestAnimationFrame(flush); };
@@ -389,7 +452,7 @@
         splitTurn(turn, data.interrupted, now()); flush();
         const row = data.injection;
         turn = Object.assign(streamTurn(row.text, row.delivered_at, row.id), {inputRole: deliveredRole(row), delivered: true, stopVia: turn.stopVia, messageIndex: row.message_index});
-        streamTurnRef = turn; queueRevision++; later();
+        streamTurnRef = turn; const entry = liveStream(k); if (entry) entry.turn = turn; queueRevision++; later();
         return;
       }
       if (name === 'done' && turn.stopVia === 'controller') turn.stopped = true;
@@ -401,7 +464,7 @@
       const made = name === 'subagent_started' ? turn.parentSession :
         (name === 'session_started' || name === 'done') && typeof data?.session_id === 'string' ? data.session_id : '';
       if (made && !streamSid) {
-        streamSid = made; bindRecorded(k, made, turn, submitted);
+        streamSid = made; noteStreamSession(k, made); bindRecorded(k, made, turn, submitted);
       }
       // The meter follows the stream: each model request reports its prompt size; the done answer carries the recorded snapshot.
       if (k === key && name === 'context') ctx = fromEvent(normalize(ctx) ?? ctx, data);
@@ -417,7 +480,11 @@
     } catch (e) {
       if (ctl.signal.aborted || turn.stopVia === 'controller') stopTurn(turn, now()); else applyEvent(turn, 'error', `The stream broke: ${e.message}. What arrived is kept.`, now());
     } finally {
-      if (frame) cancelAnimationFrame(frame); flush(); streaming = false; abortCtl = null; stopping = false; clearTimeout(stopTimer); streamTurnRef = null; loadUsage(); if (sid) loadSessions(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory();
+      if (frame) cancelAnimationFrame(frame); flush(); releaseStream(k, entry);
+      // The reader ended with this view gone. A recorded session's transcript lives on the controller: remember
+      // it so reopening offers it, and drop the stale tab copy instead of keeping an unbound turn.
+      if (!mounted && entry.sid) { if (ui.reopenChat) rememberChat(scope, entry.sid); if (!entry.viewer) delete ui.chat[k]; }
+      streaming = false; abortCtl = null; stopping = false; clearTimeout(stopTimer); streamTurnRef = null; loadUsage(); if (sid) loadSessions(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory();
       if (cleanup && turn.done) cleanup();
     }
   }
@@ -439,7 +506,7 @@
     if (!s || !ctl) { ctl?.abort(); return; }
     if (stopping) return;
     stopping = true; stopErr = '';
-    const t = streamTurnRef; if (t) t.stopVia = 'controller';
+    const t = streamTurnRef ?? adopted?.turn ?? null; if (t) t.stopVia = 'controller';
     try { await post(`/sessions/${enc(s)}/inject`, {kind: 'stop'}); stopTimer = setTimeout(() => { if (abortCtl === ctl) ctl.abort(); }, 20000); }
     catch (e) { stopErr = `The controller did not stop the run: ${e.message}. This page stopped listening instead.`; if (t) t.stopVia = ''; ctl.abort(); }
   }
@@ -723,7 +790,13 @@
             <div class="m-head"><span class="m-role" title={ui.zen ? `${clock(t.at)} · turn ${ti + 1}` : undefined}>{t.inputRole || 'user'}</span>{#if ui.zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time><span class="faint xs mono">#{ti + 1}</span>{/if}</div>{/if}
             <div class="m-body">{#if t.delivered}<span class="badge plain" data-delivered>delivered</span>{/if}{#if t.input}<p class="pre-wrap">{redactText(t.input)}</p>{/if}{#if t.attachments?.length}<AttachmentList records={t.attachments} />{/if}</div>
           </div>
-          {#if t.error}
+          {#if t.unknown}
+            <div class="msg" data-role="system" data-source="turn">
+              {#if dense}<LineHead role="system" at={t.at} zen={ui.zen} />{:else}
+              <div class="m-head"><span class="m-role">system</span></div>{/if}
+              <div class="m-body"><p class="note warn" role="alert" data-chat-unknown>Outcome unknown: the controller may have accepted this message before the response was lost, so it was not sent again. Check the session to see whether an answer arrived. <button class="btn small" onclick={checkUnknownTurn}>Check the session</button></p></div>
+            </div>
+          {:else if t.error}
             <div class="msg" data-role="system" data-source="turn">
               {#if dense}<LineHead role="system" at={t.at} zen={ui.zen} />{:else}
               <div class="m-head"><span class="m-role">system</span></div>{/if}

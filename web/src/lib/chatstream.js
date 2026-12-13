@@ -39,6 +39,19 @@ export function sseParser(onEvent) {
   };
 }
 
+/**
+ * Classify the answer to POST /api/chat/stream. 'json' is the only fallback: 404/405 say the route is
+ * definitively unsupported, so nothing ran and the JSON answer cannot duplicate a turn. A thrown fetch or a
+ * response with no body may follow acceptance, so those are 'unknown': keep the draft, never resend.
+ * 'refused' is a definitive controller error; 'stream' reads the answer as it arrives.
+ */
+export function streamOutcome(res, threw) {
+  if (threw || !res) return 'unknown';
+  if (res.status === 404 || res.status === 405) return 'json';
+  if (!res.body) return 'unknown';
+  return res.ok ? 'stream' : 'refused';
+}
+
 /** A new turn that is waiting for its stream. */
 export function streamTurn(input, at, id) {
   return {id, at, input, parts: [], streaming: true, stopped: false, streamError: '', done: false,
