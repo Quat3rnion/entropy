@@ -108,15 +108,13 @@
     let msg = 'Provider created.';
     const found = made => ('models' in (made ?? {}) ? (modelList(made).length ? ` ${modelList(made).length} ${modelList(made).length === 1 ? 'model was' : 'models were'} discovered.` : ' No models were discovered; the endpoint may not list them, so the model you chose is used.') : '');
     if (!editing) msg += found(await post('/providers', body));
-    else if (f.auth === 'inline') {
-      // PUT cannot take a new key, so the record is created again and the old one removed. The id changes.
-      const made = await post('/providers', body);
-      if (current && !current.enabled) await put(`/providers/${enc(made.id)}`, {...made, enabled: false});
-      await del(`/providers/${enc(editing)}`);
-      msg = 'Key replaced. A new provider record holds it and the old record was removed, so the id changed.' + found(made);
-    } else {
-      await put(`/providers/${enc(editing)}`, {...body, auth: f.auth === 'keep' ? keepAuth(current?.auth) : body.auth, id: editing, enabled: current?.enabled ?? true, models: current?.models ?? []});
-      msg = 'Provider updated.';
+    else {
+      // A new key is sent once as auth.inline.value; the controller encrypts it and writes it in place, so the provider keeps its id, routes and settings.
+      const replacing = f.auth === 'inline', id = editing;
+      await put(`/providers/${enc(id)}`, {...body, auth: f.auth === 'keep' ? keepAuth(current?.auth) : body.auth, id, enabled: current?.enabled ?? true, models: current?.models ?? []});
+      // A rotated key invalidates any earlier test or model-refresh result for this record; drop them instead of showing stale evidence.
+      if (replacing) { delete tests[id]; delete refreshes[id]; }
+      msg = replacing ? 'Key replaced. The provider keeps its id, routes and settings.' : 'Provider updated.';
     }
     reset(); await load(); return msg;
   }, m => m, f.name.trim());
@@ -126,27 +124,31 @@
   // happens the page puts the markings back with one PUT and says so; if that PUT fails, the loss is shown, not hidden.
   async function refreshModels(p) {
     refreshes[p.id] = {loading: true};
+    const pending = refreshes[p.id];
     try {
       const r = await post(`/providers/${enc(p.id)}/models/refresh`, {}); await load();
+      if (refreshes[p.id] !== pending) return;
       const after = (list ?? []).find(x => x.id === p.id), lost = after ? markersLost(p, after) : [];
       let restored = null, restoreErr = '';
       if (after && lost.length) { try { await put(`/providers/${enc(p.id)}`, capabilityPayload(after, markedKeys(p.models))); restored = lost; await load(); } catch (e) { restoreErr = e.message; } }
-      refreshes[p.id] = {result: r, restored, lost: restoreErr ? lost : null, restoreErr};
+      if (refreshes[p.id] === pending) refreshes[p.id] = {result: r, restored, lost: restoreErr ? lost : null, restoreErr};
     }
-    catch (e) { refreshes[p.id] = {error: e.message}; await loadAuth(p); }
+    catch (e) { if (refreshes[p.id] === pending) { refreshes[p.id] = {error: e.message}; await loadAuth(p); } }
   }
   async function test(p) {
     tests[p.id] = {loading: true};
+    const pending = tests[p.id];
     try {
       const r = await post(`/providers/${enc(p.id)}/test`, {});
+      if (tests[p.id] !== pending) return;
       if (r?.ok && modelList(r).length) {
         await Promise.all([load(), refreshReadiness()]);
-        tests[p.id] = {result: r};
+        if (tests[p.id] === pending) tests[p.id] = {result: r};
         return;
       }
       tests[p.id] = {result: r};
     }
-    catch (e) { tests[p.id] = {error: e.message}; }
+    catch (e) { if (tests[p.id] !== pending) return; tests[p.id] = {error: e.message}; }
     await loadAuth(p);
   }
 </script>
@@ -281,7 +283,7 @@
         {#if f.auth === 'inline'}
           <label class="field"><span>API key (sent once, stored encrypted, never shown again)</span>
             <input type="password" bind:value={f.apiKey} autocomplete="new-password" spellcheck="false" aria-invalid={f.apiKey && problems.ref ? 'true' : undefined} aria-describedby="pr-{uid}"></label>
-          <p class="hint" id="pr-{uid}" class:bad-t={f.apiKey && problems.ref}>{(f.apiKey && problems.ref) || (stored ? 'You cannot change a stored key in place. The controller makes the provider again with the new key, so its id changes.' : 'The controller stores the key encrypted. This page cannot read it back.')}</p>
+          <p class="hint" id="pr-{uid}" class:bad-t={f.apiKey && problems.ref}>{(f.apiKey && problems.ref) || (stored ? 'The controller stores the key encrypted and never shows it again. Replace key writes the new key to this provider in place; its id, routes and settings stay unchanged.' : 'The controller stores the key encrypted. This page cannot read it back.')}</p>
         {:else if f.auth === 'keep'}
           <p class="hint" data-kept>{signing ? 'Use Provider sign-in to change the account or sign out.' : 'A key is stored encrypted on the controller. It cannot be shown or read back. Choose Replace key to change it.'}</p>
         {:else if f.auth === 'env'}

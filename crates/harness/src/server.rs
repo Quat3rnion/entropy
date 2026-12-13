@@ -2662,6 +2662,10 @@ fn bad(message: &str) -> (u16, String) {
     (400, json!({"error": message}).to_string())
 }
 
+fn conflict(message: &str) -> (u16, String) {
+    (409, json!({"error": message}).to_string())
+}
+
 fn body_too_large() -> (u16, String) {
     (
         413,

@@ -44,7 +44,8 @@ export function endpointProblem(text) {
 }
 
 // The request body for POST /api/providers. A typed key goes out once as auth.inline.value (the controller encrypts it and never returns it);
-// everything else is a reference. PUT /api/providers/:id takes the stored auth object back as the controller returned it (see keepAuth).
+// everything else is a reference. PUT /api/providers/:id takes the stored auth object back as the controller returned it (see keepAuth), and also
+// accepts a new auth.inline.value to replace a stored key in place without changing the provider id.
 export function providerPayload(f) {
   const auth = f.auth === 'inline' ? {type: 'inline', value: f.apiKey} : f.auth === 'env' ? {type: 'env', var: f.envVar.trim()} : f.auth === 'file' ? {type: 'file', path: f.filePath.trim()} : {type: 'none'};
   return {name: f.name.trim(), kind: f.kind, model: f.model.trim(), endpoint: f.endpoint.trim() ? f.endpoint.trim() : null, auth, ...(f.protocol ? {protocol: f.protocol} : {})};

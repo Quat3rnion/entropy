@@ -7,7 +7,9 @@ impl Api {
         call: &crate::server::routes::Call<'_>,
     ) -> (u16, String) {
         use crate::server::routes::Providers::*;
-        let routes::Call { parts, body, .. } = *call;
+        let routes::Call {
+            parts, body, token, ..
+        } = *call;
         match operation {
             GetProvidersPresets => ok(json!(crate::provider_presets::presets())),
             GetProvidersPresetsOauth => ok(json!(crate::provider_presets::oauth_flows())),
@@ -132,12 +134,93 @@ impl Api {
                         payload["tls_skip_verify"] = json!(existing.tls_skip_verify);
                     }
                 }
-                let requested_auth = payload["auth"]["type"].as_str().unwrap_or("");
+                let requested_auth = payload["auth"]["type"].as_str().unwrap_or("").to_string();
+                // In-place inline key replacement (t_7b4ebcbb, review
+                // t_d6939ebe): a plaintext `value` is encrypted here and written
+                // as an auth-only UPDATE, so the record keeps its id, its
+                // model-route references, its protocol, its model settings, its
+                // enabled state and its metadata. A replace that also changes a
+                // setting is refused, a stale blob cannot restore a rotated key,
+                // and the replacement keeps the Admin authority of the {id}
+                // route. An OAuth provider keeps its controller-owned sign-in.
+                let replacing_key = requested_auth == "inline"
+                    && payload["auth"]["value"].is_string()
+                    && !existing
+                        .as_ref()
+                        .is_some_and(|p| p.auth.oauth_preset().is_some());
+                if replacing_key {
+                    // The literal OAuth alias must not grant its lower role
+                    // to credential writes. Reuse the normal provider policy.
+                    if let Err(response) = self.authorize("PUT", "/api/providers/{id}", token) {
+                        return response;
+                    }
+                    let stored = match &existing {
+                        Some(stored) => stored,
+                        None => return not_found(id),
+                    };
+                    // The replacement is conditioned on the stored record: every
+                    // managed field the body carries must match, so a key can
+                    // never be paired with a changed setting.
+                    let mut changed = Vec::new();
+                    for (field, current) in [
+                        ("name", json!(stored.name)),
+                        ("kind", json!(stored.kind)),
+                        ("model", json!(stored.model)),
+                        ("endpoint", json!(stored.endpoint)),
+                        ("protocol", json!(stored.protocol)),
+                        ("models", json!(stored.models)),
+                        ("enabled", json!(stored.enabled)),
+                        ("headers", json!(stored.headers)),
+                        ("request_timeout_secs", json!(stored.request_timeout_secs)),
+                        ("max_retries", json!(stored.max_retries)),
+                        ("retry_base_delay_ms", json!(stored.retry_base_delay_ms)),
+                        ("reasoning_effort", json!(stored.reasoning_effort)),
+                        ("tls_skip_verify", json!(stored.tls_skip_verify)),
+                        ("context_windows", json!(stored.context_windows)),
+                        ("modalities", json!(stored.modalities)),
+                        ("models_dev_provider", json!(stored.models_dev_provider)),
+                    ] {
+                        if let Some(value) = payload.get(field) {
+                            if *value != current {
+                                changed.push(field);
+                            }
+                        }
+                    }
+                    if !changed.is_empty() {
+                        return conflict(&format!(
+                            "Replacing the key changes only the credential; {} must stay unchanged. Save those settings separately.",
+                            changed.join(", ")
+                        ));
+                    }
+                    let auth =
+                        match parse_auth_source(&payload["auth"], Some(&self.controller.secrets)) {
+                            Ok(auth) => auth,
+                            Err(err) => return bad(&err),
+                        };
+                    match self.controller.providers.replace_auth(id, auth) {
+                        Ok(provider) => return ok(provider_view(&provider)),
+                        Err(crate::provider_config::ProviderError::NotFound(_)) => {
+                            return not_found(id);
+                        }
+                        Err(err) => return bad(&err.to_string()),
+                    }
+                } else if requested_auth == "inline" && payload["auth"]["secret"].is_object() {
+                    // A record read before a rotation must not silently restore
+                    // the old key; the unchanged blob still passes for the
+                    // settings and toggle flows.
+                    if let Some(crate::provider_config::AuthSource::Inline { secret }) =
+                        existing.as_ref().map(|p| &p.auth)
+                    {
+                        if payload["auth"]["secret"] != json!(secret) {
+                            return conflict("The stored key changed since this record was read. Read the provider again and try again.");
+                        }
+                    }
+                }
                 if let Some(existing) = existing.filter(|p| p.auth.oauth_preset().is_some()) {
                     if payload["endpoint"].as_str() != existing.endpoint.as_deref()
                         || payload["protocol"] != json!(existing.protocol)
                         || payload["kind"] != json!(existing.kind)
-                        || !matches!(requested_auth, "oauth" | "antigravity")
+                        || !matches!(requested_auth.as_str(), "oauth" | "antigravity")
                     {
                         return bad(
                             "OAuth provider kind, endpoint, protocol and sign-in type cannot change",
@@ -146,7 +229,7 @@ impl Api {
                     // Preserve the controller-owned sign-in. Never accept a
                     // credential or routing context resubmitted by a client.
                     payload["auth"] = json!(existing.auth);
-                } else if matches!(requested_auth, "oauth" | "antigravity") {
+                } else if matches!(requested_auth.as_str(), "oauth" | "antigravity") {
                     return bad("use provider sign-in to connect an OAuth provider");
                 } else {
                     payload["model_source"] = Value::Null;

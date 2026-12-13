@@ -67,9 +67,9 @@ const agentModels = t => fake(t.page).route(['GET /api/providers'], r => json(r,
   models: ['w-1', 'm1', 'm2', 'new', 'p-model', 'old', 'orch-model', 'g-model', 'g-model-2']
 }]));
 
-function fakeProviders(t, seed, {presets = PRESETS, presetStatus = 200, failCreate = ''} = {}) {
+function fakeProviders(t, seed, {presets = PRESETS, presetStatus = 200, failCreate = '', failPut = ''} = {}) {
   const st = {list: seed.map(p => ({...p})), calls: [], presetGets: 0};
-  fake(t.page).route(['GET /api/providers', 'POST /api/providers', 'DELETE /api/providers/{id}', 'PUT /api/providers/{id}', 'GET /api/providers/{id}/auth'], async r => {
+  fake(t.page).route(['GET /api/providers', 'POST /api/providers', 'DELETE /api/providers/{id}', 'PUT /api/providers/{id}', 'GET /api/providers/{id}/auth', 'POST /api/providers/{id}/test'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), parts = u.pathname.split('/').filter(Boolean).slice(2), id = parts[0], sub = parts[1];
     const body = req.postData() ? JSON.parse(req.postData()) : null; if (m !== 'GET') st.calls.push({m, path: u.pathname.replace('/api', ''), body});
     if (!id && m === 'GET') return json(r, st.list);
@@ -81,7 +81,7 @@ function fakeProviders(t, seed, {presets = PRESETS, presetStatus = 200, failCrea
     const p = st.list.find(x => x.id === id);
     if (sub === 'auth') return json(r, !p ? {error: 'no provider'} : p.auth.type === 'none' ? {status: 'not_required'} : p.auth.type === 'inline' ? {status: 'present'} : {status: 'missing', source: 'env:' + (p.auth.var ?? 'X')}, p ? 200 : 400);
     if (sub === 'test') { const a = p.auth.type === 'none' ? {status: 'not_required'} : p.auth.type === 'inline' ? {status: 'present'} : {status: 'missing', source: 'env:X'}; return json(r, {id, ok: p.enabled && a.status !== 'missing', auth: a}); }
-    if (m === 'PUT') { const i = st.list.findIndex(x => x.id === id); st.list[i] = body; return json(r, body); }
+    if (m === 'PUT') { if (failPut) return json(r, {error: failPut}, 400); const i = st.list.findIndex(x => x.id === id); st.list[i] = body; return json(r, body); }
     if (m === 'DELETE') { st.list = st.list.filter(x => x.id !== id); return json(r, {id, deleted: true}); }
     return r.continue();
   });
@@ -279,11 +279,22 @@ const SUITE = suite('orchestrator', [
     await form.getByLabel('Model').fill('big-1b'); await form.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Provider updated.'}).waitFor(); const put = st.calls.at(-1); assert.equal(put.m, 'PUT'); assert.equal(put.path, '/providers/prv-1111-aaaa'); assert.deepEqual(put.body.auth, {type: 'inline', secret: BLOB}); assert.ok(!JSON.stringify(put.body).includes('"value"')); assert.equal(put.body.model, 'big-1b');
     await t.page.getByRole('button', {name: 'Disable provider Stored key provider'}).click(); await t.page.locator('.note.ok', {hasText: 'Provider disabled.'}).waitFor(); assert.deepEqual(st.calls.at(-1).body.auth, {type: 'inline', secret: BLOB}); assert.equal(st.calls.at(-1).body.enabled, false);
   }},
-  {name: 'inline key: Replace key creates the provider again and removes the old record, and says the id changed (fake controller)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor(); await t.page.getByRole('button', {name: 'Edit provider Stored key provider'}).click(); const form = t.page.locator('#pv-form'); await form.getByRole('button', {name: 'Replace key'}).click();
-    const key = form.getByLabel(/^API key/); assert.match(await form.innerText(), /id changes/); assert.ok(await form.getByRole('button', {name: 'Save changes'}).isDisabled()); await key.fill('sk-new-0123456789abcdefgh'); await form.getByRole('button', {name: 'Save changes'}).click();
-    await t.page.locator('.note.ok', {hasText: 'Key replaced.'}).waitFor(); assert.deepEqual(st.calls.map(c => c.m + ' ' + c.path), ['POST /providers', 'DELETE /providers/prv-1111-aaaa']); assert.deepEqual(st.calls[0].body.auth, {type: 'inline', value: 'sk-new-0123456789abcdefgh'});
+  {name: 'inline key: Replace key writes the new key in place with one PUT; the record keeps its id and enabled state, and no second record appears (fake controller)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor();
+    const card = t.page.locator('[data-provider]', {has: t.page.locator('b', {hasText: /^Stored key provider$/})});
+    await card.getByRole('button', {name: /^Test provider/}).click(); await card.locator('[data-test]').waitFor();
+    assert.deepEqual(st.calls.splice(0).map(c => `${c.m} ${c.path}`), ['POST /providers/prv-1111-aaaa/test']);
+    await t.page.getByRole('button', {name: 'Edit provider Stored key provider'}).click(); const form = t.page.locator('#pv-form'); await form.getByRole('button', {name: 'Replace key'}).click();
+    const key = form.getByLabel(/^API key/); assert.match(await form.innerText(), /in place/); assert.ok(await form.getByRole('button', {name: 'Save changes'}).isDisabled()); await key.fill('sk-new-0123456789abcdefgh'); await form.getByRole('button', {name: 'Save changes'}).click();
+    await t.page.locator('.note.ok', {hasText: 'Key replaced.'}).waitFor(); assert.deepEqual(st.calls.map(c => c.m + ' ' + c.path), ['PUT /providers/prv-1111-aaaa']); assert.equal(st.calls[0].body.id, 'prv-1111-aaaa'); assert.deepEqual(st.calls[0].body.auth, {type: 'inline', value: 'sk-new-0123456789abcdefgh'}); assert.equal(st.calls[0].body.enabled, true); assert.equal(st.calls[0].body.model, 'big-1');
     assert.equal(await t.page.locator('[data-provider]').count(), 2); assert.ok(!(await t.page.locator('main').innerText()).includes('sk-new-0123456789abcdefgh'));
+    assert.equal(await t.page.locator('[data-test]').count(), 0, 'the stale test result survived the key rotation');
+  }},
+  {name: 'inline key: a failed replace keeps the disabled provider untouched, shows the controller error and echoes no key (mocked 400)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeProviders(t, [{...PV[0], enabled: false}], {failPut: 'provider store unavailable'}); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(0).waitFor(); await t.page.getByRole('button', {name: 'Edit provider Stored key provider'}).click(); const form = t.page.locator('#pv-form'); await form.getByRole('button', {name: 'Replace key'}).click();
+    const key = form.getByLabel(/^API key/); await key.fill('sk-new-0123456789abcdefgh'); await form.getByRole('button', {name: 'Save changes'}).click();
+    const bad = t.page.locator('.note.bad[role=alert]'); await bad.first().waitFor(); assert.match(await bad.first().innerText(), /provider store unavailable/); assert.deepEqual(st.calls.map(c => c.m + ' ' + c.path), ['PUT /providers/prv-1111-aaaa']);
+    const card = t.page.locator('[data-provider]', {has: t.page.locator('b', {hasText: /^Stored key provider$/})}); assert.equal(await card.count(), 1); assert.match(await card.innerText(), /disabled/); assert.ok(!(await t.page.locator('main').innerText()).includes('sk-new-0123456789abcdefgh'));
   }},
   {name: 'inline key: switching an inline provider to an environment variable reference sends a reference and no blob (fake controller)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor(); await t.page.getByRole('button', {name: 'Edit provider Stored key provider'}).click(); const form = t.page.locator('#pv-form');

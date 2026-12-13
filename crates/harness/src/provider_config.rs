@@ -483,6 +483,36 @@ impl ProviderStore {
         Ok(config.clone())
     }
 
+    /// Replace only the stored credential of an existing provider, atomically.
+    /// The auth-only UPDATE keeps the id, route references, protocol, model
+    /// settings, enabled state and metadata untouched, and a provider deleted
+    /// in the meantime is reported missing instead of being recreated.
+    pub fn replace_auth(
+        &self,
+        id: &str,
+        auth: AuthSource,
+    ) -> Result<ProviderConfig, ProviderError> {
+        let candidate = ProviderConfig {
+            auth: auth.clone(),
+            ..self
+                .get(id)?
+                .ok_or_else(|| ProviderError::NotFound(id.to_string()))?
+        };
+        Self::validate(&candidate)?;
+        let encoded = serde_json::to_string(&auth).map_err(|e| ProviderError::Io(e.to_string()))?;
+        let conn = self.lock()?;
+        let updated = conn
+            .execute(
+                "UPDATE providers SET auth=?2 WHERE id=?1",
+                params![id, encoded],
+            )
+            .map_err(|e| ProviderError::Io(e.to_string()))?;
+        if updated == 0 {
+            return Err(ProviderError::NotFound(id.to_string()));
+        }
+        Ok(candidate)
+    }
+
     fn save_config(conn: &Connection, config: &ProviderConfig) -> Result<(), ProviderError> {
         let auth =
             serde_json::to_string(&config.auth).map_err(|e| ProviderError::Io(e.to_string()))?;
