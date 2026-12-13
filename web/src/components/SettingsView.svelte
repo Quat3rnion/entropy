@@ -38,6 +38,7 @@
   import SshNote from './SshNote.svelte';
   import {ui, need, submit, refreshBoard, refreshHealth, refreshUsage, refreshAgents, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
   import {api, post, put, enc, apiUrl} from '../lib/api.js';
+  import {notificationCountQuery} from '../lib/settings.js';
   import {sessionOptions, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
   import {PUBLISH_POLICIES} from '../lib/review.js';
@@ -86,7 +87,8 @@
     if (e.key === 'Enter' && matches.length) { e.preventDefault(); chooseSection(matches[0][3][0][0]); }
   }
   let unread = $state(null);
-  async function countUnread() { try { unread = (await api('/notifications?unread=1')).length; } catch { unread = null; } }
+  // 6.04: the controller answers the count exactly; the panel never downloads rows to count them.
+  async function countUnread() { try { const r = await api('/notifications' + notificationCountQuery(true)); unread = Number.isInteger(r?.count) && r.count >= 0 ? r.count : null; } catch { unread = null; } }
   let usageSession = $state(''), scoped = $state(null), scopedErr = $state(''), allSessions = $state(null), allSessionsErr = $state('');
   async function loadScoped() {
     scoped = null; scopedErr = ''; const id = usageSession; if (!id) return;

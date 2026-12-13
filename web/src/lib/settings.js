@@ -81,11 +81,23 @@ export function normaliseKind(k) {
 }
 export const sortSchedules = list => [...(list ?? [])].sort((a, b) => (a.enabled === b.enabled ? String(a.next_at).localeCompare(String(b.next_at)) : a.enabled ? -1 : 1));
 
-// ---- notifications: GET /api/notifications[?unread=1], POST /:id/read ----
+// ---- notifications: GET /api/notifications[?unread=1][&limit=&cursor=][&count=1], POST /:id/read ----
 export const NOTE_KINDS = {dispatched: 'info', completed: 'ok', question: 'warn', blocked: 'warn', failed: 'bad', published: 'ok'};
 export const noteTone = k => NOTE_KINDS[k] ?? 'unknown';
 export const unreadCount = list => (list ?? []).filter(n => !n.read).length;
 export const notificationQuery = unread => (unread ? '?unread=1' : '');
+// 6.04: the inbox reads one bounded page at a time, newest first. An older page
+// continues exclusively from the last loaded row's "at|id"; the controller counts
+// exact matches on count requests, so nothing is downloaded whole just to count.
+export const NOTE_PAGE = 100;
+export const notificationPageQuery = (unread, cursor) => {
+  const q = new URLSearchParams();
+  if (unread) q.set('unread', '1');
+  q.set('limit', String(NOTE_PAGE));
+  if (cursor) q.set('cursor', cursor);
+  return `?${q}`;
+};
+export const notificationCountQuery = unread => `?unread=${unread ? 1 : 0}&count=1`;
 export const sortNotes = list => [...(list ?? [])].sort((a, b) => String(b.at).localeCompare(String(a.at)));
 
 // ---- extension configuration: PUT /api/extensions/:id/config {config} ----

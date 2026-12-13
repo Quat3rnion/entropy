@@ -44,11 +44,25 @@ function fakeSchedules(t, seed = [], {failPost = '', failAction = '', status = 2
 }
 const NT = (n, o = {}) => ({id: 'ntf-0000000' + n, at: new Date(Date.now() - n * 60000).toISOString(), kind: 'completed', title: 'Notice ' + n, body: 'Body ' + n, card_id: null, session_id: null, read: false, ...o});
 function fakeNotes(t, seed = [], {failRead = '', status = 200} = {}) {
-  const st = {list: seed.map(x => ({...x})), gets: [], reads: [], failRead};
+  const st = {list: seed.map(x => ({...x})), gets: [], reads: [], failRead, failCursor: false};
   fake(t.page).route(['GET /api/notifications', 'POST /api/notifications/{id}/read'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url());
     if (status !== 200) return json(r, {error: status === 404 ? 'not found' : 'notification store is locked'}, status);
-    if (m === 'GET') { st.gets.push(u.search); return json(r, st.list.filter(n => u.searchParams.get('unread') !== '1' || !n.read)); }
+    if (m === 'GET') {
+      st.gets.push(u.search);
+      const rows = st.list.filter(n => u.searchParams.get('unread') !== '1' || !n.read);
+      // Newest first; equal times fall back to id order. The cursor is the exclusive last (at, id).
+      rows.sort((a, b) => String(b.at).localeCompare(String(a.at)) || String(b.id).localeCompare(String(a.id)));
+      if (u.searchParams.get('count') === '1') return json(r, {count: rows.length});
+      const cursor = u.searchParams.get('cursor');
+      let page = rows;
+      if (cursor) {
+        if (st.failCursor) { st.failCursor = false; return json(r, {error: 'older page is unreadable'}, 500); }
+        const cut = cursor.indexOf('|'); const at = cursor.slice(0, cut), id = cursor.slice(cut + 1);
+        page = rows.filter(n => String(n.at) < at || (String(n.at) === at && String(n.id) < id));
+      }
+      return json(r, page.slice(0, Number(u.searchParams.get('limit') || '100')));
+    }
     const id = u.pathname.split('/')[3]; st.reads.push(id); if (st.failRead) return json(r, {error: st.failRead}, 400); const n = st.list.find(x => x.id === id); if (!n) return json(r, {error: 'no such notification'}, 400); n.read = true; return json(r, {id, read: true});
   }, {url: /\/api\/notifications(\/[^/?]+\/read)?(\?.*)?$/});
   return st;
@@ -180,7 +194,7 @@ module.exports = suite('settings', [
     const st = fakeNotes(t, [NT(1, {kind: 'failed', title: 'Run failed API_TOKEN=hunter2hunter2'}), NT(2, {kind: 'question', body: 'Which branch?'}), NT(3, {read: true, kind: 'published'})]); await cc(t, 'Notifications'); await t.page.locator('[data-note]').first().waitFor(); assert.equal(await t.page.locator('#cc-panel [data-count]').innerText(), '3');
     assert.deepEqual(await t.page.locator('[data-note]').evaluateAll(es => es.map(e => e.dataset.note)), ['ntf-00000001', 'ntf-00000002', 'ntf-00000003']); assert.ok(!(await panel(t).innerText()).includes('hunter2hunter2'), 'a secret is shown'); const n1 = t.page.locator('[data-note=ntf-00000001]'); assert.equal(await n1.locator('[data-kind]').count() + await n1.getAttribute('data-kind').then(x => (x === 'failed' ? 0 : 9)), 0);
     assert.equal(await t.page.locator('[data-note=ntf-00000003] [data-read-state]').innerText(), 'read'); assert.equal(await t.page.locator('[data-note=ntf-00000003]').getByRole('button', {name: /Mark/}).count(), 0); assert.equal(await nav(t).locator('[data-unread]').innerText(), '2'); await t.shot(`st-notes-${t.vpName}.png`);
-    await t.page.getByLabel('Unread only').check(); await t.page.waitForFunction(() => document.querySelectorAll('[data-note]').length === 2); assert.ok(st.gets.includes('?unread=1')); await t.page.locator('[data-note=ntf-00000002]').getByRole('button', {name: /^Mark .* as read$/}).click(); await t.page.waitForFunction(() => document.querySelectorAll('[data-note]').length === 1); assert.deepEqual(st.reads, ['ntf-00000002']); assert.equal(await nav(t).locator('[data-unread]').innerText(), '1');
+    await t.page.getByLabel('Unread only').check(); await t.page.waitForFunction(() => document.querySelectorAll('[data-note]').length === 2); assert.ok(st.gets.includes(`?unread=1&limit=100`), 'the unread page was not requested: ' + JSON.stringify(st.gets)); await t.page.locator('[data-note=ntf-00000002]').getByRole('button', {name: /^Mark .* as read$/}).click(); await t.page.waitForFunction(() => document.querySelectorAll('[data-note]').length === 1); assert.deepEqual(st.reads, ['ntf-00000002']); assert.equal(await nav(t).locator('[data-unread]').innerText(), '1');
     await t.page.getByLabel('Unread only').uncheck(); await t.page.waitForFunction(() => document.querySelectorAll('[data-note]').length === 3); assert.equal(await t.page.locator('[data-note=ntf-00000002] [data-read-state]').innerText(), 'read'); await noOverflow(t);
   }},
   {name: 'notifications: nothing unread, no notifications, a refused mark-read, a failed read and a controller without the endpoint are each said plainly', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
@@ -192,6 +206,36 @@ module.exports = suite('settings', [
   }},
   {name: 'notifications: an empty controller list says so', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeNotes(t, []); await cc(t, 'Notifications'); await t.page.locator('[data-empty]').waitFor(); assert.match(await t.page.locator('[data-empty]').innerText(), /No notifications/); assert.equal(await nav(t).locator('[data-unread]').count(), 0);
+  }},
+  {name: 'notifications: Load older tiles the history without repeats; an arrival between pages never duplicates; Refresh replaces page one; a failed older page keeps the rows', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const waitRows = async (step, n) => { try { await t.page.waitForFunction(x => document.querySelectorAll('[data-note]').length === x, n); } catch (e) { throw new Error(`step ${step} timeout, rows=${await t.page.evaluate(() => document.querySelectorAll('[data-note]').length)}`); } };
+    const seed = Array.from({length: 150}, (_, n) => ({id: 'ntf-big-' + String(n).padStart(5, '0'), at: new Date(Date.now() - n * 60000).toISOString(), kind: 'completed', title: 'Big ' + n, body: 'Body ' + n, card_id: null, session_id: null, read: false}));
+    const st = fakeNotes(t, seed); await cc(t, 'Notifications');
+    await waitRows('A', 100);
+    assert.equal(await t.page.locator('#cc-panel [data-count]').innerText(), '100');
+    // An arrival lands after page one loaded.
+    st.list.unshift({id: 'ntf-arrival', at: new Date(Date.now() + 60000).toISOString(), kind: 'info', title: 'Arrival', body: 'new', card_id: null, session_id: null, read: false});
+    await t.page.getByRole('button', {name: 'Load older notifications'}).click();
+    await waitRows('B', 150);
+    const ids = await t.page.locator('[data-note]').evaluateAll(es => es.map(e => e.dataset.note));
+    assert.equal(new Set(ids).size, 150, 'a row was repeated');
+    assert.ok(!ids.includes('ntf-arrival'), 'an arrival entered an older page');
+    assert.ok(ids[0] === 'ntf-big-00000', 'page one order changed');
+    // Refresh replaces page one; it does not append.
+    await t.page.getByRole('button', {name: 'Refresh'}).first().click();
+    await waitRows('C', 100);
+    const ids2 = await t.page.locator('[data-note]').evaluateAll(es => es.map(e => e.dataset.note));
+    assert.equal(new Set(ids2).size, 100, 'Refresh appended or repeated');
+    assert.ok(ids2[0] === 'ntf-arrival', 'Refresh did not replace page one');
+    // A failed older page keeps the loaded rows; Retry finishes the history.
+    st.failCursor = true;
+    await t.page.getByRole('button', {name: 'Load older notifications'}).click();
+    await t.page.locator('[data-note-error]').waitFor();
+    assert.equal(await t.page.locator('[data-note]').count(), 100, 'a failed older page dropped the loaded rows');
+    st.failCursor = false;
+    await t.page.getByRole('button', {name: 'Load older notifications'}).click();
+    await waitRows('E', 151);
+    await noOverflow(t);
   }},
   // ================= runtime =================
   {name: 'runtime: process-start settings are listed read-only with what this page can read: not exposed, secret or the roots; health and the filesystem roots come from the controller; no value is invented', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

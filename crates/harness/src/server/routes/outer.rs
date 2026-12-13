@@ -1119,7 +1119,7 @@ group! {
     }
     // notifications
     GetNotifications {
-        ("GET", "/api/notifications", Viewer),
+        ("GET", "/api/notifications", Viewer; query ["unread", "limit", "count", "cursor"]),
     }
     PostNotificationsIdRead {
         ("POST", "/api/notifications/{id}/read", Operator),

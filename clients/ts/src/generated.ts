@@ -11064,7 +11064,12 @@ export interface paths {
         /** GET notifications */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    unread?: string;
+                    limit?: string;
+                    count?: string;
+                    cursor?: string;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;

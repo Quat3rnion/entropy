@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {ROLES, passwordProblem, passwordPayload, authFailure, blankSchedule, intervalSeconds, scheduleProblem, schedulePayload, frequentWarning, intervalText, kindText, normaliseKind, sortSchedules, noteTone, unreadCount, notificationQuery, sortNotes, targetOf, runResult, runsSummary, cardSchedulePayload, kindProblem, configDraft, configParse, configProblem, sameJson, RUNTIME} from '../src/lib/settings.js';
+import {ROLES, passwordProblem, passwordPayload, authFailure, blankSchedule, intervalSeconds, scheduleProblem, schedulePayload, frequentWarning, intervalText, kindText, normaliseKind, sortSchedules, noteTone, unreadCount, notificationQuery, notificationPageQuery, notificationCountQuery, NOTE_PAGE, sortNotes, targetOf, runResult, runsSummary, cardSchedulePayload, kindProblem, configDraft, configParse, configProblem, sameJson, RUNTIME} from '../src/lib/settings.js';
 
 test('password form: name, role, password and a matching repeat; the payload carries the password once and nothing else', () => {
   const f = {name: ' ana ', role: 'admin', password: 'pw', confirm: 'pw'}; assert.equal(passwordProblem(f), ''); assert.deepEqual(passwordPayload(f), {name: 'ana', role: 'admin', password: 'pw'});
@@ -21,6 +21,14 @@ test('schedule text and the controller kind shapes', () => {
 });
 test('notifications: tones, unread count, query and order', () => {
   assert.equal(noteTone('failed'), 'bad'); assert.equal(noteTone('question'), 'warn'); assert.equal(noteTone('weird'), 'unknown'); assert.equal(unreadCount([{read: false}, {read: true}, {}]), 2); assert.equal(notificationQuery(true), '?unread=1'); assert.equal(notificationQuery(false), '');
+  // 6.04: the inbox reads bounded pages; an older page continues exclusively from the last
+  // loaded row's at|id. The page query never omits the limit.
+  assert.equal(notificationPageQuery(false), `?limit=${NOTE_PAGE}`);
+  assert.equal(notificationPageQuery(true), `?unread=1&limit=${NOTE_PAGE}`);
+  assert.equal(notificationPageQuery(true, '2026-01-01T00:00:00Z|note-1'), `?unread=1&limit=${NOTE_PAGE}&cursor=${encodeURIComponent('2026-01-01T00:00:00Z|note-1')}`);
+  assert.equal(notificationPageQuery(false, null), `?limit=${NOTE_PAGE}`);
+  assert.equal(notificationCountQuery(true), '?unread=1&count=1');
+  assert.equal(notificationCountQuery(false), '?unread=0&count=1');
   assert.deepEqual(sortNotes([{id: 1, at: '2026-01-01'}, {id: 2, at: '2026-02-01'}]).map(n => n.id), [2, 1]);
 });
 test('extension config: a secret-shaped config is never put in the editor; JSON is checked; the hint mirrors the controller', () => {

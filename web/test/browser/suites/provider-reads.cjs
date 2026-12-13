@@ -189,14 +189,14 @@ module.exports = suite('provider-reads', [
     await section(t, 'Notifications');
     await t.page.waitForTimeout(1500);
     const all = log.filter(x => x.at >= start && x.path === '/api/notifications');
-    assert.equal(all.filter(x => x.query === '').length, 1, 'opening Notifications must read the list once');
-    assert.equal(all.filter(x => x.query === '?unread=1').length, 1, 'opening Notifications must count unread once');
-    const unreadReads = () => log.filter(x => x.path === '/api/notifications' && x.query === '?unread=1').length;
+    assert.equal(all.filter(x => x.query === '?limit=100').length, 1, 'opening Notifications must read one bounded page once');
+    assert.equal(all.filter(x => x.query === '?unread=1&count=1').length, 1, 'opening Notifications must count unread once');
+    const unreadReads = () => log.filter(x => x.path === '/api/notifications' && (x.query === '?unread=1&limit=100' || x.query === '?unread=1&count=1')).length;
     const before = unreadReads();
     await t.page.getByLabel('Unread only', {exact: true}).check();
     await t.page.getByRole('heading', {name: 'Nothing unread'}).waitFor();
     await t.page.waitForLoadState('networkidle');
-    assert.equal(unreadReads() - before, 1, 'the unread list already supplies the unread count');
+    assert.equal(unreadReads() - before, 2, 'the unread page and its exact count are each read once');
   }},
   {name: 'Messaging pauses its poll while the tab is hidden and reads again when it is visible', viewports: ['desktop'], noWaitRows: true, fn: async t => {
     await t.ctx.addInitScript(VISIBILITY);

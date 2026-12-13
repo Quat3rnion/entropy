@@ -6,28 +6,36 @@
   import {ui, submit, selectCard} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, redactText, shortId} from '../lib/format.js';
-  import {noteTone, notificationQuery, sortNotes} from '../lib/settings.js';
+  import {noteTone, notificationPageQuery, notificationCountQuery, NOTE_PAGE, sortNotes} from '../lib/settings.js';
 
   let {onunread} = $props();
   let unread = $state(false), list = $state(null), err = $state(''), actionErr = $state('');
+  // 6.04: cursor is the exclusive "at|id" continuation of the last loaded row; null starts
+  // at page one. Refresh replaces page one; Load older appends; a failed older page keeps
+  // the rows already loaded so the reader can retry.
+  let cursor = $state(null), older = $state(false), more = $state(false);
   let token = 0;
-  async function load() {
+  async function load(append = false) {
     const my = ++token; err = '';
     try {
-      const r = await api('/notifications' + notificationQuery(unread));
+      const r = await api('/notifications' + notificationPageQuery(unread, append ? cursor : null));
       if (my !== token) return;
-      list = r;
-      if (unread) onunread?.(r.length);
-      else void countUnread(my);
-    } catch (e) { if (my === token) { err = e.message; list = null; } }
+      list = append ? [...(list ?? []), ...r] : r;
+      const last = r[r.length - 1];
+      cursor = r.length && last ? `${last.at}|${last.id}` : null;
+      older = r.length === NOTE_PAGE;
+      void countUnread(my);
+    } catch (e) { if (my === token) { err = e.message; if (!append) list = null; } }
   }
-  // The nav shows how many are unread whatever the filter is, so the count is read from the controller's own unread list.
+  // 6.04: the nav shows how many are unread whatever the filter is; the controller answers
+  // the exact unread count so no page of rows is downloaded just to count it.
   async function countUnread(my) {
-    try { const r = await api('/notifications?unread=1'); if (my === token) onunread?.(r.length); }
+    try { const r = await api('/notifications' + notificationCountQuery(true)); if (my === token) onunread?.(Number.isInteger(r?.count) ? r.count : null); }
     catch { if (my === token) onunread?.(null); }
   }
+  const loadOlder = async () => { more = true; try { await load(true); } finally { more = false; } };
   // 3.09: the effect also runs when the panel mounts, so it is the only first read (an onMount read doubled the list and the count).
-  $effect(() => { unread; list = null; load(); });
+  $effect(() => { unread; list = null; cursor = null; older = false; load(false); });
   const rows = $derived(sortNotes(list));
   const missing = $derived(err && /\(404\)/.test(err));
   const known = id => !!id && (ui.cardList ?? []).some(c => c.id === id);
@@ -40,15 +48,15 @@
 
 <section class="panel" aria-labelledby="nt-h">
   <header><h2 id="nt-h">Notifications {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
-    <div class="cluster"><label class="check"><input type="checkbox" bind:checked={unread}> Unread only</label><button class="btn small" onclick={load}>Refresh</button></div></header>
+    <div class="cluster"><label class="check"><input type="checkbox" bind:checked={unread}> Unread only</label><button class="btn small" onclick={() => load(false)}>Refresh</button></div></header>
   <div class="body">
     {#key ui.auth.principal?.id}<PushSettings />{/key}
     <p class="hint">Marking one read changes no card.<InfoNote topic="notifications">The controller leaves notifications for card runs and linked forge items. Marking one read only records that you saw it. Nothing on this page changes a card.</InfoNote></p>
-    {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-note-error>{missing ? 'This controller has no notification endpoint (HTTP 404). ' : 'Notifications could not be read. '}{err}</p>
-    {:else if !list}<p class="hint">Loading notifications...</p>
-    {:else if !rows.length}<div class="empty left" data-empty><StateArt name={unread ? 'complete' : 'inbox'} /><h3>{unread ? 'Nothing unread' : 'No notifications'}</h3><p>{unread ? 'Every notification has been read. Clear Unread only to see them all.' : 'A run that finishes, blocks, fails or asks a question will leave one here.'}</p></div>
-    {:else}
-      <ul class="plain divided-list" aria-label="Notifications, newest first">
+    {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-note-error>{missing ? 'This controller has no notification endpoint (HTTP 404). ' : 'Notifications could not be read. '}{err}</p>{/if}
+    {#if list}
+      {#if !rows.length}<div class="empty left" data-empty><StateArt name={unread ? 'complete' : 'inbox'} /><h3>{unread ? 'Nothing unread' : 'No notifications'}</h3><p>{unread ? 'Every notification has been read. Clear Unread only to see them all.' : 'A run that finishes, blocks, fails or asks a question will leave one here.'}</p></div>
+      {:else}
+        <ul class="plain divided-list" aria-label="Notifications, newest first">
         {#each rows as n (n.id)}
           <li class="item-card" class:unread={!n.read} data-note={n.id} data-read={String(n.read)} data-kind={n.kind}>
             <div class="between"><b data-note-title>{redactText(n.title)}</b>
@@ -63,7 +71,9 @@
           </li>
         {/each}
       </ul>
-    {/if}
+      {#if older}<div class="cluster" style="margin-top: var(--s-3)"><button class="btn small" disabled={more} onclick={loadOlder}>{more ? 'Loading...' : 'Load older notifications'}</button><span class="xs faint">The controller keeps the rest of the history.</span></div>{/if}
+      {/if}
+    {:else if !err}<p class="hint">Loading notifications...</p>{/if}
     {#if actionErr}<p class="note bad" role="alert" data-note-action-error>{actionErr}</p>{/if}
   </div>
 </section>
