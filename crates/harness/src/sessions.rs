@@ -26,6 +26,8 @@ use adapter::SurrealStorage;
 
 #[cfg(test)]
 mod reviewer_tests;
+#[cfg(test)]
+mod scale_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,6 +93,16 @@ pub struct Session {
 }
 
 const AUTO_REVIEW_ID_PREFIX: &str = "ses-review-";
+
+/// Grouped session activity for one project, read by the project summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectActivity {
+    pub project: String,
+    /// Sessions currently running or waiting.
+    pub active: usize,
+    /// Newest `updated_at` across the project's sessions, if any exist.
+    pub last_activity: Option<DateTime<Utc>>,
+}
 pub(crate) const AUTO_REVIEW_READ_ONLY: &str = "Automatic review sessions are read-only.";
 
 impl Session {
@@ -182,6 +194,8 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     /// `false` and leaves the stored draft untouched.
     pub(crate) fn set_chat_draft(&self, id: &str, project: &str, text: Option<&str>, expected: Option<Option<&str>>) -> Result<bool, SessionError>;
     pub fn list(&self, project: Option<&str>) -> Result<Vec<Session>, SessionError>;
+    /// Grouped session activity in ascending project ID order, in one read.
+    pub fn project_activity(&self) -> Result<Vec<ProjectActivity>, SessionError>;
     pub(crate) fn cancellation(&self, id: &str) -> Arc<SessionSignals>;
     pub(crate) fn record_verification(&self, id: &str, payload: &serde_json::Value) -> Result<(), SessionError>;
     pub(crate) fn verification(&self, id: &str) -> Result<Option<serde_json::Value>, SessionError>;
@@ -876,6 +890,11 @@ impl SqliteSessionRegistry {
             [],
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project)",
+            [],
+        )
+        .map_err(|e| SessionError::Io(e.to_string()))?;
         Ok(Self {
             conn: Mutex::new(conn),
             cancels: Mutex::new(HashMap::new()),
@@ -1156,23 +1175,66 @@ impl SqliteSessionRegistry {
 
     fn list(&self, project: Option<&str>) -> Result<Vec<Session>, SessionError> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare(
+        // The project filter runs in SQLite on the sessions_project index, so a
+        // filtered listing reads one project's rows instead of the whole table.
+        let sql = match project {
+            Some(_) => {
                 "SELECT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
                         s.parent_id, c.card_id, s.profile_id, s.title
-                 FROM sessions s LEFT JOIN card_sessions c ON c.session_id = s.id",
+                 FROM sessions s LEFT JOIN card_sessions c ON c.session_id = s.id
+                 WHERE s.project = ?1"
+            }
+            None => {
+                "SELECT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
+                     s.parent_id, c.card_id, s.profile_id, s.title
+              FROM sessions s LEFT JOIN card_sessions c ON c.session_id = s.id"
+            }
+        };
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let rows = match project {
+            Some(p) => stmt.query_map(params![p], Self::parse_session),
+            None => stmt.query_map([], Self::parse_session),
+        }
+        .map_err(|e| SessionError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SessionError::Io(e.to_string()))
+    }
+
+    /// One grouped read of session activity for every project: the count of
+    /// running or waiting sessions and the newest `updated_at`. Callers that
+    /// summarise all projects use this instead of listing each project.
+    fn project_activity(&self) -> Result<Vec<ProjectActivity>, SessionError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT project, SUM(status IN ('running','waiting')), MAX(updated_at)
+                 FROM sessions GROUP BY project",
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
         let rows = stmt
-            .query_map([], Self::parse_session)
+            .query_map([], |row| {
+                let updated: Option<String> = row.get(2)?;
+                let last_activity = match updated {
+                    Some(text) => {
+                        let parsed: DateTime<Utc> =
+                            text.parse().map_err(|_| rusqlite::Error::InvalidQuery)?;
+                        Some(parsed)
+                    }
+                    None => None,
+                };
+                Ok(ProjectActivity {
+                    project: row.get(0)?,
+                    active: row.get::<_, i64>(1)? as usize,
+                    last_activity,
+                })
+            })
             .map_err(|e| SessionError::Io(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let session = row.map_err(|e| SessionError::Io(e.to_string()))?;
-            if project.map_or(true, |p| session.project == p) {
-                out.push(session);
-            }
-        }
+        let mut out = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        out.sort_by(|a, b| a.project.cmp(&b.project));
         Ok(out)
     }
 

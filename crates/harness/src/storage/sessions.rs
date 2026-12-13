@@ -331,6 +331,48 @@ impl SessionStorage for SurrealStorage {
             .map_err(SessionError::Io)
     }
 
+    /// One grouped read for every project. SurrealDB returns a bounded
+    /// projection; the grouping itself stays in Rust so the query cannot
+    /// drift with GROUP BY support across server versions.
+    fn project_activity(&self) -> Result<Vec<ProjectActivity>, SessionError> {
+        #[derive(Deserialize)]
+        struct Row {
+            project: String,
+            status: SessionStatus,
+            updated_at: DateTime<Utc>,
+        }
+        let rows: Vec<Row> = self
+            .db
+            .read()
+            .value(
+                "SELECT VALUE { project: data.project, status: data.status, updated_at: data.updated_at }
+                 FROM entropy_session",
+                json!({}),
+            )
+            .map_err(SessionError::Io)?;
+        let mut grouped: HashMap<String, ProjectActivity> = HashMap::new();
+        for row in rows {
+            let entry = grouped
+                .entry(row.project.clone())
+                .or_insert_with(|| ProjectActivity {
+                    project: row.project,
+                    active: 0,
+                    last_activity: None,
+                });
+            if matches!(row.status, SessionStatus::Running | SessionStatus::Waiting) {
+                entry.active += 1;
+            }
+            entry.last_activity = Some(
+                entry
+                    .last_activity
+                    .map_or(row.updated_at, |best| best.max(row.updated_at)),
+            );
+        }
+        let mut out: Vec<ProjectActivity> = grouped.into_values().collect();
+        out.sort_by(|a, b| a.project.cmp(&b.project));
+        Ok(out)
+    }
+
     fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError> {
         if status == SessionStatus::Stopped {
             return self.stop_with_injection(id, None, None);

@@ -2560,9 +2560,9 @@ fn repo_state(directory: Option<&str>) -> Result<Value, String> {
 /// project; a part that fails is null with its error in `errors`.
 fn projects_summary(controller: &Controller) -> Result<Vec<Value>, String> {
     use crate::interactions::{Filter, State};
-    use crate::sessions::SessionStatus;
     let projects = controller.board.projects().map_err(|e| e.to_string())?;
-    // One read of the event log for every project: the newest event per card.
+    // One grouped read of the event log for every project: the newest event
+    // per card.
     let events = controller.board.all_events().map_err(|e| e.to_string());
     let mut latest_event: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>> =
         std::collections::HashMap::new();
@@ -2577,6 +2577,9 @@ fn projects_summary(controller: &Controller) -> Result<Vec<Value>, String> {
         }
     }
     let mut rows = Vec::with_capacity(projects.len());
+    // One grouped session read covers every project; a failed read stays
+    // visible per row instead of falling back to a full listing.
+    let activity = controller.sessions.project_activity();
     for project in projects {
         let mut errors = serde_json::Map::new();
         let cards = controller.board.cards(&project.id);
@@ -2616,15 +2619,11 @@ fn projects_summary(controller: &Controller) -> Result<Vec<Value>, String> {
                 Value::Null
             }
         };
-        let (sessions_active, session_activity) = match controller.sessions.list(Some(&project.id))
-        {
-            Ok(list) => (
-                json!(list
-                    .iter()
-                    .filter(|s| matches!(s.status, SessionStatus::Running | SessionStatus::Waiting))
-                    .count()),
-                list.iter().map(|s| s.updated_at).max(),
-            ),
+        let (sessions_active, session_activity) = match &activity {
+            Ok(reads) => match reads.binary_search_by(|row| row.project.cmp(&project.id)) {
+                Ok(i) => (json!(reads[i].active), reads[i].last_activity),
+                Err(_) => (json!(0usize), None),
+            },
             Err(err) => {
                 errors.insert("sessions".into(), json!(format!("{err:?}")));
                 (Value::Null, None)
