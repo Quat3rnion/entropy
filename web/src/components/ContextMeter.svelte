@@ -10,20 +10,24 @@
   import {contextView, contextFacts, COMPACT_AT} from '../lib/context.js';
   import {api} from '../lib/api.js';
   import SpendMark from './SpendMark.svelte';
+  import {coalesced} from '../lib/coalesce.js';
   let {snap = null, compact = false, empty = 'hide', name = 'Context', spendingPath = ''} = $props();
-  let spend = $state(null);
+  let spend = $state(null), spendReader = $state(null);
+  // One reader per spending path: the first read starts at once. A streamed turn sends a measurement per model request; those share
+  // one trailing read at most every 2 s (3.07), and the last measurement is always followed by a read.
   $effect(() => {
     const path = spendingPath;
-    snap; // Reload recorded spend when the meter receives another measurement.
-    if (!path) { spend = null; return; }
-    const ctl = new AbortController();
-    api(path, {signal: ctl.signal}).then(data => {
-      if (!ctl.signal.aborted) spend = {path, data};
-    }).catch(() => {
-      if (!ctl.signal.aborted) spend = null;
-    });
-    return () => ctl.abort();
+    if (!path) { spend = null; spendReader = null; return; }
+    const reader = coalesced(signal => api(path, {signal}).then(data => {
+      if (!signal.aborted) spend = {path, data};
+    }, () => {
+      if (!signal.aborted) spend = null;
+    }));
+    spendReader = reader;
+    return () => reader.cancel();
   });
+  // Reload recorded spend when the meter receives another measurement.
+  $effect(() => { snap; spendReader?.request(); });
   const v = $derived(contextView(snap));
   const facts = $derived(contextFacts(snap, t => `${relTime(t, ui.now)} (${clock(t)})`));
   // The ring: the arc is the share of the window, capped at a full circle. pathLength 100 makes the dash a percent.

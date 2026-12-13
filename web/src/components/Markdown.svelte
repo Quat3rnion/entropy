@@ -4,7 +4,7 @@
   // copy (M7.26): each code block gets a header with its language and a Copy button. The button is made with DOM calls after the
   // sanitised HTML is in place, so the sanitiser never has to allow buttons; it copies the text of that block's <code>.
   // M7.32: each controller image the sanitiser kept (<img class="md-img">) is replaced by a ChatImage (skeleton, unavailable state, lightbox).
-  import {mount, unmount} from 'svelte';
+  import {mount, unmount, onDestroy} from 'svelte';
   import ChatImage from './ChatImage.svelte';
   import {imageTarget} from '../lib/images.js';
   import {renderMarkdown} from '../lib/markdown.js';
@@ -37,17 +37,27 @@
       pre.setAttribute('aria-label', `${lang ? `${lang} code` : 'Code'} in ${label}`);
     }
   });
+  // 3.07: a streamed answer replaces its HTML on every frame. An image that is still in the new HTML (same address, alt text and
+  // position among equal images) keeps its mounted ChatImage: the host is moved into the new HTML instead of mounting a new one, so
+  // the image is not torn down and requested again for each frame. Images that left the HTML are unmounted.
+  let images = new Map(); // key -> {host, component}
+  const dropImages = keep => { for (const [k, v] of images) if (!keep.has(k)) unmount(v.component); };
   $effect(() => {
-    if (!mdEl || !r?.ok) return; r.html;
-    const mounted = [];
+    if (!mdEl || !r?.ok) { dropImages(new Map()); images = new Map(); return; }
+    r.html;
+    const next = new Map(), seen = new Map();
     for (const img of mdEl.querySelectorAll('img.md-img')) {
       const src = img.getAttribute('src') ?? '', t = imageTarget(src), alt = img.getAttribute('alt') ?? '';
       if (t.kind === 'external' || t.src !== src) { img.remove(); continue; }
+      const base = JSON.stringify([src, alt]), n = seen.get(base) ?? 0; seen.set(base, n + 1);
+      const key = `${base}#${n}`, old = images.get(key);
+      if (old) { img.replaceWith(old.host); next.set(key, old); continue; }
       const host = document.createElement('span'); host.className = 'md-img-host'; img.replaceWith(host);
-      mounted.push(mount(ChatImage, {target: host, props: {src, alt, id: t.kind === 'attachment' ? t.id : '', kind: t.kind === 'screenshot' ? 'screenshot' : '', size: 'inline', lookup: t.kind === 'attachment'}}));
+      next.set(key, {host, component: mount(ChatImage, {target: host, props: {src, alt, id: t.kind === 'attachment' ? t.id : '', kind: t.kind === 'screenshot' ? 'screenshot' : '', size: 'inline', lookup: t.kind === 'attachment'}})});
     }
-    return () => mounted.forEach(c => unmount(c));
+    dropImages(next); images = next;
   });
+  onDestroy(() => { dropImages(new Map()); images = new Map(); });
   async function onclick(e) {
     const btn = e.target.closest?.('button.md-copy'); if (!btn || !mdEl?.contains(btn)) return;
     const code = btn.closest('figure.md-code')?.querySelector('pre code')?.textContent ?? '';
