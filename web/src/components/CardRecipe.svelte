@@ -5,23 +5,32 @@
   import {toolRecord} from '../lib/tool-text.js';
   import {goTo, ui} from '../lib/store.svelte.js';
 
-  let {card} = $props();
+  // revision: the inspector's attempt key (card status and attempts). 3.04: progress is read when the card opens, when the
+  // revision changes, on Refresh, and at the board poll (ui.loadedAt) only while the card runs. It no longer follows the
+  // 2 s clock. A new revision clears the old progress first, so evidence of an older attempt is never shown as current.
+  let {card, revision = ''} = $props();
   let rows = $state(null), runbook = $state(null), error = $state(''), missing = $state(false);
-  let token = 0;
+  let token = 0, shown = null;
   async function load(id) {
     const seq = ++token;
     try {
       const data = await api(`/cards/${enc(id)}/recipe`);
       if (seq === token) { rows = data.progress; runbook = data.runbook; error = ''; missing = false; }
     } catch (e) {
+      // A failed read keeps the progress of the same revision beside the error.
       if (seq === token) { error = e.message; missing = e.status === 404; }
     }
   }
+  // The poll replaces the card object; these change only when the value changes, so an unchanged poll reads nothing.
+  const cardId = $derived(card.id), running = $derived(card.status === 'running'), rev = $derived(revision);
   $effect(() => {
-    const id = card.id;
-    card.status;
-    if (card.status === 'running') ui.now;
-    untrack(() => load(id));
+    const id = cardId, now = rev;
+    if (running) ui.loadedAt;
+    untrack(() => {
+      if (shown !== null && shown !== now) { rows = null; runbook = null; error = ''; missing = false; }
+      shown = now;
+      load(id);
+    });
     return () => { ++token; };
   });
   const tone = state => state === 'passed' ? 'ok' : ['failed', 'interrupted', 'unknown'].includes(state) ? 'bad' : state === 'running' ? 'info' : 'unknown';

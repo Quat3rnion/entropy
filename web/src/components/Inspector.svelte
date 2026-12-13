@@ -3,7 +3,9 @@
   import StatusMark from './StatusMark.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import EventGroups from './EventGroups.svelte';
-  import {ui, cards, selectCard, cardAction, releaseCard, cardContextOf, cardSpendingOf, isBusy, refreshDetail} from '../lib/store.svelte.js';
+  import {untrack} from 'svelte';
+  import {ui, cards, selectCard, cardAction, releaseCard, cardContextOf, cardSpendingOf, isBusy, refreshDetail, refreshDetailFor} from '../lib/store.svelte.js';
+  import {missing} from '../lib/cardDetail.js';
   const cardBusy = $derived(isBusy(`card:${ui.selected}`) || !!ui.moving[ui.selected]);
   import StalledMark from './StalledMark.svelte';
   import {api, enc} from '../lib/api.js';
@@ -50,6 +52,10 @@
 
   const d = $derived(ui.detail);
   const card = $derived(d?.card);
+  // 3.04: each tab reads its own evidence. Opening a tab reads what it shows when it is not loaded or older than one poll;
+  // until the first read of that evidence answers, the tab says it is loading, never "unavailable".
+  $effect(() => { const tab = ui.tab; if (ui.selected) untrack(() => refreshDetailFor(tab)); });
+  const loadingTab = $derived(missing(d, ui.tab));
   let focusCard = '';
   function openTriageCard(id) { focusCard = id; selectCard(id, 'overview'); }
   function focusLinkedTitle(node) {
@@ -166,7 +172,9 @@
       <div id="insp-group-panel" role="tabpanel" aria-labelledby="insp-group-{group.id}">
       <Tabs tabs={pages} bind:value={ui.tab} label="{group.label} sections" idPrefix="insp" />
       <section class="panel"><div class="body insp-body" id="insp-panel" role="tabpanel" aria-labelledby="insp-{ui.tab}" tabindex="-1">
-        {#if ui.tab === 'overview'}
+        {#if loadingTab}
+          <p class="hint" role="status" data-tab-loading>Loading this section...</p>
+        {:else if ui.tab === 'overview'}
           <p class="desc">{card.body || 'No description.'}</p>
           <CardTriageResult {card} events={d.events} onopen={openTriageCard} />
           {#if card.acceptance_checks?.length}
@@ -192,7 +200,7 @@
               </div>
             </details>
           {/key}
-          {#if card.recipe}{#key card.id}<CardRecipe {card} />{/key}
+          {#if card.recipe}{#key card.id}<CardRecipe {card} revision={d.key} />{/key}
           {:else}{#key card.id}<CardDelegation {card} />{/key}{/if}
           <h3>Action log (this tab)</h3>
           <Receipts target={card.title} limit={5} />

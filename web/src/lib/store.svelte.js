@@ -12,6 +12,7 @@ import * as themes from './themes.js';
 import {doneWatcher} from './celebrate.js';
 import {metaCards} from './boardMeta.js';
 import {leaveDrafts} from './unsaved.js';
+import * as detailNeeds from './cardDetail.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
@@ -307,26 +308,46 @@ async function refreshMeta(project) {
   }
 }
 
+// 3.04: read the card, its attempts, and only the evidence that the open inspector tab shows (see cardDetail.js).
+// A read that failed keeps the last good value of its section while the attempt key is the same, so one bad read
+// cannot make the drawer flash; the banner lists what failed. When the key changes (another attempt, a new status,
+// another account), the evidence of the open tab is read again before the drawer shows the new key, and the other
+// cached evidence is dropped, so evidence of an older attempt is never shown as current.
+async function readDetail(id, read) {
+  const path = `/cards/${enc(id)}`;
+  const paths = {card: path, attempts: path + '/attempts', checks: `/checks/${enc(id)}`, events: path + '/events',
+    workspace: path + '/workspace', budget: path + '/budget', patch: path + '/patch'};
+  const childRead = read.includes('children') ? api(path + '/children').then(children => ({children}), childrenError => ({childrenError})) : null;
+  const next = await readAll(Object.fromEntries(Object.entries(paths).filter(([key]) => key === 'card' || key === 'attempts' || read.includes(key))));
+  if (childRead) Object.assign(next, await childRead);
+  return next;
+}
+
 export async function refreshDetail() {
-  const id = ui.selected;
+  const id = ui.selected, tab = ui.tab;
   if (!id) return;
-  const token = ++detailToken, path = `/cards/${enc(id)}`;
-  const childRead = api(path + '/children').then(children => ({children}), childrenError => ({childrenError}));
-  const next = await readAll({
-    card: path, checks: `/checks/${enc(id)}`, attempts: path + '/attempts', events: path + '/events',
-    workspace: path + '/workspace', budget: path + '/budget', patch: path + '/patch'
-  });
-  Object.assign(next, await childRead);
-  if (token !== detailToken || id !== ui.selected) return;
-  // Reconcile in place: a read that failed keeps the last good value of its section instead of
-  // blanking it, so one bad read cannot make the drawer flash. The banner lists what failed.
-  const prev = ui.detail;
-  const merged = {errors: next.errors};
-  for (const key of ['card', 'checks', 'attempts', 'events', 'workspace', 'budget', 'patch', 'children']) {
-    merged[key] = next[key] ?? prev?.[key] ?? null;
+  const token = ++detailToken, generation = accountGeneration;
+  const current = () => token === detailToken && id === ui.selected && generation === accountGeneration;
+  const prev = ui.detail?.card?.id === id ? ui.detail : null;
+  const read = detailNeeds.toRead(prev, tab);
+  const next = await readDetail(id, read);
+  if (!current()) return;
+  let merged = detailNeeds.mergeDetail(prev, next, read, generation, Date.now());
+  if (prev && merged.key !== prev.key) {
+    // The evidence of this round may have been read before the change: read it again under the new key.
+    const base = detailNeeds.withoutEvidence(merged), again = detailNeeds.toRead(base, tab);
+    const second = await readDetail(id, again);
+    if (!current()) return;
+    merged = detailNeeds.mergeDetail(base, second, again, generation, Date.now());
   }
-  merged.childrenError = merged.children != null ? '' : next.childrenError ?? '';
   ui.detail = merged;
+  // The operator opened another tab while this round was in progress: read what that tab shows now. A failed read is null,
+  // not undefined, so this ends after one more round.
+  if (detailNeeds.missing(merged, ui.tab)) return refreshDetail();
+}
+// Opening a tab reads its evidence when it is not loaded or older than one poll.
+export function refreshDetailFor(tab) {
+  if (ui.selected && detailNeeds.stale(ui.detail?.card?.id === ui.selected ? ui.detail : null, tab, Date.now())) return refreshDetail();
 }
 
 export function selectCard(id, tab) {
@@ -709,6 +730,8 @@ const authEvent = ev => {
       next.required !== ui.auth.required || ['signed-in', 'signed-out', 'unauthorized'].includes(ev.type)) {
     resetSessions();
     accountGeneration++; resetMeta();
+    // 3.04: card evidence read for the old account is not shown to the new one. The next poll reads it again.
+    detailToken++; ui.detail = null;
     ui.pending = {}; ui.receipts = [];
   }
   ui.auth = next;

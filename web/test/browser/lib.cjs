@@ -132,6 +132,8 @@ async function runTest(browser, data, def, vpName) {
       await drawer.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: group, exact: true}).click();
       const leaf = groups[group].find(matches);
       if (leaf) await drawer.getByRole('tablist', {name: `${group} sections`}).getByRole('tab', {name: new RegExp('^' + leaf)}).click();
+      // 3.04: a tab reads its evidence when it opens. Wait until that first read answered (or failed) before the caller reads the panel.
+      await drawer.locator('[data-tab-loading]').waitFor({state: 'detached', timeout: 15000});
     },
     async advancedOptions() { await page.locator('.drawer summary').filter({hasText: 'Advanced options'}).click(); },
     async expandFilters() { await page.getByRole('button', {name: /^Filters/, expanded: false}).click(); },
