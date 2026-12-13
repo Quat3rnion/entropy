@@ -7,7 +7,7 @@ use crate::plugin_api::{
 use crate::plugin_package::decode_artifact;
 use crate::subagents::Cancellation;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
@@ -224,7 +224,7 @@ type Compiled = PluginPre<State>;
 struct Environment {
     engine: Engine,
     linker: Linker<State>,
-    components: Mutex<HashMap<String, Compiled>>,
+    components: Mutex<LruCache<Compiled>>,
 }
 
 fn environment() -> Result<&'static Environment, PluginError> {
@@ -275,11 +275,47 @@ fn environment() -> Result<&'static Environment, PluginError> {
         Ok(Environment {
             engine,
             linker,
-            components: Mutex::new(HashMap::new()),
+            components: Mutex::new(LruCache::new()),
         })
     })
     .as_ref()
     .map_err(runtime)
+}
+
+/// Most compiled components kept for reuse. A hot plugin stays cached while
+/// a rotating tail of one-shot digests cycles through the bounded slots.
+const COMPILE_CACHE_LIMIT: usize = 8;
+
+/// Eight slots, oldest first. A hit moves the entry without copying its key.
+struct LruCache<V> {
+    entries: VecDeque<(String, V)>,
+}
+
+impl<V> LruCache<V> {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(COMPILE_CACHE_LIMIT),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<V>
+    where
+        V: Clone,
+    {
+        let at = self.entries.iter().position(|(digest, _)| digest == key)?;
+        let entry = self.entries.remove(at)?;
+        let value = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        // Called only after a miss while the same cache lock is held.
+        if self.entries.len() == COMPILE_CACHE_LIMIT {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, value));
+    }
 }
 
 fn compile(env: &Environment, bytes: &[u8]) -> Result<Compiled, PluginError> {
@@ -307,14 +343,11 @@ fn cache_wasm<'a>(
 ) -> Result<Compiled, PluginError> {
     let env = environment()?;
     let mut cache = env.components.lock().map_err(runtime)?;
-    if let Some(compiled) = cache.get(digest).cloned() {
+    if let Some(compiled) = cache.get(digest) {
         return Ok(compiled);
     }
     let compiled = compile(env, &load()?)?;
-    if cache.len() >= 8 {
-        cache.clear();
-    }
-    cache.insert(digest.into(), compiled.clone());
+    cache.insert(digest.to_string(), compiled.clone());
     Ok(compiled)
 }
 
@@ -604,5 +637,57 @@ impl entropy::plugin::sdk::Host for State {
     }
     fn log(&mut self, message: String) -> Result<(), String> {
         self.sdk().log(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LruCache, COMPILE_CACHE_LIMIT};
+    use std::collections::HashMap;
+    use wasmtime::component::Component;
+
+    // Run each policy in a separate process to compare peak RSS. Compile a
+    // small component containing a core function that returns the tail ID.
+    fn churn(clear_all: bool) -> usize {
+        let engine = &super::environment().unwrap().engine;
+        let mut old = HashMap::new();
+        let mut cache = LruCache::new();
+        let mut compiles = 0;
+        for tail in 1..=60u8 {
+            for id in [0, tail] {
+                let key = format!("{id:064x}");
+                if if clear_all {
+                    old.contains_key(&key)
+                } else {
+                    cache.get(&key).is_some()
+                } {
+                    continue;
+                }
+                let mut bytes = b"\0asm\x0d\0\x01\0\x01\x1b\0asm\x01\0\0\0\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\x0a\x06\x01\x04\0\x41".to_vec();
+                bytes.extend([id, 0x0b]);
+                let component = Component::new(engine, bytes).unwrap();
+                compiles += 1;
+                if clear_all {
+                    if old.len() == COMPILE_CACHE_LIMIT {
+                        old.clear();
+                    }
+                    old.insert(key, component);
+                } else {
+                    cache.insert(key, component);
+                    assert!(cache.entries.len() <= COMPILE_CACHE_LIMIT);
+                }
+            }
+        }
+        compiles
+    }
+
+    #[test]
+    fn hot_plugin_survives_rotating_tail() {
+        assert_eq!(churn(false), 61);
+    }
+
+    #[test]
+    fn clear_at_limit_churn_baseline() {
+        assert_eq!(churn(true), 69);
     }
 }

@@ -24,6 +24,11 @@ use std::time::Duration;
 
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
 
+/// Largest response a registry read buffers. Sitemaps and registry pages are
+/// far below this; a host that exceeds it is refused instead of buffered
+/// without bound.
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistryEndpoints {
     pub skills_site: String,
@@ -99,7 +104,7 @@ fn client() -> Result<reqwest::blocking::Client, String> {
 }
 
 fn get_text(url: &str) -> Result<String, String> {
-    let response = client()?
+    let mut response = client()?
         .get(url)
         .send()
         .map_err(|e| format!("request to {url} failed: {e}"))?;
@@ -107,7 +112,38 @@ fn get_text(url: &str) -> Result<String, String> {
     if !(200..300).contains(&status) {
         return Err(format!("{url} returned HTTP {status}"));
     }
-    response.text().map_err(|e| e.to_string())
+    let mut writer = BoundedBody::default();
+    if let Err(err) = response.copy_to(&mut writer) {
+        if writer.exceeded {
+            return Err(format!(
+                "{url} response exceeds the {MAX_RESPONSE_BYTES} byte limit"
+            ));
+        }
+        return Err(err.to_string());
+    }
+    String::from_utf8(writer.body).map_err(|e| e.to_string())
+}
+
+/// Body sink that refuses to buffer past a fixed limit.
+#[derive(Default)]
+struct BoundedBody {
+    body: Vec<u8>,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedBody {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.body.len() + buf.len() > MAX_RESPONSE_BYTES {
+            self.exceeded = true;
+            return Err(std::io::Error::other("response limit exceeded"));
+        }
+        self.body.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Pull every `<loc>` value out of a sitemap without a full XML parser.
@@ -348,6 +384,7 @@ impl RegistryIndex {
             .collect();
         let end = (offset + files.clamp(1, 4)).min(maps.len());
         let now = Utc::now();
+        let mut entries = Vec::new();
         for map in maps.iter().skip(offset).take(end.saturating_sub(offset)) {
             let xml = match get_text(&rewrite_origin(map, base)) {
                 Ok(text) => text,
@@ -356,7 +393,7 @@ impl RegistryIndex {
                     break;
                 }
             };
-            let mut entries = Vec::new();
+            let before = entries.len();
             for loc in sitemap_locs(&xml) {
                 let path = loc.splitn(4, '/').nth(3).unwrap_or("");
                 let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
@@ -374,13 +411,14 @@ impl RegistryIndex {
                     fetched_at: now,
                 });
             }
-            report.fetched += entries.len();
+            report.fetched += entries.len() - before;
+        }
+        // One transaction for every fetched map: a failed sync stores nothing,
+        // so no partial install can appear in the index.
+        if report.error.is_none() && !entries.is_empty() {
             match self.store(&entries) {
                 Ok(count) => report.stored += count,
-                Err(err) => {
-                    report.error = Some(err);
-                    break;
-                }
+                Err(err) => report.error = Some(err),
             }
         }
         if end < maps.len() && report.error.is_none() {
@@ -559,6 +597,7 @@ impl RegistryIndex {
             .collect();
         let end = (offset + files.clamp(1, 2)).min(maps.len());
         let now = Utc::now();
+        let mut entries = Vec::new();
         for map in maps.iter().skip(offset).take(end.saturating_sub(offset)) {
             let xml = match get_text(&rewrite_origin(map, base)) {
                 Ok(text) => text,
@@ -567,7 +606,7 @@ impl RegistryIndex {
                     break;
                 }
             };
-            let mut entries = Vec::new();
+            let before = entries.len();
             for loc in sitemap_locs(&xml) {
                 let Some(slug) = loc.split("/server/").nth(1) else {
                     continue;
@@ -587,13 +626,13 @@ impl RegistryIndex {
                     fetched_at: now,
                 });
             }
-            report.fetched += entries.len();
+            report.fetched += entries.len() - before;
+        }
+        // One transaction for every fetched map: a failed sync stores nothing.
+        if report.error.is_none() && !entries.is_empty() {
             match self.store(&entries) {
                 Ok(count) => report.stored += count,
-                Err(err) => {
-                    report.error = Some(err);
-                    break;
-                }
+                Err(err) => report.error = Some(err),
             }
         }
         if end < maps.len() && report.error.is_none() {
