@@ -9,6 +9,7 @@
   import ProjectRepoMap from './ProjectRepoMap.svelte';
   import {ui, openProject, refreshProjects} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
+  import {revealEditor} from '../lib/reveal.js';
   import {relTime, clock, shortId, shortPath, remoteLabel} from '../lib/format.js';
   import {summaryRows, viewRows, costOf, costPath, costLoader, sandboxText, toggleArchived, SORTS, SHOW} from '../lib/projects.js';
 
@@ -53,6 +54,8 @@
     if (status) ui.filters = {...ui.filters, status: [status], showArchived: status === 'archived' ? true : ui.filters.showArchived};
     ui.view = 'board';
   }
+  // 2.03: the create form is below every project. Add project, at the top of the list, opens it and focuses its first field.
+  function addProject() { createOpen = true; revealEditor('pj-create'); }
   function rowClick(e, r) { if (e.target.closest('button, a, input, select, label, summary')) return; openBoard(r); }
   const n = v => (v === null || v === undefined ? 'unknown' : String(v));
   const label = r => r.name || shortId(r.id);
@@ -63,7 +66,8 @@
 
   <section class="panel" aria-labelledby="pj-h">
     <header><h2 id="pj-h">All projects {#if loaded}<span class="count">{shown.length !== rows.length ? `${shown.length} of ${rows.length}` : rows.length}</span>{/if}</h2>
-      <button class="btn small" onclick={refresh} disabled={ui.busy}>Refresh</button></header>
+      <div class="cluster"><button class="btn small" onclick={refresh} disabled={ui.busy}>Refresh</button>
+        <button type="button" class="btn small primary" aria-controls="pj-create" onclick={addProject} data-pj-add>Add project</button></div></header>
     <div class="toolbar pj-filters">
       <label class="field pj-search"><span>Search</span><input id="pj-q" type="search" bind:value={q} placeholder="Name, folder, branch or id" autocomplete="off" spellcheck="false"></label>
       <div class="field"><span id="pj-sort-l">Sort</span><div class="seg scroll" role="group" aria-labelledby="pj-sort-l" data-pj-sort>
@@ -128,7 +132,7 @@
     </div>
   </section>
 
-  <section class="panel" aria-labelledby="pj-create-h" data-pj-create>
+  <section class="panel" id="pj-create" aria-labelledby="pj-create-h" data-pj-create>
     <header><h2 id="pj-create-h">Create, enroll or clone</h2></header>
     <div class="body">
       <details class="disclosure flat" bind:open={createOpen}>

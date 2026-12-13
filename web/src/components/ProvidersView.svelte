@@ -21,6 +21,7 @@
   // Sign-in needs the operator role (the controller's rule for /providers/oauth); a key or a custom endpoint needs admin.
   const signNeed = $derived((ui.auth?.principal ? need('POST', '/providers/oauth/start', {signedIn: true}) : 'operator'));
   import {api, post, put, del, enc} from '../lib/api.js';
+  import {opener, revealEditor, returnFocus} from '../lib/reveal.js';
   import {redactText, shortId} from '../lib/format.js';
   import {presetProtocol, protocolLabel, protocolOf, PROTOCOLS} from '../lib/routing.js';
   import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, testOutcome, modelList, presetDefaults, presetFlow, presetIsOAuth, plainError} from '../lib/management.js';
@@ -30,6 +31,8 @@
   const blank = () => ({name: '', kind: 'hosted', protocol: 'openai', model: '', endpoint: '', auth: 'inline', apiKey: '', envVar: '', filePath: ''});
   let f = $state(blank());
   const uid = Math.random().toString(36).slice(2, 7);
+  // 2.03: the control that opened the form. Cancel and Save give the focus back to it, or to Add provider when it is gone.
+  let trigger = null;
 
   async function loadAuth(p) {
     auth[p.id] = {loading: true};
@@ -57,11 +60,10 @@
   function closePicker() { picking = false; addBtn?.focus(); }
   function pickEntry(e) {
     picking = false;
-    if (e === 'custom') { reset(); signOpen = false; shown = true; scrollTo('pv-form'); return; }
+    if (e === 'custom') { reset(); signOpen = false; shown = true; trigger = addBtn; revealEditor('pv-form'); return; }
     if (e.setup === 'signin') { reset(); signer?.begin(e.id); return; }
-    signOpen = false; editing = ''; f = blank(); shown = true; choose(e.id); scrollTo('pv-form');
+    signOpen = false; editing = ''; f = blank(); shown = true; choose(e.id); trigger = addBtn; revealEditor('pv-form');
   }
-  const scrollTo = id => setTimeout(() => { const el = document.getElementById(id); el?.scrollIntoView({block: 'nearest'}); el?.querySelector('input, button')?.focus(); }, 0);
   const signing_ = p => ['oauth', 'antigravity'].includes(p.auth?.type);
   const signOut = p => submit(async () => {
     const outcome = await api(`/providers/${enc(p.id)}/oauth`, {method: 'DELETE', timeout: 30000});
@@ -94,14 +96,16 @@
     signOpen = false; editing = ''; shown = true; presetId = p.id;
     f = {...blank(), name: p.name, endpoint: p.id === 'google_vertex' ? 'https://aiplatform.googleapis.com' : p.base_url,
       protocol: presetProtocol(p)};
-    setTimeout(() => document.getElementById('pv-form')?.scrollIntoView(), 0);
+    trigger = opener(); revealEditor('pv-form');
   }
-  function edit(p) {
+  function edit(p, event) {
+    trigger = opener(event); revealEditor('pv-form');
     picking = false; signOpen = false; editing = p.id; shown = true; presetId = '';
     manualModel = false;
     f = {name: p.name, kind: p.kind, protocol: protocolOf(p), model: p.model, endpoint: p.endpoint ?? '', auth: ['inline', 'antigravity', 'oauth'].includes(p.auth?.type) ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
   }
   function reset() { editing = ''; f = blank(); presetId = ''; shown = false; }
+  function cancel() { reset(); returnFocus(trigger, addBtn); }
 
   const save = () => submit(async () => {
     const body = providerPayload(f.auth === 'keep' ? {...f, auth: 'none'} : f);
@@ -116,7 +120,7 @@
       if (replacing) { delete tests[id]; delete refreshes[id]; }
       msg = replacing ? 'Key replaced. The provider keeps its id, routes and settings.' : 'Provider updated.';
     }
-    reset(); await load(); return msg;
+    reset(); returnFocus(trigger, addBtn); await load(); return msg;
   }, m => m, f.name.trim());
   const toggle = p => submit(async () => { await put(`/providers/${enc(p.id)}`, {...p, auth: keepAuth(p.auth), enabled: !p.enabled}); await load(); }, p.enabled ? 'Provider disabled.' : 'Provider enabled.', p.name);
   const remove = p => submit(async () => { await del(`/providers/${enc(p.id)}`); if (editing === p.id) reset(); delete tests[p.id]; await load(); }, 'Provider removed.', p.name);
@@ -190,7 +194,7 @@
               {/if}
               {#if a?.error}{@const pe = plainError(a.error)}<div class="hint err" data-auth-error><span>Could not check the credential. {pe.text}</span> <ErrorDetails detail={pe.detail} /></div>{/if}
               <div class="cluster" style="margin-top:var(--s-2)">
-                <button class="btn small" disabled={ui.busy || !!putNeed} onclick={() => edit(p)} aria-label="Edit provider {p.name}">Edit</button>
+                <button class="btn small" disabled={ui.busy || !!putNeed} onclick={e => edit(p, e)} aria-label="Edit provider {p.name}">Edit</button>
                 <button class="btn small" disabled={ui.busy || !!putNeed} onclick={() => toggle(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} provider {p.name}">{p.enabled ? 'Disable' : 'Enable'}</button>
                 <button class="btn small" disabled={t?.loading || !!testNeed} onclick={() => test(p)} aria-label="Test provider {p.name}" title="Sends a real authenticated request to the endpoint">{t?.loading ? 'Testing...' : 'Test'}</button>
                 <button class="btn small" disabled={refreshes[p.id]?.loading || !!refreshNeed} onclick={() => refreshModels(p)} aria-label="Refresh the models of {p.name}" title="Asks the endpoint which models it offers">{refreshes[p.id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
@@ -297,7 +301,7 @@
         {/if}
 
         <div class="cluster"><button class="btn primary" disabled={ui.busy || !!invalid || !!adminNeed}>{editing ? 'Save changes' : 'Create provider'}</button>
-          <button type="button" class="btn" onclick={reset}>Cancel</button></div>
+          <button type="button" class="btn" onclick={cancel}>Cancel</button></div>
         {#if invalid}<p class="hint">Not ready: {invalid}</p>{/if}
       </form>
     </section>

@@ -2,12 +2,13 @@
   // Prices (M7.33): the models.dev catalog status, a refresh, and the price overrides of this controller. Writes need the admin role
   // (lib/auth.js mirrors the controller). Provider and model are chosen from loaded lists: providers from GET /api/providers, models
   // from that provider's discovered models, the models the statistics saw, and the existing overrides. Never typed.
-  import {untrack, tick} from 'svelte';
+  import {untrack} from 'svelte';
   import Combo from './Combo.svelte';
   import InfoNote from './InfoNote.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import {api, put, post, del, enc} from '../lib/api.js';
+  import {opener, revealEditor, returnFocus} from '../lib/reveal.js';
   import {ui, need, submit} from '../lib/store.svelte.js';
   import {relTime, clock} from '../lib/format.js';
   import {CAPABILITIES, discoveredModels, markedKeys, marker, isMarker} from '../lib/capabilities.js';
@@ -16,7 +17,7 @@
 
   let pricing = $state(null), err = $state(''), absent = $state(false), loading = $state(false);
   let open = $state(false), f = $state(emptyOverride()), saveErr = $state(''), rowErr = $state({}), refreshMsg = $state(''), refreshErr = $state('');
-  let look = $state(null), lookErr = $state(''), lookToken = 0, formEl = $state();
+  let look = $state(null), lookErr = $state(''), lookToken = 0;
   const adminNeed = $derived(need('PUT', '/pricing/overrides'));
   const problem = $derived(overrideProblem(f));
   const overrides = $derived(Array.isArray(pricing?.overrides) ? pricing.overrides : []);
@@ -61,16 +62,20 @@
   // "Set price" from the statistics: open the form with the provider and model chosen.
   $effect(() => {
     const p = prefill; if (!p) return;
-    untrack(() => { const have = overrides.find(o => o.provider_id === p.provider_id && o.model_id === p.model_id); f = have ? overrideForm(have) : {...emptyOverride(), provider_id: p.provider_id, model_id: p.model_id}; open = true; saveErr = ''; });
-    tick().then(() => { formEl?.scrollIntoView({block: 'start'}); formEl?.querySelector('input[data-price=input]')?.focus(); });
+    untrack(() => { const have = overrides.find(o => o.provider_id === p.provider_id && o.model_id === p.model_id); f = have ? overrideForm(have) : {...emptyOverride(), provider_id: p.provider_id, model_id: p.model_id}; open = true; saveErr = ''; trigger = opener(); revealEditor('pr-form', PRICE_FIRST); });
   });
 
-  function edit(o) { f = overrideForm(o); open = true; saveErr = ''; tick().then(() => formEl?.querySelector('input[data-price=input]')?.focus()); }
-  function startAdd() { f = emptyOverride(); open = true; saveErr = ''; }
+  // 2.03: Edit focuses the first price, Add the form heading (its first fields are searchable selects, which open on focus).
+  // Cancel and Save give the focus back to the trigger, or to Add override.
+  const PRICE_FIRST = ['input[data-price]:not(:disabled)', '#pr-form-h'];
+  let trigger = null;
+  function close() { open = false; returnFocus(trigger, '#pr-add'); }
+  function edit(o, event) { trigger = opener(event); f = overrideForm(o); open = true; saveErr = ''; revealEditor('pr-form', PRICE_FIRST); }
+  function startAdd(event) { trigger = opener(event); f = emptyOverride(); open = true; saveErr = ''; revealEditor('pr-form', ['#pr-form-h']); }
   async function save() {
     saveErr = '';
     const ok = await submit(async () => { try { await put('/pricing/overrides', overrideBody(f)); } catch (e) { saveErr = e.message; throw e; } await load(); }, 'Price override saved.', `${f.provider_id}/${f.model_id}`);
-    if (ok) { open = false; onchanged?.(); }
+    if (ok) { close(); onchanged?.(); }
   }
   async function remove(o) {
     const k = `${o.provider_id}/${o.model_id}`; rowErr = {...rowErr, [k]: ''};
@@ -112,7 +117,7 @@
             <li class="item-card" data-override={k}>
               <div class="between"><b class="wrap-any">{providerName(o.provider_id)} · {o.model_id}</b>{#if o.free}<span class="badge" data-tone="ok"><span class="shape" aria-hidden="true"></span>free</span>{/if}</div>
               {#if !o.free}<p class="small muted num">{isMarker(o.model_id) ? `${fieldPrice(o, 'per_call')} per call` : `${PRICE_FIELDS.map(([pk, l]) => `${l} ${fieldPrice(o, pk)}`).join(' · ')} per 1M`}</p>{/if}
-              <div class="cluster row-acts"><button class="btn small" onclick={() => edit(o)} disabled={!!adminNeed}>Edit</button>
+              <div class="cluster row-acts"><button class="btn small" onclick={e => edit(o, e)} disabled={!!adminNeed}>Edit</button>
                 <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(o)} /><RoleNeed need={adminNeed} what="deleting a price override" /></div>
               {#if rowErr[k]}<p class="note bad slim" role="alert" data-row-error>{rowErr[k]}</p>{/if}
             </li>
@@ -120,8 +125,8 @@
         </ul>
       {/if}
       {#if open}
-        <form class="form pr-form" bind:this={formEl} aria-labelledby="pr-form-h" onsubmit={e => { e.preventDefault(); if (!problem) save(); }} data-override-form>
-          <h3 id="pr-form-h" class="small">{editing ? 'Edit override' : 'New override'}</h3>
+        <form class="form pr-form" id="pr-form" aria-labelledby="pr-form-h" onsubmit={e => { e.preventDefault(); if (!problem) save(); }} data-override-form>
+          <h3 id="pr-form-h" class="small" tabindex="-1">{editing ? 'Edit override' : 'New override'}</h3>
           <div class="split">
             <Combo label="Override provider" bind:value={f.provider_id} options={providerOpts} loading={providers === null && !providersError} error={providersError} empty="No providers are configured." placeholder="Search providers" fallback={f.provider_id} onchange={() => (f.model_id = '')} />
             <Combo label="Override model" bind:value={f.model_id} options={modelOpts} disabled={!f.provider_id} empty={f.provider_id ? 'This provider has no known models or capabilities. Check it in Control Center, Providers.' : 'Choose a provider first.'} placeholder="Search models or capabilities" fallback={f.model_id} />
@@ -140,7 +145,7 @@
           {#if problem}<p class="hint bad-t" data-problem>{problem}</p>{/if}
           {#if saveErr}<p class="note bad slim" role="alert" data-row-error>{saveErr}</p>{/if}
           <div class="cluster"><button class="btn primary" type="submit" disabled={!!problem || ui.busy || !!adminNeed} data-override-save>Save override</button><RoleNeed need={adminNeed} what="saving a price override" />
-            <button class="btn" type="button" onclick={() => { open = false; document.getElementById('pr-add')?.focus(); }}>Cancel</button></div>
+            <button class="btn" type="button" onclick={close}>Cancel</button></div>
         </form>
       {/if}
     {/if}

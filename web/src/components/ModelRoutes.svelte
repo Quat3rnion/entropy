@@ -10,6 +10,7 @@
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/model-routes'));
   import {api, post, del, enc} from '../lib/api.js';
+  import {opener, revealEditor, returnFocus} from '../lib/reveal.js';
   import {projectOptions, redactText} from '../lib/format.js';
   import {authInfo} from '../lib/management.js';
   import {providerOptions, modelOptions, keyOptions, routeApplies, splitRoutes, blankRoute, blankTarget, routeToForm, routePayload, routeProblem, moveItem, protocolLabel, protocolOf} from '../lib/routing.js';
@@ -51,8 +52,11 @@
   }
   const tone = t => (t === 'bad' ? 'bad' : t === 'warn' ? 'warn' : t === 'ok' ? 'ok' : t === 'info' ? 'info' : 'unknown');
 
-  const open = r => { ed = {key: r?.key ?? ''}; f = r ? routeToForm(r) : blankRoute(); };
-  const close = () => { ed = null; f = blankRoute(); };
+  // 2.03: the form opens below every route. Edit and Add move the focus to its heading (its first fields are searchable selects,
+  // which open their list on focus); Cancel, Save and Delete give the focus back to the trigger, or to Add route.
+  let trigger = null, addBtn = $state();
+  const open = (r, event) => { trigger = opener(event); ed = {key: r?.key ?? ''}; f = r ? routeToForm(r) : blankRoute(); revealEditor('mr-form', ['#mf-h']); };
+  const close = () => { ed = null; f = blankRoute(); returnFocus(trigger, addBtn); };
   const setProvider = (t, id) => { t.model = provider(id)?.model ?? ''; };
   const addFallback = () => { f.fallbacks = [...f.fallbacks, blankTarget()]; };
   const dropFallback = i => { f.fallbacks = f.fallbacks.filter((_, k) => k !== i); };
@@ -98,7 +102,7 @@
     </ol>
     {#if !r.fallbacks.length}<p class="hint xs">No fallback. If the primary target is not usable, the controller tries the next route.</p>{/if}
     <div class="cluster" style="margin-top:var(--s-2)">
-      <button class="btn small" disabled={ui.busy} onclick={() => open(r)} aria-label="Edit the route for {r.key}">Edit</button>
+      <button class="btn small" disabled={ui.busy} onclick={e => open(r, e)} aria-label="Edit the route for {r.key}">Edit</button>
       <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(r)} />
     </div>
   </li>
@@ -107,7 +111,7 @@
 <section class="panel" aria-labelledby="mr-h">
   <header><span class="cluster"><h2 id="mr-h">Model routes {#if routes}<span class="count">{routes.length}</span>{/if}</h2><InfoNote topic="model routes" data-routes-note>A route names a <b>primary</b> target and ordered <b>fallbacks</b>. The controller uses the <b>first usable</b> target: its provider is enabled and has a credential, or needs none. Chat and card runs read the route <code>orchestrator</code> first, then the route keyed by the project id. Chat can also send another key, chosen in its Model list. When no route has a usable target, the controller uses the first enabled provider with a credential and a default model; with none, the call is an error. Card runs do not read routes keyed by an agent name. A project route applies in that project only.</InfoNote></span>
     <div class="cluster"><button class="btn small" onclick={() => { loadRoutes(); loadProviders(); }}>Refresh</button>
-      <button class="btn small primary" disabled={!providers?.length || !!adminNeed} onclick={() => open()} aria-label="Add model route">Add route</button><RoleNeed need={adminNeed} what="Add route" /></div></header>
+      <button bind:this={addBtn} class="btn small primary" disabled={!providers?.length || !!adminNeed} onclick={e => open(null, e)} aria-label="Add model route">Add route</button><RoleNeed need={adminNeed} what="Add route" /></div></header>
   <div class="body">
     {#if provErr}<p class="note bad" role="alert">Providers could not be read, so routes cannot be edited: {provErr}</p>
     {:else if providers && !providers.length}<p class="note warn" role="status">The controller lists no providers. Add one under Providers first; a route chooses among them.</p>{/if}
@@ -127,7 +131,7 @@
 
 {#if ed}
   <section class="panel" id="mr-form" aria-labelledby="mf-h">
-    <header><h2 id="mf-h">{ed.key ? `Edit the route for ${ed.key}` : 'Add model route'}</h2></header>
+    <header><h2 id="mf-h" tabindex="-1">{ed.key ? `Edit the route for ${ed.key}` : 'Add model route'}</h2></header>
     <form class="body form narrow" onsubmit={e => { e.preventDefault(); if (!problem) save(); }} aria-label="Model route">
       {#if ed.key}<p class="kvline"><span class="faint">Agent</span> <b>{f.key}</b> <span class="faint xs">The key of a saved route does not change. Delete the route to use another key.</span></p>
       {:else}<Combo label="Agent this route is for" bind:value={f.key} options={keys} empty="No agent is loaded." placeholder="Search agents"

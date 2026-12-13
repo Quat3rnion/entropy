@@ -7,6 +7,7 @@
   import PhaseModelFields from './PhaseModelFields.svelte';
   import RulePicker from './RulePicker.svelte';
   import {api, enc, post, put} from '../lib/api.js';
+  import {opener, revealEditor, returnFocus} from '../lib/reveal.js';
   import {ui, need, submit} from '../lib/store.svelte.js';
   import {profileNameProblem, profilesPath} from '../lib/profiles.js';
   import {targetLabel} from '../lib/phaseModels.js';
@@ -53,7 +54,11 @@
   }
   onMount(load);
 
-  function edit(row, clone = false) {
+  // 2.03: the editor opens below the list. Create, Edit and Clone move the focus to its name field; Cancel and Save give it back.
+  let trigger = null, createBtn = $state();
+  function close() { draft = null; returnFocus(trigger, createBtn); }
+  function edit(row, clone = false, event) {
+    trigger = opener(event); revealEditor('profile-editor');
     writeError = ''; nameTouched = false;
     cloning = clone;
     editing = row?.id ?? '';
@@ -83,7 +88,7 @@
       delete body.turn_meter;
     }
     if (await write(() => cloning ? post(`${path}/${enc(editing)}/clone`, {name}) :
-      editing ? put(`${path}/${enc(editing)}`, body) : post(path, body), 'Profile saved.', name)) draft = null;
+      editing ? put(`${path}/${enc(editing)}`, body) : post(path, body), 'Profile saved.', name)) close();
   }
   // The General profile's memory and harness settings: a local draft, saved with one button (CC-10).
   let general = $state(null), generalFor = '';
@@ -103,7 +108,7 @@
 <section class="panel" aria-labelledby="profiles-heading" data-profiles>
   <header><h2 id="profiles-heading">Profiles</h2>
     <div class="cluster"><button class="btn small" onclick={load}>Refresh</button>
-      <button class="btn small primary" disabled={ui.busy || !!required || !choices} onclick={() => edit(null)}>Create profile</button>
+      <button bind:this={createBtn} class="btn small primary" disabled={ui.busy || !!required || !choices} onclick={e => edit(null, false, e)}>Create profile</button>
       <RoleNeed need={required} what="change profiles" />
     </div>
   </header>
@@ -178,8 +183,8 @@
             {/if}
             {#if row.id !== 'general'}
               <div class="cluster row-acts">
-                {#if !row.archived}<button class="btn small" disabled={ui.busy || !!required} onclick={() => edit(row)}>Edit</button>{/if}
-                <button class="btn small" disabled={ui.busy || !!required} onclick={() => edit(row, true)}>Clone</button>
+                {#if !row.archived}<button class="btn small" disabled={ui.busy || !!required} onclick={e => edit(row, false, e)}>Edit</button>{/if}
+                <button class="btn small" disabled={ui.busy || !!required} onclick={e => edit(row, true, e)}>Clone</button>
                 {#if !row.archived}<ConfirmButton small label="Archive" confirmLabel="Confirm archive" disabled={ui.busy || !!required}
                   onconfirm={() => write(() => post(`${path}/${enc(row.id)}/archive`, {}), 'Profile archived.', row.name)} />{/if}
               </div>
@@ -192,7 +197,7 @@
 </section>
 
 {#if draft}
-  <section class="panel" aria-labelledby="profile-edit">
+  <section class="panel" id="profile-editor" aria-labelledby="profile-edit">
     <header><h2 id="profile-edit">{cloning ? 'Clone profile' : editing ? 'Edit profile' : 'Create profile'}</h2></header>
     <form class="body form" onsubmit={event => { event.preventDefault(); save(); }}>
       <label class="field"><span>Profile name</span><input bind:value={draft.name} required maxlength="48" aria-describedby={nameProblem ? 'profile-name-hint' : undefined} aria-invalid={nameProblem && nameTouched ? 'true' : undefined} onblur={() => (nameTouched = true)} oninput={() => (nameTouched = true)} /></label>
@@ -253,7 +258,7 @@
         </fieldset>
       {/if}
       <div class="cluster"><button class="btn primary" disabled={ui.busy || !!required || !!nameProblem || !!permissionProblem}>Save profile</button>
-        <button type="button" class="btn" onclick={() => (draft = null)}>Cancel</button></div>
+        <button type="button" class="btn" onclick={close}>Cancel</button></div>
     </form>
   </section>
 {/if}

@@ -3,6 +3,7 @@
   import {api, del, enc, post} from '../lib/api.js';
   import {need, submit, ui} from '../lib/store.svelte.js';
   import {redactText} from '../lib/format.js';
+  import {opener, revealEditor, returnFocus} from '../lib/reveal.js';
   import {catalogueMatches, hasBlocked, hubPath, profileOptions, projectPath} from '../lib/upkeep.js';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -15,6 +16,8 @@
   let profile = $state(''), kind = $state('local'), location = $state(''), query = $state('');
   let review = $state(null), approveWarnings = $state(false), errors = $state({});
   let token = 0, reviewToken = 0;
+  // 2.03: the review opens above the list. Preview moves the focus to its heading; Close review and a finished action give it back.
+  let trigger = null;
   const base = $derived(ui.project ? hubPath(ui.project) : '');
   const role = $derived(need('GET', base || '/projects/selected/skills-hub'));
   const choices = $derived(profileOptions(profiles));
@@ -45,23 +48,25 @@
   });
 
   async function write(key, fn, message) {
-    const path = base;
+    const path = base, reviewed = review?.key === key;
     errors[key] = '';
     const ok = await submit(fn, message, 'Skills Hub');
     if (path !== base) return;
     if (!ok) errors[key] = ui.failure;
-    else { closeReview(); await read(path); }
+    else { closeReview(); if (reviewed) returnFocus(trigger, `#hub-${tab}`); await read(path); }
     return ok;
   }
   function closeReview() { reviewToken++; review = null; approveWarnings = false; }
-  async function preview(key, name, path, payload, commit, label) {
+  function dismissReview() { closeReview(); returnFocus(trigger, `#hub-${tab}`); }
+  async function preview(key, name, path, payload, commit, label, event) {
     closeReview();
+    trigger = opener(event);
     const id = reviewToken;
     errors[key] = '';
     const selected = profile;
     try {
       const scan = await post(path, payload);
-      if (id === reviewToken && profile === selected) review = {key, name, scan, payload, commit, label, profile: selected};
+      if (id === reviewToken && profile === selected) { review = {key, name, scan, payload, commit, label, profile: selected}; revealEditor('hub-review', ['#hub-review-h']); }
     } catch (e) { if (id === reviewToken) errors[key] = e.message; }
   }
   const apply = () => {
@@ -132,8 +137,8 @@
     <div class="toolbar"><Tabs {tabs} bind:value={tab} label="Hub views" idPrefix="hub" onchange={closeReview} /></div>
     <div id="hub-panel" role="tabpanel" aria-labelledby="hub-{tab}" class="stack">
       {#if review}
-        <section class="panel" aria-labelledby="hub-review-h" data-skill-review>
-          <header><h2 id="hub-review-h" class="wrap-any">Review {review.name}</h2><button class="btn small" onclick={closeReview}>Close review</button></header>
+        <section class="panel" id="hub-review" aria-labelledby="hub-review-h" data-skill-review>
+          <header><h2 id="hub-review-h" class="wrap-any" tabindex="-1">Review {review.name}</h2><button class="btn small" onclick={dismissReview}>Close review</button></header>
           <div class="body">
             <p class="hint wrap-any">Content hash: <code>{review.scan.version}</code></p>
             {#if review.scan.findings.length}
@@ -163,7 +168,7 @@
             <ul class="plain stack tight">
               {#each rows as entry (entry.id)}
                 <li class="item-card wrap-any">
-                  <div class="between"><b>{entry.name}</b><button class="btn small" disabled={disabled || !profile} onclick={() => preview(entry.id, entry.name, `${cataloguePath(entry)}/preview`, {profile_id: profile}, `${cataloguePath(entry)}/install`, 'Install pinned skill')}>Preview skill</button></div>
+                  <div class="between"><b>{entry.name}</b><button class="btn small" disabled={disabled || !profile} onclick={e => preview(entry.id, entry.name, `${cataloguePath(entry)}/preview`, {profile_id: profile}, `${cataloguePath(entry)}/install`, 'Install pinned skill', e)}>Preview skill</button></div>
                   <p>{redactText(entry.description)}</p><p class="hint">{redactText(sourceLabel(entry.source_id))}</p>
                   {#if errors[entry.id] && review?.key !== entry.id}<p data-row-error class="note bad" role="alert">{errors[entry.id]}</p>{/if}
                 </li>
@@ -186,11 +191,11 @@
                     <dt>Current version uses</dt><dd>{skill.uses} total · {skill.completed} completed · {skill.failed} failed</dd>
                   </dl>
                   <div class="cluster row-acts">
-                    {#if skill.update}<button class="btn small" {disabled} onclick={() => preview(skill.id, skill.name, `${installedPath(skill)}/update-preview`, {}, `${installedPath(skill)}/update`, 'Apply pinned update')}>Review source version</button>{/if}
+                    {#if skill.update}<button class="btn small" {disabled} onclick={e => preview(skill.id, skill.name, `${installedPath(skill)}/update-preview`, {}, `${installedPath(skill)}/update`, 'Apply pinned update', e)}>Review source version</button>{/if}
                     {#if skill.grants.includes(profile)}
                       <ConfirmButton small label="Revoke selected profile" confirmLabel="Confirm revoke" {disabled} onconfirm={() => write(skill.id, () => post(`${installedPath(skill)}/grant`, {profile_id: profile, granted: false}), 'Profile grant revoked.')} />
                     {:else}
-                      <button class="btn small" disabled={disabled || !profile} onclick={() => preview(skill.id, skill.name, `${installedPath(skill)}/grant`, {profile_id: profile, granted: true}, `${installedPath(skill)}/grant`, 'Grant to selected profile')}>Review profile grant</button>
+                      <button class="btn small" disabled={disabled || !profile} onclick={e => preview(skill.id, skill.name, `${installedPath(skill)}/grant`, {profile_id: profile, granted: true}, `${installedPath(skill)}/grant`, 'Grant to selected profile', e)}>Review profile grant</button>
                     {/if}
                     <ConfirmButton small label="Uninstall" confirmLabel="Confirm uninstall" {disabled} onconfirm={() => write(skill.id, () => del(installedPath(skill)), 'Skill uninstalled.')} />
                   </div>
@@ -212,7 +217,7 @@
                   <p>{redactText(proposal.reason)}</p>
                   {#if proposal.status === 'proposed'}
                     <div class="cluster row-acts">
-                      <button class="btn small" {disabled} onclick={() => preview(proposal.id, skillName(proposal.skill_id), proposalPath(proposal), {action: 'preview'}, proposalPath(proposal), 'Approve improvement')}>Review improvement</button>
+                      <button class="btn small" {disabled} onclick={e => preview(proposal.id, skillName(proposal.skill_id), proposalPath(proposal), {action: 'preview'}, proposalPath(proposal), 'Approve improvement', e)}>Review improvement</button>
                       <ConfirmButton small label="Reject improvement" confirmLabel="Confirm reject" {disabled} onconfirm={() => write(proposal.id, () => post(proposalPath(proposal), {action: 'reject'}), 'Improvement rejected.')} />
                     </div>
                   {/if}
