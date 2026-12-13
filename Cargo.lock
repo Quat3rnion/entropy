@@ -2270,9 +2270,13 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-notification",
+ "tauri-runtime",
  "tiny_http",
+ "tokio",
  "url",
  "webkit2gtk",
+ "webview2-com",
+ "windows",
 ]
 
 [[package]]

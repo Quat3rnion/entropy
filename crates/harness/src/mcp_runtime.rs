@@ -15,7 +15,13 @@ use crate::plugins::McpTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+// The worker child is a std process on Unix and a confined-process shim on
+// Windows; both expose the same fields and methods the transport needs.
+#[cfg(windows)]
+use crate::windows_isolation::{ConfinedChild as Child, ConfinedChildStdin as ChildStdin};
+#[cfg(not(windows))]
+use std::process::{Child, ChildStdin};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -236,6 +242,11 @@ fn open_transport(
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            .map_err(|e| format!("could not start '{command}': {e}"))?;
+        // On Windows both arms return one type; the probe child is wrapped
+        // so the transport sees a single shape.
+        #[cfg(windows)]
+        let child = crate::windows_isolation::ConfinedChild::from_std(child)
             .map_err(|e| format!("could not start '{command}': {e}"))?;
         (child, None)
     };

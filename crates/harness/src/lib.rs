@@ -29,6 +29,11 @@ pub mod chat_attachments;
 pub mod chat_model;
 pub mod chat_tools;
 pub mod checkpoints;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod checkpoints_seam {
+    pub use crate::checkpoints::{seam_capture_tool, seam_restore, seam_undo_then_redo};
+}
 pub mod command;
 pub mod compaction;
 pub mod concurrency;
@@ -38,6 +43,24 @@ pub mod delegation;
 pub mod discord;
 pub mod dispatch;
 pub mod docs_cache;
+#[cfg(windows)]
+mod dpapi;
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_dpapi.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod dpapi_seam {
+    pub use crate::dpapi::KEY_FILE_TAG;
+}
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_dpapi.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod hosts_seam {
+    pub use crate::hosts::ssh_seam::{
+        capture_for_test, check_thread_owner, key_file, with_plain_key, Output,
+    };
+}
 pub mod dream;
 #[doc(hidden)]
 pub mod editor_chat;
@@ -105,12 +128,45 @@ pub(crate) mod plans_swarm;
 pub mod platform;
 #[cfg(windows)]
 pub(crate) mod windows_exec;
+#[cfg(windows)]
+pub(crate) mod windows_paths;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_paths_seam {
+    pub use crate::windows_paths::{write_leaf, Content, Dir};
+}
+#[cfg(windows)]
+pub(crate) mod windows_isolation;
 /// Narrow seam for the Windows-only integration test
 /// `tests/windows_exec.rs`; not part of the public API.
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod windows_exec_seam {
-    pub use crate::windows_exec::{run_unconfined, spawn_script, Job};
+    pub use crate::windows_exec::{
+        powershell_program, run_confined, run_unconfined, spawn_script, Job,
+    };
+}
+mod windows_terminal;
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_terminal.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_terminal_seam {
+    pub use crate::windows_terminal::{
+        parse_session_state, session_script, stopped_cancellation, ParsedState, Session,
+    };
+}
+/// Per-project WSL2 worker execution (Windows milestone W4). The argv
+/// builders are platform-neutral; probing and spawning are Windows-only.
+pub(crate) mod wsl;
+/// Narrow seam for the Windows-only integration test
+/// `tests/windows_wsl.rs`; not part of the public API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod wsl_seam {
+    pub use crate::wsl::{
+        probe, run_test_command, run_test_command_with, to_wsl_path, TestCancellation, Unavailable,
+    };
 }
 pub mod plugin_api;
 mod plugin_package;
@@ -157,7 +213,7 @@ pub mod store;
 mod store_facade;
 #[doc(hidden)]
 pub mod subagents;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod terminal;
 mod tool_call_policy;
 pub mod tool_permissions;

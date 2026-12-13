@@ -32,6 +32,16 @@ impl Drop for StateDir {
 }
 
 #[test]
+fn storage_config_is_written_and_readable() {
+    // The Windows native m58 failure reproduced here: opening the directory
+    // for the post-rename flush fails with access denied on Windows.
+    let dir = StateDir::new();
+    super::configure(&dir.0, "sqlite", &[]).unwrap();
+    let config = std::fs::read_to_string(dir.0.join("storage.toml")).unwrap();
+    assert!(config.contains("backend"));
+}
+
+#[test]
 fn commit_acknowledgments_survive_kill_but_open_transaction_does_not() {
     let modes = [
         "sqlite",
@@ -81,12 +91,17 @@ fn commit_acknowledgments_survive_kill_but_open_transaction_does_not() {
             }
         });
         let writing = receive.recv_timeout(Duration::from_secs(30));
-        let _ = child.kill();
+        child.kill().expect("terminate the crash writer");
         let status = child.wait().unwrap();
         let writing = writing
             .unwrap_or_else(|err| panic!("{mode} did not reach its write: {err} ({status})"));
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(9), "{mode}: {status}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(9), "{mode}: {status}");
+        }
+        #[cfg(windows)]
+        assert!(!status.success(), "{mode}: {status}");
         let id = writing.strip_prefix("writing ").unwrap();
         let c = Controller::open_fixture(&dir.0, 1).unwrap();
         assert_eq!(c.storage_health.backend, mode);

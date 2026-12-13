@@ -38,7 +38,7 @@ fn process_alive(pid: u32) -> bool {
 
 /// Poll until the worker's child has recorded its PID, so the test never
 /// inspects a process that has not started yet.
-fn wait_for_pid(pidfile: &Path) -> u32 {
+fn wait_for_pid(pidfile: &Path, child: &mut std::process::Child) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Ok(text) = std::fs::read_to_string(pidfile) {
@@ -46,9 +46,34 @@ fn wait_for_pid(pidfile: &Path) -> u32 {
                 return pid;
             }
         }
+        if let Some(status) = child.try_wait().unwrap() {
+            use std::io::Read;
+            let mut stderr = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .take(4096)
+                .read_to_string(&mut stderr)
+                .unwrap();
+            let mut stdout = Vec::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .take(4096)
+                .read_to_end(&mut stdout)
+                .unwrap();
+            panic!(
+                "PowerShell exited before child readiness ({status}): {stderr}; stdout: {}",
+                String::from_utf8_lossy(&stdout)
+            );
+        }
         assert!(
             Instant::now() < deadline,
-            "the child PID file never appeared"
+            "no child readiness at {} (worker PID {})",
+            pidfile.display(),
+            child.id()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -74,14 +99,13 @@ fn unconfined_command_runs_through_powershell() {
 fn closing_the_job_kills_the_whole_tree() {
     let root = temp_root("job");
     let pidfile = root.join("child.pid");
-    // The worker spawns a sleeper child and records its PID. The child is a
-    // descendant of the job member, so it shares the job.
-    let script = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 120' -PassThru -NoNewWindow; $p.Id | Out-File -FilePath '{}' -NoNewline -Encoding ascii",
-        pidfile.display()
-    );
-    let (mut child, mut job) = spawn_script(&root, &script).expect("spawn the worker");
-    let pid = wait_for_pid(&pidfile);
+    // Use a script file so the descendant never consumes the worker's stdin.
+    std::fs::write(root.join("child.ps1"), "[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child.ready'), [string]$PID)\n[IO.File]::Move((Join-Path $PSScriptRoot 'child.ready'), (Join-Path $PSScriptRoot 'child.pid'))\nStart-Sleep -Seconds 120\n").unwrap();
+    let script = "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-NonInteractive','-File','child.ps1' -PassThru -NoNewWindow; $p.WaitForExit(); exit $p.ExitCode\n";
+    let (mut child, mut job) = spawn_script(&root, script).expect("spawn the worker");
+    let pid = wait_for_pid(&pidfile, &mut child);
+    assert_ne!(pid, child.id());
+    assert!(child.try_wait().unwrap().is_none(), "worker exited early");
     assert!(
         process_alive(pid),
         "child {pid} should be alive before the close"
@@ -90,12 +114,12 @@ fn closing_the_job_kills_the_whole_tree() {
     // do on the worker path.
     job.close();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while process_alive(pid) {
+    while process_alive(pid) || child.try_wait().unwrap().is_none() {
         assert!(
             Instant::now() < deadline,
-            "child {pid} survived the job close"
+            "worker or child {pid} survived the job close"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = child.wait();
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -485,6 +485,37 @@ fn clean_subtree(dir: &Path, prefix: &str, access: &WorkspaceAccess) -> bool {
     true
 }
 
+/// Per-project opt-in for WSL2 worker execution (Windows milestone W4).
+/// When present, worker commands run inside the selected WSL distro under
+/// bubblewrap, and the native PowerShell surface is never used as a
+/// fallback. Omitted by every project that did not opt in, on every
+/// platform.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WslOptions {
+    /// The distro passed to `wsl.exe -d`. None runs the distro WSL already
+    /// defaults to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distro: Option<String>,
+}
+
+impl WslOptions {
+    /// Validate the selected distro name before a run depends on it.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if let Some(distro) = &self.distro {
+            if distro.trim().is_empty()
+                || distro.chars().count() > 100
+                || distro.chars().any(char::is_control)
+            {
+                return Err(
+                    "wsl.distro must be 1 to 100 characters without control characters.".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
@@ -500,6 +531,11 @@ pub struct Policy {
     /// unaffected.
     #[serde(default, skip_serializing_if = "WorkspaceRules::is_empty")]
     pub workspace_rules: WorkspaceRules,
+    /// Opt-in WSL2 worker execution (Windows only). Omitted preserves the
+    /// native execution surface of projects saved before this setting
+    /// existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<WslOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -686,6 +722,15 @@ pub(crate) struct WorkerOutput {
     pub network_notice: &'static str,
 }
 
+/// The child type `Sandbox::spawn` returns. On Unix it is the std process;
+/// on Windows the confined launch needs raw CreateProcessW, and std offers
+/// no way to build a Child from raw handles, so a shim covers the surface
+/// the ACP, language-server and MCP callers use.
+#[cfg(not(windows))]
+type SpawnedChild = Child;
+#[cfg(windows)]
+type SpawnedChild = crate::windows_isolation::ConfinedChild;
+
 impl WorkerOutput {
     pub fn notice(&self) -> String {
         self.unconfined
@@ -723,10 +768,97 @@ fn detect_for(platform: PlatformCapabilities, path: PathBuf) -> (PathBuf, Runtim
     if platform.worker_sandbox() == WorkerSandbox::Bubblewrap {
         return probe_bwrap(path);
     }
-    (
-        path,
-        unavailable(None, "worker sandbox requires Linux".into()),
-    )
+    // Windows (milestone W3): report the native backend honestly, so
+    // fallback_reason only refuses when the container genuinely cannot start.
+    #[cfg(windows)]
+    {
+        probe_windows(path)
+    }
+    #[cfg(not(windows))]
+    {
+        (
+            path,
+            unavailable(None, "worker sandbox requires Linux".into()),
+        )
+    }
+}
+
+/// Probe the native Windows isolation backend once per process: a confined
+/// process must start, exit cleanly, and clean up after itself.
+#[cfg(windows)]
+fn probe_windows(path: PathBuf) -> (PathBuf, Runtime) {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<Runtime>>> = OnceLock::new();
+    let mut cached = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(status) = &*cached {
+        return (path, status.clone());
+    }
+    let result = (|| {
+        let mut env = Vec::new();
+        if let Some(value) = std::env::var_os("PATH") {
+            env.push(("PATH".to_string(), value.to_string_lossy().into_owned()));
+        }
+        if let Some(value) = std::env::var_os("SystemRoot") {
+            env.push((
+                "SystemRoot".to_string(),
+                value.to_string_lossy().into_owned(),
+            ));
+        }
+        // A batch desktop can start cmd.exe but fail to initialize PowerShell.
+        // Probe the worker shell with a disposable profile and redirected stdin.
+        let private = std::env::temp_dir().join(format!("entropy-probe-{}", uuid::Uuid::new_v4()));
+        let home = private.join("home");
+        for (name, dir) in [
+            ("USERPROFILE", home.clone()),
+            ("HOME", home.clone()),
+            ("APPDATA", home.join("AppData")),
+            ("LOCALAPPDATA", home.join("AppData/Local")),
+            ("TEMP", private.clone()),
+            ("TMP", private.clone()),
+        ] {
+            env.push((name.into(), dir.to_string_lossy().into_owned()));
+        }
+        let worker = crate::windows_isolation::ConfinedWorker::new(
+            crate::windows_exec::powershell_program().to_string(),
+            ["-NoProfile", "-NonInteractive", "-Command", "-"]
+                .map(String::from)
+                .into(),
+            Some("[Console]::Out.Write('entropy-ready'); exit 0\r\n".into()),
+            private.clone(),
+            env,
+            vec![crate::windows_isolation::GrantItem::allow(
+                private.clone(),
+                true,
+                crate::windows_isolation::Walk::None,
+            )],
+            false,
+            "probe",
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+            Some(private),
+        );
+        let result = worker.launch()?.output(None, None)?;
+        if !result.output.status.success() || result.output.stdout != b"entropy-ready" {
+            return Err(format!(
+                "confined PowerShell readiness probe failed ({})",
+                result.output.status
+            ));
+        }
+        Ok(())
+    })();
+    let runtime = match result {
+        Ok(()) => Runtime {
+            available: true,
+            mechanism: "appcontainer",
+            version: None,
+            reason: None,
+        },
+        Err(reason) => unavailable(None, reason),
+    };
+    *cached = Some(runtime.clone());
+    (path, runtime)
 }
 
 fn bwrap_path() -> PathBuf {
@@ -749,8 +881,9 @@ const WRITES: &str = "write-file,remove-dir,remove-file,make-char,make-dir,make-
 const RUSTUP_HOME: &str = "/tmp/rustup";
 const CARGO_HOME: &str = "/tmp/cargo";
 
-#[cfg(target_os = "linux")]
-const SYSTEM_MOUNTS: &[&str] = &[
+/// The read-only system mounts of a confined worker. The WSL builder in
+/// `crate::wsl` applies the same list inside the distro.
+pub(crate) const SYSTEM_MOUNTS: &[&str] = &[
     "/usr",
     "/bin",
     "/lib",
@@ -1076,10 +1209,63 @@ impl SpawnPlan {
 enum SpawnDecision {
     #[cfg(target_os = "linux")]
     Confined(Invocation, ConfinedPlan),
+    #[cfg(windows)]
+    Confined(crate::windows_isolation::ConfinedWorker, ConfinedPlan),
+    /// A WSL2 run (Windows milestone W4): the built `wsl.exe` argv with the
+    /// outcome it applies. The native surface never serves these runs. The
+    /// secret transport rides the launcher's process environment, assembled
+    /// at launch; an admission that never launches carries nothing.
+    #[cfg(windows)]
+    Wsl {
+        argv: Vec<String>,
+        outcome: WslOutcome,
+    },
     Unconfined {
         root: PathBuf,
         reason: String,
     },
+}
+
+/// What a WSL2 worker invocation applies: the confinement plan of a
+/// bubblewrap run inside the distro, or the reason an admissible run stays
+/// unconfined.
+#[cfg(windows)]
+enum WslOutcome {
+    Confined(ConfinedPlan),
+    Unconfined(String),
+}
+
+/// The host environment a WSL run may forward: the locale and toolchain
+/// selectors the unconfined native path already forwards, plus the home.
+/// The caller owns it; `projected` hands out the borrowed slice the argv
+/// builders take, so no temporary dangles.
+#[cfg(windows)]
+struct WslEnv {
+    forwarded: Vec<(String, String)>,
+    home: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+impl WslEnv {
+    fn gather() -> Self {
+        Self {
+            forwarded: ["LANG", "TERM", "RUSTUP_TOOLCHAIN"]
+                .iter()
+                .filter_map(|name| {
+                    std::env::var_os(name)
+                        .map(|value| ((*name).to_string(), value.to_string_lossy().into_owned()))
+                })
+                .collect(),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+        }
+    }
+
+    fn projected(&self) -> Vec<(&str, &str)> {
+        self.forwarded
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect()
+    }
 }
 
 impl Sandbox {
@@ -1106,6 +1292,15 @@ impl Sandbox {
         } else {
             self.settings.sandbox.mode
         }
+    }
+
+    /// Whether a terminal session may back a worker command under this
+    /// policy. Only an explicit `Mode::Off` unconfined worker qualifies;
+    /// `Required` and `BestEffort` never do, and profile state always forces
+    /// `Required`. The tool surface and the terminal runner share this one
+    /// decision, so neither can weaken the policy or fall back implicitly.
+    pub(crate) fn terminal_policy_allows(&self) -> bool {
+        !self.holds_profile_state() && self.mode() == Mode::Off
     }
 
     pub fn assert_root(&self, root: &Path) -> Result<(), String> {
@@ -1160,7 +1355,7 @@ impl Sandbox {
 
     /// A run carrying a workspace policy is admitted only when the surface
     /// can enforce it. It never falls back to unconfined execution.
-    fn workspace_admission(&self) -> Result<(), String> {
+    pub(crate) fn workspace_admission(&self) -> Result<(), String> {
         match self.settings.sandbox.workspace {
             WorkspaceMode::TrustedLocal => Ok(()),
             WorkspaceMode::Folder if self.mode() != Mode::Off => Ok(()),
@@ -1307,6 +1502,18 @@ impl Sandbox {
         Ok(match self.decide(root, program, args, secrets)? {
             #[cfg(target_os = "linux")]
             SpawnDecision::Confined(_, plan) => SpawnPlan::Confined(plan),
+            #[cfg(windows)]
+            SpawnDecision::Confined(_, plan) => SpawnPlan::Confined(plan),
+            #[cfg(windows)]
+            SpawnDecision::Wsl {
+                outcome: WslOutcome::Confined(plan),
+                ..
+            } => SpawnPlan::Confined(plan),
+            #[cfg(windows)]
+            SpawnDecision::Wsl {
+                outcome: WslOutcome::Unconfined(reason),
+                ..
+            } => SpawnPlan::Unconfined(reason),
             SpawnDecision::Unconfined { reason, .. } => SpawnPlan::Unconfined(reason),
         })
     }
@@ -1329,8 +1536,16 @@ impl Sandbox {
         }
         self.workspace_admission()?;
         let (root, protected) = self.mount_paths(root)?;
+        // A WSL2 opt-in replaces the native surface entirely (W4): the run
+        // is admitted, confined or refused, inside the distro.
+        #[cfg(windows)]
+        if let Some(wsl) = self.settings.sandbox.wsl.as_ref() {
+            return self.decide_wsl(&root, &protected, program, args, secrets, wsl);
+        }
         if self.mode() != Mode::Off {
             let (bwrap, status) = detect();
+            #[cfg(windows)]
+            let _ = bwrap;
             #[cfg(target_os = "linux")]
             if status.available {
                 // Building the invocation runs every mount and managed-grant
@@ -1351,7 +1566,28 @@ impl Sandbox {
                 )?;
                 return Ok(SpawnDecision::Confined(invocation, plan));
             }
+            // Windows (milestone W3): the native isolation arm, parallel to
+            // the bwrap block above. Building it touches no ACL and spawns
+            // nothing, so the admission plan stays honest.
+            #[cfg(windows)]
+            if status.available {
+                let (worker, plan) = self.windows_command(
+                    &root,
+                    program,
+                    args,
+                    secrets,
+                    self.read_only.then_some(&[]),
+                    "target",
+                    &|path| check_mount(&protected, path),
+                )?;
+                return Ok(SpawnDecision::Confined(worker, plan));
+            }
+            #[cfg(not(windows))]
             let reason = status.reason.unwrap_or_else(|| "bwrap unavailable".into());
+            #[cfg(windows)]
+            let reason = status
+                .reason
+                .unwrap_or_else(|| "native isolation unavailable".into());
             self.decide_unconfined(root, reason)
         } else {
             self.decide_unconfined(root, "project sandbox.mode is off".into())
@@ -1371,6 +1607,154 @@ impl Sandbox {
         })
     }
 
+    /// The WSL2 admission for one run (Windows milestone W4). A project that
+    /// opted in never falls back to the native surface: the run is confined
+    /// inside the distro, or refused. An unconfined WSL run is reserved for
+    /// `Mode::Off`; under the usual fallback rules a missing confinement is
+    /// refused for Required and BestEffort. A surface that cannot start at
+    /// all always refuses.
+    #[cfg(windows)]
+    fn decide_wsl(
+        &self,
+        root: &Path,
+        protected: &[PathBuf],
+        program: &str,
+        args: &[String],
+        secrets: &[(&str, &str)],
+        wsl: &WslOptions,
+    ) -> Result<SpawnDecision, String> {
+        if self.mode() == Mode::Off {
+            crate::wsl::require_surface(wsl.distro.as_deref())?;
+            let env = WslEnv::gather();
+            let forwarded = env.projected();
+            let argv = crate::wsl::unconfined_argv(&Self::wsl_unconfined_input(
+                root,
+                program,
+                args,
+                secrets,
+                wsl,
+                &forwarded,
+                env.home.as_deref(),
+            ))?;
+            return Ok(SpawnDecision::Wsl {
+                argv,
+                outcome: WslOutcome::Unconfined("project sandbox.mode is off".into()),
+            });
+        }
+        match crate::wsl::probe(wsl.distro.as_deref()) {
+            Ok(()) => {
+                let policy = self.worker_policy(root, &|path| check_mount(protected, path))?;
+                let network = self.wsl_network();
+                let env = WslEnv::gather();
+                let forwarded = env.projected();
+                let input = self.wsl_confined_input(
+                    root, program, args, secrets, None, "target", wsl, &policy, &forwarded, network,
+                );
+                let (argv, plan) = crate::wsl::confined_argv(&input)?;
+                Ok(SpawnDecision::Wsl {
+                    argv,
+                    outcome: WslOutcome::Confined(plan),
+                })
+            }
+            // The distro itself cannot start: no WSL run is possible, and a
+            // native fallback is exactly what the opt-in forbids.
+            Err(crate::wsl::Unavailable::Surface(reason)) => {
+                Err(format!("worker sandbox required: WSL2 {reason}"))
+            }
+            // The distro starts but bubblewrap cannot confine: the usual
+            // fallback rules decide, and an admissible run stays inside the
+            // distro, unconfined.
+            Err(crate::wsl::Unavailable::Confinement(reason)) => {
+                if let Some(refusal) = self.workspace_unconfined_refusal(&reason) {
+                    return Err(refusal);
+                }
+                let reason = self.fallback_reason(reason)?;
+                let env = WslEnv::gather();
+                let forwarded = env.projected();
+                let argv = crate::wsl::unconfined_argv(&Self::wsl_unconfined_input(
+                    root,
+                    program,
+                    args,
+                    secrets,
+                    wsl,
+                    &forwarded,
+                    env.home.as_deref(),
+                ))?;
+                Ok(SpawnDecision::Wsl {
+                    argv,
+                    outcome: WslOutcome::Unconfined(reason),
+                })
+            }
+        }
+    }
+
+    /// The network decision of a WSL run, mirroring the native confined
+    /// builder: profile state and a forbidden network both force isolation.
+    #[cfg(windows)]
+    fn wsl_network(&self) -> bool {
+        !self.holds_profile_state()
+            && !self.settings.network_forbidden()
+            && self.settings.sandbox.network == Network::Host
+    }
+
+    /// Build the confined input of one WSL worker invocation. Every slice is
+    /// borrowed from the caller's scope (the resolved `policy`, the projected
+    /// `forwarded` env), so nothing dangles when the input is consumed.
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn wsl_confined_input<'a>(
+        &self,
+        root: &'a Path,
+        program: &'a str,
+        args: &'a [String],
+        secrets: &'a [(&str, &str)],
+        writable_files: Option<&'a [PathBuf]>,
+        target: &'a str,
+        wsl: &'a WslOptions,
+        policy: &'a WorkerPolicy,
+        forwarded: &'a [(&str, &str)],
+        network: bool,
+    ) -> crate::wsl::ConfinedInput<'a> {
+        crate::wsl::ConfinedInput {
+            distro: wsl.distro.as_deref(),
+            root,
+            program,
+            args,
+            network,
+            narrowing: policy.narrowing.as_ref(),
+            writable_files,
+            mounts: &policy.mounts,
+            secrets,
+            target,
+            forwarded,
+        }
+    }
+
+    /// Build the unconfined input of one WSL worker invocation, borrowing
+    /// the projected env and home from the caller's scope.
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn wsl_unconfined_input<'a>(
+        root: &'a Path,
+        program: &'a str,
+        args: &'a [String],
+        secrets: &'a [(&str, &str)],
+        wsl: &'a WslOptions,
+        forwarded: &'a [(&str, &str)],
+        home: Option<&'a Path>,
+    ) -> crate::wsl::UnconfinedInput<'a> {
+        crate::wsl::UnconfinedInput {
+            distro: wsl.distro.as_deref(),
+            root,
+            program,
+            args,
+            secrets,
+            home,
+            forwarded,
+            target: "target",
+        }
+    }
+
     /// Spawn one run and report the plan it actually used: the confinement
     /// recorded while the invocation was built, or the reason the run escapes
     /// confinement. The plan describes the child that was launched, not a
@@ -1382,12 +1766,48 @@ impl Sandbox {
         program: &str,
         args: &[String],
         secrets: &[(&str, &str)],
-    ) -> Result<(Child, SpawnPlan), String> {
+    ) -> Result<(SpawnedChild, SpawnPlan), String> {
         match self.decide(root, program, args, secrets)? {
             #[cfg(target_os = "linux")]
             SpawnDecision::Confined(invocation, plan) => invocation
                 .spawn()
                 .map(|child| (child, SpawnPlan::Confined(plan))),
+            #[cfg(windows)]
+            SpawnDecision::Confined(worker, plan) => worker
+                .launch()
+                .and_then(|worker| worker.spawn())
+                .map(|child| (child, SpawnPlan::Confined(plan))),
+            // A WSL2 run spawns the built argv. Like the Linux confined
+            // spawn, stderr is dropped so a failed confinement cannot
+            // deadlock a caller that never reads it. The secret references
+            // and forwarded values ride the launcher's process environment,
+            // gated by the one-way WSLENV list the launcher assembles here
+            // at launch: in memory, private to the tree, never an argv and
+            // never a file. Stdin stays untouched, so a streaming run
+            // keeps it.
+            #[cfg(windows)]
+            SpawnDecision::Wsl { argv, outcome } => {
+                let wsl_env = WslEnv::gather();
+                let launcher_env = crate::wsl::launcher_env(secrets, &wsl_env.projected());
+                let mut command = crate::wsl::command(&argv, &launcher_env);
+                command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                let child = command
+                    .spawn()
+                    .map_err(|err| format!("cannot start WSL worker: {err}"))?;
+                // On Windows every spawn arm returns one type; the WSL
+                // launcher child is wrapped so the callers see a single
+                // shape, exactly as the unconfined arm does.
+                let child = crate::windows_isolation::ConfinedChild::from_std(child)
+                    .map_err(|err| format!("cannot start WSL worker: {err}"))?;
+                let plan = match outcome {
+                    WslOutcome::Confined(plan) => SpawnPlan::Confined(plan),
+                    WslOutcome::Unconfined(reason) => SpawnPlan::Unconfined(reason),
+                };
+                Ok((child, plan))
+            }
             SpawnDecision::Unconfined { root, reason } => {
                 let child = Self::unconfined_command(&root, program, args, "target")
                     .envs(secrets.iter().copied())
@@ -1395,6 +1815,11 @@ impl Sandbox {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
+                    .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
+                // On Windows both arms return one type; the unconfined child
+                // is wrapped so the callers see a single shape.
+                #[cfg(windows)]
+                let child = crate::windows_isolation::ConfinedChild::from_std(child)
                     .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
                 Ok((child, SpawnPlan::Unconfined(reason)))
             }
@@ -1486,6 +1911,23 @@ impl Sandbox {
                 &policy,
             );
         }
+        // A WSL2 opt-in replaces the native surface entirely (W4). A Docker
+        // environment selected for this run stays the more specific choice.
+        #[cfg(windows)]
+        if let Some(wsl) = self.settings.sandbox.wsl.as_ref() {
+            return self.run_wsl(
+                &root,
+                &protected,
+                program,
+                args,
+                secrets,
+                writable_files,
+                target,
+                cancellation,
+                permit,
+                wsl,
+            );
+        }
         let check_mount = |path: &Path| check_mount(&protected, path);
 
         let mode = self.mode();
@@ -1493,6 +1935,8 @@ impl Sandbox {
             "project sandbox.mode is off".to_string()
         } else {
             let (bwrap, status) = detect();
+            #[cfg(windows)]
+            let _ = bwrap;
             #[cfg(target_os = "linux")]
             if status.available {
                 let (invocation, _) = self.command(
@@ -1515,7 +1959,32 @@ impl Sandbox {
             } else {
                 status.reason.unwrap_or_else(|| "bwrap unavailable".into())
             }
-            #[cfg(not(target_os = "linux"))]
+            // Windows (milestone W3): the native isolation arm, parallel to
+            // the bwrap block above.
+            #[cfg(windows)]
+            if status.available {
+                let (worker, _) = self.windows_command(
+                    &root,
+                    program,
+                    args,
+                    secrets,
+                    writable_files,
+                    target,
+                    &check_mount,
+                )?;
+                match worker
+                    .launch()
+                    .and_then(|worker| worker.output(cancellation, permit))
+                {
+                    Ok(output) => return Ok(output),
+                    Err(error) => error,
+                }
+            } else {
+                status
+                    .reason
+                    .unwrap_or_else(|| "native isolation unavailable".into())
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
             status.reason.unwrap_or_else(|| "bwrap unavailable".into())
         };
         if let Some(refusal) = self.workspace_unconfined_refusal(&reason) {
@@ -1596,6 +2065,8 @@ impl Sandbox {
             true,
             #[cfg(windows)]
             script,
+            #[cfg(windows)]
+            false,
         )
         .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
         Ok(WorkerOutput {
@@ -1603,6 +2074,161 @@ impl Sandbox {
             unconfined: Some(reason),
             interrupted,
             network_notice: "unconfined; network isolation is not enforced",
+        })
+    }
+
+    /// Run one worker command through the project's WSL2 surface (Windows
+    /// milestone W4). The confinement is built by `crate::wsl`; the native
+    /// PowerShell path never serves these runs, so a missing WSL surface is
+    /// a refusal under `Mode::Required` and only an explicit
+    /// `Mode::BestEffort` may stay unconfined inside the distro.
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_wsl<S: AsRef<OsStr>>(
+        &self,
+        root: &Path,
+        protected: &[PathBuf],
+        program: &str,
+        args: &[S],
+        secrets: &[(&str, &str)],
+        writable_files: Option<&[PathBuf]>,
+        target: &str,
+        cancellation: Option<&crate::subagents::Cancellation>,
+        permit: Option<&crate::resource_guard::Permit>,
+        wsl: &WslOptions,
+    ) -> Result<WorkerOutput, String> {
+        let args = args
+            .iter()
+            .map(|arg| arg.as_ref().to_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("WSL worker arguments must be valid Unicode".to_string())?;
+        if self.mode() == Mode::Off {
+            crate::wsl::require_surface(wsl.distro.as_deref())?;
+            let env = WslEnv::gather();
+            let forwarded = env.projected();
+            let argv = crate::wsl::unconfined_argv(&Self::wsl_unconfined_input(
+                root,
+                program,
+                &args,
+                secrets,
+                wsl,
+                &forwarded,
+                env.home.as_deref(),
+            ))?;
+            // The secret references and forwarded values ride the launcher's
+            // process environment, gated by the one-way WSLENV list: in
+            // memory, private to the tree, never an argv and never a file.
+            // Stdin stays untouched.
+            let launcher_env = crate::wsl::launcher_env(secrets, &env.projected());
+            let mut command = crate::wsl::command(&argv, &launcher_env);
+            let result = command_output(
+                &mut command,
+                cancellation,
+                permit,
+                true,
+                #[cfg(windows)]
+                None,
+                #[cfg(windows)]
+                true,
+            );
+            let (output, interrupted) = result.map_err(|err| {
+                format!("unconfined: project sandbox.mode is off; run {program}: {err}")
+            })?;
+            return Ok(WorkerOutput {
+                output,
+                unconfined: Some("project sandbox.mode is off".to_string()),
+                interrupted,
+                network_notice: "unconfined; network isolation is not enforced",
+            });
+        }
+        let argv = match crate::wsl::probe(wsl.distro.as_deref()) {
+            Ok(()) => {
+                let policy = self.worker_policy(root, &|path| check_mount(protected, path))?;
+                let network = self.wsl_network();
+                let env = WslEnv::gather();
+                let forwarded = env.projected();
+                let input = self.wsl_confined_input(
+                    root,
+                    program,
+                    &args,
+                    secrets,
+                    writable_files,
+                    target,
+                    wsl,
+                    &policy,
+                    &forwarded,
+                    network,
+                );
+                let (argv, _) = crate::wsl::confined_argv(&input)?;
+                argv
+            }
+            Err(crate::wsl::Unavailable::Surface(reason)) => {
+                return Err(format!("worker sandbox required: WSL2 {reason}"));
+            }
+            Err(crate::wsl::Unavailable::Confinement(reason)) => {
+                if let Some(refusal) = self.workspace_unconfined_refusal(&reason) {
+                    return Err(refusal);
+                }
+                let reason = self.fallback_reason(reason)?;
+                let env = WslEnv::gather();
+                let forwarded = env.projected();
+                let argv = crate::wsl::unconfined_argv(&Self::wsl_unconfined_input(
+                    root,
+                    program,
+                    &args,
+                    secrets,
+                    wsl,
+                    &forwarded,
+                    env.home.as_deref(),
+                ))?;
+                let launcher_env = crate::wsl::launcher_env(secrets, &env.projected());
+                let mut command = crate::wsl::command(&argv, &launcher_env);
+                let result = command_output(
+                    &mut command,
+                    cancellation,
+                    permit,
+                    true,
+                    #[cfg(windows)]
+                    None,
+                    #[cfg(windows)]
+                    true,
+                );
+                let (output, interrupted) =
+                    result.map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
+                return Ok(WorkerOutput {
+                    output,
+                    unconfined: Some(reason),
+                    interrupted,
+                    network_notice: "unconfined; network isolation is not enforced",
+                });
+            }
+        };
+        let env = WslEnv::gather();
+        let launcher_env = crate::wsl::launcher_env(secrets, &env.projected());
+        let mut command = crate::wsl::command(&argv, &launcher_env);
+        let result = command_output(
+            &mut command,
+            cancellation,
+            permit,
+            false,
+            #[cfg(windows)]
+            None,
+            #[cfg(windows)]
+            true,
+        );
+        let (output, interrupted) =
+            result.map_err(|err| format!("cannot start WSL worker: {err}"))?;
+        let holds_profile_state = self.holds_profile_state();
+        let network = self.wsl_network();
+        Ok(WorkerOutput {
+            output,
+            unconfined: None,
+            interrupted,
+            network_notice: if network {
+                "host"
+            } else {
+                self.settings.isolated_network_notice(holds_profile_state)
+            },
         })
     }
 
@@ -2153,6 +2779,263 @@ impl Sandbox {
             plan,
         ))
     }
+
+    /// Build the confined invocation for one Windows worker run (milestone
+    /// W3): the grants, the environment allowlist and the command line,
+    /// without applying an ACL or launching anything. The decisions mirror
+    /// the Linux `command` builder; the platform primitives differ because
+    /// Windows has no mount namespace, so the boundary is made of ACEs.
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn windows_command<S: AsRef<OsStr>>(
+        &self,
+        root: &Path,
+        program: &str,
+        args: &[S],
+        secrets: &[(&str, &str)],
+        writable_files: Option<&[PathBuf]>,
+        target: &str,
+        check_mount: &impl Fn(&Path) -> Result<(), String>,
+    ) -> Result<(crate::windows_isolation::ConfinedWorker, ConfinedPlan), String> {
+        use crate::windows_isolation::{ConfinedWorker, GrantItem, Walk};
+        // The command line is UTF-16; arguments that are not valid UTF-8 go
+        // over lossily, exactly as the shell translation already requires.
+        let args: Vec<String> = args
+            .iter()
+            .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+            .collect();
+        let holds_profile_state = self.holds_profile_state();
+        let network = !holds_profile_state
+            && !self.settings.network_forbidden()
+            && self.settings.sandbox.network == Network::Host;
+        // The summary of the confinement this invocation applies, recorded
+        // while it is built, exactly as the Linux builder does.
+        let mut plan = ConfinedPlan {
+            network,
+            ..Default::default()
+        };
+        let policy = self.worker_policy(root, check_mount)?;
+        // A POSIX shell invocation becomes a PowerShell script fed on stdin,
+        // as the unconfined path does; any other program runs directly.
+        let script = crate::windows_exec::shell_invocation(program, &args);
+        let (launch, script_text, deadline) = match &script {
+            Some(script) => (
+                vec![
+                    crate::windows_exec::powershell_program().to_string(),
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    "-".to_string(),
+                ],
+                Some(script.text.clone()),
+                script.deadline,
+            ),
+            None => (
+                std::iter::once(program.to_string())
+                    .chain(args.iter().cloned())
+                    .collect::<Vec<_>>(),
+                None,
+                None,
+            ),
+        };
+        // A read-only invocation never writes, whatever the caller listed.
+        // The spawn and output entry points express this as
+        // `read_only.then_some(&[])`; applying the same downgrade here keeps
+        // every entry point honest, including the ones that do not convert.
+        let writable_files = if self.read_only {
+            const NO_FILES: &[PathBuf] = &[];
+            Some(NO_FILES)
+        } else {
+            writable_files
+        };
+        let root_writable = writable_files.is_none() && policy.narrowing.is_none();
+        let private =
+            std::env::temp_dir().join(format!("entropy-container-{}", uuid::Uuid::new_v4()));
+        let home = private.join("home");
+        // Every grant names this launch's unique container SID, so no later
+        // or concurrent run inherits it and cleanup revokes exactly these.
+        // Windows already grants packaged applications access to system
+        // binaries. Never rewrite system or caller-selected executable ACLs.
+        let mut grants: Vec<GrantItem> = Vec::new();
+        grants.push(GrantItem::allow(private.clone(), true, Walk::None));
+        if policy.narrowing.is_none() {
+            // Git metadata stays read-only inside the root, so the worker can
+            // commit but cannot plant a future hook.
+            grants.push(GrantItem {
+                path: root.to_path_buf(),
+                decision: crate::windows_isolation::Decision::Allow {
+                    write: root_writable,
+                },
+                walk: Walk::Full,
+                skip: Some(root.join(".git")),
+            });
+            let git = root.join(".git");
+            if git.exists() {
+                grants.push(GrantItem::allow(git, false, Walk::Full));
+            }
+            let mount = (root.to_path_buf(), root.to_path_buf());
+            if root_writable {
+                plan.writable.insert(mount);
+            } else {
+                plan.readable.insert(mount);
+            }
+        } else {
+            // The narrowed root is read-only; the operations carve out the
+            // allowed reads and writes. A mask strips and denies its subtree
+            // with an inheritable deny-read ACE; traversal stays allowed, so
+            // the re-binds that follow a mask remain reachable and an
+            // explicit allow beats the inherited deny. The ops apply in
+            // order, exactly as the Linux mounts do.
+            grants.push(GrantItem::allow(root.to_path_buf(), false, Walk::Full));
+            plan.readable
+                .insert((root.to_path_buf(), root.to_path_buf()));
+            if let Some(narrowing) = &policy.narrowing {
+                for op in &narrowing.ops {
+                    match op {
+                        NarrowOp::Mask(path) => {
+                            grants.push(GrantItem::mask(path.clone()));
+                            plan.readable.insert((path.clone(), path.clone()));
+                        }
+                        NarrowOp::Bind { path, write } => {
+                            grants.push(GrantItem::allow(path.clone(), *write, Walk::Full));
+                            let bind = (path.clone(), path.clone());
+                            if *write {
+                                plan.writable.insert(bind);
+                            } else {
+                                plan.readable.insert(bind);
+                            }
+                        }
+                    }
+                }
+            }
+            let git = root.join(".git");
+            if git.is_dir() {
+                grants.push(GrantItem::allow(git.clone(), false, Walk::Full));
+                plan.readable.insert((git.clone(), git.clone()));
+            }
+        }
+        // The build target directory is a worker artifact area, not
+        // workspace content; it stays writable under any narrowing.
+        let target_dir = root.join(target);
+        plan.env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            target_dir.to_string_lossy().into_owned(),
+        );
+        if target_dir.exists() {
+            grants.push(GrantItem::allow(target_dir.clone(), true, Walk::Full));
+            plan.writable
+                .insert((target_dir.clone(), target_dir.clone()));
+        }
+        for file in writable_files.into_iter().flatten() {
+            grants.push(GrantItem::allow(file.clone(), true, Walk::None));
+            plan.writable.insert((file.clone(), file.clone()));
+        }
+        for mount in &policy.mounts {
+            // The mount target appears at its absolute path: a junction when
+            // it does not exist yet, then both ends granted.
+            if !mount.target.exists() {
+                let status = std::process::Command::new("cmd.exe")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(&mount.target)
+                    .arg(&mount.source)
+                    .status()
+                    .map_err(|err| {
+                        format!("create mount point {}: {err}", mount.target.display())
+                    })?;
+                if !status.success() {
+                    return Err(format!(
+                        "mklink /J {} {}",
+                        mount.target.display(),
+                        mount.source.display()
+                    ));
+                }
+            }
+            grants.push(GrantItem::allow(
+                mount.target.clone(),
+                mount.write,
+                Walk::None,
+            ));
+            grants.push(GrantItem::allow(
+                mount.source.clone(),
+                mount.write,
+                Walk::Full,
+            ));
+            let bind = (mount.target.clone(), mount.source.clone());
+            if mount.write {
+                plan.writable.insert(bind);
+            } else {
+                plan.readable.insert(bind);
+            }
+        }
+        // The worker sees a private profile: never the controller's home,
+        // AppData or temp, and no cargo credentials.
+        let mut env = Vec::new();
+        let mut record = |name: &str, value: String| {
+            env.push((name.to_string(), value.clone()));
+            plan.env.insert(name.to_string(), value);
+        };
+        if let Some(value) = std::env::var_os("PATH") {
+            record("PATH", value.to_string_lossy().into_owned());
+        }
+        if let Some(value) = std::env::var_os("SystemRoot") {
+            record("SystemRoot", value.to_string_lossy().into_owned());
+        }
+        record("USERPROFILE", home.to_string_lossy().into_owned());
+        record("HOME", home.to_string_lossy().into_owned());
+        record(
+            "APPDATA",
+            home.join("AppData").to_string_lossy().into_owned(),
+        );
+        record(
+            "LOCALAPPDATA",
+            home.join("AppData/Local").to_string_lossy().into_owned(),
+        );
+        record("TEMP", private.to_string_lossy().into_owned());
+        record("TMP", private.to_string_lossy().into_owned());
+        record("TMPDIR", private.to_string_lossy().into_owned());
+        record("GIT_OPTIONAL_LOCKS", "0".to_string());
+        record("GIT_CONFIG_NOSYSTEM", "1".to_string());
+        // The home variables above point at the private copy, never at the
+        // controller's real profile.
+        for name in ["LANG", "TERM", "RUSTUP_TOOLCHAIN"] {
+            if let Some(value) = std::env::var_os(name) {
+                record(name, value.to_string_lossy().into_owned());
+            }
+        }
+        for (name, value) in secrets {
+            if reserved_env(name)
+                || name.contains('\0')
+                || name.contains('=')
+                || value.contains('\0')
+            {
+                return Err("invalid or reserved sandbox environment name/value".into());
+            }
+            record(name, (*value).to_string());
+        }
+        let network_notice = if network {
+            "host"
+        } else {
+            self.settings.isolated_network_notice(holds_profile_state)
+        };
+        let (program, args) = launch
+            .split_first()
+            .expect("the launch always has a program");
+        Ok((
+            ConfinedWorker::new(
+                (*program).to_string(),
+                args.to_vec(),
+                script_text,
+                root.to_path_buf(),
+                env,
+                grants,
+                network,
+                network_notice,
+                deadline,
+                Some(private),
+            ),
+            plan,
+        ))
+    }
 }
 
 fn check_mount(protected: &[PathBuf], path: &Path) -> Result<(), String> {
@@ -2295,10 +3178,15 @@ fn command_output(
     permit: Option<&crate::resource_guard::Permit>,
     unconfined: bool,
     #[cfg(windows)] script: Option<crate::windows_exec::Script>,
+    #[cfg(windows)] job_tree: bool,
 ) -> std::io::Result<(Output, Option<&'static str>)> {
+    #[cfg(not(windows))]
     use crate::resource_guard::{HOLD_TIMEOUT, STOP_GRACE_SECONDS};
     // The PowerShell script path needs the full spawn-and-poll machinery:
     // the script is fed on stdin and the tree is confined to a Job object.
+    // `job_tree` marks the other tree-kill surface (WSL launcher runs): the
+    // Job makes stop, timeout and cancel end the launcher deterministically,
+    // and WSL then tears the distro-side session tree down with it.
     let idle = cancellation.is_none() && permit.is_none();
     #[cfg(windows)]
     let idle = idle && script.is_none();
@@ -2333,9 +3221,9 @@ fn command_output(
     #[cfg(windows)]
     let deadline = script.as_ref().and_then(|script| script.deadline);
     #[cfg(windows)]
-    let mut job = match &script {
-        Some(_) => Some(crate::windows_exec::Job::create()?),
-        None => None,
+    let job = match (script.is_some(), job_tree) {
+        (true, _) | (false, true) => Some(crate::windows_exec::Job::create()?),
+        (false, false) => None,
     };
     #[cfg(windows)]
     let stdin = if script.is_some() {
@@ -2351,16 +3239,18 @@ fn command_output(
         .stderr(Stdio::piped())
         .spawn()?;
     #[cfg(windows)]
-    if let (Some(job), Some(script)) = (&job, &script) {
+    if let Some(job) = &job {
         use std::os::windows::io::AsRawHandle;
         if let Err(err) = job.assign(AsRawHandle::as_raw_handle(&child)) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(err);
         }
-        // The script only runs once PowerShell reads it, so the Job already
-        // owns the whole tree before any command can start.
-        crate::windows_exec::write_script(&mut child, &script.text);
+        if let Some(script) = &script {
+            // The script only runs once PowerShell reads it, so the Job already
+            // owns the whole tree before any command can start.
+            crate::windows_exec::write_script(&mut child, &script.text);
+        }
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let group = if let Some(permit) = permit {
@@ -2388,119 +3278,127 @@ fn command_output(
     };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = unconfined;
-    let mut reason = None;
-    let mut timed_out = false;
-    let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    use std::io::Read;
-    std::thread::scope(|scope| {
-        let output = scope.spawn(move || {
-            let mut buf = Vec::new();
-            stdout.read_to_end(&mut buf).map(|_| buf)
-        });
-        let errors = scope.spawn(move || {
-            let mut buf = Vec::new();
-            stderr.read_to_end(&mut buf).map(|_| buf)
-        });
-        let mut terminating = None;
-        let mut resource_checked = std::time::Instant::now();
-        let status = loop {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            if group.is_some() && terminating.is_none() && exited_unreaped(&child)? {
-                // Kill background descendants in this group before releasing
-                // the slot, even if they closed their inherited output pipes.
-                // The unreaped leader still owns the group ID.
-                group.as_ref().unwrap().stop()?;
-                break child.wait()?;
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            if let (Some(group), Some(_)) = (&group, terminating) {
-                if group.is_empty()? {
+    // The Windows poll machinery lives in windows_exec::collect so the
+    // confined worker path and the unconfined script path share one
+    // implementation; the Unix loop below stays as it was.
+    #[cfg(windows)]
+    return crate::windows_exec::collect(&mut child, cancellation, permit, deadline, job);
+    #[cfg(not(windows))]
+    {
+        let mut reason = None;
+        let mut timed_out = false;
+        let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        use std::io::Read;
+        std::thread::scope(|scope| {
+            let output = scope.spawn(move || {
+                let mut buf = Vec::new();
+                stdout.read_to_end(&mut buf).map(|_| buf)
+            });
+            let errors = scope.spawn(move || {
+                let mut buf = Vec::new();
+                stderr.read_to_end(&mut buf).map(|_| buf)
+            });
+            let mut terminating = None;
+            let mut resource_checked = std::time::Instant::now();
+            let status = loop {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if group.is_some() && terminating.is_none() && exited_unreaped(&child)? {
+                    // Kill background descendants in this group before releasing
+                    // the slot, even if they closed their inherited output pipes.
+                    // The unreaped leader still owns the group ID.
+                    group.as_ref().unwrap().stop()?;
                     break child.wait()?;
                 }
-            }
-            // A descendant can still hold the pipes after the shell exits.
-            // Keep the child unreaped until both pipes close, so a steer can
-            // still kill its process group while there is work left.
-            if (permit.is_none() || !cfg!(any(target_os = "linux", target_os = "android")))
-                && output.is_finished()
-                && errors.is_finished()
-            {
-                if let Some(status) = child.try_wait()? {
-                    break status;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if let (Some(group), Some(_)) = (&group, terminating) {
+                    if group.is_empty()? {
+                        break child.wait()?;
+                    }
                 }
-            }
-            let now = std::time::Instant::now();
-            #[cfg(windows)]
-            if let Some(deadline) = deadline {
-                if terminating.is_none() && now >= deadline {
-                    // The `timeout` wrapper's wall-clock limit. Ending the job
-                    // kills the whole tree with this exit code, matching the
-                    // coreutils convention the Unix wrapper already produces.
+                // A descendant can still hold the pipes after the shell exits.
+                // Keep the child unreaped until both pipes close, so a steer can
+                // still kill its process group while there is work left.
+                if (permit.is_none() || !cfg!(any(target_os = "linux", target_os = "android")))
+                    && output.is_finished()
+                    && errors.is_finished()
+                {
+                    if let Some(status) = child.try_wait()? {
+                        break status;
+                    }
+                }
+                let now = std::time::Instant::now();
+                #[cfg(windows)]
+                if let Some(deadline) = deadline {
+                    if terminating.is_none() && now >= deadline {
+                        // The `timeout` wrapper's wall-clock limit. Ending the job
+                        // kills the whole tree with this exit code, matching the
+                        // coreutils convention the Unix wrapper already produces.
+                        if let Some(job) = &job {
+                            job.terminate(crate::windows_exec::TIMEOUT_EXIT_CODE);
+                        }
+                        let _ = child.kill();
+                        break child.wait()?;
+                    }
+                }
+                let canceled = cancellation.and_then(crate::subagents::Cancellation::reason);
+                if terminating.is_none() {
+                    let resource_stop = if permit.is_some() && now >= resource_checked {
+                        resource_checked = now + std::time::Duration::from_millis(100);
+                        permit.and_then(|permit| permit.stop_reason())
+                    } else {
+                        None
+                    };
+                    if let Some(message) = canceled.or(resource_stop) {
+                        timed_out = message == HOLD_TIMEOUT;
+                        reason = (!timed_out).then_some(message);
+                        if permit.is_some() && canceled.is_none() {
+                            signal_command(&child, false);
+                            terminating =
+                                Some(now + std::time::Duration::from_secs(STOP_GRACE_SECONDS));
+                        } else {
+                            terminating = Some(now);
+                        }
+                    }
+                }
+                if terminating.is_some_and(|until| now >= until) {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if let Some(group) = &group {
+                        group.stop()?;
+                    } else {
+                        signal_command(&child, true);
+                    }
+                    #[cfg(windows)]
                     if let Some(job) = &job {
-                        job.terminate(crate::windows_exec::TIMEOUT_EXIT_CODE);
+                        // Stop and cancel end the whole tree here, not just the
+                        // shell process. The exit code is irrelevant; the caller
+                        // reports the cancellation reason.
+                        job.terminate(1);
                     }
                     let _ = child.kill();
                     break child.wait()?;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            };
+            #[cfg(windows)]
+            if let Some(job) = &mut job {
+                // Closing the last job handle ends any descendant still alive, so
+                // the reader threads below see their pipes close.
+                job.close();
             }
-            let canceled = cancellation.and_then(crate::subagents::Cancellation::reason);
-            if terminating.is_none() {
-                let resource_stop = if permit.is_some() && now >= resource_checked {
-                    resource_checked = now + std::time::Duration::from_millis(100);
-                    permit.and_then(|permit| permit.stop_reason())
-                } else {
-                    None
-                };
-                if let Some(message) = canceled.or(resource_stop) {
-                    timed_out = message == HOLD_TIMEOUT;
-                    reason = (!timed_out).then_some(message);
-                    if permit.is_some() && canceled.is_none() {
-                        signal_command(&child, false);
-                        terminating =
-                            Some(now + std::time::Duration::from_secs(STOP_GRACE_SECONDS));
+            Ok((
+                Output {
+                    status: if timed_out {
+                        hold_timeout_status(status)
                     } else {
-                        terminating = Some(now);
-                    }
-                }
-            }
-            if terminating.is_some_and(|until| now >= until) {
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                if let Some(group) = &group {
-                    group.stop()?;
-                } else {
-                    signal_command(&child, true);
-                }
-                #[cfg(windows)]
-                if let Some(job) = &job {
-                    // Stop and cancel end the whole tree here, not just the
-                    // shell process. The exit code is irrelevant; the caller
-                    // reports the cancellation reason.
-                    job.terminate(1);
-                }
-                let _ = child.kill();
-                break child.wait()?;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        };
-        #[cfg(windows)]
-        if let Some(job) = &mut job {
-            // Closing the last job handle ends any descendant still alive, so
-            // the reader threads below see their pipes close.
-            job.close();
-        }
-        Ok((
-            Output {
-                status: if timed_out {
-                    hold_timeout_status(status)
-                } else {
-                    status
+                        status
+                    },
+                    stdout: output.join().unwrap()?,
+                    stderr: errors.join().unwrap()?,
                 },
-                stdout: output.join().unwrap()?,
-                stderr: errors.join().unwrap()?,
-            },
-            reason,
-        ))
-    })
+                reason,
+            ))
+        })
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2558,7 +3456,7 @@ pub(crate) fn hold_timeout_status(status: std::process::ExitStatus) -> std::proc
     }
 }
 
-fn signal_command(child: &Child, force: bool) {
+pub(crate) fn signal_command(child: &Child, force: bool) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
@@ -2586,6 +3484,25 @@ mod tests {
     }
 
     #[test]
+    fn terminal_policy_only_admits_explicit_unconfined_workers() {
+        // Only Mode::Off qualifies for a terminal session. Required and
+        // BestEffort are never admitted, and profile state forces Required
+        // even when the setting says off, so neither can weaken the policy.
+        assert!(sandbox_with(WorkspaceMode::TrustedLocal, Mode::Off).terminal_policy_allows());
+        assert!(!sandbox_with(WorkspaceMode::TrustedLocal, Mode::Required).terminal_policy_allows());
+        assert!(
+            !sandbox_with(WorkspaceMode::TrustedLocal, Mode::BestEffort).terminal_policy_allows()
+        );
+        let state =
+            std::env::temp_dir().join(format!("entropy-terminal-policy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(state.join("profile-memory")).unwrap();
+        let mut sandbox = sandbox_with(WorkspaceMode::TrustedLocal, Mode::Off);
+        sandbox.state_dir = Some(state.clone());
+        assert!(!sandbox.terminal_policy_allows());
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
     fn settings_saved_before_the_workspace_setting_load_as_trusted_local() {
         // A project row saved before the workspace policy existed has no
         // workspace key. It must keep the legacy behaviour, not fail.
@@ -2597,6 +3514,57 @@ mod tests {
         let empty: Policy = serde_json::from_str("{}").unwrap();
         assert_eq!(empty.workspace, WorkspaceMode::TrustedLocal);
         assert!(Policy::default().workspace.is_trusted_local());
+        // The same holds for the WSL2 opt-in: no key means the native
+        // surface, on every platform.
+        assert_eq!(legacy.wsl, None);
+        assert_eq!(empty.wsl, None);
+    }
+
+    #[test]
+    fn wsl_options_round_trip_and_stay_out_of_stored_settings_when_off() {
+        let off = Policy::default();
+        let text = serde_json::to_string(&off).unwrap();
+        assert!(!text.contains("wsl"), "{text}");
+        let on = Policy {
+            wsl: Some(super::WslOptions {
+                distro: Some("Ubuntu-24.04".to_string()),
+            }),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&on).unwrap();
+        assert!(
+            text.contains(r#""wsl":{"distro":"Ubuntu-24.04"}"#),
+            "{text}"
+        );
+        let restored: Policy = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored, on);
+        // An opt-in without a distro selection runs the default distro.
+        let default_distro = Policy {
+            wsl: Some(super::WslOptions { distro: None }),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&default_distro).unwrap();
+        assert!(text.contains(r#""wsl":{}"#), "{text}");
+        let restored: Policy = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored, default_distro);
+        // Unknown fields are still rejected.
+        assert!(serde_json::from_str::<Policy>(r#"{"wsl":{"nope":true}}"#).is_err());
+    }
+
+    #[test]
+    fn wsl_distro_names_are_validated_before_a_run_depends_on_them() {
+        let ok = super::WslOptions {
+            distro: Some("Ubuntu-24.04".to_string()),
+        };
+        assert!(ok.validate().is_ok());
+        let none = super::WslOptions { distro: None };
+        assert!(none.validate().is_ok());
+        for distro in ["", "   ", "U\u{0007}buntu", &"x".repeat(101)] {
+            let bad = super::WslOptions {
+                distro: Some(distro.to_string()),
+            };
+            assert!(bad.validate().is_err(), "{distro:?} must be refused");
+        }
     }
 
     #[test]

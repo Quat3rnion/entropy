@@ -7,6 +7,10 @@ use std::{
     time::Duration,
 };
 
+/// Hide the console window of a bundled controller on Windows.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub(crate) struct Local(Child);
 
 impl Local {
@@ -15,16 +19,20 @@ impl Local {
         resources: &Path,
         state: &Path,
     ) -> io::Result<(Config, Self, Option<String>)> {
-        let mut child = Self(
-            Command::new(server)
-                .env("ENTROPY_STATE_DIR", state)
-                .env("ENTROPY_WEB_DIR", resources.join("web"))
-                .env("ENTROPY_LISTEN", "127.0.0.1:0")
-                .env("ENTROPY_LOCAL_APP", "1")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?,
-        );
+        let mut command = Command::new(server);
+        command
+            .env("ENTROPY_STATE_DIR", state)
+            .env("ENTROPY_WEB_DIR", resources.join("web"))
+            .env("ENTROPY_LISTEN", "127.0.0.1:0")
+            .env("ENTROPY_LOCAL_APP", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = Self(command.spawn()?);
         let stdout = child.0.stdout.take().expect("piped controller stdout");
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

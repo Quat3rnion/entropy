@@ -129,15 +129,13 @@ fn executable(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        // Windows runs only program files; the real Chromium start is W6.
+        // Windows can only launch program files directly, so the Chromium
+        // path must be a real executable (W6 of the Windows port).
         path.metadata().is_ok_and(|meta| {
             meta.is_file()
-                && path.extension().is_some_and(|ext| {
-                    matches!(
-                        ext.to_string_lossy().to_ascii_lowercase().as_str(),
-                        "exe" | "bat" | "cmd"
-                    )
-                })
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("exe"))
         })
     }
 }
@@ -149,7 +147,11 @@ pub fn find_chromium() -> Option<PathBuf> {
     }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            for name in ["chromium", "chromium-browser", "google-chrome"] {
+            #[cfg(unix)]
+            let names = ["chromium", "chromium-browser", "google-chrome"];
+            #[cfg(not(unix))]
+            let names = ["chromium.exe", "chrome.exe"];
+            for name in names {
                 let path = dir.join(name);
                 if executable(&path) {
                     return Some(path);
@@ -159,16 +161,39 @@ pub fn find_chromium() -> Option<PathBuf> {
     }
     let cache = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH")
         .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache/ms-playwright")))?;
+        .or_else(|| {
+            #[cfg(unix)]
+            let home = std::env::var_os("HOME")?;
+            #[cfg(not(unix))]
+            let home = std::env::var_os("LOCALAPPDATA")?;
+            #[cfg(unix)]
+            let cache = PathBuf::from(home).join(".cache/ms-playwright");
+            #[cfg(not(unix))]
+            let cache = PathBuf::from(home).join("ms-playwright");
+            Some(cache)
+        })?;
     let dirs = std::fs::read_dir(cache).ok()?.flatten();
     dirs.filter_map(|entry| {
         let name = entry.file_name();
         let (kind, version) = name.to_str()?.rsplit_once('-')?;
+        #[cfg(unix)]
         let path = match kind {
             "chromium" => entry.path().join("chrome-linux64/chrome"),
             "chromium_headless_shell" => entry
                 .path()
                 .join("chrome-headless-shell-linux64/chrome-headless-shell"),
+            _ => return None,
+        };
+        #[cfg(not(unix))]
+        let path = match kind {
+            // Playwright ships Windows Chromium as chrome-win; the older
+            // chrome-win32 layout is still accepted.
+            "chromium" if entry.path().join("chrome-win/chrome.exe").is_file() => {
+                entry.path().join("chrome-win/chrome.exe")
+            }
+            "chromium" if entry.path().join("chrome-win32/chrome.exe").is_file() => {
+                entry.path().join("chrome-win32/chrome.exe")
+            }
             _ => return None,
         };
         Some((version.parse::<u32>().ok()?, kind == "chromium", path))
@@ -448,21 +473,36 @@ struct Page {
     failed: bool,
     proxy: Proxy,
     cancellation: Option<crate::subagents::Cancellation>,
+    /// Windows has no process groups: the Job object holds the whole
+    /// Chromium tree so drop can end it together (W6 of the Windows port).
+    #[cfg(windows)]
+    job: Option<crate::windows_exec::Job>,
 }
 
 impl Drop for Page {
     fn drop(&mut self) {
         self.send.take();
-        // Chromium and its children share this process group; kill the
-        // group, not just the parent that owns the debugging pipe.
-        let _ = Command::new("/usr/bin/kill")
-            .args(["-KILL", "--", &format!("-{}", self.child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        #[cfg(unix)]
+        {
+            // Chromium and its children share this process group; kill the
+            // group, not just the parent that owns the debugging pipe.
+            let _ = Command::new("/usr/bin/kill")
+                .args(["-KILL", "--", &format!("-{}", self.child.id())])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.job.as_ref() {
+            // Closing the job would also end the tree; terminate explicitly
+            // so the child cannot outlive this drop by a scheduling accident.
+            job.terminate(1);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        #[cfg(windows)]
+        self.job.take();
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
@@ -482,45 +522,106 @@ impl Page {
     ) -> Result<Self, String> {
         let binary = binary.canonicalize().map_err(|_| MISSING)?;
         let proxy = Proxy::start(destinations).map_err(|err| format!("browser proxy: {err}"))?;
-        // Chromium creates a Unix socket underneath TMPDIR. Keep the path
-        // short even when the controller state is deeply nested.
+        // Chromium creates sockets and temp files underneath the scratch
+        // directory; keep the path short even when the controller state is
+        // deeply nested. Windows uses the system temp directory.
+        #[cfg(unix)]
         let scratch = Path::new("/arboretum");
+        #[cfg(not(unix))]
+        let scratch = std::env::temp_dir();
         if !scratch.is_dir() {
-            return Err("Chromium scratch directory /arboretum is unavailable".into());
+            return Err(format!(
+                "Chromium scratch directory {} is unavailable",
+                scratch.display()
+            ));
         }
         let profile = scratch.join(format!("entropy-cdp-{}", uuid::Uuid::new_v4()));
         crate::owner_only::create_dir(&profile, false).map_err(|err| err.to_string())?;
-        // Chromium expects read/write descriptors 3 and 4. Remap the child
-        // pipes with a fixed script; the executable and flags are argv, not code.
-        let mut command = Command::new("/bin/bash");
+        let mut args: Vec<String> = [
+            "--headless",
+            "--remote-debugging-pipe",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-breakpad",
+            "--disable-crash-reporter",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-quic",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--proxy-bypass-list=<-loopback>",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+            "--window-size=1280,800",
+        ]
+        .iter()
+        .map(|flag| (*flag).to_owned())
+        .collect();
+        args.push(format!("--proxy-server=http://{}", proxy.address()));
+        args.push(format!("--user-data-dir={}", profile.display()));
+        args.push("about:blank".to_owned());
+        #[cfg(unix)]
+        let mut command = {
+            // Chromium expects read/write descriptors 3 and 4. Remap the
+            // child pipes with a fixed script; the executable and flags are
+            // argv, not code.
+            let mut command = Command::new("/bin/bash");
+            command
+                .args([
+                    "-c",
+                    "exec \"$@\" 3<&0 4>&1 </dev/null >/dev/null",
+                    "entropy-chromium",
+                ])
+                .arg(&binary)
+                .args(&args);
+            command
+        };
+        #[cfg(not(unix))]
+        let (mut command, pipes, child_handles) = {
+            use crate::windows_paths::{anonymous_pipe, PipeEnd};
+            // Chromium reads CDP commands from the first pipe handle and
+            // writes events to the second (`--remote-debugging-io-pipes`,
+            // Chrome and Edge 154+). The parent keeps the other ends for
+            // the pump threads; no shell and no debug port are involved.
+            let (parent_in, child_in) =
+                anonymous_pipe(PipeEnd::Read).map_err(|err| format!("browser pipes: {err}"))?;
+            let (parent_out, child_out) =
+                anonymous_pipe(PipeEnd::Write).map_err(|err| format!("browser pipes: {err}"))?;
+            let switch = format!(
+                "--remote-debugging-io-pipes={},{}",
+                child_in as usize, child_out as usize
+            );
+            let position = args
+                .iter()
+                .position(|arg| arg == "--remote-debugging-pipe")
+                .expect("the pipe flag is always present");
+            args.insert(position + 1, switch);
+            let mut command = Command::new(&binary);
+            command.args(&args);
+            (command, (parent_in, parent_out), (child_in, child_out))
+        };
+        #[cfg(not(unix))]
         command
-            .args([
-                "-c",
-                "exec \"$@\" 3<&0 4>&1 </dev/null >/dev/null",
-                "entropy-chromium",
-            ])
-            .arg(binary)
-            .args([
-                "--headless",
-                "--remote-debugging-pipe",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-default-apps",
-                "--disable-breakpad",
-                "--disable-crash-reporter",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-quic",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--proxy-bypass-list=<-loopback>",
-                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-                "--window-size=1280,800",
-            ])
-            .arg(format!("--proxy-server=http://{}", proxy.address()))
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg("about:blank")
+            .current_dir(&profile)
+            .env_clear()
+            .env("USERPROFILE", &profile)
+            .env("LOCALAPPDATA", &profile)
+            .env("APPDATA", &profile)
+            .env("TEMP", &profile)
+            .env("TMP", &profile)
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        for key in ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        #[cfg(unix)]
+        command
             .current_dir(&profile)
             .env_clear()
             .env("HOME", &profile)
@@ -529,21 +630,47 @@ impl Page {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Windows has no process groups: a Job object created before the
+        // spawn holds the whole Chromium tree, so drop can end it together.
+        #[cfg(windows)]
+        let job = crate::windows_exec::Job::create()
+            .map_err(|err| format!("could not start Chromium: {err}"))?;
         #[cfg(unix)]
-        let child = {
+        let spawned = {
             use std::os::unix::process::CommandExt;
             command.process_group(0).spawn()
         };
-        #[cfg(not(unix))]
-        let child = command.spawn();
-        let mut child = match child {
+        #[cfg(windows)]
+        let spawned = command.spawn();
+        let child = match spawned {
             Ok(child) => child,
             Err(error) => {
                 let _ = std::fs::remove_dir(&profile);
                 return Err(format!("could not start Chromium: {error}"));
             }
         };
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            if let Err(err) = job.assign(AsRawHandle::as_raw_handle(&child)) {
+                let _ = std::fs::remove_dir(&profile);
+                return Err(format!("could not start Chromium: {err}"));
+            }
+            // CreateProcess duplicated the inheritable handles; the parent
+            // no longer needs its own copies.
+            for handle in [child_handles.0, child_handles.1] {
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+            }
+        }
+        #[cfg(unix)]
+        let mut child = child;
+        #[cfg(windows)]
+        let mut input = pipes.0;
+        #[cfg(windows)]
+        let output = pipes.1;
+        #[cfg(unix)]
         let mut input = child.stdin.take().expect("piped input");
+        #[cfg(unix)]
         let output = child.stdout.take().expect("piped output");
         let (send, writes) = mpsc::sync_channel::<Vec<u8>>(1);
         let (frames, receive) = mpsc::sync_channel(128);
@@ -560,6 +687,8 @@ impl Page {
             failed: false,
             proxy,
             cancellation,
+            #[cfg(windows)]
+            job: Some(job),
         };
         page.writer = Some(
             thread::Builder::new()

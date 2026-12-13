@@ -30,6 +30,13 @@ pub const STATE_EVENT: &str = "entropy-desktop-state";
 /// The prefix of the DOM events that the page wrapper sends.
 pub const EVENT_PREFIX: &str = "entropy-window:";
 
+/// The platform name the panel sees on `window.entropyDesktop.platform`.
+#[cfg(target_os = "windows")]
+const PLATFORM: &str = "windows";
+/// See [`PLATFORM`]. WebViewGTK is the only other native shell today.
+#[cfg(not(target_os = "windows"))]
+const PLATFORM: &str = "linux";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
     North,
@@ -121,6 +128,14 @@ pub fn accepts_sender(config: &Config, page_uri: Option<&str>) -> bool {
         .is_some_and(|url| config.allows(&url))
 }
 
+/// True only when a navigation to `uri` may load at the top level or in a
+/// child frame: an http(s) URL of the controller origin without credentials.
+/// An unparseable URI and every other scheme fail closed, before the
+/// document loads.
+pub fn navigation_allowed(config: &Config, uri: &str) -> bool {
+    Url::parse(uri).ok().is_some_and(|url| config.allows(&url))
+}
+
 /// Load events of the web view that change the title bar state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Load {
@@ -199,13 +214,38 @@ fn js(value: &str) -> String {
 /// The main-world script. It gives the top document of the controller origin
 /// a frozen, read-only `window.entropyDesktop`. Its methods only dispatch
 /// fixed DOM events on the document; it has no access to the handler.
+///
+/// WebView2 has no script worlds: on Windows the same script also forwards
+/// those events to `window.chrome.webview`, and the native side enforces the
+/// origin and code table instead of world isolation.
 pub fn page_script(config: &Config, version: &str) -> String {
-    let (origin, version, event, prefix) = (
+    let (origin, version, event, prefix, platform) = (
         js(&config.origin()),
         js(version),
         js(STATE_EVENT),
         js(EVENT_PREFIX),
+        js(PLATFORM),
     );
+    #[cfg(target_os = "windows")]
+    let forwarding = {
+        let codes = table()
+            .into_iter()
+            .map(|(name, code, _)| format!("[{}, {code}]", js(&name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            r#"
+  for (const [name, code] of [{codes}]) {{
+    document.addEventListener({prefix} + name, e => {{
+      if (e.target === document && window.chrome && window.chrome.webview) {{
+        window.chrome.webview.postMessage(code);
+      }}
+    }}, true);
+  }};"#
+        )
+    };
+    #[cfg(not(target_os = "windows"))]
+    let forwarding = "";
     format!(
         r#"(() => {{
   if (window.top !== window || location.origin !== {origin} || 'entropyDesktop' in window) return;
@@ -214,7 +254,7 @@ pub fn page_script(config: &Config, version: &str) -> String {
   const send = name => {{ document.dispatchEvent(new Event({prefix} + name)); }};
   const api = Object.freeze({{
     desktop: true,
-    platform: 'linux',
+    platform: {platform},
     version: {version},
     get maximized() {{ return maximized; }},
     get titleBar() {{ return titleBar; }},
@@ -229,13 +269,18 @@ pub fn page_script(config: &Config, version: &str) -> String {
   window.addEventListener({event}, e => {{
     if (typeof e.detail?.maximized === 'boolean') maximized = e.detail.maximized;
     if (typeof e.detail?.titleBar === 'boolean') titleBar = e.detail.titleBar;
-  }}, true);
+  }}, true);{forwarding}
 }})();"#
     )
 }
 
 /// The private-world script. It is the only code that can post to the
 /// handler. It forwards the fixed events of the top document as numbers.
+///
+/// WebView2 has no script worlds; [`page_script`] carries this forwarding on
+/// Windows. The variant stays available so the bridge contract is testable on
+/// every platform.
+#[cfg(not(target_os = "windows"))]
 pub fn world_script(config: &Config) -> String {
     let (origin, handler, prefix) = (js(&config.origin()), js(HANDLER), js(EVENT_PREFIX));
     let codes = table()
@@ -247,6 +292,28 @@ pub fn world_script(config: &Config) -> String {
         r#"(() => {{
   if (window.top !== window || location.origin !== {origin}) return;
   const port = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[{handler}];
+  if (!port) return;
+  for (const [name, code] of [{codes}]) {{
+    document.addEventListener({prefix} + name, e => {{ if (e.target === document) port.postMessage(code); }}, true);
+  }}
+}})();"#
+    )
+}
+
+/// The WebView2 variant of [`world_script`]: `window.chrome.webview` is the
+/// only post channel, and it is reachable from every frame and world.
+#[cfg(target_os = "windows")]
+pub fn world_script(config: &Config) -> String {
+    let (origin, prefix) = (js(&config.origin()), js(EVENT_PREFIX));
+    let codes = table()
+        .into_iter()
+        .map(|(name, code, _)| format!("[{}, {code}]", js(&name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r#"(() => {{
+  if (window.top !== window || location.origin !== {origin}) return;
+  const port = window.chrome && window.chrome.webview;
   if (!port) return;
   for (const [name, code] of [{codes}]) {{
     document.addEventListener({prefix} + name, e => {{ if (e.target === document) port.postMessage(code); }}, true);
@@ -302,6 +369,36 @@ mod tests {
         let mut codes = rows.iter().map(|r| r.1).collect::<Vec<_>>();
         codes.dedup();
         assert_eq!(codes.len(), rows.len());
+    }
+
+    #[test]
+    fn navigation_policy_allows_only_the_controller_origin() {
+        let config = Config::parse("https://panel.example.test:8443/panel/").unwrap();
+        for uri in [
+            "http://panel.example.test:8443/",
+            "https://panel.example.test/",
+            "https://panel.example.test:8444/",
+            "https://panel.example.test:8443.evil.test/",
+            "https://user:pw@panel.example.test:8443/",
+            "ftp://panel.example.test:8443/",
+            "file:///etc/passwd",
+            "data:text/html,x",
+            "about:blank",
+            "",
+            "not a url",
+        ] {
+            assert!(
+                !navigation_allowed(&config, uri),
+                "{uri:?} must fail closed"
+            );
+        }
+        for uri in [
+            "https://panel.example.test:8443/",
+            "https://panel.example.test:8443/panel/board",
+            "https://panel.example.test:8443/child",
+        ] {
+            assert!(navigation_allowed(&config, uri), "{uri:?} must load");
+        }
     }
 
     #[test]

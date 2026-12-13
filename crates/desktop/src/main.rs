@@ -1,19 +1,30 @@
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn main() {
-    eprintln!("The native shell needs Linux and WebKitGTK for its origin policy.");
+    eprintln!("The native shell needs Linux (WebKitGTK) or Windows (WebView2).");
     std::process::exit(1);
 }
 
 #[cfg(target_os = "linux")]
 mod foreground;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod foreground_guard;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod local;
+
+#[cfg(target_os = "windows")]
+mod win;
 
 #[cfg(target_os = "linux")]
 fn main() {
     if let Err(error) = linux::run() {
+        eprintln!("Entropy desktop: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn main() {
+    if let Err(error) = win::run() {
         eprintln!("Entropy desktop: {error}");
         std::process::exit(1);
     }

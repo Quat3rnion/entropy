@@ -7,30 +7,20 @@ use rusqlite::{params, Connection, OptionalExtension};
 use rustix::fs::{self as at, AtFlags, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-#[cfg(unix)]
-use std::collections::BTreeSet;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-#[cfg(unix)]
-use std::io::Read;
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
-#[cfg(unix)]
-use std::path::Component;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
-#[cfg(unix)]
 use uuid::Uuid;
 
-#[cfg(unix)]
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
-#[cfg(unix)]
 const TREE_LIMIT: u64 = 64 * 1024 * 1024;
-#[cfg(unix)]
 const DIFF_LIMIT: usize = 192 * 1024;
 const KEEP_DAYS: i64 = 7;
 const KEEP_COUNT: u32 = 200;
@@ -40,11 +30,31 @@ fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
-/// W6 gives Windows checkpoints their own fd strategy; until then every
-/// capture, preview, restore, and redo refuses with this clear message.
+/// The null device each platform's Git reads as an empty file. The snapshot
+/// repo must never pick up a user or system Git config, attributes file or
+/// hook definition.
 #[cfg(windows)]
-fn windows_unavailable<T>() -> Result<T> {
-    Err("Workspace checkpoints are not available on Windows yet.".into())
+const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
+
+/// Windows canonicalization returns extended-length `\\?\` paths, which Git
+/// does not accept as GIT_DIR or GIT_WORK_TREE. Strip the prefix so the
+/// snapshot repo paths stay in the normal drive-letter form; a UNC path
+/// keeps its `\\server\share` form. A path long enough to genuinely need
+/// the prefix keeps it and Git reports the failure, as it must.
+fn normalize(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy().into_owned();
+        if let Some(stripped) = text.strip_prefix("\\\\?\\UNC\\") {
+            return PathBuf::from(format!("\\\\{stripped}"));
+        }
+        if let Some(stripped) = text.strip_prefix("\\\\?\\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -74,7 +84,6 @@ pub struct Checkpoint {
     pub terminal_state_id: Option<String>,
     #[serde(skip)]
     pub(crate) root: PathBuf,
-    #[cfg(unix)]
     #[serde(skip)]
     after: Option<String>,
 }
@@ -139,13 +148,11 @@ impl Plan {
     }
 }
 
-#[cfg(unix)]
 struct Capture {
     tree: String,
     skipped: BTreeSet<String>,
 }
 
-#[cfg(unix)]
 impl Capture {
     fn skipped(&self, path: &str) -> bool {
         self.skipped.contains(path)
@@ -155,7 +162,6 @@ impl Capture {
     }
 }
 
-#[cfg(unix)]
 struct Pending {
     id: String,
     before: Capture,
@@ -185,7 +191,7 @@ impl Checkpoints {
     pub fn open(state: &Path) -> Result<Self> {
         let dir = state.join("snapshots");
         crate::owner_only::create_dir(&dir, true).map_err(error)?;
-        let dir = dir.canonicalize().map_err(error)?;
+        let dir = normalize(dir.canonicalize().map_err(error)?);
         let conn = Connection::open(dir.join("checkpoints.db")).map_err(error)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -226,19 +232,6 @@ impl Checkpoints {
         self.lease(format!("workspace:{}", root.display()))
     }
 
-    #[cfg(windows)]
-    pub(crate) fn capture_tool<T>(
-        &self,
-        _scope: RunScope<'_>,
-        _root: &Path,
-        _step: usize,
-        _tool: &str,
-        _run: impl FnOnce() -> T,
-    ) -> Result<T> {
-        windows_unavailable()
-    }
-
-    #[cfg(unix)]
     pub(crate) fn capture_tool<T>(
         &self,
         scope: RunScope<'_>,
@@ -247,7 +240,7 @@ impl Checkpoints {
         tool: &str,
         run: impl FnOnce() -> T,
     ) -> Result<T> {
-        let root = fs::canonicalize(root).map_err(error)?;
+        let root = normalize(fs::canonicalize(root).map_err(error)?);
         if self.dir.canonicalize().map_err(error)?.starts_with(&root) {
             return Err("The workspace contains the controller snapshot store.".into());
         }
@@ -355,7 +348,6 @@ impl Checkpoints {
             tool: row.get(8)?,
             changed,
             root: PathBuf::from(row.get::<_, String>(10)?),
-            #[cfg(unix)]
             after: row.get(11)?,
             terminal_state_id: row.get(12)?,
         })
@@ -397,7 +389,6 @@ impl Checkpoints {
             .map_err(error)
     }
 
-    #[cfg(unix)]
     fn plan(&self, rows: &[Checkpoint]) -> Result<Plan> {
         let Some(first) = rows.last() else {
             return Ok(Plan::default());
@@ -458,26 +449,10 @@ impl Checkpoints {
             params![selected.attempt_id, selected.id])
     }
 
-    #[cfg(windows)]
-    pub(crate) fn card_preview(&self, _selected: &Checkpoint) -> Result<Preview> {
-        windows_unavailable()
-    }
-
-    #[cfg(unix)]
     pub(crate) fn card_preview(&self, selected: &Checkpoint) -> Result<Preview> {
         self.preview(Some(selected), self.card_rows(selected)?)
     }
 
-    #[cfg(windows)]
-    pub(crate) fn preview(
-        &self,
-        _checkpoint: Option<&Checkpoint>,
-        _rows: Vec<Checkpoint>,
-    ) -> Result<Preview> {
-        windows_unavailable()
-    }
-
-    #[cfg(unix)]
     pub(crate) fn preview(
         &self,
         checkpoint: Option<&Checkpoint>,
@@ -508,16 +483,6 @@ impl Checkpoints {
         })
     }
 
-    #[cfg(windows)]
-    pub(crate) fn restore(
-        &self,
-        _rows: Vec<Checkpoint>,
-        _force: bool,
-    ) -> Result<(RestoreReport, Plan)> {
-        windows_unavailable()
-    }
-
-    #[cfg(unix)]
     pub(crate) fn restore(
         &self,
         rows: Vec<Checkpoint>,
@@ -551,12 +516,6 @@ impl Checkpoints {
         Ok((report, reverse))
     }
 
-    #[cfg(windows)]
-    pub(crate) fn redo(&self, _plan: &Plan, _force: bool) -> Result<RestoreReport> {
-        windows_unavailable()
-    }
-
-    #[cfg(unix)]
     pub(crate) fn redo(&self, plan: &Plan, force: bool) -> Result<RestoreReport> {
         let mut report = RestoreReport::default();
         if !plan.changes.is_empty() {
@@ -572,7 +531,6 @@ impl Checkpoints {
         Ok(report)
     }
 
-    #[cfg(unix)]
     fn apply(&self, plan: &Plan, force: bool, dry: bool) -> Result<(RestoreReport, Plan)> {
         let mut report = RestoreReport::default();
         let mut redo = Plan {
@@ -584,7 +542,10 @@ impl Checkpoints {
         }
         let repo = self.repo(&plan.root);
         repo.verify_root()?;
+        #[cfg(unix)]
         let root = at::open(&plan.root, DIR, Mode::empty()).map_err(error)?;
+        #[cfg(windows)]
+        let root = crate::windows_paths::Dir::open_root(&plan.root).map_err(error)?;
         // Clear removed paths first, so a file may become a directory.
         let want_for = |change: &Change| {
             if force {
@@ -744,7 +705,7 @@ impl Repo {
             );
         }
         cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_LITERAL_PATHSPECS", "1")
             .env("GIT_DIR", &self.dir)
@@ -753,7 +714,7 @@ impl Repo {
                 "-c",
                 "core.autocrlf=false",
                 "-c",
-                "core.attributesFile=/dev/null",
+                &format!("core.attributesFile={NULL_DEVICE}"),
             ])
             .current_dir(&self.root);
         cmd
@@ -794,7 +755,6 @@ impl Repo {
         Ok(out.stdout)
     }
 
-    #[cfg(unix)]
     fn init(&self) -> Result<()> {
         if !self.dir.join("HEAD").exists() {
             // Explicit work-tree and no template: init only touches the state dir.
@@ -813,9 +773,8 @@ impl Repo {
         .map_err(error)
     }
 
-    #[cfg(unix)]
     fn verify_root(&self) -> Result<()> {
-        if fs::canonicalize(&self.root).map_err(error)? != self.root {
+        if normalize(fs::canonicalize(&self.root).map_err(error)?) != self.root {
             return Err("The checkpoint workspace moved.".into());
         }
         Ok(())
@@ -892,7 +851,76 @@ impl Repo {
         Ok(Capture { tree, skipped })
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    fn capture(&self) -> Result<Capture> {
+        let index = self.dir.join("index");
+        match fs::remove_file(&index) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(error(err)),
+        }
+        let names = self.run(["ls-files", "--others", "--exclude-standard", "-z"], None)?;
+        let ignored = self.run(
+            [
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            ],
+            None,
+        )?;
+        let mut skipped = ignored
+            .split(|b| *b == 0)
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| std::str::from_utf8(name).ok().map(str::to_owned))
+            .collect::<BTreeSet<_>>();
+        let mut size = 0;
+        let mut candidates = Vec::new();
+        for name in names.split(|b| *b == 0).filter(|name| !name.is_empty()) {
+            let Ok(name) = std::str::from_utf8(name) else {
+                continue;
+            };
+            // Nested repositories appear with a trailing slash; never add a gitlink.
+            if name.ends_with('/') {
+                skipped.insert(name.to_owned());
+                continue;
+            }
+            // The walk refuses reparse points and `.git` segments; a path it
+            // rejects is never snapshotted, exactly as the Unix walk skips it.
+            // The type and size check uses symlink metadata so a junction,
+            // symlink or oversized file is skipped, never followed.
+            if validated(name).is_err() {
+                continue;
+            }
+            let Ok(info) = fs::symlink_metadata(self.root.join(name)) else {
+                continue;
+            };
+            let len = info.len();
+            if !(info.is_file() || info.is_symlink()) || len > FILE_LIMIT || size + len > TREE_LIMIT
+            {
+                skipped.insert(name.to_owned());
+                continue;
+            }
+            size += len;
+            candidates.extend_from_slice(name.as_bytes());
+            candidates.push(0);
+        }
+        if !candidates.is_empty() {
+            self.run(
+                ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                Some(&candidates),
+            )?;
+        }
+        let tree = String::from_utf8(self.run(["write-tree"], None)?)
+            .map_err(error)?
+            .trim()
+            .to_owned();
+        fs::remove_file(index).map_err(error)?;
+        Ok(Capture { tree, skipped })
+    }
+
     fn pin(&self, id: &str, point: &str, tree: &str) -> Result<()> {
         self.run(
             [
@@ -917,7 +945,6 @@ impl Repo {
         .map(|_| ())
     }
 
-    #[cfg(unix)]
     fn tree(&self, oid: &str) -> Result<BTreeMap<String, Blob>> {
         let out = self.run(["ls-tree", "-r", "-z", oid], None)?;
         let mut rows = BTreeMap::new();
@@ -935,7 +962,6 @@ impl Repo {
         Ok(rows)
     }
 
-    #[cfg(unix)]
     fn changes(&self, before: &Capture, after: &Capture) -> Result<Vec<String>> {
         if before.tree == after.tree {
             return Ok(Vec::new());
@@ -952,7 +978,6 @@ impl Repo {
             .collect())
     }
 
-    #[cfg(unix)]
     fn diff(&self, current: &str, target: &str) -> Result<(String, bool)> {
         let mut child = self
             .git()
@@ -990,7 +1015,6 @@ impl Repo {
         Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
     }
 
-    #[cfg(unix)]
     fn check_redo_objects(&self, plan: &Plan) -> Result<()> {
         let wants = plan
             .changes
@@ -1076,6 +1100,36 @@ impl Repo {
         }))
     }
 
+    #[cfg(windows)]
+    fn current(&self, root: &crate::windows_paths::Dir, path: &str) -> Result<Option<Blob>> {
+        let (dir, leaf) = match parent_at(root, path, false) {
+            Ok(value) => value,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(error(err)),
+        };
+        let name = std::ffi::OsStr::new(&leaf);
+        let Some(leaf) = crate::windows_paths::read_leaf(&dir, name, FILE_LIMIT).map_err(error)?
+        else {
+            return Ok(None);
+        };
+        let (mode, bytes) = match leaf {
+            crate::windows_paths::Leaf::Symlink(target) => {
+                let text = target.to_str().ok_or("symlink target is not UTF-8")?;
+                (0o120000, text.as_bytes().to_vec())
+            }
+            // Windows has no execute bit and Git on Windows records regular
+            // files as 100644, so a snapshot there never stores 100755.
+            crate::windows_paths::Leaf::File(bytes) => (0o100644, bytes),
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(format!("blob {}\0", bytes.len()).as_bytes());
+        hasher.update(bytes);
+        Ok(Some(Blob {
+            mode,
+            oid: hex(&hasher.finalize()),
+        }))
+    }
+
     #[cfg(unix)]
     fn write(&self, root: &OwnedFd, path: &str, blob: Option<&Blob>) -> Result<()> {
         let (parent, name) = parent_at(root, path, blob.is_some()).map_err(error)?;
@@ -1107,6 +1161,30 @@ impl Repo {
         }
         result
     }
+
+    #[cfg(windows)]
+    fn write(
+        &self,
+        root: &crate::windows_paths::Dir,
+        path: &str,
+        blob: Option<&Blob>,
+    ) -> Result<()> {
+        let (dir, leaf) = parent_at(root, path, blob.is_some()).map_err(error)?;
+        let name = std::ffi::OsStr::new(&leaf);
+        let Some(blob) = blob else {
+            return crate::windows_paths::write_leaf(&dir, name, None).map_err(error);
+        };
+        let bytes = self.run(["cat-file", "blob", &blob.oid], None)?;
+        let content = if blob.mode == 0o120000 {
+            let target = std::str::from_utf8(&bytes).map_err(|_| "symlink target is not UTF-8")?;
+            crate::windows_paths::Content::Symlink(std::path::Path::new(target))
+        } else {
+            crate::windows_paths::Content::File(&bytes)
+        };
+        // The leaf is replaced from the pinned parent handle, so neither
+        // symlinks nor hard links can redirect a write to some other file.
+        crate::windows_paths::write_leaf(&dir, name, Some(content)).map_err(error)
+    }
 }
 
 #[cfg(unix)]
@@ -1115,26 +1193,53 @@ const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+/// Why a captured path cannot be walked.
+#[derive(Debug)]
+enum WalkErr {
+    /// Not a chain of plain names: no `..`, no absolute root, no prefix.
+    Invalid,
+    /// A `.git` segment: the snapshot must never enter a Git worktree.
+    Protected,
+}
+
+/// Split a captured path into the parent components and the leaf name for
+/// the walk. Every component must be a plain name and none may be `.git`
+/// (case-insensitive), so a restore can never rewrite the project's own Git
+/// directory or climb out of the workspace. Both platform walks share this
+/// rule; only the handle mechanics below it differ.
+fn validated(path: &str) -> std::result::Result<(Vec<&str>, &str), WalkErr> {
+    let components: Vec<Component<'_>> = Path::new(path).components().collect();
+    if components.is_empty() {
+        return Err(WalkErr::Invalid);
+    }
+    let mut names = Vec::with_capacity(components.len());
+    for component in &components {
+        let Component::Normal(part) = component else {
+            return Err(WalkErr::Invalid);
+        };
+        let text = part.to_str().ok_or(WalkErr::Invalid)?;
+        if text.eq_ignore_ascii_case(".git") {
+            return Err(WalkErr::Protected);
+        }
+        names.push(text);
+    }
+    let leaf = names.pop().ok_or(WalkErr::Invalid)?;
+    Ok((names, leaf))
+}
+
 #[cfg(unix)]
 fn parent_at<'a>(
     root: &OwnedFd,
     path: &'a str,
     create: bool,
 ) -> rustix::io::Result<(OwnedFd, &'a std::ffi::OsStr)> {
-    let components = Path::new(path).components().collect::<Vec<_>>();
-    let (Component::Normal(name), parents) =
-        components.split_last().ok_or(rustix::io::Errno::INVAL)?
-    else {
-        return Err(rustix::io::Errno::INVAL);
-    };
+    let (parents, leaf) = validated(path).map_err(|err| match err {
+        WalkErr::Invalid => rustix::io::Errno::INVAL,
+        WalkErr::Protected => rustix::io::Errno::PERM,
+    })?;
     let mut dir = at::openat(root, ".", DIR, Mode::empty())?;
-    for component in &components {
-        if !matches!(component, Component::Normal(part) if !part.eq_ignore_ascii_case(".git")) {
-            return Err(rustix::io::Errno::INVAL);
-        }
-    }
-    for component in parents {
-        let part = component.as_os_str();
+    for part in parents {
+        let part = std::ffi::OsStr::new(part);
         dir = match at::openat(&dir, part, DIR, Mode::empty()) {
             Err(rustix::io::Errno::NOENT) if create => {
                 match at::mkdirat(&dir, part, Mode::from_raw_mode(0o755)) {
@@ -1152,5 +1257,123 @@ fn parent_at<'a>(
             Err(err) => return Err(err),
         }
     }
-    Ok((dir, name))
+    Ok((dir, std::ffi::OsStr::new(leaf)))
+}
+
+#[cfg(windows)]
+fn parent_at(
+    root: &crate::windows_paths::Dir,
+    path: &str,
+    create: bool,
+) -> std::io::Result<(crate::windows_paths::Dir, String)> {
+    let (parents, leaf) = validated(path).map_err(|err| match err {
+        WalkErr::Invalid => {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid snapshot path")
+        }
+        WalkErr::Protected => std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the path runs through a Git worktree",
+        ),
+    })?;
+    // Re-open the root from its tracked path, then walk: every component
+    // below opens relative to a pinned handle, so a path swap between
+    // components cannot move the walk into another directory.
+    let mut dir = root.try_clone()?;
+    for part in parents {
+        dir = dir.open_child(std::ffi::OsStr::new(part), create)?;
+        // Do not enter a nested Git worktree through paths captured before it existed.
+        if dir.has_entry(std::ffi::OsStr::new(".git"))? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "nested Git worktree",
+            ));
+        }
+    }
+    Ok((dir, leaf.to_owned()))
+}
+
+/// Narrow seams for the Windows-only integration test
+/// `tests/windows_checkpoints.rs`; not part of the public API. They run the
+/// same capture, restore and redo code paths the controller uses.
+#[cfg(windows)]
+pub fn seam_capture_tool(
+    store: &Checkpoints,
+    root: &Path,
+    tool: &str,
+    run: impl FnOnce(),
+) -> Result<String> {
+    let scope = RunScope {
+        store,
+        session: Some("w6-seam"),
+        card: None,
+        message_index: None,
+    };
+    store.capture_tool(scope, root, 1, tool, run)?;
+    let rows = store.list(Some("w6-seam"), None)?;
+    rows.first()
+        .map(|row| row.id.clone())
+        .ok_or_else(|| "no checkpoint recorded".to_owned())
+}
+
+#[cfg(windows)]
+pub fn seam_restore(store: &Checkpoints, id: &str, force: bool) -> Result<RestoreReport> {
+    let selected = store
+        .get(id)?
+        .ok_or_else(|| "checkpoint not found".to_owned())?;
+    let rows = seam_rows(store, &selected)?;
+    Ok(store.restore(rows, force)?.0)
+}
+
+#[cfg(windows)]
+pub fn seam_undo_then_redo(
+    store: &Checkpoints,
+    id: &str,
+) -> Result<(RestoreReport, RestoreReport)> {
+    let selected = store
+        .get(id)?
+        .ok_or_else(|| "checkpoint not found".to_owned())?;
+    let rows = seam_rows(store, &selected)?;
+    let (report, reverse) = store.restore(rows, false)?;
+    let redo = store.redo(&reverse, false)?;
+    Ok((report, redo))
+}
+
+/// The rows a restore covers: a session checkpoint rewinds its session, a
+/// card checkpoint its attempt. `card_rows` matches on `attempt_id`, which
+/// is NULL for a session checkpoint, so the session path goes through
+/// `list` instead.
+#[cfg(windows)]
+fn seam_rows(store: &Checkpoints, selected: &Checkpoint) -> Result<Vec<Checkpoint>> {
+    match selected.session_id.as_deref() {
+        Some(session) => store.list(Some(session), None),
+        None => store.card_rows(selected),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validated, WalkErr};
+
+    #[test]
+    fn validated_accepts_plain_relative_paths() {
+        assert_eq!(
+            validated("notes.txt").unwrap(),
+            (Vec::<&str>::new(), "notes.txt")
+        );
+        assert_eq!(
+            validated("a/b/notes.txt").unwrap(),
+            (vec!["a", "b"], "notes.txt")
+        );
+    }
+
+    #[test]
+    fn validated_refuses_worktrees_and_non_plain_components() {
+        assert!(matches!(validated(".git/config"), Err(WalkErr::Protected)));
+        assert!(matches!(validated("a/.git"), Err(WalkErr::Protected)));
+        assert!(matches!(validated("a/.GIT/b"), Err(WalkErr::Protected)));
+        assert!(matches!(validated("../outside"), Err(WalkErr::Invalid)));
+        assert!(matches!(validated("/absolute"), Err(WalkErr::Invalid)));
+        assert!(matches!(validated("a/../b"), Err(WalkErr::Invalid)));
+        assert!(matches!(validated(""), Err(WalkErr::Invalid)));
+    }
 }

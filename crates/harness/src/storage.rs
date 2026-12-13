@@ -383,13 +383,48 @@ fn write(dir: &Path, name: &str, value: &impl Serialize) -> Result<(), String> {
         let mut file = crate::owner_only::create_private(&temp, &mut options)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
-        fs::rename(&temp, dir.join(name))?;
-        File::open(dir)?.sync_all()
+        drop(file);
+        publish_config(&temp, dir, name)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result.map_err(io_error)
+}
+
+#[cfg(not(windows))]
+fn publish_config(temp: &Path, dir: &Path, name: &str) -> std::io::Result<()> {
+    fs::rename(temp, dir.join(name))?;
+    File::open(dir)?.sync_all()
+}
+
+// Windows cannot sync a directory through File::open. Request write-through
+// on the same-directory rename after flushing the new file's contents.
+#[cfg(windows)]
+fn publish_config(temp: &Path, dir: &Path, name: &str) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let from = wide(temp);
+    let to = wide(&dir.join(name));
+    if unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn io_error(error: std::io::Error) -> String {

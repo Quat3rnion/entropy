@@ -238,6 +238,7 @@ jobs:
             ~/.cargo/git/db
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
       - name: Build the Windows server and desktop app
+        id: windows_build
         run: |
           cargo build --locked -p entropy-server
           cargo build --locked -p entropy-desktop --features native
@@ -245,3 +246,52 @@ jobs:
         run: cargo test --locked -p harness --test windows_owner_only
       - name: Test the Windows worker execution path
         run: cargo test --locked -p harness --test windows_exec
+      - name: Test the Windows ConPTY terminal sessions
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: cargo test --locked -p harness --test windows_terminal
+      - name: Test the Windows terminal tool surface
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: cargo test --locked -p harness --test windows_terminal_tool
+      - name: Test Windows DPAPI and managed key migration
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        run: cargo test --locked -p harness --test windows_dpapi
+      - name: Test Windows SSH client process containment
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        run: cargo test --locked -p harness --test windows_ssh
+      - name: Install the verified NSIS compiler
+        run: bash scripts/ci-install-nsis.sh
+      - name: Stage the Windows installer from the test build
+        env:
+          ENTROPY_WINDOWS_SKIP_BUILD: '1'
+          ENTROPY_RELEASE_TAG: v0.4.0-ci
+        run: |
+          export CARGO_TARGET_DIR="$PWD/installer-input"
+          mkdir -p "$CARGO_TARGET_DIR/release"
+          cp target/debug/entropy-{desktop,server}.exe "$CARGO_TARGET_DIR/release/"
+          bash scripts/release-windows.sh out
+          test -s out/entropy-windows-x86_64-setup.exe
+      - name: Verify Windows install and uninstall
+        shell: pwsh
+        run: ./scripts/test-windows-installer.ps1
+      - name: Test Windows WebView2 shell and bridge
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: cargo test --locked -p entropy-desktop --features native --test windows_shell -- --nocapture
+      - name: Test Windows AppContainer isolation
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          ENTROPY_TEST_INTERNET_ENDPOINT: github.com:443
+        run: cargo test --locked -p harness --test windows_isolation -- --nocapture
+      - name: Test Windows WSL2 capability and worker policy
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: cargo test --locked -p harness --test windows_wsl -- --nocapture
+      - name: Test Windows checkpoint and handle-relative restore
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          cargo test --locked -p harness --lib windows_paths -- --nocapture
+          cargo test --locked -p harness --test windows_paths --test windows_checkpoints --no-fail-fast -- --nocapture

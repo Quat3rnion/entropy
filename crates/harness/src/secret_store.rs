@@ -24,6 +24,10 @@ const ALGORITHM: &str = "AES-256-GCM";
 const KEY_LEN: usize = 32;
 #[cfg(unix)]
 const KEY_MODE: u32 = 0o600;
+/// Upper bound for a Windows key file: the DPAPI blob of a 32-byte key is a
+/// few hundred bytes, so anything larger is not a key file we wrote.
+#[cfg(windows)]
+const MAX_KEY_FILE_BYTES: u64 = 16 * 1024;
 pub(crate) const MAX_NAMED_SECRET_BYTES: usize = 32_768;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -569,6 +573,7 @@ fn open_key_file(dir: &Path) -> io::Result<Key<Aes256Gcm>> {
         lock
     };
     let path = dir.join("secret.key");
+    #[cfg(not(windows))]
     let key = match read_key_file(&path) {
         Ok(key) => key,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -578,17 +583,38 @@ fn open_key_file(dir: &Path) -> io::Result<Key<Aes256Gcm>> {
         }
         Err(err) => return Err(err),
     };
-    // An opener that sees a just-published key must also wait for the directory sync.
+    // On Windows the read also reports whether the key is still a pre-W5
+    // plaintext key, so the upgrade needs no second read of the file.
+    #[cfg(windows)]
+    let (key, plain) = match read_key_file(&path) {
+        Ok(found) => found,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            crate::owner_only::create_dir(dir, true)?;
+            create_key_file(dir, &path)?;
+            read_key_file(&path)?
+        }
+        Err(err) => return Err(err),
+    };
+    // A pre-W5 plaintext key is re-wrapped in place; a failed upgrade must
+    // not stop the controller, which already holds the key in memory.
+    #[cfg(windows)]
+    if plain {
+        upgrade_plain_key_file(dir, &path, key.as_slice());
+    }
+    // FlushFileBuffers fails on Windows directory handles, and the file-level
+    // syncs in the write path already made the key durable. Elsewhere, an
+    // opener that sees a just-published key must also wait for the directory
+    // sync.
+    #[cfg(not(windows))]
     File::open(dir)?.sync_all()?;
     Ok(key)
 }
 
+#[cfg(not(windows))]
 fn read_key_file(path: &Path) -> io::Result<Key<Aes256Gcm>> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(unix)]
     let private = metadata.permissions().mode() & 0o777 == KEY_MODE;
-    #[cfg(windows)]
-    let private = crate::owner_only::is_owner_only(path).unwrap_or(false);
     if !metadata.is_file() || !private {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -603,9 +629,69 @@ fn read_key_file(path: &Path) -> io::Result<Key<Aes256Gcm>> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "secret.key must be 32 bytes"))
 }
 
+/// Read `secret.key`, sealed or plain. The second element says the file is a
+/// pre-W5 plaintext key the caller should upgrade; the tag, not the length,
+/// decides which form the file holds, and the parse rejects anything that is
+/// not an exact 32-byte key.
+#[cfg(windows)]
+fn read_key_file(path: &Path) -> io::Result<(Key<Aes256Gcm>, bool)> {
+    let metadata = fs::symlink_metadata(path)?;
+    let private = crate::owner_only::is_owner_only(path).unwrap_or(false);
+    if !metadata.is_file() || !private {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "secret.key must be a regular file with mode 0600",
+        ));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_KEY_FILE_BYTES)
+        .read_to_end(&mut bytes)?;
+    if let Some(body) = bytes.strip_prefix(crate::dpapi::KEY_FILE_TAG) {
+        let key = crate::dpapi::unprotect(body).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("secret.key DPAPI blob cannot be opened: {err}"),
+            )
+        })?;
+        let key = Key::<Aes256Gcm>::try_from(key.as_slice()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the secret.key DPAPI blob must hold 32 bytes",
+            )
+        })?;
+        Ok((key, false))
+    } else {
+        let key = Key::<Aes256Gcm>::try_from(bytes.as_slice()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "secret.key must be 32 bytes")
+        })?;
+        Ok((key, true))
+    }
+}
+
 fn create_key_file(dir: &Path, path: &Path) -> io::Result<()> {
     let key = Key::<Aes256Gcm>::try_generate()
         .map_err(|_| io::Error::other("Cannot generate a random encryption key"))?;
+    write_key_file(dir, path, key.as_slice())
+}
+
+/// The bytes `secret.key` holds: the raw key on Unix, a tagged DPAPI blob on
+/// Windows, sealed for the current user.
+#[cfg(not(windows))]
+fn key_file_payload(key: &[u8]) -> io::Result<Vec<u8>> {
+    Ok(key.to_vec())
+}
+
+#[cfg(windows)]
+fn key_file_payload(key: &[u8]) -> io::Result<Vec<u8>> {
+    crate::dpapi::wrap(key)
+}
+
+/// Publish `key` at `path` through a private staging file. A concurrent
+/// opener's key wins: the hard link fails with AlreadyExists and the staging
+/// file is dropped, so two racing generators cannot split the state.
+fn write_key_file(dir: &Path, path: &Path, key: &[u8]) -> io::Result<()> {
+    let payload = key_file_payload(key)?;
     let staging = dir.join(format!(".secret.key.{}", Uuid::new_v4()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -613,7 +699,7 @@ fn create_key_file(dir: &Path, path: &Path) -> io::Result<()> {
     let result = (|| {
         #[cfg(unix)]
         file.set_permissions(Permissions::from_mode(KEY_MODE))?;
-        file.write_all(&key)?;
+        file.write_all(&payload)?;
         file.sync_all()?;
         // Publish a complete key without overwriting a concurrent opener's key.
         #[cfg(not(target_os = "android"))]
@@ -630,6 +716,53 @@ fn create_key_file(dir: &Path, path: &Path) -> io::Result<()> {
         result => result,
     };
     result.and(cleanup)
+}
+
+/// Replace a pre-W5 plaintext `secret.key` with the tagged DPAPI blob of the
+/// same key. The key bytes are the ones the read already parsed, so there is
+/// no second unbounded read of the file. Before renaming, the target is
+/// re-checked to still hold exactly those bytes: a key changed under us
+/// belongs to whoever changed it and is left alone. A failure is surfaced on
+/// stderr and the plaintext key keeps working; the next open retries.
+#[cfg(windows)]
+fn upgrade_plain_key_file(dir: &Path, path: &Path, key: &[u8]) {
+    let payload = match crate::dpapi::wrap(key) {
+        Ok(payload) => payload,
+        Err(err) => {
+            eprintln!("Cannot DPAPI-protect secret.key: {err}");
+            return;
+        }
+    };
+    let staging = dir.join(format!(".secret.key.{}", Uuid::new_v4()));
+    let outcome = (|| -> io::Result<bool> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = crate::owner_only::create_private(&staging, &mut options)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        drop(file);
+        let mut current = Vec::new();
+        File::open(path)?
+            .take((KEY_LEN + 1) as u64)
+            .read_to_end(&mut current)?;
+        if current != key {
+            return Ok(false);
+        }
+        // Rename replaces the plaintext key atomically; a concurrent opener
+        // reads whichever blob is in place.
+        fs::rename(&staging, path)?;
+        Ok(true)
+    })();
+    match outcome {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = fs::remove_file(staging);
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&staging);
+            eprintln!("Cannot DPAPI-protect secret.key; keeping the plaintext key: {err}");
+        }
+    }
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

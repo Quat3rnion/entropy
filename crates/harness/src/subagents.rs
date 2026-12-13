@@ -79,6 +79,13 @@ impl Cancellation {
         )
     }
 
+    /// A detached token over caller-held signals, for a test that must flip
+    /// the stop flag while a run is in flight.
+    #[cfg(windows)]
+    pub(crate) fn detached_with(signals: Arc<crate::sessions::SessionSignals>) -> Self {
+        Self(signals, None, None)
+    }
+
     pub(crate) fn with_deadline(mut self, deadline: Option<Deadline>) -> Self {
         self.2 = deadline;
         self
@@ -113,6 +120,15 @@ impl Cancellation {
         } else {
             None
         }
+    }
+
+    /// A detached token already stopped, for a worker test that must observe
+    /// the cancel path without a session registry.
+    #[cfg(windows)]
+    pub(crate) fn stopped_for_test() -> Self {
+        let token = Self::detached();
+        token.0.stopped.store(true, Ordering::SeqCst);
+        token
     }
 
     pub(crate) fn block_on<T>(

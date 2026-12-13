@@ -783,7 +783,24 @@ enum TurnEnd {
 /// Bounded wait for the agent process to exit after its stdin closed.
 const TEARDOWN_WAIT: Duration = Duration::from_secs(2);
 
+/// The worker child is a std process on Unix and a confined-process shim on
+/// Windows; both expose `try_wait`, so the loop is identical.
+#[cfg(not(windows))]
 fn wait_for_exit(child: &mut std::process::Child, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_exit(child: &mut crate::windows_isolation::ConfinedChild, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     loop {
         match child.try_wait() {

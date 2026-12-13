@@ -98,7 +98,12 @@ impl std::error::Error for ClaimError {}
 pub fn scratch_root() -> PathBuf {
     std::env::var_os("TMPDIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/arboretum/entropy-tests"))
+        .unwrap_or_else(|| {
+            #[cfg(windows)]
+            return std::env::temp_dir().join("entropy-tests");
+            #[cfg(not(windows))]
+            PathBuf::from("/arboretum/entropy-tests")
+        })
 }
 
 /// Read a file and compute its content revision.
