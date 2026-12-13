@@ -36,7 +36,7 @@
   import ErrorDetails from './components/ErrorDetails.svelte';
   import {errorDetail} from './lib/api.js';
   import {ui, startPolling, selectCard, focusProjects, projectLabel, loadAuth} from './lib/store.svelte.js';
-  import {viewLabel} from './lib/nav.js';
+  import {viewLabel, pageTitle} from './lib/nav.js';
   import {gateOf} from './lib/auth.js';
   import {panelUpdate, startUpdateCheck, showUpdates} from './lib/updates.svelte.js';
   import {desktop, titlebar} from './lib/desktop.svelte.js';
@@ -49,6 +49,8 @@
   // polls. A 401 later (expired or revoked session) brings the screen back; the view and project stay, so sign-in returns there.
   const gate = $derived(gateOf(ui.auth));
   onMount(() => { loadAuth(); });
+  // 2.14: tell tabs apart in the tab strip and window list. Nothing is named before sign-in.
+  $effect(() => { document.title = pageTitle({gate, auth: ui.auth, view: ui.view, project: ui.project ? projectLabel(ui.project) : ''}); });
   $effect(() => { if (gate === 'app') return untrack(() => startPolling()); });
   $effect(() => { if (gate === 'app') startUpdateCheck(); });
   const update = $derived(panelUpdate());

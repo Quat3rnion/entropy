@@ -30,6 +30,7 @@ names.push('reveal-editors');
 names.push('list-detail');
 names.push('card-decisions');
 names.push('shell-destinations');
+names.push('tabs-context');
 names.push('session-naming');
 names.push('agent-change');
 names.push('agent-policy');

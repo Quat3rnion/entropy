@@ -14,6 +14,9 @@ import {leaveDrafts} from './unsaved.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
+// 2.14: this tab's sync state for the shared preferences and custom themes (see prefs.sync and prefs.syncRecords).
+const prefTab = prefs.createTab(storage), themeTab = prefs.createRecordTab(themes.loadCustom(storage));
+const THEME_STAMPS = 'entropy.themes.custom.stamps.v1';
 // The "Get started" card in the rail can be dismissed in this browser. It comes back when a required step becomes undone again.
 const READY_KEY = 'entropy.readiness.dismissed';
 const readDismissed = () => { try { return storage?.getItem(READY_KEY) ?? ''; } catch { return ''; } };
@@ -63,7 +66,7 @@ if (typeof document !== 'undefined') {
       root.dataset.density = ui.density;
       try { storage?.setItem(themes.CACHE_KEY, JSON.stringify(themes.cacheOf(themePrefs(), ui.customThemes))); } catch { /* storage may be unavailable */ }
     });
-    $effect(() => { themes.saveCustom(storage, $state.snapshot(ui.customThemes)); });
+    $effect(() => { $state.snapshot(ui.customThemes); syncCustomThemes(); });
     systemQuery?.addEventListener?.('change', e => { ui.systemDark = e.matches; });
     let seeded = false;
     $effect(() => {
@@ -78,15 +81,40 @@ if (typeof document !== 'undefined') {
       if (v && prefs.VIEWS.includes(v) && v !== ui.view) ui.view = v;
       rememberUrl(); // an older entry may carry another project in its address; the open project wins
     });
-    $effect(() => {
-      prefs.save(storage, $state.snapshot({
-        iconsOnly: ui.iconsOnly, favouriteViews: ui.favouriteViews, recentViews: ui.recentViews, foldedGroups: ui.foldedGroups,
-        reopenChat: ui.reopenChat,
-        project: ui.project, view: ui.view, boardMode: ui.boardMode, theme: ui.theme, themeFollow: ui.themeFollow, themeDark: ui.themeDark, themeLight: ui.themeLight, density: ui.density,
-        grouped: ui.grouped, zen: ui.zen, chatDensity: ui.chatDensity, sessionsGrouped: ui.sessionsGrouped, celebrate: ui.celebrate, fireworkSounds: ui.fireworkSounds, fireworkVolume: ui.fireworkVolume, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, archivedProjects: ui.archivedProjects, filters: ui.filters
-      }));
+    $effect(() => { $state.snapshot(prefsOf()); syncPrefs(); });
+    // Another tab saved: take its changes to the keys this tab did not change. Its place (project, view, filters, board mode) stays its own.
+    window.addEventListener('storage', e => {
+      if (e.storageArea !== storage) return;
+      if (e.key === prefs.KEY || e.key === null) syncPrefs();
+      if (e.key === themes.CUSTOM_KEY || e.key === THEME_STAMPS || e.key === null) syncCustomThemes();
     });
   });
+}
+
+function prefsOf() {
+  const out = {};
+  for (const k of Object.keys(prefs.DEFAULTS)) out[k] = ui[k];
+  return out;
+}
+// Merge this tab's preferences with the stored copy, write the result, and take over what another tab changed. The sync runs
+// at once, in the same task as the change, so a reload or a closed tab right after a change keeps it. Reads, merges and writes
+// of two tabs can still overlap (separate processes); the stamped merge makes them converge at the next storage event without
+// losing either change or showing an older value (prefs.sync). A failed write keeps this tab's stamps, so the change is written
+// by the next sync and is never reverted.
+function syncPrefs() {
+  const {patch} = prefs.sync(storage, prefTab, $state.snapshot(prefsOf()));
+  Object.assign(ui, patch);
+}
+const themeKey = t => JSON.stringify([t.id, t.name, t.mode, t.contrast, t.source, t.tokens]);
+function syncCustomThemes() {
+  const local = $state.snapshot(ui.customThemes);
+  const r = prefs.syncRecords(storage, themeTab, local, {
+    stampsKey: THEME_STAMPS, key: themeKey,
+    // Storage that cannot be read merges nothing: an empty list would delete the other tabs' themes.
+    read: () => { storage?.getItem(themes.CUSTOM_KEY); return themes.loadCustom(storage); },
+    write: list => themes.saveCustom(storage, list)
+  });
+  if (r.value.map(themeKey).join('\n') !== local.map(themeKey).join('\n')) ui.customThemes = r.value;
 }
 
 // ---------- themes (M7.35) ----------
@@ -147,14 +175,14 @@ function noteDone(project, cards) {
 // controller answers 404; the inbox then says it cannot tell, and shows no count.
 let interactionsToken = 0;
 export async function refreshInteractions() {
-  const project = ui.project, my = ++interactionsToken;
+  const project = ui.project, my = ++interactionsToken, live = liveProject();
   if (!project) { ui.interactions = null; ui.interactionsError = ''; ui.interactionsAbsent = false; return; }
   try {
     const rows = await api(`/interactions?project=${enc(project)}&state=pending`);
-    if (my !== interactionsToken || project !== ui.project) return;
+    if (my !== interactionsToken || !live()) return;
     ui.interactions = Array.isArray(rows) ? rows : []; ui.interactionsError = ''; ui.interactionsAbsent = false;
   } catch (e) {
-    if (my !== interactionsToken || project !== ui.project) return;
+    if (my !== interactionsToken || !live()) return;
     ui.interactionsAbsent = e.status === 404; ui.interactionsError = ui.interactionsAbsent ? '' : e.message; if (ui.interactionsAbsent) ui.interactions = null;
   }
 }
@@ -174,25 +202,25 @@ export function openInteraction(r) {
 // Stalled running cards (M7.25): the controller decides what is stalled (no heartbeat for 10 minutes by default). An older controller
 // answers 404; then the list stays null and the page says it cannot tell.
 export async function refreshStalled() {
-  const project = ui.project;
+  const project = ui.project, live = liveProject();
   if (!project) { ui.stalled = null; return; }
   try {
     const rows = await api(`/projects/${enc(project)}/stalled`);
-    if (project === ui.project) { ui.stalled = Array.isArray(rows) ? rows : []; ui.stalledError = ''; ui.stalledAbsent = false; }
+    if (live()) { ui.stalled = Array.isArray(rows) ? rows : []; ui.stalledError = ''; ui.stalledAbsent = false; }
   } catch (e) {
-    if (project !== ui.project) return;
+    if (!live()) return;
     ui.stalled = null; ui.stalledAbsent = /\(404\)$/.test(e.message); ui.stalledError = ui.stalledAbsent ? '' : e.message;
   }
 }
 
 // Context occupancy of the project's cards (M7.27): one read per board refresh, never one per card. Cards never measured are absent.
 export async function refreshCardContext() {
-  const project = ui.project;
+  const project = ui.project, live = liveProject();
   if (!project) { ui.cardCtx = null; ui.cardCtxError = ''; return; }
   try {
     const r = await api(`/projects/${enc(project)}/context`);
-    if (project === ui.project) { ui.cardCtx = cardContexts(r); ui.cardCtxError = ''; }
-  } catch (e) { if (project === ui.project) ui.cardCtxError = e.message; }
+    if (live()) { ui.cardCtx = cardContexts(r); ui.cardCtxError = ''; }
+  } catch (e) { if (live()) ui.cardCtxError = e.message; }
 }
 export const cardContextOf = id => ui.cardCtx?.[id] ?? null;
 export const cardSpendingOf = id => ui.cardSpending?.[id] ?? null;
@@ -200,39 +228,39 @@ export const cardSpendingOf = id => ui.cardSpending?.[id] ?? null;
 async function refreshCardSpending(project, token) {
   try {
     const rows = await api(`/projects/${enc(project)}/spending/cards`);
-    if (project === ui.project && token === boardToken) ui.cardSpending = rows;
+    if (token === boardToken && project === ui.project) ui.cardSpending = rows;
   } catch (e) {
-    if (project === ui.project && token === boardToken) ui.cardSpending = null;
+    if (token === boardToken && project === ui.project) ui.cardSpending = null;
   }
 }
 
 export async function refreshCardList() {
-  const project = ui.project;
+  const project = ui.project, live = liveProject();
   if (!project) { ui.cardList = null; ui.cardsError = ''; return; }
   try {
     const list = await api(`/projects/${enc(project)}/cards`);
-    if (project === ui.project) { ui.cardList = list; ui.cardsError = ''; }
-  } catch (e) { if (project === ui.project) ui.cardsError = e.message; }
+    if (live()) { ui.cardList = list; ui.cardsError = ''; }
+  } catch (e) { if (live()) ui.cardsError = e.message; }
 }
 
 // GitLab links of the whole project, read once per board refresh (one request, not one per card). The board badges and the inspector read them.
 export async function refreshForgeLinks() {
-  const project = ui.project;
+  const project = ui.project, live = liveProject();
   if (!project) { ui.forgeLinks = null; ui.forgeLinksError = ''; return; }
   try {
     const list = await api(`/projects/${enc(project)}/forge/links`);
-    if (project === ui.project) { ui.forgeLinks = Array.isArray(list) ? list : []; ui.forgeLinksError = ''; }
-  } catch (e) { if (project === ui.project) ui.forgeLinksError = e.message; }
+    if (live()) { ui.forgeLinks = Array.isArray(list) ? list : []; ui.forgeLinksError = ''; }
+  } catch (e) { if (live()) ui.forgeLinksError = e.message; }
 }
 export const forgeLinksOf = id => (ui.forgeLinks ?? []).filter(l => l.card_id === id);
 
 export async function refreshSections() {
-  const project = ui.project;
+  const project = ui.project, live = liveProject();
   if (!project) { ui.sections = null; ui.sectionsError = ''; return; }
   try {
     const list = await api(`/projects/${enc(project)}/sections`);
-    if (project === ui.project) { ui.sections = list; ui.sectionsError = ''; }
-  } catch (e) { if (project === ui.project) ui.sectionsError = e.message; }
+    if (live()) { ui.sections = list; ui.sectionsError = ''; }
+  } catch (e) { if (live()) ui.sectionsError = e.message; }
 }
 
 export async function refreshAgents() {
@@ -318,15 +346,31 @@ export function openProject(id, name = '') {
   if (changed && !leaveDrafts()) return false;
   ui.project = id; ui.recents = prefs.remember(ui.recents, id, name);
   if (changed) {
-    doneWatch.reset(); ui.celebration = null;
-    boardToken++; ui.board = null; ui.settings = null; resetMeta(); ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = ''; ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = null; ui.cardCtxError = ''; ui.interactions = null; ui.interactionsError = ''; ui.interactionsAbsent = false;
-    selectCard(''); resetSessions();
-    ui.cardSpending = null;
+    clearProjectContext();
     refreshSessions();
-    ui.notice = ui.failure = '';
   }
   rememberUrl(); ui.rail = false;
   refreshBoard();
+}
+
+// 2.14: a project context is one stay in a project. Closing or changing the project starts a new context; a read or a
+// scoped action that started in an older one cannot write its data, errors or banners into the new one, even when the
+// same project opens again. Called after the draft guard: nothing here asks again.
+let projectGeneration = 0;
+function liveProject() {
+  const project = ui.project, generation = projectGeneration;
+  return () => project === ui.project && generation === projectGeneration;
+}
+function clearProjectContext() {
+  projectGeneration++;
+  doneWatch.reset(); ui.celebration = null;
+  boardToken++; interactionsToken++;
+  ui.board = null; ui.settings = null; resetMeta(); ui.boardErrors = []; ui.loadedAt = 0;
+  ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = '';
+  ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = null; ui.cardCtxError = ''; ui.cardSpending = null;
+  ui.interactions = null; ui.interactionsError = ''; ui.interactionsAbsent = false; ui.lastTick = null;
+  selectCard(''); resetSessions();
+  ui.notice = ui.failure = '';
 }
 
 // The place keyboard focus goes for "projects": the search box when the list exists, otherwise (loading, or no project yet) the rail's
@@ -344,9 +388,9 @@ export function focusProjects() {
 
 export function closeProject() {
   if (!leaveDrafts()) return false;
-  doneWatch.reset(); ui.celebration = null;
-  resetSessions();
-  ui.project = ''; ui.board = null; ui.settings = null; resetMeta(); ui.cardList = null; ui.cardsError = ''; selectCard(''); rememberUrl();
+  ui.project = '';
+  clearProjectContext(); rememberUrl();
+  return true;
 }
 
 export const isBusy = key => Object.hasOwn(ui.pending, key);
@@ -354,7 +398,7 @@ let accountGeneration = 0;
 export async function submit(fn, okMessage = '', target = '', {concurrent = false, key = '', label = ''} = {}) {
   const exclusive = !key && !concurrent;
   if (key ? isBusy(key) : exclusive && ui.busy) return false;
-  const project = ui.project, generation = accountGeneration;
+  const project = ui.project, generation = accountGeneration, here = liveProject();
   if (key) ui.pending[key] = {label: label || 'Working', started: Date.now(), project};
   if (exclusive) ui.busy = true;
   if (!key) { ui.failure = ''; ui.notice = ''; }
@@ -362,13 +406,13 @@ export async function submit(fn, okMessage = '', target = '', {concurrent = fals
     const r = await fn();
     if (generation !== accountGeneration) return true;
     const message = typeof okMessage === 'function' ? okMessage(r) : okMessage;
-    if (!key || project === ui.project) ui.notice = message;
+    if (here()) ui.notice = message;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(true, message, target));
     return true;
   } catch (e) {
     if (generation !== accountGeneration) return false;
     keepDetail(e); // a reworded error (for example a board move refusal) keeps its "Request details"
-    if (!key || project === ui.project) ui.failure = e.message;
+    if (here()) ui.failure = e.message;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, e.message, target));
     return false;
   } finally {
@@ -377,11 +421,18 @@ export async function submit(fn, okMessage = '', target = '', {concurrent = fals
   }
 }
 
-export const createProject = name => submit(async () => {
-  const p = await post('/projects', {name: name.trim()});
-  openProject(p.id, p.name);
-  await refreshProjects();
-}, 'Project created.');
+export async function createProject(name) {
+  const here = liveProject(), account = accountGeneration;
+  let created;
+  const ok = await submit(async () => {
+    created = await post('/projects', {name: name.trim()});
+    await refreshProjects();
+  }, 'Project created.');
+  if (ok && here() && account === accountGeneration && openProject(created.id, created.name) !== false) {
+    ui.notice = 'Project created.';
+  }
+  return ok;
+}
 
 // Clone runs Git on the controller host and can be slow, so allow a longer timeout.
 export async function cloneProject(name, gitUrl) {
@@ -555,9 +606,9 @@ export const createTriage = fields => submit(async () => {
 }, 'Card created in triage.');
 
 export const dispatchTick = () => submit(async () => {
-  const project = ui.project;
+  const project = ui.project, live = liveProject();
   const r = await post('/tick', {project_id: project});
-  ui.lastTick = {project, at: new Date().toISOString(), reserved: Array.isArray(r?.reserved) ? r.reserved : [], waiting: r?.waiting ?? {}};
+  if (live()) ui.lastTick = {project, at: new Date().toISOString(), reserved: Array.isArray(r?.reserved) ? r.reserved : [], waiting: r?.waiting ?? {}};
   await Promise.all([refreshBoard(), refreshDetail()]);
   return r;
 }, r => `Dispatch tick complete. Started: ${r?.reserved?.length ?? 0}.`, ui.project ? projectLabel(ui.project) : '');
