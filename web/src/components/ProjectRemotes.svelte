@@ -7,7 +7,8 @@
     if (!Array.isArray(remotes)) throw new Error('Missing remotes');
     return remotes;
   }
-  const result = $derived(read(projectId));
+  let attempt = $state(0);
+  const result = $derived.by(() => { void attempt; return read(projectId); });
   const sameUrls = (a, b) => a.length === b.length && a.every((url, i) => url === b[i]);
 </script>
 
@@ -37,5 +38,6 @@
 {:catch error}
   <p class="hint" role="status">{[404, 405, 501].includes(error.status)
     ? 'Git remotes are unavailable for this checkout on this controller.'
-    : 'Could not read Git remotes.'}{error.status ? ` (HTTP ${error.status})` : ''}</p>
+    : 'Could not read Git remotes.'}{error.status ? ` (HTTP ${error.status})` : ''} Check the project checkout on the controller host.</p>
+  <button class="btn small" type="button" onclick={() => attempt++}>Retry Git remotes</button>
 {/await}

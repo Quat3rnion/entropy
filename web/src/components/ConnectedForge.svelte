@@ -13,14 +13,18 @@
   import {api, enc, post} from '../lib/api.js';
   import {connectedName, safeUrl, sameRepository} from '../lib/forge.js';
   import {cardOptions, redactText} from '../lib/format.js';
-  import {ui, need, refreshBoard, refreshForgeLinks} from '../lib/store.svelte.js';
+  import {ui, need, refreshBoard, refreshForgeLinks, selectCard} from '../lib/store.svelte.js';
 
   let {project, source, card = null} = $props();
   const uid = $props.id();
   const provider = $derived(connectedName(source.forge));
   const base = $derived(`/projects/${enc(project)}/forge/connected`);
-  let verify = $state(0), unchecked = $state(false);
-  const account = $derived.by(() => { void [verify, source.repository_key]; return unchecked ? null : api(`${base}/whoami`); });
+  let accountCheck = $state.raw(null), unchecked = $state(false);
+  const account = $derived(accountCheck?.key === source.repository_key ? accountCheck.result : null);
+  function checkAccount() {
+    unchecked = false;
+    accountCheck = {key: source.repository_key, result: api(`${base}/whoami`)};
+  }
   const principal = $derived(ui.auth?.principal);
   const admin = $derived(ui.auth?.required && ['admin', 'owner'].includes(principal?.role));
   const credential = $derived(`${base}/credential`);
@@ -39,12 +43,15 @@
   const chosen = $derived(scopedRows.find(r => String(r.iid) === pick));
   const cards = $derived((ui.cardList ?? []).filter(c => c.project_id === project));
   const cardId = $derived(card?.project_id === project ? card.id : cards.find(c => c.id === target)?.id);
-  const linked = $derived(cardId && chosen && ui.forgeLinks?.some(l => l.card_id === cardId && l.gitlab_project === source.repository_key && l.kind === kind && l.iid === chosen.iid));
+  const matches = $derived(chosen ? (ui.forgeLinks ?? []).filter(l => l.project_id === project && l.gitlab_project === source.repository_key && l.kind === kind && l.iid === chosen.iid) : []);
+  const linked = $derived(matches.some(l => l.card_id === cardId));
+  const linksKnown = $derived(Array.isArray(ui.forgeLinks) && !ui.forgeLinksError);
+  let confirming = $state(false);
   const linkNeed = $derived(need('POST', '/cards/id/forge/link'));
   const importNeed = $derived(need('POST', '/cards/new/forge/import'));
   const blocked = $derived(ui.busy || !!attempt || loading || !chosen || ui.project !== project);
 
-  function clearReceipt() { receipt = ''; refusal = ''; checked = ''; }
+  function clearReceipt() { receipt = ''; refusal = ''; checked = ''; confirming = false; }
   async function load(page = 1) {
     const gen = ++generation, requestedKey = source.repository_key;
     loading = true; error = '';
@@ -58,14 +65,14 @@
       }
       if (!Array.isArray(r?.items)) throw new Error('The controller did not return an item list.');
       rows = [...new Map([...rows, ...r.items].map(item => [item.iid, item])).values()];
-      listedKey = r.repository_key; next = r.next;
+      changedKey = null; listedKey = r.repository_key; next = r.next;
     } catch (e) { if (gen === generation) error = e.message; }
     finally { if (gen === generation) loading = false; }
   }
   $effect(() => { void [base, kind, source.repository_key]; untrack(() => load()); return () => { generation++; }; });
 
   async function write(importing) {
-    if (blocked || (importing ? importNeed : linkNeed || !cardId || linked)) return;
+    if (blocked || (importing ? importNeed || !linksKnown || (matches.length && !confirming) : linkNeed || !cardId || linked)) return;
     const gen = generation, body = {forge: source.forge, repository_key: listedKey, kind, iid: chosen.iid};
     const p = project, operation = {state: 'sending', importing, body, target: cardId};
     const description = `${label.toLowerCase()} #${chosen.iid}`;
@@ -116,6 +123,7 @@
       <dt>Repository</dt><dd>{source.repository}</dd>
       <dt>Account</dt><dd>
         {#if unchecked}<span role="status">Account not checked since the token changed.</span>
+        {:else if !account}<span role="status">Account not checked.</span>
         {:else}
         {#await account}<span role="status">Checking account...</span>
         {:then who}
@@ -125,7 +133,7 @@
         {:catch e}<span class="bad-t" role="alert">Account not verified: {e.message}</span>
         {/await}
         {/if}
-        <button class="link" onclick={() => { unchecked = false; verify++; }}>Check account</button>
+        <button class="link" onclick={checkAccount}>Check account</button>
       </dd>
     </dl>
     {#if !stale && admin && !credentialNeed}
@@ -144,11 +152,14 @@
     </div>
     <Combo {label} {options} bind:value={pick} onchange={clearReceipt} disabled={saving || stale} loading={loading && !rows.length}
       empty={stale ? 'No items available until you reload.' : `No ${label.toLowerCase()}s returned for this repository.`} placeholder="Search by title, number or label" error={error} />
-    {#if stale}<div class="note bad" role="alert">The repository changed or the controller did not identify it. Reload to read the current project forge.
-      <button class="btn small" onclick={() => window.location.reload()}>Reload project forge</button></div>
+    {#if stale}<div class="note bad" role="alert">The repository changed or the controller did not identify it. Retry the list. If the project now uses another repository, reopen Forge.
+      <button class="btn small" disabled={loading} onclick={() => load()}>Retry repository list</button></div>
     {:else if error}<div><button class="btn small" onclick={() => load(next ?? 1)}>Retry loading {label.toLowerCase()}s</button></div>
     {:else if next}<div><button class="btn small" disabled={loading || saving} onclick={() => load(next)}>{loading ? 'Loading...' : 'Load more'}</button></div>{/if}
     {#if chosen}
+      {#each matches as l (l.id)}
+        <button class="btn small linked-card" onclick={() => { ui.view = 'board'; if (ui.view === 'board') selectCard(l.card_id, 'links'); }}>Open linked card: {cards.find(c => c.id === l.card_id)?.title || l.card_id}</button>
+      {/each}
       <p class="hint">{redactText(chosen.title || 'Untitled')} · {chosen.state || 'State unknown'}{chosen.author ? ` · ${redactText(chosen.author)}` : ''}
         {#if safeUrl(chosen.web_url)} · <a href={safeUrl(chosen.web_url)} target="_blank" rel="noopener noreferrer">Open on {provider}</a>{/if}</p>
     {/if}
@@ -156,8 +167,15 @@
       loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError} empty="This project has no cards." placeholder="Search cards by title" />{/if}
     <div class="cluster">
       <button class="btn primary" disabled={blocked || !!linkNeed || !cardId || linked} onclick={() => write(false)}>{card ? 'Link to this card' : 'Link to card'}</button>
-      <button class="btn" disabled={blocked || !!importNeed} onclick={() => write(true)}>Create a new card</button>
+      <button class="btn" disabled={blocked || !!importNeed || !linksKnown || confirming} onclick={() => matches.length ? confirming = true : write(true)}>{matches.length ? 'Create another card' : 'Create a new card'}</button>
     </div>
+    {#if confirming && matches.length}
+      <div class="note warn">This {label.toLowerCase()} already has a linked card. Create a separate card for the same item?
+        <div class="cluster"><button class="btn small" disabled={blocked || !!importNeed || !linksKnown} onclick={() => write(true)}>Confirm second import</button>
+          <button class="btn small" onclick={() => confirming = false}>Cancel import</button></div></div>
+    {/if}
+    {#if chosen && !linksKnown}<p class="hint" role="status">{ui.forgeLinksError ? 'Cannot check for existing links.' : 'Reading existing links…'}
+      {#if ui.forgeLinksError}<button class="link" onclick={refreshForgeLinks}>Retry links</button>{/if}</p>{/if}
     <RoleNeed need={linkNeed || importNeed} what="Change forge links" />
     {#if saving}<p class="hint" role="status">Saving...</p>
     {:else if attempt?.state === 'unknown'}
@@ -176,4 +194,5 @@
 <style>
   .seg { align-self: flex-start; }
   dd, .hint { overflow-wrap: anywhere; }
+  .btn.linked-card { max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: start; }
 </style>

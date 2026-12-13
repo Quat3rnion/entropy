@@ -81,7 +81,8 @@
       <button class="btn small" disabled={testing || changing || saving || !settings} onclick={test} data-test-connection>{testing ? 'Testing...' : 'Test connection'}</button></span></header>
   <div class="body">
     {#if error}<div class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-settings-error>{missing ? 'This controller has no GitLab endpoint (HTTP 404). ' : 'The GitLab settings could not be read. '}{error}
-      {#if !missing}<div class="cluster" style="margin-top:var(--s-2)"><button class="btn small" onclick={() => onsaved?.()} data-settings-retry>Retry</button></div>{/if}</div>
+      {#if missing}<p>Use a controller that supports GitLab settings, then retry here.</p>{/if}
+      <div class="cluster" style="margin-top:var(--s-2)"><button class="btn small" onclick={() => onsaved?.()} data-settings-retry>Retry settings</button></div></div>
     {:else if !settings}<p class="hint">Reading the GitLab settings...</p>
     {:else}
       {#if who?.error}<div class="note bad" role="alert" data-whoami-error><b>Test failed.</b> {who.error}
@@ -92,7 +93,7 @@
         <p class="hint">The controller uses the first of these that it finds: a saved project token, a token in the controller's environment (<code>{v.tokenVar || 'GITLAB_TOKEN'}</code>), then the <code>glab</code> sign-in of the account that runs the controller. To use host sign-in, run <code>glab auth login</code> as that account on the controller host and choose the GitLab host for this project. Then select <b>Test connection</b> here.</p>
       </section>
       {#if admin && !credentialNeed}
-        <ForgeCredential {project} onchange={() => { changing = true; invalidate(); f = blankForm(settings); }} onsettled={() => changing = false} />
+        <ForgeCredential {project} onchange={() => { changing = true; invalidate(); }} onsettled={() => changing = false} />
       {:else if authOff}
         <section class="stack tight" aria-labelledby="{uid}-pat"><h3 id="{uid}-pat">Personal access token</h3><ForgeAuthOff /></section>
       {:else}
@@ -123,8 +124,10 @@
             <Combo label="GitLab project" bind:value={f.gitlab} onchange={() => { f.branch = ''; branches = []; branchFor = ''; }} options={projects} loading={projLoading && !projects.length} error={projErr} onquery={searchProjects} fallback={fallbackProject} clearable
               empty="No projects available to this account." placeholder="Search GitLab projects" hint="Type a word to search the projects this account can access." />
             {#if projNext}<div><button type="button" class="btn small" disabled={projLoading} onclick={() => loadProjects(projQ, true)}>Load more projects</button></div>{/if}
+            {#if projErr}<button type="button" class="btn small" disabled={projLoading} onclick={() => loadProjects(projQ)}>Retry projects</button>{/if}
             <Combo label="Default branch" bind:value={f.branch} options={branches} loading={branchLoading} error={branchErr} fallback={fallbackBranch} clearable
               empty={f.gitlab ? 'This project has no branches.' : 'Choose the GitLab project first.'} placeholder="Search branches" />
+            {#if branchErr}<button type="button" class="btn small" disabled={branchLoading} onclick={() => loadBranches(f.gitlab)}>Retry branches</button>{/if}
           {:else}
             <p class="hint" data-lists-wait>Select <b>Test connection</b> to load GitLab projects. Then choose a project to load its branches.</p>
           {/if}

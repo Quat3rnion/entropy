@@ -76,6 +76,38 @@ const CONFIGURED = {gitlab_project: '42', token_var: 'GITLAB_TOKEN', account: 'a
 const issues = n => Array.from({length: n}, (_, i) => ISSUE(n - i, {labels: i % 3 === 0 ? ['bug'] : i % 3 === 1 ? ['high', 'needs review'] : [], state: i % 4 === 3 ? 'closed' : 'opened', updated_at: new Date(Date.now() - i * 3600e3).toISOString()}));
 
 module.exports = suite('forge', [
+  {name: '5.11 retry GitLab settings without testing and open a linked issue without importing', needs: ['cards'], allowResourceErrors: true, fn: async t => {
+    const card = C(t);
+    const st = fakeForge(t, {settings: CONFIGURED, token: {username: 'ana'}, issues: [ISSUE(7)], links: [{
+      id: 'link-7', card_id: card.id, project_id: P(t), kind: 'issue', gitlab_project: '42', iid: 7,
+      web_url: ISSUE(7).web_url, title: 'Issue 7', state: 'opened', created_at: at, updated_at: at,
+    }]});
+    let reads = 0;
+    await fake(t.page).route(['GET /api/projects/{project}/forge'], r => ++reads === 1 ? json(r, {error: 'Unavailable'}, 503) : json(r, st.settings));
+    await panelAuth(t, 'admin');
+    await fake(t.page).route(credOps, r => json(r, {origin: 'https://gitlab.example', stored: r.request().method() === 'PUT'}));
+    await gl(t);
+    await t.page.getByRole('button', {name: 'Retry settings'}).press('Enter');
+    await t.page.getByRole('button', {name: 'Edit settings'}).press('Enter');
+    const draft = t.page.locator('[data-token-input]');
+    await draft.fill('MY_TOKEN_VARIABLE');
+    const credentials = t.page.getByRole('region', {name: 'Personal access token'});
+    await credentials.getByRole('button', {name: 'Add token'}).press('Enter');
+    await credentials.getByLabel('New access token').fill('fixture-only');
+    await credentials.getByRole('button', {name: 'Save token'}).press('Enter');
+    await credentials.getByText('Token stored.', {exact: true}).waitFor();
+    assert.equal(await draft.inputValue(), 'MY_TOKEN_VARIABLE');
+    await t.page.locator('[data-refresh-items]').press('Enter');
+    const row = t.page.locator('[data-item="7"]');
+    await row.getByRole('button', {name: /Create another card/}).press('Enter');
+    await row.getByRole('button', {name: 'Confirm second import'}).waitFor();
+    await row.getByRole('button', {name: 'Cancel import'}).press('Enter');
+    assert.equal(await draft.inputValue(), 'MY_TOKEN_VARIABLE');
+    assert(!st.gets.some(path => path.includes('whoami')));
+    await row.getByRole('button', {name: `Open linked card: ${card.title}`}).press('Enter');
+    await t.page.getByRole('tab', {name: /^Links/}).waitFor();
+    assert.deepEqual(st.calls, []);
+  }},
   // ================= navigation and the empty state =================
   {name: 'gitlab: Forge is a main view after Git; older controllers show GitLab setup', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeForge(t); await fake(t.page).json('GET /api/projects/{project}/forge/source', {error: 'not found'}, 404);
@@ -221,7 +253,7 @@ module.exports = suite('forge', [
   {name: 'gitlab link: Link to card chooses a card from the loaded list and posts {kind, gitlab_project, iid} to that card; the row then says where it is linked; a refusal shows the controller error', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeForge(t, {settings: CONFIGURED, token: OK_TOKEN, mrs: [MR(3, {draft: true, has_conflicts: true, pipeline_status: 'failed'}), MR(4, {state: 'merged', merged: true})]}); await gl(t); await t.page.locator('#gl-merge_requests').click(); const row = t.page.locator('[data-forge-items=merge_request] [data-item="3"]'); await row.waitFor();
     assert.match(await row.innerText(), /!3[\s\S]*draft[\s\S]*conflicts[\s\S]*pipeline failed[\s\S]*feature\/3 → main/); await row.locator('[data-link-toggle]').click(); const card = C(t); await pick(t, 'Card to link !3 to', new RegExp('^' + card.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-    await row.locator('[data-link-confirm]').click(); await row.locator('[data-linked-ok]').waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'POST', path: `/cards/${card.id}/forge/link`, body: {kind: 'merge_request', gitlab_project: '42', iid: 3, gitlab_origin: 'https://git.example'}}); assert.match(await row.locator('[data-linked]').innerText(), new RegExp('Linked to\\s+' + card.title.slice(0, 20).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    await row.locator('[data-link-confirm]').click(); await row.locator('[data-linked-ok]').waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'POST', path: `/cards/${card.id}/forge/link`, body: {kind: 'merge_request', gitlab_project: '42', iid: 3, gitlab_origin: 'https://git.example'}}); await row.getByRole('button', {name: `Open linked card: ${card.title}`}).waitFor();
     await t.page.getByRole('group', {name: 'State'}).getByRole('button', {name: 'merged'}).click(); await t.page.waitForFunction(() => document.querySelectorAll('[data-forge-items=merge_request] [data-item]').length === 1); assert.ok(st.gets.at(-1).includes('state=merged'));
     st.failLink = 'not found: projects/42/merge_requests/4'; const r4 = t.page.locator('[data-item="4"]'); await r4.locator('[data-link-toggle]').click(); await pick(t, 'Card to link !4 to', /./); await r4.locator('[data-link-confirm]').click(); await r4.locator('[data-row-error]').waitFor(); assert.match(await r4.locator('[data-row-error]').innerText(), /not found: projects\/42\/merge_requests\/4/);
     await t.shot(`gl-mrs-${t.vpName}.png`); await noOverflow(t);

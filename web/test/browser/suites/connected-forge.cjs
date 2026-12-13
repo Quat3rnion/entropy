@@ -56,6 +56,29 @@ async function fixture(t, provider = 'forgejo') {
 }
 
 module.exports = suite('connected-forge', [
+  {name: '5.11 retry keeps the selected card; linked work opens without importing', needs: ['cards'], viewports: ['desktop','mobile'], allowResourceErrors: true, fn: async t => {
+    const {fake, connected, writes} = await fixture(t);
+    const card = t.data.cards[0], item = row(2, 'Fix access');
+    await fake.json(op('links'), [forgeLink(card, connected, 'issue', item)]);
+    let reads = 0, checks = 0;
+    await fake.route(op('connected/whoami'), r => { checks++; return json(r, {repository_key: connected.repository_key, username: 'rae'}); });
+    await fake.route(op('connected/issues'), r => ++reads === 1 ? json(r, {error: 'Repository unavailable'}, 503)
+      : json(r, {repository_key: connected.repository_key, items: [item], next: null}));
+    await t.open({view: 'gitlab'});
+    const panel = t.page.getByRole('region', {name: 'Forgejo'});
+    await choose(t, panel.getByRole('combobox', {name: 'Existing card'}), card.title);
+    await panel.getByRole('button', {name: 'Retry loading issues'}).press('Enter');
+    await choose(t, panel.getByRole('combobox', {name: 'Issue', exact: true}), 'Fix access');
+    await panel.getByText('Already linked to this card.').waitFor();
+    await t.shot(`forge-recovery-${t.vpName}.png`);
+    assert.equal(checks, 0, 'reading the forge must not test the account');
+    await panel.getByRole('button', {name: 'Create another card'}).press('Enter');
+    await panel.getByRole('button', {name: 'Confirm second import'}).waitFor();
+    await panel.getByRole('button', {name: 'Cancel import'}).press('Enter');
+    await panel.getByRole('button', {name: `Open linked card: ${card.title}`}).press('Enter');
+    await t.page.getByRole('tab', {name: /^Links/}).waitFor();
+    assert.deepEqual(writes, []);
+  }},
   {name: 'forge credential: signed-in admin saves a masked value and confirms removal without automatic verification', needs: ['project'], viewports: ['desktop','mobile'], fn: async t => {
     const {fake, connected} = await fixture(t);
     await signedIn(t, fake, 'admin');
@@ -92,11 +115,11 @@ module.exports = suite('connected-forge', [
     await input.press('Tab'); await t.page.keyboard.press('Enter');
     await box.getByText('Token stored.', {exact: true}).waitFor();
     assert.equal(await input.count(), 0);
-    assert.equal(who, 1); assert.equal(saves, 1);
+    assert.equal(who, 0); assert.equal(saves, 1);
     await panel.getByText('Account not checked since the token changed.').waitFor();
     await panel.getByRole('button', {name: 'Check account'}).click();
     await panel.getByText('Verified as rae.').waitFor();
-    assert.equal(who, 2);
+    assert.equal(who, 1);
     const leaked = await t.page.evaluate(v => document.body.innerText.includes(v) || location.href.includes(v) || [sessionStorage,localStorage].some(s => Object.values(s).some(x => x.includes(v))), generated);
     assert(!leaked, 'fixture value appeared outside the password input');
     await t.shot(`forge-credential-${t.vpName}.png`);
@@ -104,7 +127,7 @@ module.exports = suite('connected-forge', [
     assert.equal(removes, 0);
     await box.getByRole('button', {name: 'Confirm removal'}).click();
     await box.getByText('No token stored.', {exact: true}).waitFor();
-    assert.equal(removes, 1); assert.equal(who, 2);
+    assert.equal(removes, 1); assert.equal(who, 1);
   }},
   {name: 'forge credential: source 400 is not a GitLab fallback', needs: ['project'], allowResourceErrors: true, fn: async t => {
     const {fake} = await fixture(t);
@@ -194,6 +217,7 @@ module.exports = suite('connected-forge', [
     await t.open({view: 'gitlab'});
     const panel = t.page.getByRole('region', {name: 'Forgejo'});
     await panel.getByText(instance, {exact: true}).waitFor();
+    await panel.getByRole('button', {name: 'Check account'}).click();
     await panel.getByText('Verified as rae.').waitFor();
     await panel.getByRole('button', {name: 'Pull request', exact: true}).click();
     await panel.getByRole('button', {name: 'Load more'}).click();
@@ -232,6 +256,7 @@ module.exports = suite('connected-forge', [
     await fake.json(op('connected/issues'), {repository_key: connected.repository_key, items: [], next: null});
     await t.open({view: 'gitlab'});
     const panel = t.page.getByRole('region', {name: names.gitea});
+    await panel.getByRole('button', {name: 'Check account'}).click();
     await panel.getByRole('alert').filter({hasText: 'account unavailable'}).waitFor();
     await panel.getByText('No issues returned for this repository.').waitFor();
     assert(await panel.getByRole('button', {name: 'Create a new card'}).isDisabled());
@@ -285,6 +310,7 @@ module.exports = suite('connected-forge', [
     await pending;
     await t.rail().locator(`[data-project="${second.id}"]`).click();
     const current = t.page.getByRole('region', {name: names.gitea});
+    await current.getByRole('button', {name: 'Check account'}).click();
     await current.getByText('Verified as rae.').waitFor();
     const finished = t.page.waitForResponse(r => r.url().includes('/forge/connected/pulls?page=1'));
     release();
@@ -315,7 +341,7 @@ module.exports = suite('connected-forge', [
       const response = t.page.waitForResponse(r => r.url().includes('issues?page=2'));
       await panel.getByRole('button', {name: 'Load more'}).click();
       await response;
-      await panel.getByRole('button', {name: 'Reload project forge'}).waitFor({timeout: 2500});
+      await panel.getByRole('button', {name: 'Retry repository list'}).waitFor({timeout: 2500});
       assert(await pick.isDisabled());
       assert(await panel.getByRole('button', {name: 'Create a new card'}).isDisabled());
       assert(await panel.getByRole('button', {name: 'Link to card'}).isDisabled());
@@ -327,6 +353,7 @@ module.exports = suite('connected-forge', [
     await fake.json(op('connected/whoami'), {username: 'wrong-account', repository_key: connected.repository_key + '-other'});
     await t.open({view: 'gitlab'});
     const panel = t.page.getByRole('region', {name: names.forgejo});
+    await panel.getByRole('button', {name: 'Check account'}).click();
     await panel.getByText(/Account not verified: the repository changed/).waitFor({timeout: 2500});
     assert(!(await panel.innerText()).includes('wrong-account'));
   }},

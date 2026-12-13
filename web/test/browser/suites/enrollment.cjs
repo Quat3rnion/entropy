@@ -81,6 +81,9 @@ module.exports = suite('enrollment', [
         await t.page.locator('.cc-nav').getByRole('button', {name: 'Health', exact: true}).click(); await location.click();
         await panel.getByText(text).waitFor();
         assert.equal(await panel.getByText('No Git remotes configured.').count(), 0);
+        status = 200;
+        await panel.getByRole('button', {name: 'Retry Git remotes'}).press('Enter');
+        await panel.getByText('No Git remotes configured.').waitFor();
       }
     }},
   {name: 'Project remotes: remembered projects do not imply that no checkout is enrolled',

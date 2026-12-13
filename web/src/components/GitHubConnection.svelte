@@ -30,7 +30,7 @@
       if (!current()) return;
       if (!res.ok) {
         noteStatus(whoami, res.status);
-        if (res.status === 404) { error = 'The connection test is unavailable on this controller.'; return; }
+        if (res.status === 404) { error = 'The connection test is unavailable on this controller. Check that the controller supports GitHub connection tests, then retry here.'; return; }
         const detail = await res.json().catch(() => ({}));
         if (current()) reason = controllerReason({detail});
         throw new Error();
@@ -63,7 +63,7 @@
         <p class="hint">{admin ? 'This controller does not offer project token management for this account. Use host sign-in or update the controller.' : 'Only a signed-in Admin or Owner can add, replace or remove a token for this Entropy project.'}</p>
       </section>
     {/if}
-    <p class="hint">To browse and link GitHub issues or pull requests, open a card and select <b>Links</b>.</p>
+    <p class="hint">To browse and link GitHub issues or pull requests, open a card and select <b>Links</b>. This connection panel does not import cards or publish changes to GitHub.</p>
   </div>
 </section>
 

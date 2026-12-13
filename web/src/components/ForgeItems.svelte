@@ -18,12 +18,14 @@
   const states = $derived(mr ? MR_STATES : ISSUE_STATES);
   const index = $derived(linkIndex(ui.forgeLinks));
   const cards = $derived(cardChoices());
+  const linksKnown = $derived(Array.isArray(ui.forgeLinks) && !ui.forgeLinksError);
+  let confirming = $state(null);
   const title = id => cards.find(c => c.id === id)?.title ?? shortId(id);
   // Label choices come from every page loaded so far, so a filter does not hide the labels it could switch to.
   const labelOpts = $derived(labelFilterOptions(seen));
   const unsafe = $derived(unsafeLabels(seen));
   async function load(append = false) {
-    const my = ++token; loading = true; if (!append) { err = ''; sel = null; linking = null; }
+    const my = ++token; loading = true; err = ''; if (!append) { sel = null; linking = null; confirming = null; }
     try {
       const r = page(await api(`/forge/${mr ? 'merge_requests' : 'issues'}` + forgeQuery({project, gitlab_project: gitlab, state, labels: mr ? '' : label, page: append ? next : undefined})));
       if (my !== token) return; items = append ? [...(items ?? []), ...r.items] : r.items; next = r.next; pages = append ? pages + 1 : 1; seen = [...seen, ...r.items].slice(-500);
@@ -33,6 +35,9 @@
   const linked = it => index.get(linkKey(kind, String(gitlab), it.iid)) ?? [];
   const setMsg = (iid, m) => { rowMsg[iid] = m; };
   async function importIt(it) {
+    if (ui.busy || !linksKnown) return;
+    if (linked(it).length && confirming !== it.iid) { confirming = it.iid; return; }
+    confirming = null;
     setMsg(it.iid, null);
     const ok = await submit(async () => { const r = await post(`/cards/new/forge/import`, importPayload(project, kind, gitlab, it.iid, it.web_url)); setMsg(it.iid, {ok: true, card: r.card}); await Promise.all([refreshBoard(), refreshForgeLinks()]); return r; },
       r => `Created card "${r.card?.title ?? ''}" from ${kindLabel(kind)} ${ref(kind, it.iid)} and linked it.`, `${kindLabel(kind)} ${ref(kind, it.iid)}`);
@@ -44,7 +49,7 @@
       () => `Linked ${kindLabel(kind)} ${ref(kind, it.iid)} to "${title(card)}".`, `${kindLabel(kind)} ${ref(kind, it.iid)}`);
     if (!ok) setMsg(it.iid, {error: ui.failure});
   }
-  const openCard = id => { ui.view = 'board'; selectCard(id, 'links'); };
+  const openCard = id => { ui.view = 'board'; if (ui.view === 'board') selectCard(id, 'links'); };
   // 2.02: below the container breakpoint the detail stacks under the long list. Opening an item moves focus to its heading;
   // Back (or Close) returns focus and the scroll position to the item row.
   const nav = listDetail();
@@ -69,6 +74,8 @@
   </div>
   {#if !mr && unsafe.length}<p class="hint xs" data-unsafe-labels>Not offered as a filter, because the controller cannot pass them on unchanged: {unsafe.join(', ')}.</p>{/if}
   <p class="hint xs">{IID_NOTE}</p>
+  {#if !linksKnown}<p class="hint" role="status">{ui.forgeLinksError ? 'Cannot check for existing links.' : 'Reading existing links…'}
+    {#if ui.forgeLinksError}<button class="link" onclick={refreshForgeLinks}>Retry links</button>{/if}</p>{/if}
 
   <div class="forge-grid">
     <section class="panel" aria-labelledby="fl-h-{uid}" bind:this={listPanel}>
@@ -90,11 +97,14 @@
                   <span>by {it.author || 'unknown'}</span>{#if it.updated_at}<span>updated <time datetime={it.updated_at} title={clock(it.updated_at)}>{relTime(it.updated_at, ui.now)}</time></span>{/if}</span>
                 {#if mr}<span class="fr-meta fr-branch" data-branches>{it.source_branch} &rarr; {it.target_branch}</span>{/if}
                 {#if it.labels?.length}<span class="fr-meta" data-labels>{#each it.labels as l (l)}<span class="badge plain">{l}</span>{/each}</span>{/if}
-                {#if ls.length}<span class="fr-meta" data-linked>Linked to {#each ls as l, i (l.id)}<button class="link" onclick={() => openCard(l.card_id)}>{title(l.card_id)}</button>{i < ls.length - 1 ? ', ' : ''}{/each}</span>{/if}
+                {#if ls.length}<div class="cluster" data-linked>{#each ls as l (l.id)}<button class="btn small" onclick={() => openCard(l.card_id)}>Open linked card: {title(l.card_id)}</button>{/each}</div>{/if}
                 <div class="cluster row-acts">
-                  <button class="btn small" disabled={ui.busy} onclick={() => importIt(it)} aria-label="Create a card from {ref(kind, it.iid)}" data-import-item>Create card</button>
+                  <button class="btn small" disabled={ui.busy || !linksKnown || confirming === it.iid} onclick={() => importIt(it)} aria-label="{ls.length ? 'Create another card' : 'Create a card'} from {ref(kind, it.iid)}" data-import-item>{ls.length ? 'Create another card' : 'Create card'}</button>
                   <button class="btn small" aria-expanded={linking === it.iid} onclick={() => { linking = linking === it.iid ? null : it.iid; linkCard = ''; }} aria-label="Link {ref(kind, it.iid)} to an existing card" data-link-toggle>{linking === it.iid ? 'Cancel link' : 'Link to card'}</button>
                 </div>
+                {#if confirming === it.iid && ls.length}<div class="note warn">Create a separate card for this linked {kindLabel(kind)}?
+                  <div class="cluster"><button class="btn small" disabled={ui.busy || !linksKnown} onclick={() => importIt(it)}>Confirm second import</button>
+                    <button class="btn small" onclick={() => confirming = null}>Cancel import</button></div></div>{/if}
                 {#if linking === it.iid}
                   <div class="fl-acts" data-link-form>
                     <Combo label="Card to link {ref(kind, it.iid)} to" bind:value={linkCard} options={cardOptions(cards)} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError && !cards.length ? ui.cardsError : ''}
@@ -120,3 +130,7 @@
     </div>
   </div>
 </div>
+
+<style>
+  [data-linked] .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: start; }
+</style>
