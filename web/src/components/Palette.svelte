@@ -17,9 +17,12 @@
     {key: 'chat-density', label: paletteLabel(ui.chatDensity), run: () => (ui.chatDensity = otherChatDensity(ui.chatDensity))},
     {label: ui.zen ? 'Turn Zen mode off (show every step)' : 'Turn Zen mode on (answers only)', run: () => (ui.zen = !ui.zen)},
     ...projectRows().rows.map(r => ({label: `Open project ${r.name || r.id.replace(/^prj-/, '').slice(0, 8)}`, run: () => openProject(r.id, r.name)})),
-    ...cards().slice(0, 80).map(c => ({label: `Card: ${c.title}`, run: () => { ui.view = 'board'; selectCard(c.id); }}))
+    // 2.07: every card of the board is searchable; only the displayed list is bounded below.
+    ...cards().map(c => ({key: `card:${c.id}`, label: `Card: ${c.title}`, run: () => { ui.view = 'board'; selectCard(c.id); }}))
   ].filter(c => !c.off));
-  const shown = $derived(commands.filter(c => c.label.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 30));
+  const LIMIT = 30;
+  const matches = $derived(commands.filter(c => c.label.toLowerCase().includes(q.trim().toLowerCase())));
+  const shown = $derived(matches.slice(0, LIMIT));
   $effect(() => { if (ui.palette) { opener = document.activeElement; q = ''; idx = 0; tick().then(() => input?.focus()); } });
   function close() { ui.palette = false; opener?.focus?.(); }
   // Keep the active option in view while the arrow keys move it (SH-5).
@@ -40,7 +43,8 @@
   <div class="scrim palette-scrim" role="presentation" onclick={close}></div>
   <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette" tabindex="-1" onkeydown={key}>
     <input bind:this={input} bind:value={q} oninput={() => (idx = 0)} placeholder="Type a command, project or card" role="combobox" aria-expanded="true"
-      aria-controls="pal-list" aria-activedescendant={shown[idx] ? `pal-${idx}` : undefined} autocomplete="off" aria-label="Command">
+      aria-controls="pal-list" aria-activedescendant={shown[idx] ? `pal-${idx}` : undefined} autocomplete="off" aria-label="Command"
+      aria-describedby={matches.length > shown.length ? 'pal-more' : undefined}>
     <ul id="pal-list" role="listbox" aria-label="Commands">
       {#each shown as c, i (c.key ?? c.label)}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -48,5 +52,12 @@
           onclick={() => { ui.palette = false; c.run(); }} onmousemove={() => (idx = i)}>{c.label}</li>
       {:else}<li class="faint" role="option" aria-selected="false">No matching command</li>{/each}
     </ul>
+    {#if matches.length > shown.length}
+      <p id="pal-more" class="pal-more faint" data-pal-more>{shown.length} of {matches.length} matches shown. Type more to narrow the list.</p>
+    {/if}
   </div>
 {/if}
+
+<style>
+  .pal-more { margin: 0; padding: var(--s-2) var(--s-3); border-top: 1px solid var(--line); font-size: var(--fs-xs); }
+</style>

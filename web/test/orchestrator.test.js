@@ -90,6 +90,11 @@ test('evaluation mirrors the controller: exact beats prefix, longest prefix wins
 test('permission payload and change detection', () => {
   assert.deepEqual(permissionPayload('ask', [{pattern: ' a* ', permission: 'allow'}]), {default: 'ask', rules: [{pattern: 'a*', permission: 'allow'}]}); assert.equal(sameSet({default: 'ask', rules: []}, {default: 'ask', rules: []}), true); assert.equal(sameSet({default: 'ask', rules: []}, {default: 'deny', rules: []}), false); assert.equal(sameSet(null, {}), false);
   const o = permissionAgents({orchestrator: 'orchestrator', agents: [{name: 'worker'}, {name: 'worker'}, {name: 'a'}]}); assert.deepEqual(o.map(x => x.value), ['a', 'orchestrator', 'worker']);
+  // t_f72b10cd: a card run without an agent definition runs as "worker", and project grants for it are revoked here.
+  const implicit = permissionAgents({orchestrator: 'orchestrator', agents: []});
+  assert.deepEqual(implicit.map(x => x.value), ['orchestrator', 'worker']);
+  assert.match(implicit.find(x => x.value === 'worker').sub, /card worker/);
+  assert.match(o.find(x => x.value === 'worker').sub, /defined agent/);
 });
 test('permission editor round-trips resource fields and the last matching rule wins', () => {
   const rules = [

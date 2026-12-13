@@ -58,6 +58,8 @@ names.push('acp');
 names.push('runs-guards');
 names.push('unsaved-intel');
 names.push('messaging-recovery');
+names.push('approval-grant');
+names.push('palette-search');
 names.push('m3-perf'); // opt-in: the M3 measurement suite reports SKIP unless M3_MEASURE=1
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 if (requested.includes('readme')) names.push('readme');

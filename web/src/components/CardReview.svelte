@@ -2,7 +2,7 @@
   import {tick} from 'svelte';
   import {api, enc, post, del} from '../lib/api.js';
   import {need, refreshBoard, refreshDetail, ui} from '../lib/store.svelte.js';
-  import {PUBLISH_POLICIES, reviewLocation, reviewThreads, secondaryCandidate} from '../lib/review.js';
+  import {PUBLISH_POLICIES, localApprovalKey, localCompletion, reviewLocation, reviewThreads, secondaryCandidate} from '../lib/review.js';
   import ReviewPublication from './ReviewPublication.svelte';
   import {clock} from '../lib/format.js';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -17,6 +17,7 @@
   const author = $derived(ui.auth.principal?.name ?? 'operator');
   const phone = $derived(!!card.phone_workspace_notice);
   const revision = $derived(secondaryCandidate(card, review));
+  const local = $derived(localCompletion(card, review));
   const threads = $derived(reviewThreads(review?.attempt_id, review?.comments));
   let history = $derived((review?.attempts ?? []).map(attempt => ({
     ...attempt,
@@ -187,9 +188,16 @@
     <div class="form">
       <h4>Approve</h4>
       <label class="field">Approval note (optional)<textarea rows="2" maxlength="2048" bind:value={note}></textarea></label>
-      {#if review.publish_policy === 'patch_only'}
-        <p class="hint">Approval completes the card and keeps the candidate as a local patch.</p>
-        <div><button type="button" class="btn primary" disabled={busy} onclick={() => decide('approve')}>Approve</button></div>
+      {#if local}
+        <p class="note info wrap-any" data-local-completion>Local completion: approval moves the card to Done and keeps the candidate as a local patch.
+          {review.publish_policy === 'patch_only' ? 'The project policy is Local patch only.' : 'This is a delegated child card; its parent card publishes the work.'}
+          No branch is pushed and no forge is contacted.</p>
+        <!-- t_f72b10cd: an armed confirmation never carries over to another card, attempt, policy or revision. -->
+        {#key localApprovalKey(card, review)}
+          {@const armedFor = localApprovalKey(card, review)}
+          <div><ConfirmButton danger={false} label="Approve" confirmLabel="Confirm local completion" disabled={busy}
+            onconfirm={() => { if (armedFor === localApprovalKey(card, review)) decide('approve'); }} /></div>
+        {/key}
       {:else if PUBLISH_POLICIES[review.publish_policy]}
         {#key JSON.stringify([card.project_id, cardId, review.attempt_id, review.publish_policy, revision])}
           <ReviewPublication project={card.project_id} {revision} policy={review.publish_policy} {busy}

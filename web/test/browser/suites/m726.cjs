@@ -85,9 +85,18 @@ module.exports = suite('m726', [
     assert.match(await c1.innerText(), /Allow bash\?[\s\S]*Run ls -la/); await view(t); await t.shot(`m726-approval-${t.vpName}.png`);
     assert.match(await c1.getByRole('list', {name: 'Permission resources'}).innerText(), /command: ls -la/);
     const scope = c1.getByLabel('Approve for');
+    await fake(t.page).json('GET /api/permissions/pending', [{id: 'apr-1111', agent: 'reviewer', tool: 'bash', state: 'pending',
+      project: t.data.projectId, created_at: '2026-12-01T00:00:00Z', arguments_hash: 'sha256:aaaa1111', remember_options: ['once', 'session', 'project'], resources: [{command: 'ls -la'}]}]);
     assert.deepEqual(await scope.locator('option').allTextContents(), ['Once', 'This session', 'Always for this project']);
     await scope.selectOption('project');
-    await c1.locator('[data-approve]').click(); await c1.locator('[data-decision]').waitFor();
+    await c1.locator('[data-approve]').click();
+    await c1.locator('[data-grant-text]').waitFor({timeout: 2500});
+    assert.deepEqual(posted, [], 'opening the project grant must not approve');
+    await c1.getByRole('button', {name: 'Cancel', exact: true}).click();
+    assert.deepEqual(posted, []);
+    await c1.locator('[data-approve]').click();
+    await c1.locator('[data-grant-confirm-btn]').click();
+    await c1.locator('[data-decision]').waitFor();
     assert.match(await c1.locator('[data-decision]').innerText(), /approved.*remembered/);
     assert.equal(await c1.getByLabel('Command', {exact: true}).isVisible(), false);
     await c1.locator('summary').press('Enter');

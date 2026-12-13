@@ -77,6 +77,19 @@ export function secondaryCandidate(card, review) {
   return typeof revision === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(revision) ? revision : null;
 }
 
+// The controller completes the card locally, without publication, for patch_only and for delegated child cards
+// (board/review.rs). GET /api/cards/:id sets parent_id for an assignment; a board row can still carry the body marker.
+const CHILD_MARKERS = ['entropy:delegated-child:v1\n', 'entropy:assigned-child:v1\n'];
+export function localCompletion(card, review) {
+  if (!review) return false;
+  return review.publish_policy === 'patch_only' || !!card?.parent_id
+    || CHILD_MARKERS.some(marker => typeof card?.body === 'string' && card.body.startsWith(marker));
+}
+
+// t_f72b10cd: an armed local approval belongs to this card, attempt, policy and candidate revision only.
+export const localApprovalKey = (card, review) => JSON.stringify([card?.project_id ?? '', card?.id ?? '', review?.attempt_id ?? '',
+  review?.publish_policy ?? '', review?.checks?.candidate_revision ?? '']);
+
 export const PUBLISH_POLICIES = {
   patch_only: {label: 'Local patch only', detail: 'Keep the candidate as a local patch. Do not contact a forge.'},
   draft_pr: {label: 'Draft PR or MR', detail: 'Open a draft pull or merge request.'},

@@ -209,11 +209,15 @@ export function evaluatePermission(set, tool, resource = {}) {
 export const permissionPayload = (def, rules, order) => ({default: def, rules: rules.map(permissionRule), ...(order ? {order: permissionOrder(rules, order)} : {})});
 export const sameSet = (a, b) => !!a && !!b && a.default === b.default && permissionOrder(a.rules, a.order) === permissionOrder(b.rules, b.order) && JSON.stringify(a.rules.map(permissionRule)) === JSON.stringify(b.rules.map(permissionRule));
 
-// Agent names for the permission select: every defined agent plus the orchestrator. Permissions are keyed by agent name.
+// Agent names for the permission select: every defined agent, the orchestrator and the implicit card worker. Permissions are keyed
+// by agent name. A card run without an agent definition runs as "worker" (card_run_lifecycle/execute.rs), so its policy and any
+// "Always for this project" grant live under that name even when no agent of that name is defined (t_f72b10cd).
+export const IMPLICIT_WORKER = 'worker';
 export function permissionAgents({orchestrator = 'orchestrator', agents = [], globals = [], project = []} = {}) {
   const m = new Map();
   const add = (name, why) => { if (name) m.set(name, [...(m.get(name) ?? []), why]); };
   add(orchestrator, 'orchestrator');
+  add(IMPLICIT_WORKER, 'card worker without a definition');
   for (const a of globals) add(a.name, 'global agent');
   for (const a of project) add(a.name, a.scope === 'global' ? 'global agent' : 'project agent');
   for (const a of agents) add(a.name, 'defined agent');

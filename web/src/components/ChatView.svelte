@@ -603,7 +603,7 @@
       {#if creationSignIn}<p class="hint">Sign in as an Operator, Admin, or Owner in Control Center → Access, then request creation again.</p>{/if}
       {#snippet actions(reviewedHash, reviewed)}
         <div class="cluster">
-          <ApprovalChoices resources={exact ? [] : p.resources} options={exact ? [] : p.options} disabled={decisionDisabled || (exact && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash, reviewed)} />
+          <ApprovalChoices requestId={p.requestId} tool={p.name} resources={exact ? [] : p.resources} options={exact ? [] : p.options} disabled={decisionDisabled || (exact && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash, reviewed)} />
           <button type="button" class="btn small danger" data-deny disabled={decisionDisabled} onclick={() => decide(p, 'deny', 'once', undefined, reviewed)}>Deny</button>
           {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
         </div>
