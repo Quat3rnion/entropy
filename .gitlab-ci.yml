@@ -46,7 +46,7 @@ appimage:
   variables:
     APPIMAGE_EXTRACT_AND_RUN: "1"
   script:
-    - apt-get update && apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libssl-dev libxdo-dev librsvg2-dev file patchelf xdg-utils
+    - apt-get update && apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libssl-dev libxdo-dev librsvg2-dev file patchelf xdg-utils squashfs-tools
     - bash scripts/release-appimage.sh out
   artifacts:
     paths: [out/entropy-x86_64.AppImage]

@@ -27,4 +27,7 @@ XDG_CACHE_HOME="${XDG_CACHE_HOME:-$(dirname "$cli")/.cache}" \
 install -d "$output"
 set -- "$CARGO_TARGET_DIR"/release/bundle/appimage/*.AppImage
 [ "$#" -eq 1 ] && [ -f "$1" ]
-install -m 0755 "$1" "$output/entropy-$(uname -m).AppImage"
+work=$(mktemp -d)
+trap 'rm -rf "$root/$input" "$work"' EXIT
+(cd "$work" && "$1" --appimage-extract >/dev/null)
+bash "$root/scripts/pack-appimage.sh" "$1" "$work/squashfs-root" "$output/entropy-$(uname -m).AppImage"

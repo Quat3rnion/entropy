@@ -224,6 +224,15 @@ GitLab container registry and links the tarball, AppImage, APK and Flatpak
 from the GitLab release. It does not publish to Flathub or to a public
 container registry.
 
+For an AppImage build, install `squashfs-tools`, a C compiler and the
+static glibc development files in addition to the Tauri prerequisites.
+`scripts/release-appimage.sh` keeps the static Tauri runtime and repacks
+the application with its own loader and libraries. On a Linux desktop
+with Python Xlib and Xvfb, check the final file with
+`GDK_BACKEND=x11 xvfb-run -a python3 scripts/test-release-desktop.py out/entropy-x86_64.AppImage`.
+The check reads the live process maps for the desktop, controller and
+WebKit children. Run it as the user who starts the application.
+
 Use Linux x86-64 runners, a Docker-in-Docker runner with the standard
 shared TLS client directory `/certs/client`, and a runner tagged `flatpak`
 that permits unprivileged user namespaces. Enable the GitLab Generic

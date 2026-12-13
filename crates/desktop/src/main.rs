@@ -267,7 +267,7 @@ mod linux {
             .setup(move |app| {
                 let path = app.path().app_config_dir()?.join("controller-url");
                 let resources = app.path().resource_dir()?.join("controller");
-                let server = std::env::current_exe()?.with_file_name("entropy-server");
+                let server = desktop_launcher()?.with_file_name("entropy-server");
                 let bundled = server.is_file() && resources.join("web/index.html").is_file();
                 let choice = if let Some(choice) = supplied {
                     Some(choice)
@@ -850,10 +850,23 @@ mod linux {
         run_change_dialog(dialog, url, error, path, move |_| restart_self(&app));
     }
 
+    // An explicitly invoked ELF loader owns /proc/self/exe. Locate the
+    // launcher from that path, never from caller-controlled APPDIR or argv.
+    fn desktop_launcher() -> io::Result<PathBuf> {
+        let exe = std::env::current_exe()?;
+        if exe.ends_with("usr/lib/ld-linux-x86-64.so.2") {
+            let bin = exe.parent().unwrap().parent().unwrap().join("bin");
+            if bin.join("entropy-desktop.real").is_file() {
+                return Ok(bin.join("entropy-desktop"));
+            }
+        }
+        Ok(exe)
+    }
+
     /// Start a fresh shell on the saved choice, then exit this one. The exit
     /// path stops the bundled controller like every other close.
     fn restart_self(app: &tauri::AppHandle) {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = desktop_launcher() {
             let _ = std::process::Command::new(exe).spawn();
         }
         app.exit(0);

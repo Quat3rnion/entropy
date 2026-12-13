@@ -1,7 +1,7 @@
 # Install Entropy v0.4.1
 
 Use Linux x86-64 for the container, AppImage, Flatpak, or tarball. The
-GitHub AppImage and tarball builds target glibc 2.39 or later. Use Android
+GitHub tarball and the v0.4.1 AppImage require glibc 2.39 or later. Use Android
 7.0 or later on ARM64 or x86-64 for the APK. Use Windows x86-64 for the
 desktop installer. It needs the Microsoft Edge WebView2 Evergreen runtime.
 Use GitHub CLI (`gh`) to get
@@ -198,6 +198,11 @@ installer. For the container, use the separate Cosign steps. Check the tag first
    volume. Delete that volume only if the operator approves data loss.
 
 ## 2. AppImage
+
+New builds include the Linux loader and glibc for the desktop, the
+controller and the WebKit processes. Update the AppImage to get security
+fixes for these libraries. The application still uses the host kernel,
+graphical session and system services. The v0.4.1 file has not changed.
 
 1. Install Git and Bubblewrap if you need local agent runs. In a graphical
    Linux session, verify the asset. For v0.4.1 and earlier, use

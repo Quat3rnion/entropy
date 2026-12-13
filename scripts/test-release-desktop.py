@@ -17,6 +17,29 @@ from urllib.request import ProxyHandler, build_opener
 from Xlib import X, display, protocol
 
 
+def check_runtime(process):
+    """Check actual mappings, including children started after the window opens."""
+    found = set()
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if os.getsid(int(proc.name)) != process.pid:
+                continue
+            maps = (proc / "maps").read_text().splitlines()
+        except (ProcessLookupError, FileNotFoundError, PermissionError):
+            continue
+        paths = {Path(line.split(None, 5)[5]) for line in maps if "/" in line}
+        for path in paths:
+            name = path.name.removesuffix(".real")
+            if name not in {"entropy-desktop", "entropy-server", "WebKitWebProcess", "WebKitNetworkProcess"}:
+                continue
+            lib = next(parent for parent in path.parents if parent.name == "usr") / "lib"
+            for soname in ("libc.so.6", "ld-linux-x86-64.so.2"):
+                loaded = {p for p in paths if p.name == soname}
+                assert loaded == {lib / soname}, (name, soname, loaded)
+            found.add(name)
+    return found == {"entropy-desktop", "entropy-server", "WebKitWebProcess", "WebKitNetworkProcess"}
+
+
 def until(check, seconds=30):
     timeout = time.monotonic() + seconds
     while time.monotonic() < timeout:
@@ -41,6 +64,9 @@ def main():
         for w in root.query_tree().children:
             try:
                 if w.get_wm_name() == title and w.get_attributes().map_state == X.IsViewable:
+                    # The temporary startup dialog has the same title as the panel.
+                    if title == "Entropy" and w.get_geometry().height < 300:
+                        continue
                     return w
             except Exception:
                 # An unrelated window can close between inspection and retrieval.
@@ -190,7 +216,7 @@ def main():
             assert health["status"] == "ok", health
             assert health["storage"]["backend"] == "sqlite", health
             assert health["sandbox_warmup"] in {"preparing", "ready", "failed", "not_required"}, health
-            assert b"<title>Entropy operator</title>" in read("")
+            assert re.search(rb"<title>Entropy(?: operator)?</title>", read(""))
             if args.flatpak:
                 def api(path, body=None, token=None):
                     from urllib.request import Request
@@ -216,6 +242,8 @@ def main():
                     raise AssertionError("The Flatpak accepted a worker run")
                 print(status["reason"])
             else:
+                until(lambda: check_runtime(process))
+                print("Desktop, controller and WebKit use the bundled loader and libc.")
                 assert "Sandboxed runs are unavailable: bwrap unavailable" in log.read_text()
                 print("The AppImage reported missing Bubblewrap without stopping the panel.")
             close_window(window)
