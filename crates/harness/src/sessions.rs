@@ -151,6 +151,14 @@ pub enum SessionError {
     Io(String),
 }
 
+/// The durable part of a stop has committed. `cleanup_error` reports a
+/// failed resource release: the stop stays visible, cleanup stays
+/// recoverable, and nothing repeats the stop or replays unknown work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopReport {
+    pub cleanup_error: Option<String>,
+}
+
 impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -291,7 +299,7 @@ impl SessionRegistry {
 
     pub fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError> {
         if status == SessionStatus::Stopped {
-            return self.stop_with_injection(id, None, None);
+            return self.stop_with_injection(id, None, None).map(|_| ());
         }
         let _order = self.event_guard();
         self.storage.set_status(id, status)?;
@@ -311,35 +319,56 @@ impl SessionRegistry {
         id: &str,
         project: Option<&str>,
         injection: Option<&Injection>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<StopReport, SessionError> {
         if injection.is_some() {
             require_operator_session(id)?;
         }
         let _order = self.event_guard();
+        // The durable stop commits here. A resource release failure after it
+        // is a cleanup failure: report it, never repeat the stop.
         self.storage.stop_with_injection(id, project, injection)?;
-        if let Some(store) = &self.resources {
-            if let Ok(Some(session)) = self.get(id) {
-                let mut ids = vec![id.to_owned()];
-                // The store marks the running family stopped atomically.
-                let rows = self.list(Some(&session.project))?;
-                let mut index = 0;
-                while index < ids.len() {
-                    let parent = ids[index].clone();
-                    ids.extend(
-                        rows.iter()
-                            .filter(|child| {
-                                child.status == SessionStatus::Stopped
-                                    && child.parent_id.as_deref() == Some(&parent)
-                            })
-                            .map(|child| child.id.clone()),
-                    );
-                    index += 1;
-                }
-                store.stop_sessions(&ids).map_err(SessionError::Io)?;
+        let cleanup_error = self
+            .release_stopped_resources(id)
+            .err()
+            .map(|error| error.to_string());
+        // The release above already attempted this session's cleanup; terminal
+        // logging must not repeat it and wait on the database a second time.
+        self.terminal(id, false);
+        Ok(StopReport { cleanup_error })
+    }
+
+    fn release_stopped_resources(&self, id: &str) -> Result<(), SessionError> {
+        let Some(store) = &self.resources else {
+            return Ok(());
+        };
+        // A read failure skips the family cleanup: report it, never call it
+        // clean while the durable stop has already committed.
+        let session = match self.get(id) {
+            Ok(Some(session)) => session,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                return Err(SessionError::Io(format!(
+                    "resource cleanup could not read the stopped session: {err}"
+                )))
             }
+        };
+        let mut ids = vec![id.to_owned()];
+        // The store marks the running family stopped atomically.
+        let rows = self.list(Some(&session.project))?;
+        let mut index = 0;
+        while index < ids.len() {
+            let parent = ids[index].clone();
+            ids.extend(
+                rows.iter()
+                    .filter(|child| {
+                        child.status == SessionStatus::Stopped
+                            && child.parent_id.as_deref() == Some(&parent)
+                    })
+                    .map(|child| child.id.clone()),
+            );
+            index += 1;
         }
-        self.record_terminal(id);
-        Ok(())
+        store.stop_sessions(&ids).map_err(SessionError::Io)
     }
 
     pub(crate) fn deliver_injection(
@@ -439,6 +468,13 @@ impl SessionRegistry {
     }
 
     fn record_terminal(&self, id: &str) {
+        self.terminal(id, true);
+    }
+
+    /// Log the terminal event. `release` also ends any resource ticket for
+    /// the session; the stop path passes false because its cleanup already
+    /// attempted the release once.
+    fn terminal(&self, id: &str, release: bool) {
         // Terminal events can start episode derivation. Keep reviewer status
         // in the session registry, not in ordinary event memory.
         if is_auto_review_id(id) {
@@ -454,9 +490,11 @@ impl SessionRegistry {
             session.status,
             SessionStatus::Running | SessionStatus::Waiting
         ) {
-            if let Some(store) = &self.resources {
-                if let Err(err) = store.end_session(id) {
-                    eprintln!("{err}");
+            if release {
+                if let Some(store) = &self.resources {
+                    if let Err(err) = store.end_session(id) {
+                        eprintln!("{err}");
+                    }
                 }
             }
             let Some(log) = &self.event_log else { return };
@@ -542,7 +580,9 @@ impl SessionRegistry {
     }
 
     /// Stop this session and its active descendants in one transaction.
-    pub(crate) fn stop(&self, id: &str, project: Option<&str>) -> Result<(), SessionError> {
+    /// The durable stop commits before resource cleanup; a cleanup failure
+    /// is reported, never a failed stop.
+    pub(crate) fn stop(&self, id: &str, project: Option<&str>) -> Result<StopReport, SessionError> {
         require_operator_session(id)?;
         self.stop_with_injection(id, project, None)
     }
@@ -667,7 +707,11 @@ impl SessionRegistry {
     }
 
     /// An unknown turn is resolved only by an explicit operator decision.
-    pub fn reconcile(&self, session_id: &str, status: SessionStatus) -> Result<(), SessionError> {
+    pub fn reconcile(
+        &self,
+        session_id: &str,
+        status: SessionStatus,
+    ) -> Result<Option<String>, SessionError> {
         if matches!(
             status,
             SessionStatus::Running | SessionStatus::Waiting | SessionStatus::Unknown
@@ -692,7 +736,14 @@ impl SessionRegistry {
                 session_id, current.status
             )));
         }
-        self.set_status(session_id, status)
+        if status == SessionStatus::Stopped {
+            // Keep the cleanup warning: the stop commits and the receipt
+            // reports it, so the operator can recover without repeating it.
+            let report = self.stop_with_injection(session_id, None, None)?;
+            return Ok(report.cleanup_error);
+        }
+        self.set_status(session_id, status)?;
+        Ok(None)
     }
 
     pub fn is_stopped(&self, session_id: &str) -> bool {

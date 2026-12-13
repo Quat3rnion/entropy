@@ -746,6 +746,25 @@
         ],
         "type": "object"
       },
+      "CleanupReceipt": {
+        "properties": {
+          "error": {
+            "description": "Reason the resource release failed. The stop itself stays committed.",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "clean",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
       "ConnectedForgeAccount": {
         "properties": {
           "repository_key": {
@@ -1987,6 +2006,10 @@
       },
       "Injection": {
         "properties": {
+          "cleanup": {
+            "$ref": "#/components/schemas/CleanupReceipt",
+            "description": "Present on a delivered stop injection when the resource release failed. The stop stays committed."
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -4261,6 +4284,9 @@
       },
       "StoppedSession": {
         "properties": {
+          "cleanup": {
+            "$ref": "#/components/schemas/CleanupReceipt"
+          },
           "session_id": {
             "type": "string"
           },

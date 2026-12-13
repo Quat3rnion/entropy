@@ -4164,9 +4164,18 @@ impl Controller {
             if let Some(id) = stream.request_stop()? {
                 // An agent can report completion before its verifier finishes.
                 // Stop the latest linked session even if its model turn ended.
-                self.sessions
-                    .stop(&id, None)
-                    .map_err(|error| error.to_string())?;
+                match self.sessions.stop(&id, None) {
+                    Ok(report) => {
+                        if let Some(error) = report.cleanup_error {
+                            // The stop committed; say so before the cleanup
+                            // failure so no caller repeats the stop.
+                            return Err(format!(
+                                "session {id} stopped; resource cleanup failed: {error}"
+                            ));
+                        }
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
             }
         }
         Ok(())

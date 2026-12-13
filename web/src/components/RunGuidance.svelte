@@ -1,6 +1,7 @@
 <script>
   import {enc, post} from '../lib/api.js';
   import {composerAction} from '../lib/steering.js';
+  import {stopReceiptMessage} from '../lib/stopReceipt.js';
   import {ui, need, submit} from '../lib/store.svelte.js';
   import PendingQueue from './PendingQueue.svelte';
   import RoleNeed from './RoleNeed.svelte';
@@ -13,7 +14,7 @@
     const message = text, id = session;
     busy = true; error = '';
     const ok = await submit(() => post(`/sessions/${enc(id)}/inject`, {kind, text: kind === 'stop' ? '' : message.trim()}),
-      kind === 'queue' ? 'Message queued.' : kind === 'steer' ? 'Steer requested.' : 'Stop requested.', name, {concurrent: true});
+      kind === 'queue' ? 'Message queued.' : kind === 'steer' ? 'Steer requested.' : receipt => stopReceiptMessage(receipt, 'Stop requested.'), name, {concurrent: true});
     if (session === id) {
       if (!ok) error = ui.failure;
       else if (kind === 'stop') { stopped = true; onstop?.(); }

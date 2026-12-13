@@ -313,7 +313,15 @@ impl Bridge {
         let mut saw_thought = false;
         let result = loop {
             if started && !stopped && *cancel.borrow() {
-                control(self.http.stop(&id.0, &session.project)).await?;
+                let receipt = control(self.http.stop(&id.0, &session.project)).await?;
+                if let Some(cleanup) = receipt.cleanup.filter(|c| c.state == "failed") {
+                    // The stop is committed; keep the cleanup warning visible
+                    // instead of repeating the request.
+                    eprintln!(
+                        "entropy: stop committed; resource cleanup failed: {}",
+                        cleanup.error.unwrap_or_else(|| "unknown reason".into())
+                    );
+                }
                 stopped = true;
             }
             let next = if started && !stopped {

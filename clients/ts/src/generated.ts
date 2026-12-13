@@ -25047,6 +25047,12 @@ export interface components {
         ClaudeSignInSwitch: {
             enabled: boolean;
         };
+        CleanupReceipt: {
+            /** @description Reason the resource release failed. The stop itself stays committed. */
+            error?: string;
+            /** @enum {string} */
+            state: "clean" | "failed";
+        };
         ConnectedForgeAccount: {
             /** @description Opaque key for the resolved repository. Use it to match the source view before displaying the verified account. */
             repository_key: string;
@@ -25410,6 +25416,8 @@ export interface components {
             text?: string;
         };
         Injection: {
+            /** @description Present on a delivered stop injection when the resource release failed. The stop stays committed. */
+            cleanup?: components["schemas"]["CleanupReceipt"];
             /** Format: date-time */
             created_at: string;
             delivered_at?: string | null;
@@ -26031,6 +26039,7 @@ export interface components {
             project_id?: string;
         };
         StoppedSession: {
+            cleanup?: components["schemas"]["CleanupReceipt"];
             session_id: string;
             /** @constant */
             status: "stopped";

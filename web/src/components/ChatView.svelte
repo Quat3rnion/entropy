@@ -27,6 +27,7 @@
   import CheckpointRestore from './CheckpointRestore.svelte';
   import {turnCheckpoints, restoreRows} from '../lib/checkpoints.js';
   import {isReviewerSession} from '../lib/sessions.js';
+  import {stopCleanupWarning} from '../lib/stopReceipt.js';
   import {chatScope, lastChat, rememberChat, readingPosition, bookmark} from '../lib/chatView.js';
   import {chatDrafts} from '../lib/chatDraft.js';
   import {zenParts, runs as zenRuns, workStats, callStats, toolRuns} from '../lib/zen.js';
@@ -524,7 +525,13 @@
     if (stopping) return;
     stopping = true; stopErr = '';
     const t = streamTurnRef ?? adopted?.turn ?? null; if (t) t.stopVia = 'controller';
-    try { await post(`/sessions/${enc(s)}/inject`, {kind: 'stop'}); stopTimer = setTimeout(() => { if (abortCtl === ctl) ctl.abort(); }, 20000); }
+    try {
+      const receipt = await post(`/sessions/${enc(s)}/inject`, {kind: 'stop'});
+      // The stop is committed; a cleanup failure is a warning, never a repeat.
+      const warning = stopCleanupWarning(receipt);
+      if (warning) stopErr = `The run stopped. ${warning}`;
+      stopTimer = setTimeout(() => { if (abortCtl === ctl) ctl.abort(); }, 20000);
+    }
     catch (e) { stopErr = `The controller did not stop the run: ${e.message}. This page stopped listening instead.`; if (t) t.stopVia = ''; ctl.abort(); }
   }
   // M7.31: a Button in an openui-lang block of an answer sends its message as the operator's next chat message.

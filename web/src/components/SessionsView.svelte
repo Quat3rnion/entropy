@@ -49,6 +49,7 @@
   import {api, post, enc, apiUrl} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionLabel, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
   import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
+  import {stopReceiptMessage} from '../lib/stopReceipt.js';
   import StalledMark from './StalledMark.svelte';
 
   let top = $state('sessions'), scope = $state(ui.project ? 'project' : 'all');
@@ -184,14 +185,20 @@
     revealedFor = ok && ui.session === id ? id : '';
   }
   function backToSessions() { revealedFor = ''; nav.back(); }
-  const reconcile = outcome => { const id = ui.session; rcErr = {id: '', msg: ''}; return submit(async () => {
+  const reconcile = outcome => { const id = ui.session; rcErr = {id: '', msg: ''}; let reconcileReceipt = null; return submit(async () => {
     try {
-      const st = reconciledStatus(await post(`/sessions/${enc(id)}/reconcile`, {status: outcome}));
+      const receipt = await post(`/sessions/${enc(id)}/reconcile`, {status: outcome});
+      const st = reconciledStatus(receipt);
       if (!st) throw new Error('The controller accepted the request but named no outcome. Reload the list to read the session status.');
       list = withStatus(list, id, st); found = withStatus(found, id, st);
+      reconcileReceipt = receipt;
     } catch (e) { rcErr = {id, msg: e.message}; throw e; }
-  }, `Session reconciled as ${outcome}.`, id); };
-  const stop = () => submit(async () => { await post(`/sessions/${enc(ui.session)}/inject`, {kind: 'stop'}); await loadList(); }, 'Session stopped.', ui.session, {concurrent: true});
+  }, () => stopReceiptMessage(reconcileReceipt ?? {}, `Session reconciled as ${outcome}.`), id); };
+  const stop = () => submit(async () => {
+    const receipt = await post(`/sessions/${enc(ui.session)}/inject`, {kind: 'stop'});
+    await loadList();
+    return receipt;
+  }, receipt => stopReceiptMessage(receipt, 'Session stopped.'), ui.session, {concurrent: true});
   const create = () => submit(async () => {
     const s = await post('/sessions', {agent, project: ui.project, goal: goal.trim()});
     goal = ''; agent = ''; showNew = false; ui.session = s.id; await loadList();

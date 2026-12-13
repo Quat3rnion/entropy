@@ -169,18 +169,25 @@ impl Api {
                     return bad("a message is required");
                 }
                 match self.controller.sessions.inject(session_id, kind, text) {
-                    Ok(mut injection) if kind == crate::sessions::InjectionKind::Stop => {
-                        if let Err(err) = self.controller.sessions.stop_with_injection(
-                            session_id,
-                            None,
-                            Some(&injection),
-                        ) {
-                            return bad(&err.to_string());
+                    Ok(mut injection) if kind == crate::sessions::InjectionKind::Stop => match self
+                        .controller
+                        .sessions
+                        .stop_with_injection(session_id, None, Some(&injection))
+                    {
+                        Ok(report) => {
+                            injection.state = crate::sessions::InjectionState::Delivered;
+                            injection.delivered_at = Some(chrono::Utc::now());
+                            let mut body = match serde_json::to_value(&injection) {
+                                Ok(value) => value,
+                                Err(err) => return bad(&err.to_string()),
+                            };
+                            if let Some(error) = report.cleanup_error {
+                                body["cleanup"] = json!({"state": "failed", "error": error});
+                            }
+                            (201, body.to_string())
                         }
-                        injection.state = crate::sessions::InjectionState::Delivered;
-                        injection.delivered_at = Some(chrono::Utc::now());
-                        (201, serde_json::to_string(&injection).unwrap_or_default())
-                    }
+                        Err(err) => bad(&err.to_string()),
+                    },
                     Ok(injection) => (201, serde_json::to_string(&injection).unwrap_or_default()),
                     Err(err) => bad(&err.to_string()),
                 }
@@ -249,7 +256,14 @@ impl Api {
                     .sessions
                     .stop(session_id, project.as_deref())
                 {
-                    Ok(()) => ok(json!({"session_id": session_id, "status": "stopped"})),
+                    Ok(report) => ok(json!({
+                        "session_id": session_id,
+                        "status": "stopped",
+                        "cleanup": match report.cleanup_error {
+                            Some(error) => json!({"state": "failed", "error": error}),
+                            None => json!({"state": "clean"}),
+                        },
+                    })),
                     Err(crate::sessions::SessionError::NotFound(_)) => not_found(session_id),
                     Err(err) => bad(&err.to_string()),
                 }
@@ -273,8 +287,16 @@ impl Api {
                     _ => return bad("reconciliation must be completed, failed or stopped"),
                 };
                 match self.controller.sessions.reconcile(session_id, status) {
-                    Ok(()) => {
-                        ok(json!({"session_id": session_id, "status": format!("{status:?}")}))
+                    Ok(cleanup_error) => {
+                        let mut body =
+                            json!({"session_id": session_id, "status": format!("{status:?}")});
+                        if status == crate::sessions::SessionStatus::Stopped {
+                            body["cleanup"] = match cleanup_error {
+                                Some(error) => json!({"state": "failed", "error": error}),
+                                None => json!({"state": "clean"}),
+                            };
+                        }
+                        ok(body)
                     }
                     Err(err) => bad(&err.to_string()),
                 }

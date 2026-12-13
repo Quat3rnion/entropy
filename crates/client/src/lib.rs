@@ -89,6 +89,25 @@ pub struct Session {
     pub card_id: Option<String>,
 }
 
+/// The resource cleanup state of a committed stop. Legacy controllers omit
+/// the whole receipt, so `cleanup` stays optional everywhere.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CleanupReceipt {
+    pub state: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// The controller's stop receipt: the stop is committed; a failed cleanup is
+/// reported, never a failed stop.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StopReceipt {
+    pub session_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub cleanup: Option<CleanupReceipt>,
+}
+
 /// The known lower bound in USD and the number of calls with unknown cost.
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct Spend {
@@ -634,14 +653,12 @@ impl Client {
         self.post(&["sessions"], input).await
     }
 
-    pub async fn stop(&self, session: &str, project: &str) -> Result<(), Error> {
-        self.request(
-            Method::POST,
+    pub async fn stop(&self, session: &str, project: &str) -> Result<StopReceipt, Error> {
+        self.post(
             &["sessions", session, "stop"],
-            Some(&json!({"project_id": project})),
+            &json!({"project_id": project}),
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn decide_approval(&self, id: &str, approve: bool) -> Result<(), Error> {

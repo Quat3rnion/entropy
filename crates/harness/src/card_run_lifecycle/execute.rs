@@ -3913,10 +3913,18 @@ fn bind_run_session(
             .status
             != CardStatus::Running
     {
-        controller
-            .sessions
-            .stop(session, Some(&card.project_id))
-            .map_err(|error| error.to_string())?;
+        match controller.sessions.stop(session, Some(&card.project_id)) {
+            Ok(report) => {
+                if let Some(error) = report.cleanup_error {
+                    // The warning travels with the run evidence so the
+                    // committed stop is not mistaken for a clean handoff.
+                    return Err(format!(
+                        "The operator stopped the card run. Resource cleanup failed: {error}"
+                    ));
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
         return Err("The operator stopped the card run.".into());
     }
     Ok(())

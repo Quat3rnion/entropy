@@ -112,7 +112,7 @@ module.exports = suite('m773', [
     assert.match((await line.locator('[data-zen-label]').innerText()).replace(/\s+/g, ' '), /^Worked · 2 subagents/);
   }},
   {name: 'm773 stop: with a recorded session Stop injects into the parent, keeps reading, and the children end as stopped', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const stops = []; await fake(t.page).route(['POST /api/sessions/{session}/inject'], r => { stops.push([new URL(r.request().url()).pathname, r.request().postDataJSON()]); return json(r, injected(r), 201); });
+    const stops = []; await fake(t.page).route(['POST /api/sessions/{session}/inject'], r => { stops.push([new URL(r.request().url()).pathname, r.request().postDataJSON()]); const body = injected(r); if (body.kind === 'stop') body.cleanup = {state: 'failed', error: 'database is locked'}; return json(r, body, 201); });
     await open(t, {chat: {sessions: [H.SESS('ses-m773p', 'Parent chat')], transcript: {'ses-m773p': []}}}); await H.pick(t, 'Record in session', /Parent chat/);
     await ask(t, 'split'); const a = asst(t); await a.waitFor(); await fanOut(t);
     assert.equal((await t.page.evaluate(() => window.__sse.calls))[0].session_id, 'ses-m773p');
@@ -122,6 +122,12 @@ module.exports = suite('m773', [
     await t.page.getByRole('button', {name: /^Session:/}).click();
     await t.page.locator('[data-stop]').click(); await t.page.waitForFunction(() => document.querySelector('[data-stop]')?.textContent === 'Stopping...');
     assert.deepEqual(stops, [['/api/sessions/ses-m773p/inject', {kind: 'stop'}]]); assert.equal(await t.page.evaluate(() => window.__sse.aborted), 0, 'the fetch was aborted');
+    // A committed stop with a failed cleanup keeps the warning and never repeats the request.
+    const warning = t.page.locator('[data-stop-error]');
+    await warning.waitFor();
+    assert.match(await warning.innerText(), /resource cleanup failed: database is locked/i);
+    assert.match(await warning.innerText(), /Inspect Resources/i);
+    assert.equal(stops.length, 1, 'the stop was repeated');
     assert.equal(await t.page.locator('[data-run-state=stopping]').count(), 1);
     await subEv(t, 'c-read', 'subagent_finished', {id: 'c-grep', status: 'stopped', result_excerpt: '', usage: {tokens: 10, cost: null, estimated: true}});
     for (const id of ['c-read', 'c-write']) await finished(t, id, 'stopped', '', {tokens: 10, cost: null, estimated: true});

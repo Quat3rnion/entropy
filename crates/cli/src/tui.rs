@@ -687,9 +687,15 @@ impl App {
             return;
         };
         match self.client.stop(session, project).await {
-            Ok(()) => {
+            Ok(receipt) => {
                 self.chat.status = "Stopping".into();
-                self.notice = "Stop requested.".into();
+                match receipt.cleanup {
+                    Some(cleanup) if cleanup.state == "failed" => self.notice = format!(
+                        "Stop committed; resource cleanup failed: {}. Inspect Resources; cancelling a ticket needs an Admin.",
+                        cleanup.error.unwrap_or_else(|| "unknown reason".into())
+                    ),
+                    _ => self.notice = "Stop requested.".into(),
+                }
             }
             Err(error) => self.notice = error.to_string(),
         }

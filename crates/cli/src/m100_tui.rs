@@ -198,7 +198,12 @@ async fn keyboard_drives_board_chat_guidance_and_asks() {
                         write!(writer, "event: done\ndata: {{\"text\":\"Hello operator\",\"session_id\":\"s\"}}\n\n").unwrap();
                         writer.flush().unwrap();
                     }
-                    json!({})
+                    if path.ends_with("/stop") {
+                        // Legacy receipt shape: no cleanup field.
+                        json!({"session_id": "s", "status": "stopped"})
+                    } else {
+                        json!({})
+                    }
                 }
                 "/api/sessions" => {
                     json!([{"id":"s","project":"p","agent":"orchestrator","goal":"Talk with Ada","profile_id":"general","status":"completed"}])
