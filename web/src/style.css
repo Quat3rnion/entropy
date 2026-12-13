@@ -843,7 +843,7 @@ dialog.dialog::backdrop { background: var(--scrim); }
 .mem-stats dt { font-size: var(--fs-xs); color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; } .mem-stats dd { margin: 0; font: 600 var(--fs-title) var(--font-mono); font-variant-numeric: tabular-nums; }
 .mem-stats > .sub { background: transparent; } .mem-stats > .sub dd { font-size: var(--fs-md); font-weight: 500; }
 .mem-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--s-3); align-items: end; }
-.narrow-field { max-width: 160px; } .mem-filters .narrow-field { max-width: none; } .mem-filters .status-f { grid-column: span 2; }
+.narrow-field { max-width: 160px; } .mem-filters .narrow-field { max-width: none; } .mem-filters .lim-problem { grid-column: 1 / -1; margin: 0; } .mem-filters .status-f { grid-column: span 2; }
 .mem-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: var(--s-4); align-items: start; min-width: 0; }
 .mem-main, .mem-side { min-width: 0; }
 .mem-canvas { min-width: 0; background: var(--bg); }

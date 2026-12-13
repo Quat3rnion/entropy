@@ -54,6 +54,9 @@ export function graphQuery({scope = '', kind = '', tag = '', status = 'active', 
   if (limit > 0) q.push(`limit=${Math.floor(limit)}`);
   return q.length ? '?' + q.join('&') : '';
 }
+// "Load at most": a whole number the map can draw. Anything else is not sent; the last good limit stays.
+export const LIMIT_MAX = 2000, LIMIT_DEBOUNCE_MS = 400;
+export const validLimit = v => Number.isInteger(v) && v >= 1 && v <= LIMIT_MAX;
 // The controller ranks by ASCII letter and digit tokens of two or more characters. Sending those joined by "+" gives it exactly that.
 export const recallTokens = text => (String(text ?? '').toLowerCase().match(/[a-z0-9]{2,}/g) ?? []);
 export const recallQuery = (text, {scope = '', limit = 8} = {}) => {
@@ -144,6 +147,13 @@ export const linkKey = l => `${l.from}\u0000${l.to}\u0000${l.kind}`;
 export const BOX_X = 132, BOX_Y = 54, PAD_X = 84, PAD_Y = 56;
 export const nodeRadius = n => Math.round(11 + Math.max(0, Math.min(1, n.salience ?? 0.5)) * 9);
 export function layoutGraph(nodes, edges) {
+  const it = layoutSteps(nodes, edges); let r = it.next();
+  while (!r.done) r = it.next();
+  return r.value;
+}
+// The same layout as a generator: it pauses after each force step and each separation pass (a few ms at 2000 nodes), so a caller can
+// spread the work over several tasks (lib/memoryLayout.js). The generator's return value is the layout; the pauses do not change it.
+export function* layoutSteps(nodes, edges) {
   const list = [...(nodes ?? [])].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)), n = list.length;
   const PAD = 56;
   if (!n) return {pos: {}, width: 640, height: 320};
@@ -171,6 +181,7 @@ export function layoutGraph(nodes, edges) {
       const len = Math.sqrt(dx[i] * dx[i] + dy[i] * dy[i]) || 1, m = Math.min(len, t);
       px[i] = Math.max(PAD, Math.min(width - PAD, px[i] + (dx[i] / len) * m)); py[i] = Math.max(PAD, Math.min(height - PAD, py[i] + (dy[i] / len) * m));
     }
+    yield;
   }
   // Keep labels apart: two nodes may not sit closer than BOX_X sideways and BOX_Y vertically at once (a node plus its label is about that big).
   for (let pass = 0; pass < 80; pass++) {
@@ -182,6 +193,7 @@ export function layoutGraph(nodes, edges) {
       else { const d = (ey === 0 ? (i % 2 ? 1 : -1) : Math.sign(ey)) * (oy / 2 + 0.5); py[i] -= d; py[j] += d; }
     }
     if (!moved) break;
+    yield;
   }
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (let i = 0; i < n; i++) { x0 = Math.min(x0, px[i]); y0 = Math.min(y0, py[i]); x1 = Math.max(x1, px[i]); y1 = Math.max(y1, py[i]); }

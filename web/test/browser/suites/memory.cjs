@@ -190,6 +190,42 @@ module.exports = suite('memory', [
   {name: 'memory filters: reaching the load limit is said, with the limit sent to the controller', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = await open(t); await t.page.getByLabel('Load at most').fill('4'); await t.page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 4); assert.match(lastGet(st, /^\/graph/), /limit=4/); assert.match(await t.page.locator('[data-limit-hit]').innerText(), /Showing the first 4 entries/);
   }},
+  {name: 'memory filters (3.02): returning to a cached map ignores a late layout', needs: ['project'], noWaitRows: true, fn: async t => {
+    await t.page.addInitScript(() => {
+      window.layouts = [];
+      window.Worker = class extends Worker {
+        postMessage(data, ...args) {
+          if (data.nodes) {
+            window.layouts.push(data.nodes.length);
+            if (data.nodes.length === 150) {
+              window.releaseLayout = () => super.postMessage(data, ...args);
+              return;
+            }
+          }
+          super.postMessage(data, ...args);
+        }
+      };
+    });
+    await open(t, {seed: {nodes: Array.from({length: 200}, (_, i) => entry(i)), edges: []}});
+    const box = t.page.getByLabel('Load at most');
+    await box.fill('150');
+    await t.page.waitForFunction(() => !!window.releaseLayout);
+    await box.fill('200');
+    await t.page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 200 && !document.querySelector('[data-layout-busy]'));
+    await t.page.evaluate(() => window.releaseLayout());
+    await t.page.waitForTimeout(400);
+    assert.deepEqual(await t.page.evaluate(() => window.layouts), [200, 150], 'late layout evicted the current map');
+    assert.equal(await countNodes(t), 200);
+  }},
+  {name: 'memory filters (3.02): the load limit is read once typing stops; a value out of range is said and not sent', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = await open(t); const reads = () => st.gets.filter(g => g.startsWith('/graph')); const before = reads().length; const box = t.page.getByLabel('Load at most');
+    assert.equal(await box.evaluate(el => el.validity.valid), true, 'the default 200 must be valid');
+    await box.fill(''); await box.pressSequentially('2000', {delay: 60}); await t.page.waitForTimeout(900);
+    assert.equal(await box.evaluate(el => el.validity.valid), true, 'the maximum 2000 must be valid');
+    assert.deepEqual(reads().slice(before), ['/graph?limit=2000'], 'each keystroke read the graph: ' + reads().slice(before).join(' '));
+    await box.fill('0'); await t.page.locator('[data-limit-problem]').waitFor(); assert.match(await t.page.locator('[data-limit-problem]').innerText(), /whole number from 1 to 2000\. The map keeps 2000/); assert.equal(await box.getAttribute('aria-invalid'), 'true'); await t.shot('mem-limit-invalid-desktop.png');
+    await box.fill('2500'); await t.page.waitForTimeout(700); assert.equal(reads().length, before + 1, 'an out-of-range limit was sent');
+  }},
   {name: 'memory: no memory yet, a controller without linked memory (404) and a failed graph read are each said plainly', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await open(t, {seed: {nodes: [], edges: []}}); assert.match(await t.page.locator('[data-empty]').innerText(), /No memory yet[\s\S]*New entry/); assert.equal(await t.page.locator('[data-stat=total]').innerText(), '0'); assert.equal(await countNodes(t), 0); await noOverflow(t);
   }},

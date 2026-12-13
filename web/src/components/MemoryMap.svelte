@@ -2,11 +2,51 @@
   // SVG map of memory entries (nodes) and typed links (arrowed edges coloured and dashed by kind). The layout is deterministic (lib/memory.js layoutGraph).
   // One node is a tab stop (roving tabindex): arrow keys move to the nearest node in that direction, Home and End to the first and last, Enter or Space opens it,
   // Escape closes it. A glyph (F P R D E O C) names the kind and the outline tells the status, so colour is never the only signal.
+  // A large map is laid out off the main thread (lib/memoryLayout.js). Until its layout arrives, the previous map stays in place and a status says so;
+  // a small map is laid out at once, as before. onlayout runs after a new layout is drawn (the view fits the zoom to it).
+  import {onDestroy, tick} from 'svelte';
   import {layoutGraph, edgeCurves, edgeGeometry, nodeRadius, nearestInDirection, entryLabel, orderedIds, linkKey, LINK_KINDS, LINK_INFO} from '../lib/memory.js';
-  let {nodes = [], edges = [], selected = '', hl = null, hlEdges = null, zoom = 1, onselect, onclose, label = 'Memory map'} = $props();
+  import {createLayoutRunner, layoutKey, SYNC_MAX} from '../lib/memoryLayout.js';
+  let {nodes = [], edges = [], selected = '', hl = null, hlEdges = null, zoom = 1, onselect, onclose, onlayout, label = 'Memory map'} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   let focusId = $state(''), svg = $state();
-  const lay = $derived(layoutGraph(nodes, edges));
+  const runner = createLayoutRunner();
+  onDestroy(() => runner.dispose());
+  const small = $derived(nodes.length <= SYNC_MAX);
+  const layKey = $derived(small ? '' : layoutKey(nodes, edges));
+  let late = $state.raw(null); // {key, layout} of the newest large layout that arrived
+  const syncLay = $derived(small ? layoutGraph(nodes, edges) : null);
+  const busy = $derived(!small && late?.key !== layKey);
+  const lay = $derived(syncLay ?? late?.layout ?? {pos: {}, width: 640, height: 320});
+  let inflight = ''; // key of the large layout being computed; not reactive, so a new nodes array with the same key does not start it again
+  $effect(() => {
+    if (small) { inflight = ''; runner.cancel(); return; }
+    const k = layKey;
+    if (late?.key === k) {
+      // Returning to the cached map supersedes any pending different layout.
+      if (inflight) { inflight = ''; runner.cancel(); }
+      return;
+    }
+    if (inflight === k) return;
+    inflight = k;
+    runner.run(nodes, edges).then(layout => {
+      if (inflight !== k || !layout) return;
+      inflight = '';
+      late = {key: k, layout};
+      tick().then(() => onlayout?.());
+    });
+  });
+  // Creating 2000 node groups at once is itself a long task (about 90 ms), so a newly laid out large map is drawn DRAW_BATCH nodes per frame.
+  const DRAW_BATCH = 150;
+  let shown = $state(Infinity);
+  $effect(() => {
+    const l = late; if (small || !l) { shown = Infinity; return; }
+    let n = DRAW_BATCH, raf = 0; shown = n;
+    const step = () => { n += DRAW_BATCH; shown = n; if (n < nodes.length) raf = requestAnimationFrame(step); };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  });
+  const drawn = $derived(shown >= nodes.length ? nodes : nodes.slice(0, shown));
   const curves = $derived(edgeCurves(edges));
   const byId = $derived(new Map(nodes.map(n => [n.id, n])));
   const ids = $derived(orderedIds(nodes));
@@ -32,7 +72,9 @@
   const degree = $derived.by(() => { const m = new Map(); for (const e of edges) { m.set(e.from, (m.get(e.from) ?? 0) + 1); m.set(e.to, (m.get(e.to) ?? 0) + 1); } return m; });
 </script>
 
-<div class="mem-scroll" data-map-scroll>
+<p class="sr" role="status">{busy ? `Arranging the map of ${nodes.length} entries.` : ''}</p>
+{#if busy}<p class="hint xs pad" aria-hidden="true" data-layout-busy>Arranging the map of {nodes.length} entries...{late ? ' The previous map is shown until then.' : ''}</p>{/if}
+<div class="mem-scroll" data-map-scroll aria-busy={busy}>
   <svg bind:this={svg} class="mem-svg" role="group" aria-label="{label}: {nodes.length} {nodes.length === 1 ? 'entry' : 'entries'}, {edges.length} {edges.length === 1 ? 'link' : 'links'}" viewBox="0 0 {lay.width} {lay.height}"
     width={Math.round(lay.width * zoom)} height={Math.round(lay.height * zoom)} data-width={lay.width} data-height={lay.height} data-zoom={zoom}>
     <defs>
@@ -50,7 +92,7 @@
       {/each}
     </g>
     <g class="nodes">
-      {#each nodes as n (n.id)}
+      {#each drawn as n (n.id)}
         {@const p = lay.pos[n.id]}{@const r = nodeRadius(n)}{@const c = degree.get(n.id) ?? 0}
         {#if p}
           <!-- svelte-ignore a11y_click_events_have_key_events -->

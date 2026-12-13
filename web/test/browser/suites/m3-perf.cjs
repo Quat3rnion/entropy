@@ -147,15 +147,25 @@ module.exports = suite('m3-perf', [
     await t.open({view: 'memory'}); // default limit 200: the first 200 nodes render
     await t.page.locator('[data-node]').first().waitFor({timeout: 30000});
     await t.page.waitForFunction(n => document.querySelectorAll('[data-node]').length >= n, 200, {timeout: 60000});
-    const mark0 = await t.page.evaluate(() => performance.now());
+    // Attribution (3.02): when the map says it is arranging (a worker or sliced layout), and when the 2000th node is in the DOM.
+    // A long task that starts after layoutDone is the SVG render of the nodes, not the layout.
+    const mark0 = await t.page.evaluate(() => { const m = window.__m3; m.busy = null; m.done = null;
+      new MutationObserver(() => { const now = performance.now(); if (m.busy === null && document.querySelector('[data-layout-busy]')) m.busy = now;
+        if (m.done === null && document.querySelectorAll('[data-node]').length >= 2000) m.done = now; }).observe(document.body, {childList: true, subtree: true});
+      return performance.now(); });
     const t0 = Date.now();
     await t.page.locator('.mem-filters input[type=number]').fill('2000'); // the limit filter is the honest way to ask for 2000 nodes
     await t.page.waitForFunction(n => document.querySelectorAll('[data-node]').length >= n, 2000, {timeout: 120000});
     const wall = Date.now() - t0;
     const mark1 = await t.page.evaluate(() => performance.now());
     const count = await nodeCount(t);
+    const marks = await t.page.evaluate(() => ({busy: window.__m3.busy, done: window.__m3.done}));
     const r = await collect(t);
     assert.equal(count, 2000, `rendered ${count} of 2000 nodes: the fixture or the view changed`);
-    emit('memory-2000', {nodes: 2000, layoutWallMs: wall, longTasks: taskStats(r.tasks, mark0, mark1), frames: frameStats(r.frames, mark0, mark1)});
+    const rel = x => (x === null ? null : Math.round(x - mark0));
+    const before = marks.busy ?? mark1; // tasks before the map says "arranging" are the graph read and filter; between busy and the render, the layout
+    emit('memory-2000', {nodes: 2000, layoutWallMs: wall, longTasks: taskStats(r.tasks, mark0, mark1), frames: frameStats(r.frames, mark0, mark1),
+      attribution: {arrangingShownMs: rel(marks.busy), allNodesInDomMs: rel(marks.done), taskStartsMs: r.tasks.filter(x => x.start >= mark0 && x.start <= mark1).map(x => ({at: rel(x.start), dur: Math.round(x.dur)})),
+        beforeArranging: taskStats(r.tasks, mark0, before), duringLayout: taskStats(r.tasks, before, marks.done === null ? mark1 : marks.done - 1)}});
   }}
 ]);

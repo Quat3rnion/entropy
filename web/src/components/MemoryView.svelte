@@ -1,5 +1,4 @@
 <script>
-  import {allowDiscard} from '../lib/unsaved.js';
   // Agent memory: a map of entries and typed links, filters, recall, chains, and management (GET /api/memory/graph, /stats, /recall, /chain/:id, /explain/:id and the
   // entry and link writes). Entry ids come from the loaded graph; project, agent and session scopes come from the controller lists. Nothing here is invented:
   // an absent endpoint is said so, and recall is only run on request because the controller counts every recall as an access.
@@ -16,7 +15,8 @@
   import {ui, cardChoices, projectRows, refreshAgents} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
   import {shortId} from '../lib/format.js';
-  import {KINDS, STATUS_FILTERS, LINK_KINDS, LINK_INFO, linkKey, graphQuery, recallQuery, recallTokens, chainQuery, applyFilters, tagPool, scopeOptions, sourceOptions, scopeLabel, scopeFromKey, entryOptions, kindOptions, chainView, chainLinkKeys, linkLabel, statusTone, percent} from '../lib/memory.js';
+  import {allowDiscard} from '../lib/unsaved.js';
+  import {KINDS, STATUS_FILTERS, LINK_KINDS, LINK_INFO, linkKey, graphQuery, recallQuery, recallTokens, chainQuery, applyFilters, tagPool, scopeOptions, sourceOptions, scopeLabel, scopeFromKey, entryOptions, kindOptions, chainView, chainLinkKeys, linkLabel, statusTone, percent, validLimit, LIMIT_MAX, LIMIT_DEBOUNCE_MS} from '../lib/memory.js';
 
   let graph = $state(null), graphErr = $state(''), stats = $state(null), statsErr = $state(''), loading = $state(false);
   let f = $state({scope: '', kind: '', tag: '', status: 'active', limit: 200}), tags = $state([]), sessions = $state([]);
@@ -57,6 +57,10 @@
   onMount(() => { reload(); refreshAgents(); loadSessions(); });
   $effect(() => { ui.project; loadSessions(); });
   $effect(() => { f.scope; f.kind; f.tag; f.status; f.limit; loadGraph(); });
+  // "Load at most" is applied after typing stops, and only when it is a whole number from 1 to 2000: typing 2000 does not read 2, 20 and 200 first.
+  let limitIn = $state(200);
+  const limitBad = $derived(!validLimit(limitIn));
+  $effect(() => { const v = limitIn; if (!validLimit(v) || v === f.limit) return; const t = setTimeout(() => (f.limit = v), LIMIT_DEBOUNCE_MS); return () => clearTimeout(t); });
 
   function fit() { if (!wrap) return; const w = wrap.clientWidth, el = wrap.querySelector('svg'); const full = Number(el?.dataset.width || 0); if (!w || !full) return; zoom = Math.max(0.75, Math.min(1, Math.floor((w / full) * 20) / 20)); }
   const zoomBy = d => { userZoom = true; zoom = Math.max(0.4, Math.min(1.6, Math.round((zoom + d) * 20) / 20)); };
@@ -126,8 +130,9 @@
         <Combo label="Tag" bind:value={f.tag} options={tags.map(t => ({value: t, label: t}))} clearable empty="" placeholder={tags.length ? 'Any tag' : 'No tags in the loaded map'} />
         <div class="field status-f"><span id="fs-{uid}">Status</span>
           <div class="seg scroll" role="group" aria-labelledby="fs-{uid}">{#each STATUS_FILTERS as [id, label] (id)}<button type="button" aria-pressed={f.status === id} onclick={() => (f.status = id)}>{label}</button>{/each}</div></div>
-        <label class="field narrow-field"><span>Load at most</span><input type="number" min="10" max="2000" step="10" bind:value={f.limit}></label>
+        <label class="field narrow-field"><span>Load at most</span><input type="number" min="1" max={LIMIT_MAX} step="1" bind:value={limitIn} aria-invalid={limitBad ? 'true' : undefined} aria-describedby={limitBad ? `lim-h-${uid}` : undefined}></label>
         {#if filtered}<div class="field"><span class="sr">Clear filters</span><button type="button" class="btn small" onclick={() => { f.scope = ''; f.kind = ''; f.tag = ''; f.status = 'active'; }}>Clear filters</button></div>{/if}
+        {#if limitBad}<p class="bad-t xs lim-problem" id="lim-h-{uid}" data-limit-problem>Load at most: enter a whole number from 1 to {LIMIT_MAX}. The map keeps {f.limit}.</p>{/if}
       </form>
 
       {#if graphErr}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-graph-error>{missing ? 'This controller has no memory endpoint (HTTP 404). It may be older than linked memory. ' : 'The memory map could not be read. '}{graphErr}</p>{/if}
@@ -150,7 +155,7 @@
           <div class="empty left" data-empty><h3>{graph.nodes.length ? 'No entry matches the filters' : filtered ? 'No entry matches the filters' : 'No memory yet'}</h3>
             <p>{graph.nodes.length ? 'Choose another status or tag, or clear the filters.' : filtered ? 'Clear a filter to see more.' : 'Agents add memory as they work, and you can add an entry yourself with New entry.'}</p></div>
         {:else if mode === 'map'}
-          <MemoryMap nodes={view.nodes} edges={view.edges} selected={sel} hl={hlIds} {hlEdges} {zoom} onselect={open} onclose={close} />
+          <MemoryMap nodes={view.nodes} edges={view.edges} selected={sel} hl={hlIds} {hlEdges} {zoom} onselect={open} onclose={close} onlayout={() => { if (!userZoom) fit(); }} />
         {:else}
           <ul class="plain mem-list" aria-label="Memory entries">
             {#each view.nodes as n (n.id)}
