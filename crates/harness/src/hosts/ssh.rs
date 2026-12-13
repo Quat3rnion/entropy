@@ -344,6 +344,12 @@ fn ssh_program(name: &str) -> Result<PathBuf, String> {
 fn command(program: &Path) -> Command {
     let mut command = Command::new(program);
     command.env_clear();
+    // Windows OpenSSH exits 255 before connecting without ProgramData.
+    for name in ["SystemRoot", "ProgramData"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command
 }
 
@@ -762,6 +768,53 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a disposable loopback sshd and ENTROPY_SSH_FIXTURE directory"]
+    fn windows_loopback_requires_the_pinned_host_key() {
+        let dir = PathBuf::from(std::env::var_os("ENTROPY_SSH_FIXTURE").unwrap());
+        let host = Host {
+            id: "entropy-fixture".into(),
+            address: "127.0.0.1".into(),
+            port: 22414,
+            user: "entropytest".into(),
+            name: "fixture".into(),
+            project_id: "fixture".into(),
+            key_ref: "client".into(),
+            tags: Default::default(),
+            hypervisor_id: None,
+            runbooks: Default::default(),
+            max_dry_run_minutes: 1,
+            pin: None,
+            candidate: None,
+        };
+        let public = |file: &str| {
+            std::fs::read_to_string(dir.join(file))
+                .unwrap()
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let expected = public("host.pub");
+        assert_eq!(scan(&host).unwrap().0, expected);
+        let key = key_file(&dir, &host.key_ref).unwrap();
+        assert!(std::fs::read(&key)
+            .unwrap()
+            .starts_with(crate::dpapi::KEY_FILE_TAG));
+        let known = dir.join("known_hosts");
+        let connect = |pin: &str| {
+            std::fs::write(&known, format!("{} {pin}\n", host.id)).unwrap();
+            run(&host, &key, &known, &["whoami".into()], false, &|| Ok(())).unwrap()
+        };
+        let accepted = connect(&expected);
+        assert!(accepted.success(), "{}", accepted.stderr);
+        assert_eq!(accepted.stdout.trim(), host.user);
+        let rejected = connect(&public("client.pub"));
+        assert_eq!(rejected.code, Some(255));
+        assert!(rejected.stderr.contains("Host key verification failed"));
+    }
 
     fn keyscan_line() -> &'static str {
         "target.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureFixtureFixtureFixtureFixture1"
