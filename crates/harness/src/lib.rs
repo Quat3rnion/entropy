@@ -146,6 +146,7 @@ pub mod windows_exec_seam {
         powershell_program, run_confined, run_unconfined, spawn_script, Job,
     };
 }
+#[cfg(any(windows, all(test, target_os = "linux")))]
 mod windows_terminal;
 /// Narrow seam for the Windows-only integration test
 /// `tests/windows_terminal.rs`; not part of the public API.
