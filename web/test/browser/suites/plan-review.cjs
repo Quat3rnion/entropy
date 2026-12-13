@@ -326,7 +326,11 @@ module.exports = suite('plan-review', [
     assert.equal((sub ?? '').trim(), 'proposed', 'ghost nodes never claim a real card status');
     const dash = await ghost.locator('[data-node] .nbox').first().evaluate(el => getComputedStyle(el).strokeDasharray);
     assert.match(dash, /^[3-9]/, 'ghost boxes are dashed: nothing is written yet');
-    assert.match(await ghost.locator('svg.graph').getAttribute('aria-label') ?? '', /Proposed card graph/);
+    assert.match(await ghost.locator('.graph-box').getAttribute('aria-label') ?? '', /Proposed card graph/);
+    // 2.05: proposed cards stay read-only: no button role, no tab stop, and the list names them without controls.
+    assert.equal(await ghost.getByRole('button', {name: /Inspect the deck|Replace the deck/}).count(), 0, 'a proposed card is offered as a control');
+    assert.equal(await ghost.locator('[data-node][tabindex="0"]').count(), 0, 'a proposed card is a tab stop');
+    assert.match(await ghost.getByRole('list', {name: 'Dependencies'}).innerText(), /Replace the deck\s+waits for\s+Inspect the deck/);
     assert.match(await detail.innerText(), /None of these cards exists yet\./);
     const generate = detail.getByRole('button', {name: 'Confirm & generate'});
     assert.ok(await generate.isDisabled(), 'generation must be disabled for a Viewer');

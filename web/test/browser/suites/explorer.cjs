@@ -2,7 +2,8 @@ const cardMoves = require('../../fixtures/controller-card-moves.json');
 // File explorer, path picker, kanban sections with drag and keyboard moves, and the dependency graph.
 // Tests named WRITE create data through the API or the UI of a SCRATCH controller (ALLOW_WRITES=1). The rest only read,
 // and mock refusals or delays in the browser with page.route, so no write reaches the controller.
-const {suite, assert, Skip, BASE, getJson, coveredShare} = require('../lib.cjs');
+const {suite, assert, Skip, BASE, getJson, coveredShare, blockWrites} = require('../lib.cjs');
+const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'explorer');
 const {explanation} = require('./_shared.cjs');
@@ -436,8 +437,8 @@ module.exports = suite('explorer', [
   {name: 'graph: a cycle and a missing parent are drawn and explained (mocked board)', boardMode: 'graph', needs: ['cards'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await fake(t.page).route(['GET /api/board'], async r => { const resp = await r.fetch(); const b = await resp.json(); const [x, y] = b.cards; b.cards = [{...x, ...cardMoves.ready, dependencies: [y.id]}, {...y, ...cardMoves.ready, dependencies: [x.id, 'card-ghost-0000']}]; b.decisions = []; await json(r, b); }, {url: /\/api\/board\?/});
     await t.open(); await t.page.locator('.graph [data-node]').first().waitFor(); assert.match(await t.page.locator('[data-graph-note=cycle]').innerText(), /Dependency cycle/); assert.equal(await t.page.locator('.graph path.edge.cycle').count(), 1); assert.match(await t.page.locator('[data-graph-note=missing]').innerText(), /1 dependency target is not among the loaded cards/);
-    assert.equal(await t.page.locator('.graph [data-node].missing').count(), 1); assert.equal(await t.page.locator('.graph [data-node]').count(), 3); assert.equal((await t.page.locator('.graph [data-node].missing').getAttribute('aria-disabled')), 'true');
-    await t.page.getByText('Connectors as a list').click(); assert.match(await t.page.locator('.graph-list').innerText(), /cycle/); await t.shot('ex-graph-cycle.png');
+    assert.equal(await t.page.locator('.graph [data-node].missing').count(), 1); assert.equal(await t.page.locator('.graph [data-node]').count(), 3); const miss = t.page.locator('.graph [data-node].missing'); assert.equal(await miss.getAttribute('role'), 'img', 'a placeholder is not a selectable card'); assert.equal(await miss.getAttribute('tabindex'), null); assert.match(await miss.getAttribute('aria-label'), /^Missing card .*not among the loaded cards/);
+    assert.ok(await t.page.locator('.graph-list').isVisible(), 'the dependency list is collapsed'); assert.match(await t.page.locator('.graph-list').innerText(), /cycle/); assert.match(await t.page.locator('.graph-list').innerText(), /not loaded/); await t.shot('ex-graph-cycle.png');
   }},
   {name: 'graph: filters hide nodes and the page counts the connectors it could not draw; archived cards stay out until shown', boardMode: 'graph', needs: ['cards'], fn: async t => {
     await t.open(); const total = await t.page.locator('.graph [data-node]').count(); const dep = t.data.cards.find(c => c.status !== 'archived' && c.dependencies.length); if (!dep) throw new Skip('no dependency');
@@ -445,8 +446,49 @@ module.exports = suite('explorer', [
     if (parent && parent.status !== dep.status && parent.status !== 'archived') assert.match(await t.page.locator('[data-graph-note=hidden]').innerText(), /hidden because a card is filtered out/);
     await t.page.getByRole('button', {name: /Clear 1 filter/}).click(); const arch = t.data.cards.filter(c => c.status === 'archived').length; assert.equal(await t.page.locator('.graph [data-node]').count(), total); if (arch) { await t.page.getByRole('checkbox', {name: /Show archived/}).check(); assert.equal(await t.page.locator('.graph [data-node]').count(), total + arch); }
   }},
-  {name: 'graph at 360px: the page does not overflow, the graph box stays inside the viewport and Fit scales the layout down', boardMode: 'graph', viewports: ['mobile'], needs: ['cards'], fn: async t => {
-    await t.open(); assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth) <= 360); const b = await t.page.locator('.graph-box').boundingBox(); assert.ok(b.x >= 0 && b.x + b.width <= 360.5, JSON.stringify(b)); const k = await t.page.evaluate(() => +document.querySelector('.graph > g').getAttribute('transform').match(/scale\(([-\d.]+)\)/)[1]); assert.ok(k <= 1, 'graph is larger than 100%: ' + k); const w = await t.page.evaluate(() => { const g = document.querySelector('.graph > g').getBoundingClientRect(), b = document.querySelector('.graph-box').getBoundingClientRect(); return {g: g.width, b: b.width}; }); assert.ok(w.g <= w.b + 1, 'Fit left the layout wider than the box: ' + JSON.stringify(w));
+  {name: 'graph at 360px: the page does not overflow, the graph box stays inside the viewport and Fit scales the layout down on request', boardMode: 'graph', viewports: ['mobile'], needs: ['cards'], fn: async t => {
+    await t.open(); assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth) <= 360); const b = await t.page.locator('.graph-box').boundingBox(); assert.ok(b.x >= 0 && b.x + b.width <= 360.5, JSON.stringify(b)); const k = await t.page.evaluate(() => +document.querySelector('.graph > g').getAttribute('transform').match(/scale\(([-\d.]+)\)/)[1]); assert.ok(k <= 1, 'graph is larger than 100%: ' + k); await t.page.getByRole('button', {name: 'Fit'}).click(); const w = await t.page.evaluate(() => { const g = document.querySelector('.graph > g').getBoundingClientRect(), b = document.querySelector('.graph-box').getBoundingClientRect(); return {g: g.width, b: b.width}; }); assert.ok(w.g <= w.b + 1, 'Fit left the layout wider than the box: ' + JSON.stringify(w));
     await t.page.locator('.graph-box').evaluate(e => e.scrollIntoView({block: 'start'})); const cov = await t.page.evaluate(coveredShare, '.graph-box'); assert.ok(cov.ok >= cov.total - 1, 'graph covered by ' + cov.bad.join(', '));
+  }},
+  // 2.05: the graph is a group of selectable cards, opens at a readable size on a phone, and lists every dependency as controls.
+  {name: 'graph a11y: the accessibility tree exposes each card as a button that names its dependencies, and the visible dependency list selects cards', boardMode: 'graph', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
+    await t.open(); const child = t.data.cards.find(c => c.status !== 'archived' && c.dependencies.length >= 2) ?? t.data.cards.find(c => c.status !== 'archived' && c.dependencies.length); if (!child) throw new Skip('no dependency');
+    const parent = t.data.cards.find(c => c.id === child.dependencies[0]); if (!parent || parent.status === 'archived') throw new Skip('the parent is not drawn');
+    const graph = t.page.getByRole('group', {name: /^Dependency graph with \d+ cards/}); await graph.waitFor();
+    const btn = graph.getByRole('button', {name: new RegExp('^' + esc(child.title) + ', status ')}); assert.equal(await btn.count(), 1, 'the card is not a button in the accessibility tree');
+    assert.match(await btn.getAttribute('aria-label'), new RegExp('Depends on [^.]*' + esc(parent.title)), 'the card does not name what it waits for');
+    assert.match(await graph.getByRole('button', {name: new RegExp('^' + esc(parent.title) + ', status ')}).getAttribute('aria-label'), new RegExp('Blocks [^.]*' + esc(child.title)));
+    assert.equal(await t.page.locator('.graph [data-node][tabindex="0"]').count(), 1, 'one roving tab stop for the cards');
+    const list = t.page.getByRole('list', {name: 'Dependencies'}); assert.ok(await list.isVisible(), 'the dependency list is collapsed or missing');
+    const row = list.getByRole('listitem').filter({hasText: parent.title}).filter({hasText: child.title}).first(); assert.match(await row.innerText(), /waits for|blocks/);
+    await row.getByRole('button', {name: child.title, exact: true}).click(); await t.page.getByRole('complementary', {name: 'Card inspector'}).getByRole('heading', {name: child.title}).waitFor();
+    await t.shot(`ex-graph-a11y-${t.vpName}.png`);
+  }},
+  {name: 'graph on a phone: the first view is readable and says it shows part of the graph; arrow keys walk to the last layer and keep the focused card in view', boardMode: 'graph', viewports: ['mobile'], needs: ['cards'], fn: async t => {
+    await t.open(); await t.page.locator('.graph-box').evaluate(e => e.scrollIntoView({block: 'start'}));
+    const k = await t.page.evaluate(() => +document.querySelector('.graph > g').getAttribute('transform').match(/scale\(([-\d.]+)\)/)[1]); assert.ok(k >= 0.9, 'the graph opens at ' + Math.round(k * 100) + '%, too small to read');
+    const sub = await t.page.locator('.graph .node .t-sub').first().evaluate(e => parseFloat(getComputedStyle(e).fontSize) * +document.querySelector('.graph > g').getAttribute('transform').match(/scale\(([-\d.]+)\)/)[1]); assert.ok(sub >= 10, 'node text renders at ' + sub.toFixed(1) + 'px');
+    const nodes = await t.page.evaluate(() => [...document.querySelectorAll('.graph [data-node][role=button]')].map(n => ({id: n.dataset.node, x: +n.getAttribute('transform').match(/translate\(([-\d.]+)/)[1]})));
+    const maxX = Math.max(...nodes.map(n => n.x)), left = nodes.reduce((a, b) => (b.x < a.x ? b : a)); if (maxX === left.x) throw new Skip('one layer only');
+    assert.match(await t.page.locator('[data-graph-note=partial]').innerText(), /part of the graph/);
+    const inView = () => t.page.evaluate(() => { const r = document.activeElement.querySelector('.nbox').getBoundingClientRect(), b = document.querySelector('.graph-box').getBoundingClientRect(); return r.left >= b.left - 1 && r.right <= b.right + 1 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1; });
+    await t.page.locator(`.graph [data-node="${left.id}"]`).focus(); let x = left.x;
+    for (let i = 0; i < nodes.length && x < maxX; i++) { await t.page.keyboard.press('ArrowRight'); await t.page.waitForTimeout(30); x = await t.page.evaluate(() => +document.activeElement.getAttribute('transform').match(/translate\(([-\d.]+)/)[1]); assert.ok(await inView(), 'the focused card is outside the graph box'); }
+    assert.equal(x, maxX, 'arrow keys did not reach the last layer'); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('tabindex')), '0', 'the roving tab stop did not follow focus');
+    await t.shot('ex-graph-mobile-walk.png'); await t.page.keyboard.press('Enter'); await t.page.getByRole('complementary', {name: 'Card inspector'}).waitFor();
+  }},
+  {name: 'graph touch: at 360px a tap on a dependency in the list opens that card, and the list text and targets stay readable', boardMode: 'graph', viewports: ['mobile'], needs: ['cards'], fn: async t => {
+    const child = t.data.cards.find(c => c.status !== 'archived' && c.dependencies.some(d => t.data.cards.some(p => p.id === d && p.status !== 'archived'))); if (!child) throw new Skip('no drawn dependency');
+    const ctx = await t.browser.newContext({viewport: t.vp, hasTouch: true, isMobile: true}); await blockWrites(ctx, t.writes);
+    await ctx.addInitScript(() => { try { localStorage.setItem('entropy.operator.v2', JSON.stringify({boardMode: 'graph', celebrate: false, fireworkSounds: false})); } catch {} });
+    const page = await ctx.newPage();
+    try {
+      await page.goto(`${BASE}?project=${encodeURIComponent(t.data.projectId)}`); await page.locator('.graph .node').first().waitFor({timeout: 15000});
+      const list = page.getByRole('list', {name: 'Dependencies'}); const b = list.getByRole('button', {name: child.title, exact: true}).first(); await b.scrollIntoViewIfNeeded();
+      const m = await b.evaluate(e => ({h: e.getBoundingClientRect().height, f: parseFloat(getComputedStyle(e).fontSize)})); assert.ok(m.h >= 24 && m.f >= 12, 'list target too small: ' + JSON.stringify(m));
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= t.vp.width, 'the list overflows the page');
+      await b.tap(); await page.getByRole('complementary', {name: 'Card inspector'}).getByRole('heading', {name: child.title}).waitFor();
+      if (process.env.SHOT_DIR) await page.screenshot({path: require('path').join(process.env.SHOT_DIR, 'ex-graph-touch-mobile.png')});
+    } finally { await ctx.close(); }
   }}
 ]);
