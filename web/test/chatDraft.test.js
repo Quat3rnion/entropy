@@ -2,6 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createDrafts} from '../src/lib/chatDraft.js';
 
+test('an edit queued during a save compares against the acknowledged write', async () => {
+  const writes = [];
+  let finish;
+  const draft = createDrafts(async (_, options) => {
+    writes.push(JSON.parse(options.body));
+    if (writes.length === 1) await new Promise(resolve => { finish = resolve; });
+  }).forSession('op', 'project', 'session');
+  draft.edit('first');
+  const saving = draft.flush();
+  draft.edit('first!');
+  finish();
+  await saving;
+  assert.deepEqual(writes, [{text: 'first', expected: null}, {text: 'first!', expected: 'first'}]);
+});
+
 test('an older controller read cannot replace an edit; only draft text goes to the scoped route', async () => {
   const calls = [];
   let finishRead;

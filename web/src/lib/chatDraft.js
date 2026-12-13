@@ -37,14 +37,13 @@ export function createDrafts(request = api) {
           // With nothing confirmed there is nothing to discard, so it is a no-op.
           const wire = op.discard
             ? (seen === null ? null : {method: 'DELETE', body: JSON.stringify({text: seen})})
-            : op;
+            : {method: 'PUT', body: JSON.stringify({text: op.text, expected: seen})};
           try {
-            if (wire) await request(path, {...wire, keepalive});
+            if (wire) await request(path, {...wire, keepalive: keepalive || wire.body.length <= 16000});
+            // A newer local edit can replace pending while this request is
+            // in flight. Its comparison must still include our accepted edit.
+            seen = op.discard ? null : op.text;
             if (op === pending) {
-              // A landed save becomes the new confirmed version; a landed
-              // discard leaves no draft confirmed.
-              if (op.method === 'PUT') seen = JSON.parse(op.body).text;
-              if (op.method === 'DELETE') seen = null;
               pending = afterSave; afterSave = null; if (!pending) notify('saved');
             }
           } catch (e) {
@@ -116,7 +115,7 @@ export function createDrafts(request = api) {
         return text;
       },
       edit(value) {
-        change(value, {method: 'PUT', body: JSON.stringify({text: value, expected: seen})});
+        change(value, {method: 'PUT', text: value});
         timer = setTimeout(flush, 320);
       },
       discard() { performDiscard(); },

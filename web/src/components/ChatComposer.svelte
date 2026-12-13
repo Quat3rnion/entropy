@@ -73,8 +73,16 @@
       if (visit === epoch && before === edits && current.revision === rev && session === sid) text = value;
     });
     const leave = () => { void current.flush(true); };
+    const hidden = () => { if (document.visibilityState === 'hidden') leave(); };
+    document.addEventListener('visibilitychange', hidden);
     window.addEventListener('pagehide', leave);
-    return () => { epoch++; window.removeEventListener('pagehide', leave); void current.flush(); off(); };
+    return () => {
+      epoch++;
+      document.removeEventListener('visibilitychange', hidden);
+      window.removeEventListener('pagehide', leave);
+      void current.flush();
+      off();
+    };
   });
   function setText(value) {
     text = value; edits++;
@@ -185,6 +193,9 @@
   }
   async function upload(file) {
     const key = uid + Math.random(), session = sid, visit = epoch;
+    // Start saving the typed prompt before the upload can complete. The
+    // attachment token belongs only to this tab, not the restored draft.
+    void draft?.flush();
     uploading = [...uploading, {key, name: file.name}];
     try {
       const data = await toBase64(file), mime = file.type || 'application/octet-stream';

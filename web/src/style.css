@@ -1273,6 +1273,11 @@ dialog.dialog::backdrop { background: var(--scrim); }
   .c-bar-l .cpop-v { max-width: 18ch; }
   .c-head .cpop-panel { left: var(--s-2); }
 }
+/* On short phones the active jobs strip and draft controls need the space
+   above the transcript's readable minimum. Keep the footer clear. */
+@media (max-width: 760px) and (max-height: 600px) {
+  .console > .chat-wrap { min-height: 5rem; }
+}
 
 /* Tool calls (M7.28): one ToolCallRow in chat, recorded sessions, card transcripts and the Sessions view. Summary first, formatted output on
    expand, the exact data only behind Raw. */

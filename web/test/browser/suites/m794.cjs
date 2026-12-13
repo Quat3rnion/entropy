@@ -105,8 +105,10 @@ module.exports = suite('m794', [
     const id = 'ses-profile-fixture';
     const session = {...H.SESS(id, 'Profile chat'), project: t.data.projectId};
     const calls = [];
-    await fake(t.page).route(['GET /api/sessions'], route => json(route, [session]), {url: '**/api/sessions?project=*'});
-    await fake(t.page).route(['GET /api/sessions/{session}/transcript'], route => json(route, [{role: 'assistant', at: new Date().toISOString(), text: 'Earlier reply stays.'}]), {url: `**/api/sessions/${id}/transcript`});
+    H.fakeChat(t, {
+      sessions: [session],
+      transcript: {[id]: [{role: 'assistant', at: new Date().toISOString(), text: 'Earlier reply stays.'}]}
+    });
     await fake(t.page).route(['PUT /api/sessions/{id}/profile'], route => {
       const body = route.request().postDataJSON();
       calls.push(['switch', body]);
