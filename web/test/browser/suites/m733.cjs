@@ -99,6 +99,9 @@ const ready = t => t.page.locator('[data-stats-summary]').waitFor({timeout: 1000
 const last = st => new URL(st.urls[st.urls.length - 1]).searchParams;
 const waitQuery = async (t, st, fn, what) => { for (let i = 0; i < 40; i++) { if (st.urls.length && fn(last(st))) return last(st); await t.page.waitForTimeout(100); } assert.fail(`request query never matched: ${what}; last ${st.urls[st.urls.length - 1]}`); };
 const tile = (t, k) => t.page.locator(`[data-tile=${k}]`);
+// 2.04: on a phone the advanced filters are behind a disclosure. Open it when it is there and closed.
+const moreFilters = t => t.page.locator('[data-stats-more]');
+const showFilters = async t => { const b = moreFilters(t); if (await b.count() && await b.getAttribute('aria-expanded') === 'false') await b.click(); };
 
 module.exports = suite('m733', [
   {name: 'Panel polish: a Stats poll keeps the current summary and refresh control stable', viewports: ['mobile'], needs: ['project'], fn: async t => {
@@ -311,7 +314,7 @@ module.exports = suite('m733', [
   }},
   {name: 'm733 keyboard: presets, the chart plot (arrows read buckets), the calendar (arrows move days, Enter narrows), sort headers and the project select work without a mouse', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = mock(t); await open(t); await ready(t);
-    await t.page.locator('[data-preset="30d"]').focus(); await t.page.keyboard.press('Enter'); await waitQuery(t, st, p => Math.abs(Date.parse(p.get('to')) - Date.parse(p.get('from')) - 30 * DAY) < 5000, '30d by key');
+    await showFilters(t); await t.page.locator('[data-preset="30d"]').focus(); await t.page.keyboard.press('Enter'); await waitQuery(t, st, p => Math.abs(Date.parse(p.get('to')) - Date.parse(p.get('from')) - 30 * DAY) < 5000, '30d by key');
     const plot = t.page.locator('[data-stats-chart=usage] [data-chart-plot]'); await plot.focus();
     const tip = t.page.locator('[data-stats-chart=usage] [data-chart-tip]'); await tip.waitFor(); const lastText = await tip.innerText();
     await t.page.keyboard.press('ArrowLeft'); assert.notEqual(await tip.innerText(), lastText, 'Left did not move the bucket'); await t.page.keyboard.press('Home');
@@ -324,7 +327,7 @@ module.exports = suite('m733', [
     await t.page.keyboard.press('Enter'); await waitQuery(t, st, p => p.get('from') === `${d2}T00:00:00.000Z`, 'Enter on a day');
     const th = t.page.locator('[data-stats-table=model] [data-sort-key=requests]'); await th.focus(); await t.page.keyboard.press('Enter');
     assert.equal(await t.page.locator('[data-stats-table=model] th[aria-sort]').innerText().then(s => s.trim().startsWith('Requests')), true);
-    const combo = t.combo('Project'); await combo.scrollIntoViewIfNeeded(); await t.page.waitForTimeout(250); await combo.focus(); await t.page.locator('ul[role=listbox]').waitFor(); await t.page.keyboard.type('Infra'); await t.page.waitForTimeout(100);
+    await showFilters(t); const combo = t.combo('Project'); await combo.scrollIntoViewIfNeeded(); await t.page.waitForTimeout(250); await combo.focus(); await t.page.locator('ul[role=listbox]').waitFor(); await t.page.keyboard.type('Infra'); await t.page.waitForTimeout(100);
     assert.match(await t.page.locator('ul[role=listbox] li.on').innerText(), /Infra scripts/); await t.page.keyboard.press('Enter');
     await waitQuery(t, st, p => p.get('project') === INFRA.id, 'project by keyboard');
     await noOverflow(t);
@@ -337,6 +340,37 @@ module.exports = suite('m733', [
     const hs = await t.page.locator('.hm-scroll').evaluate(e => ({sw: e.scrollWidth, cw: e.clientWidth, sl: e.scrollLeft})); assert.ok(hs.sw <= hs.cw || hs.sl > 0, 'the calendar does not start at the latest week');
     await t.shot('m733-top-mobile.png'); await t.page.locator('[data-stats-models]').scrollIntoViewIfNeeded(); await t.shot('m733-models-mobile.png');
     await t.page.locator('[data-prices]').scrollIntoViewIfNeeded(); await t.shot('m733-prices-mobile.png');
+  }},
+  {name: '2.04 stats at 360x800: the summary comes before the advanced filters; the closed filters say the range, scope and count and keep a deep link', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const vh = t.vp.height, inView = sel => t.page.locator(sel).first().evaluate((e, h) => { const r = e.getBoundingClientRect(); return r.height > 0 && r.top >= 0 && r.bottom <= h; }, vh);
+    const st = mock(t); await open(t); await ready(t); await t.page.evaluate(() => scrollTo(0, 0));
+    assert.ok(await inView('[data-tile=cost]'), 'the first summary tile is not on the first phone screen');
+    const more = moreFilters(t); assert.equal(await more.count(), 1, 'no filter disclosure at 360px'); assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    assert.ok(await t.page.locator('[data-stats-presets]').isHidden(), 'the advanced filters are open on a phone');
+    assert.match(await t.page.locator('[data-stats-scope]').innerText(), /all projects · the last 7d/); assert.equal(await more.locator('[data-filter-count]').count(), 0, 'a count shows with default filters');
+    await t.shot('m204-stats-closed-mobile.png');
+    // A deep link with custom filters: the count and summary show it while closed; opening shows the chosen values; closing and opening keeps them.
+    await open(t, 'range=30d&kind=chat&bucket=week'); await ready(t); await t.page.evaluate(() => scrollTo(0, 0));
+    await waitQuery(t, st, p => p.get('kind') === 'chat' && p.get('bucket') === 'week', 'deep link');
+    assert.equal(await moreFilters(t).locator('[data-filter-count]').innerText(), '3'); assert.match(await moreFilters(t).getAttribute('aria-label') ?? await moreFilters(t).innerText(), /3/);
+    assert.match(await t.page.locator('[data-stats-scope]').innerText(), /the last 30d/); assert.ok(await inView('[data-tile=cost]'), 'the summary is pushed down by a deep link');
+    assert.ok(await t.page.getByRole('button', {name: 'Reset'}).isEnabled(), 'Reset is not reachable while the filters are closed');
+    await moreFilters(t).focus(); await t.page.keyboard.press('Enter'); assert.equal(await moreFilters(t).getAttribute('aria-expanded'), 'true');
+    assert.equal(await t.page.locator('[data-stats-kind]').getByRole('button', {name: 'Chat'}).getAttribute('aria-pressed'), 'true'); assert.equal(await t.page.locator('[data-preset="30d"]').getAttribute('aria-pressed'), 'true');
+    await t.shot('m204-stats-open-mobile.png');
+    await t.page.keyboard.press('Enter'); assert.ok(await t.page.locator('[data-stats-presets]').isHidden()); await moreFilters(t).click();
+    assert.equal(await t.page.locator('[data-stats-bucket]').getByRole('button', {name: 'Week'}).getAttribute('aria-pressed'), 'true', 'a filter was lost on reopening');
+    await t.page.getByRole('button', {name: 'Reset'}).click(); await waitQuery(t, st, p => p.get('kind') === null && p.get('bucket') === null, 'reset'); assert.equal(await moreFilters(t).locator('[data-filter-count]').count(), 0);
+    await noOverflow(t);
+  }},
+  {name: '2.04 stats at 360x800: an empty range says so on the first screen', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = mock(t); st.fx = {...st.fx, totals: {...st.fx.totals, requests: 0, unpriced_requests: 0}, by_model: [], by_project: [], by_provider: [], by_kind: [], by_agent: [], tools: [], heatmap: []};
+    await open(t); await t.page.locator('[data-stats-empty]').waitFor(); await t.page.evaluate(() => scrollTo(0, 0));
+    const r = await t.page.locator('[data-stats-empty]').evaluate(e => e.getBoundingClientRect().bottom); assert.ok(r <= t.vp.height, `the empty state is below the first screen: ${r}`);
+    await t.shot('m204-stats-empty-mobile.png');
+  }},
+  {name: '2.04 stats on a desktop: the filters stay open with no disclosure', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    mock(t); await open(t); await ready(t); assert.equal(await moreFilters(t).count(), 0); assert.ok(await t.page.locator('[data-stats-presets]').isVisible());
   }},
   {name: 'm733 states: 404 says the controller has no statistics endpoint; a 500 shows the error with Retry; an empty range says nothing was recorded; the palette opens Stats', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     let mode = 404; const urls = [];

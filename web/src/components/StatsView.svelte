@@ -29,6 +29,13 @@
   const sorts = $state({model: {key: 'costTotal', dir: 'desc'}, project: {key: 'requests', dir: 'desc'}, provider: {key: 'requests', dir: 'desc'}, capability: {key: 'cost', dir: 'desc'}, phase: {key: 'requests', dir: 'desc'}, kind: {key: 'requests', dir: 'desc'}, agent: {key: 'requests', dir: 'desc'}, tools: {key: 'calls', dir: 'desc'}});
   const seen = new Map(); let seenRev = $state(0);
 
+  // 2.04: on a phone the advanced filters close behind a disclosure, so the summary is on the first screen. The header keeps the
+  // range, scope, active count and Reset. The filter values live in `filters` and the address, so closing never drops them.
+  const NARROW = '(max-width: 760px)';
+  let narrow = $state(typeof matchMedia !== 'undefined' && matchMedia(NARROW).matches), moreOpen = $state(false);
+  $effect(() => { const mq = matchMedia(NARROW), set = () => (narrow = mq.matches); set(); mq.addEventListener('change', set); return () => mq.removeEventListener('change', set); });
+  const FILTER_KEYS = ['range', 'project', 'kind', 'provider', 'model', 'bucket', 'phase'];
+  const activeCount = $derived(FILTER_KEYS.filter(k => (filters[k] ?? (k === 'phase' ? 'all' : '')) !== (DEFAULT_FILTERS[k] ?? 'all')).length);
   const cProblem = $derived(customProblem(cFrom, cTo));
   const tz = localZone();
   const bucket = $derived(data?.range?.bucket ?? (filters.bucket !== 'auto' ? filters.bucket : defaultBucket(rangeOf(filters))));
@@ -133,8 +140,8 @@
 
   <section class="panel" aria-labelledby="sf-h" data-stats-filters>
     <header><span class="cluster"><h2 id="sf-h">Filters</h2><span class="hint xs" data-stats-scope>{scopeText} · {rangeText}{loadedAt ? ` · read ${relTime(new Date(loadedAt).toISOString(), ui.now)}` : ''}</span></span>
-      <span class="cluster"><button class="btn small" onclick={() => { filters = {...DEFAULT_FILTERS}; cFrom = ''; cTo = ''; customOpen = false; }} disabled={JSON.stringify(filters) === JSON.stringify(DEFAULT_FILTERS)}>Reset</button><button class="btn small" onclick={load} disabled={loading} data-stats-refresh>{loading ? 'Reading...' : 'Refresh'}</button></span></header>
-    <div class="body st-filters">
+      <span class="cluster">{#if narrow}<button class="btn small" type="button" aria-expanded={moreOpen} aria-controls="sf-body" onclick={() => (moreOpen = !moreOpen)} data-stats-more>{moreOpen ? 'Hide filters' : 'Filters'}{#if activeCount}<span class="count" aria-hidden="true" data-filter-count>{activeCount}</span><span class="sr">, {activeCount} changed</span>{/if}</button>{/if}<button class="btn small" onclick={() => { filters = {...DEFAULT_FILTERS}; cFrom = ''; cTo = ''; customOpen = false; }} disabled={JSON.stringify(filters) === JSON.stringify(DEFAULT_FILTERS)}>Reset</button><button class="btn small" onclick={load} disabled={loading} data-stats-refresh>{loading ? 'Reading...' : 'Refresh'}</button></span></header>
+    <div class="body st-filters" id="sf-body" hidden={narrow && !moreOpen}>
       <div class="field"><span id="sf-range">Range</span>
         <div class="seg scroll" role="group" aria-labelledby="sf-range" data-stats-presets>
           {#each PRESETS as [id, label] (id)}<button type="button" aria-pressed={filters.range === id} onclick={() => preset(id)} data-preset={id}>{label}</button>{/each}
@@ -307,4 +314,6 @@
 <style>
   /* A hint under one filter must not push the other filters down. */
   .st-fgrid { align-items: start; }
+  /* 2.04: closed advanced filters on a phone. */
+  .st-filters[hidden] { display: none; }
 </style>

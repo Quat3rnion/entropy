@@ -96,6 +96,18 @@ const panelTab = (t, name) => t.page.getByRole('tab', {name, exact: true});
 const countNodes = t => t.page.locator('[data-node]').count();
 const lastGet = (st, re) => [...st.gets].reverse().find(g => re.test(g));
 const titles = t => t.page.locator('[data-node]').evaluateAll(es => es.map(e => e.dataset.title).sort());
+// 2.04: on a phone the memory filters are behind a disclosure. Open it when it is there and closed.
+const moreFilters = t => t.page.locator('[data-memory-more]');
+const showFilters = async t => { const b = moreFilters(t); if (await b.count() && await b.getAttribute('aria-expanded') === 'false') await b.click(); };
+const inView = (t, sel) => t.page.locator(sel).evaluateAll(nodes => {
+  const top = document.querySelector('.chrome').getBoundingClientRect().bottom;
+  const bottom = document.querySelector('.foot').getBoundingClientRect().top;
+  return nodes.some(node => {
+    const el = node.querySelector('.shape') ?? node, r = el.getBoundingClientRect();
+    return r.height > 0 && r.top >= top && r.bottom <= bottom && r.left >= 0 && r.right <= innerWidth &&
+      node.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+  });
+});
 async function openEntry(t, title) { await node(t, title).click(); await detail(t).waitFor(); await t.page.locator('[data-detail-title]').waitFor(); }
 
 module.exports = suite('memory', [
@@ -177,7 +189,7 @@ module.exports = suite('memory', [
 
   // ================= Filters =================
   {name: 'memory filters: scope and kind go to the controller as query values, never an empty scope; tag filters; status "all" asks for inactive entries; clear resets', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = await open(t); assert.ok(!st.gets.some(g => /scope=(&|$)/.test(g)), 'an empty scope was sent'); await pick(t, 'Scope', new RegExp('^project ' + PN(t))); await t.page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 3); assert.equal(lastGet(st, /^\/graph/), `/graph?scope=project:${P(t)}&limit=200`); assert.deepEqual(await titles(t), ['Deploys happen on Tuesdays', 'Promised the audit by Friday', 'Rollback needs the previous image']);
+    const st = await open(t); assert.ok(!st.gets.some(g => /scope=(&|$)/.test(g)), 'an empty scope was sent'); await showFilters(t); await pick(t, 'Scope', new RegExp('^project ' + PN(t))); await t.page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 3); assert.equal(lastGet(st, /^\/graph/), `/graph?scope=project:${P(t)}&limit=200`); assert.deepEqual(await titles(t), ['Deploys happen on Tuesdays', 'Promised the audit by Friday', 'Rollback needs the previous image']);
     await pick(t, 'Kind', /^fact/); await t.page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 2); assert.match(lastGet(st, /^\/graph/), /kind=fact/); await pick(t, 'Tag', /^ops/); assert.match(lastGet(st, /^\/graph/), /tag=ops/); assert.equal(await countNodes(t), 2);
     await t.page.getByRole('group', {name: 'Status'}).getByRole('button', {name: 'All', exact: true}).click(); await t.page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 2); assert.match(lastGet(st, /^\/graph/), /inactive=1/);
     await t.page.getByRole('group', {name: 'Status'}).getByRole('button', {name: 'Superseded'}).click(); await t.page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 0).catch(() => {}); await t.page.getByRole('button', {name: 'Clear filters'}).click(); await t.page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 6); assert.ok(!/scope=|kind=|tag=|inactive=/.test(lastGet(st, /^\/graph/)), lastGet(st, /^\/graph/)); await t.shot(`mem-filters-${t.vpName}.png`); await noOverflow(t);
@@ -225,6 +237,30 @@ module.exports = suite('memory', [
     assert.deepEqual(reads().slice(before), ['/graph?limit=2000'], 'each keystroke read the graph: ' + reads().slice(before).join(' '));
     await box.fill('0'); await t.page.locator('[data-limit-problem]').waitFor(); assert.match(await t.page.locator('[data-limit-problem]').innerText(), /whole number from 1 to 2000\. The map keeps 2000/); assert.equal(await box.getAttribute('aria-invalid'), 'true'); await t.shot('mem-limit-invalid-desktop.png');
     await box.fill('2500'); await t.page.waitForTimeout(700); assert.equal(reads().length, before + 1, 'an out-of-range limit was sent');
+  }},
+  {name: '2.04 memory at 360x800: the map comes before the advanced filters; the closed filters say status, scope, limit and count; Clear stays reachable; choices survive reopening', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = await open(t); await t.page.evaluate(() => scrollTo(0, 0));
+    assert.ok(await inView(t, '[data-node]'), 'no memory node is on the first phone screen');
+    const more = moreFilters(t); assert.equal(await more.count(), 1, 'no filter disclosure at 360px'); assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    assert.ok(await t.page.getByRole('group', {name: 'Status'}).isHidden(), 'the advanced filters are open on a phone');
+    assert.match(await t.page.locator('[data-memory-scope]').innerText(), /Active · any scope · up to 200/); assert.equal(await more.locator('[data-filter-count]').count(), 0);
+    await t.shot('m204-memory-closed-mobile.png');
+    await more.focus(); await t.page.keyboard.press('Enter'); assert.equal(await more.getAttribute('aria-expanded'), 'true');
+    await t.page.getByRole('group', {name: 'Status'}).getByRole('button', {name: 'All', exact: true}).click(); await t.page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 8);
+    await pick(t, 'Kind', /^fact/); await t.page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 3); await t.shot('m204-memory-open-mobile.png');
+    await more.click(); assert.equal(await more.getAttribute('aria-expanded'), 'false'); assert.equal(await more.locator('[data-filter-count]').innerText(), '2');
+    assert.match(await t.page.locator('[data-memory-scope]').innerText(), /All statuses · fact · any scope · up to 200/);
+    await more.click(); assert.equal(await t.page.getByRole('group', {name: 'Status'}).getByRole('button', {name: 'All', exact: true}).getAttribute('aria-pressed'), 'true', 'the status was lost on reopening');
+    assert.equal(await t.combo('Kind').inputValue(), 'fact', 'the kind was lost on reopening'); await more.click();
+    const clear = t.page.locator('[data-memory-clear]'); assert.ok(await clear.isVisible(), 'Clear is not reachable while the filters are closed'); await clear.click();
+    await t.page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 6); assert.equal(await more.locator('[data-filter-count]').count(), 0); assert.ok(!/kind=|inactive=/.test(lastGet(st, /^\/graph/)));
+    await noOverflow(t);
+  }},
+  {name: '2.04 memory at 360x800: no memory yet is said on the first screen', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await open(t, {seed: {nodes: [], edges: []}}); await t.page.evaluate(() => scrollTo(0, 0)); assert.ok(await inView(t, '[data-empty] h3'), 'the empty state is below the first screen'); await t.shot('m204-memory-empty-mobile.png');
+  }},
+  {name: '2.04 memory on a desktop: the filters stay open with no disclosure', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await open(t); assert.equal(await moreFilters(t).count(), 0); assert.ok(await t.page.getByRole('group', {name: 'Status'}).isVisible());
   }},
   {name: 'memory: no memory yet, a controller without linked memory (404) and a failed graph read are each said plainly', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await open(t, {seed: {nodes: [], edges: []}}); assert.match(await t.page.locator('[data-empty]').innerText(), /No memory yet[\s\S]*New entry/); assert.equal(await t.page.locator('[data-stat=total]').innerText(), '0'); assert.equal(await countNodes(t), 0); await noOverflow(t);

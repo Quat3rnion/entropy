@@ -40,6 +40,15 @@
   const hlEdges = $derived(panel === 'chain' && chain ? chainLinkKeys(chain.view) : null);
   const limitHit = $derived(graph && f.limit > 0 && graph.nodes.length >= f.limit);
   const filtered = $derived(!!(f.scope || f.kind || f.tag || f.status !== 'active'));
+  // 2.04: on a phone the filters close behind a disclosure, so the map is on the first screen. A summary line keeps the status, scope, limit,
+  // the active count and Clear. The values live in `f`, so closing and opening never drops them.
+  const NARROW = '(max-width: 760px)';
+  let narrow = $state(typeof matchMedia !== 'undefined' && matchMedia(NARROW).matches), moreOpen = $state(false), moreBtn = $state();
+  $effect(() => { const mq = matchMedia(NARROW), set = () => (narrow = mq.matches); set(); mq.addEventListener('change', set); return () => mq.removeEventListener('change', set); });
+  const activeCount = $derived([f.scope, f.kind, f.tag, f.status !== 'active'].filter(Boolean).length);
+  const filterText = $derived([f.status === 'all' ? 'All statuses' : (STATUS_FILTERS.find(s => s[0] === f.status)?.[1] ?? f.status), f.kind, f.tag && `tag ${f.tag}`,
+    f.scope ? (scopeFromKey(f.scope) ? scopeLabel(scopeFromKey(f.scope), ctx, shortId) : f.scope) : 'any scope', `up to ${f.limit}`].filter(Boolean).join(' · '));
+  function clearFilters() { f.scope = ''; f.kind = ''; f.tag = ''; f.status = 'active'; if (narrow) tick().then(() => moreBtn?.focus()); }
   const tabs = $derived([{id: 'detail', label: 'Entry'}, {id: 'chain', label: 'Chain'}, {id: 'recall', label: 'Recall'}, {id: 'dreams', label: 'Dreams'}, {id: 'entry', label: editing ? 'Edit' : 'New entry'}]);
 
   async function loadGraph() {
@@ -62,7 +71,27 @@
   const limitBad = $derived(!validLimit(limitIn));
   $effect(() => { const v = limitIn; if (!validLimit(v) || v === f.limit) return; const t = setTimeout(() => (f.limit = v), LIMIT_DEBOUNCE_MS); return () => clearTimeout(t); });
 
-  function fit() { if (!wrap) return; const w = wrap.clientWidth, el = wrap.querySelector('svg'); const full = Number(el?.dataset.width || 0); if (!w || !full) return; zoom = Math.max(0.75, Math.min(1, Math.floor((w / full) * 20) / 20)); }
+  let positioned = false;
+  async function fit() {
+    if (!wrap) return;
+    const w = wrap.clientWidth, el = wrap.querySelector('svg');
+    const full = Number(el?.dataset.width || 0);
+    if (!w || !full) return;
+    zoom = Math.max(0.75, Math.min(1, Math.floor((w / full) * 20) / 20));
+    if (!narrow || positioned) return;
+    await tick();
+    // At the readable zoom floor the top-left corner can be blank. Start
+    // over a node, without moving the page or resetting a later user pan.
+    const box = wrap?.querySelector('[data-map-scroll]');
+    if (!box || positioned || userZoom || !el.isConnected) return;
+    const nodes = [...el.querySelectorAll('[data-node]')];
+    if (!nodes.length) return;
+    const point = n => n.transform.baseVal.getItem(0).matrix;
+    const first = nodes.reduce((a, b) => point(a).f <= point(b).f ? a : b);
+    box.scrollLeft = point(first).e * zoom - box.clientWidth / 2;
+    box.scrollTop = point(first).f * zoom - 48;
+    positioned = true;
+  }
   const zoomBy = d => { userZoom = true; zoom = Math.max(0.4, Math.min(1.6, Math.round((zoom + d) * 20) / 20)); };
   const fitNow = () => { userZoom = false; fit(); };
 
@@ -124,14 +153,21 @@
           </dl></div></details>
       {/if}
 
-      <form class="mem-filters" aria-label="Memory filters" onsubmit={e => e.preventDefault()}>
+      {#if narrow}
+        <div class="mem-fsum">
+          <button class="btn small" type="button" bind:this={moreBtn} aria-expanded={moreOpen} aria-controls="mem-filters-{uid}" onclick={() => (moreOpen = !moreOpen)} data-memory-more>{moreOpen ? 'Hide filters' : 'Filters'}{#if activeCount}<span class="count" aria-hidden="true" data-filter-count>{activeCount}</span><span class="sr">, {activeCount} changed</span>{/if}</button>
+          {#if filtered}<button type="button" class="btn small" onclick={clearFilters} data-memory-clear>Clear filters</button>{/if}
+          <span class="hint xs grow" data-memory-scope>{filterText}</span>
+        </div>
+      {/if}
+      <form class="mem-filters" id="mem-filters-{uid}" aria-label="Memory filters" onsubmit={e => e.preventDefault()} hidden={narrow && !moreOpen}>
         <Combo label="Scope" bind:value={f.scope} options={scopeOpts} clearable fallback={f.scope ? `${f.scope} (not in the loaded lists)` : ''} empty="No scope is loaded." placeholder="Any scope" />
         <Combo label="Kind" bind:value={f.kind} options={kindOptions()} clearable empty="No kinds." placeholder="Any kind" />
         <Combo label="Tag" bind:value={f.tag} options={tags.map(t => ({value: t, label: t}))} clearable empty="" placeholder={tags.length ? 'Any tag' : 'No tags in the loaded map'} />
         <div class="field status-f"><span id="fs-{uid}">Status</span>
           <div class="seg scroll" role="group" aria-labelledby="fs-{uid}">{#each STATUS_FILTERS as [id, label] (id)}<button type="button" aria-pressed={f.status === id} onclick={() => (f.status = id)}>{label}</button>{/each}</div></div>
         <label class="field narrow-field"><span>Load at most</span><input type="number" min="1" max={LIMIT_MAX} step="1" bind:value={limitIn} aria-invalid={limitBad ? 'true' : undefined} aria-describedby={limitBad ? `lim-h-${uid}` : undefined}></label>
-        {#if filtered}<div class="field"><span class="sr">Clear filters</span><button type="button" class="btn small" onclick={() => { f.scope = ''; f.kind = ''; f.tag = ''; f.status = 'active'; }}>Clear filters</button></div>{/if}
+        {#if filtered && !narrow}<div class="field"><span class="sr">Clear filters</span><button type="button" class="btn small" onclick={clearFilters}>Clear filters</button></div>{/if}
         {#if limitBad}<p class="bad-t xs lim-problem" id="lim-h-{uid}" data-limit-problem>Load at most: enter a whole number from 1 to {LIMIT_MAX}. The map keeps {f.limit}.</p>{/if}
       </form>
 
@@ -241,4 +277,8 @@
 
 <style>
   .more-h { margin: var(--s-4) 0 0; }
+  /* 2.04: the phone summary line and the closed filters. */
+  .mem-fsum { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+  .mem-fsum .hint { min-width: 0; overflow-wrap: anywhere; }
+  .mem-filters[hidden] { display: none; }
 </style>
