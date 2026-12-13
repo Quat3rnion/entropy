@@ -5,37 +5,48 @@
   // back, and this control confirms that echo before it shows success (the auto-dispatch pattern).
   // The saved value is not the whole story, so a visible note names the conditions that still force
   // a confined run. The API reports the saved setting only, never an effective posture.
+  import {untrack} from 'svelte';
   import InfoNote from './InfoNote.svelte';
   import RoleNeed from './RoleNeed.svelte';
+  import SettingsDraftStatus from './SettingsDraftStatus.svelte';
   import {api, enc} from '../lib/api.js';
   import {ui, need, refreshBoard} from '../lib/store.svelte.js';
   import {SANDBOX_MODES, SANDBOX_NETWORKS, sandboxPosture} from '../lib/projects.js';
+  import {track, rebase, isDirty, conflictOf, accept} from '../lib/settingsDraft.js';
 
   let {project} = $props();
   const path = $derived(`/projects/${enc(project)}/settings`);
   const role = $derived(need('PATCH', path));
   const posture = $derived(sandboxPosture(ui.settings));
-  // Primitive views of the saved posture. The board polls every 5 seconds and a poll that replaces
-  // ui.settings with an equal object must not drop an unsaved edit, so the copy effect below watches
-  // these values and not the settings object (the run budget pattern).
+  // Primitive views of the saved posture. The board polls every 5 seconds. Each read goes through rebase()
+  // (settingsDraft.js): an untouched picker follows the saved value, an edited picker keeps the edit and shows a
+  // conflict when another operator saved a different value, and an edit never moves to another project.
   const savedMode = $derived(posture?.mode ?? null);
   const savedNetwork = $derived(posture?.network ?? null);
   let saving = $state(false), message = $state(''), error = $state('');
-  let mode = $state(''), network = $state('');
-  // Copy the saved values only when they change.
-  $effect(() => { project; savedMode; savedNetwork; mode = savedMode ?? ''; network = savedNetwork ?? ''; error = ''; });
+  let mode = $state(track(null, '')), network = $state(track(null, ''));
+  $effect(() => {
+    const m = savedMode, n = savedNetwork, p = project;
+    untrack(() => { if (mode.project !== p) error = ''; mode = rebase(mode, m, p); network = rebase(network, n, p); });
+  });
   const disabled = $derived(saving || ui.busy || !!role);
-  const unchanged = $derived(savedMode !== null && mode === savedMode && network === savedNetwork);
+  const unchanged = $derived(savedMode === null || (!isDirty(mode, savedMode) && !isDirty(network, savedNetwork)));
+  const label = (list, value) => list.find(x => x.value === value)?.label ?? value;
+  const conflict = $derived([
+    conflictOf(mode, savedMode) && `sandbox mode ${label(SANDBOX_MODES, savedMode)}`,
+    conflictOf(network, savedNetwork) && `network ${label(SANDBOX_NETWORKS, savedNetwork)}`,
+  ].filter(Boolean).join(', '));
+  function discard() { mode = track(savedMode, project); network = track(savedNetwork, project); message = error = ''; }
 
   async function save(event) {
     event.preventDefault();
-    if (disabled || savedMode === null || unchanged) return;
-    const target = project, sandbox = {mode, network};
+    if (disabled || savedMode === null || unchanged || mode.project !== project) return;
+    const target = project, sandbox = {mode: mode.value, network: network.value};
     saving = true;
     message = error = '';
     try {
       const result = await api(path, {method: 'PATCH', body: JSON.stringify({sandbox})});
-      if (result?.sandbox?.mode !== mode || result?.sandbox?.network !== network) throw new Error('The controller did not confirm the setting.');
+      if (result?.sandbox?.mode !== sandbox.mode || result?.sandbox?.network !== sandbox.network) throw new Error('The controller did not confirm the setting.');
       if (target === ui.project) await refreshBoard();
       message = 'Sandbox settings saved.';
     } catch (e) {
@@ -57,17 +68,19 @@
     {:else}
       <form class="form" onsubmit={save}>
         <label class="field"><span>Sandbox mode</span>
-          <select data-sandbox-mode bind:value={mode} disabled={disabled} onchange={() => { message = error = ''; }}>
+          <select data-sandbox-mode value={mode.value} disabled={disabled} onchange={e => { mode = accept({...mode, value: e.currentTarget.value}, savedMode, project); message = error = ''; }}>
             {#each SANDBOX_MODES as m (m.value)}<option value={m.value}>{m.label}</option>{/each}
           </select>
         </label>
         <label class="field"><span>Network</span>
-          <select data-sandbox-network bind:value={network} disabled={disabled} onchange={() => { message = error = ''; }}>
+          <select data-sandbox-network value={network.value} disabled={disabled} onchange={e => { network = accept({...network, value: e.currentTarget.value}, savedNetwork, project); message = error = ''; }}>
             {#each SANDBOX_NETWORKS as n (n.value)}<option value={n.value}>{n.label}</option>{/each}
           </select>
         </label>
+        <SettingsDraftStatus {conflict} />
         <div class="cluster">
           <button class="btn" disabled={disabled || unchanged}>{saving ? 'Saving…' : 'Save sandbox settings'}</button>
+          <SettingsDraftStatus dirty={!unchanged} disabled={saving} {discard} />
           <RoleNeed need={role} what="changing the worker sandbox" />
         </div>
       </form>

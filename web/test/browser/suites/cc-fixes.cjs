@@ -166,10 +166,11 @@ module.exports = suite('cc-fixes', [
     fake(t.page).route(['POST /api/auth/password'], r => { const b = r.request().postDataJSON(); posts.push(b); return json(r, {id: 'pri-1', name: b.name, role: b.role}); });
     await cc(t, 'Access');
     await t.page.locator('[data-user="bo"]').getByRole('button', {name: 'Change the role or password of bo'}).click();
-    const f = t.page.getByRole('form', {name: 'Change role or password'});
-    assert.equal(await f.getByRole('group', {name: 'User'}).locator('[aria-pressed=true]').innerText(), 'Existing user');
-    assert.match(await f.locator('[data-auth-current]').innerText(), /Current role: viewer/);
-    assert.equal(await f.getByLabel(/^User name/).count(), 0, 'a typed name field is shown for an existing user');
+    const panelEl = t.page.locator('section[aria-labelledby="au-h"]');
+    const f = t.page.getByRole('form', {name: 'Change the role of bo'}), pw = t.page.getByRole('form', {name: 'Set a new password for bo'});
+    assert.equal(await panelEl.getByRole('group', {name: 'User'}).locator('[aria-pressed=true]').innerText(), 'Existing user');
+    assert.match(await panelEl.locator('[data-auth-current]').innerText(), /Current role: viewer/);
+    assert.equal(await panelEl.getByLabel(/^User name/).count(), 0, 'a typed name field is shown for an existing user');
     await f.getByRole('button', {name: 'operator'}).click();
     await f.getByRole('button', {name: 'Save role'}).click();
     await t.page.locator('[data-auth-done]').filter({hasText: 'Role changed for bo to operator.'}).waitFor();
@@ -178,18 +179,82 @@ module.exports = suite('cc-fixes', [
     assert.deepEqual(posts, [], 'saving a role also set a password');
     await f.getByRole('button', {name: 'viewer'}).click();
     await f.getByText(/Lowering the role ends/).waitFor();
-    await f.getByLabel(/^New password/).fill('pw-1'); await f.getByLabel('Repeat the password').fill('pw-1');
-    await f.getByRole('button', {name: 'Set password'}).click(); await t.page.locator('[data-auth-done]').waitFor();
+    // The password form names the role it keeps, not the unsaved choice above it.
+    assert.match(await pw.locator('[data-auth-effective]').innerText(), /role stays operator/);
+    await pw.getByLabel(/^New password/).fill('pw-1'); await pw.getByLabel('Repeat the password').fill('pw-1');
+    await pw.getByRole('button', {name: 'Set password'}).click(); await t.page.locator('[data-auth-done]').filter({hasText: 'Password set for bo'}).waitFor();
     // Setting a password alone does not apply an unsaved role choice.
-    assert.deepEqual(posts, [{name: 'bo', role: 'operator', password: 'pw-1'}]);
+    assert.deepEqual(posts, [{name: 'bo', role: 'operator', password: 'pw-1', precondition: 'role-unchanged'}]);
+    assert.deepEqual(changes, [{name: 'bo', body: {role: 'operator'}}]);
+    // The last owner: a lower role is not offered as a save, and the reason is shown.
     await t.page.locator('[data-user="owner-ana"]').getByRole('button', {name: 'Change the role or password of owner-ana'}).click();
-    await f.getByRole('button', {name: 'admin'}).click();
-    await f.getByRole('button', {name: 'Save role'}).click();
-    await f.getByRole('alert').filter({hasText: 'The last Owner cannot change to a lower role.'}).waitFor();
+    const af = t.page.getByRole('form', {name: 'Change the role of owner-ana'});
+    await af.getByRole('button', {name: 'admin'}).click();
+    assert.ok(await af.getByRole('button', {name: 'Save role'}).isDisabled(), 'the last owner can save a lower role');
+    assert.match(await af.locator('[data-last-owner]').innerText(), /last owner/i);
+    assert.equal(changes.length, 1);
     // A new name that matches an existing user is refused, so a typo cannot silently change someone else.
-    await f.getByRole('button', {name: 'New user'}).click();
+    await panelEl.getByRole('button', {name: 'New user'}).click();
     const create = t.page.getByRole('form', {name: 'Set a password'});
     await create.getByLabel(/^User name/).fill('bo');
     assert.match(await create.locator('[data-problem]').innerText(), /A user with this name exists/);
+  }},
+  {name: '1.08: Enter submits only the password form; your own password, demotion and removal warn about the session; the last owner offers no removal', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const me = {id: 'pri-0', name: 'owner-ana', role: 'owner'}, cy = {id: 'pri-2', name: 'cy', role: 'owner'};
+    let list = [me, cy], signedOut = false, states = 0;
+    const posts = [], changes = [], deletes = [];
+    await fake(t.page).route(['GET /api/auth/state'], r => { states++; return json(r, {required: true, env_forced: false, has_users: true, principal: signedOut ? null : me, route_hints: signedOut ? null : roles.owner.hints}); });
+    await fake(t.page).route(['GET /api/auth/users'], r => json(r, list));
+    await fake(t.page).route(['PATCH /api/auth/users/{name}/role'], r => { changes.push(r.params.name); return json(r, me); });
+    await fake(t.page).route(['POST /api/auth/password'], r => { const b = r.request().postDataJSON(); posts.push(b); return json(r, {id: 'pri-0', name: b.name, role: b.role}); });
+    await fake(t.page).route(['DELETE /api/auth/users/{name}'], r => { deletes.push(r.params.name); signedOut = true; return json(r, {removed: r.params.name}); });
+    await cc(t, 'Access');
+    const row = t.page.locator('[data-user="owner-ana"]');
+    // Two owners: you can remove yourself, and the row says what that does.
+    assert.match(await row.locator('[data-self-remove]').innerText(), /ends your session/);
+    assert.equal(await row.getByRole('button', {name: 'Remove yourself'}).count(), 1);
+    // Your own password: Enter in the repeat field sends the password only, with the saved role, after a warning.
+    await row.getByRole('button', {name: 'Change the role or password of owner-ana'}).click();
+    const rf = t.page.getByRole('form', {name: 'Change the role of owner-ana'}), pf = t.page.getByRole('form', {name: 'Set a new password for owner-ana'});
+    await rf.getByRole('button', {name: 'admin'}).click();
+    assert.match(await rf.locator('[data-role-effect]').innerText(), /your own role ends your session/);
+    assert.ok(!(await rf.getByRole('button', {name: 'Save role'}).isDisabled()), 'two owners: a lower role is refused');
+    assert.match(await pf.locator('[data-self-password]').innerText(), /ends your session/);
+    assert.match(await pf.locator('[data-auth-effective]').innerText(), /role stays owner; the unsaved admin choice above is not sent/);
+    await t.shot(`cc-108-self-${t.vpName}.png`);
+    await pf.getByLabel(/^New password/).fill('pw-2'); await pf.getByLabel('Repeat the password').fill('pw-2'); await pf.getByLabel('Repeat the password').press('Enter');
+    await t.page.locator('[data-auth-done]').filter({hasText: 'Your session ended'}).waitFor();
+    assert.deepEqual(posts, [{name: 'owner-ana', role: 'owner', password: 'pw-2', precondition: 'role-unchanged'}]); assert.deepEqual(changes, []);
+    // One owner: removal is not offered, and the reason is visible.
+    list = [me, {id: 'pri-1', name: 'bo', role: 'viewer'}];
+    await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.locator('[data-user="bo"]').waitFor();
+    assert.ok(await row.getByRole('button', {name: 'Remove'}).isDisabled());
+    assert.match(await row.locator('[data-last-owner]').innerText(), /last owner cannot be removed/);
+    await t.shot(`cc-108-last-owner-${t.vpName}.png`); assert.deepEqual(deletes, []);
+    // Self-removal with another owner: two steps, one DELETE, then the auth state is read again.
+    list = [me, cy]; await t.page.getByRole('button', {name: 'Refresh'}).click(); await row.getByRole('button', {name: 'Remove yourself'}).waitFor();
+    const before = states;
+    await row.getByRole('button', {name: 'Remove yourself'}).click(); assert.deepEqual(deletes, []);
+    await row.getByRole('button', {name: 'Confirm: remove yourself and sign out'}).click();
+    await t.page.locator('[data-signin]').waitFor();
+    assert.deepEqual(deletes, ['owner-ana']); assert.ok(states > before, 'the auth state was not read again after self-removal');
+    await noOverflow(t);
+  }},
+  {name: '1.08: the existing-user password body carries the listed name exactly, never a trimmed variant', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const owner = {id: 'pri-0', name: 'owner-ana', role: 'owner'}, bo = {id: 'pri-1', name: ' bo ', role: 'viewer'};
+    const posts = [];
+    await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: false, env_forced: false, has_users: true, principal: owner, route_hints: roles.owner.hints}));
+    await fake(t.page).route(['GET /api/auth/users'], r => json(r, [owner, bo]));
+    fake(t.page).route(['POST /api/auth/password'], r => { const b = r.request().postDataJSON(); posts.push(b); return json(r, {id: bo.id, name: b.name, role: b.role}); });
+    await cc(t, 'Access');
+    await t.page.locator('[data-user=" bo "]').getByRole('button', {name: 'Change the role or password of bo'}).click();
+    const pw = t.page.getByRole('form', {name: 'Set a new password for bo'});
+    await pw.getByLabel(/^New password/).fill('pw-1'); await pw.getByLabel('Repeat the password').fill('pw-1');
+    await pw.getByRole('button', {name: 'Set password'}).click();
+    await t.page.locator('[data-auth-done]').filter({hasText: 'Password set for'}).waitFor();
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].name, ' bo ', 'the body trimmed the listed name');
+    assert.notEqual(posts[0].name, 'bo', 'the body sent the trimmed lookalike');
+    assert.equal(posts[0].precondition, 'role-unchanged');
   }},
 ]);

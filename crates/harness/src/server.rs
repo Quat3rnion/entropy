@@ -334,13 +334,34 @@ impl Api {
                     "owner" => crate::auth::Role::Owner,
                     _ => crate::auth::Role::Viewer,
                 };
-                match self.controller.auth.set_password(
+                // The precondition names the form: "absent" creates a new user, "role-unchanged"
+                // updates an existing one whose cached role must still hold. Without it the
+                // legacy upsert stands.
+                let precondition = match payload.get("precondition") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if s == "absent" => {
+                        Some(crate::auth::PasswordPrecondition::Absent)
+                    }
+                    Some(Value::String(s)) if s == "role-unchanged" => {
+                        Some(crate::auth::PasswordPrecondition::RoleUnchanged)
+                    }
+                    Some(_) => {
+                        return bad("Supply only these preconditions: absent or role-unchanged.");
+                    }
+                };
+                match self.controller.auth.set_password_guarded(
                     payload["name"].as_str().unwrap_or(""),
                     role,
                     payload["password"].as_str().unwrap_or(""),
+                    precondition,
                 ) {
                     Ok(principal) => ok(json!(principal)),
-                    Err(err) if err == crate::auth::LAST_OWNER_DEMOTION => {
+                    Err(err)
+                        if err == crate::auth::LAST_OWNER_DEMOTION
+                            || err == crate::auth::USER_EXISTS
+                            || err == crate::auth::USER_GONE
+                            || err == crate::auth::ROLE_CHANGED =>
+                    {
                         (409, json!({"error": err}).to_string())
                     }
                     Err(err) => bad(&err),

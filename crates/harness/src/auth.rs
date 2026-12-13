@@ -14,6 +14,22 @@ use std::{path::Path, time::Duration};
 use uuid::Uuid;
 
 pub(crate) const LAST_OWNER_DEMOTION: &str = "The last Owner cannot change to a lower role.";
+pub(crate) const USER_EXISTS: &str = "A user with this name already exists.";
+pub(crate) const USER_GONE: &str = "That user no longer exists; reload the user list.";
+pub(crate) const ROLE_CHANGED: &str =
+    "The role changed after this form loaded; reload the user list.";
+
+/// Optional precondition of a guarded password change. A stale form must not
+/// overwrite a concurrent change: `Absent` refuses to overwrite an existing
+/// user, `RoleUnchanged` refuses to touch a user that was deleted or whose
+/// role moved away from the role it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordPrecondition {
+    /// Create only: the name must be free.
+    Absent,
+    /// Update only: the user must exist and its role must still equal the role sent.
+    RoleUnchanged,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,11 +113,25 @@ impl AuthStore {
     }
 
     /// Create a principal or update the exact name, invalidating all prior sessions.
+    /// Legacy unconditional upsert: it also writes the role.
     pub fn set_password(
         &self,
         name: &str,
         role: Role,
         password: &str,
+    ) -> Result<Principal, String> {
+        self.set_password_guarded(name, role, password, None)
+    }
+
+    /// Set a password under an optional precondition, in the same immediate
+    /// transaction that enforces the owner policy. `None` keeps the legacy
+    /// upsert; a precondition refuses a write the current state would revert.
+    pub fn set_password_guarded(
+        &self,
+        name: &str,
+        role: Role,
+        password: &str,
+        precondition: Option<PasswordPrecondition>,
     ) -> Result<Principal, String> {
         if name.trim().is_empty() || password.trim().is_empty() {
             return Err("Name and password must not be blank.".into());
@@ -115,22 +145,55 @@ impl AuthStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_error)?;
-        if role != Role::Owner {
-            if let Some(principal) = principal_by_name(&tx, name)? {
-                check_demotion(&tx, principal.role, role)?;
+        let principal = match precondition {
+            Some(PasswordPrecondition::Absent) => tx
+                .query_row(
+                    "INSERT INTO auth_principals (id, name, role, password_hash)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (name) DO NOTHING
+                     RETURNING id, name, role",
+                    params![Uuid::new_v4().to_string(), name, role.key(), hash],
+                    read_principal,
+                )
+                .optional()
+                .map_err(storage_error)?
+                .ok_or_else(|| USER_EXISTS.to_string())?,
+            Some(PasswordPrecondition::RoleUnchanged) => {
+                let Some(current) = principal_by_name(&tx, name)? else {
+                    return Err(USER_GONE.to_string());
+                };
+                if current.role != role {
+                    return Err(ROLE_CHANGED.to_string());
+                }
+                tx.query_row(
+                    "UPDATE auth_principals SET password_hash = ?1
+                     WHERE id = ?2 AND role = ?3
+                     RETURNING id, name, role",
+                    params![hash, current.id, role.key()],
+                    read_principal,
+                )
+                .optional()
+                .map_err(storage_error)?
+                .ok_or_else(|| ROLE_CHANGED.to_string())?
             }
-        }
-        let principal = tx
-            .query_row(
-                "INSERT INTO auth_principals (id, name, role, password_hash)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (name) DO UPDATE SET
-                     role = excluded.role, password_hash = excluded.password_hash
-                 RETURNING id, name, role",
-                params![Uuid::new_v4().to_string(), name, role.key(), hash],
-                read_principal,
-            )
-            .map_err(storage_error)?;
+            None => {
+                if role != Role::Owner {
+                    if let Some(principal) = principal_by_name(&tx, name)? {
+                        check_demotion(&tx, principal.role, role)?;
+                    }
+                }
+                tx.query_row(
+                    "INSERT INTO auth_principals (id, name, role, password_hash)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (name) DO UPDATE SET
+                         role = excluded.role, password_hash = excluded.password_hash
+                     RETURNING id, name, role",
+                    params![Uuid::new_v4().to_string(), name, role.key(), hash],
+                    read_principal,
+                )
+                .map_err(storage_error)?
+            }
+        };
         tx.execute(
             "DELETE FROM auth_sessions WHERE principal_id = ?1",
             [&principal.id],

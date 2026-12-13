@@ -512,6 +512,209 @@ fn only_an_owner_can_change_a_role_without_a_password() {
     );
 }
 
+/// The Access panel warns before these effects (plan item 1.08). Keep the
+/// warnings true: removing yourself, demoting yourself or replacing your own
+/// password ends your session; the last owner can be neither removed nor demoted.
+#[test]
+fn self_changes_end_the_caller_session_and_last_owner_is_kept() {
+    use harness::auth::Role;
+
+    let controller = Controller::open_fixture(&Controller::scratch("m57-self-change"), 1).unwrap();
+    controller
+        .auth
+        .setup_owner("ada", "ada-password")
+        .unwrap()
+        .unwrap();
+    controller
+        .auth
+        .set_password("bea", Role::Owner, "bea-password")
+        .unwrap();
+    // With sign-in off an Owner route is open to everyone, so a revoked token would still pass.
+    controller.auth.set_required(true).unwrap();
+    let api = Api::new(Arc::new(controller));
+    let users = |token: &str| {
+        api.handle_with_auth("GET", "/api/auth/users", "", Some(token))
+            .0
+    };
+
+    // A new password for yourself ends your session, also with the same role.
+    let ada = login(&api, "ada", "ada-password");
+    let body = json!({"name": "ada", "role": "owner", "password": "ada-next"}).to_string();
+    assert_eq!(
+        api.handle_with_auth("POST", "/api/auth/password", &body, Some(&ada))
+            .0,
+        200
+    );
+    assert_eq!(users(&ada), 401);
+
+    // Demoting yourself ends your session; promoting does not.
+    let ada = login(&api, "ada", "ada-next");
+    let (status, body) = api.handle_with_auth(
+        "PATCH",
+        "/api/auth/users/ada/role",
+        r#"{"role":"admin"}"#,
+        Some(&ada),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(users(&ada), 401);
+
+    // Removing yourself while another owner exists succeeds and ends your session.
+    let bea = login(&api, "bea", "bea-password");
+    let (status, body) = api.handle_with_auth("DELETE", "/api/auth/users/bea", "", Some(&bea));
+    assert_eq!(status, 409, "bea is the last owner: {body}");
+    assert_eq!(users(&bea), 200);
+    let (status, _) = api.handle_with_auth(
+        "PATCH",
+        "/api/auth/users/ada/role",
+        r#"{"role":"owner"}"#,
+        Some(&bea),
+    );
+    assert_eq!(status, 200);
+    let (status, body) = api.handle_with_auth("DELETE", "/api/auth/users/bea", "", Some(&bea));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(users(&bea), 401);
+}
+
+/// Plan item 1.08: a stale password form must not revert a concurrent role change, recreate a
+/// deleted user or overwrite a user created after the list was read. The precondition travels
+/// with the request; a legacy call without it keeps the old upsert. Names match exactly:
+/// ' bo ' is a different user from 'bo', and a trimmed variant never reaches it.
+#[test]
+fn a_stale_password_form_cannot_revert_a_concurrent_role_change() {
+    use harness::auth::Role;
+
+    let controller =
+        Controller::open_fixture(&Controller::scratch("m57-stale-password"), 1).unwrap();
+    controller
+        .auth
+        .setup_owner("ada", "ada-password")
+        .unwrap()
+        .unwrap();
+    controller
+        .auth
+        .set_password("bo", Role::Viewer, "bo-password")
+        .unwrap();
+    controller
+        .auth
+        .set_password(" bo ", Role::Viewer, "bo-space-password")
+        .unwrap();
+    controller.auth.set_required(true).unwrap();
+    let api = Api::new(Arc::new(controller));
+    let owner = login(&api, "ada", "ada-password");
+    let credential_works = |name: &str, password: &str| {
+        api.handle_with_auth(
+            "POST",
+            "/api/auth/login",
+            &json!({"name": name, "password": password}).to_string(),
+            None,
+        )
+        .0 == 200
+    };
+    let listed = |api: &Api| {
+        let (status, body) = api.handle_with_auth("GET", "/api/auth/users", "", Some(&owner));
+        assert_eq!(status, 200, "{body}");
+        parsed(&body)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| {
+                (
+                    u["name"].as_str().unwrap().to_string(),
+                    u["role"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let set = |name: &str, role: &str, password: &str, precondition: Option<&str>| {
+        let mut payload = json!({"name": name, "role": role, "password": password});
+        if let Some(p) = precondition {
+            payload["precondition"] = json!(p);
+        }
+        api.handle_with_auth(
+            "POST",
+            "/api/auth/password",
+            &payload.to_string(),
+            Some(&owner),
+        )
+    };
+
+    // A concurrent role change wins: the stale form (cached viewer) is refused, and neither the
+    // role nor the password moves.
+    let (status, body) = api.handle_with_auth(
+        "PATCH",
+        "/api/auth/users/bo/role",
+        r#"{"role":"admin"}"#,
+        Some(&owner),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = set("bo", "viewer", "stale-password", Some("role-unchanged"));
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        listed(&api),
+        vec![
+            (" bo ".to_string(), "viewer".to_string()),
+            ("ada".to_string(), "owner".to_string()),
+            ("bo".to_string(), "admin".to_string()),
+        ]
+    );
+    assert!(
+        !credential_works("bo", "stale-password"),
+        "the stale password landed"
+    );
+    assert!(
+        credential_works("bo", "bo-password"),
+        "the old password stopped working"
+    );
+
+    // A deleted user is not recreated by a stale form.
+    let (status, body) = api.handle_with_auth("DELETE", "/api/auth/users/bo", "", Some(&owner));
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = set("bo", "admin", "reborn", Some("role-unchanged"));
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        !listed(&api).iter().any(|(name, _)| name == "bo"),
+        "the deleted user was recreated"
+    );
+
+    // Names match exactly: the guarded write reaches the name it was given and never creates a
+    // trimmed lookalike.
+    let (status, body) = set(" bo ", "viewer", "bo-space-next", Some("role-unchanged"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed(&body)["name"], " bo ");
+    let (status, body) = set("bo", "viewer", "lookalike", Some("role-unchanged"));
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        !listed(&api).iter().any(|(name, _)| name == "bo"),
+        "a trimmed name created a user"
+    );
+    assert!(listed(&api).iter().any(|(name, _)| name == " bo "));
+
+    // The new-user form cannot overwrite an existing user.
+    let (status, body) = set("newguy", "viewer", "first-password", Some("absent"));
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = set("newguy", "admin", "overwrite", Some("absent"));
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        credential_works("newguy", "first-password"),
+        "the overwrite landed"
+    );
+    assert!(
+        !credential_works("newguy", "overwrite"),
+        "the refused password landed"
+    );
+
+    // A legacy call without a precondition keeps the old upsert: it can still write the role.
+    let (status, body) = set("legacy", "viewer", "legacy-password", None);
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = set("legacy", "admin", "legacy-password-2", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed(&body)["role"], "admin");
+
+    // An unknown precondition is refused, not silently ignored.
+    let (status, body) = set("legacy", "admin", "sideways", Some("sideways"));
+    assert_eq!(status, 400, "{body}");
+}
+
 #[test]
 fn logout_revokes_the_session() {
     let api = api("m57-logout");

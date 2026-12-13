@@ -45,10 +45,17 @@
     const ok = await submit(() => setSignInRequired(on), on ? 'Sign-in is on. Everyone needs to sign in now.' : 'Sign-in is off.', 'sign-in');
     if (!ok) switchErr = ui.failure;
   }
+  // auth.rs remove_principal: the last owner cannot be removed. Removing yourself ends your session.
+  const owners = $derived((users ?? []).filter(u => u.role === 'owner').length);
+  const lastOwner = u => u.role === 'owner' && owners <= 1;
   async function remove(u) {
+    if (lastOwner(u)) return;
+    const mine = u.name === me?.name;
     rowErr = {...rowErr, [u.name]: ''};
-    const ok = await submit(() => del(`/auth/users/${enc(u.name)}`), `Removed ${u.name}.`, u.name);
-    if (ok) { await loadUsers(); document.getElementById('ac-users-h')?.focus(); } else rowErr = {...rowErr, [u.name]: ui.failure};
+    const ok = await submit(() => del(`/auth/users/${enc(u.name)}`), mine ? `Removed ${u.name}. Your session ended.` : `Removed ${u.name}.`, u.name);
+    if (!ok) { rowErr = {...rowErr, [u.name]: ui.failure}; return; }
+    if (mine) { await loadAuth(); return; }
+    await loadUsers(); document.getElementById('ac-users-h')?.focus();
   }
   async function out() { outErr = ''; try { await signOut(); } catch (e) { outErr = e.message; } }
 </script>
@@ -118,10 +125,15 @@
         {:else if !users.length}<div class="empty left"><h3>No users</h3><p>The controller listed no users.</p></div>
         {:else}
           <ul class="plain stack tight ac-users">
-            {#each users as u (u.name)}
+            {#each users as u, i (u.name)}
+              {@const mine = u.name === me.name}
               <li class="item-card" data-user={u.name}>
-                <div class="between"><b class="wrap-any">{u.name}{#if u.name === me.name}<span class="faint"> (you)</span>{/if}</b><span class="badge plain" data-user-role>{u.role}</span></div>
-                <div class="cluster row-acts"><button type="button" class="btn small" disabled={ui.busy} onclick={() => authPanel?.change(u.name)} aria-label="Change the role or password of {u.name}" data-user-change>Change role or password</button><ConfirmButton small label="Remove" confirmLabel="Confirm remove {u.name}" disabled={ui.busy} onconfirm={() => remove(u)} /></div>
+                <div class="between"><b class="wrap-any">{u.name}{#if mine}{' '}<span class="faint">(you)</span>{/if}</b><span class="badge plain" data-user-role>{u.role}</span></div>
+                <div class="cluster row-acts"><button type="button" class="btn small" disabled={ui.busy} onclick={() => authPanel?.change(u.name)} aria-label="Change the role or password of {u.name}" data-user-change>Change role or password</button>
+                  {#if lastOwner(u)}<button type="button" class="btn small" disabled aria-describedby="ac-last-{i}">Remove</button>
+                  {:else}<ConfirmButton small label={mine ? 'Remove yourself' : 'Remove'} confirmLabel={mine ? 'Confirm: remove yourself and sign out' : `Confirm remove ${u.name}`} disabled={ui.busy} onconfirm={() => remove(u)} />{/if}</div>
+                {#if lastOwner(u)}<p class="hint xs" id="ac-last-{i}" data-last-owner>The last owner cannot be removed. Give another user the owner role first.</p>
+                {:else if mine}<p class="hint xs" data-self-remove>Removing yourself ends your session on every device. You cannot sign in again as {u.name}.</p>{/if}
                 {#if rowErr[u.name]}<p class="note bad" role="alert" data-row-error>{rowErr[u.name]}</p>{/if}
               </li>
             {/each}

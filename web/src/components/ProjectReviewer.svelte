@@ -1,16 +1,25 @@
 <script>
+  import {untrack} from 'svelte';
   import Combo from './Combo.svelte';
   import RoleNeed from './RoleNeed.svelte';
+  import SettingsDraftStatus from './SettingsDraftStatus.svelte';
   import {api, enc} from '../lib/api.js';
   import {profilesPath} from '../lib/profiles.js';
   import {ui, need, refreshBoard} from '../lib/store.svelte.js';
+  import {track, rebase, isDirty, conflictOf, accept} from '../lib/settingsDraft.js';
 
   let {project} = $props();
   const current = $derived(ui.settings?.auto_review_profile);
   const supported = $derived(current === null || typeof current === 'string');
   const path = $derived(`/projects/${enc(project)}/settings`);
   const role = $derived(need('PATCH', path));
-  let selection = $derived(current ?? '');
+  // The Combo uses '' for no reviewer. The unsaved choice survives board polls; a different saved reviewer is shown
+  // as a conflict (settingsDraft.js), and a choice never moves to another project.
+  const savedChoice = $derived(supported ? current ?? '' : undefined);
+  let field = $state(track(undefined, ''));
+  $effect(() => { const s = savedChoice, p = project; untrack(() => { field = rebase(field, s, p); }); });
+  const dirty = $derived(isDirty(field, savedChoice));
+  const conflicted = $derived(!!conflictOf(field, savedChoice));
   let saving = $state(false), message = $state(''), error = $state(''), revision = $state(0);
   const locked = $derived(saving || ui.busy || !!role);
 
@@ -27,7 +36,7 @@
   const choices = $derived.by(() => { revision; return project && supported ? choicesFor(project) : null; });
 
   async function write(value) {
-    if (!project || locked || !supported || (value === null && current === null)) return;
+    if (!project || locked || !supported || field.project !== project || (value === null && current === null)) return;
     const target = project, confirming = value === current;
     saving = true;
     message = error = '';
@@ -35,6 +44,8 @@
       const result = await api(path, {method: 'PATCH', body: JSON.stringify({auto_review_profile: value})});
       if (result?.auto_review_profile !== value) throw new Error('The controller did not confirm the reviewer.');
       if (target === ui.project) await refreshBoard();
+      // The controller confirmed this value: it is the new base, so a pending choice is not a concurrent edit.
+      if (field.project === target) field = track(value ?? '', target);
       message = value === null ? 'Reviewer cleared.' : confirming ? 'Reviewer confirmed.' : 'Reviewer saved.';
     } catch (e) {
       error = e.detail?.error || e.message;
@@ -60,13 +71,15 @@
         {:else if saved}<p>Configured reviewer: <strong>{saved.label}</strong> · {saved.sub}</p>
           <p class="hint">If the profile or its agent changes, confirm the reviewer again to authorize the new configuration.</p>
         {:else}<p class="note warn" role="status">The configured reviewer is no longer eligible. Choose another profile or clear the reviewer.</p>{/if}
-        <Combo label="Reviewer profile" bind:value={selection} {options} disabled={locked} placeholder="Search reviewer profiles"
+        <SettingsDraftStatus conflict={conflicted ? (current === null ? 'no reviewer' : `reviewer ${saved?.label ?? current}`) : ''} />
+        <Combo label="Reviewer profile" bind:value={field.value} {options} disabled={locked} placeholder="Search reviewer profiles"
           empty="No active specialist profile has a named agent available for review."
-          onchange={() => { message = error = ''; }} />
+          onchange={value => { field = accept({...field, value}, savedChoice, project); message = error = ''; }} />
         {#if !options.length}<p class="hint" data-reviewer-empty>An eligible profile is active, has a specialist agent, and is not the orchestrator. <button type="button" class="link" onclick={() => { ui.view = 'settings'; ui.cc = 'profiles'; }} data-open-profiles>Open Profiles</button> to add or change one.</p>{/if}
         <div class="cluster">
-          <button class="btn" disabled={locked || !options.some(o => o.value === selection)} onclick={() => write(selection)}>{saved && selection === current ? 'Confirm reviewer' : 'Save reviewer'}</button>
+          <button class="btn" disabled={locked || !options.some(o => o.value === field.value)} onclick={() => write(field.value)}>{saved && field.value === current ? 'Confirm reviewer' : 'Save reviewer'}</button>
           <button class="btn" disabled={locked || current === null} onclick={() => write(null)}>Clear reviewer</button>
+          <SettingsDraftStatus {dirty} disabled={saving} discard={() => { field = track(savedChoice, project); message = error = ''; }} />
           <RoleNeed need={role} what="changing the reviewer" />
         </div>
       {:catch e}

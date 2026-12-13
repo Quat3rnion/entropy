@@ -193,9 +193,9 @@ module.exports = suite('m730', [
       await p2.locator('[data-user-btn]').click(); await p2.locator('[data-sign-out]').click(); await p2.locator('[data-signin]').waitFor();
       assert.equal((await p2.context().cookies()).find(c => c.name === 'entropy_session')?.value || '', '', 'the session cookie stayed');
     } finally { await ctx2.close(); }
-    // 9. The owner's page: removing the last owner is refused; the viewer can be removed.
-    await access(t); const ownerRow = page.locator(`[data-user="${OWNER}"]`); await ownerRow.getByRole('button', {name: 'Remove'}).click(); await ownerRow.getByRole('button', {name: `Confirm remove ${OWNER}`}).click();
-    const re = ownerRow.locator('[data-row-error]'); await re.waitFor(); assert.match(await re.innerText(), /\(409\)/); t.lastOwnerError = await re.innerText();
+    // 9. The owner's page: the last owner has no removal (the controller refuses it with 409, m57_panel_auth); the viewer can be removed.
+    await access(t); const ownerRow = page.locator(`[data-user="${OWNER}"]`); assert.ok(await ownerRow.getByRole('button', {name: 'Remove'}).isDisabled(), 'the last owner offers Remove');
+    const re = ownerRow.locator('[data-last-owner]'); assert.match(await re.innerText(), /last owner cannot be removed/); t.lastOwnerError = await re.innerText();
     await t.shot('m730-w-last-owner.png');
     const vRow = page.locator(`[data-user="${VIEWER}"]`); await vRow.getByRole('button', {name: 'Remove'}).click(); await vRow.getByRole('button', {name: `Confirm remove ${VIEWER}`}).click(); await vRow.waitFor({state: 'detached'});
     // 10. Access at 360px, then the switch off.

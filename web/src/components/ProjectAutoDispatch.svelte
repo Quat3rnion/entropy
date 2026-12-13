@@ -1,21 +1,28 @@
 <script>
+  import {untrack} from 'svelte';
   import InfoNote from './InfoNote.svelte';
   import RoleNeed from './RoleNeed.svelte';
+  import SettingsDraftStatus from './SettingsDraftStatus.svelte';
   import {api, enc} from '../lib/api.js';
   import {ui, need, refreshBoard} from '../lib/store.svelte.js';
+  import {track, rebase, isDirty, conflictOf, accept} from '../lib/settingsDraft.js';
 
   let {project} = $props();
   const path = $derived(`/projects/${enc(project)}/settings`);
   const role = $derived(need('PATCH', path));
   const current = $derived(ui.settings?.auto_dispatch);
-  let enabled = $derived(current);
+  // The unsaved choice survives board polls; a different saved value is shown as a conflict (settingsDraft.js).
+  let field = $state(track(undefined, ''));
+  $effect(() => { const saved = current, p = project; untrack(() => { field = rebase(field, saved, p); }); });
   let saving = $state(false), message = $state(''), error = $state('');
   const disabled = $derived(saving || ui.busy || !!role);
+  const dirty = $derived(isDirty(field, current));
+  const conflict = $derived(conflictOf(field, current) ? `auto-dispatch is ${current ? 'on' : 'off'}` : '');
 
   async function save(event) {
     event.preventDefault();
-    if (disabled || typeof current !== 'boolean' || current === enabled) return;
-    const target = project, auto_dispatch = enabled;
+    if (disabled || typeof current !== 'boolean' || !dirty || field.project !== project) return;
+    const target = project, auto_dispatch = field.value;
     saving = true;
     message = error = '';
     try {
@@ -41,10 +48,12 @@
       <p class="note warn" role="status">Auto-dispatch is unavailable. The controller did not report this setting.</p>
     {:else}
       <form class="form" onsubmit={save}>
-        <label class="check"><input type="checkbox" bind:checked={enabled} {disabled} aria-describedby="dispatch-triage" onchange={() => { message = error = ''; }}> Start Ready cards automatically</label>
+        <label class="check"><input type="checkbox" checked={field.value} {disabled} aria-describedby="dispatch-triage" onchange={e => { field = accept({...field, value: e.currentTarget.checked}, current, project); message = error = ''; }}> Start Ready cards automatically</label>
         <p class="hint" id="dispatch-triage">Auto-dispatch also turns on automatic triage.</p>
+        <SettingsDraftStatus {conflict} />
         <div class="cluster">
-          <button class="btn" disabled={disabled || enabled === current}>{saving ? 'Saving…' : 'Save auto-dispatch'}</button>
+          <button class="btn" disabled={disabled || !dirty}>{saving ? 'Saving…' : 'Save auto-dispatch'}</button>
+          <SettingsDraftStatus {dirty} disabled={saving} discard={() => { field = track(current, project); message = error = ''; }} />
           <RoleNeed need={role} what="changing auto-dispatch" />
         </div>
       </form>
