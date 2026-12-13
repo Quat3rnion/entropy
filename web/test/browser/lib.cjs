@@ -68,11 +68,16 @@ async function discover() {
 
 // The read-only rule: non-GET /api requests are aborted and recorded unless ALLOW_WRITES=1. Every context of a test needs it.
 // A request for an operation that is not in the controller's route catalogue fails the test too (fake-controller.cjs).
+// Under a path prefix (5.16) the page's URLs carry the base path; the catalogue check strips it again, so the
+// rule is identical at the root and under a prefix.
+const PREFIX_PATH = new URL(BASE).pathname.replace(/\/+$/, '');
 async function blockWrites(ctx, writes = []) {
   const fc = require('./fake-controller.cjs');
   await ctx.route('**/api/**', route => {
     const m = route.request().method(), u = new URL(route.request().url());
-    if (u.pathname.startsWith('/api/') && !fc.resolve(m, u.pathname)) fc.state.current?.push(`${fc.state.suite}: ${m} ${u.pathname} is not in the controller's route catalogue`);
+    let p = u.pathname;
+    if (PREFIX_PATH && p.startsWith(PREFIX_PATH + '/')) p = p.slice(PREFIX_PATH.length);
+    if (p.startsWith('/api/') && !fc.resolve(m, p)) fc.state.current?.push(`${fc.state.suite}: ${m} ${p} is not in the controller's route catalogue`);
     if (m !== 'GET' && !ALLOW_WRITES) { writes.push(`${m} ${route.request().url()}`); return route.abort('blockedbyclient'); }
     return route.continue();
   });

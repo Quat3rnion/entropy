@@ -1,6 +1,6 @@
 <script>
   import {tick} from 'svelte';
-  import {api, enc, post, del} from '../lib/api.js';
+  import {api, enc, post, del, apiUrl} from '../lib/api.js';
   import {need, refreshBoard, refreshDetail, submit, ui} from '../lib/store.svelte.js';
   import {PUBLISH_POLICIES, localApprovalKey, localCompletion, reviewLocation, reviewThreads, secondaryCandidate} from '../lib/review.js';
   import ReviewPublication from './ReviewPublication.svelte';
@@ -165,7 +165,7 @@
   {#if review.attempt_id}
     <h4>Candidate diff</h4>
     <p class="hint">Candidate checks: regression {review.checks?.regression ?? 'not_run'}, base {review.checks?.base ?? 'not_run'}.</p>
-    {#if phone && review.checks?.candidate_revision}<a class="btn small" href={`/api${base}/patch`} download="entropy-card.patch">Download patch</a>{/if}
+    {#if phone && review.checks?.candidate_revision}<a class="btn small" href={apiUrl(`${base}/patch`)} download="entropy-card.patch">Download patch</a>{/if}
     {#if canDecide}<p class="hint">Select a line number to add a comment.</p>{/if}
     <GitDiff patch={review.patch ?? ''} truncated={review.truncated} reviewThread={inlineThread} onanchor={canDecide ? chooseAnchor : undefined} threadsFor={threads.at} />
     <h4>General comments</h4>

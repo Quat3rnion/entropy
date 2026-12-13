@@ -9,7 +9,7 @@
   import {fmtBytes} from '../lib/workstations.js';
   import {relTime, clock, redactText} from '../lib/format.js';
   import {toolExact} from '../lib/tool-text.js';
-  import {enc} from '../lib/api.js';
+  import {enc, apiUrl} from '../lib/api.js';
   import {ui} from '../lib/store.svelte.js';
   /** msg: messageOf(); readBy: [{address, readAt}] when loaded; onreply(msg) shows a Reply button; ongoto(id) handles "reply to #id". */
   let {msg, readBy = undefined, onreply = null, ongoto = null, depth = 0, selected = false, toolPreview = false, delivery = ''} = $props();
@@ -61,7 +61,7 @@
       {#each msg.files as f, k (f.transferId || f.name + k)}
         {@const path = sent ? '' : deliveredPath(msg, f, k)}
         <li class="msgl-file" data-msg-file={f.name}>
-          {#if f.transferId}<a href={`/api/transfers/${enc(f.transferId)}/content`} download={f.name} aria-label="Download {label(f.name)}, {fmtBytes(f.size)}">{label(f.name)}</a>{:else}<span>{label(f.name)}</span>{/if}
+          {#if f.transferId}<a href={apiUrl(`/transfers/${enc(f.transferId)}/content`)} download={f.name} aria-label="Download {label(f.name)}, {fmtBytes(f.size)}">{label(f.name)}</a>{:else}<span>{label(f.name)}</span>{/if}
           <span class="faint xs num">{fmtBytes(f.size)}</span>
           {#if path}<code class="xs msgl-path" title="Delivered to the recipient's inbox" data-inbox-path>{label(path)}</code>{/if}
         </li>

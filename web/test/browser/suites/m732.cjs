@@ -164,6 +164,7 @@ module.exports = suite('m732', [
     await ev(t, 'tool_call', {id: 'b1', name: 'browser', arguments: {action: 'screenshot'}});
     await ev(t, 'tool_result', {id: 'b1', name: 'browser', output: JSON.stringify({id: SHOT, attachment_id: 'att-shot1', path: '/x/' + SHOT + '.png', title: 'Example Domain'})});
     await ev(t, 'done', DONE('Made it.')); await done(t);
+    await asst(t).getByRole('button', {name: '2 tool calls completed'}).press('Enter');
     const gen = asst(t).locator('[data-tool-call=provider_image_generate]'), shot = asst(t).locator('[data-tool-call=browser]');
     const prev = gen.locator('summary img[data-tool-preview]'); await prev.waitFor(); assert.equal(await prev.getAttribute('src'), '/api/attachments/att-gen1/content'); assert.equal(await prev.getAttribute('alt'), '', 'the preview is decorative; the row label names it');
     await t.page.waitForFunction(() => document.querySelector('img[data-tool-preview]')?.naturalWidth > 0);

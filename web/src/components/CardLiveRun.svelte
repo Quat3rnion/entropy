@@ -1,6 +1,6 @@
 <script>
   import {onMount} from 'svelte';
-  import {enc, noteStatus} from '../lib/api.js';
+  import {enc, noteStatus, apiUrl} from '../lib/api.js';
   import {applyEvent, splitTurn, sseParser, streamTurn, thinkLabel} from '../lib/chatstream.js';
   import {zenParts} from '../lib/zen.js';
   import LiveToolParts from './LiveToolParts.svelte';
@@ -33,7 +33,7 @@
   async function watch(id, attempts = 0) {
     const signal = ctl.signal, path = `/cards/${enc(id)}/run-stream`;
     try {
-      const response = await fetch(`/api${path}`, {headers: {Accept: 'text/event-stream'}, signal});
+      const response = await fetch(apiUrl(path), {headers: {Accept: 'text/event-stream'}, signal});
       if (response.status === 204) {
         if (attempts < 12) retry = setTimeout(() => watch(id, attempts + 1), 500);
         else status = 'absent';

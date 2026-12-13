@@ -4,7 +4,7 @@
   import ForgeAuthOff from './ForgeAuthOff.svelte';
   import {controllerReason} from '../lib/forge.js';
   import {ui, need} from '../lib/store.svelte.js';
-  import {enc, noteStatus} from '../lib/api.js';
+  import {enc, noteStatus, apiUrl} from '../lib/api.js';
   import {redactText} from '../lib/format.js';
 
   let {project, repository} = $props();
@@ -26,7 +26,7 @@
     const g = generation, p = project, id = principal?.id, role = principal?.role;
     const current = () => g === generation && p === ui.project && id === ui.auth.principal?.id && role === ui.auth.principal?.role;
     try {
-      const res = await fetch('/api' + whoami, {cache: 'no-store', redirect: 'error', credentials: 'same-origin', signal: AbortSignal.timeout(12000)});
+      const res = await fetch(apiUrl(whoami), {cache: 'no-store', redirect: 'error', credentials: 'same-origin', signal: AbortSignal.timeout(12000)});
       if (!current()) return;
       if (!res.ok) {
         noteStatus(whoami, res.status);

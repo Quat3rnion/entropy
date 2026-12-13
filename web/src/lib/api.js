@@ -63,8 +63,22 @@ export function apiBase(moduleUrl) {
   } catch { return '/api'; }
 }
 // In a production build every chunk is in <base>/assets/, so import.meta.url gives the panel base. The dev server serves modules from
-// /src/..., so it keeps '/api' (its proxy). Component code that builds a /api URL by hand does not use this yet (see t_c5c14e97).
+// /src/..., so it keeps '/api' (its proxy). Callers that need a raw fetch (streams, downloads, credential routes) build their URL with
+// apiUrl(), which shares this base, so no request escapes the panel's path prefix.
 const API = typeof import.meta.env === 'object' && import.meta.env.PROD ? apiBase(import.meta.url) : '/api';
+
+/** The prefix-correct URL for an API path (5.16): the same base api() uses, for the calls that bypass api() and need raw fetch. */
+const linkBase = API === `${globalThis.location?.origin}/api` ? '/api' : API;
+export const apiUrl = path => linkBase + path;
+
+/** The controller path of a URL under the panel's API base ('/attachments/<id>', '/screenshots/<id>', ...), or '' when the URL is not
+ * one. Accepts the canonical prefixed base apiUrl() builds and the same-origin root '/api' form; without a production bundle base
+ * (unit tests, the dev server) only the root form matches, exactly as before. */
+export function apiPathOf(url) {
+  const s = String(url ?? '');
+  if (API !== '/api' && s.startsWith(API + '/')) return s.slice(API.length);
+  return s.startsWith('/api/') ? s.slice(4) : '';
+}
 
 export async function api(path, options = {}) {
   const timeout = options.timeout ?? 12000;
@@ -107,7 +121,7 @@ export async function readAll(paths) {
 // Probe an endpoint that may not exist. Returns {ok, status, data, error}.
 export async function probe(path) {
   try {
-    const res = await fetch('/api' + path, {signal: AbortSignal.timeout(8000)});
+    const res = await fetch(API + path, {signal: AbortSignal.timeout(8000)});
     if (!res.ok) noteStatus(path, res.status);
     if (!res.ok) return {ok: false, status: res.status, data: null, error: httpMessage(res.status, await res.json().catch(() => ({})), res.statusText)};
     return {ok: true, status: res.status, data: await res.json().catch(() => null), error: ''};

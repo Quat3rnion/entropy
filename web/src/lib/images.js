@@ -3,6 +3,7 @@
 // Markdown) and a browser screenshot (/api/screenshots/shot-<uuid>). Every other image address (http, https, data, a relative name) is
 // never loaded, so an answer cannot track the operator or pull in remote content; it is shown as a muted line with the address.
 import {toolExact, toolProse} from './tool-text.js';
+import {apiUrl, apiPathOf} from './api.js';
 
 /** A browser screenshot ID: shot-<uuid> (the same rule as toolfmt.js shotId; kept here so the two modules do not import each other). */
 export const shotId = v => (typeof v === 'string' && /^shot-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v) ? v : '');
@@ -11,17 +12,17 @@ export const shotId = v => (typeof v === 'string' && /^shot-[0-9a-f]{8}-[0-9a-f]
  *  so an ID can never change the path it is put into. Returns the ID or ''. */
 export const attachmentId = v => (typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(v) ? v : '');
 
-export const attachmentSrc = id => (attachmentId(id) ? `/api/attachments/${id}/content` : '');
+export const attachmentSrc = id => (attachmentId(id) ? apiUrl(`/attachments/${id}/content`) : '');
 export const attachmentRecordPath = id => (attachmentId(id) ? `/attachments/${id}` : '');
-export const screenshotSrc = id => (shotId(id) ? `/api/screenshots/${shotId(id)}` : '');
+export const screenshotSrc = id => (shotId(id) ? apiUrl(`/screenshots/${shotId(id)}`) : '');
 
 /** The image types the controller serves inline. Other files download. */
 export const isInlineImage = mime => /^image\/(png|jpe?g|webp|gif)$/i.test(String(mime ?? '').trim());
 
 /**
  * Classify the address of a Markdown image.
- *  {kind: 'attachment', id, src} for attachment:<id> and /api/attachments/<id>/content;
- *  {kind: 'screenshot', id, src} for /api/screenshots/shot-<uuid>;
+ *  {kind: 'attachment', id, src} for attachment:<id>, /api/attachments/<id>/content and the same address under the panel's path prefix;
+ *  {kind: 'screenshot', id, src} for /api/screenshots/shot-<uuid> and the prefixed form;
  *  {kind: 'external', url} for anything else that is not empty (never loaded).
  */
 export function imageTarget(href) {
@@ -29,10 +30,14 @@ export function imageTarget(href) {
   if (!h) return {kind: 'external', url: ''};
   let m = /^attachment:([^\s]*)$/i.exec(h);
   if (m) { const id = attachmentId(m[1]); return id ? {kind: 'attachment', id, src: attachmentSrc(id)} : {kind: 'external', url: h}; }
-  m = /^\/api\/attachments\/([^/?#]*)\/content$/.exec(h);
-  if (m) { const id = attachmentId(m[1]); return id ? {kind: 'attachment', id, src: attachmentSrc(id)} : {kind: 'external', url: h}; }
-  m = /^\/api\/screenshots\/([^/?#]*)$/.exec(h);
-  if (m && shotId(m[1])) return {kind: 'screenshot', id: m[1], src: screenshotSrc(m[1])};
+  // The controller path of a root '/api/...' address or of the panel's own prefixed API base (5.16); '' for every other address.
+  const p = apiPathOf(h);
+  if (p) {
+    m = /^\/attachments\/([^/?#]*)\/content$/.exec(p);
+    if (m) { const id = attachmentId(m[1]); return id ? {kind: 'attachment', id, src: attachmentSrc(id)} : {kind: 'external', url: h}; }
+    m = /^\/screenshots\/([^/?#]*)$/.exec(p);
+    if (m && shotId(m[1])) return {kind: 'screenshot', id: m[1], src: screenshotSrc(m[1])};
+  }
   return {kind: 'external', url: h};
 }
 

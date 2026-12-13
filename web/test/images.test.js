@@ -25,6 +25,13 @@ test('imageTarget: attachment:, attachment and screenshot paths load; every othe
   assert.ok(!loadableSrc('attachment:att-1'), 'only the resolved address is an img src'); assert.ok(!loadableSrc('https://x/y.png')); assert.ok(!loadableSrc(''));
 });
 
+test('imageTarget: outside a production bundle only the root /api form is a controller address (5.16)', () => {
+  // The node/dev context has no panel base: a prefixed absolute URL is external here, and the root form is unchanged.
+  assert.equal(imageTarget('http://panel.invalid/entropy/api/attachments/att-3/content').kind, 'external');
+  assert.equal(imageTarget('http://panel.invalid/entropy/api/screenshots/' + SHOT).kind, 'external');
+  assert.ok(!loadableSrc('http://panel.invalid/entropy/api/attachments/att-3/content'));
+});
+
 test('tool outputs: attachment_id lines, JSON and the embed alt', () => {
   const gen = 'image generated via gemini (image/png, ~2048 bytes).\nattachment_id: att-9\nembed: ![A red fox](attachment:att-9)\n';
   assert.equal(outputAttachmentId(gen), 'att-9'); assert.equal(embedAlt(gen, 'att-9'), 'A red fox'); assert.equal(embedAlt(gen, 'att-8'), '');

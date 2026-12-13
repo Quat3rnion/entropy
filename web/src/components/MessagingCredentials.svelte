@@ -1,7 +1,7 @@
 <script>
   import {onDestroy, tick} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {enc, noteStatus} from '../lib/api.js';
+  import {enc, noteStatus, apiUrl} from '../lib/api.js';
   import {credentialLabel, hostLabel} from '../lib/messagingGateway.js';
   import RoleNeed from './RoleNeed.svelte';
   import {ui} from '../lib/store.svelte.js';
@@ -54,7 +54,7 @@
     busy = true;
     try {
       // Never put a secret in a store, action receipt, URL or error message.
-      const pending = fetch('/api' + route, {
+      const pending = fetch(apiUrl(route), {
         method: remove ? 'DELETE' : 'PUT', cache: 'no-store', redirect: 'error', credentials: 'same-origin',
         signal: AbortSignal.timeout(30000),
         ...(remove ? {} : {headers: {'Content-Type': 'application/json'}, body: JSON.stringify({value: isSetting ? settingInput.value : input.value})}),

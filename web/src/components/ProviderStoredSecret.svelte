@@ -6,7 +6,7 @@
   import {onDestroy, onMount, tick} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import RoleNeed from './RoleNeed.svelte';
-  import {noteStatus} from '../lib/api.js';
+  import {noteStatus, apiUrl} from '../lib/api.js';
   import {need} from '../lib/store.svelte.js';
 
   // The parent keys this component by provider. Only env/file references use it.
@@ -38,7 +38,7 @@
   async function read() {
     clear(); busy = true; status = null; error = '';
     try {
-      const res = await fetch('/api' + path, {cache: 'no-store', redirect: 'error', credentials: 'same-origin', signal: AbortSignal.timeout(12000)});
+      const res = await fetch(apiUrl(path), {cache: 'no-store', redirect: 'error', credentials: 'same-origin', signal: AbortSignal.timeout(12000)});
       if (!res.ok) {
         noteStatus(path, res.status);
         error = res.status === 404 || res.status === 405
@@ -65,7 +65,7 @@
     try {
       // The value lives in the native password input, not a store or action receipt. Do not follow
       // redirects, retry writes, or display a reflected error body.
-      const pending = fetch('/api' + route, {
+      const pending = fetch(apiUrl(route), {
         method, cache: 'no-store', redirect: 'error', credentials: 'same-origin',
         ...(remove ? {} : {headers: {'Content-Type': 'application/json'}, body: JSON.stringify({value: input.value})}),
         signal: AbortSignal.timeout(30000),

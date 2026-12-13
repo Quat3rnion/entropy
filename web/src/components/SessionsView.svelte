@@ -46,7 +46,7 @@
   import {callImages, foldAttachments} from '../lib/images.js';
   import {runs as zenRuns, callStats, toolRuns} from '../lib/zen.js';
   import ToolGroup from './ToolGroup.svelte';
-  import {api, post, enc} from '../lib/api.js';
+  import {api, post, enc, apiUrl} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionLabel, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
   import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
   import StalledMark from './StalledMark.svelte';
@@ -525,7 +525,7 @@
               {:else if !myTraces.length}<p class="hint">No persisted trace references this session.</p>
               {:else}{#each myTraces as t (t.id)}
                 <p class="sub"><code class="state {outcome(t)}">{outcome(t)}</code> trace <code>{shortId(t.id)}</code> | {t.events.length} events
-                  | <a href="/api/traces/{enc(t.id)}/export/markdown" target="_blank" rel="noopener">Markdown</a> | <a href="/api/traces/{enc(t.id)}/export/jsonl" target="_blank" rel="noopener">JSONL</a></p>
+                  | <a href={apiUrl(`/traces/${enc(t.id)}/export/markdown`)} target="_blank" rel="noopener">Markdown</a> | <a href={apiUrl(`/traces/${enc(t.id)}/export/jsonl`)} target="_blank" rel="noopener">JSONL</a></p>
               {/each}{/if}
             </div>
           </section>
@@ -546,7 +546,7 @@
             <summary><code class="state {outcome(t)}">{outcome(t)}</code> <b>{t.goal || t.agent}</b> <span class="faint">{t.agent} | {t.events.length} events | {relTime(t.started_at, ui.now)}</span></summary>
             <div class="dbody">
               <p class="sub">Trace <code>{t.id}</code>{t.finished_at ? `, finished ${relTime(t.finished_at, ui.now)}` : ', not finished'}
-                | <a href="/api/traces/{enc(t.id)}/export/markdown" target="_blank" rel="noopener">Export Markdown</a> | <a href="/api/traces/{enc(t.id)}/export/jsonl" target="_blank" rel="noopener">Export JSONL</a></p>
+                | <a href={apiUrl(`/traces/${enc(t.id)}/export/markdown`)} target="_blank" rel="noopener">Export Markdown</a> | <a href={apiUrl(`/traces/${enc(t.id)}/export/jsonl`)} target="_blank" rel="noopener">Export JSONL</a></p>
               <ol class="plain trace-events" aria-label="Trace events">{#each t.events as e, i (i)}<li class="trace-ev"><div class="ev"><code>{e.kind}</code><span class="grow"></span><time class="faint xs" datetime={e.at}>{relTime(e.at, ui.now)}</time></div>{#if e.detail}<Markdown text={e.detail} label="{e.kind} detail" compact />{/if}</li>{/each}</ol>
             </div>
           </details>

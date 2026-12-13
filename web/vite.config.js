@@ -23,7 +23,10 @@ const keepStyleLast = {
     sheets[0].source = styleLast(String(sheets[0].source));
   }
 };
+// 5.16: the panel can be mounted under a path prefix (a proxy strips it), so the built HTML must not pin assets to the site root.
+// base './' emits relative asset references in index.html; public files (favicon, theme-init) are referenced relatively there too.
 export default defineConfig({
+  base: './',
   plugins: [svelte(), keepStyleLast], server: {proxy}, preview: {proxy},
   build: {cssCodeSplit: false}, experimental: {renderBuiltUrl: relativeInJs}
 });

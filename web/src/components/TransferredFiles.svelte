@@ -1,7 +1,7 @@
 <script>
   import {untrack} from 'svelte';
   import Combo from './Combo.svelte';
-  import {api, enc} from '../lib/api.js';
+  import {api, enc, apiUrl} from '../lib/api.js';
   import {agentOptions} from '../lib/format.js';
   import {need} from '../lib/store.svelte.js';
   import {isReviewerSession} from '../lib/sessions.js';
@@ -68,7 +68,11 @@
     <ul class="plain stack tight">
       {#each files as file (file.transfer_id)}
         <li class="cluster">
-          <a class="file-name" href={`/api/transfers/${enc(file.transfer_id)}/content`} download>{file.name}</a>
+          {#if file.transfer_id}
+            <a class="file-name" href={apiUrl(`/transfers/${enc(file.transfer_id)}/content`)} download>{file.name}</a>
+          {:else}
+            <span class="file-name">{file.name}</span>
+          {/if}
           <span class="hint">{fmtBytes(file.size)} · From {file.sender}</span>
         </li>
       {/each}

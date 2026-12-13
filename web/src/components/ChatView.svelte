@@ -34,7 +34,7 @@
   import LiveToolParts from './LiveToolParts.svelte';
   import {ui, projectLabel, goTo, submit, cards, need} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
-  import {api, post, put, enc, noteStatus} from '../lib/api.js';
+  import {api, post, put, enc, noteStatus, apiUrl} from '../lib/api.js';
   import {profileMention, profileOptions, profilesPath} from '../lib/profiles.js';
   import {targetLabel as profileModelLabel} from '../lib/phaseModels.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
@@ -422,7 +422,7 @@
     const entry = {turn, ctl, sid: eff, owner: uid};
     trackStream(k, entry);
     let res = null, threw = false;
-    try { res = await fetch('/api/chat/stream', {method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'text/event-stream'}, body: JSON.stringify(body), signal: ctl.signal}); }
+    try { res = await fetch(apiUrl('/chat/stream'), {method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'text/event-stream'}, body: JSON.stringify(body), signal: ctl.signal}); }
     catch { threw = true; }
     const outcome = streamOutcome(res, threw);
     if (outcome === 'json') {

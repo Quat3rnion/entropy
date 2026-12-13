@@ -2,7 +2,7 @@
   import qrcode from 'qrcode-generator';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {api, post, put, enc} from '../lib/api.js';
+  import {api, post, put, enc, apiUrl} from '../lib/api.js';
   import {need, ui} from '../lib/store.svelte.js';
   import {presetFlow, presetOptions, plainError} from '../lib/management.js';
   import ErrorDetails from './ErrorDetails.svelte';
@@ -17,7 +17,7 @@
   let unknownPreset = $state('');
   let attempt = $state(null), pasted = $state(''), retry = $state(null), closeButton = $state();
   const route = '/providers/oauth';
-  const callbackPath = '/api/providers/oauth/callback';
+  const callbackPath = '/providers/oauth/callback';
   const preset = $derived(presets?.find(p => p.id === choice));
   const denied = $derived(!ui.auth?.principal || !!need('POST', `${route}/start`, {signedIn: true}));
   const needsApp = $derived(preset?.sign_in?.registered_app && !settings?.apps?.[choice]);
@@ -41,7 +41,8 @@
     catch { return false; }
   }
   function defaultCallback() {
-    const uri = new URL(callbackPath, globalThis.location.origin);
+    // The callback must land on this panel's API base (5.16): under a path prefix the root '/api' form escapes it.
+    const uri = new URL(apiUrl(callbackPath), globalThis.location.href);
     if (uri.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(uri.hostname)) {
       // Use the paste path if the controller has no HTTPS URL.
       uri.hostname = '127.0.0.1';

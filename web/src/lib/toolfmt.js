@@ -3,7 +3,7 @@
 // the arguments, a formatted view of the output when expanded, and the exact data only when the operator asks for it (Raw). Pure: no DOM.
 import {splitPatch, diffKind} from './git.js';
 import {parseEntry as parseInteraction} from './interactions.js';
-import {shotId, attachmentId, attachmentSrc, foldAttachments} from './images.js';
+import {shotId, attachmentId, attachmentSrc, screenshotSrc, foldAttachments} from './images.js';
 import {parseSubagentEntry} from './subagents.js';
 import {parseMessageEntry, parseChildCard, pairMessages} from './messages.js';
 import {repoMapOf} from './repo-map.js';
@@ -838,7 +838,7 @@ export function browserView(output) {
   const shot = shotId(j.id), att = attachmentId(j.attachment_id);
   return {kind: 'browser', title, text: typeof j.text === 'string' ? j.text : null, offset: Number.isFinite(j.offset) ? j.offset : null,
     next: Number.isFinite(j.next_offset) ? j.next_offset : null,
-    shot: att ? {id: shot, att, src: attachmentSrc(att)} : shot ? {id: shot, att: '', src: `/api/screenshots/${encodeURIComponent(shot)}`} : null, notes: []};
+    shot: att ? {id: shot, att, src: attachmentSrc(att)} : shot ? {id: shot, att: '', src: screenshotSrc(shot)} : null, notes: []};
 }
 
 // "[0-3 of 120 lines] continue with offset 3" -> "Lines 1-3 of 120; the file continues (offset 3)."

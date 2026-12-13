@@ -37,7 +37,7 @@
   import EnrollDirectoryAction from './EnrollDirectoryAction.svelte';
   import SshNote from './SshNote.svelte';
   import {ui, need, submit, refreshBoard, refreshHealth, refreshUsage, refreshAgents, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
-  import {api, post, put, enc} from '../lib/api.js';
+  import {api, post, put, enc, apiUrl} from '../lib/api.js';
   import {sessionOptions, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
   import {PUBLISH_POLICIES} from '../lib/review.js';
@@ -341,7 +341,7 @@
 
     {:else if ui.cc === 'usage'}
       <section class="panel" aria-labelledby="u-h">
-        <header><h2 id="u-h">Usage, all sessions</h2><span class="cluster"><button class="btn small" onclick={() => { ui.view = 'stats'; setTimeout(() => document.getElementById('stats-prices')?.scrollIntoView({block: 'start'}), 400); }} data-open-stats>Open Stats and Prices</button><a class="btn small" href="/api/usage/export" target="_blank" rel="noopener">Open raw usage export (JSON)</a></span></header>
+        <header><h2 id="u-h">Usage, all sessions</h2><span class="cluster"><button class="btn small" onclick={() => { ui.view = 'stats'; setTimeout(() => document.getElementById('stats-prices')?.scrollIntoView({block: 'start'}), 400); }} data-open-stats>Open Stats and Prices</button><a class="btn small" href={apiUrl('/usage/export')} target="_blank" rel="noopener">Open raw usage export (JSON)</a></span></header>
         <div class="body">
           {#if ui.usageError}<p class="note bad" role="alert">{ui.usageError}</p>{:else if !ui.usage}<p class="hint">Loading usage...</p>
           {:else}

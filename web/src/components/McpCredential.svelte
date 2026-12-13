@@ -11,7 +11,7 @@
   import {onDestroy, tick} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import RoleNeed from './RoleNeed.svelte';
-  import {noteStatus} from '../lib/api.js';
+  import {noteStatus, apiUrl} from '../lib/api.js';
   import {ui, need, projectLabel} from '../lib/store.svelte.js';
   import {redactText, relTime, clock, shortId} from '../lib/format.js';
   import {mcpView} from '../lib/catalog.js';
@@ -63,7 +63,7 @@
   async function load() {
     loadErr = ''; unsupported = false; status = null; err = ''; clear();
     try {
-      const res = await fetch('/api' + path, {cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(15000)});
+      const res = await fetch(apiUrl(path), {cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(15000)});
       if (!res.ok) {
         noteStatus(path, res.status);
         if (res.status === 404 || res.status === 405) { if (live) unsupported = true; return; }
@@ -102,7 +102,7 @@
       const payload = body ? JSON.stringify(body) : undefined;
       if (valueInput) valueInput.value = '';
       filled = false;
-      const pending = fetch('/api' + url, {
+      const pending = fetch(apiUrl(url), {
         method, cache: 'no-store', redirect: 'error', credentials: 'same-origin',
         signal: AbortSignal.timeout(30000),
         ...(payload ? {headers: {'Content-Type': 'application/json'}, body: payload} : {}),
