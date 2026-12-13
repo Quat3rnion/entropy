@@ -1,7 +1,9 @@
 <script>
   // Actions valid for the card's status, with the typed operations of the kanban workflow.
   // The controller validates every one of them; a refused action shows its error.
+  import {onMount} from 'svelte';
   import InfoNote from './InfoNote.svelte';
+  import {registerDraft} from '../lib/unsaved.js';
   import Combo from './Combo.svelte';
   import StatusMark from './StatusMark.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -37,12 +39,20 @@
   let kind = $state('needs_input'), reason = $state('');
   let reviewer = $state(''), rationale = $state('');
   let summary = $state(''), files = $state(''), verification = $state(''), risk = $state(''), retry = $state(''), passed = $state([]);
-  let contractDraft = $state([]), addName = $state(''), contractFor = $state('');
+  let contractDraft = $state([]), addName = $state(''), contractFor = $state(''), contractBase = '';
+  const resetForms = () => { moveTo = ''; goal = approach = acceptance = reason = rationale = summary = files = verification = risk = retry = addName = ''; kind = 'needs_input'; reviewer = ''; passed = []; contractFor = ''; };
   // Reset the forms only when another card is opened. `card` is replaced on every poll, so depend on the id value, not on the object.
   const cardId = $derived(card.id);
-  $effect(() => { cardId; moveTo = ''; goal = approach = acceptance = reason = rationale = summary = files = verification = risk = retry = addName = ''; kind = 'needs_input'; reviewer = ''; passed = []; contractFor = ''; });
+  $effect(() => { cardId; resetForms(); });
   // Start the contract editor from the recorded contract once per card.
-  $effect(() => { if (events && contractFor !== card.id) { contractDraft = [...(contract?.checks ?? [])]; contractFor = card.id; } });
+  $effect(() => { if (events && contractFor !== card.id) { contractDraft = [...(contract?.checks ?? [])]; contractBase = JSON.stringify(contractDraft); contractFor = card.id; } });
+  // Typed text in these forms is one card-scoped record: changing the card or the inspector tab asks before it is lost.
+  // Only typed values count; a chosen section or block kind alone is not a draft. Nothing is written to browser storage.
+  const workflowDraft = {scope: 'card', label: 'workflow form',
+    dirty: () => [goal, approach, acceptance, reason, rationale, summary, files, verification, risk, retry, addName].some(v => v.trim()) || passed.length > 0
+      || (contractFor === card.id && JSON.stringify(contractDraft) !== contractBase),
+    discard: resetForms};
+  onMount(() => registerDraft(workflowDraft));
 
   // Move to a section: the keyboard and touch alternative to dragging. The controller decides.
   let moveTo = $state('');
@@ -72,15 +82,16 @@
   function addCheck() { const n = addName.trim(); if (n && !n.includes(',') && !contractDraft.includes(n)) { contractDraft = [...contractDraft, n]; addName = ''; } }
   const label = a => ({specify: 'Specify', block: 'Block', unblock: 'Unblock', changes: 'Request changes', reopen: 'Reopen review', complete: 'Complete', archive: 'Archive', promote: 'Promote', ready: 'Ready', pause: 'Pause', resume: 'Resume', review: 'Request review', cancel: 'Cancel'}[a] ?? a);
 
-  const specify = () => workflow('specify', {goal: goal.trim(), approach: approach.trim(), acceptance: acceptance.trim()}, r => `Specified. The card is now ${r.status}.`);
-  const doBlock = () => workflow('block', {kind, reason: reason.trim()}, r => `Block recorded (${kind}). The card is now ${r.status}.`);
+  // A form that the controller accepted is no longer a draft: clear it, so a later tab change does not ask about sent text.
+  const specify = async () => { if (await workflow('specify', {goal: goal.trim(), approach: approach.trim(), acceptance: acceptance.trim()}, r => `Specified. The card is now ${r.status}.`)) goal = approach = acceptance = ''; };
+  const doBlock = async () => { if (await workflow('block', {kind, reason: reason.trim()}, r => `Block recorded (${kind}). The card is now ${r.status}.`)) reason = ''; };
   // The block record is read from events, which refresh after the action: capture the source phase first.
   const unblock = () => { const src = block?.sourcePhase; return workflow('unblock', {}, r => `Unblocked. The controller restored the card to ${r.status}${src ? ` (source phase ${src})` : ''}.`); };
-  const changes = () => workflow('changes', {reviewer, rationale: rationale.trim()}, r => `Changes requested by ${reviewer}. The card is now ${r.status}.`);
+  const changes = async () => { if (await workflow('changes', {reviewer, rationale: rationale.trim()}, r => `Changes requested by ${reviewer}. The card is now ${r.status}.`)) { reviewer = ''; rationale = ''; } };
   const reopen = () => workflow('reopen-review', {}, r => `Review reopened. The card is ${r.status}.`);
   const archive = () => workflow('archive', {}, r => `Archived. The card is now ${r.status}.`);
-  const complete = () => workflow('complete', {summary: summary.trim(), metadata: completionMetadata({changedFiles: files, verification, residualRisk: risk, retryNotes: retry, checksPassed: passed})}, r => `Completed. The card is now ${r.status}.`);
-  const saveContract = () => workflow('contract', {checks: [...contractDraft]}, () => `Completion contract set: ${contractDraft.length} required ${contractDraft.length === 1 ? 'check' : 'checks'}.`);
+  const complete = async () => { if (await workflow('complete', {summary: summary.trim(), metadata: completionMetadata({changedFiles: files, verification, residualRisk: risk, retryNotes: retry, checksPassed: passed})}, r => `Completed. The card is now ${r.status}.`)) { summary = files = verification = risk = retry = ''; passed = []; } };
+  const saveContract = async () => { const sent = JSON.stringify(contractDraft); if (await workflow('contract', {checks: [...contractDraft]}, () => `Completion contract set: ${contractDraft.length} required ${contractDraft.length === 1 ? 'check' : 'checks'}.`)) contractBase = sent; };
 </script>
 
 <div class="stack">
@@ -140,7 +151,7 @@
       <h3>Promote to ready</h3>
       {#if openParents.length}<p class="note warn">{openParents.length} open {openParents.length === 1 ? 'parent holds' : 'parents hold'} this card in todo. It is promoted automatically when they are done or archived, or when the last one is unlinked (Links tab).</p>
       {:else if review?.manual_rework}<p class="hint">Start the next run when the card is ready for rework.</p>
-      {:else}<p class="hint">No open parent.<InfoNote topic="promotion" data-promote-note>The controller promotes this card to ready the next time it plans the board: at the next board read (this page reads every 5 seconds) or at a dispatch tick. There is no per-card promote endpoint. A dispatch tick also starts agent runs for eligible cards in this project.</InfoNote></p>
+      {:else}<p class="hint">No open parent. A dispatch tick promotes eligible cards to Ready and starts agent runs for eligible cards in this project.<InfoNote topic="promotion" data-promote-note>Reading the board does not change card status. There is no per-card promote endpoint.</InfoNote></p>
         <div><button class="btn small" disabled={ui.busy} onclick={dispatchTick}>Run dispatch tick</button></div>{/if}
     </section>
   {/if}

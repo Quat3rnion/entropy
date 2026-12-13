@@ -288,7 +288,10 @@ export async function refreshDetail() {
 export function selectCard(id, tab) {
   if ((id !== ui.selected || (tab && tab !== ui.tab)) && !leaveDrafts('card')) return false;
   ui.workflowTarget = '';
-  ui.selected = id; ui.detail = null; if (tab) ui.tab = tab; else if (!id) ui.tab = 'overview';
+  // The guard above has already checked the outgoing card. Do not ask
+  // again after detaching its detail but before the inspector unmounts.
+  if (tab) navigation.tab = tab; else if (!id) navigation.tab = 'overview';
+  ui.selected = id; ui.detail = null;
   if (typeof location !== 'undefined' && new URL(location.href).searchParams.has('card')) {
     const url = new URL(location.href);
     if (id) url.searchParams.set('card', id); else url.searchParams.delete('card');

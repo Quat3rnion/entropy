@@ -1,4 +1,5 @@
 <script>
+  import {allowDiscard} from '../lib/unsaved.js';
   // Agent memory: a map of entries and typed links, filters, recall, chains, and management (GET /api/memory/graph, /stats, /recall, /chain/:id, /explain/:id and the
   // entry and link writes). Entry ids come from the loaded graph; project, agent and session scopes come from the controller lists. Nothing here is invented:
   // an absent endpoint is said so, and recall is only run on request because the controller counts every recall as an access.
@@ -70,10 +71,15 @@
     side.scrollIntoView({block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
     side.querySelector('h2')?.focus({preventScroll: true});
   }
-  function open(id) { if (!id) return; sel = id; panel = 'detail'; editing = null; reveal(); }
+  // The open entry form owns its draft. Leaving it (another entry, another panel, a new form) asks first;
+  // Cancel keeps the text, the selection and the panel.
+  let form = $state();
+  const leaveForm = () => panel !== 'entry' || !form?.draft || allowDiscard(form.draft);
+  const setPanel = v => { if (v !== panel && v !== 'entry' && !leaveForm()) return; panel = v; };
+  function open(id) { if (!id || !leaveForm()) return; sel = id; panel = 'detail'; editing = null; reveal(); }
   const close = () => { const was = sel; sel = ''; tick().then(() => { if (was) wrap?.querySelector(`[data-node="${CSS.escape(was)}"]`)?.focus(); }); };
-  function startEdit(entry) { editing = entry; panel = 'entry'; }
-  function newEntry() { editing = null; panel = 'entry'; }
+  function startEdit(entry) { if (editing?.id !== entry.id && !leaveForm()) return; editing = entry; panel = 'entry'; }
+  function newEntry() { if (editing && !leaveForm()) return; editing = null; panel = 'entry'; }
   function setChain(id, which) { if (which === 'start') chStart = id; else chTo = id; panel = 'chain'; chain = null; }
   async function saved() { const id = editing?.id; editing = null; panel = sel ? 'detail' : 'detail'; await reload(); if (id) sel = id; }
   async function changed() { await reload(); }
@@ -169,7 +175,7 @@
     <section class="panel mem-side" aria-labelledby="ms-h" bind:this={side}>
       <header><h2 id="ms-h" tabindex="-1">Inspect and manage</h2></header>
       <div class="body">
-        <Tabs {tabs} bind:value={panel} label="Memory panels" idPrefix="mp" />
+        <Tabs {tabs} bind:value={() => panel, setPanel} label="Memory panels" idPrefix="mp" />
         <div id="mp-panel" role="tabpanel" aria-labelledby="mp-{panel}" class="mem-panel">
           {#if panel === 'detail'}
             {#if !sel}<p class="hint" data-no-selection>Choose an entry on the map or in the list to see its provenance, links and supersession. With the keyboard: arrow keys move between nodes, Enter opens one, Escape closes it.</p>
@@ -217,7 +223,7 @@
                 <li><button class="mem-row" data-recall={r.entry.id} onclick={() => open(r.entry.id)}><span class="mem-glyph" aria-hidden="true">{r.entry.kind[0].toUpperCase()}</span><span class="grow"><b class="truncate block">{r.entry.title}</b><span class="faint xs">{r.entry.kind} | {scopeLabel(r.entry.scope, ctx, shortId)}</span></span><span class="badge plain" title="Ranking score">score {Number(r.score).toFixed(2)}</span></button></li>{/each}</ol>
             {/if}
           {:else}
-            {#key editing?.id ?? 'new'}<MemoryEntryForm entry={editing} {ownerOptions} sourceOpts={srcOpts} onsaved={saved} oncancel={() => { editing = null; panel = 'detail'; }} />{/key}
+            {#key editing?.id ?? 'new'}<MemoryEntryForm bind:this={form} entry={editing} {ownerOptions} sourceOpts={srcOpts} onsaved={saved} oncancel={() => { editing = null; panel = 'detail'; }} />{/key}
           {/if}
         </div>
       </div>

@@ -1,13 +1,21 @@
 <script>
   // Create or edit one memory entry (POST /api/memory/entries, PUT /api/memory/entries/:id). Scope owners and sources are chosen from loaded lists. When editing, the
   // status, the superseded-by link and the access counters stay as the controller has them.
+  import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
   import {post, put, enc} from '../lib/api.js';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {KINDS, SCOPE_TYPES, TITLE_MAX, BODY_MAX, EVIDENCE_MAX, blankEntry, entryToForm, entryProblem, formToEntry, kindOptions, tagWarning, tagsOf, KIND_HELP} from '../lib/memory.js';
 
   let {entry = null, ownerOptions = {}, sourceOpts = [], onsaved, oncancel} = $props();
-  let f = $state(entry ? entryToForm(entry) : blankEntry()), err = $state('');
+  // The form is keyed by entry id, so the starting values are read once.
+  const original = JSON.stringify(entry ? entryToForm(entry) : blankEntry());
+  let f = $state(JSON.parse(original)), err = $state('');
+  // The form owns its draft. The parent guards its own row and panel changes with this record (allowDiscard);
+  // view and project changes reach it through the registry. Nothing is written to browser storage.
+  export const draft = {scope: 'view', label: 'memory entry', dirty: () => JSON.stringify(f) !== original, discard: () => { f = JSON.parse(original); err = ''; oncancel?.(); }};
+  onMount(() => registerDraft(draft));
   const uid = Math.random().toString(36).slice(2, 7);
   const problem = $derived(entryProblem(f));
   const warn = $derived(tagWarning(f));
@@ -62,7 +70,7 @@
   </fieldset>
 
   {#if entry && entry.status !== 'active'}<p class="note warn" role="status">This entry is {entry.status}{entry.superseded_by ? ' (superseded by another entry)' : ''}. Saving keeps that status.</p>{/if}
-  <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem}>{entry ? 'Save changes' : 'Create entry'}</button><button type="button" class="btn" onclick={oncancel}>Cancel</button></div>
+  <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem}>{entry ? 'Save changes' : 'Create entry'}</button><button type="button" class="btn" onclick={() => { if (!draft.dirty()) oncancel?.(); else allowDiscard(draft); }}>Cancel</button></div>
   {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
   {#if err}<p class="note bad" role="alert" data-form-error>{err}</p>{/if}
 </form>

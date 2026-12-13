@@ -124,7 +124,7 @@
     {#if busy}<p class="hint" role="status">Updating credential status.</p>{/if}
     {#if error}
       <div class="note warn" role="alert">{error}
-        <button type="button" class="btn small" bind:this={retry} disabled={busy} onclick={async () => { busy = true; await refresh(); if (live) { error = ''; busy = false; restore(credentials[0]?.name); } }}>Refresh credential status</button>
+        <button type="button" class="btn small" bind:this={retry} disabled={busy} onclick={async () => { busy = true; const ok = await refresh(); if (live) { if (ok !== false) error = ''; busy = false; restore(credentials[0]?.name); } }}>Refresh credential status</button>
       </div>
     {/if}
   {/if}

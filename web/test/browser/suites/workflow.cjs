@@ -129,8 +129,9 @@ module.exports = suite('workflow', [
     assert.equal(await section(t, 'Block this card').count(), 1); assert.match(await section(t, 'Block state').innerText(), /Waiting on 1 open parent, not blocked/);
   }},
   {name: 'todo card without a parent: says the dispatcher promotes it and offers an explicit dispatch tick', needs: ['cards'], fn: async t => {
-    const c = find(t, T.specified); const st = await freshStatus(t, c.title); if (st !== 'todo') throw new Skip('card is ' + st + ' now: reading the board already promoted it'); await t.open(); await workflowTab(t, c.title);
-    const p = section(t, 'Promote'); assert.match(await p.innerText(), /No per-card promote endpoint|There is no per-card promote endpoint/); assert.match(await p.innerText(), /Starts agent runs for eligible cards/i);
+    const c = find(t, T.specified); const st = await freshStatus(t, c.title); if (st !== 'todo') throw new Skip('card is ' + st + ' now'); await t.open(); await workflowTab(t, c.title);
+    const p = section(t, 'Promote'); assert.match(await p.innerText(), /dispatch tick promotes eligible cards to Ready/i); assert.match(await p.innerText(), /Starts agent runs for eligible cards/i);
+    assert.equal(await freshStatus(t, c.title), 'todo', 'opening the board must not promote a card');
     assert.equal(await p.getByRole('button', {name: 'Run dispatch tick'}).count(), 1);
   }},
   {name: 'blocked card shows kind, reason, recurrence count, source phase and the expected unblock phase', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {

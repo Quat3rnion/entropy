@@ -342,7 +342,9 @@
     {:else if ui.cc === 'environments'}
       <EnvironmentsPanel />
     {:else if ui.cc === 'messaging'}
-      <MessagingPanel />
+      {#key JSON.stringify([ui.auth.principal?.id, ui.auth.principal?.role, ui.auth.required, need('GET', '/messaging')])}
+        <MessagingPanel />
+      {/key}
     {:else if ui.cc === 'agents'}
       <AgentsView />
 

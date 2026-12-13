@@ -11,9 +11,13 @@
   import {redactText} from '../lib/format.js';
   import {PLATFORMS, PREFERENCES, STATES, pairCommand, userOptions, userSettings} from '../lib/messagingGateway.js';
 
-  let rows = $state(null), error = $state(''), absent = $state(false), serial = 0, reading = false;
+  let rows = $state(null), error = $state(''), absent = $state(false), stale = $state(''), serial = 0, reading = false;
   let tab = $state(''), project = $state(''), role = $state('viewer'), recipient = $state('');
   let drafts = $state({}), pair = $state(null), actionError = $state(null);
+  // A pairing command, unsaved user drafts and the test recipient belong to one account and its access.
+  function forget() { pair = null; drafts = {}; recipient = ''; actionError = null; }
+  // SettingsView remounts the whole panel when the account or its access changes.
+  let accessGeneration = 0;
   const restriction = $derived(need('GET', '/messaging'));
   const active = $derived(rows?.find(row => row.platform === tab));
   const path = $derived(`/messaging/${enc(tab)}`);
@@ -27,7 +31,7 @@
   onMount(() => {
     if (!restriction) load();
     const timer = setInterval(() => { if (!restriction && !ui.busy && !reading) load(); }, 5000);
-    return () => { serial++; clearInterval(timer); };
+    return () => { serial++; accessGeneration++; clearInterval(timer); };
   });
   function select(value) {
     tab = value; pair = null; actionError = null; recipient = ''; role = 'viewer';
@@ -40,10 +44,17 @@
       const snapshot = await api('/messaging');
       if (token !== serial) return;
       rows = snapshot.platforms;
-      error = ''; absent = false;
+      error = ''; absent = false; stale = '';
       if (!rows.some(row => row.platform === tab)) select(rows[0]?.platform ?? '');
+      return true;
     } catch (e) {
-      if (token === serial) { error = 'Could not read messaging settings.'; absent = e.status === 404; }
+      if (token !== serial) return false;
+      // A refused or expired session, or a missing gateway, replaces the panel and drops what belongs to the account.
+      // Any other failure (a 5xx, a timeout, no connection) keeps the shown rows and open editors, marked as possibly out of date.
+      if (rows && ![401, 403, 404].includes(e.status)) { stale = 'Could not refresh messaging settings. The values below can be out of date.'; return false; }
+      if ([401, 403, 404].includes(e.status)) { accessGeneration++; forget(); rows = null; }
+      error = 'Could not read messaging settings.'; absent = e.status === 404; stale = '';
+      return false;
     } finally {
       if (token === serial) reading = false;
     }
@@ -83,11 +94,15 @@
     {:else if !rows.length}
       <div class="empty left"><h3>No platforms available</h3><p>The controller did not return any messaging platforms.</p></div>
     {:else if active}
+      {#if stale}
+        <div class="note warn slim between" role="status" data-messaging-stale><span>{stale}</span>
+          <button class="btn small" disabled={ui.busy} onclick={load}>Retry</button></div>
+      {/if}
       <div class="toolbar">
         <Tabs tabs={rows.map(row => ({id: row.platform, label: PLATFORMS[row.platform] ?? row.platform}))}
           value={tab} onchange={select} label="Messaging platforms" idPrefix="messaging" />
       </div>
-      <div class="stack" role="tabpanel" id="messaging-panel" aria-labelledby={`messaging-${tab}`}>
+      <div class="stack" role="tabpanel" id="messaging-panel" aria-labelledby={`messaging-${tab}`} data-messaging-body data-stale={stale ? '' : undefined}>
         <div class="between">
           <h3>{PLATFORMS[tab]}</h3>
           <span class="badge" data-tone={active.state === 'connected' ? 'ok' : active.state === 'disconnected' ? 'unknown' : 'warn'}
@@ -128,9 +143,9 @@
           <div class="cluster">
             <label class="field"><span>Role for new account</span><select bind:value={role} disabled={disabled}><option value="viewer">Viewer</option><option value="operator">Operator</option></select></label>
             <button class="btn" disabled={disabled} onclick={() => write(async () => {
-              const platform = tab;
+              const platform = tab, generation = accessGeneration;
               const result = await post(`${path}/pair`, {role});
-              if (tab === platform) pair = result;
+              if (generation === accessGeneration && tab === platform) pair = result;
             }, 'Pairing code created.', 'platform', false)}>Create pairing code</button>
           </div>
           {#if pair}

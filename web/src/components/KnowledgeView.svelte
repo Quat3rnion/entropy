@@ -9,6 +9,7 @@
   import Markdown from './Markdown.svelte';
   import {ui, cardChoices, submit, need} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {redactText, cardOptions, planOptions, noteOptions, planChecklist, todoState, PLAN_STATUS, PLAN_NEXT, reviewState, shortId, relTime, clock} from '../lib/format.js';
 
   let tab = $state('plans'), q = $state(''), data = $state({notes: null, todos: null, plans: null}), errors = $state([]);
@@ -19,7 +20,28 @@
   const reviewer = $derived(ui.auth.required ? ui.auth.principal?.name ?? '' : 'operator');
   let nTitle = $state(''), nBody = $state(''), editNote = $state(null);
   let tText = $state(''), tPlan = $state(''), tDeps = $state([]);
-  let pTitle = $state('Untitled plan'), pMd = $state('## Steps\n- [ ] First step\n'), showNewPlan = $state(false);
+  const NEW_TITLE = 'Untitled plan', NEW_MD = '## Steps\n- [ ] First step\n';
+  let pTitle = $state(NEW_TITLE), pMd = $state(NEW_MD), showNewPlan = $state(false), originalMd = '';
+  // Each form is its own record. Row, note and Cancel changes ask with that record only; view and project
+  // changes reach all of them through the registry. Typed text stays in memory, never in browser storage.
+  const noteDraft = {scope: 'view', label: 'note',
+    dirty: () => editNote ? nTitle !== editNote.title || nBody !== editNote.body : !!(nTitle.trim() || nBody.trim()),
+    discard: () => { editNote = null; noteSel = ''; nTitle = nBody = ''; }};
+  const todoDraft = {scope: 'view', label: 'new todo', dirty: () => !!tText.trim(), discard: () => { tText = ''; tDeps = []; }};
+  const newPlanDraft = {scope: 'view', label: 'new plan', dirty: () => pTitle !== NEW_TITLE || pMd !== NEW_MD, discard: () => { pTitle = NEW_TITLE; pMd = NEW_MD; }};
+  const planDraft = {scope: 'view', label: 'plan edit or review',
+    dirty: () => (editing && draftMd !== originalMd) || !!rationale.trim(),
+    discard: () => { editing = false; draftMd = rationale = ''; }};
+  onMount(() => { const off = [noteDraft, todoDraft, newPlanDraft, planDraft].map(registerDraft); return () => off.forEach(f => f()); });
+  function pickPlan(id) { if (id === selPlan || !allowDiscard(planDraft)) return; selPlan = id; editing = false; rationale = ''; }
+  function cancelPlanEdit() { if (allowDiscard(planDraft)) editing = false; }
+  function cancelNoteEdit() { if (allowDiscard(noteDraft)) noteDraft.discard(); }
+  function chooseNote(id) {
+    if (id === (editNote?.id ?? '')) return;
+    if (!allowDiscard(noteDraft)) { noteSel = editNote?.id ?? ''; return; }
+    const n = (data.notes ?? []).find(x => x.id === id);
+    if (n) { editNote = n; noteSel = n.id; nTitle = n.title; nBody = n.body; } else noteDraft.discard();
+  }
   const now = () => new Date().toISOString();
   const P = () => enc(ui.project);
   let loadSeq = 0, searchSeq = 0, ownerSeq = 0, scope = 0;
@@ -54,8 +76,8 @@
     planArtifacts = {}; ownerSel = ''; cardArtifacts = null;
     editNote = null; noteSel = nTitle = nBody = '';
     tText = tPlan = ''; tDeps = [];
-    selPlan = draftMd = editRevision = rationale = ''; editing = showNewPlan = false;
-    pTitle = 'Untitled plan'; pMd = '## Steps\n- [ ] First step\n';
+    selPlan = draftMd = editRevision = rationale = originalMd = ''; editing = showNewPlan = false;
+    pTitle = NEW_TITLE; pMd = NEW_MD;
     load();
     return () => { scope++; loadSeq++; searchSeq++; ownerSeq++; };
   });
@@ -94,10 +116,14 @@
       dependencies: tPlan ? tDeps : [], created_at: now(), updated_at: now()});
     return () => { tText = ''; tDeps = []; };
   }, 'Todo added.');
-  const toggleTodo = t => run(() => post('/knowledge/todos', {...t, done: !t.done}), t.done ? 'Todo reopened.' : 'Todo completed.');
-  const createPlan = () => run(async () => {
+  // The checkbox changes before the controller answers. A refused or skipped change puts the saved value back at once.
+  const toggleTodo = async (t, box) => {
+    const ok = await run(() => post('/knowledge/todos', {...t, done: !t.done}), t.done ? 'Todo reopened.' : 'Todo completed.');
+    if (!ok && box?.isConnected) box.checked = (data.todos ?? []).find(x => x.id === t.id)?.done ?? t.done;
+  };
+  const createPlan = () => !ui.busy && allowDiscard(planDraft) && run(async () => {
     const p = await post('/knowledge/plans', {project_id: ui.project, title: pTitle.trim(), markdown: pMd});
-    return () => { selPlan = p.id; editing = false; showNewPlan = false; };
+    return () => { selPlan = p.id; editing = false; rationale = ''; showNewPlan = false; pTitle = NEW_TITLE; pMd = NEW_MD; };
   }, 'Plan created.');
   const review = status => run(async () => {
     const body = {status};
@@ -114,7 +140,10 @@
   const lockedWhy = status => `Plans that are ${PLAN_STATUS[status] ?? status} cannot be edited.`;
   let titleInput = $state();
   // Edit on a note also selects it in the Edit an existing note field and moves focus to the title (UI review AI-12).
-  async function startNoteEdit(n) { editNote = n; noteSel = n.id; nTitle = n.title; nBody = n.body; await tick(); titleInput?.focus(); }
+  async function startNoteEdit(n) {
+    if (editNote?.id !== n.id) { if (!allowDiscard(noteDraft)) return; editNote = n; noteSel = n.id; nTitle = n.title; nBody = n.body; }
+    await tick(); titleInput?.focus();
+  }
   async function loadOwnerArtifacts() {
     const seq = ++ownerSeq;
     cardArtifacts = null;
@@ -162,11 +191,11 @@
         <form class="body form" onsubmit={e => { e.preventDefault(); saveNote(); }}>
           <Combo label="Edit an existing note" bind:value={noteSel} options={noteOptions(data.notes)} clearable loading={data.notes === null && !errors.length}
             empty="This project has no notes yet." placeholder="Search notes by title"
-            onchange={id => { const n = (data.notes ?? []).find(x => x.id === id); if (n) { editNote = n; nTitle = n.title; nBody = n.body; } else { editNote = null; nTitle = nBody = ''; } }} />
+            onchange={chooseNote} />
           <label class="field"><span>Title</span><input required bind:value={nTitle} bind:this={titleInput}></label>
           <label class="field"><span>Body</span><textarea rows="5" bind:value={nBody}></textarea></label>
           <div class="cluster"><button class="btn primary" disabled={ui.busy || !nTitle.trim()}>Save note</button>
-            {#if editNote}<button type="button" class="btn" onclick={() => { editNote = null; noteSel = ''; nTitle = nBody = ''; }}>Cancel edit</button>{/if}</div>
+            {#if editNote}<button type="button" class="btn" onclick={cancelNoteEdit}>Cancel edit</button>{/if}</div>
           {#if editNote}<p class="hint">Saving checks revision <code>{shortId(editNote.revision)}</code>. A conflict means someone else changed the note.</p>{/if}
         </form>
       </section>
@@ -182,7 +211,7 @@
           {#each todos ?? [] as t (t.id)}
             {@const st = todoState(t, data.todos ?? [])}
             <article class="item-card todo" data-state={st.state}>
-              <label class="check"><input type="checkbox" checked={t.done} disabled={ui.busy || st.state === 'blocked'} onchange={() => toggleTodo(t)}
+              <label class="check"><input type="checkbox" checked={t.done} disabled={ui.busy || st.state === 'blocked'} onchange={e => toggleTodo(t, e.currentTarget)}
                 aria-describedby="todo-{t.id}"><span class:struck={t.done}>{t.text}</span></label>
               <div class="sub" id="todo-{t.id}">
                 <code class="state {st.state}">{st.state}</code>
@@ -227,7 +256,7 @@
           <ul class="rows">
           {#each plans ?? [] as p (p.id)}
             {@const pr = planChecklist(p.markdown)}
-            <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={() => { selPlan = p.id; editing = false; }}>
+            <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={() => pickPlan(p.id)}>
               <span class="grow"><span class="title truncate block">{p.title}</span>
                 <span class="sub">rev {shortId(p.revision)} | {pr.total ? `${pr.done}/${pr.total} steps` : 'no steps'}{p.reviewed_revision && p.reviewed_revision !== p.revision ? ' | edited after review' : ''}</span></span>
               <span class="pill" data-plan={p.status}>{PLAN_STATUS[p.status] ?? p.status}</span>
@@ -262,12 +291,12 @@
 
               {#if editing}
                 <label class="field"><span>Markdown</span><textarea rows="10" bind:value={draftMd}></textarea></label>
-                <div class="cluster"><button class="btn primary" disabled={ui.busy} onclick={savePlan}>Save plan</button><button class="btn" onclick={() => (editing = false)}>Cancel</button></div>
+                <div class="cluster"><button class="btn primary" disabled={ui.busy} onclick={savePlan}>Save plan</button><button class="btn" onclick={cancelPlanEdit}>Cancel</button></div>
                 <p class="hint">Saving a changed plan returns it to draft and clears the review.</p>
               {:else}
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <Markdown text={plan.markdown} toggle label="Plan markdown" />
-                <div class="cluster"><button class="btn small" disabled={LOCKED.has(plan.status)} aria-describedby={LOCKED.has(plan.status) ? 'plan-lock' : undefined} onclick={() => { draftMd = plan.markdown; editRevision = plan.revision; editing = true; }}>Edit markdown</button>
+                <div class="cluster"><button class="btn small" disabled={LOCKED.has(plan.status)} aria-describedby={LOCKED.has(plan.status) ? 'plan-lock' : undefined} onclick={() => { draftMd = originalMd = plan.markdown; editRevision = plan.revision; editing = true; }}>Edit markdown</button>
                   {#if LOCKED.has(plan.status)}<span class="hint xs" id="plan-lock" data-plan-locked>{lockedWhy(plan.status)}</span>{/if}</div>
               {/if}
             </div>
