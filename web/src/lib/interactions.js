@@ -124,6 +124,11 @@ export function themeCss(tokens) {
   }
   return `:root { ${lines.join(' ')} }`;
 }
+/** The id of the style element with the theme tokens, which a theme message replaces in place. */
+export const THEME_STYLE_ID = 'entropy-theme';
+const MAX_THEME_CSS = 20000;
+/** The message that restyles a loaded page with new theme tokens: {type: 'theme', channel, css}. css is themeCss, so it is filtered. */
+export const themeMessage = (channel, tokens) => ({type: 'theme', channel: str(channel), css: themeCss(tokens)});
 /** The bridge script. channel is a random string the parent checks on every message; canSubmit is false for a display-only page. */
 export function bridgeScript(channel, canSubmit) {
   return `(function () {
@@ -139,6 +144,14 @@ export function bridgeScript(channel, canSubmit) {
     }
   });
   window.openchamber = window.entropy;
+  // 5.07: the parent sends new theme tokens in place, so a theme change never reloads the page or loses what the operator typed. Only from
+  // the parent window, with this channel, and only a plain :root block of tokens (the parent filters them with themeCss).
+  addEventListener('message', function (e) {
+    var d = e && e.data;
+    if (!e || e.source !== parent || !d || typeof d !== 'object' || d.channel !== C || d.type !== 'theme') return;
+    if (typeof d.css !== 'string' || d.css.length > ${MAX_THEME_CSS} || !/^:root \\{ [^<>{}]*\\}$/.test(d.css)) return;
+    var s = document.getElementById(${JSON.stringify(THEME_STYLE_ID)}); if (s) s.textContent = d.css;
+  });
   addEventListener('load', size);
   addEventListener('DOMContentLoaded', size);
   if (typeof ResizeObserver === 'function') new ResizeObserver(size).observe(document.documentElement);
@@ -154,7 +167,7 @@ export function buildSrcdoc(html, {channel = '', canSubmit = false, tokens = {}}
     '<!doctype html><html><head><meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${CSP}">`,
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    `<style>${themeCss(tokens)}\nhtml { color-scheme: light dark; } body { margin: 0; padding: 12px; background: var(--surface, transparent); color: var(--text, inherit); font: 14px/1.5 var(--font-sans, system-ui, sans-serif); overflow-wrap: anywhere; } img, svg, video, canvas { max-width: 100%; height: auto; }</style>`,
+    `<style id="${THEME_STYLE_ID}">${themeCss(tokens)}</style><style>html { color-scheme: light dark; } body { margin: 0; padding: 12px; background: var(--surface, transparent); color: var(--text, inherit); font: 14px/1.5 var(--font-sans, system-ui, sans-serif); overflow-wrap: anywhere; } img, svg, video, canvas { max-width: 100%; height: auto; }</style>`,
     `<script>${bridgeScript(channel, canSubmit).replace(/<\//g, '<\\/')}</script>`,
     '</head><body>'
   ].join('');

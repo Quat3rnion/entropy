@@ -1,7 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import {listPath, answerPath, declinePath, secretPath, normalizeRow, rowFromFrame, titleOf, parseEntry, optionLabel, questionsOf, emptyForm, pick, questionProblems, questionAnswer,
-  answeredView, SANDBOX, CSP, themeCss, buildSrcdoc, bridgeMessage, MAX_FRAME, MIN_FRAME, awaitOf, renderAnswer, inboxRows, pendingCount} from '../src/lib/interactions.js';
+  answeredView, SANDBOX, CSP, themeCss, buildSrcdoc, bridgeScript, bridgeMessage, themeMessage, THEME_STYLE_ID, MAX_FRAME, MIN_FRAME, awaitOf, renderAnswer, inboxRows, pendingCount} from '../src/lib/interactions.js';
 import {chatHistory, transcriptItems, browserView, shotId, toolSummary, summaryText, formatOutput} from '../src/lib/toolfmt.js';
 import {applyEvent, streamTurn, finishTurn} from '../src/lib/chatstream.js';
 import {zenParts} from '../src/lib/zen.js';
@@ -81,6 +82,27 @@ test('srcdoc: the CSP meta comes first in head; the sandbox is scripts only; the
   assert.match(doc, /can = true/); assert.ok(doc.endsWith('<p>Hi</p><script>evil()</script></body></html>'));
   assert.match(buildSrcdoc('', {channel: 'c'}), /can = false/);
   assert.equal(themeCss({'--x': 'a<b'}), ':root {  }');
+});
+
+// 5.07: run the bridge as the page runs it, with a fake window, and send it theme messages.
+function runBridge(channel) {
+  const handlers = {}, parent = {postMessage() {}}, style = {id: THEME_STYLE_ID, textContent: ':root { --surface: #000; }'};
+  const document = {documentElement: {scrollHeight: 100}, getElementById: id => (id === THEME_STYLE_ID ? style : null)};
+  const ctx = {parent, document, addEventListener: (n, f) => { handlers[n] = f; }, setTimeout() {}, JSON, Object, Math};
+  ctx.window = ctx; vm.runInNewContext(bridgeScript(channel, true), ctx);
+  return {style, parent, send: (data, source = parent) => handlers.message?.({source, data})};
+}
+test('theme: a pending page takes new tokens by message, in place; only from the parent with its channel, and only filtered tokens', () => {
+  assert.deepEqual(themeMessage('ch', {'--surface': '#ffffff', '--bad': 'red;}</style>'}), {type: 'theme', channel: 'ch', css: ':root { --surface: #ffffff; }'});
+  assert.match(buildSrcdoc('', {channel: 'c', tokens: {'--surface': '#111'}}), new RegExp(`<style id="${THEME_STYLE_ID}">:root \\{ --surface: #111; \\}</style>`));
+  const b = runBridge('ch'), before = b.style.textContent;
+  b.send({type: 'theme', channel: 'other', css: ':root { --surface: #f00; }'}); assert.equal(b.style.textContent, before, 'another channel');
+  b.send({type: 'theme', channel: 'ch', css: ':root { --surface: #f00; }'}, {}); assert.equal(b.style.textContent, before, 'another window');
+  b.send({type: 'theme', channel: 'ch', css: 42}); assert.equal(b.style.textContent, before, 'not text');
+  b.send({type: 'theme', channel: 'ch', css: 'x'.repeat(20001)}); assert.equal(b.style.textContent, before, 'too long');
+  b.send({type: 'theme', channel: 'ch', css: ':root { --surface: #fff; }</style><script>x()</script>'}); assert.equal(b.style.textContent, before, 'markup');
+  b.send('string'); b.send(null); assert.equal(b.style.textContent, before);
+  b.send(themeMessage('ch', {'--surface': '#ffffff'})); assert.equal(b.style.textContent, ':root { --surface: #ffffff; }');
 });
 
 test('bridge: only this frame, this channel, numeric heights in bounds, and submits only while pending and answerable', () => {

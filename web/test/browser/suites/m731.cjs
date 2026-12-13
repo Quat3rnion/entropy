@@ -191,6 +191,41 @@ module.exports = suite('m731', [
     const r3 = card(t, 'intr-r3'); await r3.locator('[data-ia-display]').waitFor(); assert.equal(await r3.locator('[data-ia-decline]').count(), 0);
     const f3 = await (await r3.locator('iframe').elementHandle()).contentFrame(); await f3.waitForSelector('p'); assert.equal(await f3.evaluate(() => window.entropy.canSubmit), false);
   }},
+  {name: 'm731 render 5.07: a theme change restyles a pending html page in place; typed answers survive and are sent; theme messages from another window or channel are ignored', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const TYPED = 'unsent-answer-5o7';
+    const html = `<label>Name <input id="name"></label><label>Notes <textarea id="notes"></textarea></label>
+      <button id="ok" onclick="window.entropy.submit({name: document.getElementById('name').value, notes: document.getElementById('notes').value}, 'Named')">Send</button>`;
+    const st = await open(t, {ix: [{id: 'intr-t1', kind: 'render', payload: {title: 'Form', html, await: 'now'}}]});
+    await ask(t, 'form'); await ev(t, 'interaction', {id: 'intr-t1', kind: 'render', payload: st.rows.get('intr-t1').payload});
+    const r = card(t, 'intr-t1'), fr = r.locator('iframe[data-render-frame]'); await fr.waitFor();
+    const frame = await (await fr.elementHandle()).contentFrame(); await frame.waitForSelector('#name');
+    const surface = () => frame.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--surface').trim());
+    const parentSurface = () => t.page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--surface').trim());
+    const doc0 = await fr.getAttribute('srcdoc'), dark = await surface();
+    assert.equal(dark, await parentSurface(), 'the page does not start with the panel theme');
+    await frame.fill('#name', TYPED); await frame.fill('#notes', 'line two'); await frame.evaluate(() => { window.__kept = 'same document'; });
+    // Switch the theme by keyboard through the palette.
+    await t.page.evaluate(() => document.activeElement?.blur?.());
+    await t.page.keyboard.press('Control+k'); await t.page.locator('.palette').waitFor(); await t.page.keyboard.type('Use light theme'); await t.page.keyboard.press('Enter');
+    await t.page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    const light = await parentSurface(); assert.notEqual(light, dark, 'the theme did not change');
+    for (let i = 0; i < 50 && (await surface()) !== light; i++) await t.page.waitForTimeout(100);
+    assert.equal(await surface(), light, 'the page did not take the new theme');
+    assert.equal(await fr.getAttribute('srcdoc'), doc0, 'the page document was replaced');
+    assert.equal(await frame.evaluate(() => window.__kept), 'same document', 'the page reloaded');
+    assert.equal(await frame.inputValue('#name'), TYPED, 'the typed answer was lost'); assert.equal(await frame.inputValue('#notes'), 'line two');
+    assert.equal(await t.page.evaluate(v => JSON.stringify(localStorage).includes(v) || JSON.stringify(sessionStorage).includes(v), TYPED), false, 'the form data is in browser storage');
+    // A theme message with another channel, or from a window other than the parent, does not change the page.
+    const C = /var C = "([0-9a-f]+)"/.exec(doc0)?.[1]; assert.ok(C, 'no channel in the page');
+    await t.page.evaluate(() => document.querySelector('[data-interaction="intr-t1"] iframe').contentWindow.postMessage({type: 'theme', channel: 'wrong', css: ':root { --surface: #ff0000; }'}, '*'));
+    await frame.evaluate(c => window.postMessage({type: 'theme', channel: c, css: ':root { --surface: #00ff00; }'}, '*'), C);
+    await t.page.waitForTimeout(250); assert.equal(await surface(), light, 'a forged theme message was applied');
+    // A message from the parent window with any channel is still not a submit.
+    await t.page.evaluate(() => window.postMessage({type: 'submit', channel: 'x', data: 1}, '*')); await t.page.waitForTimeout(150); assert.equal(st.posts.length, 0);
+    await noOverflow(t); await r.scrollIntoViewIfNeeded(); await t.shot(`m731-render-theme-${t.vpName}.png`);
+    await frame.click('#ok'); await r.locator('[data-ia-render-answer]').waitFor();
+    assert.deepEqual(st.posts.at(-1), {id: 'intr-t1', verb: 'answer', body: {answer: {name: TYPED, notes: 'line two'}, summary: 'Named'}});
+  }},
   {name: 'm731 secret: saved privately; the value is in no field or DOM text afterwards; Stored as shows the name', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const VALUE = 'sk-m731-SECRET-value-9271';
     const st = await open(t, {ix: [{id: 'intr-s1', kind: 'secret', payload: {label: 'API token', reason: 'The deploy step needs **read** access.', env: 'API_TOKEN', placeholder: 'token-...', save_as: 'api-token'}}]});
