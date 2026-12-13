@@ -27,4 +27,4 @@ XDG_CACHE_HOME="${XDG_CACHE_HOME:-$(dirname "$cli")/.cache}" \
 install -d "$output"
 set -- "$CARGO_TARGET_DIR"/release/bundle/appimage/*.AppImage
 [ "$#" -eq 1 ] && [ -f "$1" ]
-install -m 0755 "$1" "$output/entropy-linux-$(uname -m).AppImage"
+install -m 0755 "$1" "$output/entropy-$(uname -m).AppImage"

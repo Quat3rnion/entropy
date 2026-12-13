@@ -49,7 +49,7 @@ appimage:
     - apt-get update && apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libssl-dev libxdo-dev librsvg2-dev file patchelf xdg-utils
     - bash scripts/release-appimage.sh out
   artifacts:
-    paths: [out/entropy-linux-x86_64.AppImage]
+    paths: [out/entropy-x86_64.AppImage]
 
 android:
   extends: .tauri-package

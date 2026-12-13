@@ -315,7 +315,7 @@ Stop if a command fails or a result does not agree with the expected result.
 
    ```sh
    (
-     for file in entropy-linux-x86_64.tar.gz entropy-linux-x86_64.AppImage \
+     for file in entropy-linux-x86_64.tar.gz entropy-x86_64.AppImage \
        entropy-linux-x86_64.flatpak entropy-android.apk entropy-android-git-source.tar.gz \
        SHA256SUMS SHA256SUMS.minisig; do
        gh attestation verify "$file" --repo "$REPO" \

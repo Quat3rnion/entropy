@@ -200,10 +200,11 @@ installer. For the container, use the separate Cosign steps. Check the tag first
 ## 2. AppImage
 
 1. Install Git and Bubblewrap if you need local agent runs. In a graphical
-   Linux session, verify the asset:
+   Linux session, verify the asset. For v0.4.1 and earlier, use
+   `entropy-linux-x86_64.AppImage` instead.
 
    ```sh
-   export ASSET=entropy-linux-x86_64.AppImage
+   export ASSET=entropy-x86_64.AppImage
    ```
 
    Expected: this selects the AppImage in [the verification procedure](#verify-a-release-file).
@@ -211,8 +212,8 @@ installer. For the container, use the separate Cosign steps. Check the tag first
 2. Use the verified file. The extract-and-run option does not need FUSE.
 
    ```sh
-   chmod +x entropy-linux-x86_64.AppImage
-   APPIMAGE_EXTRACT_AND_RUN=1 ./entropy-linux-x86_64.AppImage
+   chmod +x "$ASSET"
+   APPIMAGE_EXTRACT_AND_RUN=1 "./$ASSET"
    ```
 
    Expected: first start opens **Set up Entropy**. The operator must select
@@ -234,7 +235,7 @@ installer. For the container, use the separate Cosign steps. Check the tag first
    To uninstall, close the application and remove only the AppImage:
 
    ```sh
-   rm -- entropy-linux-x86_64.AppImage
+   rm -- "$ASSET"
    ```
 
    Expected: the AppImage file is gone. The local state and configuration remain.

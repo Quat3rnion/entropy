@@ -128,7 +128,7 @@ jobs:
           name: packages-linux
           path: |
             out/entropy-linux-x86_64.tar.gz
-            out/entropy-linux-x86_64.AppImage
+            out/entropy-x86_64.AppImage
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -445,7 +445,7 @@ jobs:
           trap 'rm -f -- "$key"' EXIT
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
           unset MINISIGN_SECRET_KEY
-          sha256sum entropy-linux-x86_64.tar.gz entropy-linux-x86_64.AppImage \
+          sha256sum entropy-linux-x86_64.tar.gz entropy-x86_64.AppImage \
             entropy-linux-x86_64.flatpak entropy-android.apk entropy-android-git-source.tar.gz \
             entropy-windows-x86_64-setup.exe > SHA256SUMS
           printf '%s\n' "$MINISIGN_PASSWORD" | minisign -Sm SHA256SUMS -s "$key"
@@ -455,7 +455,7 @@ jobs:
         with:
           subject-path: |
             out/entropy-linux-x86_64.tar.gz
-            out/entropy-linux-x86_64.AppImage
+            out/entropy-x86_64.AppImage
             out/entropy-linux-x86_64.flatpak
             out/entropy-android.apk
             out/entropy-android-git-source.tar.gz
@@ -491,7 +491,7 @@ jobs:
           gh release create "$ENTROPY_RELEASE_TAG" --verify-tag --prerelease \
             --title "Entropy $ENTROPY_RELEASE_TAG" \
             --notes-file "$notes" \
-            out/entropy-linux-x86_64.tar.gz out/entropy-linux-x86_64.AppImage \
+            out/entropy-linux-x86_64.tar.gz out/entropy-x86_64.AppImage \
             out/entropy-linux-x86_64.flatpak out/entropy-android.apk out/entropy-android-git-source.tar.gz \
             out/entropy-windows-x86_64-setup.exe \
             out/SHA256SUMS out/SHA256SUMS.minisig
