@@ -12,6 +12,12 @@ const VP = ['desktop', 'tablet', 'mobile'];
 const BLOB = {algorithm: 'AES-256-GCM', nonce: 'bm9uY2U', ciphertext: 'Y2lwaGVy'};
 const cc = async (t, name) => { await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name, exact: true}).click(); await t.page.waitForTimeout(300); };
 const card = (t, id) => t.page.locator(`[data-provider="${id}"]`);
+// 5.02: the capabilities panel lives behind a disclosure; its notes show once, when it is opened.
+const openCaps = async (t, id) => {
+  const d = card(t, id).locator(`[data-caps-disclosure="${id}"]`);
+  await d.locator('summary').waitFor();
+  if (!(await d.evaluate(e => e.open))) await d.locator('summary').click();
+};
 
 const GEM = {id: 'prv-gem-1', name: 'Gemini key', kind: 'hosted', model: 'gemini-2.5-flash', endpoint: 'https://generativelanguage.googleapis.com', protocol: 'gemini', auth: {type: 'inline', secret: BLOB}, models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'capability:web_search'], enabled: true};
 const OAI = {id: 'prv-oai-1', name: 'Images', kind: 'hosted', model: 'gpt-image-1', endpoint: 'https://img.example/v1', protocol: 'openai', auth: {type: 'env', var: 'IMG_KEY'}, models: ['gpt-image-1'], enabled: true};
@@ -38,30 +44,30 @@ function fakeProv(t, seed, {putFail = ''} = {}) {
 module.exports = suite('capabilities', [
   // ================= capabilities =================
   {name: 'capabilities: each Gemini or OpenAI-compatible provider shows the capabilities its protocol supports, checked from the markers; Anthropic shows none; markers are not listed as models; the grant is warning-toned', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    fakeProv(t, [GEM, OAI, ANT]); await cc(t, 'Providers'); const g = card(t, GEM.id); await g.locator('[data-caps]').waitFor();
+    fakeProv(t, [GEM, OAI, ANT]); await cc(t, 'Providers'); const g = card(t, GEM.id); await openCaps(t, GEM.id); await g.locator('[data-caps]').waitFor();
     assert.deepEqual(await g.locator('[data-cap]').evaluateAll(es => es.map(e => [e.dataset.cap, e.querySelector('input').checked])), [['web_search', true], ['image_generate', false], ['image_edit', false]]);
     assert.match(await g.locator('[data-models-line]').innerText(), /^2 discovered/); assert.ok(!(await g.innerText()).includes('capability:web_search'), 'a marker is shown as a model');
     const grant = g.locator('[data-caps-grant]'); assert.match(await grant.innerText(), /credential grant[\s\S]*any agent can call the tool[\s\S]*this provider's endpoint with its credential/); assert.ok(await grant.evaluate(e => e.classList.contains('warn') && !e.classList.contains('bad')));
     assert.match(await g.locator('[data-caps-effect]').innerText(), /Agents can call provider_web_search with this provider now/);
-    const o = card(t, OAI.id); assert.deepEqual(await o.locator('[data-cap]').evaluateAll(es => es.map(e => e.dataset.cap)), ['image_generate', 'image_edit']); assert.match(await o.locator('[data-caps-unsupported]').innerText(), /cannot do web search/);
+    const o = card(t, OAI.id); await openCaps(t, OAI.id); assert.deepEqual(await o.locator('[data-cap]').evaluateAll(es => es.map(e => e.dataset.cap)), ['image_generate', 'image_edit']); assert.match(await o.locator('[data-caps-unsupported]').innerText(), /cannot do web search/);
     assert.equal(await card(t, ANT.id).locator('[data-caps]').count(), 0, 'Anthropic offers capabilities'); await t.shot(`cap-providers-${t.vpName}.png`); await noOverflow(t);
   }},
   {name: 'capabilities: saving PUTs the whole record with the stored auth handed back, the discovered models kept in order and the chosen markers; the effect line says when agents cannot use them yet', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeProv(t, [GEM, OAI]); await cc(t, 'Providers'); const g = card(t, GEM.id); await g.locator('[data-caps]').waitFor(); const save = g.locator('[data-caps-save]'); assert.ok(await save.isDisabled());
+    const st = fakeProv(t, [GEM, OAI]); await cc(t, 'Providers'); const g = card(t, GEM.id); await openCaps(t, GEM.id); await g.locator('[data-caps]').waitFor(); const save = g.locator('[data-caps-save]'); assert.ok(await save.isDisabled());
     await g.locator('[data-cap="image_generate"] input').check(); await g.locator('[data-cap="web_search"] input').uncheck(); await save.click(); await t.page.waitForTimeout(400);
     const put = st.calls.find(c => c.m === 'PUT'); assert.equal(put.path, `/providers/${GEM.id}`); assert.deepEqual(put.body.models, ['gemini-2.5-flash', 'gemini-2.5-pro', 'capability:image_generate']); assert.deepEqual(put.body.auth, {type: 'inline', secret: BLOB});
     assert.equal(put.body.protocol, 'gemini'); assert.equal(put.body.enabled, true); assert.match(await g.locator('[data-caps-effect]').innerText(), /provider_image_generate/);
-    const o = card(t, OAI.id); await o.locator('[data-cap="image_edit"] input').check(); await o.locator('[data-caps-save]').click(); await t.page.waitForTimeout(400); assert.deepEqual(st.calls.at(-1).body.auth, {type: 'env', var: 'IMG_KEY'});
+    const o = card(t, OAI.id); await openCaps(t, OAI.id); await o.locator('[data-cap="image_edit"] input').check(); await o.locator('[data-caps-save]').click(); await t.page.waitForTimeout(400); assert.deepEqual(st.calls.at(-1).body.auth, {type: 'env', var: 'IMG_KEY'});
     assert.match(await o.locator('[data-caps-effect]').innerText(), /agents cannot use it yet: its credential is not usable/); await t.shot(`cap-saved-${t.vpName}.png`); await noOverflow(t);
   }},
   {name: 'capabilities: a refused save shows the controller error in the card; a model refresh that drops the markers puts them back with one PUT and says so', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeProv(t, [GEM], {putFail: 'models must be a list'}); await cc(t, 'Providers'); const g = card(t, GEM.id); await g.locator('[data-cap="image_edit"] input').check(); await g.locator('[data-caps-save]').click(); await g.locator('[data-caps-error]').waitFor();
+    const st = fakeProv(t, [GEM], {putFail: 'models must be a list'}); await cc(t, 'Providers'); const g = card(t, GEM.id); await openCaps(t, GEM.id); await g.locator('[data-cap="image_edit"] input').check(); await g.locator('[data-caps-save]').click(); await g.locator('[data-caps-error]').waitFor();
     assert.match(await g.locator('[data-caps-error]').innerText(), /models must be a list/); st.putFail = '';
     await g.getByRole('button', {name: /Refresh the models/}).click(); await g.locator('[data-caps-restored]').waitFor(); assert.match(await g.locator('[data-caps-restored]').innerText(), /dropped the capability markings \(web_search\)[\s\S]*put back/);
     const restore = st.calls.filter(c => c.m === 'PUT').at(-1); assert.deepEqual(restore.body.models, ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3-pro', 'capability:web_search']); assert.ok(await g.locator('[data-cap="web_search"] input').isChecked());
   }},
   {name: 'capabilities: editing a provider keeps its models and markers, a Gemini protocol and a Google sign-in; the edit form offers Keep sign-in only', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeProv(t, [{...AGP, models: ['gemini-2.5-flash', 'capability:web_search']}]); await cc(t, 'Providers'); const a = card(t, AGP.id); await a.locator('[data-caps]').waitFor(); assert.match(await a.locator('[data-ref]').innerText(), /Google sign-in \(Antigravity\)/);
+    const st = fakeProv(t, [{...AGP, models: ['gemini-2.5-flash', 'capability:web_search']}]); await cc(t, 'Providers'); const a = card(t, AGP.id); await openCaps(t, AGP.id); await a.locator('[data-caps]').waitFor(); assert.match(await a.locator('[data-ref]').innerText(), /Google sign-in \(Antigravity\)/);
     await a.getByRole('button', {name: /^Edit provider/}).click(); const f = t.page.locator('#pv-form'); await f.waitFor(); const cred = f.getByRole('group', {name: 'Credential'}); assert.deepEqual(await cred.getByRole('button').allInnerTexts(), ['Keep sign-in']);
     assert.equal(await f.getByRole('group', {name: 'Protocol'}).locator('[aria-pressed=true]').innerText(), 'Gemini (generateContent)'); await f.getByLabel('Name').fill('Google renamed'); await f.getByRole('button', {name: 'Save changes'}).click(); await t.page.waitForTimeout(400);
     const put = st.calls.find(c => c.m === 'PUT'); assert.deepEqual(put.body.auth, {type: 'antigravity'}); assert.equal(put.body.protocol, 'gemini'); assert.deepEqual(put.body.models, ['gemini-2.5-flash', 'capability:web_search']); assert.equal(put.body.name, 'Google renamed');

@@ -107,11 +107,29 @@
   function reset() { editing = ''; f = blank(); presetId = ''; shown = false; }
   function cancel() { reset(); returnFocus(trigger, addBtn); }
 
+  // 5.17: the controller reports what the create-time discovery probe found (discovery.ok/status/models/error).
+  // A failed probe, a valid empty catalogue and a successful discovery each get their own sentence; the retry is
+  // the card's Refresh models, which never creates another provider. An older controller that reports nothing
+  // falls back to the stored record.
+  const discovered = n => ` ${n} ${n === 1 ? 'model was' : 'models were'} discovered.`;
+  const retryHint = ' Use Refresh models on the provider card to try discovery again; the provider is not recreated.';
+  const discoveryNote = made => {
+    const d = made?.discovery;
+    if (d && typeof d === 'object' && typeof d.ok === 'boolean') {
+      if (!d.ok) {
+        const why = typeof d.error === 'string' && d.error.trim() ? redactText(d.error.trim()) : 'no reason given';
+        return ` The provider is saved, but discovery failed: ${why}.${retryHint}`;
+      }
+      const n = modelList(d).length;
+      if (n) return discovered(n);
+      return ` The endpoint answered but listed no models, so the model you chose is used.${retryHint}`;
+    }
+    return 'models' in (made ?? {}) ? (modelList(made).length ? discovered(modelList(made).length) : ' No models were discovered; the endpoint may not list them, so the model you chose is used.') : '';
+  };
   const save = () => submit(async () => {
     const body = providerPayload(f.auth === 'keep' ? {...f, auth: 'none'} : f);
     let msg = 'Provider created.';
-    const found = made => ('models' in (made ?? {}) ? (modelList(made).length ? ` ${modelList(made).length} ${modelList(made).length === 1 ? 'model was' : 'models were'} discovered.` : ' No models were discovered; the endpoint may not list them, so the model you chose is used.') : '');
-    if (!editing) msg += found(await post('/providers', body));
+    if (!editing) msg += discoveryNote(await post('/providers', body));
     else {
       // A new key is sent once as auth.inline.value; the controller encrypts it and writes it in place, so the provider keeps its id, routes and settings.
       const replacing = f.auth === 'inline', id = editing;
@@ -193,14 +211,16 @@
                 <ProviderStoredSecret provider={p} onsettled={() => loadAuth(p)} />
               {/if}
               {#if a?.error}{@const pe = plainError(a.error)}<div class="hint err" data-auth-error><span>Could not check the credential. {pe.text}</span> <ErrorDetails detail={pe.detail} /></div>{/if}
-              <div class="cluster" style="margin-top:var(--s-2)">
+              <div class="cluster" style="margin-top:var(--s-2)" data-provider-actions>
+                <button class="btn small" disabled={t?.loading || !!testNeed} onclick={() => test(p)} aria-label="Test provider {p.name}" title="Sends a real authenticated request to the endpoint">{t?.loading ? 'Testing...' : 'Test'}</button>
                 <button class="btn small" disabled={ui.busy || !!putNeed} onclick={e => edit(p, e)} aria-label="Edit provider {p.name}">Edit</button>
                 <button class="btn small" disabled={ui.busy || !!putNeed} onclick={() => toggle(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} provider {p.name}">{p.enabled ? 'Disable' : 'Enable'}</button>
-                <button class="btn small" disabled={t?.loading || !!testNeed} onclick={() => test(p)} aria-label="Test provider {p.name}" title="Sends a real authenticated request to the endpoint">{t?.loading ? 'Testing...' : 'Test'}</button>
-                <button class="btn small" disabled={refreshes[p.id]?.loading || !!refreshNeed} onclick={() => refreshModels(p)} aria-label="Refresh the models of {p.name}" title="Asks the endpoint which models it offers">{refreshes[p.id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
+                <button class="btn small" disabled={refreshes[p.id]?.loading || !!refreshNeed} onclick={() => refreshModels(p)} aria-label="Refresh the models of {p.name}" title="Asks the endpoint which models it offers; this retries discovery without creating another provider">{refreshes[p.id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
                 <RoleNeed need={putNeed || testNeed || refreshNeed} what="changing, testing and refreshing this provider" />
                 {#if signing_(p)}<button class="btn small" disabled={ui.busy || !!signNeed} onclick={() => { picking = false; shown = false; signer?.again(p); }} aria-label="Sign in to {p.name} again">Sign in again</button>
                   {#if a?.status?.status !== 'signed_out'}<ConfirmButton small label="Sign out" confirmLabel="Confirm sign out" disabled={ui.busy || !!signNeed} onconfirm={() => signOut(p)} />{/if}{/if}
+              </div>
+              <div class="cluster provider-danger" data-provider-danger>
                 <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(p)} />
               </div>
               {#if t?.error}{@const pe = plainError(t.error)}<div class="note bad" role="alert" data-test-failed><p>Test failed. {pe.text}</p><ErrorDetails detail={pe.detail} /></div>
@@ -310,3 +330,8 @@
   <QueuedWork providers={list} />
 
 </div>
+
+<style>
+  /* 5.02: the destructive action sits apart from the everyday controls, behind a divider. */
+  .provider-danger { margin-top: var(--s-1); padding-top: var(--s-1); border-top: 1px solid var(--line-soft); }
+</style>

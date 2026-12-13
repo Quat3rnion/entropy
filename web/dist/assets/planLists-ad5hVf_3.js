@@ -1,0 +1,1 @@
+import{Ut as e}from"./index-DjM0NK6G.js";var t=``;function n(n){return e.view=n,e.view===n&&(t=n,!0)}function r(e){return t===e&&(t=``,!0)}export{r as n,n as t};

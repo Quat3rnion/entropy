@@ -186,6 +186,9 @@ module.exports = suite('m740', [
     const full = async name => t.page.screenshot({path: require('path').join(process.env.SHOT_DIR ?? '/arboretum/entropy-pickers-shots', name), fullPage: true});
     if (process.env.SHOT_DIR) await full(`m740-providers-${BEFORE ? 'before' : 'after'}-${t.vpName}.png`);
     if (BEFORE) return;
+    // 5.02: the capabilities panel is a disclosure; its grant warning is visible when the section is opened.
+    const capsDisc = card('prv-1111-aaaa').locator('[data-caps-disclosure="prv-1111-aaaa"]');
+    if (await capsDisc.count() && !(await capsDisc.evaluate(e => e.open))) await capsDisc.locator('summary').click();
     const text = await visible(t);
     for (const re of [/HTTP \d{3}/, /\(\d{3}\)/, /\/api\//, /\bGET \//, /AES|GCM|cipher/i, /returned 404/]) assert.doesNotMatch(text, re, `visible developer detail: ${re}`);
     // Warnings that matter stay visible.

@@ -310,6 +310,76 @@ fn probe_reports_http_failures_without_leaking_credentials() {
 }
 
 #[test]
+fn create_reports_the_discovery_outcome_and_keeps_the_provider_editable() {
+    // 5.17: the create-time discovery probe reports what it found. A failed probe, a valid empty
+    // catalogue and a successful discovery are three distinct outcomes in the 201 body, and the
+    // saved provider stays editable in every case.
+    let (base_ok, _) = serve_models(MODELS, 200);
+    let (base_empty, _) = serve_models(r#"{"data":[]}"#, 200);
+    let (base_fail, _) = serve_models(r#"{"error":"private-response sk-create-leak"}"#, 401);
+    let controller = Arc::new(
+        Controller::open_fixture(&Controller::scratch("m25-create-discovery"), 1).unwrap(),
+    );
+    let api = Api::new(controller);
+    std::env::set_var("ENTROPY_M25_CREATE_TOKEN", "token");
+    let create = |endpoint: &str, name: &str| {
+        let (status, body) = api.handle(
+            "POST",
+            "/api/providers",
+            &json!({
+                "name": name, "kind": "hosted", "model": "model-a",
+                "endpoint": endpoint, "protocol": "openai",
+                "auth": {"type": "env", "var": "ENTROPY_M25_CREATE_TOKEN"}
+            })
+            .to_string(),
+        );
+        assert_eq!(status, 201, "{body}");
+        parsed(&body)
+    };
+
+    // Successful discovery: the probe outcome and the stored models agree.
+    let ok = create(&base_ok, "disc-ok");
+    let d = &ok["discovery"];
+    assert_eq!(d["ok"], true, "{ok}");
+    assert_eq!(d["status"], 200, "{ok}");
+    assert_eq!(d["models"], json!(["model-a", "model-b"]), "{ok}");
+    assert!(d["error"].is_null(), "{ok}");
+    assert_eq!(ok["models"], json!(["model-a", "model-b"]), "{ok}");
+
+    // Valid empty catalogue: ok with zero models, distinct from a failure.
+    let empty = create(&base_empty, "disc-empty");
+    assert_eq!(empty["discovery"]["ok"], true, "{empty}");
+    assert_eq!(empty["discovery"]["status"], 200, "{empty}");
+    assert_eq!(empty["discovery"]["models"], json!([]), "{empty}");
+    assert!(empty["discovery"]["error"].is_null(), "{empty}");
+
+    // Failed probe: not ok, the cause is reported without the credential, and the record survives.
+    let fail = create(&base_fail, "disc-fail");
+    let d = &fail["discovery"];
+    assert_eq!(d["ok"], false, "{fail}");
+    assert_eq!(d["status"], 401, "{fail}");
+    let err = d["error"].as_str().unwrap_or_default();
+    assert!(!err.contains("sk-create-leak"), "{err}");
+    assert!(!err.contains("private-response"), "{err}");
+    assert!(err.contains("401"), "{err}");
+    let id = fail["id"].as_str().unwrap().to_string();
+    let (_, listing) = api.handle("GET", "/api/providers", "");
+    let saved = parsed(&listing).as_array().unwrap().clone();
+    let rec = saved
+        .iter()
+        .find(|p| p["id"] == json!(id))
+        .unwrap_or_else(|| panic!("the failed probe must keep the saved provider: {listing}"))
+        .clone();
+    // The saved provider stays editable: a settings PUT still works.
+    let mut changed = rec.clone();
+    changed["model"] = json!("model-a-2");
+    let (status, body) = api.handle("PUT", &format!("/api/providers/{id}"), &changed.to_string());
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed(&body)["model"], json!("model-a-2"), "{body}");
+    std::env::remove_var("ENTROPY_M25_CREATE_TOKEN");
+}
+
+#[test]
 fn provider_test_and_models_discovery_work_through_the_api() {
     let (base, seen) = serve_models(MODELS, 200);
     let controller =

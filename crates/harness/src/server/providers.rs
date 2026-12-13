@@ -60,7 +60,30 @@ impl Api {
                     settings,
                 ) {
                     Ok(provider) => {
-                        let _ = self.controller.refresh_provider_models(&provider.id);
+                        // 5.17: the create-time discovery probe reports what it found instead of
+                        // being discarded. A failed probe, a valid empty catalogue and a successful
+                        // discovery are distinct outcomes for the client; the provider is saved
+                        // either way and stays editable. probe.error never carries the credential.
+                        let discovery = match self.controller.refresh_provider_models(&provider.id)
+                        {
+                            Ok(probe) => {
+                                // An upstream error body can contain private data even
+                                // after credential masking. Report only the outcome.
+                                let error = (!probe.ok).then(|| match probe.status {
+                                    0 => "Could not reach the models endpoint".to_owned(),
+                                    200..=299 => "The model catalog could not be read".to_owned(),
+                                    status => format!("The models endpoint returned HTTP {status}"),
+                                });
+                                json!({
+                                    "ok": probe.ok, "status": probe.status,
+                                    "models": probe.models, "error": error
+                                })
+                            }
+                            Err(_) => json!({
+                                "ok": false, "status": 0, "models": [],
+                                "error": "Check the provider settings and credentials"
+                            }),
+                        };
                         let saved = self
                             .controller
                             .providers
@@ -68,7 +91,9 @@ impl Api {
                             .ok()
                             .flatten()
                             .unwrap_or(provider);
-                        (201, provider_view(&saved).to_string())
+                        let mut view = provider_view(&saved);
+                        view["discovery"] = discovery;
+                        (201, view.to_string())
                     }
                     Err(err) => bad(&err.to_string()),
                 }

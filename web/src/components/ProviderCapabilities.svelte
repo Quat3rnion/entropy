@@ -24,8 +24,9 @@
   }
 </script>
 
-<fieldset class="field caps" data-caps={provider.id}>
-  <legend>Capabilities for agents</legend>
+<details class="disclosure" data-caps-disclosure={provider.id}>
+  <summary>Capabilities for agents</summary>
+  <fieldset class="field caps" data-caps={provider.id}>
   <p class="note warn slim" role="note" data-caps-grant><b>A capability is a credential grant.</b> Once marked, any agent can call the tool, and the call runs against this provider's endpoint with its credential.</p>
   <div class="caps-list" role="group" aria-labelledby="cl-{uid}"><span class="sr" id="cl-{uid}">Capabilities of {provider.name}</span>
     {#each supported as c (c.key)}
@@ -38,4 +39,5 @@
     {:else}Marked for {#each effect.tools as t, i (t)}<code>{t}</code>{i < effect.tools.length - 1 ? ', ' : ''}{/each}, but agents cannot use it yet: {effect.blockers.join(', ')}.{/if}</p>
   <div class="cluster"><button type="button" class="btn small" disabled={ui.busy || !dirty || !!putNeed} onclick={save} data-caps-save>Save capabilities</button><RoleNeed need={putNeed} what="saving capabilities" />{#if dirty}<span class="faint xs">Unsaved changes</span>{/if}</div>
   {#if err}<p class="note bad" role="alert" data-caps-error>{err}</p>{/if}
-</fieldset>
+  </fieldset>
+</details>
