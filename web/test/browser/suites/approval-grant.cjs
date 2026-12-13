@@ -52,6 +52,7 @@ async function reviewCard(t, {policy, child = false}) {
       return json(r, state);
     }
     calls.push(r.request().postDataJSON());
+    if (gate.refuse) return json(r, {error: 'Review refused'}, 409);
     state.history.push({kind: 'review.approved', at, attempt_id: 'attempt-1', reviewer: 'Rae', note: ''});
     card.status = 'done';
     return json(r, card);
@@ -218,6 +219,28 @@ module.exports = suite('approval-grant', [
     await approve.click(); await confirm.click();
     await region.locator('[data-local-completion]').waitFor({state: 'detached'});
     assert.deepEqual(calls, [{attempt_id: 'attempt-1', publish_policy: 'patch_only', note: ''}]);
+  }},
+  {name: '2.09 review: a refusal never records success; one explicit retry records one approval after refresh', viewports: VP, needs: ['cards'], allowResourceErrors: true, fn: async t => {
+    const {region, calls, gate} = await reviewCard(t, {policy: 'patch_only'});
+    const approve = async () => {
+      await region.getByRole('button', {name: 'Approve', exact: true}).click();
+      await region.getByRole('button', {name: 'Confirm local completion'}).click();
+    };
+    gate.refuse = true;
+    await approve();
+    await region.getByRole('alert').waitFor();
+    await t.inspect('Overview');
+    const log = t.page.getByRole('list', {name: 'Action log of this tab'});
+    assert.equal(await log.locator('[data-tone=ok]').count(), 0);
+    assert.equal(calls.length, 1);
+    gate.refuse = false;
+    await t.inspect('Workflow');
+    await approve();
+    await region.locator('[data-local-completion]').waitFor({state: 'detached'});
+    await t.inspect('Overview');
+    assert.equal(await log.locator('[data-tone=ok]').count(), 1);
+    assert.match(await log.innerText(), /Review approved/);
+    assert.equal(calls.length, 2);
   }},
   {name: 't_f72b10cd review: an armed local approval does not carry over to a new attempt', viewports: ['desktop'], needs: ['cards'], allowResourceErrors: true, fn: async t => {
     const {region, calls, state, gate} = await reviewCard(t, {policy: 'patch_only'});

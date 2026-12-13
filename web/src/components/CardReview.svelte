@@ -1,7 +1,7 @@
 <script>
   import {tick} from 'svelte';
   import {api, enc, post, del} from '../lib/api.js';
-  import {need, refreshBoard, refreshDetail, ui} from '../lib/store.svelte.js';
+  import {need, refreshBoard, refreshDetail, submit, ui} from '../lib/store.svelte.js';
   import {PUBLISH_POLICIES, localApprovalKey, localCompletion, reviewLocation, reviewThreads, secondaryCandidate} from '../lib/review.js';
   import ReviewPublication from './ReviewPublication.svelte';
   import {clock} from '../lib/format.js';
@@ -53,33 +53,38 @@
     await tick();
     inlineField?.focus();
   }
-  async function write(action, finish, updateCard = false) {
+  async function write(message, action, finish, updateCard = false) {
+    if (busy) return;
     const path = base;
     busy = true; error = '';
     try {
-      await action(path);
-      if (path !== base) return;
+      const accepted = await submit(async () => {
+        try { await action(path); }
+        catch (e) {
+          if (path === base) {
+            error = e.message;
+            if (e.status === 409) void load(path);
+          }
+          throw e;
+        }
+      }, message, card.title, {key: `review:${cardId}`, label: 'Saving review'});
+      if (!accepted || path !== base) return;
       finish?.();
       await load(path);
       if (updateCard) await Promise.all([refreshDetail(), refreshBoard()]);
-    } catch (e) {
-      if (path === base) {
-        error = e.message;
-        if (e.status === 409) void load(path);
-      }
     } finally {
       busy = false;
     }
   }
   function add(text, location = {}) {
     const attempt_id = review.attempt_id;
-    return write(path => post(`${path}/comments`, {attempt_id, ...location, body: text}), () => {
+    return write('Review comment added.', path => post(`${path}/comments`, {attempt_id, ...location, body: text}), () => {
       if (location.line) { anchor = null; inlineBody = ''; }
       else generalBody = '';
     });
   }
-  const edit = (row, patch, finish) => write(path => api(`${path}/comments/${enc(row.id)}`, {method: 'PATCH', body: JSON.stringify(patch)}), finish);
-  const remove = row => write(path => del(`${path}/comments/${enc(row.id)}`));
+  const edit = (row, patch, finish) => write('Review comment updated.', path => api(`${path}/comments/${enc(row.id)}`, {method: 'PATCH', body: JSON.stringify(patch)}), finish);
+  const remove = row => write('Review comment deleted.', path => del(`${path}/comments/${enc(row.id)}`));
   function decide(action, secondary) {
     const {attempt_id, publish_policy} = review;
     const payload = action === 'approve' ? {attempt_id, publish_policy, note} : {attempt_id, summary};
@@ -87,11 +92,12 @@
       if (!canDecide || !revision || secondary.candidate_revision !== revision) return;
       payload.secondary_publication = secondary;
     }
-    return write(path => post(`${path}/${action}`, payload), () => { summary = note = ''; anchor = null; }, true);
+    const message = action === 'approve' ? 'Review approved.' : 'Changes requested.';
+    return write(message, path => post(`${path}/${action}`, payload), () => { summary = note = ''; anchor = null; }, true);
   }
   function publishBranch() {
     const attempt_id = review.attempt_id;
-    return write(() => post(`/cards/${enc(cardId)}/publish/branch`, {attempt_id}, 120000));
+    return write('Branch publication requested.', () => post(`/cards/${enc(cardId)}/publish/branch`, {attempt_id}, 120000));
   }
   const decisionLabel = kind => ({'review.changes_requested': 'Changes requested', 'review.approved': 'Approved', 'review.publish_requested': 'Publication requested'})[kind];
 </script>
