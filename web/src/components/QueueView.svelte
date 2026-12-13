@@ -2,7 +2,7 @@
   import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
   import StatusMark from './StatusMark.svelte';
-  import FilterBar from './FilterBar.svelte';
+  import FilterBar, {filterCount, clearFilters} from './FilterBar.svelte';
   import BoardMetaNote from './BoardMetaNote.svelte';
   import {ui, selectCard, dispatchTick, refreshBoard} from '../lib/store.svelte.js';
   const unavailable = $derived(ui.boardErrors.some(error => error.startsWith('board:')));
@@ -11,6 +11,9 @@
   const rows = $derived(queueRows(ui.board));
   const visible = $derived(rows.filter(r => r.card && filterCards([r.card], ui.filters, ui.meta).length));
   const missing = $derived(rows.filter(r => !r.card).length);
+  // 2.06: the filter bar counts the cards of the queue rows, not every card of the board.
+  const queued = $derived(rows.filter(r => r.card).map(r => r.card));
+  const filters = $derived(filterCount(false));
   const title = id => ui.board?.cards.find(c => c.id === id)?.title ?? shortId(id);
   const tick = $derived(ui.lastTick?.project === ui.project ? ui.lastTick : null);
   let grouped = $state(false);
@@ -33,12 +36,13 @@
     <header><span class="cluster"><h2 id="queue-h">Dispatch plan {#if ui.board}<span class="count">{visible.length}</span>{/if}</h2><InfoNote topic="the dispatch plan" data-queue-note>The rows show the controller's current plan. A row marked <b>next</b> is a candidate to start on the next tick. A <b>waiting</b> row can start later, for example when its dependencies finish or capacity is free. A <b>not eligible</b> row has a status that prevents dispatch, for example draft, running or done. The controller checks eligibility again before each run.</InfoNote></span>
       <div class="cluster"><label class="check"><input type="checkbox" bind:checked={grouped}> Group by status</label>
         <button class="btn primary" disabled={ui.busy || unavailable || !rows.length} onclick={dispatchTick}>Run dispatch tick</button></div></header>
-    <FilterBar shown={visible.length} />
+    <FilterBar shown={visible.length} pool={queued} noun="queue rows" />
     {#if ui.board}<div class="meta-note"><BoardMetaNote cards={rows.filter(r => r.card).map(r => r.card)} /></div>{/if}
     <div class="body flush">
       {#if !ui.board}{#if !unavailable}<p class="hint" style="padding: var(--s-4)">Loading queue...</p>{/if}
       {:else if !rows.length}<div class="empty"><h2>Queue is empty</h2><p>The dispatcher has no decisions. Cards must be ready before they join the plan.</p></div>
-      {:else if !visible.length}<div class="empty"><h2>No queue rows match the filters</h2></div>
+      {:else if !visible.length}<div class="empty" data-filter-empty><h2>No queue rows match the filters</h2><p>{queued.length} queue {queued.length === 1 ? 'row' : 'rows'} hidden.</p>
+        {#if filters}<button class="btn" onclick={() => clearFilters(false)}>Clear {filters} {filters === 1 ? 'filter' : 'filters'}</button>{/if}</div>
       {:else}
         <div class="table-wrap">
           <table class="data stackable">

@@ -21,6 +21,7 @@
   import {api, post, enc} from '../lib/api.js';
   import {redactText, shortId, relTime, clock} from '../lib/format.js';
   import {openPlanList, takePlanListFocus} from '../lib/planLists.js';
+  import {listDetail} from '../lib/listDetail.js';
   import {
     stateLabel, actionLabel, outcomeLabel, canDraft, canEdit, canDecide, lockReason,
     createProblem, decisionProblem, ceilingPayload, spendText, ceilingText, isConflict,
@@ -74,6 +75,15 @@
   onMount(() => { const t = setInterval(() => { if (!document.hidden) load(); }, 5000); return () => clearInterval(t); });
   // 2.01: arriving from the Knowledge plan list puts focus on this list's heading.
   let listHeading = $state();
+  const planNav = listDetail();
+  let planDetail = $state(), showBack = $state(false);
+  async function pickPlan(id, opener) {
+    if (selPlan !== id) {
+      if (!allowDiscard(reviewDraft)) return;
+      selPlan = id; editing = false; rationale = ''; error = ''; clearGraph();
+    }
+    showBack = await planNav.reveal({list: listHeading, detail: () => planDetail, opener, show: tick});
+  }
   onMount(() => { if (takePlanListFocus('plans')) tick().then(() => listHeading?.focus()); });
 
   const plan = $derived((plans ?? []).find(p => p.id === selPlan) ?? null);
@@ -341,7 +351,7 @@
           {:else if !plans.length}<div class="empty" data-plans-empty><StateArt name="plans" /><h3>No agent-drafted plans</h3><p>Planning agents write these plans from your prompt, then wait for your review. Choose Draft a plan with agents to start one.</p></div>{/if}
           <ul class="rows">
             {#each plans ?? [] as p (p.id)}
-              <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={() => { if (selPlan === p.id || !allowDiscard(reviewDraft)) return; selPlan = p.id; editing = false; rationale = ''; error = ''; clearGraph(); }}>
+              <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={e => pickPlan(p.id, e.currentTarget)}>
                 <span class="grow"><span class="title truncate block">{p.title}</span>
                   <span class="sub">rev {shortId(p.revision)} | updated {relTime(p.updated_at)}</span></span>
                 <span class="pill" data-plan={p.state}>{stateLabel(p.state)}</span>
@@ -356,8 +366,9 @@
         {#if !plan}
           <section class="panel"><div class="empty left"><p>Select a plan to read it and act on its review.</p></div></section>
         {:else}
-          <section class="panel" aria-labelledby="plan-title" data-plan-detail>
+          <section class="panel" aria-labelledby="plan-title" data-plan-detail bind:this={planDetail}>
             <header><h2 id="plan-title" tabindex="-1" bind:this={heading}>{plan.title}</h2>
+              {#if showBack}<button class="btn small" onclick={() => { showBack = false; planNav.back(); }}>Back to plans</button>{/if}
               <span class="pill" data-plan={plan.state}>{stateLabel(plan.state)}</span></header>
             <div class="body">
               <dl class="kv">

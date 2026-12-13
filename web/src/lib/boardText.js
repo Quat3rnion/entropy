@@ -1,5 +1,5 @@
 // Plain text for the board, Inspector, Queue and Activity views.
-import {shortId, redactText, BLOCK_KINDS} from './format.js';
+import {shortId, redactText, BLOCK_KINDS, STATUSES} from './format.js';
 
 // Operator moves are not the lifecycle transitions advertised in allowed_moves.
 export function moveTarget(card, status) {
@@ -72,3 +72,45 @@ export const quickLabel = a => QUICK_LABEL[a] ?? (a ? a[0].toUpperCase() + a.sli
 // Automatic runs are offered until the card is finished. A running card already has a run, so the form would do nothing.
 const NO_AUTORUN = new Set(['done', 'canceled', 'archived', 'plan_ready', 'running']);
 export const autoRunOffered = status => !NO_AUTORUN.has(status);
+
+// 2.06: the open dependencies of a card, in words. Three names at most, so a long list stays readable.
+export function blockerText(names) {
+  const n = names?.length ?? 0;
+  if (!n) return '';
+  const shown = names.slice(0, 3).join(', ');
+  return `waits on ${n} open ${n === 1 ? 'dependency' : 'dependencies'}: ${shown}${n > 3 ? ` and ${n - 3} more` : ''}`;
+}
+
+// The owner part of an accessible card name. `owner` is a metaCell value (3.01); while the summary loads, nothing is said.
+function ownerPhrase(owner) {
+  if (!owner || owner === 'loading' || owner === 'not read yet') return '';
+  if (owner === 'unassigned') return 'no owner';
+  if (owner === 'unavailable' || owner === 'unknown') return 'owner unknown';
+  return `owner ${owner}`;
+}
+
+// 2.06: the accessible name of a kanban card. Hold, owner and blockers are words, so the state does not depend on color.
+export function cardStateText(card, {owner = '', blockers = [], stalled = false, unread = 0, moving = false} = {}) {
+  const parts = [card.title, `status ${card.status}`];
+  if (stalled) parts.push('stalled');
+  parts.push(`priority ${card.priority}`);
+  if (card.auto_dispatch_hold && card.status === 'ready') parts.push('on hold: automatic dispatch skips it');
+  const who = ownerPhrase(owner);
+  if (who) parts.push(who);
+  const wait = blockerText(blockers);
+  if (wait) parts.push(wait);
+  if (unread) parts.push(`${unread} unread forge events`);
+  if (moving) parts.push('moving');
+  return parts.join(', ');
+}
+
+// 2.06: status counts of the rows a view shows (all board cards, or only the queue rows). `all` leaves archived cards out unless shown.
+export function statusCounts(pool, showArchived) {
+  const by = Object.fromEntries(STATUSES.map(s => [s, 0]));
+  for (const c of pool ?? []) by[c.status] = (by[c.status] ?? 0) + 1;
+  const archived = by.archived ?? 0;
+  return {all: (pool?.length ?? 0) - (showArchived ? 0 : archived), archived, by};
+}
+
+// 2.06: the filters after Clear. The board also hides archived cards again; the queue keeps that choice.
+export const clearedFilters = (f, resetArchived) => ({status: [], owner: 'all', priority: 'all', search: '', showArchived: resetArchived ? false : !!f?.showArchived});

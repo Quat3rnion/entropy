@@ -59,6 +59,7 @@ names.push('state-art');
 names.push('acp');
 names.push('runs-guards');
 names.push('unsaved-intel');
+names.push('knowledge-history');
 names.push('messaging-recovery');
 names.push('approval-grant');
 names.push('palette-search');

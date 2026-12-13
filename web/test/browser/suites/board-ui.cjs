@@ -27,6 +27,97 @@ module.exports = suite('board-ui', [
     assert.equal(details, 0);
     await t.shot(`assigned-owner-${t.vpName}.png`);
   }},
+  // 2.06: zero matches in Kanban is not an empty board, and one activation clears every filter without losing focus.
+  {name: '2.06: explicit Archived status includes archived cards in the total', needs: ['cards'], fn: async t => {
+    const base = t.data.cards[0];
+    const cards = ['todo', 'archived', 'archived'].map((status, i) => ({...base, id: `card-count-${i}`, title: `Item ${i}`, status, dependencies: []}));
+    await fake(t.page).route('GET /api/board', r => json(r, {cards, decisions: []}));
+    await t.open();
+    await t.page.locator('#filter-toggle').click();
+    const total = t.page.locator('[data-filter-total]');
+    assert.equal(await total.innerText(), '1 of 1 cards');
+    await t.page.locator('#board-filters button[data-status=archived]').click();
+    assert.equal(await total.innerText(), '2 of 3 cards');
+    assert.doesNotMatch(await t.page.locator('#board-filters').innerText(), /2 hidden/);
+  }},
+  {name: '2.06: Kanban with zero matches says so and one Clear restores the cards', boardMode: 'kanban', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
+    await t.open();
+    const total = await t.page.locator('.k-card').count();
+    await t.page.keyboard.press('/');
+    await t.combo('Open a card').fill('zz-no-card-matches-this');
+    const empty = t.page.locator('[data-filter-empty]');
+    await empty.waitFor();
+    assert.equal(await t.page.locator('.k-card').count(), 0);
+    assert.equal(await t.page.getByRole('heading', {name: 'No cards yet'}).count(), 0, 'a filter miss reads as an empty board');
+    assert.match(await empty.innerText(), /No cards match the filters/);
+    assert.match(await empty.innerText(), new RegExp(`${total} cards? hidden`));
+    await t.shot(`2.06-kanban-filtered-empty-${t.vpName}.png`);
+    const clear = empty.getByRole('button', {name: 'Clear 1 filter'});
+    await clear.focus(); await t.page.keyboard.press('Enter');
+    await t.page.locator('.k-card').first().waitFor();
+    assert.equal(await t.page.locator('.k-card').count(), total);
+    assert.equal(await empty.count(), 0);
+    const focus = await t.page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName);
+    // The Filters toggle stays after Clear; the search box would open its card list on focus.
+    assert.equal(focus, 'filter-toggle', `focus went to ${focus}, not the Filters toggle`);
+  }},
+  {name: '2.06: a held card names its hold, owner and open blockers without color', boardMode: 'kanban', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
+    const base = {...t.data.cards[0], labels: [], plan: null, allowed_moves: [], allowed_actions: []};
+    const blocker = {...base, id: 'card-blocker', title: 'Signing key rotation', status: 'todo', dependencies: [], priority: 0};
+    const held = {...base, id: 'card-held', title: 'Release notes', status: 'ready', dependencies: [blocker.id], priority: 2, auto_dispatch_hold: true};
+    const cards = [held, blocker];
+    await fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}));
+    await fake(t.page).route(['GET /api/board/meta'], r => json(r, {project: t.data.projectId, total: 2, cards: {[held.id]: {owner: 'alice', attempts: 1}, [blocker.id]: {owner: null, attempts: 0}}}));
+    await t.open();
+    const card = t.page.locator(`.k-card[data-card="${held.id}"]`);
+    await t.page.waitForFunction(id => /owner alice/.test(document.querySelector(`.k-card[data-card="${id}"]`)?.getAttribute('aria-label') ?? ''), held.id);
+    const label = await card.getAttribute('aria-label');
+    assert.match(label, /^Release notes, status ready, priority 2, on hold: automatic dispatch skips it, owner alice, waits on 1 open dependency: Signing key rotation$/);
+    assert.match(await card.innerText(), /On hold/);
+    assert.match(await card.innerText(), /Waits on 1/);
+    assert.match(await t.page.locator(`.k-card[data-card="${blocker.id}"]`).getAttribute('aria-label'), /, no owner$/);
+    await t.shot(`2.06-held-card-${t.vpName}.png`);
+  }},
+  {name: '2.06: Queue counts its own rows, and Clear keeps focus in the filter bar', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
+    const base = {...t.data.cards[0], labels: [], plan: null, dependencies: [], allowed_moves: [], allowed_actions: []};
+    const cards = [
+      {...base, id: 'card-q1', title: 'Queued ready', status: 'ready', priority: 0},
+      {...base, id: 'card-q2', title: 'Queued todo', status: 'todo', priority: 0},
+      {...base, id: 'card-q3', title: 'Finished work', status: 'done', priority: 0},
+      {...base, id: 'card-q4', title: 'Another finished', status: 'done', priority: 0},
+      {...base, id: 'card-q5', title: 'Old idea', status: 'archived', priority: 0}
+    ];
+    const decisions = [{card_id: 'card-q1', decision: 'reserved', reason: null}, {card_id: 'card-q2', decision: 'waiting', reason: 'NotReady(Todo)'}];
+    await fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions}));
+    await t.open({view: 'queue'});
+    await t.page.locator('table.data tbody tr').first().waitFor();
+    const bar = t.page.getByRole('search', {name: 'Filter cards'});
+    assert.match(await bar.innerText(), /2 of 2 queue rows/);
+    const status = bar.getByRole('group', {name: 'Status filter'});
+    assert.match(await status.getByRole('button', {name: /^All/}).innerText(), /All\s*2$/);
+    assert.match(await status.getByRole('button', {name: /^done/}).innerText(), /done\s*0$/);
+    await bar.locator('select').nth(1).selectOption('high');
+    const empty = t.page.locator('[data-filter-empty]');
+    await empty.waitFor();
+    assert.match(await empty.innerText(), /2 queue rows hidden/);
+    await t.shot(`2.06-queue-filtered-empty-${t.vpName}.png`);
+    await bar.getByRole('button', {name: 'Clear 1 filter'}).click();
+    await t.page.locator('table.data tbody tr').first().waitFor();
+    assert.equal(await t.page.evaluate(() => document.activeElement?.id), 'search');
+  }},
+  {name: '2.06: a phone list row leaves out empty Dependencies and Queue fields', viewports: ['mobile'], needs: ['cards'], fn: async t => {
+    const base = {...t.data.cards[0], labels: [], plan: null, dependencies: [], allowed_moves: [], allowed_actions: []};
+    const cards = [{...base, id: 'card-m1', title: 'No links', status: 'todo'}];
+    await fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}));
+    await t.open();
+    const row = t.page.locator('table.data tbody tr:not(.grp)').first();
+    for (const label of ['Dependencies', 'Queue position']) {
+      const cell = row.locator(`td[data-label="${label}"]`);
+      assert.equal(await cell.count(), 1, `${label} cell missing; desktop columns need it`);
+      assert.equal(await cell.evaluate(el => getComputedStyle(el).display), 'none', `${label} shows an empty field on a phone`);
+    }
+    await t.shot(`2.06-list-mobile.png`);
+  }},
   {name: 'Unavailable board is not loading or empty and can be retried', needs: ['cards'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
     let offline = true;
     await fake(t.page).route(['GET /api/board'], r => offline ? r.abort('failed') : r.fallback());

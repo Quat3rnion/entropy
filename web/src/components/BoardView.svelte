@@ -11,7 +11,7 @@
   import PublishBadge from './PublishBadge.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import SpendMark from './SpendMark.svelte';
-  import FilterBar from './FilterBar.svelte';
+  import FilterBar, {filterCount, clearFilters} from './FilterBar.svelte';
   import Combo from './Combo.svelte';
   import KanbanBoard from './KanbanBoard.svelte';
   import GraphView from './GraphView.svelte';
@@ -23,6 +23,7 @@
   const opNeed = $derived(need('POST', '/projects/id/cards'));
   import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions, closesDependency} from '../lib/format.js';
   import {metaCell} from '../lib/boardMeta.js';
+  import {statusCounts} from '../lib/boardText.js';
   import BoardMetaNote from './BoardMetaNote.svelte';
   let title = $state(''), body = $state(''), priority = $state(0), deps = $state([]), open = $state(false), jump = $state(''), start = $state('triage');
   const choices = $derived(cardOptions(cardChoices()));
@@ -30,6 +31,9 @@
   const byId = $derived(new Map(all.map(c => [c.id, c])));
   const searchable = $derived(choices.map(o => ({...o, keywords: `${o.keywords} ${byId.get(o.value)?.body ?? ''}`})));
   const shown = $derived(filterCards(all, ui.filters, ui.meta));
+  const filters = $derived(filterCount(true));
+  // The same total as the filter bar: archived cards count only while they are shown, or when they are all there is.
+  const hiddenCount = $derived(statusCounts(all, ui.filters.showArchived || ui.filters.status.includes('archived')).all || all.length);
   const pos = $derived(new Map(queueRows(ui.board).map(r => [r.cardId, r.position])));
   const groups = $derived(STATUSES.map(s => ({status: s, rows: shown.filter(c => c.status === s)})).filter(g => g.rows.length));
   const flat = $derived([...shown].sort((a, b) => (pos.get(a.id) ?? 1e6) - (pos.get(b.id) ?? 1e6) || b.created_at.localeCompare(a.created_at)));
@@ -98,7 +102,8 @@
     <div class="body flush">
       {#if !ui.board}{#if !unavailable}<p class="hint" style="padding: var(--s-4)">Loading board...</p>{/if}
       {:else if !all.length}<div class="empty"><StateArt name="board" /><h2>No cards yet</h2><p>Create a card to start.</p></div><div class="pad"><Readiness variant="inline" why="While you have no cards, these steps get the controller ready to run them." /></div>
-      {:else if !shown.length && ui.boardMode !== 'kanban'}<div class="empty"><StateArt name="search" /><h2>No cards match the filters</h2><p>{all.length} cards hidden. Clear the filters above.</p></div>
+      {:else if !shown.length}<div class="empty" data-filter-empty><StateArt name="search" /><h2>No cards match the filters</h2><p>{hiddenCount} {hiddenCount === 1 ? 'card' : 'cards'} hidden.{#if !filters} Every card is archived; turn on Show archived under Filters to see them.{/if}</p>
+        {#if filters}<button class="btn" onclick={() => clearFilters(true)}>Clear {filters} {filters === 1 ? 'filter' : 'filters'}</button>{/if}</div>
       {:else if ui.boardMode === 'kanban'}<KanbanBoard cards={shown} {byId} />
       {:else if ui.boardMode === 'graph'}<GraphView cards={shown} {all} />
       {:else}
@@ -117,8 +122,8 @@
                     <td data-label="Status"><StatusMark status={c.status} /><StalledMark id={c.id} /><ForgeUnreadBadge count={c.forge_unread} /><PublishBadge publication={c.publish} />{#if c.waiting_on_forge && !c.publish}<ForgeWaitBadge wait={c.waiting_on_forge} />{/if}</td>
                     <td data-label="Owner" class:faint={metaFaint(owner(c))}>{owner(c)}</td>
                     <td data-label="Attempts" class="num" class:faint={metaFaint(attempts(c))}>{attempts(c)}</td>
-                    <td data-label="Dependencies">{#if c.dependencies.length}{c.dependencies.length}{#if openDeps(c)} <span class="warn-t">({openDeps(c)} open)</span>{/if}{:else}<span class="faint">none</span>{/if}</td>
-                    <td data-label="Queue position">{#if pos.get(c.id)}#{pos.get(c.id)}{:else}<span class="faint">none</span>{/if}</td>
+                    <td data-label="Dependencies" class:none={!c.dependencies.length}>{#if c.dependencies.length}{c.dependencies.length}{#if openDeps(c)} <span class="warn-t">({openDeps(c)} open)</span>{/if}{:else}<span class="faint">none</span>{/if}</td>
+                    <td data-label="Queue position" class:none={!pos.get(c.id)}>{#if pos.get(c.id)}#{pos.get(c.id)}{:else}<span class="faint">none</span>{/if}</td>
                     <td data-label="Created" class="nowrap"><time datetime={c.created_at}>{relTime(c.created_at, ui.now)}</time></td>
                   </tr>
                 {/each}
@@ -147,4 +152,6 @@
   .row-ctx:not(:has(*)) { display: none; }
   .meta-note:not(:has(*)) { display: none; }
   .meta-note { padding: 0 var(--s-3) var(--s-2); }
+  /* 2.06: a stacked phone row leaves out the fields that only say "none"; desktop keeps the cell so columns line up. */
+  @media (max-width: 640px) { td.none { display: none; } }
 </style>

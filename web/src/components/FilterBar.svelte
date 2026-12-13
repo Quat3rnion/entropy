@@ -1,13 +1,30 @@
+<script module>
+  import {ui} from '../lib/store.svelte.js';
+  import {activeFilterCount} from '../lib/format.js';
+  import {clearedFilters} from '../lib/boardText.js';
+  // 2.06: the board (resetArchived) also counts and clears "Show archived"; the queue keeps that choice.
+  export const filterCount = resetArchived => activeFilterCount(ui.filters) + (resetArchived && ui.filters.showArchived ? 1 : 0);
+  // The Clear buttons disappear once the filters are clear, so focus moves to a control that stays: the Filters toggle, else the search box.
+  export function clearFilters(resetArchived) {
+    ui.filters = clearedFilters(ui.filters, resetArchived);
+    (document.getElementById('filter-toggle') ?? document.getElementById('search'))?.focus();
+  }
+</script>
+
 <script>
-  import {ui, cards} from '../lib/store.svelte.js';
-  import {STATUSES, PRIORITY_FILTERS, activeFilterCount} from '../lib/format.js';
+  import {cards} from '../lib/store.svelte.js';
+  import {STATUSES, PRIORITY_FILTERS} from '../lib/format.js';
   import {ownerOptions} from '../lib/boardMeta.js';
-  let {showGroup = false, shown = null, search} = $props();
+  import {statusCounts} from '../lib/boardText.js';
+  // pool: the cards this view can show (the queue passes only its rows), so the counts match the list. noun names the rows.
+  let {showGroup = false, shown = null, search, pool = null, noun = 'cards'} = $props();
   let expanded = $state(false);
-  const all = $derived(cards());
-  const n = $derived(activeFilterCount(ui.filters) + (search && ui.filters.showArchived ? 1 : 0));
-  const archivedCount = $derived(all.filter(c => c.status === 'archived').length);
-  const counts = $derived(Object.fromEntries(STATUSES.map(s => [s, all.filter(c => c.status === s).length])));
+  const all = $derived(pool ?? cards());
+  const n = $derived(filterCount(!!search));
+  const includesArchived = $derived(ui.filters.showArchived || ui.filters.status.includes('archived'));
+  const tally = $derived(statusCounts(all, includesArchived));
+  const archivedCount = $derived(tally.archived);
+  const counts = $derived(tally.by);
   // 3.01: every owner of the project comes from one summary read. While it is loading or unavailable, the select says so.
   const owners = $derived(ownerOptions(ui.meta, ui.filters.owner, ui.metaState));
   const metaState = $derived(ui.metaState?.state ?? 'idle');
@@ -16,10 +33,8 @@
     set.has(s) ? set.delete(s) : set.add(s);
     ui.filters.status = [...set];
   }
-  const clear = () => {
-    ui.filters = {status: [], owner: 'all', priority: 'all', search: '', showArchived: search ? false : ui.filters.showArchived};
-    document.getElementById('filter-toggle')?.focus();
-  };
+  const clear = () => clearFilters(!!search);
+  const total = $derived(tally.all);
 </script>
 
 <div class="toolbar" role="search" aria-label="Filter cards">
@@ -41,12 +56,12 @@
     </select></label>
   <label class="sel"><span class="sr">Priority</span>
     <select bind:value={ui.filters.priority}>{#each PRIORITY_FILTERS as p (p.id)}<option value={p.id}>{p.label}</option>{/each}</select></label>
-  <label class="check"><input type="checkbox" bind:checked={ui.filters.showArchived}> Show archived{#if archivedCount && !ui.filters.showArchived} <span class="faint xs">({archivedCount} hidden)</span>{/if}</label>
+  <label class="check"><input type="checkbox" bind:checked={ui.filters.showArchived}> Show archived{#if archivedCount && !includesArchived} <span class="faint xs">({archivedCount} hidden)</span>{/if}</label>
   {#if showGroup}<label class="check"><input type="checkbox" bind:checked={ui.grouped}> Group by status</label>{/if}
   {#if !search && n}<button class="btn ghost small" onclick={clear}>Clear {n} {n === 1 ? 'filter' : 'filters'}</button>{/if}
-  {#if ui.board}<span class="faint small">{shown ?? all.length} of {ui.filters.showArchived ? all.length : all.length - archivedCount} cards</span>{/if}
+  {#if ui.board}<span class="faint small" data-filter-total>{shown ?? total} of {total} {noun}</span>{/if}
   <div class="seg scroll fill" role="group" aria-label="Status filter">
-    <button aria-pressed={!ui.filters.status.length} onclick={() => (ui.filters.status = [])}>All<span class="count">{ui.filters.showArchived ? all.length : all.length - archivedCount}</span></button>
+    <button aria-pressed={!ui.filters.status.length} onclick={() => (ui.filters.status = [])}>All<span class="count">{total}</span></button>
     {#each STATUSES as s (s)}
       <button aria-pressed={ui.filters.status.includes(s)} onclick={() => toggleStatus(s)} disabled={!counts[s] && !ui.filters.status.includes(s)} data-status={s}>
         <span class="shape" aria-hidden="true"></span>{s}<span class="count">{counts[s]}</span></button>

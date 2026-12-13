@@ -65,3 +65,37 @@ test('quickLabel and autoRunOffered', () => {
   assert.equal(autoRunOffered('ready'), true);
   assert.equal(autoRunOffered('review'), true);
 });
+
+// 2.06: a card's hold, owner and blockers are in its accessible name, so they do not depend on color.
+test('cardStateText: hold, owner and blockers are spoken; unknown owners are not guessed', async () => {
+  const {cardStateText, blockerText} = await import('../src/lib/boardText.js');
+  const held = {title: 'Release notes', status: 'ready', priority: 2, auto_dispatch_hold: true};
+  assert.equal(cardStateText(held, {owner: 'alice', blockers: ['Signing key rotation']}),
+    'Release notes, status ready, priority 2, on hold: automatic dispatch skips it, owner alice, waits on 1 open dependency: Signing key rotation');
+  // A hold matters only while the card is ready.
+  assert.doesNotMatch(cardStateText({...held, status: 'blocked'}), /on hold/);
+  assert.match(cardStateText(held, {owner: 'unassigned'}), /, no owner$/);
+  assert.match(cardStateText(held, {owner: 'unavailable'}), /, owner unknown$/);
+  assert.match(cardStateText(held, {owner: 'unknown'}), /, owner unknown$/);
+  assert.doesNotMatch(cardStateText(held, {owner: 'loading'}), /owner/);
+  assert.match(cardStateText(held, {stalled: true, unread: 3, moving: true}), /, stalled, .*3 unread forge events, moving$/);
+  assert.equal(blockerText([]), '');
+  assert.equal(blockerText(['A', 'B']), 'waits on 2 open dependencies: A, B');
+  assert.equal(blockerText(['A', 'B', 'C', 'D', 'E']), 'waits on 5 open dependencies: A, B, C and 2 more');
+});
+
+test('statusCounts: counts only the rows of the view, and All leaves archived out unless shown', async () => {
+  const {statusCounts} = await import('../src/lib/boardText.js');
+  const pool = [{status: 'ready'}, {status: 'ready'}, {status: 'todo'}, {status: 'archived'}];
+  const c = statusCounts(pool, false);
+  assert.equal(c.all, 3); assert.equal(c.by.ready, 2); assert.equal(c.by.todo, 1); assert.equal(c.by.done, 0); assert.equal(c.by.archived, 1);
+  assert.equal(statusCounts(pool, true).all, 4);
+  assert.equal(statusCounts([], false).all, 0);
+});
+
+test('clearedFilters: resets every filter; the board also hides archived cards again, the queue keeps its archived choice', async () => {
+  const {clearedFilters} = await import('../src/lib/boardText.js');
+  const f = {status: ['ready'], owner: 'x', priority: 'high', search: 'q', showArchived: true};
+  assert.deepEqual(clearedFilters(f, true), {status: [], owner: 'all', priority: 'all', search: '', showArchived: false});
+  assert.deepEqual(clearedFilters(f, false), {status: [], owner: 'all', priority: 'all', search: '', showArchived: true});
+});

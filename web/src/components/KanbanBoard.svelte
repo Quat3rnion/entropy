@@ -14,7 +14,8 @@
   import SpendMark from './SpendMark.svelte';
   import {ui, selectCard, moveCard, cardContextOf, cardSpendingOf} from '../lib/store.svelte.js';
   import {buildColumns, shortId, closesDependency} from '../lib/format.js';
-  import {moveTarget} from '../lib/boardText.js';
+  import {moveTarget, cardStateText} from '../lib/boardText.js';
+  import {metaCell} from '../lib/boardMeta.js';
   let {cards, byId} = $props();
   const built = $derived(buildColumns(ui.sections ?? [], cards, {showArchived: ui.filters.showArchived || ui.filters.status.includes('archived')}));
   const cols = $derived(built.columns);
@@ -31,7 +32,10 @@
     return () => { board = null; ro.disconnect(); el.removeEventListener('scroll', update); };
   }
   const owner = c => { const m = ui.meta[c.id]; return m?.owner === undefined ? null : (m.owner || 'unclaimed'); };
-  const openDeps = c => c.dependencies.filter(d => !closesDependency(byId.get(d)?.status)).length;
+  // 2.06: the titles of the open dependencies, so the card can say what it waits on, not only how many.
+  const blockers = c => c.dependencies.filter(d => !closesDependency(byId.get(d)?.status)).map(d => byId.get(d)?.title ?? `card ${shortId(d)}`);
+  const openDeps = c => blockers(c).length;
+  const label = c => cardStateText(c, {owner: metaCell(ui.metaState, ui.meta, c.id, 'owner'), blockers: blockers(c), stalled: !!stallOf(c.id, ui.stalled), unread: c.forge_unread, moving: !!ui.moving[c.id]});
   // The card in hand: dragged with the pointer or picked up with the keyboard. Columns show the likely result before the drop.
   const held = $derived(drag ?? (grab ? cards.find(c => c.id === grab.id) ?? null : null));
 
@@ -89,13 +93,13 @@
         <ul class="k-cards plain">
           {#each col.cards as card (card.id)}
             <li><button class="k-card" class:grabbed={grab?.id === card.id} class:dragging={drag?.id === card.id} class:secondary={card.status === 'archived'} draggable="true" data-card={card.id} data-status={card.status}
-              aria-current={ui.selected === card.id ? 'true' : undefined} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label="{card.title}, status {card.status}{stallOf(card.id, ui.stalled) ? ', stalled' : ''}, priority {card.priority}{card.forge_unread ? `, ${card.forge_unread} unread forge events` : ''}{ui.moving[card.id] ? ', moving' : ''}"
+              aria-current={ui.selected === card.id ? 'true' : undefined} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label={label(card)}
               ondragstart={e => dragStart(e, card)} ondragend={dragEnd} onclick={() => selectCard(card.id)} onkeydown={e => cardKey(e, card, ci)}>
               <span class="k-title">{card.title} {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}</span>
               <span class="k-meta"><span class="prio" class:hi={card.priority > 0} class:lo={card.priority < 0}>P{card.priority > 0 ? '+' : ''}{card.priority}</span><code class="xs">{shortId(card.id)}</code>
                 <ForgeBadges id={card.id} /><ForgeUnreadBadge count={card.forge_unread} /><StalledMark id={card.id} plain /><ContextMeter compact snap={cardContextOf(card.id)} name="Card context" /><SpendMark row={cardSpendingOf(card.id)} badge />
                 {#if card.auto_dispatch_hold && card.status === 'ready'}<span class="badge warn xs" data-hold-badge title="Automatic dispatch skips this card until you run it.">On hold</span>{/if}
-                {#if openDeps(card)}<span class="badge warn xs">{openDeps(card)} open dep{openDeps(card) === 1 ? '' : 's'}</span>{/if}
+                {#if openDeps(card)}<span class="badge warn xs" data-blockers title="Waits on: {blockers(card).join(', ')}">Waits on {openDeps(card)}</span>{/if}
                 {#if owner(card) && owner(card) !== 'unclaimed'}<span class="faint xs">{owner(card)}</span>{/if}
                 {#if ui.moving[card.id]}<span class="faint xs">moving...</span>{/if}</span>
             </button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}</li>

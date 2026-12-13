@@ -3,7 +3,7 @@
   import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
   import RoleNeed from './RoleNeed.svelte';
-  import {onMount, tick} from 'svelte';
+  import {onMount, tick, untrack} from 'svelte';
   import Tabs from './Tabs.svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
@@ -11,10 +11,11 @@
   import {api, post, enc} from '../lib/api.js';
   import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {openPlanList, takePlanListFocus} from '../lib/planLists.js';
+  import {listDetail} from '../lib/listDetail.js';
   import {redactText, cardOptions, planOptions, noteOptions, planChecklist, todoState, PLAN_STATUS, PLAN_NEXT, reviewState, shortId, relTime, clock} from '../lib/format.js';
 
   let tab = $state('plans'), q = $state(''), data = $state({notes: null, todos: null, plans: null}), errors = $state([]);
-  let found = $state(null), planArtifacts = $state({}), ownerKind = $state('plan'), ownerSel = $state(''), cardArtifacts = $state(null);
+  let found = $state(null), history = $state({plan: '', items: undefined}), ownerKind = $state('plan'), ownerSel = $state(''), cardArtifacts = $state(null);
   let noteSel = $state(''), selPlan = $state(''), editing = $state(false), draftMd = $state('');
   let rationale = $state(''), editRevision = $state('');
   const noteNeed = $derived(need('POST', '/knowledge/notes'));
@@ -34,7 +35,15 @@
     dirty: () => (editing && draftMd !== originalMd) || !!rationale.trim(),
     discard: () => { editing = false; draftMd = rationale = ''; }};
   onMount(() => { const off = [noteDraft, todoDraft, newPlanDraft, planDraft].map(registerDraft); return () => off.forEach(f => f()); });
-  function pickPlan(id) { if (id === selPlan || !allowDiscard(planDraft)) return; selPlan = id; editing = false; rationale = ''; }
+  const planNav = listDetail();
+  let planDetail = $state(), showBack = $state(false);
+  async function pickPlan(id, opener) {
+    if (id !== selPlan) {
+      if (!allowDiscard(planDraft)) return;
+      selPlan = id; editing = false; rationale = '';
+    }
+    showBack = await planNav.reveal({list: planListHeading, detail: () => planDetail, opener, show: tick});
+  }
   function cancelPlanEdit() { if (allowDiscard(planDraft)) editing = false; }
   function cancelNoteEdit() { if (allowDiscard(noteDraft)) noteDraft.discard(); }
   function chooseNote(id) {
@@ -45,8 +54,9 @@
   }
   const now = () => new Date().toISOString();
   const P = () => enc(ui.project);
-  let loadSeq = 0, searchSeq = 0, ownerSeq = 0, scope = 0;
+  let loadSeq = 0, searchSeq = 0, ownerSeq = 0, historySeq = 0, scope = 0;
 
+  // 3.05: the lists only. Review history is read for the selected plan alone (see historyKey below).
   async function load() {
     if (!ui.project) return;
     const seq = ++loadSeq, errs = [];
@@ -55,11 +65,6 @@
       get('notes', `/knowledge/notes?project=${P()}`), get('todos', `/knowledge/todos?project=${P()}`), get('plans', `/knowledge/plans?project=${P()}`)]);
     if (seq !== loadSeq) return;
     data = {notes, todos, plans}; errors = errs;
-    if (plans) {
-      const out = {};
-      await Promise.all(plans.map(async p => { try { out[p.id] = await api(`/knowledge/artifacts?project=${P()}&kind=plan&owner=${enc(p.id)}`); } catch (e) { out[p.id] = null; } }));
-      if (seq === loadSeq) planArtifacts = out;
-    }
   }
   async function search() {
     const text = q.trim(), seq = ++searchSeq;
@@ -69,18 +74,36 @@
       if (seq === searchSeq) found = matches;
     } catch (e) { if (seq === searchSeq) { found = null; errors = [`search: ${e.message}`]; } }
   }
+  // 3.05: the last matches stay on screen while the next query waits for the debounce and the controller. A late answer
+  // for an older query is dropped (searchSeq). An empty field shows every item at once. A project change clears q and
+  // found, and its cleanup drops answers for the old project.
   let timer;
-  $effect(() => { q; searchSeq++; found = null; timer = setTimeout(search, 250); return () => clearTimeout(timer); });
+  $effect(() => { const text = q.trim(); searchSeq++; if (!text) { found = null; return; } timer = setTimeout(search, 250); return () => clearTimeout(timer); });
+  // 3.05: the selected plan's review history, read when the selection changes and again only when that plan changes
+  // (revision, status, review or update time). A poll with an unchanged plan sends no request. A refresh of the same plan
+  // keeps the receipts it shows until the new answer arrives.
+  const historyKey = $derived.by(() => {
+    const p = (data.plans ?? []).find(x => x.id === selPlan);
+    return p ? JSON.stringify([ui.project, p.id, p.revision, p.status, p.reviewed_revision ?? null, p.updated_at]) : '';
+  });
+  async function loadHistory(id) {
+    const seq = ++historySeq;
+    if (history.plan !== id) history = {plan: id, items: undefined};
+    let items;
+    try { items = await api(`/knowledge/artifacts?project=${P()}&kind=plan&owner=${enc(id)}`); } catch { items = null; }
+    if (seq === historySeq) history = {plan: id, items};
+  }
+  $effect(() => { if (historyKey) { const id = selPlan; untrack(() => loadHistory(id)); } else historySeq++; });
   $effect(() => {
     ui.project;
     data = {notes: null, todos: null, plans: null}; errors = []; q = ''; found = null;
-    planArtifacts = {}; ownerSel = ''; cardArtifacts = null;
+    history = {plan: '', items: undefined}; ownerSel = ''; cardArtifacts = null;
     editNote = null; noteSel = nTitle = nBody = '';
     tText = tPlan = ''; tDeps = [];
     selPlan = draftMd = editRevision = rationale = originalMd = ''; editing = showNewPlan = false;
     pTitle = NEW_TITLE; pMd = NEW_MD;
     load();
-    return () => { scope++; loadSeq++; searchSeq++; ownerSeq++; };
+    return () => { scope++; loadSeq++; searchSeq++; ownerSeq++; historySeq++; };
   });
   onMount(() => { const t = setInterval(() => !document.hidden && !ui.busy && load(), 5000); return () => clearInterval(t); });
   // 2.01: arriving from the Work plan list opens the Plans section and puts focus on its heading.
@@ -91,6 +114,7 @@
   const todos = $derived(found ? found.todos : data.todos);
   const plans = $derived(found ? found.plans : data.plans);
   const plan = $derived((data.plans ?? []).find(p => p.id === selPlan));
+  const receipts = $derived(plan && history.plan === plan.id ? history.items : undefined);
   const planTodos = $derived(plan ? (data.todos ?? []).filter(t => t.plan_id === plan.id) : []);
   const progress = $derived(plan ? planChecklist(plan.markdown) : null);
   const rs = $derived(plan ? reviewState(plan) : null);
@@ -264,7 +288,7 @@
           <ul class="rows">
           {#each plans ?? [] as p (p.id)}
             {@const pr = planChecklist(p.markdown)}
-            <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={() => pickPlan(p.id)}>
+            <li><button class="rowbtn" aria-pressed={selPlan === p.id} onclick={e => pickPlan(p.id, e.currentTarget)}>
               <span class="grow"><span class="title truncate block">{p.title}</span>
                 <span class="sub">rev {shortId(p.revision)} | {pr.total ? `${pr.done}/${pr.total} steps` : 'no steps'}{p.reviewed_revision && p.reviewed_revision !== p.revision ? ' | edited after review' : ''}</span></span>
               <span class="pill" data-plan={p.status}>{PLAN_STATUS[p.status] ?? p.status}</span>
@@ -277,8 +301,9 @@
       <div class="stack">
         {#if !plan}<section class="panel"><div class="empty left"><p>Select a plan to read it and act on its review.</p></div></section>
         {:else}
-          <section class="panel" aria-labelledby="plan-title">
+          <section class="panel" aria-labelledby="plan-title" bind:this={planDetail}>
             <header><h2 id="plan-title">{plan.title}</h2>
+              {#if showBack}<button class="btn small" onclick={() => { showBack = false; planNav.back(); }}>Back to plans</button>{/if}
               <span class="pill" data-plan={plan.status}>{PLAN_STATUS[plan.status] ?? plan.status}</span></header>
             <div class="body">
               <dl class="kv">
@@ -334,10 +359,10 @@
                 {#if next.includes('approved') && needReview}<p class="hint">Enter a rationale to enable approval or change requests.</p>{/if}
               {:else}<p class="hint">No further review action. This plan is verified.</p>{/if}
               <h4>Approval receipts (recorded by the controller)</h4>
-              {#if planArtifacts[plan.id] === undefined}<p class="hint">Loading...</p>
-              {:else if planArtifacts[plan.id] === null}<p class="hint err">Review history unavailable.</p>
-              {:else if !planArtifacts[plan.id].length}<p class="hint">No recorded review decisions.</p>
-              {:else}<ul class="plain">{#each planArtifacts[plan.id] as a (a.id)}<li class="art"><b>{a.summary.split('\n')[0]}</b> <code class="faint">rev {shortId(a.reference)}</code><div class="muted"><Markdown text={a.summary.split('\n').slice(1).join('\n')} label="Review decision" compact /></div></li>{/each}</ul>{/if}
+              {#if receipts === undefined}<p class="hint">Loading...</p>
+              {:else if receipts === null}<p class="hint err">Review history unavailable.</p>
+              {:else if !receipts.length}<p class="hint">No recorded review decisions.</p>
+              {:else}<ul class="plain">{#each receipts as a (a.id)}<li class="art"><b>{a.summary.split('\n')[0]}</b> <code class="faint">rev {shortId(a.reference)}</code><div class="muted"><Markdown text={a.summary.split('\n').slice(1).join('\n')} label="Review decision" compact /></div></li>{/each}</ul>{/if}
               <h4>Todos in this plan ({planTodos.length})</h4>
               {#each planTodos as t (t.id)}{@const st = todoState(t, data.todos ?? [])}
                 <p class="sub"><code class="state {st.state}">{st.state}</code> {t.text}</p>

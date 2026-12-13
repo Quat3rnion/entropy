@@ -117,6 +117,33 @@ async function twoPlanLists(t, {work = [], knowledge = []} = {}) {
 }
 
 module.exports = suite('plan-review', [
+  ...['plans', 'knowledge'].map(view => ({
+    name: `2.02 ${view}: open plan 30 and return to the same row`, viewports: ['mobile', 'desktop'], needs: ['project'], fn: async t => {
+      const rows = Array.from({length: 35}, (_, i) => ({id: `plan-${i}`, title: `Plan ${i + 1}`, project_id: t.data.projectId}));
+      await twoPlanLists(t, {work: rows.map(artifact), knowledge: rows.map(row => ({...row, markdown: MARKDOWN,
+        status: 'draft', revision: 'r1', created_at: iso(), updated_at: iso()}))});
+      await t.open({view});
+      if (view === 'knowledge') await t.page.getByRole('tab', {name: /^Plans/}).click();
+      const row = t.page.locator('.rowbtn').filter({hasText: 'Plan 30'}).first();
+      await row.focus();
+      const before = (await row.boundingBox()).y;
+      await row.press('Enter');
+      await t.page.locator('#plan-title').waitFor();
+      const back = t.page.getByRole('button', {name: 'Back to plans', exact: true});
+      if (t.vpName === 'desktop') {
+        assert.equal(await back.count(), 0);
+        assert.ok(await row.evaluate(el => el === document.activeElement));
+        return;
+      }
+      assert.equal(await focusedId(t), 'plan-title');
+      const heading = await t.page.locator('#plan-title').boundingBox();
+      assert.ok(heading.y > 0 && heading.y + heading.height < t.vp.height);
+      await t.shot(`detail-${view}-30.png`);
+      await back.press('Enter');
+      assert.ok(await row.evaluate(el => el === document.activeElement));
+      assert.ok(Math.abs((await row.boundingBox()).y - before) < 3);
+    }
+  })),
   {name: '2.01 empty plan lists: each names its workflow and creation action and links to the other list', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     await twoPlanLists(t);
     await t.open({view: 'plans'});
