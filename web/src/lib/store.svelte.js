@@ -1,6 +1,7 @@
 import {api, post, put, del, readAll, enc, onUnauthorized, keepDetail} from './api.js';
 import {initialAuth, authReduce, roleOf, needOf, credentials} from './auth.js';
 import {clearPush} from './webPush.js';
+import {sectionFromSearch, INBOX_SECTION} from './pushInbox.js';
 import * as prefs from './prefs.js';
 import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard} from './format.js';
 import {moveRefusalText, moveTarget} from './boardText.js';
@@ -27,6 +28,7 @@ const urlView = typeof location !== 'undefined' ? new URLSearchParams(location.s
 if (urlView && prefs.VIEWS.includes(urlView)) initial.view = urlView;
 const urlCard = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('card') : '';
 const overviewLink = urlCard && new URLSearchParams(location.search).get('tab') === 'overview';
+const urlCC = urlView === 'settings' && sectionFromSearch(location.search);
 
 const systemQuery = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
 // Navigation is also bound directly by tabs, the palette and keyboard shortcuts.
@@ -38,7 +40,7 @@ export const ui = $state({
   get tab() { return navigation.tab; },
   set tab(value) { if (value !== navigation.tab && leaveDrafts('card')) navigation.tab = value; },
   customThemes: themes.loadCustom(storage), systemDark: systemQuery ? systemQuery.matches : true,
-  rail: false, projectSwitcher: false, palette: false, cc: 'health', ccFocus: null,
+  rail: false, projectSwitcher: false, palette: false, cc: urlCC || 'health', ccFocus: null,
   selected: urlProject && urlCard ? urlCard : '',
   board: null, settings: null, boardErrors: [], meta: {}, metaState: {state: 'idle', project: '', error: ''}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '',
@@ -57,6 +59,19 @@ export const ui = $state({
 });
 
 if (typeof document !== 'undefined') {
+  if (urlCC) {
+    const url = new URL(location.href);
+    url.searchParams.delete('cc');
+    history.replaceState(history.state, '', url);
+  }
+  globalThis.navigator?.serviceWorker?.addEventListener('message', event => {
+    if (event.origin !== location.origin || event.data?.kind !== 'open-inbox') return;
+    if (ui.view === 'settings' && ui.cc !== INBOX_SECTION && !leaveDrafts()) return;
+    ui.view = 'settings';
+    if (ui.view !== 'settings') return;
+    ui.cc = INBOX_SECTION;
+    ui.rail = false;
+  });
   $effect.root(() => {
     // M7.35: apply the active theme's tokens on :root, and cache the pair for public/theme-init.js (first paint without a flash).
     $effect(() => {

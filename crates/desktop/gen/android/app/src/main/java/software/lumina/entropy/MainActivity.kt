@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.webkit.CookieManager
@@ -582,12 +583,43 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  /** 4.06: explain first, then ask. Once the prompt was answered denied, or the system blocks this app,
+   *  a prompt cannot succeed — offer the OS settings screen instead. */
   private fun askNotifications() {
     val permission = Manifest.permission.POST_NOTIFICATIONS
-    if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED &&
-      !preferences.getBoolean("asked-notifications", false)) {
-      preferences.edit().putBoolean("asked-notifications", true).apply()
-      requestPermissions(arrayOf(permission), 1)
+    val runtime = Build.VERSION.SDK_INT >= 33
+    val granted = !runtime || checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    val notifications = getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() ?: true
+    when (NotificationConsent.decide(runtime, granted, preferences.getBoolean("asked-notifications", false), notifications)) {
+      NotificationConsent.Action.ASK -> AlertDialog.Builder(this)
+        .setTitle(R.string.notify_title)
+        .setMessage(R.string.notify_rationale)
+        .setPositiveButton(R.string.notify_allow) { _, _ ->
+          preferences.edit().putBoolean("asked-notifications", true).apply()
+          requestPermissions(arrayOf(permission), 1)
+        }
+        .setNegativeButton(R.string.notify_notnow, null)
+        .show()
+      NotificationConsent.Action.OPEN_SETTINGS -> notificationSettingsDialog()
+      NotificationConsent.Action.NONE -> Unit
+    }
+  }
+
+  private fun notificationSettingsDialog() {
+    AlertDialog.Builder(this)
+      .setTitle(R.string.notify_title)
+      .setMessage(R.string.notify_blocked)
+      .setPositiveButton(R.string.notify_open_settings) { _, _ -> openNotificationSettings() }
+      .setNegativeButton(android.R.string.cancel, null)
+      .show()
+  }
+
+  /** Opens the system screen for this app's notifications; never guesses another app's settings. */
+  internal fun openNotificationSettings() {
+    val action = if (Build.VERSION.SDK_INT >= 26) Settings.ACTION_APP_NOTIFICATION_SETTINGS else Settings.ACTION_SETTINGS
+    val intent = Intent(action).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+    runCatching { startActivity(intent) }.onFailure {
+      Toast.makeText(this, R.string.notify_settings_failed, Toast.LENGTH_SHORT).show()
     }
   }
 

@@ -2,6 +2,21 @@ const {suite, assert} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 
 module.exports = suite('push', [
+  {name: '4.06 inbox: the controller link and worker message open Notifications without following payload URLs', viewports: ['desktop','mobile'], noWaitRows:true, fn: async t => {
+    const {page} = t;
+    await page.goto(t.BASE + '?view=settings&cc=notifications');
+    await page.locator('#nt-h').waitFor();
+    assert.equal(new URL(page.url()).searchParams.has('cc'), false);
+    await page.locator('.cc-nav').getByRole('button', {name:'Health', exact:true}).click();
+    const notify = origin => page.evaluate(origin => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+      origin, data: {kind:'open-inbox', url:'https://other.invalid/'}
+    })), origin);
+    await notify('https://other.invalid');
+    assert.equal(await page.locator('#nt-h').count(), 0);
+    await notify(new URL(t.BASE).origin);
+    await page.locator('#nt-h').waitFor();
+    assert.equal(new URL(page.url()).origin, new URL(t.BASE).origin);
+  }},
   {name:'Linux desktop CSP has no Web Push channel',viewports:['desktop'],noWaitRows:true,fn:async t => {
     await t.page.addInitScript(() => { window.entropyDesktop = {desktop:true, platform:'linux'}; });
     await t.open({view:'settings'});

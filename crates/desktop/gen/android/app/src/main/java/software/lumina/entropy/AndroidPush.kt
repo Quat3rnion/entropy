@@ -90,6 +90,18 @@ internal class AndroidPush private constructor(private val app: Context) {
     if (!a.isDestroyed) Toast.makeText(a, text, Toast.LENGTH_LONG).show()
   }
   fun menu(a: MainActivity, base: String?) {
+    // 4.06: while the system blocks this app, nothing Entropy posts can show; say so and offer the settings screen.
+    val notifications = app.getSystemService(NotificationManager::class.java)
+    if (notifications != null && !notifications.areNotificationsEnabled()) {
+      val dialog = AlertDialog.Builder(a).setTitle(R.string.notify_title)
+        .setMessage(R.string.notify_blocked)
+        .setPositiveButton(R.string.notify_open_settings) { _, _ -> a.openNotificationSettings() }
+        .setNegativeButton(android.R.string.cancel, null)
+      // Blocking display in Android does not revoke the controller registration.
+      if (prefs.contains("base")) dialog.setNeutralButton("Disable") { _, _ -> disable() }
+      dialog.show()
+      return
+    }
     if (prefs.contains("base")) {
       AlertDialog.Builder(a).setTitle("Push notifications")
         .setMessage(if (prefs.getBoolean("active", false)) "Push is enabled." else "Registration is pending.")

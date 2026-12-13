@@ -74,6 +74,15 @@
     <string name="unencrypted_confirm">Connect anyway</string>
     <string name="unencrypted_cancel">Cancel</string>
 
+    <!-- Notification consent (4.06) -->
+    <string name="notify_title">Notifications</string>
+    <string name="notify_rationale">Entropy shows a notification when a card run finishes, blocks, fails or asks a question. Allow notifications to receive them.</string>
+    <string name="notify_allow">Allow</string>
+    <string name="notify_notnow">Not now</string>
+    <string name="notify_blocked">Notifications are blocked for Entropy in system settings, so Entropy cannot show them. Open system settings to allow notifications.</string>
+    <string name="notify_open_settings">Open settings</string>
+    <string name="notify_settings_failed">Cannot open system settings.</string>
+
     <!-- Local controller startup and panel load failures -->
     <string name="startup_starting">Starting the local controller…</string>
     <string name="startup_retry">Try again</string>
