@@ -382,6 +382,82 @@ fn retry_after_survives_restart_and_unknown_send_is_not_replayed() {
 }
 
 #[test]
+fn snapshot_separates_unknown_delivery_from_rejection_and_keeps_429_backoff() {
+    let mut f = GatewayFixture::new();
+    let p = Platform::Telegram;
+    f.connect(p);
+    let mut mock = Mock::default();
+    let id = f.pair(p, &mut mock, "1", Role::Operator);
+    f.permit(p, &id, Role::Operator, true);
+    mock.attempts.clear();
+    let counts = |f: &GatewayFixture| {
+        let row = f.api("GET", "/api/messaging", Value::Null, 200)["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["platform"] == p.key())
+            .unwrap()
+            .clone();
+        (
+            row["failed_deliveries"].as_i64().unwrap(),
+            row["unknown_deliveries"].as_i64().unwrap(),
+            row["retry_at"].clone(),
+        )
+    };
+    let enqueue = |f: &GatewayFixture| {
+        f.api(
+            "POST",
+            "/api/messaging/telegram/test",
+            json!({"user": id}),
+            200,
+        )
+    };
+    assert_eq!(counts(&f), (0, 0, Value::Null));
+    // A 503-like outcome is unknown, never a rejection, and is never resent.
+    enqueue(&f);
+    mock.failure = Some(Failure::Unknown);
+    let now = Utc::now();
+    assert_eq!(f.c.messaging_step(p, &mut mock, || now).unwrap(), 1);
+    assert_eq!(counts(&f), (0, 1, Value::Null));
+    f.c = Arc::new(Controller::open_fixture(&f.root, 2).unwrap());
+    assert_eq!(
+        f.c.messaging_step(p, &mut mock, || now + Elapsed::seconds(120))
+            .unwrap(),
+        0
+    );
+    assert_eq!(counts(&f), (0, 1, Value::Null));
+    assert_eq!(mock.attempts.len(), 1, "an unknown send was replayed");
+    // A rejection is counted as failed, separately from unknown.
+    enqueue(&f);
+    mock.failure = Some(Failure::Rejected);
+    let now2 = Utc::now();
+    assert_eq!(f.c.messaging_step(p, &mut mock, || now2).unwrap(), 1);
+    assert_eq!(counts(&f), (1, 1, Value::Null));
+    // A 429 keeps the connection backoff and counts as neither failed nor unknown.
+    enqueue(&f);
+    mock.failure = Some(Failure::Retry(Duration::from_secs(35)));
+    let now3 = Utc::now();
+    assert_eq!(f.c.messaging_step(p, &mut mock, || now3).unwrap(), 1);
+    let (failed, unknown, retry_at) = counts(&f);
+    assert_eq!((failed, unknown), (1, 1));
+    assert_eq!(retry_at.as_i64().unwrap(), now3.timestamp() + 35);
+    // The row returns only after the backoff passes, once, with the same key.
+    assert_eq!(
+        f.c.messaging_step(p, &mut mock, || now3 + Elapsed::seconds(34))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        f.c.messaging_step(p, &mut mock, || now3 + Elapsed::seconds(36))
+            .unwrap(),
+        1
+    );
+    assert_eq!(mock.attempts[2].key, mock.attempts[3].key);
+    let (failed, unknown, _) = counts(&f);
+    assert_eq!((failed, unknown), (1, 1));
+}
+
+#[test]
 fn management_requires_operator_and_never_accepts_platform_credentials() {
     let f = GatewayFixture::new();
     f.connect(Platform::Telegram);
@@ -852,6 +928,15 @@ fn message(route: &str) -> Delivery {
             text_input: false,
         }],
     }
+}
+
+#[test]
+fn telegram_503_is_unknown_even_if_the_body_claims_rejection() {
+    use harness::messaging::gateway::Telegram;
+    let (origin, wire) = fake_http(vec![(503, json!({"ok":false,"error_code":400}))]);
+    let mut telegram = Telegram::new(&origin, TOKEN, 0).unwrap();
+    assert_eq!(telegram.send(&message("77")), Err(Failure::Unknown));
+    assert!(wire.recv().unwrap().1.ends_with("/sendMessage"));
 }
 
 #[test]

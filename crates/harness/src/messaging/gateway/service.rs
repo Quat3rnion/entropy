@@ -19,6 +19,37 @@ use std::{
 const UNPAIRED: &str = "Pair this account in Control Center → Messaging.";
 const FORBIDDEN: &str = "This account cannot perform that action.";
 
+/// Reserves a peer for one chat turn. Dropping the guard releases the peer,
+/// so a worker that panics cannot leave the peer marked busy forever.
+struct ChatReservation {
+    running: Arc<Mutex<HashSet<String>>>,
+    peer: String,
+}
+
+impl ChatReservation {
+    const LIMIT: usize = 8;
+
+    fn acquire(running: &Arc<Mutex<HashSet<String>>>, peer: &str) -> Option<Self> {
+        let mut active = running.lock().unwrap_or_else(|e| e.into_inner());
+        if active.len() >= Self::LIMIT || !active.insert(peer.to_string()) {
+            return None;
+        }
+        Some(Self {
+            running: running.clone(),
+            peer: peer.to_string(),
+        })
+    }
+}
+
+impl Drop for ChatReservation {
+    fn drop(&mut self) {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.peer);
+    }
+}
+
 impl Controller {
     pub(crate) fn connect_messaging(
         &self,
@@ -174,8 +205,8 @@ impl Controller {
                         &conn,
                         adapter.as_mut(),
                         |peer, event, profile| {
-                            let mut active = running.lock().unwrap_or_else(|e| e.into_inner());
-                            if active.len() >= 8 || !active.insert(peer.id.clone()) {
+                            let Some(reservation) = ChatReservation::acquire(&running, &peer.id)
+                            else {
                                 let _ = c.message(
                                     &conn,
                                     Some(&peer),
@@ -186,15 +217,12 @@ impl Controller {
                                     Audience::Operator,
                                 );
                                 return;
-                            }
-                            let running = running.clone();
+                            };
                             let c = c.clone();
                             thread::spawn(move || {
+                                // The guard releases the peer even if the chat panics.
+                                let _reservation = reservation;
                                 let _ = c.messaging_chat(platform, peer.clone(), event, profile);
-                                running
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&peer.id);
                             });
                         },
                     ) {
@@ -784,4 +812,39 @@ fn question(item: &Interaction) -> (String, Vec<(String, Action)>) {
     choices.push(("Write answer".into(), Action::Reply(item.id.clone())));
     choices.push(("Decline".into(), Action::Decline(item.id.clone())));
     (prompt, choices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_chat_worker_releases_the_peer_reservation() {
+        let running = Arc::new(Mutex::new(HashSet::new()));
+        let worker = {
+            let reservation = ChatReservation::acquire(&running, "peer-1").expect("free peer");
+            thread::spawn(move || {
+                let _reservation = reservation;
+                panic!("chat worker crashed");
+            })
+        };
+        assert!(worker.join().is_err(), "the worker must panic");
+        assert!(
+            running.lock().unwrap().is_empty(),
+            "a panic left the peer reserved forever"
+        );
+    }
+
+    #[test]
+    fn a_reservation_admits_eight_peers_once_each() {
+        let running = Arc::new(Mutex::new(HashSet::new()));
+        let guards: Vec<_> = (0..8)
+            .map(|i| ChatReservation::acquire(&running, &format!("peer-{i}")))
+            .collect::<Option<_>>()
+            .expect("eight free peers");
+        assert!(ChatReservation::acquire(&running, "peer-8").is_none());
+        assert!(ChatReservation::acquire(&running, "peer-0").is_none());
+        drop(guards);
+        assert!(ChatReservation::acquire(&running, "peer-8").is_some());
+    }
 }

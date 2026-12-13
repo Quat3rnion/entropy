@@ -325,22 +325,35 @@ impl Gateway {
                 fields.push(json!({"name":field, "stored":value.is_some(), "value":value}));
             }
             let mut view = json!({"platform":p, "credentials":fields, "state":"disconnected",
-                "config":null, "paired_users":[], "failed_deliveries":0, "retry_at":null});
+                "config":null, "paired_users":[], "failed_deliveries":0, "unknown_deliveries":0,
+                "retry_at":null});
             if let Some((generation, state, config, retry_at)) = row {
                 view["state"] = json!(state);
                 view["config"] = json!({"project_id":config.project_id});
                 view["paired_users"] = json!(self.peers(p, &generation)?);
                 view["retry_at"] = json!((retry_at > Utc::now().timestamp()).then_some(retry_at));
-                let count: i64 = self
+                // Rejections are known: the platform refused the message. A row left in
+                // 'unknown' by a 5xx, or in 'sending' by a dead process, has an unknown
+                // outcome: the platform may have accepted it. The two must not merge.
+                let failed: i64 = self
                     .db()
                     .query_row(
-                        "SELECT count(*) FROM outbox WHERE generation=?1 AND
-                     (state IN ('unknown','failed') OR (state='sending' AND due < ?2))",
-                        params![generation, Utc::now().timestamp() - 90],
+                        "SELECT count(*) FROM outbox WHERE generation=?1 AND state='failed'",
+                        [generation.as_str()],
                         |r| r.get(0),
                     )
                     .map_err(sql)?;
-                view["failed_deliveries"] = json!(count);
+                let unknown: i64 = self
+                    .db()
+                    .query_row(
+                        "SELECT count(*) FROM outbox WHERE generation=?1 AND
+                     (state='unknown' OR (state='sending' AND due < ?2))",
+                        params![generation.as_str(), Utc::now().timestamp() - 90],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql)?;
+                view["failed_deliveries"] = json!(failed);
+                view["unknown_deliveries"] = json!(unknown);
             }
             platforms.push(view);
         }

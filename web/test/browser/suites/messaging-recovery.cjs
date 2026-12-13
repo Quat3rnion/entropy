@@ -9,8 +9,8 @@ const {json} = require('./_shared.cjs');
 const views = ['desktop', 'mobile'];
 const peer = {id: 'peer-1', platform: 'discord', user: 'Sample account', allowed: false, role: 'operator', preferences: {}};
 const rows = projectId => [
-  {platform: 'telegram', credentials: [{name: 'token', stored: false}], state: 'disconnected', paired_users: [], failed_deliveries: 0, retry_at: null, config: null},
-  {platform: 'discord', credentials: [{name: 'token', stored: true}], state: 'connected', paired_users: [peer], failed_deliveries: 0, retry_at: null, config: {project_id: projectId}},
+  {platform: 'telegram', credentials: [{name: 'token', stored: false}], state: 'disconnected', paired_users: [], failed_deliveries: 0, unknown_deliveries: 0, retry_at: null, config: null},
+  {platform: 'discord', credentials: [{name: 'token', stored: true}], state: 'connected', paired_users: [peer], failed_deliveries: 0, unknown_deliveries: 0, retry_at: null, config: {project_id: projectId}},
 ];
 const admin = {id: 'admin-1', name: 'admin', role: 'admin'};
 
@@ -139,5 +139,25 @@ module.exports = suite('messaging-recovery', [
       await t.page.locator('.fail-banner').getByRole('button', {name: 'Dismiss'}).click();
     }
     await t.shot(`knowledge-todo-refused-${t.vpName}.png`);
+  }},
+  {name: '6.16 messaging: unknown delivery is reported separately from rejection, with reconciliation guidance and no resend control', viewports: views, fn: async t => {
+    const state = {principal: admin};
+    await signedIn(t, state);
+    await fake(t.page).route(['GET /api/messaging'], r => json(r, {platforms: [
+      {platform: 'telegram', credentials: [{name: 'token', stored: false}], state: 'disconnected', paired_users: [], failed_deliveries: 0, unknown_deliveries: 0, retry_at: null, config: null},
+      {platform: 'discord', credentials: [{name: 'token', stored: true}], state: 'connected', paired_users: [], failed_deliveries: 1, unknown_deliveries: 2, retry_at: null, config: {project_id: t.data.projectId}},
+    ]}));
+    const panel = await open(t);
+    await panel.getByRole('tab', {name: 'Discord'}).click();
+    const unknown = panel.locator('[data-unknown-deliveries]');
+    await unknown.waitFor({timeout: 3000});
+    assert.match(await unknown.innerText(), /Delivery of 2 message\(s\) is unknown/);
+    assert.match(await unknown.innerText(), /Check the conversation on the platform/);
+    assert.match(await unknown.innerText(), /never resends them automatically/);
+    const failed = panel.locator('[data-failed-deliveries]');
+    assert.equal(await failed.count(), 1);
+    assert.match(await failed.innerText(), /Rejected deliveries: 1/);
+    assert.equal(await panel.getByRole('button', {name: /resend/i}).count(), 0, 'a resend control appeared for an unknown delivery');
+    await t.shot(`messaging-unknown-delivery-${t.vpName}.png`);
   }},
 ]);

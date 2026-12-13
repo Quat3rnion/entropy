@@ -201,7 +201,7 @@ module.exports = suite('provider-reads', [
   {name: 'Messaging pauses its poll while the tab is hidden and reads again when it is visible', viewports: ['desktop'], noWaitRows: true, fn: async t => {
     await t.ctx.addInitScript(VISIBILITY);
     const state = {reads: 0};
-    await fake(t.page).route(['GET /api/messaging'], r => { state.reads++; return json(r, {platforms: [{platform: 'telegram', credentials: [{name: 'token', stored: false}], state: 'disconnected', paired_users: [], failed_deliveries: 0, retry_at: null, config: null}]}); });
+    await fake(t.page).route(['GET /api/messaging'], r => { state.reads++; return json(r, {platforms: [{platform: 'telegram', credentials: [{name: 'token', stored: false}], state: 'disconnected', paired_users: [], failed_deliveries: 0, unknown_deliveries: 0, retry_at: null, config: null}]}); });
     await t.open({view: 'settings'});
     await section(t, 'Messaging');
     await t.page.locator('[data-messaging]').getByRole('tab', {name: 'Telegram'}).waitFor({timeout: 6000});

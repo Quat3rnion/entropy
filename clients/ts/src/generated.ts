@@ -25569,6 +25569,7 @@ export interface components {
                     /** @description For a nonsecret host setting: the current value, or null when it is not stored. */
                     value?: string | null;
                 }[];
+                /** @description Messages the platform rejected. They were not delivered. */
                 failed_deliveries: number;
                 paired_users: components["schemas"]["MessagingPeer"][];
                 /** @enum {unknown} */
@@ -25576,6 +25577,8 @@ export interface components {
                 retry_at: number | null;
                 /** @enum {unknown} */
                 state: "disconnected" | "connecting" | "connected" | "credentials_missing" | "reconnect_required" | "unavailable";
+                /** @description Messages whose delivery outcome is unknown: the platform may have accepted them. The controller never resends them automatically. */
+                unknown_deliveries: number;
             }[];
         };
         MessagingTest: {

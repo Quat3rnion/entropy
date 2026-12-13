@@ -2534,6 +2534,7 @@
                   "type": "array"
                 },
                 "failed_deliveries": {
+                  "description": "Messages the platform rejected. They were not delivered.",
                   "type": "integer"
                 },
                 "paired_users": {
@@ -2566,6 +2567,10 @@
                     "reconnect_required",
                     "unavailable"
                   ]
+                },
+                "unknown_deliveries": {
+                  "description": "Messages whose delivery outcome is unknown: the platform may have accepted them. The controller never resends them automatically.",
+                  "type": "integer"
                 }
               },
               "required": [
@@ -2575,6 +2580,7 @@
                 "config",
                 "paired_users",
                 "failed_deliveries",
+                "unknown_deliveries",
                 "retry_at"
               ],
               "type": "object"

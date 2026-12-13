@@ -6,7 +6,7 @@ const noOverflow = async t => assert((await t.page.evaluate(() => document.docum
 
 const views = ['desktop', 'mobile'];
 const platform = {platform: 'telegram', credentials: [{name: 'token', stored: true}],
-  state: 'disconnected', paired_users: [], failed_deliveries: 0, retry_at: null, config: null};
+  state: 'disconnected', paired_users: [], failed_deliveries: 0, unknown_deliveries: 0, retry_at: null, config: null};
 const credentialRoute = '/api/messaging/{platform}/credentials/{field}';
 const fields = {discord: ['token'], telegram: ['token'], matrix: ['token', 'homeserver'], slack: ['token', 'app_token'],
   email: ['imap_password', 'smtp_password', 'address', 'imap_host', 'smtp_host']};

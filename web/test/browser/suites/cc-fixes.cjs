@@ -137,7 +137,7 @@ module.exports = suite('cc-fixes', [
     await t.shot(`cc-env-form-${t.vpName}.png`); await noOverflow(t);
   }},
   {name: 'CC-16: Messaging Connect sits on the field baseline and says why it is disabled', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await fake(t.page).json('GET /api/messaging', {platforms: [{platform: 'discord', credentials: [{name: 'token', stored: false}], state: 'disconnected', paired_users: [], failed_deliveries: 0, retry_at: null, config: null}]});
+    await fake(t.page).json('GET /api/messaging', {platforms: [{platform: 'discord', credentials: [{name: 'token', stored: false}], state: 'disconnected', paired_users: [], failed_deliveries: 0, unknown_deliveries: 0, retry_at: null, config: null}]});
     await cc(t, 'Messaging');
     const why = t.page.locator('[data-connect-why]'); await why.waitFor();
     assert.match(await why.innerText(), /Not ready: Choose the messaging project\./);

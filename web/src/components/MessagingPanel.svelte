@@ -116,7 +116,10 @@
           <p class="note warn slim" role="status">The platform limited delivery. Queued messages will retry after {new Date(active.retry_at * 1000).toLocaleTimeString()}.</p>
         {/if}
         {#if active.failed_deliveries > 0}
-          <p class="note warn slim" role="status">Failed or unconfirmed deliveries: {active.failed_deliveries}. The controller does not retry an unconfirmed send.</p>
+          <p class="note bad slim" role="status" data-failed-deliveries>Rejected deliveries: {active.failed_deliveries}. The platform refused these messages.</p>
+        {/if}
+        {#if active.unknown_deliveries > 0}
+          <p class="note warn slim" role="status" data-unknown-deliveries>Delivery of {active.unknown_deliveries} message(s) is unknown. The platform may have accepted them. Check the conversation on the platform. The controller never resends them automatically.</p>
         {/if}
         {#key JSON.stringify([tab, ui.auth.principal?.id, ui.auth.principal?.role, ui.auth.required, active.config === null])}
           <MessagingCredentials platform={active} refresh={load} />
