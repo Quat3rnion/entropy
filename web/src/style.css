@@ -501,6 +501,8 @@ details.disclosure.flat > summary { padding-left: 14px; }
 /* Toast region (App.svelte): fixed over the bottom of the main column, clear of the footer and the drawer. It takes no layout space (AI-18). */
 .live.toast { position: fixed; z-index: var(--z-celebrate); left: calc(var(--rail-w) + var(--s-4)); bottom: calc(var(--foot-h) + var(--s-3)); width: max-content; max-width: min(560px, calc(100vw - var(--rail-w) - 2 * var(--s-4))); pointer-events: none; }
 .live.toast > .note { margin: 0; }
+.live.toast.in-flow { position: static; width: auto; max-width: none; pointer-events: auto; overflow-wrap: anywhere; }
+.live.toast.in-flow > .note { margin-bottom: var(--s-2); }
 /* The toast lets clicks through, except on its Dismiss button, and the page gets room at its end, so no control stays under it. */
 .live.toast button { pointer-events: auto; }
 :root:has(.live.toast > .note) .main { padding-bottom: calc(var(--s-4) + 72px); }

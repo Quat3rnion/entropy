@@ -137,6 +137,7 @@
 <div class="chrome" bind:this={chromeEl} inert={railSheet || cardSheet}>
   <Header />
   <JobStrip />
+  <Fireworks />
 </div>
 <WindowControls base />
 
@@ -145,6 +146,10 @@
   {#if ui.rail}<!-- svelte-ignore a11y_click_events_have_key_events -->
     <div class="scrim rail-scrim" role="presentation" onclick={() => (ui.rail = false)}></div>{/if}
   <main id="main" class="main" tabindex="-1" inert={railSheet || cardSheet}>
+    <div class="live toast" class:in-flow={ui.view === 'chat' || drawerOpen || !!ui.failure} aria-live="polite" role="status" onpointerenter={() => (hold = true)} onpointerleave={() => (hold = false)} onfocusin={() => (hold = true)} onfocusout={() => (hold = false)}>
+      {#if ui.busy}<p class="note info">Sending request...</p>
+      {:else if ui.notice}<p class="note ok"><b>Accepted.</b> {ui.notice} <button class="btn ghost small" onclick={() => (ui.notice = '')}>Dismiss</button></p>{/if}
+    </div>
     <div class="stack" id="view-panel">
       {#if ui.view !== 'settings'}<h1 class="sr" id="page-title">{viewName}{ui.project ? `: ${projectLabel(ui.project)}` : ''}</h1>{/if}
       {#if ui.failure}<div class="note bad fail-banner" role="alert"><p><b>Request failed.</b> {ui.failure}</p><span class="cluster"><ErrorDetails detail={errorDetail(ui.failure)} label="Request details" /><button class="btn ghost small" onclick={() => (ui.failure = '')}>Dismiss</button></span></div>{/if}
@@ -190,15 +195,9 @@
     </aside>
   {/if}
 </div>
-  <!-- AI-18: progress and success are a toast over the page, so they never move the controls. A failure stays in the flow, where it is read. -->
-  <div class="live toast" aria-live="polite" role="status" onpointerenter={() => (hold = true)} onpointerleave={() => (hold = false)} onfocusin={() => (hold = true)} onfocusout={() => (hold = false)}>
-    {#if ui.busy}<p class="note info">Sending request...</p>
-    {:else if ui.notice}<p class="note ok"><b>Accepted.</b> {ui.notice} <button class="btn ghost small" onclick={() => (ui.notice = '')}>Dismiss</button></p>{/if}
-  </div>
 <HealthFooter bind:el={footEl} />
 <Palette />
 {#if lightbox.open}<Lightbox />{/if}
 <FiremanEgg />
-<Fireworks />
 {/if}
 {#if desktop.titleBar}<ResizeBands />{/if}

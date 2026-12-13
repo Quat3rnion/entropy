@@ -42,6 +42,52 @@ const lit = t => canvas(t).evaluate(c => { const d = c.getContext('2d').getImage
 const PREFS = o => { try { const k = 'entropy.operator.v2'; const v = JSON.parse(localStorage.getItem(k) || '{}'); localStorage.setItem(k, JSON.stringify({...v, ...o})); } catch { /* ignore */ } };
 
 module.exports = suite('m738', [
+  {name: '2.15 completion notice does not cover chat controls', viewports: ['mobile','narrow','tablet'], needs: ['project','cards'], celebrate: true, reducedMotion: true, fn: async t => {
+    const b = await board(t);
+    await t.open({view: 'chat'});
+    await t.page.locator('.composer').first().waitFor();
+    await b.flip(); await b.served();
+    await toast(t).waitFor();
+    const overlaps = await toast(t).evaluate(el => {
+      const a = el.getBoundingClientRect();
+      return [...document.querySelectorAll('.composer, [data-jump-latest], .fail-banner')].some(control => {
+        const b = control.getBoundingClientRect();
+        return b.width && b.height && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      });
+    });
+    await t.shot(`completion-chat-${t.vpName}.png`);
+    assert.equal(overlaps, false);
+  }},
+  {name: '2.15 completion links open Overview and stay clear of the inspector', viewports: ['mobile','narrow','tablet'], needs: ['project','cards'], celebrate: true, reducedMotion: true, fn: async t => {
+    const b = await board(t);
+    await t.open();
+    await b.flip(); await b.served();
+    const link = toast(t).getByRole('link').first();
+    const href = new URL(await link.getAttribute('href'), t.page.url());
+    assert.equal(href.searchParams.get('card'), b.targets[0].id);
+    assert.equal(href.searchParams.get('project'), t.data.projectId);
+    assert.equal(href.searchParams.get('tab'), 'overview');
+    await link.focus();
+    // A browser can create a background tab without a popup opener. Verify
+    // the app leaves modified clicks alone, then load the copied address.
+    assert.equal(await link.evaluate(a => {
+      let handled;
+      window.addEventListener('click', event => { handled = event.defaultPrevented; event.preventDefault(); }, {once: true});
+      a.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, ctrlKey: true}));
+      return handled;
+    }), false);
+    const other = await t.ctx.newPage();
+    try {
+      await other.goto(href.href);
+      await other.locator('#insp-overview[aria-selected=true]').waitFor();
+      assert.equal(await other.locator('#insp-title').innerText(), b.targets[0].title);
+      assert.equal(new URL(other.url()).searchParams.get('card'), b.targets[0].id);
+    } finally { await other.close(); }
+    await t.page.bringToFront();
+    await link.click();
+    await t.page.locator('#insp-overview[aria-selected=true]').waitFor();
+    assert.equal(await toast(t).count(), 0);
+  }},
   {name: 'm738 a refresh that moves a card to done fires the canvas and the toast; clicks pass through; the canvas is removed', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], celebrate: true, fn: async t => {
     const b = await board(t);
     await t.open();

@@ -23,10 +23,11 @@ if (urlProject) initial.project = urlProject.trim();
 const urlView = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('view') : '';
 if (urlView && prefs.VIEWS.includes(urlView)) initial.view = urlView;
 const urlCard = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('card') : '';
+const overviewLink = urlCard && new URLSearchParams(location.search).get('tab') === 'overview';
 
 const systemQuery = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
 // Navigation is also bound directly by tabs, the palette and keyboard shortcuts.
-const navigation = $state({view: initial.view, tab: urlProject && urlCard ? 'publish' : 'overview', session: ''});
+const navigation = $state({view: initial.view, tab: urlProject && urlCard && !overviewLink ? 'publish' : 'overview', session: ''});
 export const ui = $state({
   ...initial,
   get view() { return navigation.view; },
@@ -295,6 +296,8 @@ export function selectCard(id, tab) {
   if (typeof location !== 'undefined' && new URL(location.href).searchParams.has('card')) {
     const url = new URL(location.href);
     if (id) url.searchParams.set('card', id); else url.searchParams.delete('card');
+    if (id && navigation.tab === 'overview') url.searchParams.set('tab', 'overview');
+    else url.searchParams.delete('tab');
     history.replaceState(null, '', url);
   }
   detailToken++;

@@ -12,7 +12,10 @@
 
   $effect(() => {
     const c = ui.celebration;
-    if (!c) return;
+    if (!c || c.project !== ui.project) {
+      toast = null; toastHold = false; clearTimeout(toastTimer);
+      return;
+    }
     untrack(() => celebrate(c));
   });
 
@@ -40,11 +43,15 @@
   function armToast() { clearTimeout(toastTimer); if (!toastHold) toastTimer = setTimeout(() => { toast = null; }, TOAST_MS); }
   function holdToast(on) { toastHold = on; if (on) clearTimeout(toastTimer); else armToast(); }
   function openCard(e, id) {
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
-    ui.view = 'board'; ui.rail = false; selectCard(id, 'overview');
+    if (toast?.project !== ui.project) return;
+    ui.view = 'board';
+    if (ui.view !== 'board' || selectCard(id, 'overview') === false) return;
+    ui.rail = false;
     toast = null; toastHold = false; clearTimeout(toastTimer);
   }
-  const cardHref = (project, id) => `?project=${encodeURIComponent(project)}&view=board#card-${encodeURIComponent(id)}`;
+  const cardHref = (project, id) => `?${new URLSearchParams({project, view: 'board', card: id, tab: 'overview'})}`;
 
   // ---------- show ----------
   let raf = 0, parts = [], queue = [], t0 = 0, last = 0, ctx = null, dpr = 1, palette = [], fire = false, siren = [];
@@ -179,12 +186,11 @@
 
 <style>
   .fireworks { position: fixed; inset: 0; width: 100vw; height: 100dvh; z-index: var(--z-celebrate); pointer-events: none; }
-  .cele-live { position: fixed; right: var(--s-3); bottom: calc(var(--foot-h) + var(--s-3)); z-index: var(--z-celebrate); width: min(22rem, calc(100vw - 2 * var(--s-3))); pointer-events: none; }
+  .cele-live { background: var(--bg); max-height: 22dvh; overflow: auto; }
   .cele-toast { pointer-events: auto; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--s-1) var(--s-2); border-left: 3px solid var(--ok); }
   .cele-toast p { margin: 0; overflow-wrap: anywhere; }
   .cele-list { grid-column: 1; margin: 0; display: grid; gap: 2px; font-size: var(--fs-sm); }
   .cele-toast > button { grid-column: 2; grid-row: 1; }
   .cele-link { color: var(--text); overflow-wrap: anywhere; text-decoration: underline; text-underline-offset: 2px; }
   .cele-link:hover { text-decoration-thickness: 2px; }
-  @media (max-width: 760px) { .cele-live { right: var(--s-2); width: calc(100vw - 2 * var(--s-2)); } }
 </style>
