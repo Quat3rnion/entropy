@@ -62,8 +62,22 @@ async function pickCombo(t, label, text) {
 /** Hold back the app bundle so the page shows only what theme-init.js painted; returns a release function. */
 async function holdBundle(t) {
   let release; const gate = new Promise(r => { release = r; });
+  // Exercise the gap between parsing #app and applying the render-blocking CSS.
+  await t.page.route(/\/assets\/[^/]+\.css$/, async r => {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await r.continue();
+  });
   await t.page.route(/\/(assets\/index-[^/]+\.js|src\/main\.js)(\?.*)?$/, async r => { await gate; await r.continue(); });
   return () => release();
+}
+
+async function beforeAppPaint(t) {
+  await t.page.reload({waitUntil: 'commit'});
+  // The parser can reach #app before the first possible styled frame. Wait
+  // for CSS, not the expected color. The app bundle is still blocked.
+  await t.page.waitForFunction(() => document.getElementById('app') &&
+    [...document.querySelectorAll('link[rel=stylesheet]')].every(link => link.sheet));
+  return rootState(t);
 }
 
 module.exports = suite('m735', [
@@ -100,8 +114,7 @@ module.exports = suite('m735', [
     // Reload while the system prefers dark: theme-init.js paints Dracula before the bundle runs.
     await t.page.emulateMedia({colorScheme: 'dark'});
     const release = await holdBundle(t);
-    await t.page.reload({waitUntil: 'commit'}); await t.page.waitForFunction(() => !!document.getElementById('app'));
-    const early = await rootState(t);
+    const early = await beforeAppPaint(t);
     assert.equal(early.id, 'dracula'); assert.equal(early.htmlBg, rgbOf(findTheme('dracula').tokens.bg), 'first paint is not the chosen theme');
     assert.equal(await t.page.locator('.topbar').count(), 0, 'the app ran before the check');
     release(); await t.page.locator('.topbar').waitFor();
@@ -117,8 +130,7 @@ module.exports = suite('m735', [
     await sw.getByRole('button', {name: 'Dark', exact: true}).focus(); await t.page.keyboard.press('Enter');
     assert.equal((await rootState(t)).id, 'gruvbox-dark'); assert.equal(await sw.getByRole('button', {name: 'Dark', exact: true}).getAttribute('aria-pressed'), 'true');
     const release = await holdBundle(t);
-    await t.page.reload({waitUntil: 'commit'}); await t.page.waitForFunction(() => !!document.getElementById('app'));
-    const early = await rootState(t);
+    const early = await beforeAppPaint(t);
     assert.equal(early.id, 'gruvbox-dark'); assert.equal(early.htmlBg, rgbOf(findTheme('gruvbox-dark').tokens.bg));
     assert.equal(await t.page.locator('.topbar').count(), 0);
     release(); await t.page.locator('.topbar').waitFor(); await t.page.waitForTimeout(200);
