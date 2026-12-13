@@ -71,6 +71,28 @@ enum Choice {
     Remote(Config),
 }
 
+/// What a close request does. Windows always provides a tray; only the
+/// local choice exits, because the bundled controller dies with the shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseMode {
+    HideToTray,
+    Quit,
+}
+
+fn close_mode(local: bool) -> CloseMode {
+    if local {
+        CloseMode::Quit
+    } else {
+        CloseMode::HideToTray
+    }
+}
+
+/// The note the hide-to-tray close shows once per run. The Linux shell
+/// carries the same text verbatim; `tests/desktop_chrome.rs` checks both
+/// copies. The local exit carries no note: it needs no tray explanation.
+const TRAY_CLOSE_NOTE: &str =
+    "Entropy keeps running in the tray. Open it from the tray icon, or choose Quit from its menu.";
+
 /// The choice the setup form saved before it closed.
 #[derive(Default)]
 struct Pending(Mutex<Option<Choice>>);
@@ -1254,6 +1276,8 @@ fn start_panel_window(
     {
         let (controller, app, local) = (SendController(controller.clone()), app.clone(), local);
         let sink = window.clone();
+        // The hide note fires once per run; the local exit carries none.
+        let explained = Arc::new(AtomicBool::new(false));
         window.on_window_event(move |event| match event {
             WindowEvent::Resized(_) => {
                 if let Ok(size) = sink.inner_size() {
@@ -1268,10 +1292,19 @@ fn start_panel_window(
             }
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                if local {
-                    app.exit(0);
-                } else {
-                    let _ = sink.hide();
+                match close_mode(local) {
+                    CloseMode::Quit => app.exit(0),
+                    CloseMode::HideToTray => {
+                        let _ = sink.hide();
+                        if !explained.swap(true, Ordering::Relaxed) {
+                            let _ = app
+                                .notification()
+                                .builder()
+                                .title("Entropy")
+                                .body(TRAY_CLOSE_NOTE)
+                                .show();
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1892,6 +1925,13 @@ fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows always has a tray: only the local choice exits.
+    #[test]
+    fn close_mode_exits_only_for_the_local_choice() {
+        assert_eq!(close_mode(true), CloseMode::Quit);
+        assert_eq!(close_mode(false), CloseMode::HideToTray);
+    }
 
     /// Existence is not identity: a submission bound to an older setup
     /// generation is rejected even while a newer form is open, so a late

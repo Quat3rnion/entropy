@@ -59,6 +59,7 @@ mod linux {
         window::WindowBuilder,
         Manager, WindowEvent,
     };
+    use tauri_plugin_notification::NotificationExt;
     use url::Url;
     use webkit2gtk::LoadEvent;
     use webkit2gtk::{
@@ -428,36 +429,51 @@ mod linux {
                 native_window.remove(&window.default_vbox()?);
                 let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 native_window.add(&content);
+                // The panel keeps the top of the window: when it draws its
+                // own title bar, that strip is the drag area. The native
+                // chrome packs at the bottom and never covers it.
+                content.pack_start(&view, true, true, 0);
                 if portals {
                     let change = gtk::Button::with_label("Change controller…");
                     let (handle, saved, address) = (app.handle().clone(), path.clone(), current.clone());
                     change.connect_clicked(move |_| change_controller(handle.clone(), saved.clone(), address.clone()));
                     change.set_halign(gtk::Align::End);
-                    content.pack_start(&change, false, false, 0);
+                    content.pack_end(&change, false, false, 0);
                     change.show();
                 }
                 if let Some(warning) = warning {
                     let banner = gtk::Label::new(Some(&warning));
                     banner.set_line_wrap(true);
-                    content.pack_start(&banner, false, false, 8);
+                    content.pack_end(&banner, false, false, 8);
                     banner.show();
                 }
                 if let Some(cookies) = context.cookie_manager() {
                     let controls = crate::foreground::controls(app.handle().clone(), config.clone(), cookies, local, portals);
-                    content.pack_start(&controls, false, false, 0);
+                    content.pack_end(&controls, false, false, 0);
                 }
-                content.pack_start(&view, true, true, 0);
                 content.show();
                 view.show();
                 view.load_uri(config.url().as_str());
                 let (hide, handle) = (window.clone(), app.handle().clone());
+                // The hide note fires once per run; the exit modes have no
+                // note, so a trayless install is never told about a tray.
+                let explained = Arc::new(AtomicBool::new(false));
                 window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        if local || portals {
-                            handle.exit(0);
-                        } else {
-                            let _ = hide.hide();
+                        match close_mode(local, portals) {
+                            CloseMode::Quit => handle.exit(0),
+                            CloseMode::HideToTray => {
+                                let _ = hide.hide();
+                                if !explained.swap(true, Ordering::Relaxed) {
+                                    let _ = handle
+                                        .notification()
+                                        .builder()
+                                        .title("Entropy")
+                                        .body(TRAY_CLOSE_NOTE)
+                                        .show();
+                                }
+                            }
                         }
                     }
                 });
@@ -507,6 +523,30 @@ mod linux {
         Local,
         Remote(Config),
     }
+
+    /// What a close request does. The shell keeps running only where a tray
+    /// can show it again: a local choice exits because the bundled
+    /// controller dies with it, and a trayless (portal) install exits
+    /// because no tray exists. Everything else hides into the tray.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CloseMode {
+        HideToTray,
+        Quit,
+    }
+
+    fn close_mode(local: bool, portals: bool) -> CloseMode {
+        if local || portals {
+            CloseMode::Quit
+        } else {
+            CloseMode::HideToTray
+        }
+    }
+
+    /// The note the hide-to-tray close shows once per run. The Windows
+    /// shell carries the same text verbatim; `tests/desktop_chrome.rs`
+    /// checks both copies. The exit modes carry no note: an exit needs no
+    /// tray explanation, and a trayless install never claims one.
+    const TRAY_CLOSE_NOTE: &str = "Entropy keeps running in the tray. Open it from the tray icon, or choose Quit from its menu.";
 
     #[derive(Clone, Copy)]
     struct Press {
@@ -906,6 +946,20 @@ mod linux {
         use super::*;
         use std::time::Duration;
         use tiny_http::{Header, Response, Server};
+
+        // The close matrix: only a remote mode with a tray hides into it.
+        // The local choice and the trayless (portal) install exit.
+        #[test]
+        fn close_mode_exits_without_a_tray_and_hides_only_with_one() {
+            assert_eq!(close_mode(false, false), CloseMode::HideToTray);
+            for (local, portals) in [(true, false), (false, true), (true, true)] {
+                assert_eq!(
+                    close_mode(local, portals),
+                    CloseMode::Quit,
+                    "local={local} portals={portals} must exit"
+                );
+            }
+        }
 
         // The page tries every way around the bridge: replacing it, posting
         // to the handler from the page and from a script-enabled subframe,
