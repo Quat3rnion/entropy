@@ -54,14 +54,48 @@ export function weekStart(now) {
 }
 export const costPath = (id, now, enc = encodeURIComponent) => `/stats?project=${enc(id)}&from=${weekStart(now)}`;
 
+// GET /api/stats answers totals.cost as an object (crates/harness/src/stats.rs Cost) whose `total` is null when nothing was priced.
+// Older controllers answered a number; both read the same. Any other shape is unknown, never 0.
+const totalCost = c => (isNum(c) ? c : c && typeof c === 'object' && isNum(c.total) ? c.total : null);
+
 /** Cost state from one stats answer: {state: 'ok'|'error'|'loading', cost, unpriced, requests, text}. */
 export function costOf(entry) {
   if (!entry) return {state: 'loading', cost: null, unpriced: null, requests: null, text: 'loading'};
   if (entry.error) return {state: 'error', cost: null, unpriced: null, requests: null, text: 'unavailable', error: entry.error};
   const t = entry.stats?.totals ?? {};
-  const cost = isNum(t.cost) ? t.cost : null, unpriced = count(t.unpriced_requests), requests = count(t.requests);
+  const cost = totalCost(t.cost), unpriced = count(t.unpriced_requests), requests = count(t.requests);
   if (requests === 0) return {state: 'ok', cost: 0, unpriced: 0, requests: 0, text: 'no requests'};
   return {state: 'ok', cost, unpriced, requests, text: costText(cost, unpriced ?? 0)};
+}
+
+/**
+ * Lazy 7-day cost reads. A row asks when it is on screen (show) and stops asking when it leaves (hide); `limit` reads run together and
+ * each row is read once. refresh() starts a new generation: every row still on screen is read again, an answer from before is dropped,
+ * and the last value stays shown until the new one arrives. A row that is off screen at Refresh is read when it comes back.
+ * fetch(id) returns a promise of the stats answer; set(id, {stats} | {error}) receives the result.
+ */
+export function costLoader({fetch, set, limit = 3}) {
+  const visible = new Set(), done = new Set(), running = new Map();
+  let queue = [], gen = 0;
+  const waiting = id => queue.includes(id) || running.get(id) === gen;
+  function pump() {
+    while (running.size < limit) {
+      const i = queue.findIndex(id => !running.has(id));
+      if (i < 0) return;
+      const [id] = queue.splice(i, 1), g = gen;
+      running.set(id, g);
+      Promise.resolve().then(() => fetch(id))
+        .then(stats => ({stats}), e => ({error: e?.message ?? String(e)}))
+        .then(v => { if (g === gen) { done.add(id); set(id, v); } })
+        .finally(() => { if (running.get(id) === g) running.delete(id); pump(); });
+    }
+  }
+  return {
+    show(id) { visible.add(id); if (!done.has(id) && !waiting(id)) { queue.push(id); pump(); } },
+    hide(id) { visible.delete(id); queue = queue.filter(x => x !== id); },
+    refresh() { gen++; done.clear(); queue = [...visible]; pump(); },
+    stop() { gen++; visible.clear(); queue = []; }
+  };
 }
 
 const textOf = r => `${r.name} ${r.id} ${r.directory ?? ''} ${r.gitUrl ?? ''} ${r.repo?.branch ?? ''}`.toLowerCase();

@@ -48,10 +48,14 @@ const json = (route, body, status = 200) => {
   return route.fulfill({status, contentType: 'application/json', body: JSON.stringify(body)});
 };
 
-// Keep the legacy scalar cost that the project chip expects. The typed
-// fields still follow the Stats contract, including both group arrays.
-const projectStats = ({cost = 0, requests = 0, unpriced_requests = 0} = {}) => ({
-  totals: {cost, requests, unpriced_requests, api_equivalent_cost: null},
+// The Stats answer the project chip reads. totals.cost is the controller's Cost object
+// (crates/harness/src/stats.rs); `total` is null when nothing was priced. `legacy: true`
+// sends the old scalar that older controllers answered. Both group arrays are present.
+const projectStats = ({cost = 0, requests = 0, unpriced_requests = 0, legacy = false} = {}) => ({
+  totals: {
+    cost: legacy ? cost : {input: null, output: null, cache_read: null, cache_write: null, reasoning: null, total: cost},
+    requests, unpriced_requests, priced_requests: requests - unpriced_requests, api_equivalent_cost: null
+  },
   by_model: [], by_provider: []
 });
 

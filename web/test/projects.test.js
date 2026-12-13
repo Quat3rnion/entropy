@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {summaryRow, summaryRows, viewRows, costOf, costPath, weekStart, sandboxText, sandboxPosture, SANDBOX_MODES, SANDBOX_NETWORKS, toggleArchived} from '../src/lib/projects.js';
+import {summaryRow, summaryRows, viewRows, costOf, costPath, weekStart, sandboxText, sandboxPosture, SANDBOX_MODES, SANDBOX_NETWORKS, toggleArchived, costLoader} from '../src/lib/projects.js';
 import {nestSessions, groupSessions, sessionCounts, projectFilterOptions} from '../src/lib/sessions.js';
 import {sanitize} from '../src/lib/prefs.js';
 
@@ -64,6 +64,65 @@ test('m736 7-day cost is honest: loading, error, no requests, unpriced and unkno
   const now = Date.parse('2026-12-02T12:00:00Z');
   assert.equal(weekStart(now), '2026-11-26');
   assert.equal(costPath('prj-a', now), '/stats?project=prj-a&from=2026-11-26');
+});
+
+// What GET /api/stats answers (crates/harness/src/stats.rs: totals.cost is a Cost object; total is null when nothing was priced).
+const nested = (total, requests, unpriced_requests) => ({stats: {totals: {requests, unpriced_requests, priced_requests: requests - unpriced_requests,
+  cost: {input: null, output: null, cache_read: null, cache_write: null, reasoning: null, total}, api_equivalent_cost: null}}});
+
+test('t_38e39d45 7-day cost reads the controller shape totals.cost.total', () => {
+  assert.deepEqual(costOf(nested(12.34, 7, 0)), {state: 'ok', cost: 12.34, unpriced: 0, requests: 7, text: '$12.34'});
+  assert.equal(costOf(nested(1.5, 10, 2)).text, '$1.50 + 2 unpriced', 'partial stays partial');
+  assert.equal(costOf(nested(null, 4, 4)).text, 'unknown (4 unpriced)', 'nothing priced stays unknown');
+  assert.equal(costOf(nested(0, 0, 0)).text, 'no requests');
+  assert.equal(costOf(nested(0, 3, 0)).text, '$0.00', 'a priced zero is a real zero');
+  assert.equal(costOf({stats: {totals: {requests: 2, unpriced_requests: 0, cost: {}}}}).cost, null, 'a cost object without total is unknown');
+  assert.equal(costOf({stats: {totals: {requests: 2, unpriced_requests: 0, cost: 'x'}}}).cost, null);
+  assert.equal(costOf({stats: {totals: {requests: 7, unpriced_requests: 0, cost: 12.34}}}).text, '$12.34', 'legacy scalar still reads');
+  assert.equal(costOf({error: 'x (503)'}).state, 'error');
+});
+
+test('t_38e39d45 cost sort uses the nested total; unknown and unavailable sort last', () => {
+  const rows = ['a', 'b', 'c', 'd'].map(id => summaryRow({...full, id, name: id.toUpperCase()}));
+  const costs = {a: nested(1.5, 10, 2), b: nested(12.34, 7, 0), c: nested(null, 3, 3), d: {error: 'boom'}};
+  assert.deepEqual(viewRows(rows, {sort: 'cost', costs}).map(r => r.id), ['b', 'a', 'c', 'd']);
+});
+
+const defer = () => { let res, rej; const p = new Promise((a, b) => { res = a; rej = b; }); return {p, res, rej}; };
+const tick = () => new Promise(r => setImmediate(r));
+function loaderHarness(limit) {
+  const calls = [], got = {};
+  const l = costLoader({fetch: id => { const d = defer(); calls.push({id, d}); return d.p; }, set: (id, v) => { got[id] = v; }, limit});
+  return {l, calls, got};
+}
+
+test('t_38e39d45 cost loader: on-screen rows load, at most `limit` at a time, once each', async () => {
+  const {l, calls, got} = loaderHarness(2);
+  l.show('a'); l.show('b'); l.show('c'); l.show('a'); await tick();
+  assert.deepEqual(calls.map(c => c.id), ['a', 'b']);
+  calls[0].d.res({totals: {}}); await tick();
+  assert.deepEqual(calls.map(c => c.id), ['a', 'b', 'c']);
+  assert.deepEqual(got.a, {stats: {totals: {}}});
+  calls[1].d.rej(new Error('stats (500)')); await tick();
+  assert.deepEqual(got.b, {error: 'stats (500)'});
+  l.hide('a'); l.show('a'); await tick();
+  assert.equal(calls.length, 3, 'a loaded row is not read again until Refresh');
+});
+
+test('t_38e39d45 cost loader: Refresh reloads every row still on screen, including one in flight', async () => {
+  const {l, calls, got} = loaderHarness(3);
+  l.show('a'); l.show('b'); l.show('off'); await tick();
+  calls[0].d.res({totals: {n: 1}}); calls[2].d.res({totals: {n: 1}}); await tick();
+  l.hide('off');
+  l.refresh(); await tick();
+  assert.deepEqual(calls.map(c => c.id), ['a', 'b', 'off', 'a'], 'visible a reloads; off-screen row waits; b is still in flight');
+  calls[1].d.res({totals: {old: true}}); await tick();
+  assert.equal(got.b, undefined, 'the answer from before Refresh is dropped');
+  assert.deepEqual(calls.map(c => c.id), ['a', 'b', 'off', 'a', 'b'], 'the in-flight visible row is read again');
+  calls[3].d.res({totals: {n: 2}}); calls[4].d.res({totals: {n: 2}}); await tick();
+  assert.deepEqual([got.a, got.b], [{stats: {totals: {n: 2}}}, {stats: {totals: {n: 2}}}]);
+  l.show('off'); await tick();
+  assert.equal(calls.at(-1).id, 'off', 'an off-screen row loads again when it scrolls back');
 });
 
 test('m736 sandbox words and archive toggle', () => {

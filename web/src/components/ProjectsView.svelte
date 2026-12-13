@@ -10,7 +10,7 @@
   import {ui, openProject, refreshProjects} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
   import {relTime, clock, shortId, shortPath, remoteLabel} from '../lib/format.js';
-  import {summaryRows, viewRows, costOf, costPath, sandboxText, toggleArchived, SORTS, SHOW} from '../lib/projects.js';
+  import {summaryRows, viewRows, costOf, costPath, costLoader, sandboxText, toggleArchived, SORTS, SHOW} from '../lib/projects.js';
 
   let summary = $state(null), sumErr = $state(''), sumAbsent = $state(false), q = $state(''), sort = $state('activity'), show = $state('active');
   let costs = $state({}), createOpen = $state(false), listEl = $state();
@@ -27,29 +27,21 @@
     catch (e) { if (t !== tok) return; if (/\(404\)/.test(e.message)) { sumAbsent = true; sumErr = ''; } else sumErr = e.message; }
   }
 
-  // Lazy cost reads: a row asks once when it scrolls into view; three requests at most run together.
-  const wanted = [], running = new Set();
-  let costTok = 0;
-  function want(id) { if (costs[id] || running.has(id) || wanted.includes(id)) return; wanted.push(id); pump(); }
-  function pump() {
-    while (running.size < 3 && wanted.length) {
-      const id = wanted.shift(), t = costTok; running.add(id);
-      api(costPath(id, Date.now(), enc)).then(s => { if (t === costTok) costs[id] = {stats: s}; }, e => { if (t === costTok) costs[id] = {error: e.message}; })
-        .finally(() => { running.delete(id); pump(); });
-    }
-  }
+  // Lazy cost reads: a row asks once while it is on screen; three requests at most run together. The observer stays connected, so
+  // Refresh reads every row still on screen again and keeps the last value until the new answer arrives.
+  const loader = costLoader({fetch: id => api(costPath(id, Date.now(), enc)), set: (id, v) => { costs[id] = v; }, limit: 3});
   function visible(node, id) {
-    if (typeof IntersectionObserver === 'undefined') { want(id); return {}; }
-    const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) { want(id); io.disconnect(); } });
+    if (typeof IntersectionObserver === 'undefined') { loader.show(id); return {destroy: () => loader.hide(id)}; }
+    const io = new IntersectionObserver(es => { const e = es.at(-1); if (e?.isIntersecting) loader.show(id); else if (e) loader.hide(id); });
     io.observe(node);
-    return {destroy: () => io.disconnect()};
+    return {destroy: () => { io.disconnect(); loader.hide(id); }};
   }
-  function refresh() { costTok++; costs = {}; wanted.length = 0; load(); refreshProjects(); }
+  function refresh() { loader.refresh(); load(); refreshProjects(); }
 
   onMount(() => {
     load();
     const t = setInterval(() => { if (!document.hidden) load(); }, 15000);
-    return () => clearInterval(t);
+    return () => { clearInterval(t); loader.stop(); };
   });
   // A project created or enrolled here (or elsewhere) changes the controller list: read the summary again.
   $effect(() => { ui.projects?.length; untrack(() => { if (summary !== null || sumErr) load(); }); });

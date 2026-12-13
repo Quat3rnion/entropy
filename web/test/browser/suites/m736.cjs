@@ -20,7 +20,8 @@ const SUMMARY = P => [
   ROW('prj-m736-c', 'Archive me', {repo: null, directory: '/srv/gone', errors: {repo: 'not a git repository', sessions: 'database is locked'}, cards: {by_status: null}, running: null,
     stalled: null, sessions_active: null, interactions_pending: null, last_activity_at: null, sandbox: null})
 ];
-const COST = {[0]: {cost: 1.5, requests: 10, unpriced_requests: 2}, [1]: {cost: 9.25, requests: 4, unpriced_requests: 0}};
+// Row 0 gets the controller's nested totals.cost.total; row 1 keeps the scalar of older controllers, so both shapes stay covered.
+const COST = {[0]: {cost: 1.5, requests: 10, unpriced_requests: 2}, [1]: {cost: 9.25, requests: 4, unpriced_requests: 0, legacy: true}};
 
 async function fakeProjects(t, {summary, stats, status = 200} = {}) {
   const P = t.data.projectId, st = {stats: [], summaryGets: 0};
@@ -197,6 +198,32 @@ module.exports = suite('m736', [
     await show.getByRole('button', {name: 'All'}).click(); assert.equal((await ids(t)).length, 3);
     await t.shot(`m736-sorted-${t.vpName}.png`);
   }},
+  {name: 't_38e39d45 Refresh reads the 7-day cost of every row on screen again and keeps the last value until it arrives', viewports: ['desktop'], needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
+    const P = t.data.projectId; let round = 0;
+    const beta = Promise.withResolvers();
+    const st = await fakeProjects(t, {stats: async (r, id, i) => {
+      if (i === 2) return json(r, {error: 'stats store unavailable'}, 500);
+      if (round && i === 1) await beta.promise;
+      return json(r, projectStats(round ? {cost: 12.34, requests: 7, unpriced_requests: 0} : COST[i]));
+    }});
+    await openView(t);
+    const settled = () => t.page.waitForFunction(() => [...document.querySelectorAll('[data-pj-cost]')].every(e => e.dataset.state !== 'loading'), null, {timeout: 8000});
+    await settled();
+    assert.match(await row(t, P).locator('[data-pj-cost]').innerText(), /^\$1\.50 \+ 2 unpriced/);
+    const before = st.stats.length; round = 1;
+    await t.page.locator('section[aria-labelledby="pj-h"]').getByRole('button', {name: 'Refresh', exact: true}).click();
+    const betaChip = row(t, 'prj-m736-b').locator('[data-pj-cost]');
+    try {
+      await row(t, P).locator('[data-pj-cost]').filter({hasText: '$12.34 · 7 requests'}).waitFor();
+      assert.match(await betaChip.innerText(), /^\$9\.25/, 'the last value stays until the new answer');
+    } finally { beta.resolve(); }
+    await betaChip.filter({hasText: '$12.34 · 7 requests'}).waitFor();
+    assert.equal(st.stats.length - before, 3, 'every row on screen is read again: ' + st.stats.slice(before).join(' '));
+    assert.match(await row(t, 'prj-m736-b').locator('[data-pj-cost]').innerText(), /^\$12\.34/);
+    assert.equal(await row(t, 'prj-m736-c').locator('[data-pj-cost]').innerText(), 'unavailable');
+    await t.page.locator('[data-pj-sort]').getByRole('button', {name: '7-day cost'}).click();
+    assert.deepEqual((await ids(t)).at(-1), 'prj-m736-c', 'unavailable sorts last after Refresh');
+  }},
   {name: 'm736 a row and a status chip open the project on the board; the chip filters by its status', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
     await fakeProjects(t); const P = t.data.projectId;
     await openView(t);
@@ -305,6 +332,14 @@ module.exports = suite('m736', [
     await t.page.locator('[data-pj-show]').getByRole('button', {name: 'All'}).click();
     assert.equal(await t.page.locator('[data-project-row]').count(), real.length);
     const one = real.find(p => p.id === t.data.projectId) ?? real[0];
+    if (process.env.ENTROPY_COST_FIXTURE === '1') {
+      const stats = await t.page.request.get(new URL(`api/stats?project=${encodeURIComponent(one.id)}`, t.BASE).href);
+      const {totals} = await stats.json();
+      assert.deepEqual([totals.requests, totals.unpriced_requests, totals.cost.total], [7, 0, 12.34]);
+      const chip = row(t, one.id).locator('[data-pj-cost]');
+      await chip.scrollIntoViewIfNeeded();
+      await chip.filter({hasText: '$12.34 · 7 requests'}).waitFor();
+    }
     const n = v => (v === null || v === undefined ? 'unknown' : String(v));
     assert.equal(await row(t, one.id).locator('[data-pj-running]').innerText(), n(one.running));
     assert.equal(await row(t, one.id).locator('[data-pj-sessions]').innerText(), n(one.sessions_active));
