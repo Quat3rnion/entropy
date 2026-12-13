@@ -139,6 +139,54 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            // Bounded project activity page (3.03): one cursor read replaces the
+            // per-card history fan-out. Viewer level, like the card event endpoint.
+            GetProjectsProjectEvents => {
+                let project_id = &parts[2];
+                if self.controller.board.project(project_id).is_err() {
+                    return not_found("project not found");
+                }
+                let cursor = |key: &str| -> Result<Option<i64>, String> {
+                    match query_param(path, key) {
+                        None => Ok(None),
+                        Some(raw) => match raw.parse::<i64>() {
+                            Ok(n) if n >= 0 => Ok(Some(n)),
+                            _ => Err(format!(
+                                "The {key} cursor must be a whole number of at least 0."
+                            )),
+                        },
+                    }
+                };
+                let after = match cursor("after") {
+                    Ok(v) => v,
+                    Err(e) => return bad(&e),
+                };
+                let before = match cursor("before") {
+                    Ok(v) => v,
+                    Err(e) => return bad(&e),
+                };
+                let limit = match query_param(path, "limit") {
+                    None => 100,
+                    Some(raw) => match raw.parse::<i64>() {
+                        Ok(n) if (1..=1000).contains(&n) => n,
+                        _ => return bad("The limit must be a whole number from 1 to 1000."),
+                    },
+                };
+                match self
+                    .controller
+                    .board
+                    .project_events(project_id, after, before, limit)
+                {
+                    Ok(page) => ok(json!({
+                        "events": page.events,
+                        "total": page.total,
+                        "has_older": page.has_older,
+                        "has_newer": page.has_newer,
+                    })),
+                    Err(crate::board::BoardError::NotFound(_)) => not_found("project not found"),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             GetProjectsProjectAgents => {
                 let project_id = &parts[2];
                 match self.controller.agents.list_for_project(project_id) {

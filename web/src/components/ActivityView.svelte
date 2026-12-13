@@ -11,35 +11,122 @@
   import {api, enc} from '../lib/api.js';
   import {filterCards, relTime, clock, feedRows, phaseOf, PHASE_LABEL, redactDeep} from '../lib/format.js';
   import {eventSummary} from '../lib/boardText.js';
-  let loaded = $state(null), errors = $state([]), phase = $state('all'), limit = $state(60), fresh = $state(new Set()), cap = 40;
-  let seen = null;
+  // 3.03: one bounded project event cursor replaces the per-card history fan-out.
+  // The first read takes the newest page; every later board tick polls only events
+  // newer than the highest seq already held; "Load older" walks back through history.
+  const PAGE = 100;
+  let errors = $state([]), phase = $state('all'), limit = $state(60), fresh = $state(new Set());
+  // eventsBySeq keeps every held event exactly once, keyed by its global seq. rev bumps
+  // on every merge so the reactive row grouping below recomputes without any reread.
+  let eventsBySeq = new Map(), seen = null, rev = $state(0);
+  let loadedFor = '', inFlight = false;
+  // before/after cursors are exclusive, like the server: before is the smallest held seq.
+  let afterCursor = 0, beforeCursor = null;
+  // Rendered coverage state. Cursors stay plain: only they never drive markup.
+  let initialized = $state(false), totalEvents = $state(0), hasOlder = $state(false);
   const target = $derived(filterCards((ui.board?.cards ?? []).filter(c => c.status !== 'draft'), ui.filters, ui.meta)
-    .sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, cap));
+    .sort((a, b) => b.created_at.localeCompare(a.created_at)));
+  // Rows regroup from the held events and the current filter on every change: filtering
+  // never rereads the controller, and an empty match is a view state, not a coverage claim.
+  const rows = $derived.by(() => {
+    void rev;
+    const cards = new Map((ui.board?.cards ?? []).map(c => [c.id, c]));
+    const allowed = new Set(target.map(c => c.id));
+    const out = [];
+    for (const id of allowed) {
+      const events = [...eventsBySeq.values()].filter(e => e.card_id === id).sort((a, b) => a.seq - b.seq);
+      if (events.length) out.push({card: cards.get(id), events});
+    }
+    return out;
+  });
+  const held = $derived.by(() => { void rev; return eventsBySeq.size; });
   let version = 0;
-  async function load() {
-    const token = ++version, list = target;
-    const errs = [];
-    const rows = await Promise.all(list.map(async c => {
-      try { return {card: c, events: await api(`/cards/${enc(c.id)}/events`)}; }
-      catch (e) { errs.push(`${c.title}: ${e.message}`); return {card: c, events: null}; }
-    }));
-    if (token !== version) return;
-    rows.sort((a, b) => lastAt(b).localeCompare(lastAt(a)));
-    // Rows that were not in the previous read get a short highlight. First read highlights nothing.
-    const keys = new Set(feedRows(rows).map(r => r.key));
-    fresh = seen ? new Set([...keys].filter(k => !seen.has(k))) : new Set();
-    seen = keys;
-    loaded = rows; errors = errs;
+  function merge(events) {
+    for (const e of events ?? []) if (!eventsBySeq.has(e.seq)) eventsBySeq.set(e.seq, e);
+    rev++;
   }
+  function maxSeq() { let m = 0; for (const s of eventsBySeq.keys()) if (s > m) m = s; return m; }
+  function minSeq() { let m = Infinity; for (const s of eventsBySeq.keys()) if (s < m) m = s; return m; }
+  // Rows that were not in the previous read get a short highlight. First read highlights nothing.
+  // Only a merge (rev) re-checks highlights; filter and phase changes never mark rows fresh.
+  let lastFreshRev = -1;
+  $effect(() => {
+    const r = rev;
+    if (r === lastFreshRev) return;
+    lastFreshRev = r;
+    const keys = new Set(feedRows(rows, phase).map(x => x.key));
+    if (seen !== null) fresh = new Set([...keys].filter(k => !seen.has(k)));
+    seen = keys;
+  });
   const lastAt = r => r.events?.length ? r.events[r.events.length - 1].at : r.card.created_at;
+  async function load() {
+    const project = ui.project;
+    if (!project || !ui.board) return;
+    // An idle poll never stacks on the same project. The check comes before the token
+    // bump: a skipped call must not retire the response of the request that is running.
+    if (project === loadedFor && inFlight) return;
+    const token = ++version;
+    if (project !== loadedFor) {
+      // A project switch clears the old rows at once, even while a request is held:
+      // the token check retires that response and the fresh load starts immediately.
+      loadedFor = project;
+      initialized = false; eventsBySeq = new Map(); seen = null;
+      afterCursor = 0; beforeCursor = null; totalEvents = 0; hasOlder = false;
+      errors = []; fresh = new Set(); rev++;
+    }
+    inFlight = true;
+    try {
+      if (!initialized) {
+        const page = await api(`/projects/${enc(project)}/events?limit=${PAGE}`);
+        if (token !== version || project !== ui.project) return;
+        merge(page.events);
+        afterCursor = maxSeq();
+        beforeCursor = eventsBySeq.size ? minSeq() : null;
+        totalEvents = page.total; hasOlder = page.has_older;
+        initialized = true; errors = [];
+      } else {
+        const page = await api(`/projects/${enc(project)}/events?after=${afterCursor}&limit=${PAGE}`);
+        if (token !== version || project !== ui.project) return;
+        // A forward page says nothing about the oldest held page: hasOlder stays as the
+        // backfill and initial reads stated it.
+        totalEvents = page.total;
+        if (page.events.length) { merge(page.events); afterCursor = Math.max(afterCursor, maxSeq()); }
+        errors = [];
+      }
+    } catch (e) {
+      if (token !== version || project !== ui.project) return;
+      // One summarized note per failed read, never a per-card pile-up.
+      errors = [e.message];
+    } finally {
+      if (token === version) inFlight = false;
+    }
+  }
+  async function loadOlder() {
+    if (beforeCursor === null || inFlight) return; // before the token bump, like load()
+    const project = loadedFor, token = ++version;
+    inFlight = true;
+    try {
+      const page = await api(`/projects/${enc(project)}/events?before=${beforeCursor}&limit=${PAGE}`);
+      if (token !== version || project !== ui.project) return;
+      merge(page.events);
+      beforeCursor = minSeq(); // exclusive cursor: the next page starts below the smallest held seq
+      hasOlder = page.has_older; errors = [];
+    } catch (e) {
+      if (token !== version || project !== ui.project) return;
+      errors = [e.message];
+    } finally {
+      if (token === version) inFlight = false;
+    }
+  }
   // The board poll replaces the card list every five seconds, which reruns this effect.
+  // An idle poll reads one empty forward page, never the histories of every card.
   $effect(() => { if (ui.board) load(); });
   onMount(() => () => { version++; });
 
-  const feed = $derived(feedRows(loaded, phase));
+  const feed = $derived(feedRows(rows, phase));
   const titles = $derived(new Map((ui.board?.cards ?? []).map(c => [c.id, c.title])));
   const titleOf = id => titles.get(id);
-  const phases = $derived(['all', ...new Set((loaded ?? []).flatMap(r => (r.events ?? []).map(e => phaseOf(e.kind))))]);
+  const phases = $derived(['all', ...new Set(rows.flatMap(r => (r.events ?? []).map(e => phaseOf(e.kind))))]);
 </script>
 
 {#if !ui.project}<NoProject text="Activity is read per project." />
@@ -47,57 +134,64 @@
   {#if errors.length}<p class="note bad" role="alert">{errors.join(' | ')}</p>{/if}
 
   <section class="panel" aria-labelledby="feed-h">
-    <header><span class="cluster"><h2 id="feed-h">Event feed {#if loaded}<span class="count">{feed.length}</span>{/if}</h2><InfoNote topic="the event feed" data-activity-note>The controller has no project-wide event feed and no push stream. This page polls the events of up to {cap} non-draft cards every 5 seconds and merges them here. New rows are highlighted briefly.</InfoNote></span>
+    <header><span class="cluster"><h2 id="feed-h">Event feed {#if initialized}<span class="count">{feed.length}</span>{/if}</h2><InfoNote topic="the event feed" data-activity-note>The controller serves one bounded project event page per refresh: the newest events first, then only events newer than the last page read. Coverage is stated, never guessed. New rows are highlighted briefly.</InfoNote></span>
       <div class="seg scroll" role="group" aria-label="Event phase">
         {#each phases as p (p)}<button aria-pressed={phase === p} onclick={() => { phase = p; limit = 60; }}>{p === 'all' ? 'All' : PHASE_LABEL[p] ?? p}</button>{/each}
       </div></header>
     <FilterBar shown={target.length} />
     <div class="body flush">
-      {#if !loaded}
-        {#if !ui.board && ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>
-        {:else}<PanelSkeleton label="Loading activity..." />{/if}
-      {:else if !feed.length}<div class="empty"><h2>No activity</h2><p>No event matches. Non-draft cards that match the filters have no {phase === 'all' ? '' : PHASE_LABEL[phase] ?? phase} events.</p></div>
+      {#if !initialized}
+        {#if !errors.length}
+          {#if !ui.board && ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>
+          {:else}<PanelSkeleton label="Loading activity..." />{/if}
+        {/if}
       {:else}
-        <ul class="feed" aria-label="Events, newest first">
-          {#each feed.slice(0, limit) as r (r.key)}
-            <li class:fresh={fresh.has(r.key)}>
-              <details>
-                <summary>
-                  <time class="faint num" datetime={r.e.at} title={clock(r.e.at)}>{relTime(r.e.at, ui.now)}</time>
-                  <code class="truncate" title={r.e.kind}>{r.e.kind}</code>
-                  <span class="truncate" title={r.card.title}>{r.card.title}</span>
-                  <span class="truncate muted" title={eventSummary(r.e, titleOf)}>{eventSummary(r.e, titleOf)}</span>
-                </summary>
-                <div class="fbody">
-                  <div class="cluster"><StatusMark status={r.card.status} /><button class="btn small" onclick={() => selectCard(r.card.id, 'activity')}>Open card</button><span class="faint xs">{clock(r.e.at)} | seq {r.e.seq}</span></div>
-                  {#if r.e.detail}<Markdown text={r.e.detail} label="{r.e.kind} detail" compact />{/if}
-                  <details class="raw"><summary class="faint xs">Raw event (redacted)</summary><pre>{JSON.stringify(redactDeep(r.e), null, 2)}</pre></details>
-                </div>
-              </details>
-            </li>
-          {/each}
-        </ul>
+        <p class="hint" data-activity-coverage>Coverage: {held} of {totalEvents} project events loaded{hasOlder ? '. Older events are available.' : '.'} The feed shows events of cards that match the filters.</p>
+        {#if !feed.length}
+          <div class="empty"><h2>No activity</h2><p>No event matches. Non-draft cards that match the filters have no {phase === 'all' ? '' : PHASE_LABEL[phase] ?? phase} events.</p></div>
+        {:else}
+          <ul class="feed" aria-label="Events, newest first">
+            {#each feed.slice(0, limit) as r (r.key)}
+              <li class:fresh={fresh.has(r.key)}>
+                <details>
+                  <summary>
+                    <time class="faint num" datetime={r.e.at} title={clock(r.e.at)}>{relTime(r.e.at, ui.now)}</time>
+                    <code class="truncate" title={r.e.kind}>{r.e.kind}</code>
+                    <span class="truncate" title={r.card.title}>{r.card.title}</span>
+                    <span class="truncate muted" title={eventSummary(r.e, titleOf)}>{eventSummary(r.e, titleOf)}</span>
+                  </summary>
+                  <div class="fbody">
+                    <div class="cluster"><StatusMark status={r.card.status} /><button class="btn small" onclick={() => selectCard(r.card.id, 'activity')}>Open card</button><span class="faint xs">{clock(r.e.at)} | seq {r.e.seq}</span></div>
+                    {#if r.e.detail}<Markdown text={r.e.detail} label="{r.e.kind} detail" compact />{/if}
+                    <details class="raw"><summary class="faint xs">Raw event (redacted)</summary><pre>{JSON.stringify(redactDeep(r.e), null, 2)}</pre></details>
+                  </div>
+                </details>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        {#if hasOlder}<div style="padding: var(--s-3) var(--s-4)"><button class="btn small" onclick={loadOlder}>Load older events</button></div>{/if}
         {#if feed.length > limit}<div style="padding: var(--s-3) var(--s-4)"><button class="btn small" onclick={() => (limit += 60)}>Show {Math.min(60, feed.length - limit)} more</button></div>{/if}
       {/if}
     </div>
   </section>
 
   <section class="panel" aria-labelledby="jobs-h">
-    <header><span class="cluster"><h2 id="jobs-h">Job cards {#if loaded}<span class="count">{loaded.length}</span>{/if}</h2><InfoNote topic="job cards">Newest card activity first. Expand a card for its events, grouped by phase.</InfoNote></span></header>
+    <header><span class="cluster"><h2 id="jobs-h">Job cards {#if initialized}<span class="count">{rows.length}</span>{/if}</h2><InfoNote topic="job cards">Newest card activity first, from the loaded event pages only. Expand a card for its loaded events, grouped by phase.</InfoNote></span></header>
     <div class="body">
-      {#if !loaded}<p class="hint">{!ui.board && ui.boardErrors.length ? 'Job cards unavailable.' : 'Loading...'}</p>
-      {:else if !loaded.length}<p class="hint">No non-draft cards match the filters.</p>
+      {#if !initialized}<p class="hint">{!ui.board && ui.boardErrors.length ? 'Job cards unavailable.' : 'Loading...'}</p>
+      {:else if !rows.length}<p class="hint">No cards have loaded events.</p>
       {:else}
         <div class="divided-list">
-          {#each loaded as r (r.card.id)}
+          {#each rows as r (r.card.id)}
             <details class="disclosure">
               <summary>
                 <StatusMark status={r.card.status} /><b class="wrap-any">{r.card.title}</b>
-                <span class="faint small">{r.events ? `${r.events.length} events` : 'events unavailable'} | {relTime(lastAt(r), ui.now)}</span>
+                <span class="faint small">{r.events.length} events loaded | {relTime(lastAt(r), ui.now)}</span>
               </summary>
               <div class="dbody">
                 <div><button class="btn small" onclick={() => selectCard(r.card.id, 'activity')}>Open card</button></div>
-                {#if r.events}<EventGroups events={r.events} />{:else}<p class="hint err">Events unavailable.</p>{/if}
+                <EventGroups events={r.events} />
               </div>
             </details>
           {/each}

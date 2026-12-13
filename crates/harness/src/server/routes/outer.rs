@@ -1211,6 +1211,9 @@ group! {
     GetProjectsProjectStalled {
         ("GET", "/api/projects/{project}/stalled", Viewer),
     }
+    GetProjectsProjectEvents {
+        ("GET", "/api/projects/{project}/events", Viewer, NoBody, "200", ""; query ["after", "before", "limit"]),
+    }
     GetProjectsProjectAgents {
         ("GET", "/api/projects/{project}/agents", Viewer),
     }

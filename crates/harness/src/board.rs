@@ -293,6 +293,17 @@ pub struct Event {
     pub detail: String,
 }
 
+/// One bounded page of a project's event log for the activity feed (3.03).
+/// `events` is always oldest first. `total` counts every event of the
+/// project. `has_older` and `has_newer` state honestly whether events
+/// exist outside the returned window; they never guess.
+pub struct ActivityPage {
+    pub events: Vec<Event>,
+    pub total: i64,
+    pub has_older: bool,
+    pub has_newer: bool,
+}
+
 // Repeating the same kind and reason this many times requires triage.
 const BLOCK_RECURRENCE_LIMIT: u32 = 2;
 
@@ -2103,6 +2114,86 @@ impl Board {
             .map_err(|e| BoardError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| BoardError::Io(e.to_string()))
+    }
+
+    /// A page of project events around a seq cursor. `after` returns events
+    /// with a higher seq (forward polling); `before` returns the highest-seq
+    /// events below the cursor (backfill); neither returns the newest page.
+    /// The window never spans cards of another project.
+    pub fn project_events(
+        &self,
+        project_id: &str,
+        after: Option<i64>,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<ActivityPage, BoardError> {
+        let conn = self.lock()?;
+        let scope = "FROM events e JOIN cards c ON c.id = e.card_id WHERE c.project_id = ?1";
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) {scope}"),
+                params![project_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        let (bound, desc) = match (after, before) {
+            (Some(cursor), _) => (format!(" AND e.seq > {cursor}"), false),
+            (None, Some(cursor)) => (format!(" AND e.seq < {cursor}"), true),
+            (None, None) => (String::new(), true),
+        };
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT e.seq, e.at, e.card_id, e.kind, e.detail {scope}{bound}
+                 ORDER BY e.seq {} LIMIT {limit}",
+                if desc { "DESC" } else { "ASC" }
+            ))
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![project_id], |row| {
+                let at: String = row.get(1)?;
+                Ok(Event {
+                    seq: row.get(0)?,
+                    at: at.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    card_id: row.get(2)?,
+                    kind: row.get(3)?,
+                    detail: row.get(4)?,
+                })
+            })
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        let mut events: Vec<Event> = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        if desc {
+            events.reverse();
+        }
+        // Window bounds: the returned events, or the cursor when the page is empty.
+        // Saturating keeps i64::MAX / 0 cursors from wrapping.
+        let lo = events
+            .first()
+            .map(|e| e.seq)
+            .or(after.map(|a| a.saturating_add(1)))
+            .unwrap_or(i64::MIN);
+        let hi = events
+            .last()
+            .map(|e| e.seq)
+            .or(before.map(|b| b.saturating_sub(1)))
+            .unwrap_or(i64::MAX);
+        let exists = |bound_sql: &str, edge: i64| -> Result<bool, BoardError> {
+            let found: bool = conn
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 {scope} AND {bound_sql})"),
+                    params![project_id, edge],
+                    |row| row.get(0),
+                )
+                .map_err(|e| BoardError::Io(e.to_string()))?;
+            Ok(found)
+        };
+        Ok(ActivityPage {
+            events,
+            total,
+            has_older: exists("e.seq < ?2", lo)?,
+            has_newer: exists("e.seq > ?2", hi)?,
+        })
     }
 
     /// All cards in a project, newest first.
