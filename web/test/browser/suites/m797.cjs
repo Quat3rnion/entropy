@@ -162,7 +162,8 @@ module.exports = suite('m797', [
       assert.equal(await panel.getByRole('combobox').count(), 0, 'No second setup step');
       await card.getByText('No default model').waitFor();
       await card.locator('[data-models-line] summary').click();
-      for (const model of ['example-small', 'example-large']) await card.getByText(model, {exact: true}).waitFor();
+      const discovered = card.getByRole('list', {name: 'Discovered models of OpenRouter', exact: true});
+      for (const model of ['example-small', 'example-large']) await discovered.getByText(model, {exact: true}).waitFor();
       if (source === 'models.dev') await card.getByText(/not verified for this account/i).waitFor();
       await result.scrollIntoViewIfNeeded();
       await t.shot(`m797-${source}-${t.vpName}.png`);

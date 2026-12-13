@@ -27,6 +27,9 @@ const ANT = {id: 'prv-ant-1', name: 'Claude', kind: 'hosted', model: 'claude', e
 // Behaves like f8c2861: GET lists only providers with a stored cap; PUT takes 0..10000 or null, answers 404 for an unknown provider and
 // returns {provider_id, max}; a null max removes the row. `gone` holds ids the controller no longer knows (deleted in another tab).
 function fakeGate(t, provs, {limits = [], gone = [], getStatus = 200} = {}) {
+  fake(t.page).route('GET /api/providers/{id}/secret', r => json(r, {
+    present: false, state: null, stale: false, identity: null, created_at: null, updated_at: null
+  }));
   const st = {rows: limits.map(r => ({in_flight: 0, waiting: 0, ...r})), calls: [], gets: 0, gone: new Set(gone), counters: {}};
   fake(t.page).route(['GET /api/providers', 'GET /api/providers/{id}/auth'], r => r.request().url().endsWith('/auth') ? json(r, {status: 'present'}) : json(r, provs), {url: /\/api\/providers(\/[^/]+\/auth)?$/});
   fake(t.page).route(['GET /api/concurrency', 'PUT /api/concurrency/{id}'], async r => {

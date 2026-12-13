@@ -20,6 +20,9 @@ const stamp = '2026-11-29T10:00:00Z';
 // ---- fake provider API ----
 function fakeProviders(t, seed, {authFor = {}, failAuth = false, status = 200} = {}) {
   const st = {list: seed.map(p => ({...p})), calls: []};
+  fake(t.page).route('GET /api/providers/{id}/secret', r => json(r, {
+    present: false, state: null, stale: false, identity: null, created_at: null, updated_at: null
+  }));
   fake(t.page).route(['GET /api/providers', 'POST /api/providers', 'DELETE /api/providers/{id}', 'PUT /api/providers/{id}', 'GET /api/providers/{id}/auth', 'POST /api/providers/{id}/test'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), parts = u.pathname.split('/').filter(Boolean).slice(2), id = parts[0], sub = parts[1];
     const body = req.postData() ? JSON.parse(req.postData()) : null; if (m !== 'GET') st.calls.push({m, path: u.pathname.replace('/api', ''), body});
