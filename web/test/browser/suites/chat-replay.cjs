@@ -485,5 +485,65 @@ module.exports = suite('chat-replay', [
     assert.match(await composer(t).inputValue(), /^look at this/);
     assert.equal(await t.page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('held bytes')), false);
     assert.deepEqual(st.calls, [], 'a held file sent a message');
+  }},
+  // t_1972ca29: a recorded turn whose stream breaks must not take the approval it missed with it: the transcript is
+  // read again so the pending approval stays actionable, the run guidance survives, the follow-up queues by injection
+  // and the next message continues the same session.
+  {...spec, name: 'Chat disconnected approval', viewports: ['mobile'], fn: async t => {
+    const id = 'ses-disc', at = '2026-12-01T10:00:00Z';
+    const session = H.SESS(id, 'Disconnected run', 'running');
+    const transcript = [{role: 'user', text: 'run the deploy', at}];
+    const st = H.fakeChat(t, {sessions: [session], transcript: {[id]: transcript}});
+    const injects = [];
+    await controller(t.page, 'chat-replay').route(['POST /api/sessions/{session}/inject'], r => {
+      const body = r.request().postDataJSON();
+      injects.push([r.params.session, body]);
+      return json(r, {id: 'inj-disc-' + injects.length, session_id: r.params.session, kind: body.kind, text: body.text, state: 'delivered', created_at: at}, 201);
+    });
+    await t.page.addInitScript(STREAM);
+    await chatOpen(t);
+    await ask(t, 'run the deploy');
+    await ev(t, 'session_started', {session_id: id});
+    await ev(t, 'delta', 'Checking the deployment.');
+    await t.page.locator('[data-session-label][data-bound]').waitFor({timeout: 8000});
+    // The controller recorded the approval before the stream broke; the page never saw the frame.
+    transcript.push({at, role: 'tool_approval', text: JSON.stringify({request_id: 'apr-disc', name: 'bash', arguments: {command: 'make deploy'}, resources: [{command: 'make deploy'}], state: 'pending'})});
+    await t.page.evaluate(() => window.__sse.ctl.error(new TypeError('Error in input stream')));
+    const card = conv(t).locator('[data-chat-approval=apr-disc]');
+    await card.waitFor({timeout: 8000});
+    assert.ok(await card.locator('[data-approve]').isVisible(), 'the missed approval is not actionable');
+    assert.ok(await card.locator('[data-deny]').isVisible(), 'the missed approval cannot be denied');
+    await conv(t).getByText('Checking the deployment.', {exact: true}).waitFor({timeout: 2000});
+    await t.page.waitForFunction(() => {
+      const list = document.querySelector('.chat'), button = list.querySelector('[data-approve]');
+      return button && button.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom;
+    }, null, {timeout: 2000});
+    await t.shot(`chat-disconnect-approval-${t.vpName}.png`);
+    // The run guidance survives the disconnect: Queue and Stop stay reachable, and the follow-up leaves once by injection.
+    const queue = t.page.locator('[data-queue]'), stop = t.page.locator('[data-stop]');
+    await queue.waitFor({timeout: 8000}); await stop.waitFor();
+    await composer(t).fill('check the logs after it finishes');
+    assert.ok(await queue.isEnabled(), 'Queue is disabled while the run is live');
+    assert.ok(await stop.isEnabled(), 'Stop is disabled while the run is live');
+    await queue.click();
+    await t.page.waitForFunction(() => document.querySelector('textarea[role=combobox]')?.value === '');
+    assert.deepEqual(injects, [[id, {kind: 'queue', text: 'check the logs after it finishes'}]], 'the follow-up was not queued exactly once');
+    assert.equal(await t.page.evaluate(() => window.__sse.calls.length), 1, 'the queue resent the chat');
+    assert.deepEqual(st.calls, [], 'the queue posted /api/chat');
+    // The run ends: the session is completed and its transcript resolved, and the next message still continues it.
+    session.status = 'completed';
+    transcript.find(e => e.role === 'tool_approval').text = JSON.stringify({request_id: 'apr-disc', name: 'bash', arguments: {command: 'make deploy'}, state: 'approved'});
+    transcript.push({at, role: 'assistant', text: 'Deploy finished.'});
+    await conv(t).getByText('Deploy finished.', {exact: true}).waitFor({timeout: 8000});
+    await H.send(t, 'Continue with the report');
+    await ev(t, 'done', DONE('Report ready.'));
+    await t.page.waitForFunction(() => !document.querySelector('[data-streaming]'), null, {timeout: 8000});
+    await conv(t).getByText('Report ready.').waitFor({timeout: 8000});
+    const calls = await t.page.evaluate(() => window.__sse.calls);
+    assert.equal(calls.length, 2, 'the follow-up forked a new chat turn');
+    assert.equal(calls[1].session_id, id, 'the next message forked a new session');
+    assert.equal(calls[1].record_session, undefined, 'the next message asked for a new recording');
+    assert.deepEqual(st.calls, [], 'the chat posted /api/chat');
+    await H.noOverflow(t);
   }}
 ]);

@@ -49,7 +49,7 @@
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
   import {chatSkillRecords, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
-  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText, streamOutcome} from '../lib/chatstream.js';
+  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, atBottom, approvalPath, recordingNote, controlText, streamOutcome, answerText} from '../lib/chatstream.js';
   import {liveStream, liveSid, trackStream, noteStreamSession, releaseStream} from '../lib/chatLive.js';
   import {deliveredRole} from '../lib/steering.js';
   import ApprovalChoices from './ApprovalChoices.svelte';
@@ -82,7 +82,10 @@
   let text = $state(''), composer = $state(), sending = $state(false), listEl = $state(), starting = $state(false);
   let listHeight = $state(0);
   // Streaming (M7.26): the turn being streamed, its AbortController, whether the list follows the stream, operator choices per thinking block and per approval.
-  let streaming = $state(false), follow = $state(true), thinkOpen = $state({}), decisions = $state({}), rev = $state(0);
+  let reading = $state(false), follow = $state(true), thinkOpen = $state({}), decisions = $state({}), rev = $state(0);
+  let recovering = $state(''), recoveryError = $state(''), partial = $state('');
+  const detached = $derived(!!recovering && recovering === eff && !reading);
+  const streaming = $derived(reading || detached);
   let approvalAuth;
   $effect(() => {
     const principal = ui.auth.principal;
@@ -98,7 +101,7 @@
   // events arrive. stopping is true from the request until the stream ends; stopErr keeps a refusal.
   let stopping = $state(false), stopErr = $state(''), stopTimer = 0, streamSid = $state(''), streamKey = $state('');
   let injectErr = $state(''), queueRevision = $state(0);
-  const guidanceSession = $derived(streamKey === key ? streamSid : '');
+  const guidanceSession = $derived(detached ? recovering : streamKey === key ? streamSid : '');
   let snapshots = $state([]), restore = $state(null), rewindNote = $state(''), rewindError = $state(''), checkpointError = $state('');
   const canRestore = $derived(!reviewerSession && !need('POST', '/checkpoints/id/restore'));
   const checkpoints = $derived(turnCheckpoints(snapshots));
@@ -199,10 +202,29 @@
       .catch(e => { if (current) registryError = e.message; });
     return () => { current = false; };
   });
+  // A dropped reader does not stop the controller. Follow the recorded run rather
+  // than starting another turn while it still holds the session lease.
+  $effect(() => {
+    const last = turns.at(-1);
+    if (!eff || streaming || sending || acp || parentOf || cardRun || reviewerSession) return;
+    if (last?.lostSession === eff) {
+      partial = answerText(last);
+      last.lostSession = '';
+      recovering = eff;
+    }
+    // A reload loses the reader too. An empty newly created session is also
+    // "running", but has no unanswered input and must still offer Send.
+    else if (!last && sel?.status === 'running' && unanswered(history)) recovering = eff;
+  });
+  function unanswered(entries) {
+    const last = entries?.findLast(e => !e.reverted && ['user', 'queued', 'steer', 'assistant', 'assistant_interrupted'].includes(e.role));
+    return last && ['user', 'queued', 'steer'].includes(last.role);
+  }
   // Only read the accepted session. A prompt is never retried, even if the first read fails.
   $effect(() => {
-    if (!sid || !acp || (sel && !liveSession(sel) && !sessErr && !histErr)) return;
-    const id = sid, project = ui.project;
+    const reconnect = detached;
+    if (!reconnect && (!sid || !acp || (sel && !liveSession(sel) && !sessErr && !histErr))) return;
+    const id = eff, project = ui.project, k = key;
     let current = true, timer;
     async function refresh() {
       if (document.hidden) { timer = setTimeout(refresh, 2000); return; }
@@ -211,16 +233,30 @@
         if (!current) return;
         const entries = await api(`/sessions/${enc(id)}/transcript`);
         if (!current) return;
-        sessions = rows.filter(s => s.project === project);
+        const list = rows.filter(s => s.project === project);
+        const session = list.find(s => s.id === id);
+        if (reconnect && !session) throw new Error('The recorded session is not in this project.');
+        sessions = list;
         histErr = sessErr = '';
+        if (reconnect) {
+          recoveryError = '';
+          if (entries.length && ui.chat[k]?.length) ui.chat[k] = [];
+          if (!liveSession(session)) {
+            recovering = ''; stopping = false;
+          }
+          if (!detached || !unanswered(entries)) partial = '';
+        }
         if (!sameEntries(history, entries)) {
           history = entries;
-          if (follow) await scroll();
+          rev++;
         }
-      } catch (e) { if (current) sessErr = e.message; }
+      } catch (e) {
+        if (current && reconnect) recoveryError = e.message;
+        else if (current) sessErr = e.message;
+      }
       if (current) timer = setTimeout(refresh, 2000);
     }
-    timer = setTimeout(refresh, 2000);
+    timer = setTimeout(refresh, reconnect ? 0 : 2000);
     return () => { current = false; clearTimeout(timer); };
   });
   async function sendAcp(input, att, cleanup) {
@@ -272,7 +308,9 @@
   const target = $derived(pickerTarget(modelSel, routes, providers, chatRoute, normalize(ctx)?.model ?? ''));
   const targetLabel = $derived(pickerText(target));
   const targetTitle = $derived(`${target.via === 'default' ? 'Auto: the controller picks the model.' + (target.model ? ` The latest measured request used ${target.model}.` : '') : `${target.via === 'chat-route' ? `Chat route ${target.route}` : target.via === 'route' ? `Route ${target.route}` : 'Direct provider'}: ${[target.provider, target.model].filter(Boolean).join(' / ')}.`} ${target.via === 'default' ? '' : windowText(target.window) + '.'}`.trim());
-  const waiting = $derived(turns.some(t => t.streaming && allParts(t.parts).some(p => p.kind === 'approval' && !p.orphan && !['approved', 'denied', 'expired'].includes(p.decision) && !['approved', 'denied'].includes(decisions[p.requestId]?.state))));
+  const awaitingDecision = p => p.kind === 'approval' && !p.orphan && !['approved', 'denied', 'expired'].includes(p.decision) && !['approved', 'denied'].includes(decisions[p.requestId]?.state);
+  const waiting = $derived(turns.some(t => t.streaming && allParts(t.parts).some(awaitingDecision)) ||
+    (detached && histRows.some(m => !m.reverted && m.tools?.some(awaitingDecision))));
   const runState = $derived(waiting ? {label: 'waiting for approval', tone: 'warn', k: 'waiting'} : stopping ? {label: 'stopping', tone: 'warn', k: 'stopping'} : streaming ? {label: 'running', tone: 'info', k: 'running'} : null);
   async function loadContext() {
     const path = chatContextPath(ui.project, sid), k = key; ctx = null; ctxErr = ''; if (!path) return;
@@ -281,6 +319,7 @@
   $effect(() => { key; untrack(loadContext); });
 
   function selectSession(id) {
+    if (detached) { recovering = ''; recoveryError = ''; partial = ''; stopping = false; }
     visit++;
     registration = modelId = acpError = '';
     acpOpen = blocked = false;
@@ -426,11 +465,11 @@
     const k = key, entry = liveStream(k);
     if (!entry || entry.owner === uid) return;
     adopted = entry;
-    streaming = true; abortCtl = entry.ctl; streamKey = k; stopErr = ''; injectErr = '';
+    reading = true; abortCtl = entry.ctl; streamKey = k; stopErr = ''; injectErr = '';
     entry.viewer = uid;
     return () => {
       if (entry.viewer === uid) entry.viewer = null;
-      adopted = null; streaming = false; abortCtl = null; streamSid = ''; streamKey = ''; clearTimeout(stopTimer); stopping = false;
+      adopted = null; reading = false; abortCtl = null; streamSid = ''; streamKey = ''; clearTimeout(stopTimer); stopping = false;
     };
   });
   $effect(() => {
@@ -440,9 +479,9 @@
     untrack(() => bindRecorded(k, made, entry.turn, ''));
   });
 
-  async function scroll() { await tick(); if (listEl) listEl.scrollTop = !sid && !turns.length ? 0 : listEl.scrollHeight; }
+  async function scroll() { await tick(); if (listEl) listEl.scrollTop = !eff && !turns.length ? 0 : listEl.scrollHeight; }
   function onListScroll() {
-    if (pendingRestore || restoring || (!sid && !turns.length)) return;
+    if (pendingRestore || restoring || (!eff && !turns.length)) return;
     follow = atBottom(listEl);
     if (eff && (history || recorded)) bookmark(scope, eff, follow ? null : listEl.scrollTop);
   }
@@ -544,7 +583,7 @@
       const detail = await res.json().catch(() => ({})); refusal(k, at, input, `/chat/stream: ${detail.error || res.statusText || 'request failed'} (${res.status})`, recs);
       sending = false; await scroll(); return false;
     }
-    store(k, turn); abortCtl = ctl; streaming = true; sending = false; streamSid = eff; streamKey = k; stopErr = ''; injectErr = '';
+    store(k, turn); abortCtl = ctl; reading = true; sending = false; streamSid = eff; streamKey = k; stopErr = ''; injectErr = '';
     streamTurnRef = turn; read(res, turn, k, ctl, entry, submitted, cleanup);
     return true;
   }
@@ -584,15 +623,22 @@
       for (;;) { const {value, done} = await reader.read(); if (done) break; parser.push(dec.decode(value, {stream: true})); if (!turn.streaming) { reader.cancel().catch(() => {}); break; } }
       if (turn.streaming) { parser.push(dec.decode()); parser.end(); }
       if (turn.streaming && turn.stopVia === 'controller') stopTurn(turn, now());
-      if (turn.streaming) applyEvent(turn, 'error', 'The stream ended before the controller sent the final answer. What arrived is kept.', now());
+      if (turn.streaming) {
+        turn.lostSession = entry.sid;
+        applyEvent(turn, 'error', 'The stream ended before the controller sent the final answer. What arrived is kept.', now());
+      }
     } catch (e) {
-      if (ctl.signal.aborted || turn.stopVia === 'controller') stopTurn(turn, now()); else applyEvent(turn, 'error', `The stream broke: ${e.message}. What arrived is kept.`, now());
+      if (ctl.signal.aborted || turn.stopVia === 'controller') stopTurn(turn, now());
+      else {
+        turn.lostSession = entry.sid;
+        applyEvent(turn, 'error', `The stream broke: ${e.message}. What arrived is kept.`, now());
+      }
     } finally {
       if (frame) cancelAnimationFrame(frame); flush(); releaseStream(k, entry);
       // The reader ended with this view gone. A recorded session's transcript lives on the controller: remember
       // it so reopening offers it, and drop the stale tab copy instead of keeping an unbound turn.
       if (!mounted && entry.sid) { if (ui.reopenChat) rememberChat(scope, entry.sid); if (!entry.viewer) delete ui.chat[k]; }
-      streaming = false; abortCtl = null; stopping = false; clearTimeout(stopTimer); streamTurnRef = null; loadUsage(); if (sid) loadSessions(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory();
+      reading = false; abortCtl = null; stopping = false; clearTimeout(stopTimer); streamTurnRef = null; loadUsage(); if (sid) loadSessions(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory();
       if (cleanup && turn.done) cleanup();
     }
   }
@@ -611,6 +657,18 @@
     return ok;
   }
   async function stop() {
+    if (detached) {
+      if (stopping) return;
+      const id = recovering;
+      stopping = true; stopErr = '';
+      try {
+        const receipt = await post(`/sessions/${enc(id)}/inject`, {kind: 'stop'});
+        if (id === recovering) stopErr = stopCleanupWarning(receipt);
+      } catch (e) {
+        if (id === recovering) { stopping = false; stopErr = `The controller did not stop the run: ${e.message}`; }
+      }
+      return;
+    }
     const s = streamSid, ctl = abortCtl;
     if (!s || !ctl) { ctl?.abort(); return; }
     if (stopping) return;
@@ -661,6 +719,8 @@
   // Persisted transcript entries (M7.28): tool rows recorded between a message and the answer sit inside the answer, as in the live stream; an
   // "echo" mark when the controller's answer repeats the message before it.
   const histRows = $derived(chatHistory(acp ? history?.filter(e => !['acp_starting', 'acp_session'].includes(e.role)) : history));
+  const partialAfter = $derived(detached && partial && !turns.length
+    ? histRows.findLastIndex(row => !row.reverted && ['user', 'queued', 'steer'].includes(row.role)) : -1);
   const restoreAt = $derived(restoreRows(histRows));
   // The operator message after each transcript row: a recorded openui-lang block that this message answered stays answered after a reload.
   const nextInput = $derived.by(() => { const out = []; let next = ''; for (let i = histRows.length - 1; i >= 0; i--) { out[i] = next; if (['user', 'steer', 'queued'].includes(histRows[i].role)) next = histRows[i].text; } return out; });
@@ -911,7 +971,7 @@
       {#if sid && history === null && !histErr}<li class="chat-note"><p class="hint">Loading the transcript...</p></li>{/if}
       {#if sid && history && !history.length && !turns.length}<li class="chat-note"><p class="hint">The transcript is empty.</p></li>{/if}
       {#if acp && !sid}<li class="chat-note"><p class="hint wrap-any">Send a prompt to {acpAgent} in the project sandbox. Chat will open the recorded session.</p></li>
-      {:else if !sid && !pendingRestore && !turns.length}<li class="chat-note chat-empty">
+      {:else if !eff && !pendingRestore && !turns.length}<li class="chat-note chat-empty">
         <div class="chat-welcome">
           <StateArt name="chat" />
           <div class="stack tight">
@@ -953,6 +1013,9 @@
               {#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} answered={nextInput[i]} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>{#if restoreAt.has(i)}{@render restoreButton(m.turn)}{/if}</div>{' '}
           {/if}
         </li>
+        {#if i === partialAfter}
+          <li class="chat-note"><p class="hint xs">Partial reply</p><p class="pre-wrap">{redactText(partial)}</p></li>
+        {/if}
       {/each}
       {#each turns as t, ti (t.id)}
         <li class="turn" id="turn-{uid}-{t.id}" tabindex="-1" aria-label="Turn {ti + 1}">
@@ -1106,11 +1169,12 @@
     {:else if modelErr}<p class="note bad slim c-model-err" role="alert" data-model-error>The model choices could not be fully loaded. {modelErr}</p>{/if}
     {#if parentOf}<div class="note info slim cluster c-child" role="status" data-child-session>Subagent session: read-only. Continue in the parent chat.
       <button type="button" class="btn small" data-open-parent onclick={() => selectSession(parentOf)}>Open the parent chat</button></div>{/if}
+    {#if detached}<p class="hint xs" role="status">{recoveryError ? `Could not refresh the run: ${recoveryError} Retrying…` : 'Following the recorded run. Enter queues a message.'}</p>{/if}
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
     {#if injectErr}<p class="note bad slim" role="alert" data-inject-error>{injectErr}</p>{/if}
     {#if mini && !reviewerSession}<MiniContext bind:this={miniContext} />{/if}
     {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
-    {:else}<ChatComposer bind:this={composer} draft={promptDraft} bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} jump={follow ? null : jump} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
+    {:else}<ChatComposer bind:this={composer} draft={promptDraft} bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (reading && streamKey !== key)} streaming={detached || (reading && streamKey === key)} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} jump={follow ? null : jump} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
       {acp} {mini} sendDisabled={checking || (acp && (blocked || acpUnavailable))} onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
     {/if}
     {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>
