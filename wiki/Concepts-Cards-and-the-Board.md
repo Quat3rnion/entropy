@@ -51,6 +51,10 @@ card or request publication, including auto-merge if the project permits it.
 When the reviewer requests changes, Entropy returns the card to **Ready**.
 The next worker brief includes the rationale and all findings. With automatic
 dispatch, the worker starts from the verified candidate when a slot is free.
+If rework fails with a transient block, correct the cause and select
+**Unblock**. When the card returns to **Ready**, automatic dispatch can start
+one new attempt from the same verified candidate with the original feedback.
+The failed-attempt limit still applies.
 Open review comments or the automatic rework limit can require an operator
 instead. Check
 **Adversarial review records** for the result before you take further action.

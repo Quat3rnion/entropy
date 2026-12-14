@@ -203,10 +203,17 @@ pub(super) fn current_attempt(db: &Connection, card: &str) -> Result<Option<Stri
 }
 
 fn current_snapshot(db: &Connection, card: &str) -> Result<Option<Snapshot>, BoardError> {
+    snapshot_for_attempt(db, current_attempt(db, card)?.as_deref())
+}
+
+fn snapshot_for_attempt(
+    db: &Connection,
+    attempt: Option<&str>,
+) -> Result<Option<Snapshot>, BoardError> {
     let row: Option<(String, String, String, String)> = db
         .query_row(
             "SELECT attempt_id, patch, revision, checks FROM review_candidates WHERE attempt_id = ?1",
-            [current_attempt(db, card)?],
+            [attempt],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()

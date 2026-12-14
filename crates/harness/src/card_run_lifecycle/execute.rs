@@ -1370,6 +1370,18 @@ impl crate::controller::Controller {
         let Some(snapshot) = self.board.preview_review_rework(admission).map_err(err)? else {
             return Ok(None);
         };
+        if snapshot.predecessor != admission.attempt_id {
+            let max = self
+                .overrides
+                .get(&admission.card_id)
+                .map_err(|e| e.to_string())?
+                .map(|row| row.auto_max_attempts)
+                .filter(|n| *n > 0)
+                .unwrap_or(3);
+            if consecutive_failures(&self.board, &admission.card_id)? >= max {
+                return Ok(None);
+            }
+        }
         if self
             .board
             .active_dispatch_slots(&admission.project_id)
@@ -2105,7 +2117,7 @@ fn run_card_inner(
                     "attempt-rework-{}",
                     crate::effect::effect_key(&[
                         "auto-review-rework-v1",
-                        &rework.admission.attempt_id,
+                        &rework.snapshot.predecessor,
                     ])
                 )
             },

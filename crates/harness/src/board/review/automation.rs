@@ -383,6 +383,22 @@ fn review_card(db: &Connection, admission: &Admission) -> Result<Card, BoardErro
     Ok(card)
 }
 
+fn review_snapshot(
+    db: &Connection,
+    card: &Card,
+    admission: &Admission,
+) -> Result<Snapshot, BoardError> {
+    if super::current_attempt(db, &card.id)?.as_deref() != Some(&admission.attempt_id)
+        && Board::card_in(db, &card.id)?.status == CardStatus::Ready
+        && super::rework::retry_in(db, &card.id)?.is_some_and(|r| r.source == admission.attempt_id)
+    {
+        super::require_not_pending(db, &card.id)?;
+        return super::snapshot_for_attempt(db, Some(&admission.attempt_id))?
+            .ok_or_else(|| BoardError::ReviewConflict("The rework candidate is missing.".into()));
+    }
+    require_review(db, card, Some(&admission.attempt_id))
+}
+
 fn sealed(db: &Connection, admission: &Admission) -> Result<Option<Sealed>, BoardError> {
     let card = review_card(db, admission)?;
     if card.status != CardStatus::Review
@@ -451,7 +467,7 @@ fn sealed(db: &Connection, admission: &Admission) -> Result<Option<Sealed>, Boar
     let finished_at = finished_at
         .parse()
         .map_err(|_| BoardError::Corrupt("The verified attempt has an invalid end time.".into()))?;
-    let snapshot = match require_review(db, &card, Some(&admission.attempt_id)) {
+    let snapshot = match review_snapshot(db, &card, admission) {
         Ok(snapshot) => snapshot,
         Err(BoardError::ReviewConflict(_)) => return Ok(None),
         Err(error) => return Err(error),
@@ -542,7 +558,7 @@ fn manual_sealed(db: &Connection, admission: &Admission) -> Result<Option<Sealed
     let finished_at = finished_at
         .parse()
         .map_err(|_| BoardError::Corrupt("The verified attempt has an invalid end time.".into()))?;
-    let snapshot = match require_review(db, &card, Some(&admission.attempt_id)) {
+    let snapshot = match review_snapshot(db, &card, admission) {
         Ok(snapshot) => snapshot,
         Err(BoardError::ReviewConflict(_)) => return Ok(None),
         Err(error) => return Err(error),
@@ -590,13 +606,16 @@ fn checked_evidence(
     sealed: Sealed,
     input: ReviewInput,
 ) -> Result<Option<Checked>, BoardError> {
+    let fence = super::rework::retry_in(db, &sealed.card.id)?
+        .filter(|r| r.source == sealed.snapshot.attempt)
+        .map(|r| r.first_dispatch);
     let event_seq: i64 = db
         .query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE card_id=?1 AND (
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE card_id=?1 AND (?2 IS NULL OR seq<?2) AND (
             (kind LIKE 'card.%' AND kind!='card.inspected') OR kind LIKE 'review.%'
             OR kind='completion.contract_set' OR kind='attempt.reserved'
          )",
-            [&sealed.card.id],
+            params![sealed.card.id, fence],
             |row| row.get(0),
         )
         .map_err(board_io)?;
@@ -1153,11 +1172,13 @@ impl Board {
         let Some(attempt) = super::current_attempt(&db, id)? else {
             return Ok(None);
         };
+        let source =
+            super::rework::retry_in(&db, id)?.map_or_else(|| attempt.clone(), |r| r.source);
         let saved: Option<(String, String)> = db
             .query_row(
                 "SELECT admission, evidence FROM auto_review_claims
              WHERE card_id=?1 AND attempt_id=?2 AND result='\"rework_pending\"'",
-                params![id, attempt],
+                params![id, source],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
@@ -1219,6 +1240,8 @@ pub(super) fn rework_snapshot_in(
         return Ok(None);
     };
     Ok(Some(super::rework::Snapshot {
+        predecessor: super::current_attempt(db, &expected.card_id)?
+            .ok_or_else(|| BoardError::ReviewConflict("No current attempt.".into()))?,
         base_revision: base.into(),
         candidate_revision: checked.sealed.snapshot.revision,
         reviewer_session,

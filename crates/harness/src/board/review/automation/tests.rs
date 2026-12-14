@@ -572,6 +572,63 @@ fn changes_return_to_ready_with_feedback_before_a_new_attempt() {
 }
 
 #[test]
+fn unblocked_rework_reuses_original_binding_but_not_changed_evidence() {
+    let f = Fixture::new();
+    let a = &f.admission;
+    let reviewer = f.session();
+    assert_eq!(
+        f.apply(f.claim(&reviewer), &reviewer, REWORK),
+        Projection::ReworkPending
+    );
+    let snapshot = f.board.preview_review_rework(a).unwrap().unwrap();
+    let completed = f.sessions.get(&reviewer.id).unwrap().unwrap();
+    {
+        let db = f.board.lock().unwrap();
+        assert!(
+            super::super::rework::consume_in(&db, a, &snapshot, &completed, "failed-worker")
+                .unwrap()
+        );
+    }
+    let lifecycle = crate::lifecycle::Lifecycle::open(&f.dir.join("retry.db")).unwrap();
+    Dispatcher::new(f.board.clone(), 1)
+        .claim(&a.project_id, &a.card_id, "failed-worker", &lifecycle)
+        .unwrap()
+        .unwrap();
+    f.board
+        .finish_card_run(
+            "failed-worker",
+            r#"{"attempt_id":"failed-worker","error":"verification failed"}"#,
+            Some("verification failed"),
+            None,
+        )
+        .unwrap();
+    assert!(f
+        .board
+        .pending_auto_review_rework(&a.card_id)
+        .unwrap()
+        .is_none());
+    f.board.unblock_card(&a.card_id).unwrap();
+    assert_eq!(
+        f.board
+            .pending_auto_review_rework(&a.card_id)
+            .unwrap()
+            .as_ref(),
+        Some(a)
+    );
+    assert_eq!(
+        f.board
+            .autonomous_review_admission(&a.card_id)
+            .unwrap()
+            .as_ref(),
+        Some(a)
+    );
+    f.board
+        .set_completion_contract(&a.card_id, &["additional-check"])
+        .unwrap();
+    assert!(f.board.preview_review_rework(a).unwrap().is_none());
+}
+
+#[test]
 fn a_verified_attempt_can_start_only_one_reviewer_even_after_reopen() {
     let fixture = Fixture::new();
     assert!(fixture

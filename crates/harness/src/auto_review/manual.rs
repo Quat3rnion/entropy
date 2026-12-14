@@ -653,6 +653,114 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(c.board.pending_auto_review_rework(&card).unwrap().is_none());
+        // The dispatched rework worker fails: close its attempt with realistic
+        // RunEvidence, which parks the card behind a transient block.
+        let evidence = json!({
+            "attempt_id": "attempt-next",
+            "instructions": ["Swap the operands in the addition helper."],
+            "error": "The worker stream broke before any edit.",
+            "files_changed": "",
+            "failed_checks": [["cargo test --locked --quiet", "exit status 101"]],
+        });
+        assert_eq!(
+            c.board
+                .finish_card_run(
+                    "attempt-next",
+                    &evidence.to_string(),
+                    Some("The worker stream broke before any edit."),
+                    None
+                )
+                .unwrap(),
+            crate::board::CardStatus::Blocked
+        );
+        let outcome = events(&c, &card)
+            .into_iter()
+            .rev()
+            .find(|e| e.kind == "attempt.run_outcome")
+            .unwrap();
+        let recorded: Value = serde_json::from_str(&outcome.detail).unwrap();
+        assert_eq!(recorded["attempt_id"], "attempt-next");
+        assert!(recorded["error"].is_string(), "{recorded}");
+        assert!(events(&c, &card)
+            .iter()
+            .any(|e| e.kind == "attempt.released" && e.detail == "attempt-next"));
+        // The failed attempt cannot be closed twice, and the block stops any
+        // rework reservation while it is active.
+        assert!(c
+            .board
+            .finish_card_run("attempt-next", &evidence.to_string(), Some("again"), None)
+            .is_err());
+        assert!(c
+            .dispatcher
+            .claim_review_rework(
+                "attempt-blocked",
+                &c.lifecycle,
+                &admission,
+                &snapshot,
+                &session,
+                &settings,
+                &binding
+            )
+            .unwrap()
+            .is_none());
+        // The operator unblock restores the original pending intent.
+        assert_eq!(
+            c.board.unblock_card(&card).unwrap().status,
+            crate::board::CardStatus::Ready
+        );
+        assert_eq!(
+            c.board.pending_auto_review_rework(&card).unwrap().unwrap(),
+            admission
+        );
+        // The fresh preview preserves the original review evidence.
+        let fresh = c.board.preview_review_rework(&admission).unwrap().unwrap();
+        assert_eq!(fresh.rationale, "Fix both operands.");
+        assert_eq!(fresh.findings, ["First operand.", "Second operand."]);
+        assert_eq!(fresh.candidate_revision, REVISION);
+        // The stale prior snapshot cannot reserve a new attempt.
+        assert!(c
+            .dispatcher
+            .claim_review_rework(
+                "attempt-stale",
+                &c.lifecycle,
+                &admission,
+                &snapshot,
+                &session,
+                &settings,
+                &binding
+            )
+            .unwrap()
+            .is_none());
+        // The fresh snapshot reserves exactly one replacement attempt.
+        let fresh_session = c.sessions.get(&fresh.reviewer_session).unwrap().unwrap();
+        assert!(c
+            .dispatcher
+            .claim_review_rework(
+                "attempt-fresh",
+                &c.lifecycle,
+                &admission,
+                &fresh,
+                &fresh_session,
+                &settings,
+                &binding
+            )
+            .unwrap()
+            .is_some());
+        assert!(c.board.pending_auto_review_rework(&card).unwrap().is_none());
+        // A duplicate dispatch from the same snapshot is refused.
+        assert!(c
+            .dispatcher
+            .claim_review_rework(
+                "attempt-dup",
+                &c.lifecycle,
+                &admission,
+                &fresh,
+                &fresh_session,
+                &settings,
+                &binding
+            )
+            .unwrap()
+            .is_none());
     }
 
     #[test]
