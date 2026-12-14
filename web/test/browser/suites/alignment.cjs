@@ -59,6 +59,18 @@ const layoutOk = async (t, where) => { const r = await t.page.evaluate(layoutAud
 const READY = {ready: false, steps: [{id: 'provider', title: 'Add a model provider', done: true, detail: 'x', view: 'settings:providers'}, {id: 'models', title: 'Discover models', done: false, detail: 'Run Test on a provider.', view: 'settings:providers'}, {id: 'agent', title: 'Choose the orchestrator model', done: false, detail: 'x', view: 'settings:agents'}, {id: 'project', title: 'Create a project', done: true, detail: 'x', view: 'projects'}, {id: 'skills', title: 'Add a skill (optional)', done: true, detail: 'x', view: 'skills'}]};
 
 module.exports = suite('alignment', [
+  {name: 'layout: session actions stay inside the panel when closed and when opened by keyboard', viewports: VP, needs: ['project', 'sessions'], noWaitRows: true, fn: async t => {
+    await t.open({view: 'sessions'});
+    const actions = t.page.locator('[data-session-row] details').first();
+    await actions.locator('summary').focus();
+    await t.shot(`session-closed-${t.vpName}.png`);
+    await layoutOk(t, 'closed session actions');
+    await t.page.keyboard.press('Enter');
+    await actions.getByRole('button', {name: /^(Archive|Restore) session/}).waitFor();
+    await t.shot(`session-open-${t.vpName}.png`);
+    await layoutOk(t, 'open session actions');
+    await noOverflow(t);
+  }},
   // ================= rail navigation (M7.18) =================
   {name: 'navigation: the header has no view tabs and never scrolls sideways at 360, 600, 768, 1024 and 1440; the rail holds every view in its groups with one current view', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.open({view: 'git'}); const { NAV_GROUPS } = await import('../../../src/lib/nav.js');

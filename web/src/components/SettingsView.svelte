@@ -71,7 +71,7 @@
     const request = ui.ccFocus;
     if (!request) return;
     ui.ccFocus = null;
-    if (request.section === ui.cc && document.activeElement === document.body) {
+    if (request.section === ui.cc && (document.activeElement === document.body || document.activeElement === request.opener)) {
       focusSection(request.section, request.heading);
     }
   });

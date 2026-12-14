@@ -1,10 +1,11 @@
-# Install Entropy v0.4.1
+# Install Entropy v0.4.2
 
 Use Linux x86-64 for the container, AppImage, Flatpak, or tarball. The
-GitHub tarball and the v0.4.1 AppImage require glibc 2.39 or later. Use Android
-7.0 or later on ARM64 or x86-64 for the APK. Use Windows x86-64 for the
-desktop installer. It needs the Microsoft Edge WebView2 Evergreen runtime.
-Use GitHub CLI (`gh`) to get
+GitHub tarball requires glibc 2.39 or later. The v0.4.2 AppImage includes
+its own Linux loader and glibc; the v0.4.1 AppImage requires glibc 2.39.
+Use Android 7.0 or later on ARM64 or x86-64 for the APK. Use Windows
+x86-64 for the desktop installer. It needs the Microsoft Edge WebView2
+Evergreen runtime. Use GitHub CLI (`gh`) to get
 release files. If the repository is private, the operator must give you
 access and you must sign in with `gh auth login`.
 
@@ -36,7 +37,7 @@ Compare the key line in `entropy-tag-check/.github/allowed_signers` with
 [the SSH signing key](SECURITY.md#ssh-tag-key). Stop if they do not match.
 
 ```sh
-export TAG=v0.4.1
+export TAG=v0.4.2
 git -C entropy-tag-check -c gpg.ssh.allowedSignersFile=.github/allowed_signers \
   verify-tag "refs/tags/$TAG"
 ```
@@ -63,7 +64,7 @@ installer. For the container, use the separate Cosign steps. Check the tag first
    release. Set `ASSET` to the exact name from the procedure you select.
 
    ```sh
-   export TAG=v0.4.1
+   export TAG=v0.4.2
    export REPO=Quat3rnion/entropy
    mkdir -p "$HOME/entropy-downloads/$TAG"
    cd "$HOME/entropy-downloads/$TAG"
@@ -118,7 +119,7 @@ installer. For the container, use the separate Cosign steps. Check the tag first
    the exact digest from the notes and record that it was not signed:
 
    ```sh
-   export TAG=v0.4.1
+   export TAG=v0.4.2
    notes="$(gh release view "$TAG" --repo Quat3rnion/entropy --json body --jq .body)" &&
      grep -Fxq 'Container image signature: unsigned (private rehearsal).' <<< "$notes" &&
      ref="$(sed -n 's/^Container image digest: \([^ ]*\)[.]$/\1/p' <<< "$notes")" &&
@@ -133,7 +134,7 @@ installer. For the container, use the separate Cosign steps. Check the tag first
    controller.
 
    ```sh
-   export TAG=v0.4.1
+   export TAG=v0.4.2
    image=ghcr.io/quat3rnion/entropy
    cosign verify \
      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -214,10 +215,10 @@ installer. For the container, use the separate Cosign steps. Check the tag first
 
 ## 2. AppImage
 
-New builds include the Linux loader and glibc for the desktop, the
-controller and the WebKit processes. Update the AppImage to get security
-fixes for these libraries. The application still uses the host kernel,
-graphical session and system services. The v0.4.1 file has not changed.
+The v0.4.2 build is the first build that includes the Linux loader and
+glibc for the desktop, the controller and the WebKit processes. The
+application still uses the host kernel, graphical session and system
+services.
 
 1. Install Git and Bubblewrap if you need local agent runs. In a graphical
    Linux session, verify the asset. For v0.4.1 and earlier, use
@@ -341,7 +342,7 @@ graphical session and system services. The v0.4.1 file has not changed.
    ```
 
    Expected: the installer says `install complete` and the CLI prints
-   `entropy 0.4.1`. Keep the extracted directory for the backup scripts.
+   `entropy 0.4.2`. Keep the extracted directory for the backup scripts.
 
 3. Start the service in the foreground. Use a different free loopback port
    in `ENTROPY_LISTEN` if `8080` is in use.
@@ -415,7 +416,7 @@ graphical session and system services. The v0.4.1 file has not changed.
    ```
 
    Expected: the verifier prints the signing certificate. Compare its
-   SHA-256 digest with the fingerprint in the [GitHub release notes](https://github.com/Quat3rnion/entropy/releases/tag/v0.4.1).
+   SHA-256 digest with the fingerprint in the [GitHub release notes](https://github.com/Quat3rnion/entropy/releases/tag/v0.4.2).
    Stop if the signature is not valid or the fingerprints do not agree.
    Then install the app on the one connected device.
 

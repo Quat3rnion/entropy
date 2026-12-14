@@ -10,7 +10,7 @@ const path = require('node:path');
 const cc = async (t, name) => { await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name, exact: true}).click(); await t.page.waitForTimeout(250); };
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };
 
-// The panel is served from the page origin (the build has base path '/'), so the address is the origin itself.
+// BASE includes the hosting prefix, if any.
 const ORIGIN = BASE.replace(/\/+$/, '');
 const HOST = new URL(ORIGIN).hostname;
 const PAYLOAD = `entropy-controller:${ORIGIN}`;
@@ -18,6 +18,16 @@ const LOOPBACK = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(HOST);
 const INSECURE = ORIGIN.startsWith('http:');
 
 module.exports = suite('pairing', [
+  {name: 'pairing: a nested mount keeps its prefix but not the page query or fragment', noWaitRows: true, fn: async t => {
+    const mount = new URL('nested/panel/', BASE);
+    // Emulate a proxy stripping the mount before forwarding to the same server.
+    await t.page.route(`${mount.href}**`, route => route.fallback({
+      url: BASE + route.request().url().slice(mount.href.length)
+    }));
+    await t.page.goto(`${mount.href}?view=settings#not-an-address`);
+    await t.page.locator('.cc-nav').getByRole('button', {name: 'Connect a phone', exact: true}).click();
+    assert.equal(await t.page.locator('[data-pairing-url]').innerText(), `${ORIGIN}/nested/panel`);
+  }},
   {name: 'pairing: the section shows the scan code, the address text and the Copy button, and the notes match the origin the browser uses', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await cc(t, 'Connect a phone');
     const s = t.page.locator('section[data-pairing]');
@@ -30,6 +40,7 @@ module.exports = suite('pairing', [
     // The address is shown as text and it is the origin: nothing else can ride along (no token, no cookie).
     const url = s.locator('[data-pairing-url]');
     await url.waitFor();
+    await t.shot(`pairing-${t.vpName}.png`);
     assert.equal((await url.innerText()).trim(), ORIGIN);
     await s.getByRole('button', {name: 'Copy address'}).waitFor();
     const loopback = s.locator('[data-pairing-loopback]');

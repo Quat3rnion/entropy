@@ -251,6 +251,8 @@ module.exports = suite('workflow', [
     const ct = section(t, 'Contract editor'); await ct.getByRole('textbox', {name: 'New check name'}).fill('unit-tests'); await ct.getByRole('button', {name: 'Add check'}).click(); await ct.getByRole('button', {name: 'Save contract'}).click();
     await accepted(t).filter({hasText: 'Completion contract set: 1 required check.'}).waitFor(); await ct.locator('ul[aria-label="Required checks"] code.state.not_run').waitFor();
     const f = section(t, 'Complete'); await f.getByRole('textbox', {name: /Summary/}).fill('Done with tests'); assert.match(await f.innerText(), /Contract requires 1 more: unit-tests/);
+    // Keyed card requests can overlap. Clear the contract receipt so any success below is for Complete.
+    await accepted(t).filter({hasText: 'Completion contract set: 1 required check.'}).getByRole('button', {name: 'Dismiss'}).click();
     await f.getByRole('button', {name: 'Complete card'}).click(); await refused(t).waitFor();
     assert.match(await refused(t).innerText(), /missing required completion checks: unit-tests/);
     await refused(t).locator('summary', {hasText: 'Request details'}).click();

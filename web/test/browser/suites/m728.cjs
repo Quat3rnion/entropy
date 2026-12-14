@@ -47,6 +47,7 @@ module.exports = suite('m728', [
     await t.ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
     await open(t, {sessions: [H.SESS('ses-preview', 'Unicode preview')], transcript: {'ses-preview': entries}});
     await H.pick(t, 'Record in session', /Unicode preview/);
+    await conv(t).getByRole('button', {name: '2 tool calls completed'}).press('Enter');
     const row = conv(t).locator('[data-tool-call=read]');
     await row.locator('summary').press('Enter');
     await row.locator('[data-raw-toggle]').press('Enter');
@@ -78,6 +79,7 @@ module.exports = suite('m728', [
       await ev(t, 'tool_result', {id, name, output, truncated: id === 'b'});
     }
     await ev(t, 'done', DONE('Finished.'));
+    await asst(t).getByRole('button', {name: '3 tool calls completed'}).press('Enter');
     const mcp = asst(t).locator('[data-tool-call=mcp]');
     await mcp.locator('summary').press('Enter');
     const link = mcp.locator('.md a');
@@ -115,6 +117,7 @@ module.exports = suite('m728', [
     await ev(t, 'tool_call', {id: 'g', name: 'grep', arguments: {pattern: 'fn main', glob: '*.rs'}}); await ev(t, 'tool_call', {id: 'w', name: 'web_search', arguments: {query: 'svelte runes'}});
     await ev(t, 'tool_result', {id: 'g', name: 'grep', output: 'src/lib.rs:2:fn main() {', truncated: false}); await ev(t, 'tool_result', {id: 'w', name: 'web_search', output: 'error: the web-search plugin is not enabled', truncated: false});
     await ev(t, 'done', DONE('Done.')); await t.page.waitForFunction(() => !document.querySelector('[data-streaming]'));
+    await a.getByRole('button', {name: '3 tool calls completed'}).press('Enter');
     const row = n => a.locator(`[data-tool-call=${n}]`);
     assert.equal(await summary(row('read')), 'Read src/lib.rs lines 1\u20133'); assert.equal(await summary(row('managed_shell')), 'Run cargo test -q'); assert.equal(await summary(row('board_inspect')), 'List cards');
     assert.equal(await summary(row('attributed_edit')), 'Edit src/lib.rs \u22121 +1 lines'); assert.equal(await summary(row('grep')), "Search 'fn main' in *.rs"); assert.equal(await summary(row('web_search')), 'Search the web: svelte runes');
@@ -181,11 +184,15 @@ module.exports = suite('m728', [
     await open(t, {sessions: [H.SESS('ses-m728', 'Recorded chat')], transcript: {'ses-m728': entries}}); await H.pick(t, 'Record in session', /Recorded chat/);
     const hist = conv(t).locator('.msg[data-source=transcript][data-role=assistant]'); await hist.nth(1).waitFor();
     assert.deepEqual(await hist.nth(0).locator('[data-tool-call]').evaluateAll(es => es.map(e => e.dataset.toolCall)), ['board_inspect', 'read']);
-    const group = hist.nth(0).getByRole('button', {name: '2 tool calls'});
+    const group = hist.nth(0).getByRole('button', {name: '2 tool calls completed'});
+    assert.equal(await group.getAttribute('aria-expanded'), 'false');
+    await group.press('Enter');
+    assert.equal(await hist.nth(0).locator('[data-tool-call]:visible').count(), 2);
     await group.press('Space');
     assert.equal(await hist.nth(0).locator('[data-tool-call]:visible').count(), 0);
     assert.ok(await hist.nth(0).locator('.md').isVisible());
     await group.press('Enter');
+    await hist.nth(1).getByRole('button', {name: '2 tool calls completed'}).press('Enter');
     assert.equal(await summary(hist.nth(0).locator('[data-tool-call=read]')), 'Read README.md'); assert.match(await hist.nth(0).locator('.md').innerText(), /Two cards/);
     const legacy = hist.nth(1).locator('[data-tool-call][data-legacy]'); assert.equal(await legacy.count(), 2); assert.equal(await summary(legacy.nth(0)), 'Tool call');
     await noRawJson(conv(t), 'recorded chat'); await legacy.nth(1).locator('summary').click(); assert.match(await legacy.nth(1).locator('pre.tc-text').innerText(), /^\{"name":"read","arguments":\{$/);
@@ -223,12 +230,13 @@ module.exports = suite('m728', [
     await t.inspect('Execution'); const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
     assert.equal(await tr.locator('[data-transcript-count]').innerText(), '6 entries, 3 tool calls, 2 runs'); assert.equal(await tr.getAttribute('open'), '', 'a short transcript is not open');
     await noRawJson(tr, 'card transcript'); assert.match(await tr.locator('.ctr-msg[data-role=assistant] .md').first().innerText(), /read the form first/); assert.equal(await tr.locator('.ctr-msg strong').first().innerText(), 'form');
+    const group = tr.getByRole('button', {name: '3 tool calls completed'});
+    await group.press('Enter');
     assert.equal(await summary(tr.locator('[data-tool-call=read]')), 'Read web/login.svelte lines 1\u20132'); assert.equal(await summary(tr.locator('[data-tool-call=managed_shell]')), 'Run npm test');
     assert.equal(await tr.locator('[data-tool-call][data-legacy]').count(), 1); await tr.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`m728-card-${t.vpName}.png`);
     // Keyboard: open a row, then Raw, then Copy, without the mouse.
     await tr.locator('[data-tool-call=managed_shell] summary').focus(); await t.page.keyboard.press('Enter'); const sh = tr.locator('[data-tool-call=managed_shell]');
     await sh.locator('[data-exit]').waitFor(); assert.equal(await sh.locator('[data-exit]').innerText(), 'exit 0');
-    const group = tr.getByRole('button', {name: '3 tool calls'});
     await group.press('Enter'); assert.ok(await sh.isHidden());
     await group.press('Enter'); assert.ok(await sh.locator('[data-exit]').isVisible());
     await sh.locator('summary').focus();
@@ -254,8 +262,10 @@ module.exports = suite('m728', [
       {at, role: 'tool', text: JSON.stringify({name: 'git_status', arguments: {}, output: ' M src/lib.rs\n'})}, {at, role: 'tool', text: 'old\u2060 plain output'}, {at, role: 'assistant', text: 'One\u2060 file changed.'}]}});
     fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, []), {url: /\/api\/sessions\/ses-m728s\/injections$/});
     await t.open({view: 'sessions'}); await t.page.getByRole('button', {name: /Session with tools/}).first().click();
-    const list = t.page.locator('ol.transcript'); await list.locator('[data-tool-call=git_status]').waitFor();
-    const group = list.getByRole('button', {name: '2 tool calls'});
+    const list = t.page.locator('ol.transcript');
+    const group = list.getByRole('button', {name: '2 tool calls completed'});
+    await group.press('Space');
+    await list.locator('[data-tool-call=git_status]').waitFor();
     await group.press('Enter');
     assert.ok(await list.locator('[data-tool-call=git_status]').isHidden());
     assert.ok(await list.locator('[data-role=assistant]').isVisible());
@@ -271,6 +281,7 @@ module.exports = suite('m728', [
     await ev(t, 'tool_call', {id: 'a', name: 'read', arguments: {path: W}}); await ev(t, 'tool_result', {id: 'a', name: 'read', output: `     1\t${'y'.repeat(400)}\n`, truncated: false});
     await ev(t, 'tool_call', {id: 'b', name: 'managed_shell', arguments: {command: C}}); await ev(t, 'tool_result', {id: 'b', name: 'managed_shell', output: 'exit 0 applied [] denied []\n' + 'z'.repeat(400), truncated: false});
     await ev(t, 'done', DONE('ok')); const a = asst(t);
+    await a.getByRole('button', {name: '2 tool calls completed'}).press('Enter');
     for (const n of ['read', 'managed_shell']) { const r = a.locator(`[data-tool-call=${n}]`); await r.locator('summary').click(); await r.locator('[data-raw-toggle]').click(); await r.locator('[data-raw]').waitFor(); }
     await noOverflow(t); const w = await t.page.evaluate(() => { const c = document.querySelector('.chat'); return c.scrollWidth - c.clientWidth; }); assert.ok(w <= 1, 'the conversation scrolls sideways: ' + w);
     const right = await a.locator('[data-tool-call] summary').evaluateAll(es => Math.max(...es.map(e => e.getBoundingClientRect().right))); assert.ok(right <= 361, 'a summary leaves the viewport: ' + right);

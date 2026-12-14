@@ -161,6 +161,7 @@ module.exports = suite('management', [
     await grp.getByRole('button', {name: 'Source'}).click(); const pres = tr.locator('pre.md-plain'); assert.equal(await pres.count(), 2); assert.equal(await tr.locator('details').count(), 0, 'a structured disclosure was shown in Source mode');
     assert.equal(await pres.nth(0).innerText(), compact.replace('sk-abcdefghijklmnop1234', '[redacted]')); assert.match(await pres.nth(0).innerText(), /12345678901234567890/); assert.doesNotMatch(await pres.nth(0).innerText(), /12345678901234567000/); assert.equal(await pres.nth(1).innerText(), small, 'compact JSON was pretty-printed in Source mode');
     await grp.getByRole('button', {name: 'Rendered'}).click(); const rows = tr.locator('[data-tool-call]');
+    await tr.getByRole('button', {name: '2 tool calls completed'}).press('Enter');
     await rows.nth(0).locator('summary').click(); const largeOut = await rows.nth(0).locator('[data-tool-result]').innerText();
     assert.match(largeOut, /12345678901234567890/); assert.doesNotMatch(largeOut, /12345678901234567000/);
     await rows.nth(1).locator('summary').click(); assert.equal((await rows.nth(1).locator('[data-tool-result] pre').innerText()).trim(), JSON.stringify(JSON.parse(small), null, 2), 'small JSON keeps the pretty view in Rendered mode'); await t.shot(`mg-sessions-source-${t.vpName}.png`);

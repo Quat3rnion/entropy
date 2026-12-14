@@ -9,7 +9,9 @@
 
   // The address is what the browser already has: its own origin plus the panel base path. No request is made.
   const origin = typeof location !== 'undefined' ? location.origin : '';
-  const pairing = buildPairing({origin, basePath: import.meta.env.BASE_URL ?? '/'});
+  // Production chunks live in <panel base>/assets/. The build's relative './' is not a path prefix.
+  const basePath = import.meta.env.PROD ? new URL('../', import.meta.url).pathname : '/';
+  const pairing = buildPairing({origin, basePath});
   const qr = $derived.by(() => {
     if (!pairing.payload) return '';
     try {

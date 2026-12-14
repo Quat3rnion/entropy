@@ -35,6 +35,11 @@ async function chatTurn(t) {
   }
   await ev(t, 'done', {text: 'The build is **green**. See `src/lib.rs` and [the log](https://example.invalid/log).', model: 'capture-1', thinking: null, tool_calls: [], actions: [], commands: [], skills: [], actions_raw: []});
   await t.page.waitForFunction(() => !document.querySelector('[data-streaming]'));
+  // The failed test run stays visible between two pairs of completed calls.
+  const groups = conv(t).getByRole('button', {name: '2 tool calls completed'});
+  assert.equal(await groups.count(), 2);
+  await groups.first().press('Enter');
+  await groups.last().press('Enter');
   const row = conv(t).locator('details.tcall').nth(3); await row.locator(':scope > summary').click();
 }
 /** Choose a theme with the palette, by keyboard only. */

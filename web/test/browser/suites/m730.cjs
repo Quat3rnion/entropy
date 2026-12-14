@@ -95,7 +95,12 @@ module.exports = suite('m730', [
     const drain = t.page.locator('[data-queue-drain]'); if (await drain.count()) { assert.ok(await drain.isDisabled(), 'Drain queues is enabled for a viewer'); assert.equal(await t.page.locator('[data-role-need=operator]').count() >= 1, true); }
     await t.shot(`m730-viewer-providers-${t.vpName}.png`); await t.page.keyboard.press('Escape');
     assert.match(await t.page.locator('[data-role-banner]').innerText(), /Signed in as vera \(viewer\)/);
-    await t.go('chat'); const send = t.page.locator('.composer button.primary', {hasText: 'Send'}); await send.waitFor(); assert.ok(await send.isDisabled()); assert.equal(await t.page.locator('.composer [data-role-need=operator]').count(), 1);
+    await t.go('chat'); const send = t.page.locator('.composer button.primary', {hasText: 'Send'}); await send.waitFor();
+    await t.page.locator('.composer textarea').fill('Viewer cannot send');
+    assert.ok(await send.isDisabled());
+    const sendReason = t.page.locator('.composer [data-role-need=operator]').filter({has: t.page.getByRole('button', {name: 'About why Send is disabled', exact: true})});
+    assert.equal(await sendReason.count(), 1);
+    assert.match(await sendReason.textContent(), /Needs the operator role[\s\S]*vera[\s\S]*viewer/);
     await noOverflow(t);
     // A request the page did not disable: the controller answers 403 and the normal error note shows its text.
     await t.openCreateForm(); await t.createForm().getByRole('textbox', {name: 'Project name'}).fill('m730-denied'); await t.createForm().getByRole('button', {name: 'Create project'}).click();

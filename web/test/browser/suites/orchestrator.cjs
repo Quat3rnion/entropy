@@ -300,12 +300,16 @@ const SUITE = suite('orchestrator', [
     const st = fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor(); await t.page.getByRole('button', {name: 'Edit provider Stored key provider'}).click(); const form = t.page.locator('#pv-form');
     await form.getByRole('button', {name: 'Environment variable'}).click(); await form.getByLabel(/Environment variable NAME/).fill('MY_KEY'); await form.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Provider updated.'}).waitFor(); assert.deepEqual(st.calls.at(-1).body.auth, {type: 'env', var: 'MY_KEY'});
   }},
-  {name: 'WRITE inline key on the real controller: created from a preset, presence reported, the key and the blob never shown, Test passes as a configuration check', writes: true, needs: ['m79'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'WRITE inline key on the real controller: created from a preset, presence reported, the key and the blob never shown, live Test fails on loopback', writes: true, needs: ['m79'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const name = uniq('Scratch inline'), bodies = []; t.page.on('request', r => { if (r.method() !== 'GET' && /\/api\/providers/.test(r.url())) bodies.push(r.postData() ?? ''); });
     await cc(t, 'Providers'); await addProvider(t, 'openai'); const form = t.page.locator('#pv-form');
-    assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), 'https://api.openai.com'); await form.getByLabel('Name (required)', {exact: true}).fill(name); await form.getByLabel('Model').fill('scratch-model'); await form.getByLabel(/^API key/).fill(KEY); await form.getByRole('button', {name: 'Create provider'}).click();
+    const endpoint = form.getByLabel(/^Endpoint/), loopback = 'http://127.0.0.1:0/v1';
+    assert.equal(await endpoint.inputValue(), 'https://api.openai.com/v1');
+    await endpoint.fill(loopback);
+    await form.getByLabel('Name (required)', {exact: true}).fill(name); await form.getByLabel('Model').fill('scratch-model'); await form.getByLabel(/^API key/).fill(KEY); await form.getByRole('button', {name: 'Create provider'}).click();
     const item = t.page.locator('[data-provider]', {hasText: name}); await item.waitFor(); await item.locator('[data-auth][data-tone=ok]').waitFor(); assert.match(await item.locator('[data-ref]').innerText(), /never shown/);
     const rec = (await call('GET', '/providers')).body.find(p => p.name === name); assert.equal(rec.auth.type, 'inline'); assert.ok(!JSON.stringify(rec).includes(KEY), 'the controller returned the plaintext key'); assert.deepEqual((await call('GET', `/providers/${rec.id}/auth`)).body, {status: 'present'});
+    assert.equal(rec.endpoint, loopback, 'never test a remote provider');
     const dump = await t.page.evaluate(() => document.documentElement.outerHTML + JSON.stringify({...localStorage})); assert.ok(!dump.includes(KEY)); assert.ok(!dump.includes(rec.auth.secret.ciphertext), 'the encrypted blob is displayed');
     await item.getByRole('button', {name: /^Test provider/}).click(); const v = item.locator('[data-test]'); await v.waitFor(); assert.equal(await v.getAttribute('data-live'), 'yes', 'the test is not a live request'); assert.match(await v.innerText(), /Live request:/); assert.ok(!(await v.innerText()).includes(KEY), 'the key is shown in the test result'); assert.ok(!(await v.evaluate(e => e.classList.contains('ok'))), 'a made-up key passed a live test'); assert.equal(bodies.filter(b => b.includes(KEY)).length, 1, 'the key was sent exactly once');
     await t.shot('or-key-real.png'); await item.getByRole('button', {name: 'Delete'}).click(); await item.getByRole('button', {name: 'Confirm delete'}).click(); await t.page.locator('.note.ok', {hasText: 'Provider removed.'}).waitFor();
@@ -486,9 +490,26 @@ const SUITE = suite('orchestrator', [
     // M7.12: a plain message goes to a model. The scratch controller has no provider and no route, so the controller answers with an error and no reply; nothing is an echo any more.
     await send(t, 'hello controller'); await conv(t).locator('[data-model-failed]').waitFor(); assert.match(await conv(t).locator('[data-chat-model-error]').innerText(), /No usable model is configured for chat/); assert.equal(await conv(t).locator('.msg[data-role=assistant]').count(), 0); assert.equal(await conv(t).locator('[data-echo]').count(), 0);
     await send(t, '/goal ship the release'); await conv(t).locator('[data-action=set_goal]').waitFor(); await send(t, '/help'); await conv(t).locator('.msg[data-role=assistant]').nth(1).waitFor(); assert.match(await conv(t).locator('.msg[data-role=assistant]').nth(1).innerText(), /\/goal[\s\S]*\/help/); assert.equal(await conv(t).locator('.msg[data-role=assistant] [data-model-state=control]').count(), 2);
-    await send(t, '/nope'); await conv(t).locator('[data-action=unknown_command]').waitFor(); await send(t, 'use $orchestrator and $missing'); await conv(t).locator('[data-model-failed]').nth(1).waitFor(); assert.equal(await conv(t).locator('[data-model-failed] [data-skill]').innerText(), '$orchestrator');
-    await send(t, '@read {"path":"does-not-exist-' + Date.now() + '"}'); const tool = conv(t).locator('.msg[data-role=tool]'); await tool.waitFor(); assert.match(await tool.innerText(), /@read[\s\S]*failed/); assert.equal(await tool.getAttribute('data-ok'), 'false');
-    await tool.locator('.tcall summary').click(); assert.match(await tool.locator('[data-tool-result]').innerText(), /tool error[\s\S]*No such file/); await t.shot('ch-real.png');
+    await send(t, '/nope'); await conv(t).locator('[data-action=unknown_command]').waitFor();
+    // The orchestrator prompt is not a skill. Register a project skill without granting trust or enabling it.
+    const skill = uniq('chat-skill').replace(/\s/g, '-');
+    const proposal = await call('POST', '/extensions', {kind: 'skill', name: skill, scope: `project:${t.data.projectId}`, source: 'path:/scratch/chat', config: {instructions: 'Check the release.'}});
+    assert.equal(proposal.status, 201);
+    try {
+      await send(t, `use $${skill} and $missing`);
+      const failed = conv(t).locator('[data-model-failed]').nth(1); await failed.waitFor();
+      assert.deepEqual(await failed.locator('[data-skill]').allInnerTexts(), [`$${skill}`]);
+    } finally {
+      assert.ok((await call('DELETE', `/extensions/${proposal.body.id}`)).status < 300);
+    }
+    // The checkout must exist: a missing root fails admission before read can report a missing leaf.
+    assert.ok(t.data.directory, 'Seed a checkout with SEED_DIRECTORY for the real chat read.');
+    const missing = `does-not-exist-${Date.now()}`;
+    await send(t, `@read ${JSON.stringify({path: missing})}`);
+    const tool = conv(t).locator('.msg[data-role=tool]'); await tool.waitFor(); assert.match(await tool.innerText(), /@read[\s\S]*failed/); assert.equal(await tool.getAttribute('data-ok'), 'false');
+    await tool.locator('.tcall summary').click();
+    assert.match(await tool.locator('[data-tool-result]').innerText(), new RegExp(`^tool error: read ${missing}: No such file`));
+    await t.shot('ch-real.png');
     assert.equal(sess.goal, 'Operator chat'); assert.equal(sess.agent, 'orchestrator'); const tr = (await call('GET', `/sessions/${sess.id}/transcript`)).body;
     assert.ok(tr.some(m => m.role === 'user' && m.text === 'hello controller')); assert.ok(tr.some(m => m.role === 'system' && m.text === 'goal: ship the release'), 'the goal was not recorded as a system message'); assert.ok(tr.filter(m => m.role === 'user').length >= 6);
     const [restored] = await Promise.all([
@@ -711,7 +732,12 @@ const SUITE = suite('orchestrator', [
     await cc(t, 'Agents'); const glob = panel(t).locator('section[aria-labelledby=ag-h]'), proj = panel(t).locator('section[aria-labelledby=ap-h]');
     const ov = proj.locator(`[data-agent="${name}"][data-kind=override]`); await ov.waitFor(); assert.match(await ov.innerText(), /p-model/); assert.equal((await call('GET', `/projects/${P}/agents`)).body.find(a => a.name === name).scope.project, P, 'the server did not force project scope');
     await t.shot('or-override-real.png'); await ov.getByRole('button', {name: 'Delete'}).click(); await ov.getByRole('button', {name: 'Confirm delete'}).click(); await t.page.locator('.note.ok', {hasText: 'Project agent'}).waitFor(); await proj.getByRole('list', {name: 'Inherited agents'}).locator(`[data-agent="${name}"]`).waitFor();
-    await glob.getByRole('button', {name: `Edit global agent ${name}`}).click(); const f = t.page.getByRole('dialog'); assert.ok(await f.getByRole('button', {name: 'Save changes'}).isDisabled()); await f.getByRole('button', {name:'Cancel'}).click();
+    assert.equal(await glob.getByRole('button', {name: `Edit global agent ${name}`}).count(), 0);
+    await glob.getByRole('button', {name: `View global agent ${name}`}).click();
+    const f = t.page.getByRole('dialog'); await f.locator('[data-agent-view-only]').waitFor();
+    assert.ok(await f.getByLabel('SOUL.md').isDisabled());
+    assert.equal(await f.getByRole('button', {name: 'Save changes'}).count(), 0);
+    await f.getByRole('button', {name: 'Close', exact: true}).last().click();
     assert.equal((await call('GET', '/agents/definitions/global')).body.find(a => a.name === name).model, 'g-model'); const card = glob.locator(`[data-agent="${name}"]`); await card.getByRole('button', {name: 'Delete'}).click(); await card.getByRole('button', {name: 'Confirm delete'}).click(); await t.page.locator('.note.ok', {hasText: 'removed'}).first().waitFor();
     assert.equal((await call('GET', '/agents/definitions/global')).body.some(a => a.name === name), false);
   }}

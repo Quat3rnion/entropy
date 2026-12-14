@@ -1,4 +1,3 @@
-import {tick} from 'svelte';
 import {version as panelVersion} from '../../package.json';
 import {api} from './api.js';
 import {bridge} from './desktop.svelte.js';
@@ -45,9 +44,10 @@ export async function checkUpdates(manual = false) {
 export const desktopVersion = typeof bridge?.version === 'string' ? bridge.version : '';
 export function desktopUpdate() { return desktopVersion ? panelUpdate(desktopVersion) : null; }
 
-export async function showUpdates() {
+export function showUpdates() {
   ui.view = 'settings'; ui.cc = 'updates'; ui.rail = false;
-  await tick(); document.getElementById('updates-heading')?.focus();
+  // Settings can load after the next tick. The desktop badge stays mounted while it loads.
+  if (ui.view === 'settings') ui.ccFocus = {section: 'updates', opener: document.activeElement};
 }
 
 export function panelUpdate(installed = panelVersion) {

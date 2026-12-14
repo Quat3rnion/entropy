@@ -50,6 +50,13 @@ async function feed(t, names, {zen = false} = {}) {
     await ev(t, 'tool_result', {id: `c${i}`, name: f.name, output: f.output, truncated: !!f.truncated});
   }
   await ev(t, 'done', DONE('Done.')); await t.page.waitForFunction(() => !document.querySelector('[data-streaming]'));
+  // Failed calls split successful runs; expose each run without opening individual rows.
+  if (!zen) {
+    for (const group of await a.getByRole('button', {name: /^\d+ tool calls completed$/}).all()) {
+      assert.equal(await group.getAttribute('aria-expanded'), 'false');
+      await group.press('Enter');
+    }
+  }
   return a;
 }
 const rows = a => a.locator('details.tcall');

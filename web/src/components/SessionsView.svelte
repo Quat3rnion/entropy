@@ -697,7 +697,8 @@
   .acts .pin:not([aria-pressed='true']) { color: var(--text); }
   .session-actions { align-self: center; margin-inline-end: var(--s-2); }
   .session-actions summary { cursor: pointer; }
-  .session-actions .acts { display: flex; gap: var(--s-1); }
+  .session-actions:not([open]) .acts { display: none; }
+  .session-actions .acts { display: flex; flex-wrap: wrap; gap: var(--s-1); }
   /* 2.10: Jump to latest floats inside the transcript box, so it never covers the composer or the page below. */
   .tr-wrap { position: relative; }
   .tr-jump { position: absolute; left: 50%; bottom: var(--s-3); transform: translateX(-50%); z-index: var(--z-sticky); max-width: calc(100% - 2 * var(--s-3));
