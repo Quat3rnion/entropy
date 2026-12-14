@@ -13,6 +13,23 @@ if grep -Eq 'NSISdl::download|ExecWait' packaging/windows/entropy.nsi; then
   exit 1
 fi
 
+# The uninstall must refuse a running app instead of reporting false success.
+# A real uninstall needs Windows, so check the source contract here.
+if ! grep -Fq 'FindWindow $R0 "" "Entropy"' packaging/windows/entropy.nsi; then
+  echo 'The uninstall must check for a running app window.' >&2
+  exit 1
+fi
+if ! awk '
+  /^Section Uninstall/ { uninstall = 1 }
+  uninstall && /IfFileExists .*entropy-desktop.exe.*uninstall_failed/ { desktop = 1 }
+  uninstall && /IfFileExists .*entropy-server.exe.*uninstall_failed/ { server = 1 }
+  uninstall && /Delete .*Uninstall Entropy.exe/ { retry = desktop && server }
+  END { exit !retry }
+' packaging/windows/entropy.nsi; then
+  echo 'Check both executables before deleting the uninstaller.' >&2
+  exit 1
+fi
+
 scratch="$(mktemp -d "${TMPDIR:-/arboretum}/entropy-windows-test.XXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
 

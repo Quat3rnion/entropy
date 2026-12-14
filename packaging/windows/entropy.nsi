@@ -95,15 +95,33 @@ Section Install
 SectionEnd
 
 Section Uninstall
-  ; The app must be closed: a running executable keeps its file alive.
+  ; The app must be closed: a running executable keeps its file alive, and
+  ; Delete fails silently on a locked file. Refuse the uninstall while a
+  ; window is open instead of reporting success with files left behind.
+  FindWindow $R0 "" "Entropy"
+  ${If} $R0 != 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Close Entropy, then run the uninstall again." /SD IDOK
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
   Delete "$INSTDIR\entropy-desktop.exe"
+  IfFileExists "$INSTDIR\entropy-desktop.exe" uninstall_failed
   Delete "$INSTDIR\entropy-server.exe"
+  IfFileExists "$INSTDIR\entropy-server.exe" uninstall_failed
+  ClearErrors
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   RMDir /r "$INSTDIR\controller"
+  IfErrors uninstall_failed
   Delete "$INSTDIR\Uninstall Entropy.exe"
   Delete "$SMPROGRAMS\Entropy\Entropy.lnk"
   Delete "$SMPROGRAMS\Entropy\Uninstall Entropy.lnk"
   RMDir "$SMPROGRAMS\Entropy"
   RMDir "$INSTDIR"
+  Goto uninstall_done
+uninstall_failed:
+  MessageBox MB_OK|MB_ICONEXCLAMATION "Entropy files are still in use. Close Entropy and run the uninstall again." /SD IDOK
+  SetErrorLevel 2
+  Quit
+uninstall_done:
 SectionEnd

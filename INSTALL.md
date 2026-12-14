@@ -8,6 +8,21 @@ Use GitHub CLI (`gh`) to get
 release files. If the repository is private, the operator must give you
 access and you must sign in with `gh auth login`.
 
+## Release provenance
+
+The canonical signed downloads are the files of the GitHub release
+`Quat3rnion/entropy`. Their `SHA256SUMS` are signed with minisign and the
+release files carry build attestations. The procedures in this document
+download from GitHub.
+
+The GitLab project packages the same tags independently. Its packages
+use the same file names but contain different bytes. They are not
+signed with minisign and are not attested. Do not check a GitLab
+package against a GitHub `SHA256SUMS`, and do not reuse a GitHub hash
+for a GitLab package. If you install a GitLab package, compute its
+checksum from the downloaded file. The Windows installer is published
+only in the GitHub release.
+
 ## Verify the release tag
 
 For a public release, use Git 2.34 or later and OpenSSH 8.8 or later.
@@ -484,9 +499,10 @@ graphical session and system services. The v0.4.1 file has not changed.
 
 5. To upgrade, back up the state, run the new verified installer, and start
    the app again. To uninstall, run **Uninstall Entropy** from the Start
-   menu. The app must be closed first. Uninstall removes the installed
-   files and shortcuts. The saved controller choice and the controller data
-   directory remain.
+   menu. The app must be closed first: the uninstall stops with a message
+   while an app window is open, and it reports failure when an installed
+   file survives. Uninstall removes the installed files and shortcuts.
+   The saved controller choice and the controller data directory remain.
 
 ## Health and first sign-in
 

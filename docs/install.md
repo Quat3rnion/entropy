@@ -222,7 +222,12 @@ The GitLab pipeline runs only for `vMAJOR.MINOR.PATCH` tags, with an
 optional prerelease suffix. It publishes the image to the project's
 GitLab container registry and links the tarball, AppImage, APK and Flatpak
 from the GitLab release. It does not publish to Flathub or to a public
-container registry.
+container registry. These packages are built independently from the
+GitHub release artifacts. GitLab does not sign them with minisign or
+attest them, and their checksums differ from the GitHub `SHA256SUMS`.
+Do not reuse a GitHub hash for a GitLab package. See
+[Release provenance](../INSTALL.md#release-provenance). The Windows
+installer is published only in the GitHub release.
 
 For an AppImage build, install `squashfs-tools`, a C compiler and the
 static glibc development files in addition to the Tauri prerequisites.

@@ -15,6 +15,6 @@ for file in "${files[@]}"; do
 done
 release="$(jq -n --arg tag "$CI_COMMIT_TAG" --arg image "$CI_REGISTRY_IMAGE:$CI_COMMIT_TAG" \
   --argjson links "$links" \
-  '{tag_name: $tag, name: ("Entropy " + $tag), description: ("Controller image: `" + $image + "`"), assets: {links: $links}}')"
+  '{tag_name: $tag, name: ("Entropy " + $tag), description: ("Controller image: `" + $image + "`\n\n" + "These packages are built independently on GitLab CI. They are not covered by the minisign signature or the build attestations of the GitHub release. Use the signed GitHub release files as the canonical downloads. Do not check these files against the GitHub SHA256SUMS: the bytes differ. The Windows installer is published only in the GitHub release."), assets: {links: $links}}')"
 curl --fail-with-body --silent --show-error --header "JOB-TOKEN: $CI_JOB_TOKEN" \
   --json "$release" "$api/releases"
