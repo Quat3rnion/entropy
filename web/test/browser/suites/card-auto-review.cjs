@@ -39,6 +39,52 @@ async function open(t, rows, run = null) {
 }
 
 module.exports = suite('card-auto-review', [
+  {name: 'Review once requires fresh consent to send the unchanged patch after a sensitive stop', needs: ['cards'], viewports: ['desktop','mobile'], allowResourceErrors: true, fn: async t => {
+    const hosted = t.vpName === 'desktop';
+    const file = `fixtures/${'example-'.repeat(8)}settings.txt`;
+    const run = {calls: [], respond: r => {
+      if (run.calls.length === 3) return json(r, {error: 'Confirmation expired.'}, 409);
+      return json(r, {error: 'Possible credentials.', credential_warning: {
+        provider: 'Example provider', model: 'Review model', hosted, confirmation: `opaque-${run.calls.length}`,
+        locations: [{path: file, line: 17}, {path: 'test.env', line: 42}],
+      }}, 409);
+    }};
+    await open(t, [event('stopped', {attempt_id: claim.attempt_id, candidate_revision: revision,
+      reviewer_profile: claim.reviewer_profile, result: 'needs_operator', reason_code: 'sensitive_evidence',
+      reason: 'Possible credentials.'})], run);
+    const panel = t.page.getByRole('region', {name: 'Run adversarial review'});
+    const start = panel.getByRole('button', {name: 'Run review', exact: true});
+    const once = panel.getByRole('button', {name: 'Review once', exact: true});
+    const consent = panel.getByRole('checkbox', {name: /I checked every match/});
+    for (let i = 1; i <= 2; i++) {
+      await start.press('Enter');
+      await panel.getByRole('button', {name: 'Confirm and apply verdict'}).press('Enter');
+      await consent.waitFor();
+      assert.equal(run.calls.length, i);
+      assert.ok(!await consent.isChecked() && await once.isDisabled());
+      const text = await panel.innerText();
+      assert.match(text, hosted ? /Hosted/ : /Local/);
+      assert.match(text, /Example provider.*Review model/);
+      assert.ok(text.includes(file) && text.includes('test.env'));
+      assert.match(text, /diff line 17[\s\S]*diff line 42/i);
+      assert.match(text, /full,? unchanged patch[\s\S]*publication[\s\S]*rework/i);
+      assert.doesNotMatch(text, /PRIVATE-MATCH|opaque-/);
+      assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await consent.press('Space');
+      assert.ok(await once.isEnabled());
+      if (i === 1) {
+        await panel.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+        await t.shot(`review-once-${t.vpName}.png`);
+        await panel.getByRole('button', {name: 'Cancel'}).press('Enter');
+        assert.equal(run.calls.length, 1);
+      }
+    }
+    await once.press('Enter');
+    await panel.getByRole('alert').filter({hasText: 'Confirmation expired.'}).waitFor();
+    assert.equal(await consent.count(), 0);
+    const body = {attempt_id: claim.attempt_id, candidate_revision: revision, publish_policy: 'auto_merge'};
+    assert.deepEqual(run.calls, [body, body, {...body, credential_confirmation: 'opaque-2'}]);
+  }},
   {name: 'operator review receipt shows the verdict and prevents a duplicate request', needs: ['cards'], fn: async t => {
     const run = {calls: []};
     const panel = await open(t, [{...finished('needs_operator', approval), kind: 'manual_review.finished'}], run);
@@ -158,13 +204,14 @@ module.exports = suite('card-auto-review', [
   {name: 'pre-start stop reports the reason without inventing a session', needs: ['cards'], viewports: ['desktop','mobile'], fn: async t => {
     const stopped = {attempt_id: claim.attempt_id, candidate_revision: revision, reviewer_profile: claim.reviewer_profile,
       result: 'needs_operator', reason_code: 'incomplete_evidence', reason: 'The verified candidate lacks complete review evidence.'};
-    const panel = await open(t, [event('stopped', stopped)]);
+    const panel = await open(t, [event('stopped', stopped)], {calls: []});
     const summary = panel.locator('summary', {hasText: 'Operator needed'});
     await summary.waitFor({timeout: 1800});
     await summary.press('Enter');
     await panel.getByText('No session started', {exact: true}).waitFor();
     await panel.getByText('No verdict recorded', {exact: true}).waitFor();
     await panel.getByText(stopped.reason, {exact: true}).waitFor();
+    assert.equal(await t.page.getByRole('button', {name: 'Run review', exact: true}).count(), 0);
     assert.equal(await panel.getByRole('button', {name: /reviewer session/i}).count(), 0);
     await panel.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
     await t.shot(`stopped-review-${t.vpName}.png`);

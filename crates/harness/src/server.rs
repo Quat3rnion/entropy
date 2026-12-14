@@ -1088,6 +1088,7 @@ impl Api {
                     attempt_id: String,
                     candidate_revision: String,
                     publish_policy: String,
+                    credential_confirmation: Option<String>,
                 }
                 let request: RunReview = match serde_json::from_str(body) {
                     Ok(request) => request,
@@ -1103,13 +1104,21 @@ impl Api {
                     return bad("Run the reviewer on a desktop controller.");
                 }
                 self.controller
-                    .run_review_now(
+                    .run_review_as(
                         card,
                         &request.attempt_id,
                         &request.candidate_revision,
                         &request.publish_policy,
+                        actor.id,
+                        request.credential_confirmation.as_deref(),
                     )
-                    .map(ok)
+                    .map(|response| {
+                        if response.get("credential_warning").is_some() {
+                            (409, response.to_string())
+                        } else {
+                            ok(response)
+                        }
+                    })
                     .map_err(BoardError::ReviewConflict)
             }
             GetCardsCardReviewComments => board.review_state(card).map(|mut state| {

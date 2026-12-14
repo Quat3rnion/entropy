@@ -4284,13 +4284,13 @@ export interface paths {
                         "application/json": components["schemas"]["RunReviewResult"];
                     };
                 };
-                /** @description The requested candidate is not eligible for review or the reviewer is unavailable. */
+                /** @description Review refused. Only a credential_warning permits explicit operator confirmation. */
                 409: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["Error"];
+                        "application/json": components["schemas"]["ReviewConflict"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -26802,6 +26802,20 @@ export interface components {
             publish_policy?: string;
             secondary_publication?: components["schemas"]["SecondaryPublicationSelection"];
         };
+        ReviewConflict: {
+            credential_warning?: {
+                confirmation: string;
+                hosted: boolean;
+                locations: {
+                    /** @description One-based line in the candidate diff. */
+                    line: number;
+                    path: string;
+                }[];
+                model: string;
+                provider: string;
+            };
+            error: string;
+        };
         RouteHint: {
             allowed: boolean;
             method: string;
@@ -26812,6 +26826,8 @@ export interface components {
         RunReview: {
             attempt_id: string;
             candidate_revision: string;
+            /** @description Send only after the operator confirms this exact patch and reviewer. */
+            credential_confirmation?: string;
             /** @enum {string} */
             publish_policy: "patch_only" | "draft_pr" | "approval" | "auto_merge";
         };

@@ -4144,6 +4144,61 @@
         },
         "type": "object"
       },
+      "ReviewConflict": {
+        "properties": {
+          "credential_warning": {
+            "properties": {
+              "confirmation": {
+                "type": "string"
+              },
+              "hosted": {
+                "type": "boolean"
+              },
+              "locations": {
+                "items": {
+                  "properties": {
+                    "line": {
+                      "description": "One-based line in the candidate diff.",
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "line"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "model": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "confirmation",
+              "provider",
+              "model",
+              "hosted",
+              "locations"
+            ],
+            "type": "object"
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
       "RouteHint": {
         "properties": {
           "allowed": {
@@ -4181,6 +4236,10 @@
           },
           "candidate_revision": {
             "minLength": 1,
+            "type": "string"
+          },
+          "credential_confirmation": {
+            "description": "Send only after the operator confirms this exact patch and reviewer.",
             "type": "string"
           },
           "publish_policy": {
@@ -8870,11 +8929,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "$ref": "#/components/schemas/ReviewConflict"
                 }
               }
             },
-            "description": "The requested candidate is not eligible for review or the reviewer is unavailable."
+            "description": "Review refused. Only a credential_warning permits explicit operator confirmation."
           },
           "default": {
             "content": {

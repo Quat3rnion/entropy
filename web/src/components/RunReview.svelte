@@ -25,7 +25,11 @@
   });
   const recorded = $derived(events?.some(event => {
     if (event.card_id !== card.id || !['auto_review.claimed', 'auto_review.finished', 'auto_review.stopped', 'manual_review.claimed', 'manual_review.finished'].includes(event.kind)) return false;
-    try { return JSON.parse(event.detail).attempt_id === review?.attempt_id; }
+    try {
+      const detail = JSON.parse(event.detail);
+      return detail.attempt_id === review?.attempt_id &&
+        !(event.kind === 'auto_review.stopped' && detail.reason_code === 'sensitive_evidence');
+    }
     catch { return false; }
   }));
   const eligible = $derived(card.status === 'review' && !card.recipe && !card.phone_workspace_notice &&
@@ -35,18 +39,37 @@
     Object.hasOwn(PUBLISH_POLICIES, review.publish_policy));
   const local = $derived(localCompletion(card, review));
   const disabled = $derived(!eligible || !profile || !!required || ui.busy || isBusy(key) || isBusy(`card:${card.id}`) || ui.moving[card.id]);
-  const target = $derived(disabled ? '' : JSON.stringify([localApprovalKey(card, review), profile, local]));
+  const target = $derived(disabled ? '' : JSON.stringify([localApprovalKey(card, review), profile, local, ui.auth.principal?.id]));
   let armedFor = $state(''), running = $state(false), message = $state(''), error = $state('');
   const armed = $derived(!!target && armedFor === target);
-  $effect(() => { target; armedFor = ''; });
+  let pending = $state(null), acknowledged = $state(false);
+  const warning = $derived(target && pending?.target === target ? pending.warning : null);
+  function cancel() {
+    armedFor = '';
+    pending = null;
+    acknowledged = false;
+  }
+  $effect(() => {
+    if ((armedFor && armedFor !== target) || (pending && pending.target !== target)) cancel();
+  });
+
+  function validWarning(value) {
+    const text = v => typeof v === 'string' && v.trim().length > 0;
+    return text(value?.confirmation) && text(value.provider) && text(value.model) &&
+      typeof value.hosted === 'boolean' && Array.isArray(value.locations) && value.locations.length > 0 &&
+      value.locations.every(loc => text(loc?.path) && Number.isSafeInteger(loc.line) && loc.line > 0);
+  }
 
   async function run() {
-    if (!target || running) return;
+    if (!target || running || (warning && !acknowledged)) return;
     message = error = '';
-    if (!armed) { armedFor = target; return; }
-    armedFor = '';
+    if (!armed && !warning) { armedFor = target; return; }
+    const requested = target, confirmation = warning?.confirmation;
+    cancel();
     running = true;
     const body = {attempt_id: review.attempt_id, candidate_revision: revision, publish_policy: review.publish_policy};
+    if (confirmation) body.credential_confirmation = confirmation;
+    let challenge;
     try {
       await submit(async () => {
         try {
@@ -54,12 +77,22 @@
           message = result.message;
           return message;
         } catch (e) {
+          if (e.status === 409 && e.detail?.credential_warning) {
+            if (!confirmation && validWarning(e.detail.credential_warning)) {
+              challenge = e.detail.credential_warning;
+              return 'Review paused. Check the possible credentials before continuing.';
+            }
+            error = 'Review confirmation is unavailable or stale. Start a new review.';
+            throw new Error(error);
+          }
           error = e.detail?.error || e.message;
           throw e;
         } finally {
           await Promise.all([refreshDetail(), refreshBoard()]);
         }
       }, text => text, card.title, {key, label: `Reviewing ${card.title}`});
+      // submit has released the busy key and both reads have refreshed the target.
+      if (challenge && requested === target) pending = {target: requested, warning: challenge};
     } finally { running = false; }
   }
 </script>
@@ -76,19 +109,37 @@
       {:else}
         <p class="note warn">No reviewer configured. Set an adversarial reviewer in the project settings.</p>
       {/if}
-      {#if armed}
-        <p class="note warn wrap-any" id="review-consequences" role="status">
-          Apply the verdict to <code>{revision}</code>?
-          {#if local}Approval can mark this card Done without publication.
-          {:else}Approval can start publication. {PUBLISH_POLICIES[review.publish_policy].label}: {PUBLISH_POLICIES[review.publish_policy].detail}{/if}
-          A request for changes can start another run for rework.
-        </p>
+      {#if armed || warning}
+        <div class="note warn stack tight wrap-any" id="review-consequences" role="status">
+          {#if warning}
+            <strong>Possible credentials in the patch</strong>
+            <p>{warning.hosted ? 'Hosted' : 'Local'} reviewer: <b>{warning.provider}</b> · <b>{warning.model}</b></p>
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard users must be able to scroll a long list) -->
+            <ul class="plain matches" tabindex="0" aria-label="Possible credential locations">
+              {#each warning.locations as location}
+                <li><code>{location.path}</code> · diff line {location.line}</li>
+              {/each}
+            </ul>
+            <p>Review once sends the full, unchanged patch to this reviewer and applies the verdict to <code>{revision.slice(0, 12)}</code>.</p>
+          {:else}
+            <p>Apply the verdict to <code>{revision}</code>?</p>
+          {/if}
+          <p>
+            {#if local}Approval can mark this card Done without publication.
+            {:else}Approval can start publication. {PUBLISH_POLICIES[review.publish_policy].label}: {PUBLISH_POLICIES[review.publish_policy].detail}{/if}
+            A request for changes can start another run for rework.
+          </p>
+        </div>
+      {/if}
+      {#if warning}
+        <label class="check"><input type="checkbox" bind:checked={acknowledged} aria-describedby="review-consequences">
+          I checked every match. These are test values, not real credentials.</label>
       {/if}
       <div class="cluster">
-        <button type="button" class="btn primary" {disabled} onclick={run} aria-describedby={armed ? 'review-consequences' : undefined}>
-          {armed ? 'Confirm and apply verdict' : 'Run review'}
+        <button type="button" class="btn primary" disabled={disabled || (!!warning && !acknowledged)} onclick={run} aria-describedby={armed || warning ? 'review-consequences' : undefined}>
+          {warning ? 'Review once' : armed ? 'Confirm and apply verdict' : 'Run review'}
         </button>
-        {#if armed}<button type="button" class="btn ghost" onclick={() => armedFor = ''}>Cancel</button>{/if}
+        {#if armed || warning}<button type="button" class="btn ghost" onclick={cancel}>Cancel</button>{/if}
         <RoleNeed need={required} role="operator" what="running a review" />
       </div>
     {/if}
@@ -96,3 +147,8 @@
     {:else if message}<p class="note info wrap-any" role="status">{message}</p>{/if}
   </section>
 {/if}
+
+<style>
+  .matches { max-height: 10rem; overflow: auto; }
+  .matches code { white-space: normal; overflow-wrap: anywhere; }
+</style>

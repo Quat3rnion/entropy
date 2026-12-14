@@ -70,7 +70,10 @@ pub fn document() -> Value {
         }
         if path == "/api/cards/{card}/review/run" {
             operation["description"] = json!("Run the configured project reviewer on the specified verified candidate and apply its decision under the current publication policy. Requires the operator role.");
-            operation["responses"]["409"] = error_response("The requested candidate is not eligible for review or the reviewer is unavailable.");
+            operation["responses"]["409"] = json!({
+                "description": "Review refused. Only a credential_warning permits explicit operator confirmation.",
+                "content":{"application/json":{"schema":{"$ref":"#/components/schemas/ReviewConflict"}}}
+            });
         }
         if path == "/api/fs/save" {
             operation["responses"]["409"] = error_response(

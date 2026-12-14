@@ -625,6 +625,45 @@ fn a_verified_attempt_can_start_only_one_reviewer_even_after_reopen() {
 }
 
 #[test]
+fn only_sensitive_stops_allow_explicit_review_without_replaying_a_claim() {
+    for reason in [
+        StopReason::SensitiveEvidence,
+        StopReason::ReviewerUnavailable,
+    ] {
+        let f = Fixture::new();
+        assert!(f.board.stop_auto_review(&f.admission, reason).unwrap());
+        let mut manual = f.admission.clone();
+        manual.manual = true;
+        manual.implementer_session.clear();
+        let allowed = reason == StopReason::SensitiveEvidence;
+        assert_eq!(
+            matches!(
+                f.board.manual_review_preflight(&manual).unwrap(),
+                ManualPreflight::Ready(_)
+            ),
+            allowed
+        );
+        assert!(f
+            .board
+            .claim_auto_review(&f.admission, &f.session())
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            f.board
+                .claim_auto_review(&manual, &f.session())
+                .unwrap()
+                .is_some(),
+            allowed
+        );
+        assert!(f
+            .board
+            .claim_auto_review(&manual, &f.session())
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
 fn stop_without_session_is_durable_and_preserves_human_review() {
     let fixture = Fixture::new();
     let admission = &fixture.admission;

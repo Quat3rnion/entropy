@@ -51,6 +51,18 @@ card or request publication, including auto-merge if the project permits it.
 A request for changes can start a new implementation attempt. Check
 **Adversarial review records** for the result before you take further action.
 
+If the patch contains text that looks like a credential, the controller
+can stop the review before it sends the patch. Inspect the listed files
+and diff lines in **Candidate diff**. If every match is fake test data,
+check the provider and model, select the acknowledgment, and select
+**Review once**. This sends the full patch without redaction, even to a
+hosted provider, and applies the verdict. The controller records who
+approved the exception. It does not change future reviews.
+
+Only an operator or higher can confirm. If any match could be a real
+credential, cancel. The exception does not apply to known secrets,
+reviewer instructions, or automatic runs.
+
 In a patch-only project, a prerequisite can reach Done before its patch
 lands. A dependent child waits until Entropy can verify the prerequisite
 change in the Git base for that child. Entropy does not apply the patch

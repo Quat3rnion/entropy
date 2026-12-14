@@ -15,15 +15,35 @@ use serde_json::{json, Value};
 const SESSION_GOAL: &str = "Independent candidate review";
 
 impl Controller {
-    /// Run the configured reviewer once against the exact verified candidate
-    /// and apply its verdict. `publish_policy` must match the review state's
-    /// publication policy; a changed policy makes the action stale.
-    pub(crate) fn run_review_now(
+    #[cfg(test)]
+    fn run_review_now(
         &self,
         card_id: &str,
         attempt_id: &str,
         candidate_revision: &str,
         publish_policy: &str,
+    ) -> Result<Value, String> {
+        self.run_review_as(
+            card_id,
+            attempt_id,
+            candidate_revision,
+            publish_policy,
+            "local-operator",
+            None,
+        )
+    }
+
+    /// Run the configured reviewer once against the exact verified candidate
+    /// and apply its verdict. `publish_policy` must match the review state's
+    /// publication policy; a changed policy makes the action stale.
+    pub(crate) fn run_review_as(
+        &self,
+        card_id: &str,
+        attempt_id: &str,
+        candidate_revision: &str,
+        publish_policy: &str,
+        actor: &str,
+        confirmation: Option<&str>,
     ) -> Result<Value, String> {
         let expected_policy =
             Policy::from_key(publish_policy).ok_or("Select a valid publication policy.")?;
@@ -46,10 +66,24 @@ impl Controller {
             ManualPreflight::Ready(input) => input,
             ManualPreflight::Blocked(gate) => return Err(gate.message().to_owned()),
         };
-        let prepared = match PreparedReview::prepare(self, &admission, &profile, &agent, &input) {
+        let prepared = match PreparedReview::prepare_manual(
+            self,
+            &admission,
+            &profile,
+            &agent,
+            &input,
+            actor,
+            confirmation,
+        )
+        .map_err(|error| error.to_string())?
+        {
             Ok(prepared) => prepared,
-            Err(ReviewError::Busy) => return Err(ReviewError::Busy.to_string()),
-            Err(error) => return Err(error.to_string()),
+            Err(warning) => {
+                return Ok(json!({
+                    "error": "The patch may contain credentials. Confirm only if all matches are test data.",
+                    "credential_warning": warning,
+                }))
+            }
         };
 
         // The definition lock may fence admission records, never model I/O.
@@ -63,7 +97,10 @@ impl Controller {
                     &admission.reviewer.profile_id,
                 )
                 .map_err(|error| error.to_string())?;
-            match self.board.claim_auto_review(&admission, &session) {
+            match self
+                .board
+                .claim_review(&admission, &session, confirmation.map(|_| actor))
+            {
                 Ok(Some(claim)) => Ok(Some((session, claim))),
                 Ok(None) => {
                     self.sessions
@@ -330,6 +367,71 @@ mod tests {
 
     fn events(c: &Controller, card: &str) -> Vec<crate::board::Event> {
         c.board.events(card).unwrap()
+    }
+
+    #[test]
+    fn review_once_warns_before_sending_and_audits_only_the_approval() {
+        let (c, _, card, attempt, reviewer) = recovered_card(Policy::PatchOnly);
+        let patch = "diff --git a/test.rs b/test.rs\n--- a/test.rs\n+++ b/test.rs\n@@ -1 +1,2 @@ curl -H \"Authorization: Bearer $KEY\"\n-old\n+Bearer sk-test-fake-925\n+let fixture = \"sk-dummy\";\n";
+        c.board
+            .conn_for_events()
+            .unwrap()
+            .execute(
+                "UPDATE review_candidates SET patch=?1 WHERE attempt_id=?2",
+                rusqlite::params![json!({"text":patch,"truncated":false}).to_string(), attempt],
+            )
+            .unwrap();
+        let api = crate::server::Api::new(std::sync::Arc::new(c));
+        let path = format!("/api/cards/{card}/review/run");
+        let run = |body: &Value| {
+            let (code, response) = api.handle("POST", &path, &body.to_string());
+            (code, serde_json::from_str::<Value>(&response).unwrap())
+        };
+        let mut body = json!({"attempt_id":attempt, "candidate_revision":REVISION, "publish_policy":"patch_only"});
+        let (code, warning) = run(&body);
+        assert_eq!(code, 409);
+        let challenge = &warning["credential_warning"];
+        assert_eq!(challenge["model"], "review-fixture", "{warning}");
+        assert_eq!(challenge["hosted"], false);
+        assert_eq!(
+            challenge["locations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|loc| loc["line"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [4, 6, 7]
+        );
+        assert_eq!(challenge["provider"], "manual-reviewer");
+        assert!(!warning.to_string().contains("sk-test-fake"));
+        assert!(reviewer.try_recv().unwrap().is_none());
+        body["credential_confirmation"] = json!("wrong");
+        assert_ne!(run(&body).0, 200);
+        assert!(reviewer.try_recv().unwrap().is_none());
+        let confirmation = challenge["confirmation"].as_str().unwrap();
+        body["credential_confirmation"] = json!(confirmation);
+        std::thread::scope(|scope| {
+            let model =
+                scope.spawn(|| respond(&reviewer, json!({"role":"assistant","content":APPROVE})));
+            let (code, result) = run(&body);
+            assert_eq!(code, 200, "{result}");
+            let request = model.join().unwrap();
+            let evidence: Value =
+                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(evidence["patch"]["text"], patch);
+        });
+        assert_eq!(run(&body).0, 409);
+        assert!(reviewer.try_recv().unwrap().is_none());
+        let audit = events(&api.controller, &card)
+            .into_iter()
+            .find(|e| e.kind == "manual_review.claimed")
+            .unwrap();
+        assert!(!audit.detail.contains(confirmation));
+        assert!(!audit.detail.contains("sk-test-fake"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&audit.detail).unwrap()["credential_override_by"],
+            "local-operator"
+        );
     }
 
     #[test]

@@ -12,12 +12,14 @@ use crate::controller::Controller;
 use crate::event_memory::{credential_field, scrub_credential_patterns};
 use crate::model_routing::{ModelRoute, ModelTarget, PhaseTarget};
 use crate::profiles::Profile;
-use crate::provider_config::{AuthSource, ProviderConfig};
+use crate::provider_config::{AuthSource, ProviderConfig, ProviderKind};
 use crate::sessions::{Session, SessionStatus};
 use crate::spending::{self, RunSpend};
 use crate::usage::{UsageDetails, UsageKind};
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{json, Value};
 use std::fmt;
+use std::sync::LazyLock;
 
 const MAX_GUIDANCE_BYTES: usize = 8 * 1024;
 const MAX_REVIEW_BYTES: usize = 64 * 1024;
@@ -66,6 +68,7 @@ pub(crate) struct PreparedReview {
     system: String,
     request: ModelOnlyTurn,
     permit: OwnedPermit,
+    confirmed: bool,
 }
 
 /// Owns one request intent. Consuming it is the only inference entry point.
@@ -80,6 +83,7 @@ pub(crate) struct AdmittedReview<'a> {
     pin: Pin,
     claim: Option<&'a Claim>,
     credentials: Credentials,
+    confirmed: bool,
     input: &'a ReviewInput,
     system: String,
     permit: OwnedPermit,
@@ -95,55 +99,89 @@ impl PreparedReview {
         agent: &AgentDefinition,
         input: &ReviewInput,
     ) -> Result<Self, ReviewError> {
-        use ReviewError::{Denied, Unavailable};
-        if profile.archived
-            || !profile.specialist()
-            || profile.id != admission.reviewer.profile_id
-            || profile.project_id != admission.project_id
-            || profile.config.agent.as_deref() != Some(agent.name.as_str())
-            || agent.name != admission.reviewer.agent_name
-            || agent.scope != admission.reviewer.scope
-            || matches!(&agent.scope, AgentScope::Project(project) if *project != admission.project_id)
-        {
+        let setup = setup(c, admission, profile, agent, input)?;
+        check_payload(&setup.admission, input, &setup.system, &setup.creds)?;
+        let provider = setup.pin.target()?;
+        let request =
+            ModelOnlyTurn::new(setup.pin.offline || setup.pin.local_only, &provider, None)
+                .map_err(|_| {
+                    ReviewError::Unavailable("The reviewer model connection could not be prepared.")
+                })?;
+        Ok(Self {
+            admission: setup.admission,
+            binding: setup.binding,
+            pin: setup.pin,
+            evidence: input.user_message().into(),
+            system: setup.system,
+            request,
+            permit: setup.permit,
+            confirmed: false,
+        })
+    }
+
+    /// Prepare one explicit operator-run review. Heuristic credential shapes
+    /// that occur only inside the candidate patch are overridable: the first
+    /// call without a confirmation returns a warning challenge, and a call
+    /// with the exact confirmation for this actor, evidence, reviewer and
+    /// policy proceeds with the unchanged payload. Everything else stays a
+    /// hard rejection, exactly as in the strict automatic path.
+    pub(crate) fn prepare_manual(
+        c: &Controller,
+        admission: &Admission,
+        profile: &Profile,
+        agent: &AgentDefinition,
+        input: &ReviewInput,
+        actor: &str,
+        confirmation: Option<&str>,
+    ) -> Result<Result<Self, Value>, ReviewError> {
+        if !admission.manual || actor.is_empty() {
             return Err(ReviewError::Stale);
         }
-        let binding = profile
-            .config
-            .model
-            .clone()
-            .or_else(|| agent.explicit_default_model())
-            .unwrap_or_else(|| PhaseTarget::Route {
-                route: agent.name.clone(),
-            });
-        let pin = select(c, admission, &binding)?;
-        let provider = pin.target()?;
-        let permit = c
-            .gate
-            .try_acquire_owned(&provider.id)
-            .map_err(|e| match e {
-                GateError::Busy { max: 0, .. } => Denied("The reviewer provider is paused."),
-                GateError::Busy { .. } => ReviewError::Busy,
-                _ => Unavailable("The reviewer provider limit could not be checked."),
-            })?;
-        if !spending::review_precheck(c, &admission.project_id, &admission.card_id)
-            .map_err(|_| Unavailable("The automatic review spending limit could not be checked."))?
-        {
-            return Err(Denied("A spending limit prevents automatic review."));
+        let setup = setup(c, admission, profile, agent, input)?;
+        let scan = check_manual(&setup.admission, input, &setup.system, &setup.creds)?;
+        let provider = setup.pin.target()?;
+        let token = confirmation_token(
+            actor,
+            &setup.admission,
+            input.user_message(),
+            &setup.system,
+            &setup.pin,
+            &provider,
+        );
+        match confirmation {
+            // A confirmation is one-time proof for this exact binding; a
+            // wrong, stale, or extra token never reaches a request.
+            Some(provided) => {
+                if scan.locations.is_empty() || provided != token {
+                    return Err(ReviewError::Stale);
+                }
+            }
+            None if !scan.locations.is_empty() => {
+                return Ok(Err(json!({
+                    "confirmation": token,
+                    "provider": provider.name,
+                    "model": setup.pin.model,
+                    "hosted": matches!(provider.kind, ProviderKind::Hosted),
+                    "locations": scan.locations,
+                })));
+            }
+            None => {}
         }
-        let instructions = guidance(agent, input)?;
-        let creds = Credentials::load(c, &admission.project_id, &provider)?;
-        check_payload(admission, input, &instructions, &creds)?;
-        let request = ModelOnlyTurn::new(pin.offline || pin.local_only, &provider, None)
-            .map_err(|_| Unavailable("The reviewer model connection could not be prepared."))?;
-        Ok(Self {
-            admission: admission.clone(),
-            binding,
-            pin,
+        let request =
+            ModelOnlyTurn::new(setup.pin.offline || setup.pin.local_only, &provider, None)
+                .map_err(|_| {
+                    ReviewError::Unavailable("The reviewer model connection could not be prepared.")
+                })?;
+        Ok(Ok(Self {
+            admission: setup.admission,
+            binding: setup.binding,
+            pin: setup.pin,
             evidence: input.user_message().into(),
-            system: instructions,
+            system: setup.system,
             request,
-            permit,
-        })
+            permit: setup.permit,
+            confirmed: confirmation.is_some(),
+        }))
     }
 
     /// Call only after committing the fresh reviewer session and the Board
@@ -190,7 +228,11 @@ impl PreparedReview {
         }
         let provider = self.pin.target()?;
         let credentials = Credentials::load(c, project, &provider)?;
-        check_payload(&self.admission, input, &self.system, &credentials)?;
+        if self.confirmed {
+            check_manual(&self.admission, input, &self.system, &credentials)?;
+        } else {
+            check_payload(&self.admission, input, &self.system, &credentials)?;
+        }
         if !take_permission() {
             return Err(Stale);
         }
@@ -213,6 +255,7 @@ impl PreparedReview {
             pin: self.pin,
             claim: None,
             credentials,
+            confirmed: self.confirmed,
             input,
             system: self.system,
             permit: self.permit,
@@ -234,6 +277,19 @@ impl AdmittedReview<'_> {
             &self.controller.queue,
             self.permit,
             |retrying| {
+                if self.confirmed
+                    && (retrying
+                        || !Credentials::load(
+                            self.controller,
+                            &self.admission.project_id,
+                            &self.provider,
+                        )
+                        .is_ok_and(|creds| {
+                            check_manual(&self.admission, self.input, &self.system, &creds).is_ok()
+                        }))
+                {
+                    return false;
+                }
                 // Only unit fixtures admit without a durable claim, and
                 // they can send at most one request.
                 self.claim.map_or(cfg!(test) && !retrying, |claim| {
@@ -483,14 +539,17 @@ impl Credentials {
         Ok(Self { access, known })
     }
 
-    fn safe(&self, text: &str) -> bool {
+    fn no_known_secret(&self, text: &str) -> bool {
         self.access
             .iter()
             .chain(&self.known)
             .all(|secret| !text.contains(secret))
             && !text.contains("[redacted]")
             && !text.contains("[REDACTED]")
-            && scrub_credential_patterns(text) == text
+    }
+
+    fn safe(&self, text: &str) -> bool {
+        self.no_known_secret(text) && scrub_credential_patterns(text) == text
     }
 
     fn safe_json(&self, value: &Value) -> bool {
@@ -530,14 +589,9 @@ fn guidance(agent: &AgentDefinition, input: &ReviewInput) -> Result<String, Revi
     Ok(system)
 }
 
-fn check_payload(
-    admission: &Admission,
-    input: &ReviewInput,
-    system: &str,
-    creds: &Credentials,
-) -> Result<(), ReviewError> {
-    let message = input.user_message();
-    let decoded: Value = serde_json::from_str(message).map_err(|_| ReviewError::Stale)?;
+fn check_identifiers(admission: &Admission, input: &ReviewInput) -> Result<Value, ReviewError> {
+    let decoded: Value =
+        serde_json::from_str(input.user_message()).map_err(|_| ReviewError::Stale)?;
     if decoded["project_id"] != admission.project_id
         || decoded["card_id"] != admission.card_id
         || decoded["attempt_id"] != admission.attempt_id
@@ -545,11 +599,245 @@ fn check_payload(
     {
         return Err(ReviewError::Stale);
     }
+    Ok(decoded)
+}
+
+fn check_payload(
+    admission: &Admission,
+    input: &ReviewInput,
+    system: &str,
+    creds: &Credentials,
+) -> Result<(), ReviewError> {
+    let decoded = check_identifiers(admission, input)?;
     // All checks are comparisons; an altered candidate is never transmitted.
-    if !creds.safe(system) || !creds.safe(message) || !creds.safe_json(&decoded) {
+    if !creds.safe(system) || !creds.safe(input.user_message()) || !creds.safe_json(&decoded) {
         return Err(ReviewError::SensitiveEvidence);
     }
     Ok(())
+}
+
+/// Shared preflight for both review paths: the same binding checks, provider
+/// permit, spending precheck, guidance, and credentials. The payload check
+/// differs: automatic stays strict, manual classifies patch-only warnings.
+struct Setup {
+    admission: Admission,
+    binding: PhaseTarget,
+    pin: Pin,
+    permit: OwnedPermit,
+    system: String,
+    creds: Credentials,
+}
+
+fn setup(
+    c: &Controller,
+    admission: &Admission,
+    profile: &Profile,
+    agent: &AgentDefinition,
+    input: &ReviewInput,
+) -> Result<Setup, ReviewError> {
+    use ReviewError::{Denied, Unavailable};
+    if profile.archived
+        || !profile.specialist()
+        || profile.id != admission.reviewer.profile_id
+        || profile.project_id != admission.project_id
+        || profile.config.agent.as_deref() != Some(agent.name.as_str())
+        || agent.name != admission.reviewer.agent_name
+        || agent.scope != admission.reviewer.scope
+        || matches!(&agent.scope, AgentScope::Project(project) if *project != admission.project_id)
+    {
+        return Err(ReviewError::Stale);
+    }
+    let binding = profile
+        .config
+        .model
+        .clone()
+        .or_else(|| agent.explicit_default_model())
+        .unwrap_or_else(|| PhaseTarget::Route {
+            route: agent.name.clone(),
+        });
+    let pin = select(c, admission, &binding)?;
+    let provider = pin.target()?;
+    let permit = c
+        .gate
+        .try_acquire_owned(&provider.id)
+        .map_err(|e| match e {
+            GateError::Busy { max: 0, .. } => Denied("The reviewer provider is paused."),
+            GateError::Busy { .. } => ReviewError::Busy,
+            _ => Unavailable("The reviewer provider limit could not be checked."),
+        })?;
+    if !spending::review_precheck(c, &admission.project_id, &admission.card_id)
+        .map_err(|_| Unavailable("The automatic review spending limit could not be checked."))?
+    {
+        return Err(Denied("A spending limit prevents automatic review."));
+    }
+    let instructions = guidance(agent, input)?;
+    let creds = Credentials::load(c, &admission.project_id, &provider)?;
+    Ok(Setup {
+        admission: admission.clone(),
+        binding,
+        pin,
+        permit,
+        system: instructions,
+        creds,
+    })
+}
+
+/// One overridable credential location inside the candidate patch. The line
+/// is a one-based diff line, never a file line, and no matched text leaks.
+#[derive(Serialize)]
+struct WarningLocation {
+    path: String,
+    line: usize,
+}
+
+struct PatchScan {
+    locations: Vec<WarningLocation>,
+}
+
+const MAX_WARNING_LOCATIONS: usize = 32;
+
+/// Credential shapes the pattern scrubber deliberately misses (Bearer/Basic
+/// values and sk- keys) plus the recognized token prefixes. In a manual
+/// review they are overridable warnings inside the patch only; the automatic
+/// review never offers this override.
+static PATCH_CREDENTIALS: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+    regex_lite::Regex::new(
+        r"(?i)\bauthorization:[ \t]*bearer[ \t]+\$[a-z_][a-z0-9_]*\b|\b(?:gh[pousr]_|github_pat_|glpat-|xox[baprs]-|AKIA|eyJ|sk-)[A-Za-z0-9._/+~=-]+|\b(?:bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]+",
+    )
+    .expect("constant credential heuristic")
+});
+
+/// Classify the patch: heuristic spans that are not known secret or provider
+/// values are overridable warnings; every other sensitive byte stays strict.
+fn check_manual(
+    admission: &Admission,
+    input: &ReviewInput,
+    system: &str,
+    creds: &Credentials,
+) -> Result<PatchScan, ReviewError> {
+    let decoded = check_identifiers(admission, input)?;
+    if !creds.safe(system) || !creds.no_known_secret(input.user_message()) {
+        return Err(ReviewError::SensitiveEvidence);
+    }
+    let text = decoded["patch"]["text"]
+        .as_str()
+        .ok_or(ReviewError::SensitiveEvidence)?
+        .to_owned();
+    if !creds.no_known_secret(&text) || text.contains("PRIVATE KEY-----") {
+        return Err(ReviewError::SensitiveEvidence);
+    }
+    let spans: Vec<_> = PATCH_CREDENTIALS
+        .find_iter(&text)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    let locations = warning_locations(&text, &spans);
+    if locations.len() > MAX_WARNING_LOCATIONS {
+        return Err(ReviewError::Denied(
+            "Too many possible credential locations. Review the patch manually.",
+        ));
+    }
+    let mut probe = decoded;
+    probe["patch"]["text"] = Value::String(mask_ranges(&text, &spans));
+    if !creds.safe_json(&probe) || !creds.safe(&probe.to_string()) {
+        return Err(ReviewError::SensitiveEvidence);
+    }
+    Ok(PatchScan { locations })
+}
+
+fn warning_locations(patch: &str, spans: &[(usize, usize)]) -> Vec<WarningLocation> {
+    let mut locations = Vec::new();
+    let mut path = "unknown".to_string();
+    let mut cursor = 0;
+    let mut index = 0;
+    let mut last_line = 0;
+    let mut header = false;
+    for (number, line) in patch.split('\n').enumerate() {
+        let line_start = cursor;
+        let line_end = line_start + line.len();
+        cursor = line_end + 1;
+        if line.starts_with("diff --git ") {
+            header = true;
+            path = "unknown".to_owned();
+        }
+        if let Some(rest) = line.strip_prefix("+++ ").filter(|_| header) {
+            header = false;
+            let trimmed = rest.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 512
+                && !PATCH_CREDENTIALS.is_match(trimmed)
+                && scrub_credential_patterns(trimmed) == trimmed
+            {
+                path = trimmed.strip_prefix("b/").unwrap_or(trimmed).to_owned();
+            }
+        }
+        while index < spans.len() && spans[index].0 < line_end {
+            if spans[index].0 >= line_start
+                && number + 1 != last_line
+                && locations.len() <= MAX_WARNING_LOCATIONS
+            {
+                locations.push(WarningLocation {
+                    path: path.clone(),
+                    line: number + 1,
+                });
+                last_line = number + 1;
+            }
+            index += 1;
+        }
+    }
+    locations
+}
+
+/// Replace confirmed spans with spaces so the strict scrubber sees only the
+/// remaining evidence. Spans are sorted and non-overlapping.
+fn mask_ranges(text: &str, spans: &[(usize, usize)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in spans.iter().copied() {
+        out.push_str(&text[cursor..start]);
+        for _ in start..end {
+            out.push(' ');
+        }
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// One-time authorization digest. It binds the actor, the exact evidence and
+/// system prompt, the full admission, and the provider/model/endpoint plus
+/// policy flags, and it exposes no secret value.
+fn confirmation_token(
+    actor: &str,
+    admission: &Admission,
+    evidence: &str,
+    system: &str,
+    pin: &Pin,
+    provider: &ProviderConfig,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"entropy:manual-review-confirmation:v1\0");
+    let mut field = |value: &str| {
+        hash.update((value.len() as u64).to_le_bytes());
+        hash.update(value.as_bytes());
+    };
+    field(actor);
+    field(&serde_json::to_string(admission).expect("admission serializes"));
+    field(evidence);
+    field(system);
+    field(&pin.model);
+    field(&provider.id);
+    field(&provider.name);
+    field(&serde_json::to_string(&provider.kind).unwrap());
+    field(&serde_json::to_string(&provider.protocol).unwrap());
+    field(provider.endpoint.as_deref().unwrap_or(""));
+    for flag in [pin.offline, pin.local_only, pin.auto_triage] {
+        field(if flag { "1" } else { "0" });
+    }
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -840,6 +1128,147 @@ mod tests {
         assert!(server.try_recv().unwrap().is_none());
     }
 
+    #[test]
+    fn manual_review_warns_on_patch_credentials_without_leaking_or_retrying() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let f = Fixture::new(&server);
+        let input = f.input("+Bearer sk-test-fake-925\n+sk-live-abcdef012345\n+glpat-0123456789ab");
+        let warning = match f.prepare_manual(&input, "local-operator", None) {
+            Ok(Err(warning)) => warning,
+            Ok(Ok(_)) => panic!("expected a credential warning, got a prepared review"),
+            Err(error) => panic!("expected a credential warning, got error: {error}"),
+        };
+        assert_eq!(warning["provider"], f.provider.name);
+        assert_eq!(warning["model"], "review-model");
+        assert_eq!(warning["hosted"], true);
+        let confirmation = warning["confirmation"].as_str().unwrap();
+        assert_eq!(confirmation.len(), 64);
+        assert!(confirmation.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            warning["locations"],
+            json!([
+                {"path": "a", "line": 7},
+                {"path": "a", "line": 8},
+                {"path": "a", "line": 9},
+            ]),
+            "{warning}"
+        );
+        for leaked in ["Bearer", "sk-test-fake", "sk-live", "glpat-"] {
+            assert!(!warning.to_string().contains(leaked), "{warning}");
+        }
+        // A wrong token or a different actor never authorizes the send.
+        assert!(matches!(
+            f.prepare_manual(&input, "local-operator", Some("wrong")),
+            Err(ReviewError::Stale)
+        ));
+        assert!(matches!(
+            f.prepare_manual(&input, "other-operator", Some(confirmation)),
+            Err(ReviewError::Stale)
+        ));
+        // A stale confirmation (different evidence) is refused too.
+        let other = f.input("+Bearer sk-different-987654321");
+        assert!(matches!(
+            f.prepare_manual(&other, "local-operator", Some(confirmation)),
+            Err(ReviewError::Stale)
+        ));
+        // The exact confirmation proceeds with the unchanged evidence.
+        let prepared = f
+            .prepare_manual(&input, "local-operator", Some(confirmation))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.evidence, input.user_message());
+        assert!(server.try_recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn manual_warning_reports_a_local_provider_as_not_hosted() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut f = Fixture::new(&server);
+        f.provider.kind = ProviderKind::Local;
+        f.c.providers.upsert(&f.provider).unwrap();
+        let input = f.input("+Bearer sk-test-fake-925");
+        let warning = match f.prepare_manual(&input, "local-operator", None) {
+            Ok(Err(warning)) => warning,
+            Ok(Ok(_)) => panic!("expected a credential warning, got a prepared review"),
+            Err(error) => panic!("expected a credential warning, got error: {error}"),
+        };
+        assert_eq!(warning["hosted"], false);
+        assert_eq!(warning["model"], "review-model");
+    }
+
+    #[test]
+    fn manual_review_never_overrides_known_secrets_or_other_sensitive_evidence() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let f = Fixture::new(&server);
+        f.c.secrets
+            .save_named(&f.admission.project_id, "fixture", "sk-live-knownvalue123")
+            .unwrap();
+        for extra in [
+            "+sk-live-knownvalue123",
+            "[REDACTED]",
+            "-----BEGIN PRIVATE KEY-----",
+            "+authorization: Bearer sk-abcdef123456",
+        ] {
+            assert!(
+                matches!(
+                    f.prepare_manual(&f.input(extra), "local-operator", None),
+                    Err(ReviewError::SensitiveEvidence)
+                ),
+                "{extra}"
+            );
+        }
+        // A clean patch needs no confirmation at all.
+        assert!(matches!(
+            f.prepare_manual(&f.input(""), "local-operator", None),
+            Ok(Ok(_))
+        ));
+        assert!(server.try_recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn confirmed_manual_review_sends_the_exact_patch_once() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let f = Fixture::new(&server);
+        let input = f.input("+Bearer sk-test-fake-925");
+        let warning = match f.prepare_manual(&input, "local-operator", None) {
+            Ok(Err(warning)) => warning,
+            Ok(Ok(_)) => panic!("expected a credential warning, got a prepared review"),
+            Err(error) => panic!("expected a credential warning, got error: {error}"),
+        };
+        let confirmation = warning["confirmation"].as_str().unwrap().to_owned();
+        let session = f.session();
+        // Mirrors Claim::take_inference_permission: one admission per claim.
+        let permission = std::cell::Cell::new(true);
+        let (result, request) = capture(&server, reply(APPROVE), || {
+            let prepared = f
+                .prepare_manual(&input, "local-operator", Some(&confirmation))
+                .unwrap()
+                .unwrap();
+            let admitted =
+                prepared.admit_matching(&f.c, &input, &session, || permission.replace(false))?;
+            admitted.run()
+        });
+        assert_eq!(result.unwrap(), APPROVE);
+        let (path, body) = request.unwrap();
+        assert_eq!(path, "/v1/chat/completions");
+        let sent = body["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(sent, input.user_message());
+        let evidence: Value = serde_json::from_str(sent).unwrap();
+        assert_eq!(
+            evidence["patch"]["text"],
+            format!("{DIFF}+Bearer sk-test-fake-925\n")
+        );
+        // The approved transmission is never retried through this binding.
+        assert!(matches!(
+            f.prepare_manual(&input, "local-operator", Some(&confirmation))
+                .unwrap()
+                .unwrap()
+                .admit_matching(&f.c, &input, &session, || permission.replace(false)),
+            Err(ReviewError::Stale)
+        ));
+        assert!(server.try_recv().unwrap().is_none());
+    }
+
     struct Fixture {
         c: Controller,
         admission: Admission,
@@ -1055,6 +1484,25 @@ mod tests {
 
         fn prepare(&self, input: &ReviewInput) -> Result<PreparedReview, ReviewError> {
             PreparedReview::prepare(&self.c, &self.admission, &self.profile, &self.agent, input)
+        }
+
+        fn prepare_manual(
+            &self,
+            input: &ReviewInput,
+            actor: &str,
+            confirmation: Option<&str>,
+        ) -> Result<Result<PreparedReview, Value>, ReviewError> {
+            let mut admission = self.admission.clone();
+            admission.manual = true;
+            PreparedReview::prepare_manual(
+                &self.c,
+                &admission,
+                &self.profile,
+                &self.agent,
+                input,
+                actor,
+                confirmation,
+            )
         }
 
         fn session(&self) -> Session {

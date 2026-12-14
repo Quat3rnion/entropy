@@ -613,6 +613,23 @@ fn already_recorded(db: &Connection, attempt: &str) -> Result<bool, BoardError> 
     .map_err(board_io)
 }
 
+// A sensitive-evidence stop occurred before any model request. Only an
+// explicit review may recheck it. A claim always wins, even after a crash.
+fn review_consumed(db: &Connection, admission: &Admission) -> Result<bool, BoardError> {
+    if !admission.manual {
+        return already_recorded(db, &admission.attempt_id);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM auto_review_claims WHERE attempt_id=?1)
+         OR (EXISTS(SELECT 1 FROM auto_review_stops WHERE attempt_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM events WHERE card_id=?2 AND kind='auto_review.stopped'
+                AND json_extract(detail,'$.attempt_id')=?1 AND json_extract(detail,'$.candidate_revision')=?3
+                AND json_extract(detail,'$.reason_code')='sensitive_evidence'))",
+        params![admission.attempt_id, admission.card_id, admission.candidate_revision],
+        |row| row.get(0),
+    ).map_err(board_io)
+}
+
 fn live_claim(db: &Connection, claim: &Claim) -> Result<bool, BoardError> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM auto_review_claims WHERE attempt_id=?1 AND card_id=?2
@@ -769,6 +786,18 @@ impl Board {
         admission: &Admission,
         reviewer_session: &Session,
     ) -> Result<Option<Claim>, BoardError> {
+        self.claim_review(admission, reviewer_session, None)
+    }
+
+    pub(crate) fn claim_review(
+        &self,
+        admission: &Admission,
+        reviewer_session: &Session,
+        override_by: Option<&str>,
+    ) -> Result<Option<Claim>, BoardError> {
+        if override_by.is_some() && !admission.manual {
+            return Ok(None);
+        }
         if !admission.accepts_session(reviewer_session) {
             return Ok(None);
         }
@@ -776,7 +805,7 @@ impl Board {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
-        if already_recorded(&tx, &admission.attempt_id)? {
+        if review_consumed(&tx, admission)? {
             return Ok(None);
         }
         let Some(checked) = review_checked(&tx, admission)? else {
@@ -802,6 +831,15 @@ impl Board {
         {
             return Ok(None);
         }
+        let mut detail = json!({
+            "attempt_id": admission.attempt_id,
+            "candidate_revision": admission.candidate_revision,
+            "reviewer_profile": admission.reviewer.profile_id,
+            "reviewer_session": reviewer_session.id,
+        });
+        if let Some(actor) = override_by {
+            detail["credential_override_by"] = json!(actor);
+        }
         Self::event(
             &tx,
             &admission.card_id,
@@ -810,13 +848,7 @@ impl Board {
             } else {
                 "auto_review.claimed"
             },
-            &json!({
-                "attempt_id": admission.attempt_id,
-                "candidate_revision": admission.candidate_revision,
-                "reviewer_profile": admission.reviewer.profile_id,
-                "reviewer_session": reviewer_session.id,
-            })
-            .to_string(),
+            &detail.to_string(),
         )?;
         tx.commit().map_err(board_io)?;
         Ok(Some(Claim {
@@ -875,7 +907,7 @@ impl Board {
     ) -> Result<ManualPreflight, BoardError> {
         let mut db = self.lock()?;
         let tx = db.transaction().map_err(board_io)?;
-        if already_recorded(&tx, &admission.attempt_id)? {
+        if review_consumed(&tx, admission)? {
             return Ok(ManualPreflight::Blocked(ManualGate::AlreadyRecorded));
         }
         let card = Board::card_in(&tx, &admission.card_id)?;
