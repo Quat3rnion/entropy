@@ -17,6 +17,12 @@ enum Claim {
     Recorded(bool, String),
 }
 
+fn elapsed_minutes(now: DateTime<Utc>, started_at: &str) -> i64 {
+    DateTime::parse_from_rfc3339(started_at)
+        .map(|started| (now - started.with_timezone(&Utc)).num_minutes().max(1))
+        .unwrap_or(1)
+}
+
 fn claim(
     c: &Controller,
     snapshot: &Schedule,
@@ -38,17 +44,28 @@ fn claim(
     {
         return Ok(Claim::Recorded(false, "Heartbeat is no longer due.".into()));
     }
-    let busy: bool = tx
+    // A pending heartbeat blocks this goal until it records a result. Its
+    // age is evidence of a wait, not proof that the worker exited: never
+    // admit a second heartbeat on elapsed time alone, never rewrite the row
+    // and never replay its effects. The refusal carries the age, the
+    // uncertainty and the reconciliation path.
+    let pending: Option<String> = tx
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM goal_heartbeats WHERE goal_id = ?1 AND ok IS NULL)",
+            "SELECT MIN(started_at) FROM goal_heartbeats WHERE goal_id = ?1 AND ok IS NULL",
             [id],
             |r| r.get(0),
         )
         .map_err(error)?;
-    if busy {
+    if let Some(started) = pending {
+        let minutes = elapsed_minutes(now, &started);
         return Ok(Claim::Recorded(
             false,
-            "A heartbeat is already running.".into(),
+            format!(
+                "A heartbeat has been running for {minutes} min. It may still be running, and \
+                 this age is not proof that it exited. No second heartbeat was started and no \
+                 effects were replayed. It records its own result when it finishes; a controller \
+                 restart marks interrupted heartbeats failed."
+            ),
         ));
     }
     let slot = if schedule.next_at <= now {
@@ -431,4 +448,143 @@ fn apply(c: &Controller, start: &Goal, key: &str, action: Action) -> Result<Stri
     save(&tx, &goal)?;
     tx.commit().map_err(error)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::{AgentDefinition, AgentScope};
+    use crate::controller::Controller;
+
+    fn goal(c: &Controller) -> (String, String, String) {
+        let project = c.board.create_project("goals-stale").unwrap().id;
+        let agent = AgentDefinition {
+            name: "keeper".into(),
+            scope: AgentScope::Project(project.clone()),
+            ..c.agents.global().unwrap()
+        };
+        c.agents.upsert(&agent).unwrap();
+        let input: Input = serde_json::from_value(json!({
+            "title":"Keep", "objective":"Watch.", "owner":"keeper",
+            "criteria":["ok"], "kind":{"type":"interval","seconds":60},
+            "limit_usd":null, "card_ids":[]
+        }))
+        .unwrap();
+        let view = crate::goals::create(c, &project, input).unwrap();
+        (
+            project,
+            view["id"].as_str().unwrap().to_owned(),
+            view["schedule"]["id"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    fn seed_pending(c: &Controller, goal_id: &str, id: &str, started: DateTime<Utc>) {
+        c.schedules
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO goal_heartbeats (id, goal_id, started_at, ok, detail)
+                 VALUES (?1, ?2, ?3, NULL, NULL)",
+                params![id, goal_id, started.to_rfc3339()],
+            )
+            .unwrap();
+    }
+
+    fn rows(c: &Controller, goal_id: &str) -> Vec<(String, Option<bool>, Option<String>)> {
+        let conn = c.schedules.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, ok, detail FROM goal_heartbeats WHERE goal_id = ?1 ORDER BY rowid")
+            .unwrap();
+        stmt.query_map([goal_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<bool>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_pending_heartbeat_blocks_with_age_uncertainty_and_guidance() {
+        let c = Controller::open_fixture(&Controller::scratch("heartbeat-fresh"), 1).unwrap();
+        let (_project, goal_id, schedule) = goal(&c);
+        let past = Utc::now() - chrono::Duration::minutes(5);
+        c.schedules.mark_run(&schedule, past).unwrap();
+        seed_pending(&c, &goal_id, "hb-fresh", past);
+        let runs = c.run_due_schedules().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert!(!runs[0].ok);
+        for needle in ["running for", "not proof", "restart"] {
+            assert!(runs[0].detail.contains(needle), "{}", runs[0].detail);
+        }
+        let all = rows(&c, &goal_id);
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].1, None, "the pending row is untouched: {all:?}");
+    }
+
+    #[test]
+    fn simultaneous_stale_claims_admit_no_second_heartbeat_and_completion_still_lands() {
+        let c = Controller::open_fixture(&Controller::scratch("heartbeat-stale-race"), 1).unwrap();
+        let (_project, goal_id, schedule) = goal(&c);
+        let past = Utc::now() - chrono::Duration::hours(2);
+        c.schedules.mark_run(&schedule, past).unwrap();
+        seed_pending(&c, &goal_id, "hb-stale", past);
+        let results = std::thread::scope(|scope| {
+            let a = scope.spawn(|| c.run_due_schedules().unwrap());
+            let b = scope.spawn(|| c.run_due_schedules().unwrap());
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        for runs in [results.0, results.1] {
+            assert_eq!(runs.len(), 1);
+            assert!(!runs[0].ok);
+            assert!(runs[0].detail.contains("not proof"), "{}", runs[0].detail);
+        }
+        let all = rows(&c, &goal_id);
+        assert_eq!(all.len(), 1, "a second heartbeat was admitted: {all:?}");
+        assert_eq!(all[0].1, None, "the pending row was rewritten: {all:?}");
+        // The legitimate worker's late completion still lands on the
+        // untouched row: blocking must not lose it.
+        let applied = c
+            .schedules
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE goal_heartbeats SET ok = 1, detail = 'done'
+                 WHERE id = 'hb-stale' AND ok IS NULL",
+                [],
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
+        // Existing recovery: a restart still fails anything left pending.
+        seed_pending(
+            &c,
+            &goal_id,
+            "hb-abandoned",
+            Utc::now() - chrono::Duration::hours(3),
+        );
+        crate::goals::recover(&c.schedules).unwrap();
+        let all = rows(&c, &goal_id);
+        let abandoned = all
+            .iter()
+            .find(|(id, ..)| id == "hb-abandoned")
+            .expect("the abandoned row stays persisted");
+        assert_eq!(abandoned.1, Some(false), "{abandoned:?}");
+        assert!(
+            abandoned
+                .2
+                .as_deref()
+                .unwrap()
+                .contains("Interrupted by a controller restart"),
+            "{:?}",
+            abandoned.2
+        );
+        assert_eq!(
+            all.iter().find(|(id, ..)| id == "hb-stale").unwrap().1,
+            Some(true),
+            "a completed heartbeat is not rewritten by recovery"
+        );
+    }
 }

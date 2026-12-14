@@ -25,6 +25,57 @@ pub(crate) struct AutoSweepProjectReport {
     outcomes: Vec<CardRunOutcome>,
 }
 
+/// The message a panicking worker left, bounded to what the payload carries.
+fn panic_evidence(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&'static str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "panic without a message".to_string()
+    }
+}
+
+/// Settle a dispatch worker's end after `catch_unwind`. Before the
+/// reservation is reported the caller still owns the receipt. After the
+/// reservation every ending without a receipt is persisted for the operator:
+/// the attempt stays open for reconciliation, nothing is replayed and the
+/// card is not released automatically.
+fn settle_worker_end(
+    owner: &Controller,
+    started: &Cell<bool>,
+    send: &std::sync::mpsc::Sender<Result<(), AdmissionRefusal>>,
+    card: &str,
+    result: Result<Result<(), AdmissionRefusal>, Box<dyn std::any::Any + Send>>,
+) {
+    match result {
+        Ok(Ok(())) if !started.get() => {
+            let _ = send.send(Ok(()));
+        }
+        Ok(Err(reason)) => {
+            if !started.get() {
+                let _ = send.send(Err(reason));
+            } else {
+                owner.report_dispatch_failure(card, &reason.reason);
+            }
+        }
+        Ok(Ok(())) => {}
+        Err(payload) => {
+            let evidence = panic_evidence(payload.as_ref());
+            if !started.get() {
+                let _ = send.send(Err(AdmissionRefusal::waiting(format!(
+                    "the dispatch worker ended before reserving: {evidence}"
+                ))));
+            } else {
+                owner.report_dispatch_failure(
+                    card,
+                    &format!("the dispatch worker ended after reserving: {evidence}"),
+                );
+            }
+        }
+    }
+}
+
 pub(crate) struct AdmissionRefusal {
     pub(crate) reason: String,
     pub(crate) temporary: bool,
@@ -99,6 +150,22 @@ fn human_asked_for_changes(events: &[crate::board::Event]) -> bool {
 }
 
 impl Controller {
+    /// Persist the evidence for a dispatched worker that ended after its
+    /// reservation without a completion receipt. The attempt stays open for
+    /// reconciliation and the operator: nothing is replayed and the card is
+    /// not released automatically.
+    fn report_dispatch_failure(&self, card: &str, detail: &str) {
+        let text = format!("Could not finish dispatched card {card}: {detail}");
+        eprintln!("{text}");
+        let _ = self.notifications.append(
+            crate::notifications::NotificationKind::Failed,
+            "Dispatch ended without a receipt",
+            &text,
+            Some(card),
+            None,
+        );
+    }
+
     pub(crate) fn resume_interaction(
         &self,
         item: &crate::interactions::Interaction,
@@ -972,22 +1039,20 @@ impl Controller {
                 std::thread::Builder::new()
                     .spawn(move || {
                         let started = Cell::new(false);
-                        let result = owner.run_dispatched_card(
-                            &card,
-                            &attempt,
-                            expected_profile,
-                            queue_head.as_deref(),
-                            unattended,
-                            &|| {
-                                started.set(true);
-                                let _ = send.send(Ok(()));
-                            },
-                        );
-                        if !started.get() {
-                            let _ = send.send(result);
-                        } else if let Err(reason) = result {
-                            eprintln!("Could not finish dispatched card {card}: {}", reason.reason);
-                        }
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            owner.run_dispatched_card(
+                                &card,
+                                &attempt,
+                                expected_profile,
+                                queue_head.as_deref(),
+                                unattended,
+                                &|| {
+                                    started.set(true);
+                                    let _ = send.send(Ok(()));
+                                },
+                            )
+                        }));
+                        settle_worker_end(&owner, &started, &send, &card, result);
                     })
                     .map_err(|error| {
                         AdmissionRefusal::waiting(format!(

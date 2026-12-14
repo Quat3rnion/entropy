@@ -2,7 +2,12 @@
 //! stale database cannot authorize a signal to a reused process ID. This
 //! tracks an ordinary process session, not programs that detach with setsid.
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path, thread, time::Duration};
+use std::{io, path::Path, thread, time::Duration, time::Instant};
+
+/// The kill loop waits at most this long for members to disappear. A member
+/// that survives SIGKILL is stuck; the timeout is evidence of a wait, not
+/// proof of exit, so callers must not treat it as a completed cleanup.
+pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Group {
@@ -63,12 +68,20 @@ impl Group {
     }
 
     pub(crate) fn stop(&self) -> io::Result<()> {
+        self.stop_within(STOP_TIMEOUT)
+    }
+
+    /// Kill every member and wait until the group is empty, at most `limit`.
+    /// On timeout the error names the leader, the wait and the members still
+    /// present; the group is not empty and the resource is still in use.
+    pub(crate) fn stop_within(&self, limit: Duration) -> io::Result<()> {
+        let began = Instant::now();
         loop {
             let members = self.members()?;
             if members.is_empty() {
                 return Ok(());
             }
-            for pid in members {
+            for pid in members.iter().copied() {
                 // A pidfd cannot signal a different process if a member
                 // exits between enumeration and the signal.
                 let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
@@ -98,11 +111,43 @@ impl Group {
                     libc::close(fd as i32);
                 }
             }
+            if began.elapsed() >= limit {
+                return Err(io::Error::other(format!(
+                    "process group {} did not stop within {}s; members still present: {members:?}",
+                    self.leader,
+                    limit.as_secs()
+                )));
+            }
             thread::sleep(Duration::from_millis(25));
         }
     }
 
     pub(crate) fn is_empty(&self) -> io::Result<bool> {
         self.members().map(|members| members.is_empty())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    #[test]
+    fn stop_waits_bounded_and_reports_surviving_members() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = Group::observe(child.id()).unwrap();
+        // A zero limit reports the wait with evidence instead of assuming
+        // the member is gone.
+        let err = group.stop_within(Duration::ZERO).unwrap_err().to_string();
+        assert!(err.contains(&child.id().to_string()), "{err}");
+        assert!(err.contains("members still present"), "{err}");
+        // The bounded stop still kills the member when given the full window.
+        group.stop().unwrap();
+        assert!(!child.wait().unwrap().success());
     }
 }

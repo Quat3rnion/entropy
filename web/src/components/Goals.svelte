@@ -204,7 +204,7 @@
         <p class="hint">Owner: {clean(detail.owner)}</p>
         {#if detail.budget_pause}<p class="note warn" role="status">{clean(detail.budget_pause)}</p>{/if}
         {#if detail.last_heartbeat?.ok === false}<p class="note warn" role="status">{clean(detail.last_heartbeat.detail)}</p>
-        {:else if detail.last_heartbeat?.ok === null}<p class="note info" role="status">Heartbeat in progress.</p>{/if}
+        {:else if detail.last_heartbeat?.ok === null}<p class="note info" role="status">Heartbeat in progress (started {stamp(detail.last_heartbeat.started_at)}). A slow heartbeat is not proof that its worker exited; it records its own result when it finishes, and a controller restart marks interrupted heartbeats failed.</p>{/if}
         <h4>Success criteria</h4>
         <ul class="plain stack tight">
           {#each detail.criteria as criterion (criterion.id)}

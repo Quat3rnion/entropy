@@ -608,6 +608,26 @@ impl Store {
         backfill: u64,
         now: i64,
     ) -> Result<(), String> {
+        self.advance_with_timeout(
+            tx,
+            resource,
+            capacity,
+            backfill,
+            now,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            process::STOP_TIMEOUT,
+        )
+    }
+
+    fn advance_with_timeout(
+        &self,
+        tx: &Transaction<'_>,
+        resource: &str,
+        capacity: usize,
+        backfill: u64,
+        now: i64,
+        #[cfg(any(target_os = "linux", target_os = "android"))] timeout: std::time::Duration,
+    ) -> Result<(), String> {
         tx.execute(
             "UPDATE tickets SET state='expired', ended=?2,
              reason=CASE WHEN state='waiting' AND wait_until<=?2 THEN 'Maximum wait for a resource slot reached.'
@@ -631,6 +651,10 @@ impl Store {
         {
             let id = id.map_err(error)?;
             if !active.contains(&id) {
+                // A stuck member makes the kill loop time out. That is
+                // evidence of a wait, not proof of exit: keep the ticket and
+                // its group recorded and retry on a later sweep instead of
+                // freeing a resource that may still be in use.
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 if let Some(group) = tx
                     .query_row(
@@ -642,12 +666,17 @@ impl Store {
                     .map_err(error)?
                 {
                     let group: process::Group = serde_json::from_str(&group).map_err(error)?;
-                    group.stop().map_err(error)?;
+                    if let Err(err) = group.stop_within(timeout) {
+                        tx.execute("UPDATE tickets SET reason=?2 WHERE id=?1",
+                            params![id,format!("Cleanup pending: {err}. Ticket retained until exit is confirmed.")])
+                            .map_err(error)?;
+                        continue;
+                    }
                 }
                 tx.execute("DELETE FROM runner_groups WHERE ticket=?1", [&id])
                     .map_err(error)?;
                 tx.execute("UPDATE tickets SET state='expired',ended=?2,reason='Command runner ended without a receipt.'
-                    WHERE id=?1", params![id,now]).map_err(error)?;
+                        WHERE id=?1", params![id,now]).map_err(error)?;
             }
         }
         drop(active);
@@ -1330,5 +1359,68 @@ mod review_tests {
             resource(&s.snapshot().unwrap(), "gpu").holders.is_empty(),
             "stopped ticket has no live runner"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_timed_out_group_keeps_its_ticket_held_with_evidence() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        let s = store();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let identity =
+            serde_json::to_string(&process::Group::observe(child.id()).unwrap()).unwrap();
+        s.change(|tx, now| {
+            tx.execute(
+                "INSERT INTO tickets (seq, id, resource, instance, run_id, exclusive, state,
+                     created, polled, wait_until, due, hold, command, started)
+                 VALUES (1, 't-sweep-timeout', 'build', ?1, 'run-x', 0, 'held',
+                     ?2, ?2, ?2, ?3, 0, 1, 1)",
+                params![s.instance, now, now + 600_000],
+            )
+            .map_err(error)?;
+            tx.execute(
+                "INSERT INTO runner_groups (ticket, identity) VALUES ('t-sweep-timeout', ?1)",
+                [identity],
+            )
+            .map_err(error)?;
+            Ok(())
+        })
+        .unwrap();
+        // A zero-second kill window cannot reap the member: the sweep must
+        // report the wait, keep the ticket held and retain the evidence.
+        let result = s.change(|tx, now| {
+            let capacity = Store::resource_capacity(tx, "build")?;
+            s.advance_with_timeout(tx, "build", capacity, 0, now, std::time::Duration::ZERO)
+        });
+        result.unwrap();
+        let conn = s.db.lock().unwrap();
+        let (state, reason): (String, String) = conn
+            .query_row(
+                "SELECT state, COALESCE(reason,'') FROM tickets WHERE id='t-sweep-timeout'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "held", "a timed-out group must not free the ticket");
+        assert!(reason.contains("did not stop within"), "{reason}");
+        let kept: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runner_groups WHERE ticket='t-sweep-timeout')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            kept,
+            "the group evidence must stay recorded for a later sweep"
+        );
+        drop(conn);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

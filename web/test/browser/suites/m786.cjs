@@ -21,6 +21,7 @@ module.exports = suite('m786', [
         assert.deepEqual(body.card_ids, [linked.id]);
         assert.deepEqual(body.criteria, ['Build passes', 'Review accepted']);
         goal = {...body, id: 'goal-m786', status: 'active',
+          last_heartbeat: {started_at: '2026-12-03T08:00:00Z', ok: null, detail: null},
           schedule: {kind: body.kind, enabled: true, next_at: '2026-12-03T10:00:00Z'},
           notes: [], criteria: body.criteria.map((text, i) => ({text, id: i + 1, checked: false})),
           cards: [{id: linked.id, title: linked.title, status: linked.status}],
@@ -70,6 +71,9 @@ module.exports = suite('m786', [
       await goals.getByLabel('Spending limit (USD)').fill('2');
       await goals.getByRole('button', {name: 'Save goal'}).click();
       await detail().getByText('Ship the demo.', {exact: true}).waitFor();
+      const pending = detail().getByText(/Heartbeat in progress .*not proof that its worker exited/);
+      await pending.waitFor();
+      await t.shot(`goal-pending-${t.vpName}.png`);
       await goals.getByText('2026-12-03 10:00:00Z', {exact: true}).waitFor();
       await detail().getByRole('button', {name: 'Edit goal'}).click();
       await goals.getByLabel('Objective').fill('Ship the demo and check logs.');
@@ -79,6 +83,7 @@ module.exports = suite('m786', [
       await detail().getByRole('button', {name: 'Resume heartbeats'}).waitFor();
       await detail().getByRole('button', {name: 'Run heartbeat now'}).click();
       await detail().getByText('Checked CI.').waitFor();
+      await pending.waitFor({state: 'hidden'});
       await detail().getByText('CI passed.').waitFor();
       await detail().getByRole('button', {name: linked.title, exact: true}).waitFor();
       await goals.getByText('Check the release notes.').waitFor();

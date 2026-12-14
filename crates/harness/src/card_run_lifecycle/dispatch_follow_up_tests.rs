@@ -632,3 +632,57 @@ fn one_failing_project_does_not_stop_the_sweep_of_the_next_project() {
         "an earlier project's error stopped the sweep"
     );
 }
+
+#[test]
+fn a_panicked_worker_after_reservation_is_persisted_and_not_swallowed() {
+    let c = Controller::open_fixture(&Controller::scratch("worker-settle-after"), 1).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let started = Cell::new(true);
+    let payload: Box<dyn std::any::Any + Send> =
+        Box::new("fixture panic after dispatch reservation");
+    super::settle_worker_end(&c, &started, &send, "card-settle-after", Err(payload));
+    drop(send);
+    let rows = c.notifications.list(false).unwrap();
+    let row = rows
+        .iter()
+        .find(|n| n.card_id.as_deref() == Some("card-settle-after"))
+        .expect("a panicking worker after reservation leaves persisted evidence");
+    assert_eq!(row.kind, crate::notifications::NotificationKind::Failed);
+    assert!(
+        row.body
+            .contains("fixture panic after dispatch reservation"),
+        "{}",
+        row.body
+    );
+    assert!(
+        receive.try_recv().is_err(),
+        "no receipt is delivered once the reservation is reported"
+    );
+}
+
+#[test]
+fn a_panicked_worker_before_reservation_reports_a_waiting_refusal() {
+    let c = Controller::open_fixture(&Controller::scratch("worker-settle-before"), 1).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let started = Cell::new(false);
+    let payload: Box<dyn std::any::Any + Send> = Box::new("fixture panic before reservation");
+    super::settle_worker_end(&c, &started, &send, "card-settle-before", Err(payload));
+    drop(send);
+    let refusal = receive.recv().expect("the caller still owns the receipt");
+    assert!(refusal.is_err());
+    assert!(
+        refusal
+            .unwrap_err()
+            .reason
+            .contains("ended before reserving"),
+        "the refusal must name the wait"
+    );
+    assert!(
+        c.notifications
+            .list(false)
+            .unwrap()
+            .iter()
+            .all(|n| n.card_id.as_deref() != Some("card-settle-before")),
+        "a pre-reservation panic is a refusal, not a persisted failure"
+    );
+}
