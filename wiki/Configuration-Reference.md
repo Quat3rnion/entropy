@@ -2,6 +2,10 @@
 
 This page lists operator-facing environment variables and profile defaults. Set controller variables in the controller process environment. Do not put secret values in project files or chat.
 
+## Usage export limit
+
+`GET /api/usage/export` returns one snapshot of the usage ledger. The JSON array of records can contain up to 64 MiB (67,108,864 bytes), including the brackets. If the array exceeds this limit, the controller returns an error instead of a partial export.
+
 ## Controller and installer variables
 
 | Variable | Default or behavior |

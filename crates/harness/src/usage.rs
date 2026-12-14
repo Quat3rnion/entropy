@@ -157,6 +157,15 @@ pub(crate) struct StatsRecord {
     pub details: UsageDetails,
 }
 
+/// Receives `stats_records` rows in bounded pages, oldest first, so callers
+/// can aggregate large ledgers without materializing every record.
+pub(crate) type StatsPageSink<'a> = &'a mut dyn FnMut(Vec<StatsRecord>) -> Result<(), String>;
+
+/// An export larger than this fails the whole export instead of growing
+/// without bound. 64 MiB covers a 100k-record ledger (about 29 MB) with room
+/// to spare; a larger ledger must be narrowed or exported elsewhere.
+pub(crate) const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageSummary {
     pub input_tokens: u64,
@@ -228,6 +237,9 @@ UsageLedger(UsageStorage, SqliteUsageLedger) -> String;
     /// The rows of one attempt, oldest first. The attempt ID is indexed.
     pub(crate) fn attempt_records(&self, attempt: &str) -> Result<Vec<StatsRecord>, String>;
     pub(crate) fn stats_records(&self, project: Option<&str>, provider: Option<&str>, model: Option<&str>, kind: Option<&str>, phase: Option<crate::model_routing::RunPhase>, from: Option<DateTime<Utc>>, to: DateTime<Utc>, with_tools: bool) -> Result<Vec<StatsRecord>, String>;
+    /// The rows of `stats_records` delivered in bounded pages, oldest first.
+    /// A stable dataset yields the same order and content as one large page.
+    pub(crate) fn stats_records_stream(&self, project: Option<&str>, provider: Option<&str>, model: Option<&str>, kind: Option<&str>, phase: Option<crate::model_routing::RunPhase>, from: Option<DateTime<Utc>>, to: DateTime<Utc>, with_tools: bool, page_size: usize, sink: StatsPageSink) -> Result<(), String>;
     /// Store the latest context snapshot for its scope, replacing the last.
     pub fn record_context(&self, snapshot: &ContextSnapshot) -> Result<(), String>;
     /// Latest snapshots for several ids of one scope; ids never measured are
@@ -235,6 +247,8 @@ UsageLedger(UsageStorage, SqliteUsageLedger) -> String;
     pub fn contexts(&self, scope: &str, ids: &[String]) -> Result<Vec<ContextSnapshot>, String>;
     pub(crate) fn summary_selected(&self, selection: UsageSelection<'_>, comparison: Option<&CodexComparison<'_>>) -> Result<(UsageSummary, Option<f64>), String>;
     /// Export a JSON array of records, ordered by timestamp and then ID.
+    /// Fails whole (no partial export) when the result exceeds
+    /// [`MAX_EXPORT_BYTES`].
     pub fn export_json(&self) -> Result<String, String>;
 }
 
@@ -609,6 +623,39 @@ impl SqliteUsageLedger {
         to: DateTime<Utc>,
         with_tools: bool,
     ) -> Result<Vec<StatsRecord>, String> {
+        let mut records = Vec::new();
+        self.stats_records_stream(
+            project,
+            provider,
+            model,
+            kind,
+            phase,
+            from,
+            to,
+            with_tools,
+            usize::MAX,
+            &mut |page| {
+                records.extend(page);
+                Ok(())
+            },
+        )?;
+        Ok(records)
+    }
+
+    fn stats_records_stream(
+        &self,
+        project: Option<&str>,
+        provider: Option<&str>,
+        model: Option<&str>,
+        kind: Option<&str>,
+        phase: Option<crate::model_routing::RunPhase>,
+        from: Option<DateTime<Utc>>,
+        to: DateTime<Utc>,
+        with_tools: bool,
+        page_size: usize,
+        sink: StatsPageSink,
+    ) -> Result<(), String> {
+        let page = page_size.min(1 << 20);
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
@@ -650,7 +697,7 @@ impl SqliteUsageLedger {
         let mut tools_stmt = conn
             .prepare("SELECT tool, calls, errors FROM usage_tool_counts WHERE record_id = ?1")
             .map_err(ledger_error)?;
-        let mut records = Vec::new();
+        let mut buffered: Vec<StatsRecord> = Vec::new();
         for row in rows {
             let mut row = row.map_err(ledger_error)?;
             if from.is_some_and(|from| row.usage.recorded_at < from) || row.usage.recorded_at > to {
@@ -671,9 +718,15 @@ impl SqliteUsageLedger {
                     .collect::<Result<_, _>>()
                     .map_err(ledger_error)?;
             }
-            records.push(row);
+            buffered.push(row);
+            if buffered.len() >= page {
+                sink(std::mem::take(&mut buffered))?;
+            }
         }
-        Ok(records)
+        if !buffered.is_empty() {
+            sink(buffered)?;
+        }
+        Ok(())
     }
 
     fn attempt_records(&self, attempt: &str) -> Result<Vec<StatsRecord>, String> {
@@ -777,7 +830,11 @@ impl SqliteUsageLedger {
                  FROM usage_records ORDER BY recorded_at, id",
             )
             .map_err(ledger_error)?;
-        let records = stmt
+        // Serialize record by record: the intermediate value vector would
+        // double peak memory on large ledgers.
+        let mut out = String::from("[");
+        let mut first = true;
+        for row in stmt
             .query_map([], |row| {
                 let record = read_record(row)?;
                 let kind: String = row.get(12)?;
@@ -786,23 +843,30 @@ impl SqliteUsageLedger {
                 Ok((record, kind, parent, estimated))
             })
             .map_err(ledger_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(ledger_error)?;
-        let records: Vec<_> = records
-            .into_iter()
-            .map(|(record, kind, parent, estimated)| {
-                let mut row = serde_json::json!(record);
-                if let Some(parent) = parent {
-                    row["kind"] = serde_json::json!(kind);
-                    row["parent_session_id"] = serde_json::json!(parent);
-                }
-                if estimated {
-                    row["estimated"] = serde_json::json!(estimated);
-                }
-                row
-            })
-            .collect();
-        serde_json::to_string(&records).map_err(ledger_error)
+        {
+            let (record, kind, parent, estimated) = row.map_err(ledger_error)?;
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            let mut value = serde_json::to_value(&record).map_err(ledger_error)?;
+            if let Some(parent) = parent {
+                value["kind"] = serde_json::json!(kind);
+                value["parent_session_id"] = serde_json::json!(parent);
+            }
+            if estimated {
+                value["estimated"] = serde_json::json!(estimated);
+            }
+            out.push_str(&serde_json::to_string(&value).map_err(ledger_error)?);
+            // Reserve the final byte for the closing bracket.
+            if out.len() >= MAX_EXPORT_BYTES {
+                return Err(format!(
+                    "usage export exceeds the {MAX_EXPORT_BYTES} byte limit"
+                ));
+            }
+        }
+        out.push(']');
+        Ok(out)
     }
 
     fn summary(

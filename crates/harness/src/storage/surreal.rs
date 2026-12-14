@@ -240,6 +240,26 @@ impl Db {
             .writer
             .lock()
             .map_err(|_| Failure("SurrealDB writer lock poisoned.".into()))?;
+        self.with_transaction(operation, true)
+    }
+
+    /// Read all pages at one revision without serializing unrelated writers.
+    /// Always cancel the transaction, even on success.
+    pub(crate) fn snapshot<T>(
+        &self,
+        operation: impl FnOnce(&Query<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.with_transaction(operation, false)
+    }
+
+    fn with_transaction<T, E>(
+        &self,
+        operation: impl FnOnce(&Query<'_>) -> Result<T, E>,
+        write: bool,
+    ) -> Result<T, E>
+    where
+        E: From<Failure>,
+    {
         let client = self.0.client.as_ref().clone();
         let tx = self
             .0
@@ -254,7 +274,7 @@ impl Db {
         };
         let result = operation(&query);
         let tx = Arc::into_inner(query.tx.unwrap()).expect("the query finished");
-        let commit = result.is_ok();
+        let commit = write && result.is_ok();
         let closed = self.0.runtime.run(QUERY_TIMEOUT, async move {
             if commit {
                 tx.commit().await.map_err(error)?;

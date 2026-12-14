@@ -92,9 +92,9 @@ impl Api {
                 }
             }
             GetUsageExport => match self.controller.usage.export_json() {
-                Ok(export) => ok(
-                    json!({"records": serde_json::from_str::<Value>(&export).unwrap_or(Value::Null)}),
-                ),
+                // export_json already returns a JSON array; wrapping it as a
+                // string avoids re-parsing the whole export into memory.
+                Ok(export) => (200, format!("{{\"records\":{export}}}")),
                 Err(err) => bad(&err),
             },
             GetTraces => match self.controller.traces.list() {

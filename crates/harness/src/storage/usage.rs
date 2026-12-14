@@ -289,6 +289,42 @@ impl UsageStorage for SurrealStorage {
         to: DateTime<Utc>,
         with_tools: bool,
     ) -> Result<Vec<StatsRecord>, String> {
+        let mut records = Vec::new();
+        self.stats_records_stream(
+            project,
+            provider,
+            model,
+            kind,
+            phase,
+            from,
+            to,
+            with_tools,
+            usize::MAX,
+            &mut |page| {
+                records.extend(page);
+                Ok(())
+            },
+        )?;
+        Ok(records)
+    }
+
+    fn stats_records_stream(
+        &self,
+        project: Option<&str>,
+        provider: Option<&str>,
+        model: Option<&str>,
+        kind: Option<&str>,
+        phase: Option<Phase>,
+        from: Option<DateTime<Utc>>,
+        to: DateTime<Utc>,
+        with_tools: bool,
+        page_size: usize,
+        sink: StatsPageSink,
+    ) -> Result<(), String> {
+        // OFFSET paging rescans from the start, so small pages are quadratic
+        // in the ledger size; 10k rows keep the total scan near linear while
+        // bounding one page to roughly 100 MB.
+        let page = page_size.clamp(10_000, 1 << 20);
         let mut sql = String::from("SELECT VALUE data FROM entropy_usage WHERE at <= $to");
         for (enabled, condition) in [
             (from.is_some(), " AND at >= $from"),
@@ -308,16 +344,33 @@ impl UsageStorage for SurrealStorage {
                 sql.push_str(condition);
             }
         }
-        sql.push_str(" ORDER BY at, id");
-        let mut rows: Vec<StatsRecord> = self.0.read().value(&sql, json!({
-            "project":project,"provider":provider,"model":model,"kind":kind,"phase":phase,"from":from.map(time),"to":time(to),
-        }))?;
-        for row in &mut rows {
-            if !with_tools || row.details.tool_calls == 0 {
-                row.details.tools.clear();
+        sql.push_str(" ORDER BY at, id LIMIT $limit START $offset");
+        self.0.snapshot(|tx| {
+            let mut offset = 0usize;
+            loop {
+                let mut rows: Vec<StatsRecord> = tx.value(
+                    &sql,
+                    json!({
+                        "project":project,"provider":provider,"model":model,"kind":kind,"phase":phase,
+                        "from":from.map(time),"to":time(to),"limit":page as i64,"offset":offset as i64,
+                    }),
+                )?;
+                let count = rows.len();
+                if count == 0 {
+                    return Ok(());
+                }
+                for row in &mut rows {
+                    if !with_tools || row.details.tool_calls == 0 {
+                        row.details.tools.clear();
+                    }
+                }
+                sink(rows)?;
+                if count < page {
+                    return Ok(());
+                }
+                offset += count;
             }
-        }
-        Ok(rows)
+        })
     }
 
     fn attempt_records(&self, attempt: &str) -> Result<Vec<StatsRecord>, String> {
@@ -389,24 +442,46 @@ impl UsageStorage for SurrealStorage {
     }
 
     fn export_json(&self) -> Result<String, String> {
-        let rows: Vec<StatsRecord> = self.0.read().value(
-            "SELECT VALUE data FROM entropy_usage ORDER BY at, id",
-            json!({}),
-        )?;
-        let rows: Vec<_> = rows
-            .into_iter()
-            .map(|record| {
-                let mut row = json!(record.usage);
-                if let Some(parent) = record.details.parent_session_id {
-                    row["kind"] = json!(record.details.kind);
-                    row["parent_session_id"] = json!(parent);
+        self.0.snapshot(|tx| {
+            // Serialize record by record: the intermediate value vector would
+            // double peak memory on large ledgers.
+            let mut out = String::from("[");
+            let mut first = true;
+            let mut offset = 0usize;
+            loop {
+                let rows: Vec<StatsRecord> = tx.value(
+                "SELECT VALUE data FROM entropy_usage ORDER BY at, id LIMIT $limit START $offset",
+                json!({"limit": 10_000i64, "offset": offset as i64}),
+            )?;
+                let count = rows.len();
+                for record in rows {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    let mut row = json!(record.usage);
+                    if let Some(parent) = record.details.parent_session_id {
+                        row["kind"] = json!(record.details.kind);
+                        row["parent_session_id"] = json!(parent);
+                    }
+                    if record.details.estimated {
+                        row["estimated"] = json!(true);
+                    }
+                    out.push_str(&serde_json::to_string(&row).map_err(ledger_error)?);
+                    if out.len() >= crate::usage::MAX_EXPORT_BYTES {
+                        return Err(format!(
+                            "usage export exceeds the {} byte limit",
+                            crate::usage::MAX_EXPORT_BYTES
+                        ));
+                    }
                 }
-                if record.details.estimated {
-                    row["estimated"] = json!(true);
+                if count < 10_000 {
+                    break;
                 }
-                row
-            })
-            .collect();
-        serde_json::to_string(&rows).map_err(ledger_error)
+                offset += count;
+            }
+            out.push(']');
+            Ok(out)
+        })
     }
 }

@@ -31,6 +31,36 @@ impl Drop for StateDir {
     }
 }
 
+#[cfg(feature = "surrealdb")]
+#[test]
+fn usage_snapshot_keeps_page_order_across_a_committed_insert() {
+    let dir = StateDir::new();
+    std::fs::write(dir.0.join("storage.toml"), "backend = 'surreal-embedded'\n").unwrap();
+    let secrets = super::SecretStore::open(&dir.0).unwrap();
+    let db = super::Storage::open(&dir.0, &secrets)
+        .unwrap()
+        .surreal
+        .unwrap();
+    let insert =
+        |key: &str| db.transaction::<(), String>(|tx| tx.create("entropy_usage", key, &key));
+    insert("b").unwrap();
+    insert("c").unwrap();
+    let page = "SELECT VALUE data FROM entropy_usage ORDER BY id LIMIT 1 START $offset";
+    db.snapshot(|tx| {
+        assert_eq!(tx.value::<Vec<String>>(page, json!({"offset":0}))?, ["b"]);
+        insert("a")?;
+        assert_eq!(tx.value::<Vec<String>>(page, json!({"offset":1}))?, ["c"]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        db.read()
+            .value::<Vec<String>>(page, json!({"offset":0}))
+            .unwrap(),
+        ["a"]
+    );
+}
+
 #[test]
 fn storage_config_is_written_and_readable() {
     // The Windows native m58 failure reproduced here: opening the directory
