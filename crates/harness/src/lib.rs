@@ -34,6 +34,8 @@ pub mod checkpoints;
 pub mod checkpoints_seam {
     pub use crate::checkpoints::{seam_capture_tool, seam_restore, seam_undo_then_redo};
 }
+mod codex_refresh;
+mod codex_version;
 pub mod command;
 pub mod compaction;
 pub mod concurrency;

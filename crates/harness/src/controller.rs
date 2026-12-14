@@ -206,6 +206,7 @@ pub struct Controller {
     pub(crate) publish_gate: std::sync::Mutex<()>,
     pub otlp: Option<OtlpExporter>,
     pub dir: PathBuf,
+    pub(crate) auto_codex: bool,
     pub(crate) storage_health: crate::storage::Health,
     pub memory_catalog: crate::memory::MemoryStore,
 }
@@ -530,6 +531,7 @@ impl Controller {
                 .map_err(|e| e.to_string())?,
             board,
             dir: dir.to_path_buf(),
+            auto_codex: !quiet && !fixture,
             storage_health: storage.health,
         };
         controller.usage.backfill(
@@ -2528,19 +2530,20 @@ impl Controller {
     /// Test the models endpoint and cache discovered models. This does not
     /// change the provider's default model or test inference.
     pub fn test_provider(&self, id: &str) -> Result<chat_model::ProviderProbe, String> {
-        self.discover_provider_models(id, false)
+        self.discover_provider_models(id, false, None)
     }
 
     /// Refresh the cached model list, replacing a default model that is no
     /// longer listed. This is an explicit discovery action, unlike Test.
     pub fn refresh_provider_models(&self, id: &str) -> Result<chat_model::ProviderProbe, String> {
-        self.discover_provider_models(id, true)
+        self.discover_provider_models(id, true, None)
     }
 
-    fn discover_provider_models(
+    pub(crate) fn discover_provider_models(
         &self,
         id: &str,
         refresh: bool,
+        background: Option<&ProviderConfig>,
     ) -> Result<chat_model::ProviderProbe, String> {
         let provider = self
             .providers
@@ -2548,7 +2551,21 @@ impl Controller {
             .map_err(|err| err.to_string())?
             .ok_or_else(|| format!("no provider {id}"))?;
         let oauth = provider.auth.oauth_preset().is_some();
-        let probe = if oauth {
+        let mut account = None;
+        let probe = if let Some(expected) = background {
+            if &provider != expected
+                || !provider.enabled
+                || provider.auth.oauth_preset() != Some("codex")
+            {
+                return Err("Codex provider changed.".into());
+            }
+            let (tokens, sign_in) = self
+                .providers
+                .oauth_grant(expected, true, None, true)
+                .map_err(|e| e.to_string())?;
+            account = Some(sign_in);
+            chat_model::probe_oauth(&self.providers, expected, &tokens)
+        } else if oauth {
             let tokens = self
                 .providers
                 .oauth_credential(&provider)
@@ -2591,7 +2608,10 @@ impl Controller {
             .get(id)
             .map_err(|err| err.to_string())?
             .ok_or_else(|| format!("no provider {id}"))?;
-        if current.endpoint != provider.endpoint
+        if account
+            .as_ref()
+            .is_some_and(|sign_in| current != provider || !self.providers.same_sign_in(id, sign_in))
+            || current.endpoint != provider.endpoint
             || current.protocol != provider.protocol
             || current.auth != provider.auth
         {

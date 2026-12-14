@@ -816,7 +816,11 @@ fn cli_device_specs_use_the_vendors_current_grants() {
                 );
                 (200, Value::Null)
             }
-            "/backend-api/codex/models?client_version=0.174.0" => {
+            "/backend-api/codex/models?client_version=0.174.0" => (
+                200,
+                json!({"models":[{"slug":"codex/chat-next","context_window":272000}]}),
+            ),
+            "/backend-api/codex/models?client_version=0.177.4" => {
                 assert!(req
                     .headers()
                     .iter()
@@ -824,7 +828,7 @@ fn cli_device_specs_use_the_vendors_current_grants() {
                         && header.value.as_str() == format!("Bearer {ACCESS}")));
                 (
                     200,
-                    json!({"models":[{"slug":"codex/chat-next","context_window":272000}]}),
+                    json!({"models":[{"slug":"codex/chat-next","context_window":272000},{"slug":"gpt-6.3-astra"}]}),
                 )
             }
             "/models"
@@ -888,7 +892,10 @@ fn cli_device_specs_use_the_vendors_current_grants() {
         let provider = result["provider_id"].as_str().unwrap();
         assert_eq!(result["model_source"], "provider");
         if preset == "codex" {
-            assert_eq!(result["models"], json!(["codex/chat-next"]));
+            assert_eq!(
+                result["models"],
+                json!(["codex/chat-next", "gpt-6.3-astra"])
+            );
         }
         assert_eq!(
             api.controller

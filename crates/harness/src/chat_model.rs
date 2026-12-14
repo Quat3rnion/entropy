@@ -1175,7 +1175,7 @@ fn models_path(endpoint: &str) -> &'static str {
 /// engines need no credential; if one is configured, it is sent in the
 /// protocol's header. This verifies the endpoint and discovers model IDs.
 pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
-    probe_inner(provider, secret, None, None)
+    probe_inner(provider, secret, None, None, crate::codex_version::BASELINE)
 }
 
 pub(crate) fn probe_oauth(
@@ -1186,11 +1186,17 @@ pub(crate) fn probe_oauth(
     if !crate::provider_oauth::endpoint_allowed(store, provider) {
         return probe_failure(0, "Provider sign-in does not allow this endpoint.");
     }
+    let version = store
+        .codex_version
+        .read()
+        .map(|v| v.clone())
+        .unwrap_or_else(|_| crate::codex_version::BASELINE.to_owned());
     probe_inner(
         provider,
         Some(tokens.access.as_str()),
         Some(&store.oauth_transport),
         Some(tokens),
+        &version,
     )
 }
 
@@ -1210,6 +1216,7 @@ fn probe_inner(
     secret: Option<&str>,
     transport: Option<&crate::provider_oauth::Transport>,
     tokens: Option<&crate::provider_oauth::Tokens>,
+    codex_version: &str,
 ) -> ProviderProbe {
     let Some(endpoint) = provider
         .endpoint
@@ -1220,8 +1227,9 @@ fn probe_inner(
     };
     let vendor = oauth::vendor(provider);
     let target = match vendor {
-        // https://github.com/openai/codex/releases/tag/rust-v0.174.0
-        Some(Vendor::Codex) => join_url(endpoint, "models?client_version=0.174.0"),
+        Some(Vendor::Codex) => {
+            join_url(endpoint, &format!("models?client_version={codex_version}"))
+        }
         Some(Vendor::Copilot) => join_url(endpoint, "models"),
         Some(Vendor::Router) => join_url(endpoint, "models/user"),
         Some(Vendor::Gemini | Vendor::Antigravity | Vendor::Vertex) => {

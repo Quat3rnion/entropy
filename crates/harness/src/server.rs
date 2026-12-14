@@ -1608,6 +1608,7 @@ impl Api {
 
     /// Serve on a socket that has already been bound, including an OS-assigned port.
     pub fn serve_bound(self: &Arc<Self>, server: tiny_http::Server) -> Result<(), String> {
+        self.controller.start_codex_refresh();
         if self.push_relay.is_some() {
             let api = Arc::downgrade(self);
             std::thread::spawn(move || loop {

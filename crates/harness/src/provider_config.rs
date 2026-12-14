@@ -380,6 +380,7 @@ fn provider_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderConfig> {
 }
 
 pub struct ProviderStore {
+    pub(crate) codex_version: std::sync::RwLock<String>,
     conn: Mutex<Connection>,
     secrets: Option<Arc<SecretStore>>,
     pub(crate) oauth_transport: Transport,
@@ -479,6 +480,9 @@ impl ProviderStore {
         );
         Ok(Self {
             conn: Mutex::new(conn),
+            codex_version: std::sync::RwLock::new(crate::codex_version::cached(
+                path.parent().unwrap_or(Path::new(".")),
+            )),
             secrets: None,
             oauth_transport: Transport::default(),
             oauth_locks: Mutex::default(),
@@ -1066,7 +1070,7 @@ impl ProviderStore {
             .map(|(tokens, _)| tokens)
     }
 
-    fn oauth_grant(
+    pub(crate) fn oauth_grant(
         &self,
         expected: &ProviderConfig,
         allow_refresh: bool,
@@ -1224,6 +1228,10 @@ impl ProviderStore {
             )
             .map_err(|_| OAuthError::Storage)?;
         Ok(())
+    }
+
+    pub(crate) fn same_sign_in(&self, id: &str, expected: &str) -> bool {
+        matches!(self.oauth_row(id), Ok(Some((_, false, sign_in))) if sign_in == expected)
     }
 
     fn oauth_row(&self, id: &str) -> Result<Option<(String, bool, String)>, OAuthError> {
