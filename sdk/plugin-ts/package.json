@@ -7,6 +7,9 @@
     "./process": "./process.ts",
     "./panel": "./panel.ts"
   },
+  "scripts": {
+    "test": "node test/process-protocol.test.ts"
+  },
   "devDependencies": {
     "@bytecodealliance/jco": "1.42.0"
   },

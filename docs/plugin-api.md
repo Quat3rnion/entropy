@@ -80,6 +80,18 @@ write anything other than RPC frames to stdout. The controller closes stdin
 after the invocation and requires a successful exit before it saves staged
 writes.
 
+A malformed input frame is reported as a bounded JSON-RPC error and never
+invokes a callback: `malformed RPC frame` (code -32700) covers invalid JSON
+and invalid UTF-8; `invalid RPC version`, `invalid RPC id` and `RPC frame
+exceeds size limit` use code -32600. The reply names the frame's own id when
+the frame still identifies one, and both SDKs resume at the next frame
+boundary. An invalid envelope that reaches dispatch — `duplicate setup`,
+`invalid setup parameters`, `invalid handler` or `unknown plugin RPC
+operation` — is answered once with the frame's id and skipped. A frame cut
+off by end of input ends the run with a non-zero exit; a fatal framing loss
+nested inside an SDK call poisons the stream, so a callback that swallows the
+error cannot resume mid-frame. A failed request is never replayed.
+
 ## Manifest
 
 ```json

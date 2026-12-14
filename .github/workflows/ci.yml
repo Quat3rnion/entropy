@@ -139,6 +139,9 @@ jobs:
         run: |
           npm test
           npm run build
+      - name: Check the plugin SDK process protocol
+        working-directory: sdk/plugin-ts
+        run: npm test
       - name: Free runner disk space
         run: |
           # The workspace links about 150 test binaries. Remove preinstalled
