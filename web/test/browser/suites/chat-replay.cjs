@@ -31,6 +31,140 @@ const DONE = (text, extra = {}) => ({text, model: 'Halogen:halogen-v2-abliterate
 const spec = {needs: ['project'], allowResourceErrors: true, noWaitRows: true};
 
 module.exports = suite('chat-replay', [
+  {...spec, name: 'Chat ACP: reopen while the agent is starting without provider fallback', viewports: ['desktop', 'mobile'], fn: async t => {
+    const id = 'ses-starting', session = {...H.SESS(id, 'Starting agent', 'running'), agent: 'external'};
+    const chat = H.fakeChat(t, {sessions: [session], transcript: {
+      [id]: [{at: session.created_at, role: 'acp_starting', text: '{"agent":"external","resume":false}'}]
+    }});
+    await chatOpen(t);
+    await H.pick(t, 'Record in session', /Starting agent/);
+    await t.page.getByText(/Following the ACP session/).waitFor();
+    assert.doesNotMatch(await conv(t).innerText(), /"resume":false/);
+    assert.ok(await t.page.getByRole('button', {name: 'Send', exact: true}).isDisabled());
+    assert.deepEqual(chat.calls, []);
+  }},
+  {...spec, name: 'Chat ACP: sign-in is mandatory, even when ordinary Chat is open', viewports: ['desktop'], fn: async t => {
+    const F = controller(t.page, 'chat-replay');
+    await F.json('GET /api/board/meta', {project: t.data.projectId, total: 0, cards: {}});
+    H.fakeChat(t);
+    await chatOpen(t);
+    await t.page.getByRole('button', {name: 'ACP', exact: true}).click();
+    await t.page.getByText(/Sign in as an Operator or higher for ACP prompts/).waitFor();
+    assert.ok(await t.combo('ACP agent').isDisabled());
+  }},
+  {...spec, name: 'Chat ACP: explicit model, no fallback, follow the accepted session and respect resume support', viewports: ['desktop', 'mobile'], fn: async t => {
+    const {page} = t, F = controller(page, 'chat-replay'), id = 'ses-acp', at = '2026-12-01T10:00:00Z';
+    const sessions = [], transcript = [], prompts = [], agent = 'external';
+    const chat = H.fakeChat(t, {sessions, transcript: {[id]: transcript}});
+    const hints = require('../../fixtures/controller-route-hints.json').roles.operator.hints;
+    const models = '/api/projects/{project}/acp/models';
+    await F.json('GET /api/board/meta', {project: t.data.projectId, total: 0, cards: {}});
+    await F.json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
+      principal: {id: 'op', name: 'Operator', role: 'operator'}, route_hints: hints});
+    await F.json('GET /api/acp/agents', [{name: agent, command: 'example', args: [], env_names: []}]);
+    await F.json('GET /api/projects/{project}/profiles', {profiles: [
+      {id: 'general', name: 'General', skill_ids: []}, {id: 'audit', name: 'Auditor', skill_ids: []}
+    ], schedules: []});
+    await F.route(`POST ${models}`, r => {
+      assert.deepEqual(r.request().postDataJSON(), {agent, profile_id: 'audit'});
+      return json(r, {models: [{id: 'deep', name: 'Detailed'}], current_model_id: null});
+    });
+    await F.route('POST /api/projects/{project}/acp/prompt', r => {
+      assert.equal(r.params.project, t.data.projectId);
+      prompts.push(r.request().postDataJSON());
+      if (prompts.length === 1) return json(r, {error: 'Agent unavailable'}, 400);
+      if (prompts.length === 3) return json(r, {error: 'Connection lost'}, 502);
+      sessions[0] = {...H.SESS(id, 'Check changes', 'running'), agent, profile_id: 'audit'};
+      transcript.push({role: 'acp_session', at, text: JSON.stringify({load_session: prompts.length === 2})});
+      return json(r, {session_id: id}, 202);
+    });
+    await chatOpen(t);
+    await t.shot(`chat-acp-${t.vpName}.png`);
+    const btn = name => page.getByRole('button', {name, exact: true});
+    await H.pick(t, 'Chat profile', /Auditor/);
+    await btn('ACP').press('Enter', {timeout: 2000});
+    await H.pick(t, 'ACP agent', /external/);
+    await btn('Load models').press('Enter');
+    const model = page.getByRole('combobox', {name: 'ACP model'});
+    await model.fill('Detailed');
+    await model.press('Enter');
+    await t.shot(`chat-picker-${t.vpName}.png`);
+    await page.keyboard.press('Escape');
+    const box = page.locator('form.composer textarea');
+    await box.evaluate(el => {
+      const d = new DataTransfer();
+      d.items.add(new File(['text'], 'notes.txt', {type: 'text/plain'}));
+      el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: d, bubbles: true, cancelable: true}));
+    });
+    await page.getByText(/No file was uploaded/).waitFor();
+    assert.equal(await btn('Attach or reference').count(), 0);
+    await box.fill('/undo');
+    await box.press('Enter');
+    await page.getByText(/Agent unavailable/).first().waitFor();
+    assert.equal(await box.inputValue(), '/undo');
+    assert.deepEqual(prompts, [{agent, prompt: '/undo', model_id: 'deep', profile_id: 'audit'}]);
+    await box.press('Enter');
+    await page.getByText('session running').waitFor();
+    transcript.push({role: 'assistant', at, text: 'Checks finished.'});
+    sessions[0].status = 'completed';
+    await conv(t).getByText('Checks finished.').waitFor({timeout: 7000});
+    assert.doesNotMatch(await conv(t).innerText(), /load_session/);
+    await box.fill('Continue');
+    await box.press('Enter');
+    await page.getByText(/Outcome unknown/).first().waitFor();
+    assert.equal(await box.inputValue(), 'Continue');
+    assert.deepEqual(prompts[2], {agent, prompt: 'Continue', session_id: id});
+    await t.shot(`chat-unknown-${t.vpName}.png`);
+    await box.press('Enter');
+    await page.getByText('session running').waitFor();
+    sessions[0].status = 'completed';
+    await page.getByText(/does not support continuation/).waitFor({timeout: 7000});
+    assert.ok(await btn('Send').isDisabled());
+    assert.equal(prompts.length, 4);
+    assert.deepEqual(chat.calls, []);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await t.shot(`chat-follow-${t.vpName}.png`);
+    await H.sessionPop(t);
+    await btn('New chat').click();
+    await H.send(t, 'Regular Chat');
+    assert.equal(chat.calls.length, 1);
+    assert.equal(chat.calls[0].input, 'Regular Chat');
+    assert.equal(prompts.length, 4);
+  }},
+  {...spec, name: 'Chat ACP: a late acceptance cannot replace another session or its draft', viewports: ['desktop'], fn: async t => {
+    const {page} = t, F = controller(page, 'chat-replay'), id = 'ses-before', agent = 'external';
+    const session = {...H.SESS(id, 'ACP discussion', 'completed'), agent};
+    const chat = H.fakeChat(t, {sessions: [session, H.SESS('ses-other', 'Other chat')], transcript: {
+      [id]: [{at: session.created_at, role: 'acp_session', text: '{"load_session":true}'}]
+    }});
+    const hints = require('../../fixtures/controller-route-hints.json').roles.operator.hints;
+    await F.json('GET /api/board/meta', {project: t.data.projectId, total: 0, cards: {}});
+    await F.json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
+      principal: {id: 'op', name: 'Operator', role: 'operator'}, route_hints: hints});
+    let release;
+    const delayed = new Promise(resolve => release = resolve), prompts = [];
+    await F.route('POST /api/projects/{project}/acp/prompt', async r => {
+      prompts.push(r.request().postDataJSON());
+      await delayed;
+      return json(r, {session_id: id}, 202);
+    });
+    await chatOpen(t);
+    await H.pick(t, 'Record in session', /ACP discussion/);
+    const box = page.locator('form.composer textarea');
+    await box.fill('Continue');
+    const sent = page.waitForRequest(r => r.url().endsWith('/acp/prompt'));
+    await box.press('Enter');
+    await sent;
+    await box.press('Enter');
+    await H.pick(t, 'Record in session', /Other chat/);
+    await box.fill('New draft');
+    release();
+    await page.getByRole('button', {name: 'Send', exact: true}).waitFor();
+    assert.equal(await composer(t).inputValue(), 'New draft');
+    assert.equal(await page.locator('[data-session-label]').innerText(), 'Other chat');
+    assert.deepEqual(prompts, [{agent, prompt: 'Continue', session_id: id}]);
+    assert.deepEqual(chat.calls, []);
+  }},
   {...spec, name: 'chat-replay: reloading the selected transcript preserves the quiet live turn exactly once', fn: async t => {
     const session = H.SESS('ses-existing', 'Existing discussion', 'running');
     const transcript = [];

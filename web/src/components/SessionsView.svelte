@@ -552,7 +552,7 @@
             </div>
           </section>
 
-          {#if !reviewerSession && !transcript?.some(t => t.role === 'acp_session')}<section class="panel" aria-labelledby="ct-h">
+          {#if !reviewerSession && !transcript?.some(t => t.role === 'acp_session' || t.role === 'acp_starting')}<section class="panel" aria-labelledby="ct-h">
             <header><h2 id="ct-h">Steer or queue a message</h2></header>
             <div class="body">
               {#if live(sel)}{#key sel.id}<RunGuidance session={sel.id} showStop={false} />{/key}

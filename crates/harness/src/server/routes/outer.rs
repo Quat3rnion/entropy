@@ -26,6 +26,7 @@ group! {
     Put { ("PUT", "/api/acp/agents/{name}", Admin, Json("AcpAgentRecord"), "200", "AcpAgentRecord"; signed_in; max_body_bytes [16384]) }
     Delete { ("DELETE", "/api/acp/agents/{name}", Admin, NoBody, "200", "AcpDeleted"; signed_in) }
     Prompt { ("POST", "/api/projects/{project}/acp/prompt", Operator, Json("AcpPrompt"), "202", "AcpAccepted"; signed_in; max_body_bytes [65536]) }
+    Models { ("POST", "/api/projects/{project}/acp/models", Operator, Json("AcpModelsRequest"), "200", "AcpModelList"; signed_in; max_body_bytes [16384]) }
 }
 
 group! {
@@ -1278,7 +1279,7 @@ group! {
         ("POST", "/api/cards/{card}/release", Operator),
     }
     PostCardsCardAutoRun {
-        ("POST", "/api/cards/{card}/auto-run", Operator),
+        ("POST", "/api/cards/{card}/auto-run", Operator, Json("CardAutoRunRequest"), "200", ""),
     }
     PatchCardsCardPlan {
         ("PATCH", "/api/cards/{card}/plan", Operator),

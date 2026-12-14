@@ -65,10 +65,38 @@ impl Api {
                 let card_id = &parts[2];
                 // Bounded automatic run: the controller reserves, runs the
                 // agent loop, verifies and lands the card; the circuit
-                // breaker blocks it after repeated failures.
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                // breaker blocks it after repeated failures. An optional
+                // `acp` target routes the run through a registered external
+                // agent instead of the hosted model loop.
+                let payload = if body.trim().is_empty() {
+                    json!({})
+                } else {
+                    match serde_json::from_str::<Value>(body) {
+                        Ok(value) if value.is_object() => value,
+                        _ => return bad("Expected a JSON object for the card run."),
+                    }
+                };
                 let max_attempts = payload["max_attempts"].as_u64().unwrap_or(3).min(10) as u32;
-                match self.controller.auto_run_card(card_id, max_attempts) {
+                let acp: Option<crate::acp_client::card::AcpCardTarget> = match payload.get("acp") {
+                    None => None,
+                    Some(value) => {
+                        // An external process requires the same signed-in operator
+                        // as a direct ACP prompt, even on an otherwise open panel.
+                        if let Err(response) =
+                            self.authorize("POST", "/api/projects/{project}/acp/prompt", call.token)
+                        {
+                            return response;
+                        }
+                        match serde_json::from_value(value.clone()) {
+                            Ok(target) => Some(target),
+                            Err(err) => return bad(&err.to_string()),
+                        }
+                    }
+                };
+                match self
+                    .controller
+                    .auto_run_card_with(card_id, max_attempts, acp)
+                {
                     Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or(json!({}))),
                     Err(err) => bad(&err),
                 }

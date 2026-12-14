@@ -303,7 +303,8 @@
       </div>
       {#if card.plan && !planFirst}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
       {#if !card.recipe && !card.phone_workspace_notice}{#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}{/if}
-      {#if !bestOfActive && !card.waiting_on_model && (autoRunOffered(card.status) || autoRanOn === card.id)}<CardAutoRun {card} onrunning={markAutoRun} />
+      {#if !bestOfActive && !card.waiting_on_model && (autoRunOffered(card.status) || autoRanOn === card.id)}
+        {#key [card.project_id, card.id, ui.auth.principal?.id].join(':')}<CardAutoRun {card} onrunning={markAutoRun} />{/key}
       {:else if !bestOfActive && card.status === 'running'}<p class="hint xs" data-autorun-hidden>A run is in progress, so an automatic run is not offered.</p>{/if}
     {/if}
   {/if}

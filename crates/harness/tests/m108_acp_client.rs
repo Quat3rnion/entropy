@@ -348,6 +348,7 @@ fn run_turn(
 ) -> Run {
     // The record references the scenario by name; the driver reads the value
     // from the controller environment at spawn time, exactly like a secret.
+    let _lock = scenario_lock();
     std::env::set_var(AGENT_MODE, scenario);
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink_events = events.clone();
@@ -727,6 +728,9 @@ fn scripted_agent(scenario: &str) {
         let id = message.get("id").cloned();
         match method {
             "initialize" => {
+                if scenario == "delayed-init" {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
                 std::fs::write(
                     cwd.join("agent-initialized"),
                     format!("{}\n", message["params"]["protocolVersion"]),
@@ -744,7 +748,80 @@ fn scripted_agent(scenario: &str) {
                     format!("{}\n", message["params"]["cwd"].as_str().unwrap_or("")),
                 )
                 .unwrap();
-                respond_typed(id, &NewSessionResponse::new("ses-scripted-1"));
+                match scenario {
+                    "catalog"
+                    | "model-select"
+                    | "model-select-rejected"
+                    | "model-select-unconfirmed" => {
+                        respond_typed(
+                            id,
+                            &NewSessionResponse::new("ses-scripted-1").config_options(Some(vec![
+                                model_catalog_option("m-current".to_string()),
+                            ])),
+                        );
+                    }
+                    "catalog-legacy" | "legacy-select" | "legacy-select-rejected" => respond_raw(
+                        id,
+                        json!({"sessionId": "ses-scripted-1", "models": {
+                            "currentModelId": "legacy-1",
+                            "availableModels": [
+                                {"modelId": "legacy-1", "name": "Legacy One", "description": "old"},
+                                {"modelId": "legacy-2", "name": "Legacy Two"},
+                            ],
+                        }}),
+                    ),
+                    _ => respond_typed(id, &NewSessionResponse::new("ses-scripted-1")),
+                }
+            }
+            "session/set_model" => {
+                let model_id = message["params"]["modelId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                write_json(
+                    &cwd.join("agent-set-model.json"),
+                    &json!({"model_id": model_id}),
+                );
+                if scenario == "legacy-select-rejected" {
+                    respond_error(id.unwrap(), -32601, "unknown model");
+                } else {
+                    respond_raw(
+                        id,
+                        json!({"models": {"currentModelId": model_id, "availableModels": [
+                            {"modelId": "legacy-1", "name": "Legacy One"},
+                            {"modelId": "legacy-2", "name": "Legacy Two"},
+                        ]}}),
+                    );
+                }
+            }
+            "session/set_config_option" => {
+                // The request flattens the value: params.value is the value
+                // id itself for a select option.
+                let value = message["params"]["value"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let config_id = message["params"]["configId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                write_json(
+                    &cwd.join("agent-set-model.json"),
+                    &json!({"config_id": config_id, "value": value}),
+                );
+                if scenario == "model-select-rejected" {
+                    respond_error(id.unwrap(), -32602, "model not offered");
+                } else {
+                    let current = if scenario == "model-select-unconfirmed" {
+                        "m-current".to_string()
+                    } else {
+                        value.clone()
+                    };
+                    respond_typed(
+                        id,
+                        &SetSessionConfigOptionResponse::new(vec![model_catalog_option(current)]),
+                    );
+                }
             }
             "session/prompt" => {
                 std::fs::write(
@@ -752,6 +829,16 @@ fn scripted_agent(scenario: &str) {
                     message["params"]["prompt"].to_string(),
                 )
                 .unwrap();
+                if scenario.starts_with("model-select")
+                    || scenario.starts_with("legacy-select")
+                    || scenario == "delayed-init"
+                {
+                    // Selection and startup scenarios answer the prompt
+                    // directly; the capture and permission machinery is not
+                    // part of them.
+                    respond_typed(id, &PromptResponse::new(StopReason::EndTurn));
+                    continue;
+                }
                 if scenario == "hang" {
                     prompt_id = id;
                     continue;
@@ -911,6 +998,11 @@ fn respond_typed<T: serde::Serialize>(id: Option<Value>, result: &T) {
     );
 }
 
+fn respond_raw(id: Option<Value>, result: Value) {
+    let Some(id) = id else { return };
+    write_line(&json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string());
+}
+
 fn respond_error(id: Value, code: i64, message: &str) {
     write_line(
         &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
@@ -925,4 +1017,473 @@ fn write_line(line: &str) {
 
 fn write_json(path: &Path, value: &Value) {
     std::fs::write(path, value.to_string()).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Model discovery and validated selection.
+// ---------------------------------------------------------------------------
+
+use agent_client_protocol::v1::schema::{
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectGroup,
+    SessionConfigSelectOption, SetSessionConfigOptionResponse,
+};
+
+/// The scripted agent's model catalog: one grouped v1 model selector.
+fn model_catalog_option(current: String) -> SessionConfigOption {
+    SessionConfigOption::select(
+        "model",
+        "Model",
+        current,
+        agent_client_protocol::v1::schema::SessionConfigSelectOptions::Grouped(vec![
+            SessionConfigSelectGroup::new(
+                "provider-a",
+                "Provider A",
+                vec![
+                    SessionConfigSelectOption::new("m-fast", "Fast").description("cheap and quick"),
+                    SessionConfigSelectOption::new("m-deep", "Deep"),
+                ],
+            ),
+            SessionConfigSelectGroup::new(
+                "provider-b",
+                "Provider B",
+                vec![SessionConfigSelectOption::new("m-local", "Local")],
+            ),
+        ]),
+    )
+    .category(SessionConfigOptionCategory::Model)
+}
+
+fn discover(fx: &Fixture, scenario: &str) -> Result<harness::acp_client::AcpModelCatalog, String> {
+    let _lock = scenario_lock();
+    std::env::set_var(AGENT_MODE, scenario);
+    harness::acp_client::discover_model_catalog(
+        &fx.controller.board,
+        &fx.stored_record(),
+        &fx.project,
+        &fx.checkout,
+        &AcpTimeouts::default(),
+    )
+}
+
+/// AGENT_MODE is process-wide and read by the spawned agent at launch, so
+/// every scenario-using test holds this lock for the whole turn.
+fn scenario_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn run_model_turn(
+    fx: &Fixture,
+    scenario: &str,
+    model: Option<&str>,
+) -> Result<TurnOutcome, String> {
+    let _lock = scenario_lock();
+    std::env::set_var(AGENT_MODE, scenario);
+    harness::acp_client::run_prompt_turn_with_model(
+        &fx.controller.board,
+        &fx.controller.sessions,
+        &fx.controller.permissions,
+        &fx.stored_record(),
+        &fx.project,
+        &fx.checkout,
+        "hi",
+        model,
+        &AcpTimeouts::default(),
+        None,
+    )
+}
+
+#[test]
+fn acp_prompt_legacy_model_selection_uses_set_model_and_fails_closed() {
+    // A legacy agent advertises models.availableModels; the choice is set
+    // with session/set_model and the acknowledgment must confirm it.
+    {
+        let fx = Fixture::new("legacy-select-ok");
+        let outcome =
+            run_model_turn(&fx, "legacy-select", Some("legacy-2")).expect("turn must succeed");
+        assert_eq!(outcome.stop_reason, "end_turn");
+        let set: Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.checkout.join("agent-set-model.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(set["model_id"], "legacy-2");
+        assert!(fx.checkout.join("agent-prompt").exists());
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+    // A stale choice is refused before any request reaches the agent.
+    {
+        let fx = Fixture::new("legacy-select-stale");
+        let outcome = run_model_turn(&fx, "legacy-select", Some("m-missing"));
+        assert!(
+            outcome.is_err(),
+            "a stale choice must fail closed: {outcome:?}"
+        );
+        assert!(!fx.checkout.join("agent-set-model.json").exists());
+        assert!(!fx.checkout.join("agent-prompt").exists());
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+    // A rejected set fails the turn.
+    {
+        let fx = Fixture::new("legacy-select-rejected");
+        let outcome = run_model_turn(&fx, "legacy-select-rejected", Some("legacy-2"));
+        assert!(
+            outcome.is_err(),
+            "a rejected choice must fail closed: {outcome:?}"
+        );
+        assert!(!fx.checkout.join("agent-prompt").exists());
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+}
+
+/// A python agent whose script body is embedded in a record. The scripted
+/// test binary is not visible inside the required sandbox, so the controller
+/// level fixtures use python instead.
+fn python_record(name: &str, script: &str) -> AcpAgentRecord {
+    AcpAgentRecord {
+        name: name.into(),
+        command: "/usr/bin/python3".into(),
+        args: vec!["-I".into(), "-c".into(), script.into()],
+        env_names: vec![],
+    }
+}
+
+fn authed_operator(ctl: &std::sync::Arc<harness::controller::Controller>) -> String {
+    ctl.auth
+        .setup_owner("owner", "test-password")
+        .unwrap()
+        .unwrap();
+    ctl.auth
+        .set_password("operator", harness::auth::Role::Operator, "test-password")
+        .unwrap();
+    ctl.auth
+        .authenticate("operator", "test-password")
+        .unwrap()
+        .unwrap()
+        .token
+}
+
+#[test]
+fn acp_prompt_records_the_starting_marker_before_agent_init() {
+    let fx = Fixture::new("starting");
+    let ctl = fx.controller.clone();
+    let checkout = Controller::scratch("m108-starting-checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q"]);
+    harness::git_projects::locate(&ctl.board, &fx.project, checkout.to_str().unwrap()).unwrap();
+    // The agent delays its initialize answer; the marker must already exist
+    // while the handshake is still pending.
+    let script = r#"
+import json,sys,time
+for line in sys.stdin:
+ try: m=json.loads(line)
+ except ValueError: continue
+ meth=m.get("method",""); i=m.get("id")
+ if meth=="initialize": time.sleep(3); r={"protocolVersion":1,"agentCapabilities":{"loadSession":False}}
+ elif meth=="session/new": r={"sessionId":"remote-1"}
+ elif meth=="session/prompt": r={"stopReason":"end_turn"}
+ else: continue
+ print(json.dumps({"jsonrpc":"2.0","id":i,"result":r}),flush=True)
+"#;
+    let record = python_record("starting-fixture", script);
+    ctl.acp_agents.put(&record).unwrap();
+    let token = authed_operator(&ctl);
+    let api = harness::server::Api::new(ctl.clone());
+    let (status, body) = api.handle_with_auth(
+        "POST",
+        &format!("/api/projects/{}/acp/prompt", fx.project),
+        &json!({"agent": record.name, "prompt": "hi"}).to_string(),
+        Some(&token),
+    );
+    assert_eq!(status, 202, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Fail-closed marker: present before the agent has initialized.
+    let roles: Vec<String> = ctl
+        .sessions
+        .transcript(&id)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.role)
+        .collect();
+    assert!(
+        roles.iter().any(|role| role == "acp_starting"),
+        "the starting marker must exist before the agent initializes: {roles:?}"
+    );
+    let wait = |condition: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait(&|| {
+        ctl.sessions.get(&id).unwrap().unwrap().status
+            == harness::sessions::SessionStatus::Completed
+    });
+    std::fs::remove_dir_all(&fx.dir).unwrap();
+    std::fs::remove_dir_all(&checkout).unwrap();
+}
+
+#[test]
+fn acp_models_resume_discovery_loads_the_bound_session() {
+    let fx = Fixture::new("resume-discovery");
+    let ctl = fx.controller.clone();
+    let checkout = Controller::scratch("m108-resume-checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q"]);
+    harness::git_projects::locate(&ctl.board, &fx.project, checkout.to_str().unwrap()).unwrap();
+    let script = r#"
+import json,sys
+option={"id":"model","name":"Model","category":"model","type":"select","currentValue":"m-loaded","options":[{"value":"m-fast","name":"Fast"},{"value":"m-deep","name":"Deep"}]}
+for line in sys.stdin:
+ try: m=json.loads(line)
+ except ValueError: continue
+ meth=m.get("method",""); i=m.get("id"); p=m.get("params",{})
+ if meth=="initialize": r={"protocolVersion":1,"agentCapabilities":{"loadSession":True}}
+ elif meth=="session/new": r={"sessionId":"remote-r1"}
+ elif meth=="session/load":
+  assert p["sessionId"]=="remote-r1"
+  r={"configOptions":[option]}
+ elif meth=="session/prompt": r={"stopReason":"end_turn"}
+ else: continue
+ print(json.dumps({"jsonrpc":"2.0","id":i,"result":r}),flush=True)
+"#;
+    let record = python_record("resume-fixture", script);
+    ctl.acp_agents.put(&record).unwrap();
+    let token = authed_operator(&ctl);
+    let api = harness::server::Api::new(ctl.clone());
+    let (status, body) = api.handle_with_auth(
+        "POST",
+        &format!("/api/projects/{}/acp/prompt", fx.project),
+        &json!({"agent": record.name, "prompt": "hi"}).to_string(),
+        Some(&token),
+    );
+    assert_eq!(status, 202, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wait = |condition: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait(&|| {
+        ctl.sessions.get(&id).unwrap().unwrap().status
+            == harness::sessions::SessionStatus::Completed
+    });
+    // Discovery against the session must load it, not create a new one.
+    let (status, body) = api.handle_with_auth(
+        "POST",
+        &format!("/api/projects/{}/acp/models", fx.project),
+        &json!({"agent": record.name, "session_id": id}).to_string(),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{body}");
+    let catalog: Value = serde_json::from_str(&body).unwrap();
+    // The catalog came from session/load of the bound session, so it carries
+    // the loaded current, not anything a fresh session/new would report.
+    assert_eq!(catalog["current_model_id"], "m-loaded");
+    assert_eq!(catalog["models"][0]["id"], "m-fast");
+    std::fs::remove_dir_all(&fx.dir).unwrap();
+    std::fs::remove_dir_all(&checkout).unwrap();
+}
+
+#[test]
+fn acp_model_discovery_lists_the_grouped_v1_catalog() {
+    let fx = Fixture::new("models-catalog");
+    let catalog = discover(&fx, "catalog").expect("discovery must succeed");
+    // Grouped options are flattened in group order; the current selection is
+    // reported exactly as the agent sent it.
+    assert_eq!(
+        catalog.models,
+        vec![
+            harness::acp_client::AcpModelInfo {
+                id: "m-fast".into(),
+                name: "Fast".into(),
+                description: Some("cheap and quick".into()),
+            },
+            harness::acp_client::AcpModelInfo {
+                id: "m-deep".into(),
+                name: "Deep".into(),
+                description: None,
+            },
+            harness::acp_client::AcpModelInfo {
+                id: "m-local".into(),
+                name: "Local".into(),
+                description: None,
+            },
+        ]
+    );
+    assert_eq!(catalog.current_model_id.as_deref(), Some("m-current"));
+    // Discovery persisted no chat transcript: no session exists at all.
+    assert!(fx
+        .controller
+        .sessions
+        .list(Some(&fx.project))
+        .unwrap()
+        .is_empty());
+    std::fs::remove_dir_all(&fx.dir).unwrap();
+}
+
+#[test]
+fn acp_model_discovery_falls_back_to_legacy_available_models() {
+    let fx = Fixture::new("models-legacy");
+    let catalog = discover(&fx, "catalog-legacy").expect("legacy discovery must succeed");
+    assert_eq!(
+        catalog.models,
+        vec![
+            harness::acp_client::AcpModelInfo {
+                id: "legacy-1".into(),
+                name: "Legacy One".into(),
+                description: Some("old".into()),
+            },
+            harness::acp_client::AcpModelInfo {
+                id: "legacy-2".into(),
+                name: "Legacy Two".into(),
+                description: None,
+            },
+        ]
+    );
+    assert_eq!(catalog.current_model_id.as_deref(), Some("legacy-1"));
+    std::fs::remove_dir_all(&fx.dir).unwrap();
+}
+
+#[test]
+fn acp_prompt_selects_the_model_and_fails_closed() {
+    // A choice present in the catalog is set through the protocol before the
+    // prompt, and the agent confirms it.
+    {
+        let fx = Fixture::new("model-ok");
+        let outcome =
+            run_model_turn(&fx, "model-select", Some("m-deep")).expect("turn must succeed");
+        assert_eq!(outcome.stop_reason, "end_turn");
+        let set: Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.checkout.join("agent-set-model.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(set["config_id"], "model");
+        assert_eq!(set["value"], "m-deep");
+        assert!(fx.checkout.join("agent-prompt").exists());
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+    // A stale choice is refused before any request reaches the agent.
+    {
+        let fx = Fixture::new("model-stale");
+        let outcome = run_model_turn(&fx, "model-select", Some("m-missing"));
+        assert!(
+            outcome.is_err(),
+            "a stale choice must fail closed: {outcome:?}"
+        );
+        assert!(!fx.checkout.join("agent-set-model.json").exists());
+        assert!(!fx.checkout.join("agent-prompt").exists());
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+    // A rejected set fails the turn.
+    {
+        let fx = Fixture::new("model-rejected");
+        let outcome = run_model_turn(&fx, "model-select-rejected", Some("m-deep"));
+        assert!(
+            outcome.is_err(),
+            "a rejected choice must fail closed: {outcome:?}"
+        );
+        assert!(!fx.checkout.join("agent-prompt").exists());
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+    // An unconfirmed set fails the turn.
+    {
+        let fx = Fixture::new("model-unconfirmed");
+        let outcome = run_model_turn(&fx, "model-select-unconfirmed", Some("m-deep"));
+        assert!(
+            outcome.is_err(),
+            "an unconfirmed choice must fail closed: {outcome:?}"
+        );
+        assert!(!fx.checkout.join("agent-prompt").exists());
+        std::fs::remove_dir_all(&fx.dir).unwrap();
+    }
+}
+
+#[test]
+fn acp_models_endpoint_requires_operator_and_reports_honestly() {
+    let fx = Fixture::new("models-api");
+    let ctl = fx.controller.clone();
+    // The endpoint forces a required sandbox, so the checkout must not sit
+    // inside the controller state directory. The agent is a python script:
+    // the scripted test binary would not be visible inside the confinement.
+    let checkout = Controller::scratch("m108-models-api-checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q"]);
+    harness::git_projects::locate(&ctl.board, &fx.project, checkout.to_str().unwrap()).unwrap();
+    let script = r#"
+import json,sys
+option={"id":"model","name":"Model","category":"model","type":"select","currentValue":"m-current","options":[{"group":"provider-a","name":"Provider A","options":[{"value":"m-fast","name":"Fast","description":"cheap and quick"},{"value":"m-deep","name":"Deep"}]},{"group":"provider-b","name":"Provider B","options":[{"value":"m-local","name":"Local"}]}]}
+for line in sys.stdin:
+ try: m=json.loads(line)
+ except ValueError: continue
+ meth=m.get("method",""); i=m.get("id")
+ if meth=="initialize": r={"protocolVersion":1,"agentCapabilities":{"loadSession":False}}
+ elif meth=="session/new": r={"sessionId":"remote-1","configOptions":[option]}
+ else: continue
+ print(json.dumps({"jsonrpc":"2.0","id":i,"result":r}),flush=True)
+"#;
+    let record = AcpAgentRecord {
+        name: "models-api-fixture".into(),
+        command: "/usr/bin/python3".into(),
+        args: vec!["-I".into(), "-c".into(), script.into()],
+        env_names: vec![],
+    };
+    ctl.acp_agents.put(&record).unwrap();
+    ctl.auth
+        .setup_owner("owner", "test-password")
+        .unwrap()
+        .unwrap();
+    ctl.auth
+        .set_password("operator", harness::auth::Role::Operator, "test-password")
+        .unwrap();
+    let operator = ctl
+        .auth
+        .authenticate("operator", "test-password")
+        .unwrap()
+        .unwrap();
+    ctl.auth
+        .set_password("viewer", harness::auth::Role::Viewer, "test-password")
+        .unwrap();
+    let viewer = ctl
+        .auth
+        .authenticate("viewer", "test-password")
+        .unwrap()
+        .unwrap();
+    let api = harness::server::Api::new(ctl.clone());
+    let call = |method: &str, path: &str, body: &Value, token: &str| {
+        api.handle_with_auth(method, path, &body.to_string(), Some(token))
+    };
+    let path = format!("/api/projects/{}/acp/models", fx.project);
+    let (status, body) = call(
+        "POST",
+        &path,
+        &json!({"agent": record.name}),
+        &operator.token,
+    );
+    assert_eq!(status, 200, "{body}");
+    let catalog: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(catalog["models"][0]["id"], "m-fast");
+    assert_eq!(catalog["models"][0]["name"], "Fast");
+    assert_eq!(catalog["current_model_id"], "m-current");
+    // The route is Operator-only and honest about unknown registrations.
+    assert_eq!(
+        call("POST", &path, &json!({"agent": record.name}), &viewer.token).0,
+        403
+    );
+    assert_eq!(
+        call("POST", &path, &json!({"agent": "nope"}), &operator.token).0,
+        400
+    );
+    // Discovery never persisted a session.
+    assert!(ctl.sessions.list(Some(&fx.project)).unwrap().is_empty());
+    std::fs::remove_dir_all(&fx.dir).unwrap();
+    std::fs::remove_dir_all(&checkout).unwrap();
 }

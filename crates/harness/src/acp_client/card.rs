@@ -1,0 +1,518 @@
+//! Card-run bridge for explicit ACP targets.
+//!
+//! The transport (spawn, ACP negotiation and the turn loop) lives in the
+//! parent module; this module owns the card-specific concerns: target
+//! resolution and unsupported-combination blocks, sandbox preparation from
+//! the card's settings and owner profile, the worker heartbeat and budget
+//! deadline watchdog for the duration of the turn, and attribution of the
+//! turn's Git changes as card deltas so the existing verifier and handoff
+//! run unchanged.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use super::{AcpAgentRecord, AcpTimeouts, TurnOutcome};
+use crate::attribution::Delta;
+use crate::board::Card;
+use crate::chat_model::ChatEvent;
+use crate::controller::Controller;
+use crate::types::revision_of;
+
+/// An explicit ACP target requested on a user-started card run request.
+///
+/// `agent` names a registration in the ACP agent registry; `model_id` is an
+/// optional model hint handed to the agent's negotiation. The target replaces
+/// the hosted model loop for one run; there is no provider fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpCardTarget {
+    /// Registered ACP agent name (the registry key).
+    pub agent: String,
+    /// Optional model identifier passed to the agent's negotiation.
+    #[serde(default)]
+    pub model_id: Option<String>,
+}
+
+impl AcpCardTarget {
+    /// The target's own shape, checked before any controller lookup.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.agent.trim().is_empty() {
+            return Err("Select an ACP agent.".into());
+        }
+        if let Some(model) = &self.model_id {
+            if model.trim().is_empty() {
+                return Err("The ACP model_id must not be empty.".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolve the target against the registry and block the combinations the
+/// card lifecycle cannot serve with an external agent. Nothing is reserved
+/// when this fails: the caller reports the reason and the card is untouched.
+pub(crate) fn resolve(
+    controller: &Controller,
+    card: &Card,
+    target: &AcpCardTarget,
+) -> Result<AcpAgentRecord, String> {
+    target.validate()?;
+    let record = controller
+        .acp_agents
+        .get(&target.agent)?
+        .ok_or_else(|| format!("Unknown ACP registration '{}'.", target.agent))?;
+    record.validate()?;
+    let project = controller
+        .board
+        .project(&card.project_id)
+        .map_err(|err| err.to_string())?;
+    if controller.environments.selection(&project.id)?.is_some() {
+        return Err("ACP card runs cannot use the selected environment.".into());
+    }
+    let settings = controller
+        .board
+        .project_settings(&card.project_id)
+        .map_err(|err| err.to_string())?;
+    let override_ = controller
+        .overrides
+        .get(&card.id)
+        .map_err(|err| err.to_string())?;
+    if override_
+        .as_ref()
+        .and_then(|row| row.plan_mode)
+        .unwrap_or(settings.plan_mode)
+    {
+        return Err("External ACP tools are unavailable in plan mode.".into());
+    }
+    if card
+        .plan
+        .as_ref()
+        .is_some_and(|plan| plan.state != crate::board::plan::State::Approved)
+    {
+        return Err("An ACP target cannot run a planning phase. Approve the plan or start a run without one.".into());
+    }
+    if controller
+        .board
+        .best_of_active(&card.id)
+        .map_err(|err| err.to_string())?
+    {
+        return Err("ACP card runs cannot run inside a best-of batch.".into());
+    }
+    if controller
+        .board
+        .child_assignment(&card.id)
+        .map_err(|err| err.to_string())?
+        .is_some()
+    {
+        return Err("ACP card runs cannot run delegated child cards.".into());
+    }
+    // A cost limit needs metered usage; an external agent reports none, so the
+    // limit would silently not apply. Block it instead of pretending.
+    if crate::run_budget::RunBudget::for_card(&settings, override_.as_ref())
+        .and_then(|budget| budget.max_cost_usd)
+        .is_some()
+    {
+        return Err(
+            "ACP card runs cannot meter a project cost limit; remove it or mark the run unlimited."
+                .into(),
+        );
+    }
+    if card.recipe.is_some() {
+        return Err(
+            "A recipe card runs through the recipe runner; an ACP target cannot apply.".into(),
+        );
+    }
+    let profile = controller
+        .profiles
+        .get(&card.project_id, &card.owner_profile)
+        .map_err(|err| err.to_string())?;
+    // Phased planner/editor targets name provider models; an external agent
+    // is not one of them, so the pair cannot be satisfied.
+    if override_
+        .as_ref()
+        .is_some_and(|row| row.planner_model.is_some() || row.editor_model.is_some())
+        || profile.config.planner_model.is_some()
+        || profile.config.editor_model.is_some()
+    {
+        return Err("An ACP target cannot run phased planner/editor targets.".into());
+    }
+    if record
+        .env_names
+        .iter()
+        .any(|name| !profile.allows_secret(&project.id, name))
+    {
+        return Err("This profile does not allow the registered environment names.".into());
+    }
+    Ok(record)
+}
+
+/// Run one ACP turn for the card phase and attribute its Git changes as card
+/// deltas. Returns the deltas for the existing verifier; the harness tool step
+/// list stays empty because the external agent ran its own tools.
+pub(crate) fn run_acp_phase(
+    controller: &Controller,
+    card: &Card,
+    agent_name: &str,
+    session: &crate::sessions::Session,
+    worker: &crate::lifecycle::WorkerRun,
+    target: &AcpCardTarget,
+    prompt: &str,
+    checkout: &Path,
+    stream: Option<&Arc<crate::card_run_lifecycle::CardStream>>,
+    settings: &crate::sandbox::ProjectSettings,
+    deadline: Option<crate::subagents::Deadline>,
+) -> Result<Vec<Delta>, String> {
+    let record = resolve(controller, card, target)?;
+    // The same sandbox preparation the interactive ACP turn uses: project
+    // settings already restricted by the owner profile, then forced required
+    // confinement, the registration name and a build slot for the whole
+    // process.
+    let mut settings = settings.clone();
+    settings.sandbox.mode = crate::sandbox::Mode::Required;
+    let cancel = crate::subagents::Cancellation::new(&controller.sessions, &session.id);
+    let mut sandbox = crate::sandbox::Sandbox {
+        settings,
+        agent: Some(record.name.clone()),
+        state_dir: Some(controller.dir.clone()),
+        ..Default::default()
+    };
+    sandbox.assert_root(checkout)?;
+    sandbox.acp_home_session = Some(session.id.clone());
+    let before = snapshot(checkout, &sandbox)?;
+    sandbox.resources = Some(
+        crate::resource_guard::Scope::new(
+            controller.resources.clone(),
+            &worker.id,
+            Some(&session.id),
+            Some(&card.id),
+        )
+        .explicit("build", false, None)
+        .cancellation(Some(&cancel)),
+    );
+
+    // Heartbeat the worker and enforce the budget deadline while the turn
+    // runs: an external agent reports no progress of its own, so the run must
+    // not look stalled and the duration limit must still stop it.
+    let stop = Arc::new(AtomicBool::new(false));
+    let watchdog = {
+        let stop = stop.clone();
+        let lifecycle = controller.lifecycle.clone();
+        let sessions = controller.sessions.clone();
+        let worker_id = worker.id.clone();
+        let session_id = session.id.clone();
+        std::thread::spawn(move || {
+            let mut stopped = false;
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !stopped {
+                    if let Some(deadline) = deadline {
+                        if deadline.reached() {
+                            let _ = sessions.stop(&session_id, None);
+                            stopped = true;
+                            continue;
+                        }
+                    }
+                }
+                let _ = lifecycle.heartbeat(&worker_id, "ACP turn in progress", None);
+            }
+        })
+    };
+    // The turn owns the sandbox it spawned under; attribution inspects the
+    // same checkout through a clone of the confinement settings.
+    let attribute_sandbox = sandbox.clone();
+    let result = (|| -> Result<TurnOutcome, String> {
+        // The transcript belongs to the card session and the session boundary
+        // events belong to the card lifecycle: drop the turn's own
+        // SessionStarted/SessionEnded, forward everything else (approvals,
+        // tool events) to the card stream.
+        let mut sink = |event: ChatEvent| {
+            if matches!(
+                event,
+                ChatEvent::SessionStarted { .. } | ChatEvent::SessionEnded
+            ) {
+                return;
+            }
+            if let Some(stream) = stream {
+                stream.event(event);
+            }
+        };
+        super::run_card_turn(
+            &controller.board,
+            &controller.sessions,
+            &controller.permissions,
+            &record,
+            &controller.acp_agents,
+            &card.project_id,
+            checkout,
+            session.clone(),
+            &controller
+                .profiles
+                .get(&card.project_id, &card.owner_profile)
+                .map_err(|err| err.to_string())?,
+            sandbox,
+            prompt,
+            target.model_id.as_deref(),
+            &AcpTimeouts::default(),
+            Some(&mut sink),
+        )
+    })();
+    stop.store(true, Ordering::SeqCst);
+    let _ = watchdog.join();
+    result?;
+    let after = snapshot(checkout, &attribute_sandbox)?;
+    attribute(
+        checkout,
+        &attribute_sandbox,
+        card,
+        agent_name,
+        &before,
+        &after,
+    )
+}
+
+/// Exact pre/post state of the checkout for attribution: HEAD plus every path
+/// Git reports dirty, with the raw content revision at snapshot time. A
+/// display porcelain trims, quotes, hides renames and collapses untracked
+/// directories, so the snapshot uses raw NUL-delimited output with
+/// untracked-files=all, and attribution walks the union of both snapshots so
+/// a path restored to clean is still seen.
+struct TurnSnapshot {
+    head: Option<String>,
+    paths: BTreeMap<String, Option<String>>,
+}
+
+fn snapshot(checkout: &Path, sandbox: &crate::sandbox::Sandbox) -> Result<TurnSnapshot, String> {
+    let head = super::git_run(checkout, sandbox, &["rev-parse", "HEAD"]);
+    let status = super::git_run(
+        checkout,
+        sandbox,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    )
+    .ok_or("Git status failed; the checkout state cannot be verified")?;
+    let mut paths = BTreeMap::new();
+    let mut fields = status.split('\0').filter(|field| !field.is_empty());
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (status, path) = entry.split_at(3);
+        let mut record = |paths: &mut BTreeMap<String, Option<String>>, path: &str| {
+            let revision = std::fs::read(checkout.join(path))
+                .ok()
+                .map(|bytes| revision_of(&bytes));
+            paths.insert(path.to_string(), revision);
+        };
+        record(&mut paths, path);
+        // Rename or copy: the next NUL field is the destination. Both sides
+        // are changed paths; the source deletion fails closed below unless
+        // the delta model can represent it.
+        if status.starts_with('R') || status.starts_with('C') {
+            if let Some(destination) = fields.next() {
+                record(&mut paths, destination);
+            }
+        }
+    }
+    Ok(TurnSnapshot { head, paths })
+}
+
+/// Open a file relative to a checkout descriptor and resolve inside it
+/// without following symlinks — the anchored-descriptor pattern the checkout
+/// guard uses. Metadata is checked on the opened descriptor, so a path
+/// swapped between check and read cannot slip through.
+fn open_anchored(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{open, openat2, Mode, OFlags, ResolveFlags};
+        let root = open(
+            root,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+        Ok(openat2(
+            &root,
+            rel,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        )?
+        .into())
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::platform::open_phone_file(root, rel)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        std::fs::File::open(root.join(rel))
+    }
+}
+
+/// Read one file from the checkout as exact bytes: anchored open, descriptor
+/// metadata check, hardlink rejection and UTF-8 validation. Lossy conversion
+/// is never applied: binary content cannot be represented as a delta, so it
+/// is refused instead of corrupted. A missing file reports the deletion; a
+/// symlink reports the alias, never a followed target.
+fn read_anchored(root: &Path, rel: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if rel.is_empty()
+        || rel.contains('\0')
+        || Path::new(rel).is_absolute()
+        || rel.split('/').any(|part| part.is_empty() || part == "..")
+    {
+        return Err(format!("path '{rel}' escapes the checkout"));
+    }
+    let file = open_anchored(root, Path::new(rel))
+        .map_err(|_| format!("'{rel}' is missing from the checkout or is a symlink/alias"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("inspect '{rel}': {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("'{rel}' is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(format!("'{rel}' has hardlink aliases"));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(u64::MAX)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("read '{rel}': {err}"))?;
+    std::str::from_utf8(&bytes)
+        .map_err(|_| format!("'{rel}' is not valid UTF-8; binary changes are not representable"))?;
+    Ok(bytes)
+}
+
+/// Whether Git tracks a path, so a clean tracked base is verified against the
+/// committed content instead of guessed. A failed lookup is an unverifiable
+/// state and refused; an empty successful lookup means untracked.
+fn tracked(checkout: &Path, sandbox: &crate::sandbox::Sandbox, rel: &str) -> Result<bool, String> {
+    let output = super::git_run(checkout, sandbox, &["ls-files", "-z", "--", rel])
+        .ok_or_else(|| format!("Git cannot inspect '{rel}'; the tracked state is unverifiable"))?;
+    Ok(output.split('\0').any(|path| path == rel))
+}
+
+/// Raw stdout bytes of a read-only sandboxed git command, mirroring the
+/// reconciliation `git_run`; None when the command fails.
+fn git_bytes(checkout: &Path, sandbox: &crate::sandbox::Sandbox, args: &[&str]) -> Option<Vec<u8>> {
+    let mut reader = sandbox.clone();
+    reader.acp_home_session = None;
+    reader.read_only = true;
+    reader.resources = None;
+    reader.resource_permit = None;
+    let output = reader
+        .output(
+            checkout,
+            "git",
+            [
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ]
+            .into_iter()
+            .chain(args.iter().copied()),
+        )
+        .ok()?
+        .output;
+    output.status.success().then(|| output.stdout.clone())
+}
+
+/// Content revision of a tracked path at HEAD. Missing or non-UTF-8 HEAD
+/// content cannot be recorded as an exact base and is refused, never hashed
+/// lossily.
+fn head_revision(
+    checkout: &Path,
+    sandbox: &crate::sandbox::Sandbox,
+    rel: &str,
+) -> Result<String, String> {
+    let bytes = git_bytes(checkout, sandbox, &["show", &format!("HEAD:{rel}")])
+        .ok_or_else(|| format!("tracked file '{rel}' has no HEAD content"))?;
+    std::str::from_utf8(&bytes)
+        .map_err(|_| format!("tracked file '{rel}' has non-UTF-8 HEAD content"))?;
+    Ok(revision_of(&bytes))
+}
+
+fn delta_of(
+    card: &Card,
+    agent_name: &str,
+    path: &str,
+    base_revision: String,
+    bytes: &[u8],
+) -> Delta {
+    Delta {
+        card_id: card.id.clone(),
+        path: path.to_string(),
+        owner: agent_name.to_string(),
+        claim_generation: 1,
+        base_revision,
+        result_revision: revision_of(bytes),
+        after: String::from_utf8(bytes.to_vec()).expect("read_anchored validated UTF-8"),
+        recorded_at: chrono::Utc::now(),
+    }
+}
+
+/// Attribute the turn's Git changes as card deltas from the exact pre/post
+/// snapshots, failing closed on any change that cannot be represented
+/// honestly: a deletion, an unsafe or unreadable file, binary content, a
+/// changed HEAD, a failed Git lookup, or a tracked file whose clean base
+/// cannot be verified. Preexisting dirt the turn left untouched is not a card
+/// change and is skipped; dirt the turn did change keeps its starting
+/// revision as base.
+fn attribute(
+    checkout: &Path,
+    sandbox: &crate::sandbox::Sandbox,
+    card: &Card,
+    agent_name: &str,
+    before: &TurnSnapshot,
+    after: &TurnSnapshot,
+) -> Result<Vec<Delta>, String> {
+    if before.head != after.head {
+        return Err("the turn changed HEAD; attribution cannot pin a base".into());
+    }
+    let mut paths: BTreeSet<String> = before
+        .paths
+        .keys()
+        .cloned()
+        .chain(after.paths.keys().cloned())
+        .collect();
+    let mut deltas = Vec::new();
+    while let Some(path) = paths.iter().next().cloned() {
+        paths.remove(&path);
+        if let Some(Some(previous)) = before.paths.get(&path) {
+            // Preexisting dirt: compare exact bytes before attributing.
+            match std::fs::read(checkout.join(&path)) {
+                Ok(bytes) if revision_of(&bytes) == *previous => continue, // untouched
+                Ok(_) => {}
+                Err(_) => {
+                    return Err(format!(
+                        "ACP turn changed '{path}' but it is missing from the checkout"
+                    ))
+                }
+            }
+            let bytes = read_anchored(checkout, &path)
+                .map_err(|reason| format!("ACP turn changed '{path}' but {reason}"))?;
+            deltas.push(delta_of(card, agent_name, &path, previous.clone(), &bytes));
+            continue;
+        }
+        let bytes = read_anchored(checkout, &path)
+            .map_err(|reason| format!("ACP turn changed '{path}' but {reason}"))?;
+        let base_revision = if tracked(checkout, sandbox, &path)? {
+            head_revision(checkout, sandbox, &path)?
+        } else {
+            revision_of(b"")
+        };
+        deltas.push(delta_of(card, agent_name, &path, base_revision, &bytes));
+    }
+    Ok(deltas)
+}

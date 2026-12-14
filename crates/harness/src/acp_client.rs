@@ -28,7 +28,9 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, TextContent,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOption, SessionConfigSelectOptions,
+    SessionNotification, SetSessionConfigOptionRequest, TextContent,
 };
 use agent_client_protocol::{Agent, Client, Error, ErrorCode, Lines};
 use futures_sink::Sink;
@@ -267,8 +269,127 @@ pub struct TurnOutcome {
 pub(crate) struct AcpPrompt {
     agent: String,
     prompt: String,
+    #[serde(default)]
+    model_id: Option<String>,
     profile_id: Option<String>,
     session_id: Option<String>,
+}
+
+/// One model an external agent offers for a session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AcpModelInfo {
+    /// The value id the agent accepts for this model.
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// An agent's model catalog with the selection the agent currently holds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AcpModelCatalog {
+    pub models: Vec<AcpModelInfo>,
+    pub current_model_id: Option<String>,
+}
+
+/// Body of `POST /api/projects/{project}/acp/models`.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpModelsRequest {
+    pub agent: String,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// The agent's v1 model selector, resolved from `session/new` or
+/// `session/load` `configOptions`, grouped options flattened in group order.
+struct ModelSelector {
+    config_id: String,
+    current: String,
+    models: Vec<AcpModelInfo>,
+}
+
+fn model_selector(options: &[SessionConfigOption]) -> Option<ModelSelector> {
+    let option = options
+        .iter()
+        .find(|option| option.category == Some(SessionConfigOptionCategory::Model))?;
+    let SessionConfigKind::Select(select) = &option.kind else {
+        return None;
+    };
+    let models = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(flat) => {
+            flat.iter().map(model_info).collect::<Vec<_>>()
+        }
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.iter())
+            .map(model_info)
+            .collect::<Vec<_>>(),
+        // The enum is non-exhaustive across protocol versions: an unknown
+        // shape offers no selectable value.
+        _ => Vec::new(),
+    };
+    Some(ModelSelector {
+        config_id: option.id.to_string(),
+        current: select.current_value.to_string(),
+        models,
+    })
+}
+
+fn model_info(option: &SessionConfigSelectOption) -> AcpModelInfo {
+    AcpModelInfo {
+        id: option.value.to_string(),
+        name: option.name.clone(),
+        description: option.description.clone(),
+    }
+}
+
+fn catalog_from_options(options: &[SessionConfigOption]) -> Option<AcpModelCatalog> {
+    let selector = model_selector(options)?;
+    Some(AcpModelCatalog {
+        models: selector.models,
+        current_model_id: Some(selector.current),
+    })
+}
+
+/// The legacy `models` object of a pre-configOptions `session/new` response:
+/// `{"currentModelId":..., "availableModels":[{"modelId","name","description"}]}`.
+fn legacy_catalog(models: &Value) -> Option<AcpModelCatalog> {
+    let available = models.get("availableModels")?.as_array()?;
+    let mut out = Vec::new();
+    for model in available {
+        let Some(id) = model
+            .get("modelId")
+            .or_else(|| model.get("id"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        out.push(AcpModelInfo {
+            id: id.to_string(),
+            name: model
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_string(),
+            description: model
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        });
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(AcpModelCatalog {
+        models: out,
+        current_model_id: models
+            .get("currentModelId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
 }
 
 struct BoundTurn<'a> {
@@ -385,6 +506,17 @@ impl crate::controller::Controller {
             ),
         };
         let id = session.id.clone();
+        // The startup marker is recorded before the new id is returned: a
+        // transcript that cannot record the start fails the request closed,
+        // and the marker exists while the agent handshake is still pending.
+        if let Err(e) = self.sessions.append(
+            &id,
+            "acp_starting",
+            &json!({"agent": record.name, "resume": remote.is_some()}).to_string(),
+        ) {
+            let _ = self.sessions.fail_running(&id);
+            return Err(format!("record the ACP start: {e}"));
+        }
         sandbox.acp_home_session = Some(id.clone());
         let cancel = crate::subagents::Cancellation::new(&self.sessions, &id);
         // External harnesses can launch heavy tools without telling us which command runs.
@@ -410,6 +542,7 @@ impl crate::controller::Controller {
                 &project.id,
                 &root,
                 &input.prompt,
+                input.model_id.clone(),
                 &AcpTimeouts::default(),
                 None,
                 Some(BoundTurn {
@@ -442,6 +575,182 @@ impl crate::controller::Controller {
         });
         Ok(id)
     }
+
+    /// Discover the model catalog of one registered agent for a project.
+    ///
+    /// Read-only admission parity with a real prompt turn: the same
+    /// registration, profile, checkout and resource admission, with the
+    /// checkout claimed for the duration. No session is created and nothing
+    /// is written to any transcript.
+    pub(crate) fn discover_acp_models(
+        self: &std::sync::Arc<Self>,
+        project: &str,
+        input: AcpModelsRequest,
+    ) -> Result<AcpModelCatalog, String> {
+        let record = self
+            .acp_agents
+            .get(&input.agent)?
+            .ok_or("Unknown ACP registration.")?;
+        record.validate()?;
+        let project = self.board.project(project).map_err(|e| e.to_string())?;
+        let root = self
+            .workspace_root(&project)?
+            .ok_or("Enroll a project checkout first.")?
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        if self.environments.selection(&project.id)?.is_some() {
+            return Err("ACP cannot run in the selected Docker environment.".into());
+        }
+        let existing = input
+            .session_id
+            .as_deref()
+            .map(|id| {
+                self.sessions
+                    .get(id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "Unknown session.".to_string())
+            })
+            .transpose()?;
+        if let Some(session) = &existing {
+            if session.project != project.id || session.agent != record.name {
+                return Err("Select an ACP session for this project and registration.".to_string());
+            }
+        }
+        let profile = self.active_profile(
+            &project.id,
+            input
+                .profile_id
+                .as_deref()
+                .or(existing.as_ref().map(|s| s.profile_id.as_str()))
+                .unwrap_or(crate::profiles::GENERAL),
+        )?;
+        if record
+            .env_names
+            .iter()
+            .any(|name| !profile.allows_secret(&project.id, name))
+        {
+            return Err("This profile does not allow the registered environment names.".into());
+        }
+        let mut settings = self
+            .board
+            .project_settings(&project.id)
+            .map_err(|e| e.to_string())?;
+        if settings.plan_mode {
+            return Err("External ACP tools are unavailable in plan mode.".into());
+        }
+        profile.restrict_sandbox(&mut settings);
+        settings.sandbox.mode = crate::sandbox::Mode::Required;
+        let discovery_id = format!(
+            "acp-model-discovery-{}",
+            crate::types::revision_of(
+                json!([record, root, profile.id, project.id, "models"])
+                    .to_string()
+                    .as_bytes()
+            )
+        );
+        let cancel = crate::subagents::Cancellation::detached();
+        let sandbox = crate::sandbox::Sandbox {
+            settings,
+            agent: Some(record.name.clone()),
+            state_dir: Some(self.dir.clone()),
+            acp_home_session: Some(discovery_id.clone()),
+            resources: Some(
+                crate::resource_guard::Scope::new(
+                    self.resources.clone(),
+                    &discovery_id,
+                    None,
+                    None,
+                )
+                .explicit("build", false, None)
+                .cancellation(Some(&cancel)),
+            ),
+            ..Default::default()
+        };
+        sandbox.assert_root(&root)?;
+        // A bound session is discovered through its own remote session, so
+        // the binding matches the one a prompt turn would compute.
+        let binding = crate::types::revision_of(
+            json!([record, root, profile.id, project.id])
+                .to_string()
+                .as_bytes(),
+        );
+        let resume = match &existing {
+            Some(session) => Some(self.acp_agents.remote(&session.id, &binding)?),
+            None => None,
+        };
+        {
+            let mut active = self
+                .acp_active
+                .lock()
+                .map_err(|_| "ACP turn lock unavailable.")?;
+            if active.contains(&root) {
+                return Err("An ACP turn is running in this checkout.".into());
+            }
+            active.insert(root.clone());
+        }
+        // The claim guard is released before the negotiation IO; the lock is
+        // reacquired only for cleanup, so discovery never blocks prompt turns
+        // (or itself) on the global mutex.
+        let result =
+            discover_with_sandbox(&record, &root, &sandbox, &AcpTimeouts::default(), resume);
+        if let Ok(mut active) = self.acp_active.lock() {
+            active.remove(&root);
+        }
+        result
+    }
+}
+
+pub mod card;
+
+/// Drive one prompt turn bound to an existing recorded session. The card-run
+/// bridge uses this: the session, the sandbox and the checkout are owned by
+/// the card lifecycle, so the turn never creates a session and never flips
+/// the stream's session boundaries itself. This is the interface the
+/// transport/negotiation layer must preserve; the current implementation
+/// reuses the interactive turn driver.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_card_turn(
+    board: &crate::board::Board,
+    sessions: &SessionRegistry,
+    permissions: &PermissionStore,
+    record: &AcpAgentRecord,
+    registry: &AcpAgentRegistry,
+    project: &str,
+    checkout: &Path,
+    session: crate::sessions::Session,
+    profile: &crate::profiles::Profile,
+    sandbox: crate::sandbox::Sandbox,
+    prompt: &str,
+    model_id: Option<&str>,
+    timeouts: &AcpTimeouts,
+    sink: Option<&mut dyn FnMut(ChatEvent)>,
+) -> Result<TurnOutcome, String> {
+    let binding = crate::types::revision_of(
+        json!([record, checkout, profile.id, project, model_id])
+            .to_string()
+            .as_bytes(),
+    );
+    drive(
+        board,
+        sessions,
+        permissions,
+        record,
+        project,
+        checkout,
+        prompt,
+        model_id.map(str::to_owned),
+        timeouts,
+        sink,
+        Some(BoundTurn {
+            session,
+            sandbox,
+            profile,
+            registry,
+            binding,
+            remote: None,
+            release: None,
+        }),
+    )
 }
 
 /// Drive exactly one prompt turn against a registered external ACP agent.
@@ -463,6 +772,36 @@ pub fn run_prompt_turn(
     timeouts: &AcpTimeouts,
     sink: Option<&mut dyn FnMut(ChatEvent)>,
 ) -> Result<TurnOutcome, String> {
+    run_prompt_turn_with_model(
+        board,
+        sessions,
+        permissions,
+        record,
+        project,
+        checkout,
+        prompt,
+        None,
+        timeouts,
+        sink,
+    )
+}
+
+/// One prompt turn with an explicit model choice. The choice is applied
+/// through the protocol the agent advertises (v1 `session/set_config_option`
+/// or legacy `session/set_model`) and must be acknowledged before the prompt
+/// runs; every failure mode is closed.
+pub fn run_prompt_turn_with_model(
+    board: &crate::board::Board,
+    sessions: &SessionRegistry,
+    permissions: &PermissionStore,
+    record: &AcpAgentRecord,
+    project: &str,
+    checkout: &Path,
+    prompt: &str,
+    model: Option<&str>,
+    timeouts: &AcpTimeouts,
+    sink: Option<&mut dyn FnMut(ChatEvent)>,
+) -> Result<TurnOutcome, String> {
     drive(
         board,
         sessions,
@@ -471,10 +810,212 @@ pub fn run_prompt_turn(
         project,
         checkout,
         prompt,
+        model.map(str::to_string),
         timeouts,
         sink,
         None,
     )
+}
+
+/// Discover the model catalog one registered agent offers for a project
+/// checkout. Read-only: no session is created and no transcript is written.
+///
+/// The agent is spawned under the project's stored sandbox settings, exactly
+/// like an unbound prompt turn. The controller-level entry point
+/// (`Controller::discover_acp_models`) adds profile restrictions, the
+/// checkout claim and the resource admission of a real turn on top of the
+/// same lower-level driver.
+pub fn discover_model_catalog(
+    board: &crate::board::Board,
+    record: &AcpAgentRecord,
+    project: &str,
+    checkout: &Path,
+    timeouts: &AcpTimeouts,
+) -> Result<AcpModelCatalog, String> {
+    let settings = board.project_settings(project).map_err(|e| e.to_string())?;
+    let sandbox = crate::sandbox::Sandbox {
+        settings,
+        agent: Some(record.name.clone()),
+        ..Default::default()
+    };
+    discover_with_sandbox(record, checkout, &sandbox, timeouts, None)
+}
+
+/// Run the bounded discovery negotiation: `initialize`, then `session/load`
+/// for a bound session or `session/new` otherwise, and the teardown ladder.
+/// The catalog comes from the agent's v1 `configOptions`; an agent without a
+/// model selector falls back to the legacy `models.availableModels` object
+/// of the raw response. The checkout is mounted read-only: discovery never
+/// lets the agent write, and no tool permission is ever granted.
+fn discover_with_sandbox(
+    record: &AcpAgentRecord,
+    checkout: &Path,
+    sandbox: &crate::sandbox::Sandbox,
+    timeouts: &AcpTimeouts,
+    resume: Option<String>,
+) -> Result<AcpModelCatalog, String> {
+    record.validate()?;
+    if !checkout.is_dir() {
+        return Err(format!("checkout {} does not exist", checkout.display()));
+    }
+    let mut read_only = sandbox.clone();
+    read_only.read_only = true;
+    let sandbox = read_only.prepare_command(
+        &record.command,
+        &record.args.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
+    if let Some(permit) = &sandbox.resource_permit {
+        permit.before_spawn().map_err(str::to_owned)?;
+    }
+    let secret_values: Vec<(String, String)> = record
+        .env_names
+        .iter()
+        .filter_map(|name| std::env::var(name).ok().map(|value| (name.clone(), value)))
+        .collect();
+    let secrets: Vec<(&str, &str)> = secret_values
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let (mut child, _plan) = sandbox.spawn(checkout, &record.command, &record.args, &secrets)?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "the agent has no stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "the agent has no stdout".to_string())?;
+    let (writer_tx, writer_rx) = mpsc::channel::<Option<String>>();
+    std::thread::spawn(move || {
+        let mut stdin = stdin;
+        while let Ok(Some(line)) = writer_rx.recv() {
+            if stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    // The reader tees the raw response lines: the typed schema drops the
+    // legacy `models` object, so the fallback needs the wire copy.
+    let (line_tx, line_rx) = futures_channel::mpsc::unbounded::<io::Result<String>>();
+    let legacy = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+    let legacy_for_reader = legacy.clone();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut lines = BufReader::new(stdout.take(8 * 1024 * 1024)).lines();
+        while let Some(Ok(line)) = lines.next() {
+            if line.contains("availableModels") {
+                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    if let Some(models) = value.get("result").and_then(|r| r.get("models")) {
+                        *legacy_for_reader.lock().unwrap() = Some(models.clone());
+                    }
+                }
+            }
+            if line_tx.unbounded_send(Ok(line)).is_err() {
+                break;
+            }
+        }
+    });
+    let bridge = Lines::new(StdinWriter { tx: writer_tx }, line_rx);
+    let result = discovery_connection(bridge, timeouts, checkout, legacy, resume);
+    // Teardown ladder, identical to a prompt turn: the connection already
+    // closed the agent's stdin; give it a bounded moment, then kill it.
+    let exited = wait_for_exit(&mut child, TEARDOWN_WAIT);
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn discovery_connection(
+    bridge: Lines<StdinWriter, futures_channel::mpsc::UnboundedReceiver<io::Result<String>>>,
+    timeouts: &AcpTimeouts,
+    checkout: &Path,
+    legacy: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+    resume: Option<String>,
+) -> Result<AcpModelCatalog, String> {
+    (|| -> Result<AcpModelCatalog, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("build the ACP runtime: {err}"))?;
+        rt.block_on(
+            Client
+                .v1()
+                .connect_with(bridge, |connection: AgentConnection| {
+                    let timeouts = timeouts.clone();
+                    let checkout = checkout.to_path_buf();
+                    let legacy = legacy.clone();
+                    let resume = resume.clone();
+                    async move {
+                        let initialized = tokio::time::timeout(
+                            timeouts.initialize,
+                            connection
+                                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                                .block_task(),
+                        )
+                        .await
+                        .map_err(|_| internal("initialize timed out"))?
+                        .map_err(|err| internal(format!("initialize failed: {err}")))?;
+                        if initialized.protocol_version != ProtocolVersion::V1 {
+                            return Err(internal(format!(
+                                "the agent selected protocol version {:?}",
+                                initialized.protocol_version
+                            )));
+                        }
+                        // A bound session is discovered through session/load,
+                        // never through an unrelated session/new.
+                        let config_options = if let Some(remote) = resume {
+                            if !initialized.agent_capabilities.load_session {
+                                return Err(internal(
+                                    "The ACP agent no longer supports session/load.",
+                                ));
+                            }
+                            let loaded = tokio::time::timeout(
+                                timeouts.initialize,
+                                connection
+                                    .send_request(
+                                        agent_client_protocol::v1::schema::LoadSessionRequest::new(
+                                            remote, checkout,
+                                        ),
+                                    )
+                                    .block_task(),
+                            )
+                            .await
+                            .map_err(|_| internal("session/load timed out"))?
+                            .map_err(|e| internal(format!("session/load failed: {e}")))?;
+                            loaded.config_options
+                        } else {
+                            let created = tokio::time::timeout(
+                                timeouts.initialize,
+                                connection
+                                    .send_request(NewSessionRequest::new(checkout))
+                                    .block_task(),
+                            )
+                            .await
+                            .map_err(|_| internal("session/new timed out"))?
+                            .map_err(|err| internal(format!("session/new failed: {err}")))?;
+                            created.config_options
+                        };
+                        if let Some(options) = config_options.as_deref() {
+                            if let Some(catalog) = catalog_from_options(options) {
+                                return Ok(catalog);
+                            }
+                        }
+                        let captured = legacy.lock().unwrap().clone();
+                        match captured.as_ref().and_then(legacy_catalog) {
+                            Some(catalog) => Ok(catalog),
+                            None => Err(internal("The agent reports no model catalog.")),
+                        }
+                    }
+                }),
+        )
+        .map_err(|err| err.to_string())
+    })()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,6 +1027,7 @@ fn drive(
     project: &str,
     checkout: &Path,
     prompt: &str,
+    model: Option<String>,
     timeouts: &AcpTimeouts,
     mut sink: Option<&mut dyn FnMut(ChatEvent)>,
     bound: Option<BoundTurn<'_>>,
@@ -577,11 +1119,22 @@ fn drive(
         }
     });
     let (line_tx, line_rx) = futures_channel::mpsc::unbounded::<io::Result<String>>();
+    // The reader tees the raw response lines: the typed schema drops the
+    // legacy `models` object, so a legacy model selection needs the wire copy.
+    let legacy = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+    let legacy_for_reader = legacy.clone();
     std::thread::spawn(move || {
         // Bound the entire turn, including a peer that never emits a newline.
         use std::io::Read;
         let mut lines = BufReader::new(stdout.take(8 * 1024 * 1024)).lines();
         while let Some(Ok(line)) = lines.next() {
+            if line.contains("availableModels") {
+                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    if let Some(models) = value.get("result").and_then(|r| r.get("models")) {
+                        *legacy_for_reader.lock().unwrap() = Some(models.clone());
+                    }
+                }
+            }
             if line_tx.unbounded_send(Ok(line)).is_err() {
                 break;
             }
@@ -598,6 +1151,8 @@ fn drive(
     let resume = bound.as_ref().and_then(|b| b.remote.clone());
     let stop = cancel.clone();
     let permit = sandbox.resource_permit.clone();
+    let model_for_task = model.clone();
+    let legacy_for_task = legacy.clone();
     let connection = std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             connection_task(
@@ -609,6 +1164,8 @@ fn drive(
                 resume,
                 stop,
                 permit,
+                model_for_task,
+                legacy_for_task,
             )
         }));
         let finished = match result {
@@ -866,6 +1423,8 @@ fn connection_task(
     resume: Option<String>,
     cancel: crate::subagents::Cancellation,
     permit: Option<std::sync::Arc<crate::resource_guard::Permit>>,
+    model: Option<String>,
+    legacy: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
 ) -> Result<String, String> {
     (|| -> Result<String, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -955,13 +1514,15 @@ fn connection_task(
                     .map(|info| serde_json::to_value(info).unwrap_or(Value::Null));
                 let _ = updates.send(DriverMsg::Initialized(agent_info));
 
-                // Phase 2: one session, rooted at the project checkout.
+                // Phase 2: one session, rooted at the project checkout. The
+                // agent's config options (if any) gate model selection below.
                 let supports_load = initialized.agent_capabilities.load_session;
+                let config_options: Option<Vec<SessionConfigOption>>;
                 let session_id = if let Some(remote) = resume {
                     if !supports_load {
                         return Err(internal("The ACP agent no longer supports session/load."));
                     }
-                    tokio::time::timeout(
+                    let loaded = tokio::time::timeout(
                         timeouts.initialize,
                         connection
                             .send_request(
@@ -975,9 +1536,10 @@ fn connection_task(
                     .await
                     .map_err(|_| internal("session/load timed out"))?
                     .map_err(|e| internal(format!("session/load failed: {e}")))?;
+                    config_options = loaded.config_options;
                     remote.into()
                 } else {
-                    tokio::time::timeout(
+                    let created = tokio::time::timeout(
                         timeouts.initialize,
                         connection
                             .send_request(NewSessionRequest::new(checkout.to_path_buf()))
@@ -985,11 +1547,27 @@ fn connection_task(
                     )
                     .await
                     .map_err(|_| internal("session/new timed out"))?
-                    .map_err(|err| internal(format!("session/new failed: {err}")))?
-                    .session_id
+                    .map_err(|err| internal(format!("session/new failed: {err}")))?;
+                    config_options = created.config_options;
+                    created.session_id
                 };
                 let _ = live_session.set(session_id.to_string());
                 let _ = updates.send(DriverMsg::Opened(session_id.to_string(), supports_load));
+
+                // A requested model is set through the matching protocol and
+                // must be confirmed by the agent before the prompt runs. A
+                // stale, rejected or unconfirmed choice fails the turn.
+                if let Some(requested) = model.as_deref() {
+                    select_model_for_turn(
+                        &connection,
+                        session_id.clone(),
+                        config_options.as_deref().unwrap_or(&[]),
+                        &legacy,
+                        requested,
+                        timeouts.initialize,
+                    )
+                    .await?;
+                }
 
                 // Phase 3: exactly one prompt turn.
                 let turn = connection.send_request(PromptRequest::new(
@@ -1038,6 +1616,75 @@ fn connection_task(
         }));
         outcome.map_err(|err| err.to_string())
     })()
+}
+
+/// Validate one requested model against the agent's catalog and set it
+/// through the protocol the agent actually advertises: the v1
+/// `session/set_config_option` when a model selector exists, otherwise the
+/// legacy `session/set_model`. Every failure mode is closed: no catalog, a
+/// stale choice, a rejected set or an unconfirmed current value all fail the
+/// turn; there is no silent fallback to another model.
+async fn select_model_for_turn(
+    connection: &AgentConnection,
+    session_id: agent_client_protocol::v1::schema::SessionId,
+    options: &[SessionConfigOption],
+    legacy: &std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+    requested: &str,
+    timeout: Duration,
+) -> Result<(), Error> {
+    if let Some(selector) = model_selector(options) {
+        if !selector.models.iter().any(|model| model.id == requested) {
+            return Err(internal(format!(
+                "Model '{requested}' is not offered by this agent."
+            )));
+        }
+        let response = tokio::time::timeout(
+            timeout,
+            connection
+                .send_request(SetSessionConfigOptionRequest::new(
+                    session_id,
+                    selector.config_id.clone(),
+                    SessionConfigOptionValue::value_id(requested.to_string()),
+                ))
+                .block_task(),
+        )
+        .await
+        .map_err(|_| internal("session/set_config_option timed out"))?
+        .map_err(|err| internal(format!("the model selection was rejected: {err}")))?;
+        return match model_selector(&response.config_options) {
+            Some(selector) if selector.current == requested => Ok(()),
+            _ => Err(internal("The agent did not confirm the model selection.")),
+        };
+    }
+    // Legacy agent: the catalog came from the raw models object the typed
+    // schema drops, so the selection goes through session/set_model and the
+    // acknowledgment must confirm the advertised id.
+    let captured = legacy.lock().unwrap().clone();
+    let catalog = captured
+        .as_ref()
+        .and_then(legacy_catalog)
+        .ok_or_else(|| internal("The agent offers no model selector for this session."))?;
+    if !catalog.models.iter().any(|model| model.id == requested) {
+        return Err(internal(format!(
+            "Model '{requested}' is not offered by this agent."
+        )));
+    }
+    let request = agent_client_protocol::UntypedMessage::new(
+        "session/set_model",
+        json!({"sessionId": session_id.to_string(), "modelId": requested}),
+    )
+    .map_err(|err| internal(format!("encode session/set_model: {err}")))?;
+    let response = tokio::time::timeout(timeout, connection.send_request(request).block_task())
+        .await
+        .map_err(|_| internal("session/set_model timed out"))?
+        .map_err(|err| internal(format!("the model selection was rejected: {err}")))?;
+    // An acknowledgment that restates the models must confirm the choice; an
+    // empty acknowledgment counts as success.
+    match response.get("models").and_then(|m| m.get("currentModelId")) {
+        None => Ok(()),
+        Some(current) if current.as_str() == Some(requested) => Ok(()),
+        _ => Err(internal("The agent did not confirm the model selection.")),
+    }
 }
 
 fn internal(message: impl Into<String>) -> Error {

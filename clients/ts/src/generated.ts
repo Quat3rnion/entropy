@@ -1916,14 +1916,14 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CardAutoRunRequest"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -13231,6 +13231,87 @@ export interface paths {
         };
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project}/acp/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST projects/{project}/acp/models
+         * @description Requires sign-in and the operator role.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    project: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["AcpModelsRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AcpModelList"];
+                    };
+                };
+                /** @description Sign-in is missing or invalid. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The caller does not have the required role. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 16384 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
         delete?: never;
         options?: never;
         head?: never;
@@ -24973,8 +25054,23 @@ export interface components {
         AcpDeleted: {
             deleted: boolean;
         };
+        AcpModel: {
+            description?: string;
+            id: string;
+            name: string;
+        };
+        AcpModelList: {
+            current_model_id: string | null;
+            models: components["schemas"]["AcpModel"][];
+        };
+        AcpModelsRequest: {
+            agent: string;
+            profile_id?: string;
+            session_id?: string;
+        };
         AcpPrompt: {
             agent: string;
+            model_id?: string;
             profile_id?: string;
             prompt: string;
             session_id?: string;
@@ -25062,6 +25158,14 @@ export interface components {
             /** @enum {string} */
             status: "draft" | "ready" | "running" | "plan_ready" | "paused" | "blocked" | "review" | "done" | "canceled" | "triage" | "todo" | "archived";
             title: string;
+        };
+        CardAutoRunRequest: {
+            /** @description Requires a signed-in operator. Use the registered agent and an optional model ID advertised by that agent. No provider fallback. */
+            acp?: {
+                agent: string;
+                model_id?: string;
+            };
+            max_attempts?: number;
         };
         CardExecution: {
             card_id: string;

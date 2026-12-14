@@ -257,6 +257,9 @@ pub struct CardRunPolicy {
     pub agent: Option<crate::agents::AgentDefinition>,
     /// Time a phase can wait in the live run before releasing the worker slot.
     pub phase_queue_wait: Option<Duration>,
+    /// Explicit external ACP target for this run. When set, one ACP turn
+    /// replaces the hosted model loop; there is no provider fallback.
+    pub acp: Option<crate::acp_client::card::AcpCardTarget>,
 }
 
 fn policy_for(
@@ -3147,51 +3150,92 @@ fn run_card_inner(
             Ok(steps)
         })
     };
-    let steps = match (resumed.as_ref(), phases) {
-        (Some(parked), _) if parked.phase == RunPhase::Planner => {
-            if let Some(editor) = &parked.editor_after_planner {
-                run_with_draft(None, editor)
-            } else {
-                run_phase(
-                    &goal,
-                    Some(PhaseRequest::planner(None, None)),
-                    true,
-                    &focus_paths,
-                )
-            }
+    let mut acp_deltas: Option<Vec<crate::attribution::Delta>> = None;
+    let steps = if let Some(target) = run.acp.as_ref() {
+        if resumed.is_some() || comparing {
+            return Err("An ACP target cannot run a queued phase or a best-of sibling.".into());
         }
-        (Some(parked), _) => {
-            if let Some(plan) = &parked.draft {
-                let (goal, focus) = editor_goal(&goal, &focus_paths, plan);
-                run_phase(
-                    &goal,
-                    Some(PhaseRequest::editor(None, Some(plan))),
-                    false,
-                    &focus,
-                )
-            } else {
-                run_phase(
-                    &goal,
-                    Some(PhaseRequest::editor(None, None)),
-                    false,
-                    &focus_paths,
-                )
-            }
+        if phases.is_some() {
+            return Err("An ACP target cannot run phased planner/editor targets.".into());
         }
-        (None, Some((planner, editor))) if automatic_plan => run_with_draft(Some(planner), editor),
-        (None, Some((planner, _))) if planning => run_phase(
+        if planning {
+            return Err(
+                "An ACP target cannot run a planning phase. Approve the plan or start a run without one.".into(),
+            );
+        }
+        let claim = begin(Stage::Editor)?;
+        let result = crate::acp_client::card::run_acp_phase(
+            controller,
+            &card,
+            &agent_name,
+            &session,
+            &worker,
+            target,
             &goal,
-            Some(PhaseRequest::planner(Some(planner), None)),
-            true,
-            &focus_paths,
-        ),
-        (None, Some((_, editor))) => run_phase(
-            &goal,
-            Some(PhaseRequest::editor(Some(editor), None)),
-            false,
-            &focus_paths,
-        ),
-        (None, None) => run_phase(&goal, None, planning, &focus_paths),
+            &directory,
+            stream,
+            &settings,
+            deadline,
+        );
+        if let Some(claim) = claim {
+            claim.observed().map_err(|error| error.to_string())?;
+        }
+        match result {
+            Ok(deltas) => {
+                acp_deltas = Some(deltas);
+                Ok(Vec::new())
+            }
+            Err(error) => Err(PhaseError::Agent(crate::agent::AgentError::Tool(error))),
+        }
+    } else {
+        match (resumed.as_ref(), phases) {
+            (Some(parked), _) if parked.phase == RunPhase::Planner => {
+                if let Some(editor) = &parked.editor_after_planner {
+                    run_with_draft(None, editor)
+                } else {
+                    run_phase(
+                        &goal,
+                        Some(PhaseRequest::planner(None, None)),
+                        true,
+                        &focus_paths,
+                    )
+                }
+            }
+            (Some(parked), _) => {
+                if let Some(plan) = &parked.draft {
+                    let (goal, focus) = editor_goal(&goal, &focus_paths, plan);
+                    run_phase(
+                        &goal,
+                        Some(PhaseRequest::editor(None, Some(plan))),
+                        false,
+                        &focus,
+                    )
+                } else {
+                    run_phase(
+                        &goal,
+                        Some(PhaseRequest::editor(None, None)),
+                        false,
+                        &focus_paths,
+                    )
+                }
+            }
+            (None, Some((planner, editor))) if automatic_plan => {
+                run_with_draft(Some(planner), editor)
+            }
+            (None, Some((planner, _))) if planning => run_phase(
+                &goal,
+                Some(PhaseRequest::planner(Some(planner), None)),
+                true,
+                &focus_paths,
+            ),
+            (None, Some((_, editor))) => run_phase(
+                &goal,
+                Some(PhaseRequest::editor(Some(editor), None)),
+                false,
+                &focus_paths,
+            ),
+            (None, None) => run_phase(&goal, None, planning, &focus_paths),
+        }
     };
     let steps = match steps {
         Ok(steps) => Ok(steps),
@@ -3280,7 +3324,10 @@ fn run_card_inner(
         }
     }
     let instructions = instructions.paths();
-    let deltas = ctx.workspace.deltas_for(&card.id);
+    let deltas = match acp_deltas {
+        Some(deltas) => deltas,
+        None => ctx.workspace.deltas_for(&card.id),
+    };
     let mut evidence = RunEvidence {
         attempt_id: worker.attempt_id.clone(),
         instructions: instructions.clone(),

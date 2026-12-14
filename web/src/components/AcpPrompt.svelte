@@ -5,16 +5,18 @@
   import {blockOf} from '../lib/auth.js';
   import {profileOptions, profilesPath} from '../lib/profiles.js';
   import Combo from './Combo.svelte';
+  import AcpModelPicker from './AcpModelPicker.svelte';
   import RoleNeed from './RoleNeed.svelte';
 
   let {project, session = null, agents = null, registryError = '', onstart, onregister = null} = $props();
   let agent = $state(''), profile = $state(''), prompt = $state(''), error = $state('');
   let profiles = $state(null), profileError = $state('');
+  let modelId = $state(''), blocked = $state(false);
   const path = $derived(`/projects/${enc(project)}/acp/prompt`);
   const need = $derived(blockOf(ui.auth, 'POST', path, {signedIn: true}));
   const options = $derived((agents ?? []).map(a => ({value: a.name, label: a.name, sub: a.command})));
-  const ready = $derived(project && !need && !ui.busy && prompt.trim() &&
-    (session || (!registryError && options.some(o => o.value === agent))));
+  const selected = $derived(session?.agent ?? (!registryError && options.some(o => o.value === agent) ? agent : ''));
+  const ready = $derived(project && selected && !need && !ui.busy && !blocked && prompt.trim());
   onMount(async () => {
     if (!project || session) return;
     try { profiles = (await api(profilesPath(project))).profiles; }
@@ -24,7 +26,8 @@
     e.preventDefault();
     if (!ready) return;
     error = '';
-    const body = {agent: session?.agent ?? agent, prompt: prompt.trim()};
+    const body = {agent: selected, prompt: prompt.trim()};
+    if (modelId) body.model_id = modelId;
     if (session) body.session_id = session.id;
     else if (profile) body.profile_id = profile;
     if (!await submit(async () => {
@@ -59,6 +62,8 @@
         <Combo label="Profile" bind:value={profile} clearable options={profileOptions(profiles)} loading={!profiles && !profileError}
           error={profileError} placeholder="General (default)" empty="No active profiles." disabled={ui.busy} />
       {/if}
+      <AcpModelPicker {project} agent={selected} {profile} sessionId={session?.id}
+        disabled={ui.busy || !!need} bind:modelId bind:blocked />
       <label class="field"><span>{session ? 'Follow-up prompt' : 'Prompt'}</span>
         <textarea rows={session ? 3 : 5} required bind:value={prompt} disabled={ui.busy || !!need}></textarea>
       </label>

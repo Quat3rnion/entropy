@@ -132,6 +132,52 @@ module.exports = suite('m722', [
     await q.locator('[data-queue-drain]').click(); const d = q.locator('[data-queue-drain-error]'); await d.waitFor(); assert.match(await d.innerText(), /drain refused/);
   }},
   // ---------- 4. auto-run ----------
+  {name: 'm722 card: explicit ACP runs use only the selected registration and advertised model, without fallback', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, fn: async t => {
+    const F = fake(t.page), calls = [], models = '/api/projects/{project}/acp/models';
+    const hints = require('../../fixtures/controller-route-hints.json').roles.operator.hints;
+    await F.json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
+      principal: {id: 'op', name: 'Operator', role: 'operator'}, route_hints: hints});
+    await F.json('GET /api/board/meta', {project: t.data.projectId, total: 0, cards: {}});
+    let registry = ['first', 'second'].map(name => ({name, command: 'example', args: [], env_names: []}));
+    await F.route('GET /api/acp/agents', r => json(r, registry));
+    await F.route(`POST ${models}`, r => {
+      assert.equal(r.params.project, c.project_id);
+      assert.deepEqual(r.request().postDataJSON(), {agent: 'first', ...(c.owner_profile && {profile_id: c.owner_profile})});
+      return json(r, {models: [{id: 'deep', name: 'Detailed'}], current_model_id: null});
+    });
+    await F.route('POST /api/cards/{card}/auto-run', r => {
+      assert.equal(r.params.card, c.id);
+      calls.push(r.request().postDataJSON());
+      return json(r, {error: calls.length === 1 ? 'External ACP tools are unavailable in plan mode.' : 'Unknown ACP registration.'}, 400);
+    });
+    const c = await openCard(t), a = drawer(t).locator('[data-autorun]'), go = a.locator('[data-autorun-go]');
+    await go.focus();
+    await t.shot(`card-ACP-default-${t.vpName}.png`);
+    const toggle = a.getByRole('checkbox', {name: 'Use an ACP agent'});
+    await toggle.press('Space');
+    assert.ok(await go.isDisabled());
+    await H.pick(t, 'ACP agent', /first/);
+    await a.getByRole('button', {name: 'Load models'}).press('Enter');
+    await H.pick(t, 'ACP model', /Detailed/);
+    await go.focus();
+    await noOverflow(t);
+    await t.shot(`card-ACP-selected-${t.vpName}.png`);
+    await go.press('Enter');
+    await a.getByText(/unavailable in plan mode/).waitFor();
+    assert.deepEqual(calls, [{max_attempts: 3, acp: {agent: 'first', model_id: 'deep'}}]);
+    await H.pick(t, 'ACP agent', /second/);
+    assert.equal(await a.getByRole('combobox', {name: 'ACP model'}).count(), 0);
+    await go.press('Enter');
+    await a.getByText(/Unknown ACP registration/).waitFor();
+    assert.deepEqual(calls.slice(1), [{max_attempts: 3, acp: {agent: 'second'}}]);
+    await toggle.press('Space');
+    assert.ok(await go.isEnabled());
+    registry = [];
+    await toggle.press('Space');
+    await a.getByText('No ACP agents registered.').waitFor();
+    assert.ok(await go.isDisabled());
+    assert.equal(calls.length, 2);
+  }},
   {name: 'm722 card: Run automatically POSTs max_attempts (default 3), a review outcome is success-toned with checks, and the status badge follows card_state', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, fn: async t => {
     const c = runnable(t); if (!c) throw new Skip('no runnable card'); const st = fakeAutoRun(t, c, {status: 'review', card_state: 'review', steps: 3, checks: {regression: 'passed', base: 'failed', candidate_revision: 'abc123def456'}, error: null, steps_summary: [{tool: 'edit_file', output_bytes: 10}]});
     await openCard(t); const d = drawer(t), a = d.locator('[data-autorun]'); await a.waitFor(); assert.equal(await a.locator('[data-autorun-attempts]').inputValue(), '3');

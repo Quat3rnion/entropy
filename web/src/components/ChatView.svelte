@@ -10,6 +10,11 @@
   import HarnessNotice from './HarnessNotice.svelte';
   import NoProject from './NoProject.svelte';
   import ChatComposer from './ChatComposer.svelte';
+  import AcpModelPicker from './AcpModelPicker.svelte';
+  import RoleNeed from './RoleNeed.svelte';
+  import {blockOf} from '../lib/auth.js';
+  import {acpContinuation} from '../lib/acp.js';
+  import {sameEntries} from '../lib/sessionFollow.js';
   import Readiness from './Readiness.svelte';
   import ChatRouteSwitch from './ChatRouteSwitch.svelte';
   import ChatPop from './ChatPop.svelte';
@@ -125,7 +130,7 @@
   const profileId = $derived(eff ? (sessionProfiles[eff] ?? sessions?.find(s => s.id === eff)?.profile_id ?? draftProfile) : draftProfile);
   const activeProfile = $derived(profiles?.find(row => row.id === (profileId || 'general')));
   const specialist = $derived(Boolean(activeProfile && activeProfile.id !== 'general'));
-  const profileDisabled = $derived(reviewerSession || sending || streaming || ui.busy || !!parentOf || !!cardRun || !!need('POST', '/chat'));
+  const profileDisabled = $derived(reviewerSession || sending || streaming || ui.busy || !!parentOf || !!cardRun || !!need('POST', '/chat') || !!sid && (acp || !history));
   let skillRecords = $state([]);
   const scopedSkills = $derived(skills && skillCatalog(skillRecords.filter(record => record.config?.hub
     ? record.config.hub.grants.includes(profileId || 'general')
@@ -165,6 +170,80 @@
   // A subagent's own session is read-only for chat: the controller refuses POST /api/chat for it.
   const parentOf = $derived(sel?.parent_id || '');
   const cardRun = $derived(sel?.card_id || '');
+  let acpOpen = $state(false), registration = $state(''), registry = $state(null), registryError = $state('');
+  let modelId = $state(''), blocked = $state(false), acpError = $state('');
+  let acceptedAgents = $state({}), visit = 0, sessionsRequest = 0, historyRequest = 0;
+  const acpPath = $derived(`/projects/${enc(ui.project)}/acp/prompt`);
+  const acpNeed = $derived(blockOf(ui.auth, 'POST', acpPath, {signedIn: true}));
+  const acpOptions = $derived((registry ?? []).map(a => ({value: a.name, label: a.name, sub: a.command})));
+  const canChoose = $derived(!eff && !pendingRestore && !restoring && !turns.length && !newChatDisabled);
+  const acp = $derived(sid ? !!acceptedAgents[sid] || !!history?.some(e => e.role?.startsWith('acp_')) : !!registration);
+  const acpAgent = $derived(sid ? sel?.agent || acceptedAgents[sid] : registration);
+  const continuation = $derived(acpContinuation(sel?.status, history));
+  const checking = $derived(!!sid && (!history || !sel));
+  const acpUnavailable = $derived(!!acpNeed || ui.busy || !acpAgent || checking || !!parentOf || !!cardRun ||
+    (sid ? continuation !== 'ready' || !!sessErr || !!histErr || (acceptedAgents[sid] && acceptedAgents[sid] !== sel.agent)
+      : !canChoose || !acpOptions.some(a => a.value === registration)) ||
+    !!activeProfile?.archived || (!!profileId && profileId !== 'general' && !activeProfile));
+  $effect(() => {
+    if (!acpOpen || sid || registry || acpNeed) return;
+    let current = true;
+    registryError = '';
+    api('/acp/agents').then(rows => { if (current) registry = rows; })
+      .catch(e => { if (current) registryError = e.message; });
+    return () => { current = false; };
+  });
+  // Only read the accepted session. A prompt is never retried, even if the first read fails.
+  $effect(() => {
+    if (!sid || !acp || (sel && !liveSession(sel) && !sessErr && !histErr)) return;
+    const id = sid, project = ui.project;
+    let current = true, timer;
+    async function refresh() {
+      if (document.hidden) { timer = setTimeout(refresh, 2000); return; }
+      try {
+        const rows = await api(`/sessions?project=${enc(project)}`);
+        if (!current) return;
+        const entries = await api(`/sessions/${enc(id)}/transcript`);
+        if (!current) return;
+        sessions = rows.filter(s => s.project === project);
+        histErr = sessErr = '';
+        if (!sameEntries(history, entries)) {
+          history = entries;
+          if (follow) await scroll();
+        }
+      } catch (e) { if (current) sessErr = e.message; }
+      if (current) timer = setTimeout(refresh, 2000);
+    }
+    timer = setTimeout(refresh, 2000);
+    return () => { current = false; clearTimeout(timer); };
+  });
+  async function sendAcp(input, att, cleanup) {
+    if (!att || att.ids.length || !input.trim() || blocked || acpUnavailable || starting || !mounted || chatScope(ui.auth, ui.project) !== scope) return false;
+    const here = visit, session = sid, agent = acpAgent, prompt = input.trim();
+    const body = {agent, prompt};
+    if (session) body.session_id = session;
+    else if (draftProfile) body.profile_id = draftProfile;
+    if (modelId) body.model_id = modelId;
+    sending = true; acpError = ''; acpOpen = false;
+    try {
+      const reply = await post(acpPath, body);
+      const id = reply?.session_id;
+      if (typeof id !== 'string' || !id.trim() || (session && id !== session)) throw new Error('Missing or unexpected session.');
+      cleanup?.();
+      if (!mounted || here !== visit || chatScope(ui.auth, ui.project) !== scope) return true;
+      acceptedAgents[id] = agent;
+      if (!session && text && text.trim() !== prompt && !need('PUT', '/sessions/id/draft')) sessionDraft(id)?.edit(text);
+      selectSession(id);
+      // A resume keeps the same id, so the sid effect will not reload its transcript.
+      await loadSessions();
+      if (session && mounted && id === sid) await loadHistory();
+      return true;
+    } catch (e) {
+      if (mounted && here === visit) acpError = e.status >= 400 && e.status < 500 && e.status !== 408
+        ? `ACP prompt refused: ${e.message}` : 'Outcome unknown. Check Sessions before sending again. The prompt was not retried.';
+      return false;
+    } finally { sending = false; }
+  }
   function sessionDraft(id, project = ui.project) {
     return chatDrafts.forSession(scope, project, id,
       () => chatScope(ui.auth, project) === scope && !need('PUT', '/sessions/id/draft'));
@@ -196,6 +275,9 @@
   $effect(() => { key; untrack(loadContext); });
 
   function selectSession(id) {
+    visit++;
+    registration = modelId = acpError = '';
+    acpOpen = blocked = false;
     pendingRestore = ''; restoring = ''; restoreNote = '';
     sid = id; follow = true;
     rememberChat(scope, ui.reopenChat ? id : '');
@@ -222,10 +304,10 @@
   async function checkUnknownTurn() { await loadSessions(); if (sid) await loadHistory(); else if (recorded) selectSession(recorded); }
   async function loadSessions() {
     if (!ui.project) return;
-    const project = ui.project;
+    const project = ui.project, request = ++sessionsRequest;
     try {
       const rows = await api(`/sessions?project=${enc(project)}`);
-      if (!mounted) return;
+      if (!mounted || request !== sessionsRequest) return;
       sessions = rows.filter(s => s.project === project); sessErr = '';
       if (pendingRestore && !ui.chatOpenSession) {
         if (sessions.some(s => s.id === pendingRestore)) {
@@ -234,16 +316,17 @@
         } else fallback('The last chat is no longer in this project’s session list.', true);
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || request !== sessionsRequest) return;
       sessErr = e.message;
       if (pendingRestore) fallback(`Could not reopen the last chat. ${e.message}`, false);
     }
   }
   async function loadHistory() {
+    const request = ++historyRequest;
     history = null; histErr = ''; if (!sid) return; const id = sid;
     try {
       let h = await api(`/sessions/${enc(id)}/transcript`);
-      if (!mounted || id !== sid) return;
+      if (!mounted || id !== sid || request !== historyRequest) return;
       const top = restoring === id ? readingPosition(scope, id) : null;
       // A turn the controller is still answering stays on the page: clearing it here would drop Stop, let a
       // second send fork the run and duplicate the user line when the next frame folds. The transcript
@@ -256,11 +339,11 @@
         history = h; ui.chat[key] = keep;
       } else { history = h; ui.chat[key] = []; }
       await tick();
-      if (!mounted || id !== sid) return;
+      if (!mounted || id !== sid || request !== historyRequest) return;
       if (listEl) listEl.scrollTop = top ?? listEl.scrollHeight;
       restoring = '';
     } catch (e) {
-      if (!mounted || id !== sid) return;
+      if (!mounted || id !== sid || request !== historyRequest) return;
       if (restoring === id) fallback(`Could not reopen the last chat. ${e.message}`, [403, 404, 410].includes(e.status));
       else histErr = e.message;
     }
@@ -399,7 +482,8 @@
   // M7.32: att = {ids, records} of the files sent with the message (from the composer chips). Their IDs go out as attachment_ids, and the turn
   // keeps the records for the thumbnails under the message.
   async function send(input, att = null, cleanup = null) {
-    if (reviewerSession) return false;
+    if (reviewerSession || checking || pendingRestore || restoring || !mounted) return false;
+    if (acp) return !sending && !streaming && !parentOf && !cardRun && sendAcp(input, att, cleanup);
     const submitted = att ? text : '';
     if (!specialist && (input.trim() === '/undo' || input.trim() === '/redo')) return rewind(input.trim().slice(1));
     // The records come from the composer's state; a plain copy, because the turn is stored with structuredClone.
@@ -556,6 +640,7 @@
   // Resolves to {id} of the selected new session, or {error} when none was started. The composer waits on it
   // before it uploads files it held in memory.
   async function startSession() {
+    if (acp || sending) return {error: 'Start a new chat first.'};
     if (starting || !ui.project) return {error: 'A session is already starting.'}; starting = true;
     try {
       const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat', ...(profileId ? {profile_id: profileId} : {})});
@@ -568,7 +653,7 @@
   }
   // Persisted transcript entries (M7.28): tool rows recorded between a message and the answer sit inside the answer, as in the live stream; an
   // "echo" mark when the controller's answer repeats the message before it.
-  const histRows = $derived(chatHistory(history));
+  const histRows = $derived(chatHistory(acp ? history?.filter(e => !['acp_starting', 'acp_session'].includes(e.role)) : history));
   const restoreAt = $derived(restoreRows(histRows));
   // The operator message after each transcript row: a recorded openui-lang block that this message answered stays answered after a reload.
   const nextInput = $derived.by(() => { const out = []; let next = ''; for (let i = histRows.length - 1; i >= 0; i--) { out[i] = next; if (['user', 'steer', 'queued'].includes(histRows[i].role)) next = histRows[i].text; } return out; });
@@ -598,6 +683,8 @@
 </script>
 
 <style>
+  .console :global([data-acp-pop]) { max-height: 58dvh; overflow: auto; }
+  .console :global(.c-bar-l .acp-label) { max-width: 100%; }
   [data-reverted] > .msg { opacity: .65; }
   /* A status badge in a message body keeps its own width (the body is a grid). */
   /* :global keeps the Comfy markup free of scope classes (the m737 snapshot compares it). */
@@ -648,7 +735,25 @@
 {/if}
 
 {#snippet picker()}
-  {#if activeProfile?.model}
+  {#if acp || canChoose}
+    <ChatPop label="ACP target" bind:open={acpOpen} data-acp-pop>
+      {#snippet button()}<span class="truncate cpop-v acp-label">{acp ? `ACP: ${acpAgent}${modelId ? ` / ${modelId}` : ''}` : 'ACP'}</span>{/snippet}
+      {#if !sid}
+        <Combo label="ACP agent" options={acpOptions} loading={!registry && !registryError && !acpNeed} error={registryError}
+          empty="No ACP agents registered." placeholder="Search registered agents" value={registration}
+          disabled={!!acpNeed || !canChoose} onchange={value => { registration = value; acpError = ''; }} />
+        {#if acp}<button type="button" class="btn small" disabled={!canChoose} onclick={() => { registration = modelId = acpError = ''; blocked = acpOpen = false; }}>Use regular Chat</button>{/if}
+      {:else}<b class="wrap-any">ACP: {acpAgent}</b>{/if}
+      <RoleNeed need={acpNeed} role="operator" what="ACP prompts" />
+      {#if acp && (!sid || continuation === 'ready')}
+        <AcpModelPicker project={ui.project} agent={acpAgent} profile={profileId} sessionId={sid}
+          disabled={acpUnavailable || sending} bind:modelId bind:blocked />
+      {/if}
+    </ChatPop>
+  {/if}
+  {#if acp}
+    <span class="hint xs">Text only. No attachments.</span>
+  {:else if activeProfile?.model}
     <span class="badge plain" data-profile-model>{profileModelLabel(activeProfile.model)}</span>
   {:else}
   <ChatPop label="Model and route" bind:open={modelOpen} btnLabel="Model: {targetLabel}. Change model or route" title={targetTitle} data-model-pop>
@@ -756,7 +861,7 @@
         {#snippet button()}<span class="cpop-k" data-sess-key>Session</span><span class="truncate cpop-v" data-session-label data-bound={bound || undefined}>{sessionName}</span>{/snippet}
         <!-- The actions come first: the session list opens under the search field and must not cover them. -->
         <div class="cluster"><button type="button" class="btn small" disabled={newChatDisabled} onclick={newChat}>New chat</button>
-          <button type="button" class="btn small" disabled={starting} onclick={async () => { await startSession(); sessOpen = false; }}>Start recorded session</button>
+          <button type="button" class="btn small" disabled={starting || sending || acp} onclick={async () => { await startSession(); sessOpen = false; }}>Start recorded session</button>
           <InfoNote topic="recorded sessions">A recorded session keeps the transcript on the controller and allows file uploads. A model run starts one if you have not selected a session.</InfoNote></div>
         <div class="c-sess"><Combo label="Record in session" value={sid} options={sessionChoices} clearable={!newChatDisabled} loading={sessions === null && !sessErr} error={sessErr}
           empty="This project has no sessions. Start a recorded session, or chat without recording." placeholder="Search sessions" onchange={id => { if (id) selectSession(id); else newChat(); sessOpen = false; }} /></div>
@@ -788,7 +893,8 @@
       {#if sid && histErr}<li class="chat-note"><p class="note bad" role="alert">The transcript could not be read: {histErr}</p></li>{/if}
       {#if sid && history === null && !histErr}<li class="chat-note"><p class="hint">Loading the transcript...</p></li>{/if}
       {#if sid && history && !history.length && !turns.length}<li class="chat-note"><p class="hint">The transcript is empty.</p></li>{/if}
-      {#if !sid && !pendingRestore && !turns.length}<li class="chat-note chat-empty">
+      {#if acp && !sid}<li class="chat-note"><p class="hint wrap-any">Send a prompt to {acpAgent} in the project sandbox. Chat will open the recorded session.</p></li>
+      {:else if !sid && !pendingRestore && !turns.length}<li class="chat-note chat-empty">
         <div class="chat-welcome">
           <StateArt name="chat" />
           <div class="stack tight">
@@ -974,14 +1080,20 @@
     {#if !follow && reviewerSession}<div class="jump-row">{@render jump()}</div>{/if}
     </div>
 
-    {#if modelErr}<p class="note bad slim c-model-err" role="alert" data-model-error>The model choices could not be fully loaded. {modelErr}</p>{/if}
+    {#if acp}
+      {#if acpError}<p class="note warn slim wrap-any" role="alert">{acpError}</p>{/if}
+      {#if sessErr}<p class="note bad slim wrap-any" role="alert">Could not refresh the session: {sessErr}</p>{/if}
+      {#if continuation === 'unsupported'}<p class="hint" role="status">This ACP agent does not support continuation. Start a new chat.</p>
+      {:else if sid && continuation !== 'ready'}<p class="hint" role="status">{!sel || liveSession(sel) ? 'Following the ACP session…' : 'This ACP session cannot continue. Start a new chat.'}</p>{/if}
+      {#if acpNeed}<RoleNeed need={acpNeed} role="operator" what="ACP prompts" />{/if}
+    {:else if modelErr}<p class="note bad slim c-model-err" role="alert" data-model-error>The model choices could not be fully loaded. {modelErr}</p>{/if}
     {#if parentOf}<div class="note info slim cluster c-child" role="status" data-child-session>Subagent session: read-only. Continue in the parent chat.
       <button type="button" class="btn small" data-open-parent onclick={() => selectSession(parentOf)}>Open the parent chat</button></div>{/if}
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
     {#if injectErr}<p class="note bad slim" role="alert" data-inject-error>{injectErr}</p>{/if}
     {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
     {:else}<ChatComposer bind:this={composer} draft={promptDraft} bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} jump={follow ? null : jump} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
-      onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
+      {acp} sendDisabled={checking || (acp && (blocked || acpUnavailable))} onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
     {/if}
     {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>
       <p>The transcript stays. The next turn uses the selected profile’s memory, skills and secret grants.</p>

@@ -23,7 +23,8 @@
 
   let {text = $bindable(''), draft = null, sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
     onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
-    conversation, agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject, jump = null} = $props();
+    conversation, agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject, jump = null,
+    acp = false, sendDisabled = false} = $props();
   let injecting = $state(false);
 
   let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
@@ -33,12 +34,12 @@
   const local = new Map();
   const uid = Math.random().toString(36).slice(2, 7);
 
-  const invokedCommand = $derived(commandWithArguments(text, commands));
-  const token = $derived(streaming || dismissed || ['project', 'global'].includes(invokedCommand?.source) ? null : tokenAt(text, caret));
+  const invokedCommand = $derived(acp ? null : commandWithArguments(text, commands));
+  const token = $derived(acp || streaming || dismissed || ['project', 'global'].includes(invokedCommand?.source) ? null : tokenAt(text, caret));
   const items = $derived(suggest(token, commands ?? [], skills ?? [], token?.kind === 'command' && !token.query ? Infinity : 8, tools ?? [], agents ?? []));
   const open = $derived(items.length > 0);
   const slashDraft = $derived(text.trimStart().startsWith('/'));
-  const hint = $derived(commandHint(text, commands));
+  const hint = $derived(acp ? '' : commandHint(text, commands));
   const previewItem = $derived(items[active] ?? invokedCommand);
   const previewCommand = $derived(
     ['project', 'global'].includes(previewItem?.source) && !previewItem.conflict ? previewItem.name : ''
@@ -109,7 +110,7 @@
     text = ''; chips = []; undo = null; caret = 0; hist = {index: null, draft: ''}; area?.focus();
   }
   // M7.27: only the skills this message names ($name) show as chips; removing one removes its tokens from the text.
-  const usedSkills = $derived(activeSkills(text, skills ?? []));
+  const usedSkills = $derived(acp ? [] : activeSkills(text, skills ?? []));
   function removeSkill(n) { const next = dropSkill(text, n); put(next, Math.min(area?.selectionStart ?? next.length, next.length)); }
   const sp = $derived(outputSpeed(usage));
   const dir = $derived(projectRows().rows.find(r => r.id === project)?.directory ?? '');
@@ -134,7 +135,7 @@
     const item = items[i]; if (!item || !token) return;
     const r = applySuggestion(text, token, item); dismissed = false; active = 0; put(r.text, r.caret);
   }
-  $effect(() => { if (project && slashDraft) onslash?.(); });
+  $effect(() => { if (!acp && project && slashDraft) onslash?.(); });
 
   // ---- keys ----
   function keydown(e) {
@@ -155,7 +156,7 @@
   }
 
   async function send(action = (streaming ? 'queue' : 'send')) {
-    if (sending || injecting || !text.trim() || !project || opNeed || locked) return;
+    if (sending || injecting || !text.trim() || !project || opNeed || locked || sendDisabled || (acp && held)) return;
     const message = text, visit = epoch, owner = draft;
     // Draft cleanup never runs here for a send: the send handler owns it and
     // only fires after the controller accepted the turn for good. A refused or
@@ -185,7 +186,7 @@
     if (r.missing.length) { uploadErr = `${r.missing.map(c => c.name).join(', ')} is not in the controller's attachment list any more, so it was not sent. Remove it from the message or attach it again.`; return; }
     uploadErr = '';
     // M7.32: the files go as attachment_ids; the text carries no path. The records travel with the turn, so its thumbnails show at once.
-    const done = owner?.submitting(r.input !== owner.text || /^[/@]/.test(r.input));
+    const done = owner?.submitting(acp || r.input !== owner.text || /^[/@]/.test(r.input));
     const ok = await onsend(r.input, {ids: r.ids, records: r.sent}, done);
     if (ok && accepted()) { chips = chips.filter(c => !r.sent.some(x => x.id === c.id)); undo = null; }
     await tick(); area?.focus();
@@ -197,6 +198,7 @@
   // storage) until the operator confirms starting a session for them. Cancel drops them; nothing is uploaded or sent.
   let held = $state.raw(null), holdBusy = $state(false), holdErr = $state(''), holdEl = $state();
   function addFiles(files) {
+    if (acp) { uploadErr = 'ACP does not support attachments. No file was uploaded.'; return; }
     uploadErr = ''; const list = [...(files ?? [])];
     if (!list.length) return;
     const queue = []; for (const f of list) { const p = fileProblem(f); if (p) { uploadErr = p; continue; } queue.push(f); }
@@ -339,7 +341,7 @@
       {#if held.length > 1}<ul class="plain xs held-names">{#each held as f, i (i)}<li class="truncate">{f.name} <span class="faint">{humanSize(f.size)}</span></li>{/each}</ul>{/if}
       {#if holdErr}<p class="xs bad-t" role="alert">{holdErr}</p>{/if}
       <div class="cluster">
-        <button type="button" class="btn small primary" disabled={holdBusy || !!opNeed || !!locked} aria-busy={holdBusy} onclick={confirmHeld}>{holdBusy ? 'Starting...' : 'Start a session and attach'}</button>
+        <button type="button" class="btn small primary" disabled={acp || holdBusy || !!opNeed || !!locked} aria-busy={holdBusy} onclick={confirmHeld}>{holdBusy ? 'Starting...' : 'Start a session and attach'}</button>
         <button type="button" class="btn small ghost" disabled={holdBusy} onclick={cancelHeld}>Cancel</button>
       </div>
     </div>
@@ -364,10 +366,10 @@
       </ul>
     {/if}
     <label class="field"><span class="sr">Message to the orchestrator</span>
-      <textarea id="message-{uid}" bind:this={area} bind:value={() => text, setText} rows="2" role="combobox" aria-label="Message to the orchestrator" aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
+      <textarea id="message-{uid}" bind:this={area} bind:value={() => text, setText} rows="2" role="combobox" aria-label={acp ? 'ACP prompt' : 'Message to the orchestrator'} aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
         aria-describedby={hint ? `command-hint-${uid}` : undefined}
         aria-activedescendant={open ? `sug-${uid}-${active}` : undefined} aria-haspopup="listbox" spellcheck="false"
-        disabled={!!locked} placeholder={locked || (specialist ? `Message ${specialist}` : 'Message the orchestrator or type /')} oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
+        disabled={!!locked} placeholder={locked || (acp ? 'Message the ACP agent' : specialist ? `Message ${specialist}` : 'Message the orchestrator or type /')} oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
     {#if dragOver}<div class="drop-hint" aria-hidden="true">Drop files to attach</div>{/if}
     {#if hint}<p id="command-hint-{uid}" class="command-hint hint xs wrap-any" data-command-hint>{hint}</p>{/if}
 
@@ -385,7 +387,7 @@
             </ChatPop>
           {/key}
         {/if}
-        <div class="plus-wrap">
+        {#if !acp}<div class="plus-wrap">
           <button type="button" class="btn small" bind:this={plus} aria-haspopup="menu" aria-expanded={menu} aria-label="Attach or reference" onclick={() => (menu ? closeMenu() : openMenu())}>+</button>
           {#if menu}
             <!-- svelte-ignore a11y_interactive_supports_focus -->
@@ -397,7 +399,7 @@
             </div>
           {/if}
           <input type="file" multiple hidden bind:this={fileInput} onchange={picked} aria-label="Choose files to attach" data-file-input>
-        </div>
+        </div>{/if}
         {#if usedSkills.length}
           <ul class="skill-chips plain" aria-label="Skills in this message">
             {#each usedSkills as n (n)}<li class="skill-chip" data-active-skill={n}><span class="truncate">${n}</span><button type="button" class="sk-x" onclick={() => removeSkill(n)} aria-label="Remove skill {n} from the message">x</button></li>{/each}
@@ -405,14 +407,16 @@
         {/if}
       </div>
       <div class="c-bar-r">
+        {#if !acp}
         {@render meter?.()}
         <span class="c-keys"><InfoNote topic="the composer" data-limit>Enter sends, or queues while the agent runs. Ctrl+Enter or Cmd+Enter interrupts the run with your message. Shift+Enter adds a line. Up and Down recall earlier messages. Type $ for skills and @ for {specialist ? 'profiles' : 'agents and tools'}. Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.{#if catalogLine}{' '}<span data-catalog>{catalogLine}</span> Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters).{/if}</InfoNote></span>
+        {/if}
         {#if streaming}
           <button type="button" class="btn small" data-steer disabled={injecting || stopping || !!opNeed || !guidanceSession || !text.trim()} onclick={() => send('steer')}>Steer</button>
           <button type="button" class="btn small" data-queue disabled={injecting || stopping || !!opNeed || !guidanceSession || !text.trim()} onclick={() => send('queue')}>Queue</button>
           <button type="button" class="btn small danger" data-stop disabled={stopping || !!opNeed} aria-busy={stopping} onclick={() => { onstop?.(); area?.focus(); }}>{stopping ? 'Stopping...' : 'Stop'}</button>
           <RoleNeed need={opNeed} what="Guide or stop the run" />
-        {:else}<button class="btn primary small" disabled={sending || !text.trim() || !!opNeed || !!locked}>{sending ? 'Sending...' : 'Send'}</button><RoleNeed need={opNeed} what="Send" />{/if}
+        {:else}<button class="btn primary small" disabled={sending || sendDisabled || (acp && !!held) || !text.trim() || !!opNeed || !!locked}>{sending ? 'Sending...' : 'Send'}</button><RoleNeed need={opNeed} what="Send" />{/if}
       </div>
     </div>
   </div>
@@ -429,7 +433,7 @@
           {#if text && !need('DELETE', '/sessions/id/draft')}<ConfirmButton label="Discard draft" confirmLabel="Confirm discard" small disabled={sending || injecting} onconfirm={discardDraft} />{/if}
         </div>
       {/if}
-      <details class="up-list">
+      {#if !acp}<details class="up-list">
         <summary>Uploads<span class="sr"> in this session</span> {#if records}<span class="count">{records.length}</span>{/if}</summary>
         {#if recErr}<p class="note bad" role="alert">The attachment list could not be read: {recErr}</p>
         {:else if !records}<p class="hint xs">Loading...</p>
@@ -447,7 +451,7 @@
             {/each}
           </ul>
         {/if}
-      </details>
+      </details>{/if}
     </div>
   {/if}
 </form>

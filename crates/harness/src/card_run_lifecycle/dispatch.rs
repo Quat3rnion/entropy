@@ -198,8 +198,30 @@ impl Controller {
         card_id: &str,
         max_attempts: u32,
     ) -> Result<crate::card_run::CardRunOutcome, String> {
-        let outcome =
-            crate::card_run::run_card(self, card_id, &crate::card_run::CardRunPolicy::default())?;
+        self.auto_run_card_with(card_id, max_attempts, None)
+    }
+
+    /// Automatic run with an explicit external ACP target. The target is
+    /// validated before anything is reserved: an unsupported combination
+    /// leaves the card untouched and reports the reason.
+    pub fn auto_run_card_with(
+        &self,
+        card_id: &str,
+        max_attempts: u32,
+        acp: Option<crate::acp_client::card::AcpCardTarget>,
+    ) -> Result<crate::card_run::CardRunOutcome, String> {
+        if let Some(target) = &acp {
+            let card = self.board.card(card_id).map_err(|err| err.to_string())?;
+            crate::acp_client::card::resolve(self, &card, target)?;
+        }
+        let outcome = crate::card_run::run_card(
+            self,
+            card_id,
+            &crate::card_run::CardRunPolicy {
+                acp,
+                ..Default::default()
+            },
+        )?;
         self.apply_retry_limit(card_id, max_attempts, outcome)
     }
 
