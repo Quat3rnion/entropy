@@ -135,6 +135,8 @@ pub enum ChatModelError {
     Http(String),
     Decode(String),
     NotSent,
+    /// The client gave up waiting for the provider; the request may have run.
+    Timeout,
     Unknown,
     /// A gateway 5xx that states Retry-After: the request may have run, so a
     /// durable caller must not replay it, while the streaming retry loop may
@@ -169,6 +171,7 @@ impl std::fmt::Display for ChatModelError {
             Self::Http(msg) => write!(f, "model request failed: {msg}"),
             Self::Decode(msg) => write!(f, "model response could not be read: {msg}"),
             Self::NotSent => f.write_str("could not connect to the provider"),
+            Self::Timeout => f.write_str("the provider request timed out; it may have run and was not retried"),
             Self::Unknown => f.write_str("the provider request may have run; it was not retried"),
             // Identical to `Unknown` on purpose: the durable card-run adapter
             // surfaces this exactly as it surfaced a gateway 5xx before

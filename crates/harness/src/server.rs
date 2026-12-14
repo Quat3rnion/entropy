@@ -1089,6 +1089,7 @@ impl Api {
                     candidate_revision: String,
                     publish_policy: String,
                     credential_confirmation: Option<String>,
+                    retry_session_id: Option<String>,
                 }
                 let request: RunReview = match serde_json::from_str(body) {
                     Ok(request) => request,
@@ -1111,6 +1112,7 @@ impl Api {
                         &request.publish_policy,
                         actor.id,
                         request.credential_confirmation.as_deref(),
+                        request.retry_session_id.as_deref(),
                     )
                     .map(|response| {
                         if response.get("credential_warning").is_some() {

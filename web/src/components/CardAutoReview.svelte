@@ -1,6 +1,16 @@
+<script module>
+  import {redactText} from '../lib/format.js';
+
+  export function reviewProse(value, max) {
+    if (typeof value !== 'string') return '';
+    // Show the reviewer's explanation, not a pasted payload or patch.
+    if (/^\s*(?:\{|\[)|```|diff --git |@@ -\d|-----BEGIN [^-]*PRIVATE KEY-----/m.test(value)) return 'Embedded data omitted.';
+    return redactText(value).slice(0, max);
+  }
+</script>
+
 <script>
   import {ui} from '../lib/store.svelte.js';
-  import {redactText} from '../lib/format.js';
 
   let {card, events} = $props();
   const outcomes = {
@@ -12,17 +22,12 @@
   };
   const verdicts = {approve: 'Recommended approval', request_changes: 'Requested changes', needs_input: 'Needs more evidence'};
   const id = value => typeof value === 'string' && /^[\w.-]{1,192}$/.test(value) && redactText(value) === value;
-  function prose(value, max) {
-    if (typeof value !== 'string') return '';
-    // Show the reviewer's explanation, not a pasted payload or patch.
-    if (/^\s*(?:\{|\[)|```|diff --git |@@ -\d|-----BEGIN [^-]*PRIVATE KEY-----/m.test(value)) return 'Embedded data omitted.';
-    return redactText(value).slice(0, max);
-  }
 
   // The Board returns events in ascending sequence. A finished record contains its
   // own complete identity; never borrow a verdict or identity from another attempt.
   const history = $derived.by(() => {
     const rows = new Map();
+    const latestByAttempt = new Map();
     let unreadable = false;
     for (const e of events ?? []) {
       if (e.card_id !== card.id) continue;
@@ -31,12 +36,12 @@
       try {
         const d = JSON.parse(e.detail);
         if (dispatched || blocked) {
-          const prior = rows.get(dispatched ? d?.predecessor : d?.attempt_id);
+          const prior = latestByAttempt.get(dispatched ? d?.predecessor : d?.attempt_id);
           if (!prior?.pendingRework || prior.followup) continue;
           if (dispatched && id(d.attempt_id) && d.attempt_id !== d.predecessor)
             prior.followup = {label: 'Replacement attempt reserved', successor: d.attempt_id};
           if (blocked && typeof d.reason === 'string' && d.reason.trim())
-            prior.followup = {label: 'Rework needs an operator', reason: prose(d.reason, 512)};
+            prior.followup = {label: 'Rework needs an operator', reason: reviewProse(d.reason, 512)};
           continue;
         }
         const stopped = e.kind === 'auto_review.stopped';
@@ -48,15 +53,19 @@
         const outcome = finished && Object.hasOwn(outcomes, d.result) ? outcomes[d.result] : null;
         const v = outcome && d.result !== 'stale' && d.verdict;
         const verdict = v && Object.hasOwn(verdicts, v.decision) && typeof v.rationale === 'string' && Array.isArray(v.findings) ? v : null;
-        rows.set(d.attempt_id, {
+        const key = `${d.attempt_id}:${d.reviewer_session ?? ''}`;
+        const row = {
+          key,
           attempt: d.attempt_id, revision: d.candidate_revision, profile: d.reviewer_profile, session: d.reviewer_session, stopped,
           label: outcome?.[0] ?? (finished ? 'Outcome unavailable' : 'Claim recorded'),
           detail: outcome?.[1] ?? (finished ? 'The controller reported an unrecognized outcome.' : 'No result is recorded for this claim. Current reviewer activity is unknown.'),
           decision: verdict ? (verdict.decision === 'approve' && ['done','publication_requested'].includes(d.result) ? 'Signed off' : verdicts[verdict.decision]) : '',
           pendingRework: finished && d.result === 'rework_pending' && verdict?.decision === 'request_changes',
-          reason: outcome ? prose(d.reason, 512) : '', rationale: prose(verdict?.rationale, 2048),
-          findings: (verdict?.findings ?? []).slice(0, 8).map(s => prose(s, 512)).filter(Boolean),
-        });
+          reason: outcome ? reviewProse(d.reason, 512) : '', rationale: reviewProse(verdict?.rationale, 2048),
+          findings: (verdict?.findings ?? []).slice(0, 8).map(s => reviewProse(s, 512)).filter(Boolean),
+        };
+        rows.set(key, row);
+        latestByAttempt.set(d.attempt_id, row);
       } catch { unreadable = true; }
     }
     return {rows: [...rows.values()].reverse(), unreadable};
@@ -71,7 +80,7 @@
     {#if !events}<p class="hint">Card events unavailable. Reviewer sign-off is unknown.</p>
     {:else if !history.rows.length && !history.unreadable}<p class="hint">No adversarial review recorded.</p>{/if}
     {#if history.unreadable}<p class="note warn">A reviewer record could not be read.</p>{/if}
-    {#each history.rows as r (r.attempt)}
+    {#each history.rows as r (r.key)}
       <details class="disclosure">
         <summary><strong>{r.followup ? 'Rework requested' : r.label}</strong><span class="faint wrap-any">Attempt <code>{r.attempt}</code></span>
           {#if r.followup}<span class="hint">{r.followup.successor ? 'Replacement reserved' : 'Operator needed'}</span>{/if}

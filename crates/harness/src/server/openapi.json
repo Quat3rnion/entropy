@@ -4250,6 +4250,11 @@
               "auto_merge"
             ],
             "type": "string"
+          },
+          "retry_session_id": {
+            "description": "Latest inconclusive reviewer session. Send only when the operator confirms a new, potentially billable request.",
+            "minLength": 1,
+            "type": "string"
           }
         },
         "required": [

@@ -1030,6 +1030,41 @@ fn manual_review_claims_are_one_shot_and_revision_fenced() {
 }
 
 #[test]
+fn retry_replaces_only_the_named_terminal_failure_once() {
+    let (fixture, admission) = manual_fixture(Policy::PatchOnly);
+    let board = &fixture.board;
+    let first = fixture.session();
+    let claim = board
+        .claim_auto_review(&admission, &first)
+        .unwrap()
+        .unwrap();
+    let retry = || {
+        board
+            .claim_review(
+                &admission,
+                &fixture.session(),
+                None,
+                Some((&first.id, "operator")),
+            )
+            .unwrap()
+    };
+    assert!(retry().is_none());
+    assert_eq!(
+        board.abandon_auto_review(claim).unwrap(),
+        Projection::NeedsOperator
+    );
+    let second = retry().unwrap();
+    assert!(retry().is_none());
+    assert!(board.auto_review_claim_is_current(&second).unwrap());
+    board.abandon_auto_review(second).unwrap();
+    assert!(retry().is_none());
+    assert!(board
+        .claim_auto_review(&admission, &fixture.session())
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn manual_review_fences_the_publication_policy() {
     let (fixture, admission) = manual_fixture(Policy::PatchOnly);
     let session = fixture.session();

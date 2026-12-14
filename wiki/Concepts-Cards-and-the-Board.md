@@ -51,6 +51,13 @@ card or request publication, including auto-merge if the project permits it.
 A request for changes can start a new implementation attempt. Check
 **Adversarial review records** for the result before you take further action.
 
+If the reviewer finishes without a verdict, check **Previous review** for
+the reason. To send a new request for the same candidate, select **Retry
+review**, then **Confirm and apply verdict**. The provider can charge for
+both requests. Entropy keeps both records. You must confirm any credential
+exception again. You cannot retry a review that is still running or has a
+verdict.
+
 If the patch contains text that looks like a credential, the controller
 can stop the review before it sends the patch. Inspect the listed files
 and diff lines in **Candidate diff**. If every match is fake test data,

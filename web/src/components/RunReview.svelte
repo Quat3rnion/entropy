@@ -4,6 +4,7 @@
   import {isBusy, need, refreshBoard, refreshDetail, submit, ui} from '../lib/store.svelte.js';
   import {localApprovalKey, localCompletion, PUBLISH_POLICIES} from '../lib/review.js';
   import RoleNeed from './RoleNeed.svelte';
+  import {reviewProse} from './CardAutoReview.svelte';
 
   let {card, review, publicationOwns, events} = $props();
   const path = $derived(`/cards/${enc(card.id)}/review/run`);
@@ -23,23 +24,37 @@
     }).catch(() => {}); // The saved profile ID still identifies the reviewer.
     return () => { active = false; };
   });
-  const recorded = $derived(events?.some(event => {
-    if (event.card_id !== card.id || !['auto_review.claimed', 'auto_review.finished', 'auto_review.stopped', 'manual_review.claimed', 'manual_review.finished'].includes(event.kind)) return false;
-    try {
-      const detail = JSON.parse(event.detail);
-      return detail.attempt_id === review?.attempt_id &&
-        !(event.kind === 'auto_review.stopped' && detail.reason_code === 'sensitive_evidence');
+  // Events arrive oldest first. A later claim supersedes any earlier failure.
+  const latest = $derived.by(() => {
+    for (let i = (events?.length ?? 0) - 1; i >= 0; i--) {
+      const event = events[i];
+      if (event.card_id !== card.id || !['auto_review.claimed', 'auto_review.finished', 'auto_review.stopped', 'manual_review.claimed', 'manual_review.finished'].includes(event.kind)) continue;
+      let detail;
+      try { detail = JSON.parse(event.detail); }
+      catch { return {blocked: true}; }
+      if (!detail?.attempt_id) return {blocked: true};
+      if (detail.attempt_id !== review?.attempt_id) continue;
+      return {kind: event.kind, detail};
     }
-    catch { return false; }
-  }));
+    return null;
+  });
+  const retry = $derived.by(() => {
+    const d = latest?.detail;
+    if (!d || !['manual_review.finished', 'auto_review.finished'].includes(latest.kind) ||
+      d.result !== 'needs_operator' || d.verdict !== null || d.candidate_revision !== revision ||
+      typeof d.reviewer_session !== 'string' || !d.reviewer_session.trim() ||
+      ui.sessions?.some(s => s.id === d.reviewer_session && s.status === 'running')) return null;
+    return d;
+  });
+  const sensitiveStop = $derived(latest?.kind === 'auto_review.stopped' && latest.detail.reason_code === 'sensitive_evidence');
   const eligible = $derived(card.status === 'review' && !card.recipe && !card.phone_workspace_notice &&
-    !recorded && !card.parent_id && !publicationOwns && !review?.publish_requested &&
+    !!events && (!latest || sensitiveStop || !!retry) && !card.parent_id && !publicationOwns && !review?.publish_requested &&
     !!review?.attempt_id && review.checks?.regression === 'passed' &&
     typeof revision === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(revision) &&
     Object.hasOwn(PUBLISH_POLICIES, review.publish_policy));
   const local = $derived(localCompletion(card, review));
   const disabled = $derived(!eligible || !profile || !!required || ui.busy || isBusy(key) || isBusy(`card:${card.id}`) || ui.moving[card.id]);
-  const target = $derived(disabled ? '' : JSON.stringify([localApprovalKey(card, review), profile, local, ui.auth.principal?.id]));
+  const target = $derived(disabled ? '' : JSON.stringify([localApprovalKey(card, review), profile, local, ui.auth.principal?.id, retry?.reviewer_session]));
   let armedFor = $state(''), running = $state(false), message = $state(''), error = $state('');
   const armed = $derived(!!target && armedFor === target);
   let pending = $state(null), acknowledged = $state(false);
@@ -68,6 +83,7 @@
     cancel();
     running = true;
     const body = {attempt_id: review.attempt_id, candidate_revision: revision, publish_policy: review.publish_policy};
+    if (retry) body.retry_session_id = retry.reviewer_session;
     if (confirmation) body.credential_confirmation = confirmation;
     let challenge;
     try {
@@ -102,6 +118,9 @@
     {#if running}
       <p class="note info" role="status">Review in progress. This can take several minutes.</p>
     {:else if eligible}
+      {#if retry}
+        <p class="note warn wrap-any"><strong>Previous review:</strong> {reviewProse(retry.reason, 512) || 'No verdict recorded.'}</p>
+      {/if}
       {#if profile}
         <p class="hint wrap-any">Reviewer: <strong>{reviewerName || profile}</strong> · Candidate <code>{revision.slice(0, 12)}</code></p>
       {:else if profile === undefined}
@@ -111,6 +130,7 @@
       {/if}
       {#if armed || warning}
         <div class="note warn stack tight wrap-any" id="review-consequences" role="status">
+          {#if retry}<p>The previous review may have been billed. Retrying sends a new request.</p>{/if}
           {#if warning}
             <strong>Possible credentials in the patch</strong>
             <p>{warning.hosted ? 'Hosted' : 'Local'} reviewer: <b>{warning.provider}</b> · <b>{warning.model}</b></p>
@@ -137,7 +157,7 @@
       {/if}
       <div class="cluster">
         <button type="button" class="btn primary" disabled={disabled || (!!warning && !acknowledged)} onclick={run} aria-describedby={armed || warning ? 'review-consequences' : undefined}>
-          {warning ? 'Review once' : armed ? 'Confirm and apply verdict' : 'Run review'}
+          {warning ? 'Review once' : armed ? 'Confirm and apply verdict' : retry ? 'Retry review' : 'Run review'}
         </button>
         {#if armed || warning}<button type="button" class="btn ghost" onclick={cancel}>Cancel</button>{/if}
         <RoleNeed need={required} role="operator" what="running a review" />

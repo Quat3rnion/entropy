@@ -215,7 +215,7 @@ impl Controller {
         };
         let status = match &result {
             Ok(_) => SessionStatus::Completed,
-            Err(ReviewError::Uncertain) => SessionStatus::Unknown,
+            Err(error) if error.is_uncertain() => SessionStatus::Unknown,
             Err(ReviewError::Stale) => SessionStatus::Stopped,
             Err(_) => SessionStatus::Failed,
         };
@@ -224,7 +224,9 @@ impl Controller {
             return Err(error.to_string());
         }
         let Ok(verdict) = result else {
-            self.board.abandon_auto_review(claim).map_err(display)?;
+            self.board
+                .finish_failed_review(claim, &result.unwrap_err().to_string())
+                .map_err(display)?;
             return Ok(true);
         };
 

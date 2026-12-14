@@ -5,7 +5,8 @@ use crate::agent::AgentError;
 use crate::agents::{AgentDefinition, AgentScope};
 use crate::board::review::automation::{Admission, Claim};
 use crate::chat_tools::{
-    validate_model_only_target, ModelOnlyRequestError, ModelOnlyTargetError, ModelOnlyTurn,
+    validate_model_only_target, ModelOnlyFailure, ModelOnlyRequestError, ModelOnlyTargetError,
+    ModelOnlyTurn,
 };
 use crate::concurrency::{GateError, OwnedPermit};
 use crate::controller::Controller;
@@ -33,19 +34,65 @@ pub(crate) enum ReviewError {
     SensitiveEvidence,
     Stale,
     InvalidVerdict,
+    /// A request that may have run failed in a category that is safe to show.
+    /// Never carries the provider body, URL, or token.
+    Failed(ModelOnlyFailure),
+    /// Kept for compatibility until the callers move to `is_uncertain`.
     Uncertain,
+}
+
+impl ReviewError {
+    /// True when the request may have run and no automatic retry was made.
+    /// Callers map this to `SessionStatus::Unknown` and never replay it.
+    pub(crate) fn is_uncertain(&self) -> bool {
+        matches!(self, Self::Uncertain | Self::Failed(_))
+    }
 }
 
 impl fmt::Display for ReviewError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Busy => "The reviewer model is busy.",
-            Self::Denied(reason) | Self::Unavailable(reason) => reason,
-            Self::SensitiveEvidence => "The review evidence or guidance may contain a credential.",
-            Self::Stale => "The reviewer binding, session, or evidence changed.",
-            Self::InvalidVerdict => "The reviewer did not return a valid verdict.",
-            Self::Uncertain => "The reviewer model request may have run; it was not retried.",
-        })
+        match self {
+            Self::Busy => f.write_str("The reviewer model is busy."),
+            Self::Denied(reason) | Self::Unavailable(reason) => f.write_str(reason),
+            Self::SensitiveEvidence => {
+                f.write_str("The review evidence or guidance may contain a credential.")
+            }
+            Self::Stale => f.write_str("The reviewer binding, session, or evidence changed."),
+            Self::InvalidVerdict => f.write_str("The reviewer did not return a valid verdict."),
+            Self::Uncertain => {
+                f.write_str("The reviewer model request may have run; it was not retried.")
+            }
+            Self::Failed(failure) => match failure {
+                ModelOnlyFailure::HttpStatus(status) if *status >= 500 => {
+                    f.write_fmt(format_args!(
+                        "The reviewer provider returned an HTTP {status} server error; \
+                         the request may have run and was not retried."
+                    ))
+                }
+                ModelOnlyFailure::HttpStatus(status) => f.write_fmt(format_args!(
+                    "The reviewer provider returned HTTP {status}; \
+                     the request may have run and was not retried."
+                )),
+                ModelOnlyFailure::Timeout => f.write_str(
+                    "The reviewer model request timed out; it may have run and was not retried.",
+                ),
+                ModelOnlyFailure::StreamIncomplete => f.write_str(
+                    "The reviewer model response stream ended before the completion marker; \
+                     the request may have run and was not retried.",
+                ),
+                ModelOnlyFailure::Response => f.write_str(
+                    "The reviewer model response exceeded the size limit or could not be \
+                     decoded; the request may have run and was not retried.",
+                ),
+                ModelOnlyFailure::Accounting => f.write_str(
+                    "The reviewer usage accounting failed; the request may have run and was not \
+                     retried.",
+                ),
+                ModelOnlyFailure::Unknown => {
+                    f.write_str("The reviewer model request may have run; it was not retried.")
+                }
+            },
+        }
     }
 }
 
@@ -268,8 +315,15 @@ impl AdmittedReview<'_> {
     /// Do not save the candidate, guidance, reasoning, or raw reply in chat.
     pub(crate) fn run(self) -> Result<String, ReviewError> {
         let spend = spend(self.controller, &self.admission, self.session);
+        // Disable transport retries before backoff so a refused connection
+        // stays a connection failure, not a stale admission. Keep the
+        // original provider for credential and binding comparisons.
+        let mut transport = self.provider.clone();
+        if self.admission.manual {
+            transport.max_retries = Some(0);
+        }
         let reply = match self.request.run(
-            &self.provider,
+            &transport,
             self.credentials.access.as_deref(),
             &self.system,
             self.input.user_message().to_owned(),
@@ -277,16 +331,20 @@ impl AdmittedReview<'_> {
             &self.controller.queue,
             self.permit,
             |retrying| {
+                // A manual, operator-authorized send is one-shot: a
+                // configured provider retry budget never re-sends it.
+                if retrying && self.admission.manual {
+                    return false;
+                }
                 if self.confirmed
-                    && (retrying
-                        || !Credentials::load(
-                            self.controller,
-                            &self.admission.project_id,
-                            &self.provider,
-                        )
-                        .is_ok_and(|creds| {
-                            check_manual(&self.admission, self.input, &self.system, &creds).is_ok()
-                        }))
+                    && !Credentials::load(
+                        self.controller,
+                        &self.admission.project_id,
+                        &self.provider,
+                    )
+                    .is_ok_and(|creds| {
+                        check_manual(&self.admission, self.input, &self.system, &creds).is_ok()
+                    })
                 {
                     return false;
                 }
@@ -339,7 +397,7 @@ impl AdmittedReview<'_> {
             Err(error @ (ModelOnlyRequestError::NotSent | ModelOnlyRequestError::RetryDenied)) => {
                 return Err(match error {
                     ModelOnlyRequestError::NotSent => ReviewError::Unavailable(
-                        "Could not connect to the reviewer model after retries.",
+                        "Could not connect to the reviewer model. No request was sent.",
                     ),
                     _ => ReviewError::Stale,
                 });
@@ -355,23 +413,28 @@ impl AdmittedReview<'_> {
                     _ => "The reviewer provider rejected the request before inference due to a usage or billing limit.",
                 }));
             }
-            Err(ModelOnlyRequestError::Uncertain(Some(sample))) => {
-                let _ = spend.finish(
-                    &self.request_id,
-                    &sample,
-                    crate::agent::InferenceMeasurements {
-                        requests: 1,
-                        errors: 1,
-                        ..Default::default()
-                    },
-                );
-                return Err(ReviewError::Uncertain);
+            Err(ModelOnlyRequestError::Uncertain(failure, sample)) => {
+                if let Some(sample) = sample {
+                    let _ = spend.finish(
+                        &self.request_id,
+                        &sample,
+                        crate::agent::InferenceMeasurements {
+                            requests: 1,
+                            errors: 1,
+                            ..Default::default()
+                        },
+                    );
+                }
+                return Err(ReviewError::Failed(failure));
+            }
+            Err(ModelOnlyRequestError::Accounting) => {
+                return Err(ReviewError::Failed(ModelOnlyFailure::Accounting));
             }
             Err(_) => return Err(ReviewError::Uncertain),
         };
         spend
             .finish(&self.request_id, &reply.sample, reply.metrics)
-            .map_err(|_| ReviewError::Uncertain)?;
+            .map_err(|_| ReviewError::Failed(ModelOnlyFailure::Accounting))?;
         let text = reply.text.ok_or(ReviewError::InvalidVerdict)?;
         let verdict = self
             .input
@@ -1066,6 +1129,155 @@ mod tests {
         }
         assert!(server.try_recv().unwrap().is_none());
         assert_eq!(f.c.usage.summary_all().unwrap().records, 5);
+    }
+
+    #[test]
+    fn reviewer_failure_categories_are_safe_and_uncertain() {
+        use crate::chat_tools::ModelOnlyFailure as Failure;
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let f = Fixture::new(&server);
+        let input = f.input("");
+        let endpoint = format!("http://{}", server.server_addr());
+        let cases = [
+            (
+                Response::from_string("internal error sk-live-LEAKVALUE123").with_status_code(500),
+                Failure::HttpStatus(500),
+                "HTTP 500",
+            ),
+            (
+                Response::from_string("bad request sk-live-LEAKVALUE123").with_status_code(400),
+                Failure::HttpStatus(400),
+                "HTTP 400",
+            ),
+            (
+                Response::from_string("not json sk-live-LEAKVALUE123"),
+                Failure::Response,
+                "size limit",
+            ),
+            (
+                Response::from_string("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+                    .with_header(
+                        tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+                    ),
+                Failure::StreamIncomplete,
+                "completion marker",
+            ),
+        ];
+        for (response, expected, phrase) in cases {
+            let session = f.session();
+            let (result, seen) = capture(&server, response, || {
+                f.prepare(&input)?
+                    .admit_matching(&f.c, &input, &session, || true)?
+                    .run()
+            });
+            assert!(seen.is_some());
+            assert_eq!(result, Err(ReviewError::Failed(expected)), "{phrase}");
+            let error = result.unwrap_err();
+            assert!(error.is_uncertain());
+            let message = error.to_string();
+            for leaked in [
+                "LEAKVALUE",
+                "sk-live",
+                "127.0.0.1",
+                endpoint.as_str(),
+                "/v1",
+            ] {
+                assert!(!message.contains(leaked), "{message}");
+            }
+            assert!(message.contains(phrase), "{message}");
+        }
+        // Accounting stays distinct from an invalid verdict and from the
+        // legacy catch-all, and only may-have-run failures stay uncertain.
+        let accounting = ReviewError::Failed(Failure::Accounting);
+        assert!(accounting.is_uncertain());
+        assert_ne!(
+            accounting.to_string(),
+            ReviewError::InvalidVerdict.to_string()
+        );
+        assert!(!ReviewError::InvalidVerdict.is_uncertain());
+        assert!(!ReviewError::Stale.is_uncertain());
+        assert!(ReviewError::Uncertain.is_uncertain());
+        assert!(server.try_recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn reviewer_timeout_is_reported_without_retry_or_leak() {
+        use crate::chat_tools::ModelOnlyFailure as Failure;
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut f = Fixture::new(&server);
+        f.provider.request_timeout_secs = Some(1);
+        f.c.providers.upsert(&f.provider).unwrap();
+        let input = f.input("");
+        let session = f.session();
+        let result = std::thread::scope(|scope| {
+            let mock = scope.spawn(|| {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                std::io::copy(req.as_reader(), &mut std::io::sink()).unwrap();
+                std::thread::sleep(Duration::from_secs(2));
+                let _ = req.respond(Response::from_string("late").with_status_code(200));
+            });
+            let result = f
+                .prepare(&input)
+                .unwrap()
+                .admit_matching(&f.c, &input, &session, || true)
+                .unwrap()
+                .run();
+            mock.join().unwrap();
+            result
+        });
+        assert_eq!(result, Err(ReviewError::Failed(Failure::Timeout)));
+        let error = result.unwrap_err();
+        assert!(error.is_uncertain());
+        let message = error.to_string();
+        assert!(message.contains("timed out"), "{message}");
+        for leaked in ["127.0.0.1", "late"] {
+            assert!(!message.contains(leaked), "{message}");
+        }
+    }
+
+    #[test]
+    fn manual_review_never_retries_a_connect_failure() {
+        use crate::chat_tools::provider_recovery_tests::paused_listener;
+        let original = Server::http("127.0.0.1:0").unwrap();
+        let mut f = Fixture::new(&original);
+        let (socket, endpoint) = paused_listener();
+        f.provider.endpoint = Some(endpoint);
+        f.c.providers.upsert(&f.provider).unwrap();
+        f.persist_candidate();
+        let input = f.c.board.auto_review_input(&f.admission).unwrap().unwrap();
+        let mut admission = f.admission.clone();
+        admission.manual = true;
+        let prepared = PreparedReview::prepare_manual(
+            &f.c,
+            &admission,
+            &f.profile,
+            &f.agent,
+            &input,
+            "local-operator",
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let session = f.session();
+        let claim =
+            f.c.board
+                .claim_auto_review(&admission, &session)
+                .unwrap()
+                .unwrap();
+        let admitted = prepared.admit(&f.c, &claim, &session).unwrap();
+        // A connector failure is the only re-sent failure, and a manual
+        // one-shot send is never re-sent: the retry budget stops here.
+        assert_eq!(
+            admitted.run(),
+            Err(ReviewError::Unavailable(
+                "Could not connect to the reviewer model. No request was sent."
+            ))
+        );
+        drop(socket);
+        assert!(original.try_recv().unwrap().is_none());
     }
 
     #[test]

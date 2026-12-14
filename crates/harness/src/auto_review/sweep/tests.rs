@@ -87,6 +87,10 @@ fn reviewer_sweep_preserves_review_and_never_replays_an_uncertain_request() {
     });
     let receipt = receipt(&c, &admission);
     assert_eq!(receipt["result"], "needs_operator");
+    assert!(
+        receipt["reason"].as_str().unwrap().contains("503"),
+        "{receipt}"
+    );
     assert!(receipt["verdict"].is_null());
     let id = receipt["reviewer_session"].as_str().unwrap();
     assert_eq!(

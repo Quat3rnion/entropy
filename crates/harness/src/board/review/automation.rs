@@ -614,8 +614,33 @@ fn already_recorded(db: &Connection, attempt: &str) -> Result<bool, BoardError> 
 }
 
 // A sensitive-evidence stop occurred before any model request. Only an
-// explicit review may recheck it. A claim always wins, even after a crash.
-fn review_consumed(db: &Connection, admission: &Admission) -> Result<bool, BoardError> {
+// explicit review may recheck it. Only a terminal, verdict-free failure
+// can be replaced, and only by naming that exact session.
+fn review_consumed(
+    db: &Connection,
+    admission: &Admission,
+    retry: Option<&str>,
+) -> Result<bool, BoardError> {
+    if let Some(session) = retry {
+        if !admission.manual || session.is_empty() {
+            return Ok(true);
+        }
+        return db
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM auto_review_claims
+             WHERE attempt_id=?1 AND card_id=?2 AND session_id=?3 AND result=?4
+             AND verdict IS NULL AND json_extract(admission,'$.candidate_revision')=?5)",
+                params![
+                    admission.attempt_id,
+                    admission.card_id,
+                    session,
+                    encode(&Projection::NeedsOperator)?,
+                    admission.candidate_revision
+                ],
+                |row| row.get(0),
+            )
+            .map_err(board_io);
+    }
     if !admission.manual {
         return already_recorded(db, &admission.attempt_id);
     }
@@ -786,7 +811,7 @@ impl Board {
         admission: &Admission,
         reviewer_session: &Session,
     ) -> Result<Option<Claim>, BoardError> {
-        self.claim_review(admission, reviewer_session, None)
+        self.claim_review(admission, reviewer_session, None, None)
     }
 
     pub(crate) fn claim_review(
@@ -794,6 +819,7 @@ impl Board {
         admission: &Admission,
         reviewer_session: &Session,
         override_by: Option<&str>,
+        retry: Option<(&str, &str)>,
     ) -> Result<Option<Claim>, BoardError> {
         if override_by.is_some() && !admission.manual {
             return Ok(None);
@@ -805,7 +831,7 @@ impl Board {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
-        if review_consumed(&tx, admission)? {
+        if review_consumed(&tx, admission, retry.map(|(id, _)| id))? {
             return Ok(None);
         }
         let Some(checked) = review_checked(&tx, admission)? else {
@@ -814,8 +840,25 @@ impl Board {
         if reviewer_session.created_at < checked.sealed.finished_at {
             return Ok(None);
         }
-        if tx
-            .execute(
+        // Under BEGIN IMMEDIATE, move the live slot to a fresh session.
+        // Prior claims and outcomes remain in the append-only event history.
+        let reserved = if let Some((previous, _)) = retry {
+            if previous == reviewer_session.id {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE auto_review_claims SET session_id=?4, admission=?5, result=NULL
+                 WHERE attempt_id=?1 AND session_id=?2 AND evidence=?3",
+                params![
+                    admission.attempt_id,
+                    previous,
+                    checked.evidence,
+                    reviewer_session.id,
+                    encode(admission)?
+                ],
+            )
+        } else {
+            tx.execute(
                 "INSERT OR IGNORE INTO auto_review_claims
                (attempt_id, card_id, session_id, admission, evidence) VALUES (?1,?2,?3,?4,?5)",
                 params![
@@ -826,9 +869,9 @@ impl Board {
                     checked.evidence,
                 ],
             )
-            .map_err(board_io)?
-            == 0
-        {
+        }
+        .map_err(board_io)?;
+        if reserved != 1 {
             return Ok(None);
         }
         let mut detail = json!({
@@ -839,6 +882,10 @@ impl Board {
         });
         if let Some(actor) = override_by {
             detail["credential_override_by"] = json!(actor);
+        }
+        if let Some((previous, actor)) = retry {
+            detail["retry_session_id"] = json!(previous);
+            detail["retry_by"] = json!(actor);
         }
         Self::event(
             &tx,
@@ -874,6 +921,17 @@ impl Board {
     /// Consume the one-shot claim on inference failure without recording
     /// provider text, retrying, or changing the card phase.
     pub(crate) fn abandon_auto_review(&self, claim: Claim) -> Result<Projection, BoardError> {
+        self.finish_failed_review(
+            claim,
+            "The reviewer session or binding could not be finalized.",
+        )
+    }
+
+    pub(crate) fn finish_failed_review(
+        &self,
+        claim: Claim,
+        reason: &str,
+    ) -> Result<Projection, BoardError> {
         let mut db = self.lock()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -888,26 +946,29 @@ impl Board {
         } else {
             Projection::Stale
         };
-        finish(
-            &tx,
-            &claim,
-            result,
-            None,
-            "The reviewer produced no usable result.",
-        )?;
+        finish(&tx, &claim, result, None, reason)?;
         tx.commit().map_err(board_io)?;
         Ok(result)
     }
 
     /// Staged, read-only gate for an explicit operator review run. It reports
     /// one honest reason and never consumes the claim or changes the card.
+    #[cfg(test)]
     pub(crate) fn manual_review_preflight(
         &self,
         admission: &Admission,
     ) -> Result<ManualPreflight, BoardError> {
+        self.manual_review_gate(admission, None)
+    }
+
+    pub(crate) fn manual_review_gate(
+        &self,
+        admission: &Admission,
+        retry: Option<&str>,
+    ) -> Result<ManualPreflight, BoardError> {
         let mut db = self.lock()?;
         let tx = db.transaction().map_err(board_io)?;
-        if review_consumed(&tx, admission)? {
+        if review_consumed(&tx, admission, retry)? {
             return Ok(ManualPreflight::Blocked(ManualGate::AlreadyRecorded));
         }
         let card = Board::card_in(&tx, &admission.card_id)?;

@@ -504,7 +504,56 @@ pub(crate) enum ModelOnlyRequestError {
     SpendingPaused,
     Accounting,
     Rejected(ChatModelError),
-    Uncertain(Option<UsageSample>),
+    /// The request may have run and was not retried. The category is safe to
+    /// display; the provider body, URL, and token never are.
+    Uncertain(ModelOnlyFailure, Option<UsageSample>),
+}
+
+/// A safe failure category for a request that may have run and was not
+/// retried. It never carries the provider body, URL, or token: only the HTTP
+/// status number may survive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelOnlyFailure {
+    /// The provider answered an HTTP status. 5xx and above may have run
+    /// server-side; the body stays hidden.
+    HttpStatus(u16),
+    /// The client stopped waiting; the request may have completed anyway.
+    Timeout,
+    /// The response stream ended before its completion marker.
+    StreamIncomplete,
+    /// The response exceeded the size limit or could not be decoded.
+    Response,
+    /// The reply arrived but its usage could not be settled.
+    Accounting,
+    /// The failure kind is unknown; the request may have run.
+    Unknown,
+}
+
+/// The HTTP status a bounded error message starts with, if any. Only the
+/// status number survives; the rest of the message is a redacted snippet.
+fn http_status_prefix(message: &str) -> Option<u16> {
+    message
+        .strip_prefix("HTTP ")?
+        .split(':')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Map a post-send failure to a safe, displayable category.
+fn failure_category(error: &ChatModelError) -> ModelOnlyFailure {
+    use ChatModelError as C;
+    match error {
+        C::Timeout => ModelOnlyFailure::Timeout,
+        C::Decode(_) => ModelOnlyFailure::Response,
+        C::StreamIncomplete => ModelOnlyFailure::StreamIncomplete,
+        C::Auth(status) | C::RetryRefused { status, .. } => ModelOnlyFailure::HttpStatus(*status),
+        C::Http(message) | C::Transient { message, .. } => http_status_prefix(message)
+            .map(ModelOnlyFailure::HttpStatus)
+            .unwrap_or(ModelOnlyFailure::Unknown),
+        _ => ModelOnlyFailure::Unknown,
+    }
 }
 
 pub(crate) struct ModelOnlyReply {
@@ -654,13 +703,16 @@ impl ModelOnlyTurn {
                     settle_unsent().map_err(|_| ModelOnlyRequestError::Accounting)?;
                     return Err(ModelOnlyRequestError::Rejected(error));
                 }
-                Err(_) => {
+                Err(error) => {
                     let sample = self.0.partial_usage.take().map(|partial| {
                         let mut sample = UsageSample::default();
                         accumulate(&mut sample, &partial, provider.protocol, true);
                         sample
                     });
-                    return Err(ModelOnlyRequestError::Uncertain(sample));
+                    return Err(ModelOnlyRequestError::Uncertain(
+                        failure_category(&error),
+                        sample,
+                    ));
                 }
             }
         };
@@ -1262,7 +1314,9 @@ pub(crate) mod provider_recovery_tests {
 pub(crate) fn transport_error(err: reqwest::Error) -> ChatModelError {
     if err.is_connect() || err.is_dns() {
         ChatModelError::NotSent
-    } else if err.is_timeout() || err.is_request() || err.is_body() {
+    } else if err.is_timeout() {
+        ChatModelError::Timeout
+    } else if err.is_request() || err.is_body() {
         // Reqwest's request errors also include a peer that consumed the
         // POST and closed before headers. We cannot prove it did not run.
         ChatModelError::Unknown
@@ -1426,9 +1480,10 @@ fn converse_with_provider_retry(
 /// refused instead of slept through, as in the agent-loop retry budget.
 fn retryable_before_first_event(error: &ChatModelError) -> bool {
     match error {
-        ChatModelError::NotSent | ChatModelError::Unknown | ChatModelError::StreamIncomplete => {
-            true
-        }
+        ChatModelError::NotSent
+        | ChatModelError::Timeout
+        | ChatModelError::Unknown
+        | ChatModelError::StreamIncomplete => true,
         ChatModelError::Transient {
             retry_after: Some(delay),
             ..

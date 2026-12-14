@@ -39,6 +39,69 @@ async function open(t, rows, run = null) {
 }
 
 module.exports = suite('card-auto-review', [
+  {name: 'Retry review confirms a new request, renews consent and retains each session', needs: ['cards'], viewports: ['desktop','mobile'], allowResourceErrors: true, fn: async t => {
+    const reason = 'The reviewer did not return a valid verdict.';
+    const rows = [event('claimed', claim), finished('needs_operator', null, {reason})];
+    const next = {...claim, reviewer_session: 'ses-review-3'};
+    const run = {calls: [], respond: r => {
+      if (run.calls.length <= 2) return json(r, {error: 'Possible credentials.', credential_warning: {
+        provider: 'Example provider', model: 'Review model', hosted: true, confirmation: `opaque-${run.calls.length}`,
+        locations: [{path: 'test.env', line: 42}],
+      }}, 409);
+      rows.push({...event('claimed', {...next, reviewer_session: 'ses-review-4'}), kind: 'manual_review.claimed'});
+      return json(r, {status: 'needs_operator', message: 'Review claimed.'});
+    }};
+    const records = await open(t, rows, run);
+    const panel = t.page.getByRole('region', {name: 'Run adversarial review'});
+    const retry = panel.getByRole('button', {name: 'Retry review', exact: true});
+    const confirm = panel.getByRole('button', {name: 'Confirm and apply verdict'});
+    const consent = panel.getByRole('checkbox', {name: /I checked every match/});
+    const once = panel.getByRole('button', {name: 'Review once', exact: true});
+    await retry.waitFor({timeout: 2000});
+    await retry.press('Enter');
+    assert.match(await panel.innerText(), /may have been billed[\s\S]*new request[\s\S]*Auto-merge:[\s\S]*rework/i);
+    await panel.getByText(reason, {exact: false}).waitFor();
+    assert.equal(run.calls.length, 0);
+    await panel.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await t.shot(`retry-review-${t.vpName}.png`);
+    await confirm.press('Enter');
+    await consent.press('Space');
+    assert.ok(await once.isEnabled());
+    rows.push({...finished('needs_operator', null, {...next, reason: 'Review timed out.'}), kind: 'manual_review.finished'});
+    await retry.waitFor({timeout: 12000});
+    assert.equal(await consent.count(), 0);
+    await retry.press('Enter');
+    await confirm.press('Enter');
+    await consent.waitFor();
+    assert.ok(!await consent.isChecked() && await once.isDisabled());
+    await consent.press('Space');
+    await once.press('Enter');
+    await panel.getByText('Review claimed.', {exact: true}).waitFor();
+    assert.equal(await panel.getByRole('button').count(), 0);
+    const body = {attempt_id: claim.attempt_id, candidate_revision: revision, publish_policy: 'auto_merge', retry_session_id: claim.reviewer_session};
+    const renewed = {...body, retry_session_id: next.reviewer_session};
+    assert.deepEqual(run.calls, [body, renewed, {...renewed, credential_confirmation: 'opaque-2'}]);
+    const history = records.locator('details');
+    assert.equal(await history.count(), 3);
+    await history.nth(1).locator('summary').press('Enter');
+    await history.nth(1).getByText('Review timed out.', {exact: true}).waitFor();
+    await history.nth(2).locator('summary').press('Enter');
+    await history.nth(2).getByText(reason, {exact: true}).waitFor();
+    assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }},
+  ...[
+    ['stale revision', finished('needs_operator', null, {candidate_revision: 'a'.repeat(40)})],
+    ['stale outcome', finished('stale', null)],
+    ['valid verdict', finished('needs_operator', approval)],
+    ['empty session', finished('needs_operator', null, {reviewer_session: ''})],
+    ['new claim', event('claimed', {...claim, reviewer_session: 'ses-review-3'})],
+  ].map(([name, latest]) => ({
+    name: `Retry review is unavailable after ${name}`, needs: ['cards'], viewports: ['desktop','mobile'], fn: async t => {
+      const records = await open(t, [finished('needs_operator', null), latest], {calls: []});
+      await records.locator('summary').first().waitFor();
+      assert.equal(await t.page.getByRole('button', {name: /^(Retry|Run) review$/}).count(), 0);
+    },
+  })),
   {name: 'Review once requires fresh consent to send the unchanged patch after a sensitive stop', needs: ['cards'], viewports: ['desktop','mobile'], allowResourceErrors: true, fn: async t => {
     const hosted = t.vpName === 'desktop';
     const file = `fixtures/${'example-'.repeat(8)}settings.txt`;

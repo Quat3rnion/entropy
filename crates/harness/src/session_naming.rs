@@ -433,7 +433,7 @@ fn generate(controller: &Controller, session_id: &str, excerpt: &str) -> Result<
             controller.naming_budget.record(NamingSkip::RequestFailed);
             return Err("the naming request was not sent or no longer qualifies".to_string());
         }
-        Err(ModelOnlyRequestError::Uncertain(Some(sample))) => {
+        Err(ModelOnlyRequestError::Uncertain(_, Some(sample))) => {
             let _ = spend.finish(
                 &request_id,
                 &sample,

@@ -209,7 +209,7 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
                 _ => "The triage provider rejected the request before inference due to a usage or billing limit.",
             }));
         }
-        Err(ModelOnlyRequestError::Uncertain(Some(sample))) => {
+        Err(ModelOnlyRequestError::Uncertain(_, Some(sample))) => {
             let _ = spend.finish(
                 &request_id,
                 &sample,

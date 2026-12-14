@@ -26830,6 +26830,8 @@ export interface components {
             credential_confirmation?: string;
             /** @enum {string} */
             publish_policy: "patch_only" | "draft_pr" | "approval" | "auto_merge";
+            /** @description Latest inconclusive reviewer session. Send only when the operator confirms a new, potentially billable request. */
+            retry_session_id?: string;
         };
         RunReviewResult: {
             message: string;

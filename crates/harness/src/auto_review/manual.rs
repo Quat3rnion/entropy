@@ -30,6 +30,7 @@ impl Controller {
             publish_policy,
             "local-operator",
             None,
+            None,
         )
     }
 
@@ -44,6 +45,7 @@ impl Controller {
         publish_policy: &str,
         actor: &str,
         confirmation: Option<&str>,
+        retry: Option<&str>,
     ) -> Result<Value, String> {
         let expected_policy =
             Policy::from_key(publish_policy).ok_or("Select a valid publication policy.")?;
@@ -60,19 +62,33 @@ impl Controller {
         }
         let input = match self
             .board
-            .manual_review_preflight(&admission)
+            .manual_review_gate(&admission, retry)
             .map_err(|error| error.to_string())?
         {
             ManualPreflight::Ready(input) => input,
             ManualPreflight::Blocked(gate) => return Err(gate.message().to_owned()),
         };
+        if let Some(previous) = retry {
+            if !self
+                .sessions
+                .get(previous)
+                .map_err(|error| error.to_string())?
+                .is_some_and(|s| {
+                    !matches!(s.status, SessionStatus::Running | SessionStatus::Waiting)
+                })
+            {
+                return Err("The prior reviewer session is not terminal.".into());
+            }
+        }
+        // A previous exception cannot authorize a new, potentially billed turn.
+        let consent_scope = json!([actor, retry, publish_policy]).to_string();
         let prepared = match PreparedReview::prepare_manual(
             self,
             &admission,
             &profile,
             &agent,
             &input,
-            actor,
+            &consent_scope,
             confirmation,
         )
         .map_err(|error| error.to_string())?
@@ -97,10 +113,12 @@ impl Controller {
                     &admission.reviewer.profile_id,
                 )
                 .map_err(|error| error.to_string())?;
-            match self
-                .board
-                .claim_review(&admission, &session, confirmation.map(|_| actor))
-            {
+            match self.board.claim_review(
+                &admission,
+                &session,
+                confirmation.map(|_| actor),
+                retry.map(|id| (id, actor)),
+            ) {
                 Ok(Some(claim)) => Ok(Some((session, claim))),
                 Ok(None) => {
                     self.sessions
@@ -130,7 +148,7 @@ impl Controller {
         };
         let status = match &result {
             Ok(_) => SessionStatus::Completed,
-            Err(ReviewError::Uncertain) => SessionStatus::Unknown,
+            Err(error) if error.is_uncertain() => SessionStatus::Unknown,
             Err(ReviewError::Stale) => SessionStatus::Stopped,
             Err(_) => SessionStatus::Failed,
         };
@@ -141,16 +159,17 @@ impl Controller {
             return Err(error.to_string());
         }
         let Ok(verdict) = result else {
+            let reason = result.unwrap_err().to_string();
             let recorded = self
                 .board
-                .abandon_auto_review(claim)
+                .finish_failed_review(claim, &reason)
                 .map_err(|error| error.to_string())?;
             return Ok(json!({
                 "status": recorded_status(&recorded),
                 "message": if recorded == crate::board::review::automation::Projection::Stale {
                     "The reviewer result is unknown and the candidate changed; nothing was retried."
                 } else {
-                    "The reviewer produced no usable result; it was not retried."
+                    &reason
                 },
             }));
         };
@@ -411,6 +430,47 @@ mod tests {
         let confirmation = challenge["confirmation"].as_str().unwrap();
         body["credential_confirmation"] = json!(confirmation);
         std::thread::scope(|scope| {
+            let model = scope.spawn(|| {
+                reviewer
+                    .recv_timeout(Duration::from_secs(8))
+                    .unwrap()
+                    .unwrap()
+                    .respond(Response::from_string("private detail").with_status_code(503))
+                    .unwrap();
+            });
+            let (code, result) = run(&body);
+            model.join().unwrap();
+            assert_eq!(code, 200);
+            assert!(
+                result["message"].as_str().unwrap().contains("503"),
+                "{result}"
+            );
+            assert!(!result.to_string().contains("private detail"));
+        });
+        let failed = events(&api.controller, &card)
+            .into_iter()
+            .find(|e| e.kind == "manual_review.finished")
+            .unwrap();
+        assert!(failed.detail.contains("503") && !failed.detail.contains("private detail"));
+        let previous =
+            serde_json::from_str::<Value>(&failed.detail).unwrap()["reviewer_session"].clone();
+        assert_eq!(run(&body).0, 409);
+        body["retry_session_id"] = json!("wrong-session");
+        assert_eq!(run(&body).0, 409);
+        body["retry_session_id"] = previous.clone();
+        assert_eq!(run(&body).0, 409);
+        body.as_object_mut()
+            .unwrap()
+            .remove("credential_confirmation");
+        let (code, fresh) = run(&body);
+        assert_eq!(code, 409);
+        let token = fresh["credential_warning"]["confirmation"]
+            .as_str()
+            .unwrap();
+        assert_ne!(token, confirmation);
+        body["credential_confirmation"] = json!(token);
+        assert!(reviewer.try_recv().unwrap().is_none());
+        std::thread::scope(|scope| {
             let model =
                 scope.spawn(|| respond(&reviewer, json!({"role":"assistant","content":APPROVE})));
             let (code, result) = run(&body);
@@ -424,8 +484,13 @@ mod tests {
         assert!(reviewer.try_recv().unwrap().is_none());
         let audit = events(&api.controller, &card)
             .into_iter()
-            .find(|e| e.kind == "manual_review.claimed")
+            .find(|e| e.kind == "manual_review.claimed" && e.detail.contains("retry_session_id"))
             .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&audit.detail).unwrap()["retry_session_id"],
+            previous
+        );
+        assert!(!audit.detail.contains(token));
         assert!(!audit.detail.contains(confirmation));
         assert!(!audit.detail.contains("sk-test-fake"));
         assert_eq!(
