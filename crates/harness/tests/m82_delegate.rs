@@ -102,6 +102,39 @@ fn child(path: &str, title: &str) -> Value {
 }
 
 #[test]
+fn retry_cannot_delegate_away_retained_parent_edits() {
+    let f = Fixture::new();
+    let first = f.run(
+        &f.parent,
+        vec![
+            call(
+                "attributed_edit",
+                json!({"path":"app.rs","after":"combined\n"}),
+            ),
+            ModelResponse::Text("Edited the app.".into()),
+        ],
+    );
+    assert_eq!(first.checks["regression"], "failed", "{first:?}");
+    f.api.controller.board.unblock_card(&f.parent).unwrap();
+    let retry = f.run(
+        &f.parent,
+        vec![
+            call(
+                "delegate",
+                json!({"children":[child("parser.rs","Edit parser")]}),
+            ),
+            ModelResponse::Text("Waiting for the edit.".into()),
+        ],
+    );
+    assert!(f.children().is_empty(), "{retry:?}");
+    // A rejected tool call is returned to the model. Its final reply still
+    // goes through verification with the parent's original edit.
+    let candidate = retry.checks["candidate_revision"].as_str().unwrap();
+    let app = f.repo.git(&["show", &format!("{candidate}:app.rs")]);
+    assert_eq!(app.stdout, b"combined\n", "{retry:?}");
+}
+
+#[test]
 fn card_tool_waits_without_holding_capacity_then_assembles_both_children() {
     let f = Fixture::new();
     let budget = Budget::bounded(120, 10, 1);

@@ -400,7 +400,10 @@ fn card_instructions_and_verification_failure_reach_the_next_attempt_only_within
     let third = controller.auto_run_card(&card.id, 5).unwrap();
     assert_eq!(third.status, "failed", "{third:?}");
     let fourth = controller.auto_run_card(&card.id, 5).unwrap();
-    assert_eq!(fourth.status, "review", "{fourth:?}");
+    // The prompt drops the oldest failure, but a no-edit retry must still
+    // verify the failing file from that attempt, not an empty patch.
+    assert_eq!(fourth.status, "blocked", "{fourth:?}");
+    assert_eq!(fourth.checks["regression"], "failed");
 
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 5);

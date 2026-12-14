@@ -1,6 +1,6 @@
 //! Fence a live checkout and remember which admitted card first dirtied it.
 
-use crate::types::revision_of;
+use crate::{attribution::Delta, types::revision_of};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -27,10 +27,20 @@ pub(crate) struct CheckoutGuard {
 struct Intent {
     card: String,
     baseline: Fingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry: Option<Retry>,
     /// Git-ignored files the card edited. Status never lists them, so the
     /// fence remembers each file's content from before the first edit.
     #[serde(default)]
     ignored: Vec<IgnoredEdit>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Retry {
+    head: String,
+    workspace: PathBuf,
+    // Only the last revision per path. Do not duplicate source text in state.
+    edits: Vec<Delta>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,20 +106,10 @@ impl CheckoutGuard {
         if let Some(contents) = read_optional(&path)? {
             let prior: Intent =
                 serde_json::from_slice(&contents).map_err(|error| error.to_string())?;
-            if prior.card != card
-                && prior.ignored.iter().any(|edit| {
-                    revision_of_file(&self.path, &edit.path).as_deref() != Some(edit.base.as_str())
-                })
-            {
-                return Ok(Some(format!(
-                    "Waiting for unpublished changes from card {} in the shared checkout.",
-                    prior.card,
-                )));
-            }
-            if prior.card == card {
-                ignored = prior.ignored.clone();
-            }
-            if !clean && prior.baseline != baseline {
+            let ignored_dirty = prior.ignored.iter().any(|edit| {
+                revision_of_file(&self.path, &edit.path).as_deref() != Some(edit.base.as_str())
+            });
+            if ignored_dirty || (!clean && prior.baseline != baseline) {
                 if prior.card != card {
                     return Ok(Some(format!(
                         "Waiting for unpublished changes from card {} in the shared checkout.",
@@ -118,7 +118,11 @@ impl CheckoutGuard {
                 }
                 // This card owns the changes, but cannot replace its fence
                 // with a baseline that includes its own unpublished edits.
+                self.intent = Some((path, prior));
                 return Ok(None);
+            }
+            if prior.card == card {
+                ignored = prior.ignored;
             }
         }
         self.intent = Some((
@@ -126,10 +130,86 @@ impl CheckoutGuard {
             Intent {
                 card: card.into(),
                 baseline,
+                retry: None,
                 ignored,
             },
         ));
         Ok(None)
+    }
+
+    /// A dirty checkout alone is not evidence of authorship. Reuse only files
+    /// recorded by this card, at the same base and with the same content.
+    pub(crate) fn retry_edits(&self, workspace: &Path, card: &str) -> Result<Vec<Delta>, String> {
+        let Some(path) = &self.intent_path else {
+            return Ok(Vec::new());
+        };
+        let intent: Intent =
+            serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let Some(mut retry) = intent.retry else {
+            return Ok(Vec::new());
+        };
+        if intent.card != card
+            || retry.edits.iter().any(|edit| edit.card_id != card)
+            || retry.workspace != workspace
+            || retry.head != crate::verifier::git(workspace, &["rev-parse", "--verify", "HEAD"])?
+        {
+            return Err("The checkout or HEAD changed since the previous attempt. Reconcile the card edits before retrying.".into());
+        }
+        for edit in &mut retry.edits {
+            use std::io::Read;
+            let mut file = open_checkout_file(workspace, Path::new(&edit.path))
+                .map_err(|e| format!("Cannot restore card edit {}: {e}", edit.path))?;
+            if !file.metadata().map_err(|e| e.to_string())?.is_file()
+                || file.read_to_string(&mut edit.after).is_err()
+                || revision_of(edit.after.as_bytes()) != edit.result_revision
+            {
+                return Err(format!("{} changed since the previous attempt. Reconcile the card edits before retrying.", edit.path));
+            }
+        }
+        Ok(retry.edits)
+    }
+
+    pub(crate) fn retain_edits(&self, workspace: &Path, edits: &[Delta]) -> Result<(), String> {
+        let Some(path) = &self.intent_path else {
+            return Ok(());
+        };
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let _write = INTENT_WRITE.lock().map_err(|e| e.to_string())?;
+        let mut intent: Intent =
+            serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let mut latest = std::collections::BTreeMap::new();
+        for edit in edits {
+            if edit.card_id != intent.card {
+                return Err("The checkout owner changed while recording card edits.".into());
+            }
+            latest.insert(&edit.path, edit);
+        }
+        let head = crate::verifier::git(workspace, &["rev-parse", "--verify", "HEAD"])?;
+        if intent
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.head != head)
+        {
+            return Err(
+                "HEAD changed during the retry. Reconcile the card edits before retrying.".into(),
+            );
+        }
+        intent.retry = Some(Retry {
+            head,
+            workspace: workspace.to_owned(),
+            edits: latest
+                .into_values()
+                .map(|edit| Delta {
+                    after: String::new(),
+                    ..edit.clone()
+                })
+                .collect(),
+        });
+        Self::write_intent(path, &intent)
     }
 
     /// A hook for the workspace that records each Git-ignored file the card
@@ -237,27 +317,16 @@ impl CheckBaseline<'_> {
         if after.untracked == self.initial.baseline.untracked {
             return Ok(());
         }
-        // Keep the ignored-file fence recorded while the card ran.
+        // Keep the ignored-file fence and retry edits recorded while the card ran.
         let _write = INTENT_WRITE.lock().map_err(|e| e.to_string())?;
-        let ignored = match read_optional(self.path)? {
+        let mut intent = match read_optional(self.path)? {
             Some(contents) => {
-                serde_json::from_slice::<Intent>(&contents)
-                    .map_err(|error| error.to_string())?
-                    .ignored
+                serde_json::from_slice::<Intent>(&contents).map_err(|error| error.to_string())?
             }
-            None => self.initial.ignored.clone(),
+            None => self.initial.clone(),
         };
-        CheckoutGuard::write_intent(
-            self.path,
-            &Intent {
-                card: self.initial.card.clone(),
-                baseline: Fingerprint {
-                    tracked: self.initial.baseline.tracked.clone(),
-                    untracked: after.untracked,
-                },
-                ignored,
-            },
-        )
+        intent.baseline.untracked = after.untracked;
+        CheckoutGuard::write_intent(self.path, &intent)
     }
 }
 

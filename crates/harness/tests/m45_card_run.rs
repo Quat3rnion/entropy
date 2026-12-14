@@ -181,6 +181,143 @@ fn run_card_blocks_on_verification_failure_and_records_evidence() {
 }
 
 #[test]
+fn ignored_only_retry_does_not_claim_verification_output() {
+    let repo = repo_fixture("m45-retry-report", 0);
+    repo.write(".gitignore", "notes.txt\n");
+    repo.write("notes.txt", "original\n");
+    repo.git_ok(&["add", ".gitignore"]);
+    repo.git_ok(&["commit", "-qm", "ignore notes"]);
+    let controller = controller_with(&repo);
+    let project = project_with_repo(&controller, &repo);
+    let card = ready_card(&controller, &project, "edit notes", 3);
+    let mut settings = controller.board.project_settings(&project).unwrap();
+    settings.verification_command = Some("false".into());
+    controller
+        .board
+        .set_project_settings(&project, &settings)
+        .unwrap();
+    let first = run_card(
+        &controller,
+        &card,
+        &edit_policy("notes.txt", "original", "worker"),
+    )
+    .unwrap();
+    assert_eq!(first.checks["regression"], "failed", "{first:?}");
+    controller.board.unblock_card(&card).unwrap();
+    settings.verification_command = Some("touch report".into());
+    controller
+        .board
+        .set_project_settings(&project, &settings)
+        .unwrap();
+    let retry = run_card(
+        &controller,
+        &card,
+        &edit_policy("notes.txt", "worker", "fixed"),
+    )
+    .unwrap();
+    assert_eq!(retry.status, "review", "{retry:?}");
+    assert!(repo.root.join("report").exists());
+    repo.write("notes.txt", "original\n");
+    let next = ready_card(&controller, &project, "next", 3);
+    let result = run_card(&controller, &next, &edit_policy("src/lib.rs", "7", "8")).unwrap();
+    assert_eq!(result.status, "review", "{result:?}");
+}
+
+#[test]
+fn retry_rejects_an_intervening_change_even_when_git_ignores_the_file() {
+    let repo = repo_fixture("m45-retry-conflict", 0);
+    repo.write(".gitignore", "notes.txt\n");
+    repo.write("notes.txt", "original\n");
+    repo.git_ok(&["add", ".gitignore"]);
+    repo.git_ok(&["commit", "-qm", "ignore notes"]);
+    let controller = controller_with(&repo);
+    let project = project_with_repo(&controller, &repo);
+    let card = ready_card(&controller, &project, "edit notes", 3);
+    let mut settings = controller.board.project_settings(&project).unwrap();
+    settings.verification_command = Some("false".into());
+    controller
+        .board
+        .set_project_settings(&project, &settings)
+        .unwrap();
+    let first = run_card(
+        &controller,
+        &card,
+        &edit_policy("notes.txt", "original", "worker"),
+    )
+    .unwrap();
+    assert_eq!(first.checks["regression"], "failed", "{first:?}");
+    controller.board.unblock_card(&card).unwrap();
+    repo.write("notes.txt", "operator\n");
+    let retry = run_card(
+        &controller,
+        &card,
+        &edit_policy("notes.txt", "operator", "unexpected"),
+    )
+    .unwrap();
+    assert_eq!(repo.read("notes.txt"), "operator\n");
+    assert!(
+        retry
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("notes.txt changed"),
+        "{retry:?}"
+    );
+}
+
+#[test]
+fn retry_verifies_only_the_cards_edits_across_controller_restarts() {
+    let repo = repo_fixture("m45-retry", 0);
+    repo.write("src/helper.rs", "pub fn value() -> i32 { 7 }\n");
+    repo.write("src/lib.rs", "mod helper;\npub fn calc() -> i32 { 7 }\n");
+    repo.git_ok(&["add", "src/helper.rs", "src/lib.rs"]);
+    repo.git_ok(&["commit", "-qm", "add helper"]);
+    repo.write("personal.txt", "not part of the card");
+    let state = Controller::scratch("m45-retry");
+    let controller = Controller::open_fixture(&state, 1).unwrap();
+    let project = project_with_repo(&controller, &repo);
+    let card = ready_card(&controller, &project, "use the new helper", 3);
+    let first = edit_policy("src/helper.rs", "7", "crate::VALUE");
+    let first = run_card(&controller, &card, &first).unwrap();
+    assert_eq!(first.checks["regression"], "failed", "{first:?}");
+    drop(controller);
+    let controller = Controller::open_fixture(&state, 1).unwrap();
+    controller.board.unblock_card(&card).unwrap();
+    let second = edit_policy(
+        "src/lib.rs",
+        "pub fn calc() -> i32 { 7 }",
+        "pub const VALUE: i32 = 8;\npub fn calc() -> i32 { helper::value() }\n#[test] fn changed() { assert_eq!(calc(), 8); }",
+    );
+    let result = run_card(&controller, &card, &second).unwrap();
+    assert_eq!(result.status, "review", "{result:?}");
+    let candidate = result.checks["candidate_revision"].as_str().unwrap();
+    let files = repo.git(&["diff", "--name-only", "HEAD", candidate]);
+    assert_eq!(
+        String::from_utf8_lossy(&files.stdout),
+        "src/helper.rs\nsrc/lib.rs\n"
+    );
+}
+
+fn edit_policy(path: &str, old: &str, new: &str) -> CardRunPolicy {
+    let call = harness::agent::ToolCall {
+        id: "edit".into(),
+        name: "attributed_edit".into(),
+        arguments: json!({"path":path, "old_string":old, "new_string":new}),
+    };
+    CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            harness::agent::InferenceRouter::new(vec![Box::new(
+                harness::agent::ScriptedModel::new(vec![
+                    harness::agent::ModelResponse::ToolCalls(vec![call.clone()]),
+                    harness::agent::ModelResponse::Text("finished".into()),
+                ]),
+            )])
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
 fn run_card_reports_dispatch_failures_without_running() {
     // A project with no enrolled directory: the run cannot start.
     let controller = Arc::new(controller_with(&repo_fixture("m45-nodir", 1)));

@@ -2416,6 +2416,17 @@ fn run_card_inner(
     };
     let run_meter = budget.map(crate::run_budget::RunMeter::new);
     let workspace = Arc::new(crate::workspace::Workspace::new(directory.clone()));
+    let shared = checkout.as_ref().filter(|_| !planning);
+    if let Some(guard) = shared {
+        let restored = guard.retry_edits(&directory, card_id).and_then(|edits| {
+            workspace
+                .restore_attribution(&edits)
+                .map_err(|err| err.to_string())
+        });
+        if let Err(error) = restored {
+            return before_model_failure(controller, &card, &worker, &error);
+        }
+    }
     if let Some(fence) = checkout
         .as_ref()
         .and_then(|guard| guard.edit_fence(&directory))
@@ -3237,6 +3248,21 @@ fn run_card_inner(
             (None, None) => run_phase(&goal, None, planning, &focus_paths),
         }
     };
+    let mut deltas = ctx.workspace.deltas_for(&card.id);
+    if let Some(edits) = acp_deltas {
+        deltas.extend(edits);
+    }
+    if let Some(guard) = shared {
+        if let Err(error) = guard.retain_edits(&directory, &deltas) {
+            return dispatched_error(
+                controller,
+                card_id,
+                &worker.attempt_id,
+                Some(&session.id),
+                error,
+            );
+        }
+    }
     let steps = match steps {
         Ok(steps) => Ok(steps),
         Err(PhaseError::Agent(error)) => Err(error),
@@ -3324,10 +3350,6 @@ fn run_card_inner(
         }
     }
     let instructions = instructions.paths();
-    let deltas = match acp_deltas {
-        Some(deltas) => deltas,
-        None => ctx.workspace.deltas_for(&card.id),
-    };
     let mut evidence = RunEvidence {
         attempt_id: worker.attempt_id.clone(),
         instructions: instructions.clone(),
