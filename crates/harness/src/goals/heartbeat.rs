@@ -268,6 +268,9 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
             .map_err(error)?
         {
             ModelResponse::Text(text) => return super::text(&text, "Next action", 8192),
+            ModelResponse::Truncated(_) => {
+                return Err("Heartbeat response reached the model output limit.".into())
+            }
             ModelResponse::ModelSwitched { .. } => continue,
             ModelResponse::ToolCalls(calls) => {
                 if calls.len() + ordinal > MAX_ACTIONS {

@@ -948,6 +948,12 @@ impl Controller {
                 })?;
             match adapter.infer_with_spending(&messages, Some(&spend)) {
                 Ok(ModelResponse::Text(_)) => return Ok(()),
+                Ok(ModelResponse::Truncated(_)) => {
+                    return Err(WakeTurnFailure {
+                        release: false,
+                        message: "Coordination response reached the model output limit.".into(),
+                    })
+                }
                 Ok(ModelResponse::ModelSwitched { .. }) => {
                     attempted = true;
                     continue;

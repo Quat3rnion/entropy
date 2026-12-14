@@ -39,6 +39,17 @@ To change one card, open **Overview > Advanced options > Card run budget**. Sele
 
 A card run stops when it reaches the first limit that you set. The block reason names the limit and its value, for example `stopped after 200 model turns (project limit)`, `stopped after 45 minutes (project time limit)`, or `stopped at $5.00 (project cost limit)`. The time limit also stops a long tool call or model wait. Planner and editor phases share the turn limit of the run.
 
+The output limit for one reply is separate from the run budget. For a model
+with a known context window, Entropy requests one eighth of the window
+for a reply, with a minimum of 4,096 and a maximum of 16,384 tokens. If the
+window is unknown, Entropy requests 4,096 tokens. The provider can set a lower
+limit.
+
+If the provider reports that it cut off a reply at the output limit, the
+worker continues in the same run. Entropy does not execute tool calls from
+the cut-off reply. Each continuation counts as a model turn. After three
+consecutive cutoffs, the worker stops and reports the output limit.
+
 The cost limit uses the recorded spend of the attempt. If a model has no price, its cost is unknown. The controller does not count that cost as zero. It stops a run that has a cost limit and says that the model has no price. Add a price for the model, or remove the cost limit.
 
 The card budget also applies to recipe cards. Subagents share the turn count and deadline of the card run. Scheduled prompts still use the saved limits. Chat has no turn, time, or cost limit; use **Stop** to end a chat turn. Subagents that a chat starts have no limit. Goals keep their own heartbeat limit. The project spending limits are a separate control and still apply to chat and card runs.

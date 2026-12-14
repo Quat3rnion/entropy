@@ -306,6 +306,21 @@ fn a_card_run_may_use_more_than_the_old_fixed_twenty_five_turns() {
 }
 
 #[test]
+fn a_cutoff_continues_on_the_same_card_budget() {
+    let mut f = Fixture::new();
+    let mut partial = answer("Step 3 (");
+    partial["choices"][0]["finish_reason"] = json!("length");
+    let calls = f.provider(vec![partial, tool(1, "continued")]);
+    f.settings("PATCH", json!({"max_turns": 2}), 200);
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "{out:?}");
+    assert!(
+        f.block_reason().contains("stopped after 2 model turns"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn the_turn_limit_ends_the_run_and_the_block_reason_names_it() {
     let mut f = Fixture::new();
     let calls = f.provider(tools(10, 1));

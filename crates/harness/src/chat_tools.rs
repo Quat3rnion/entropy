@@ -41,6 +41,9 @@ pub struct Turn {
     pub sample: UsageSample,
     pub reasoning_tokens: u64,
     pub ttft_ms: Option<u64>,
+    /// The provider ended this turn at its output-token limit. The text and
+    /// any tool calls are partial and must not be treated as a usable reply.
+    pub truncated: bool,
     reported: ReportedUsage,
 }
 
@@ -1673,7 +1676,7 @@ fn openai(
     let mut body = json!({
         "model": provider.model,
         "messages": openai_messages(messages),
-        "max_tokens": if io.response_limit.is_some() { 2048 } else { 4096 },
+        "max_tokens": if io.response_limit.is_some() { 2048 } else { crate::agent::reply_budget(provider.context_window(&provider.model)) },
         "stream": true,
         "stream_options": {"include_usage": true},
     });
@@ -1711,6 +1714,7 @@ fn openai(
     let mut reported = ReportedUsage::default();
     // index -> (id, name, arguments text)
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+    let mut truncated = false;
     let mut usage = |usage: &Value, sample: &mut UsageSample| {
         if usage.is_object() {
             reported.observe(
@@ -1758,6 +1762,9 @@ fn openai(
             complete |= choice["finish_reason"]
                 .as_str()
                 .is_some_and(|reason| !reason.is_empty());
+            if choice["finish_reason"].as_str() == Some("length") {
+                truncated = true;
+            }
             let delta = &choice["delta"];
             io.reject_output_if(openai_non_text(delta));
             for key in ["reasoning_content", "reasoning"] {
@@ -1814,6 +1821,9 @@ fn openai(
                     .as_str()
                     .is_some_and(|reason| reason != "stop"),
         );
+        if choice["finish_reason"].as_str() == Some("length") {
+            truncated = true;
+        }
         for key in ["reasoning_content", "reasoning"] {
             if let Some(text) = message[key].as_str() {
                 acc.reasoning(text);
@@ -1864,6 +1874,7 @@ fn openai(
         sample: completion.sample,
         reasoning_tokens,
         ttft_ms: first.elapsed.get(),
+        truncated,
         reported,
     })
 }
@@ -1947,6 +1958,7 @@ fn codex(
     let mut sample = UsageSample::default();
     let mut reported = ReportedUsage::default();
     let mut complete = false;
+    let mut truncated = false;
     let end = io.sse(response, |_, data| {
         let Ok(event) = serde_json::from_str::<Value>(data) else {
             io.reject_output_if(true);
@@ -1980,7 +1992,15 @@ fn codex(
                     });
                 }
             }
-            Some("response.completed") => {
+            Some("response.completed" | "response.incomplete") => {
+                let incomplete = event["type"] == "response.incomplete";
+                if incomplete
+                    && event["response"]["incomplete_details"]["reason"].as_str()
+                        != Some("max_output_tokens")
+                {
+                    let detail = event.get("error").unwrap_or(&event["response"]["error"]);
+                    return Err(stream_failure(detail, data, secret));
+                }
                 for item in event["response"]["output"].as_array().into_iter().flatten() {
                     io.reject_output_if(!matches!(
                         item["type"].as_str(),
@@ -1998,10 +2018,11 @@ fn codex(
                 sample.cache_read_tokens = usage["input_tokens_details"]["cached_tokens"]
                     .as_u64()
                     .unwrap_or(0);
+                truncated |= incomplete;
                 complete = true;
             }
             Some("response.refusal.delta" | "response.refusal.done") => io.reject_output_if(true),
-            Some("response.failed" | "response.incomplete" | "error") => {
+            Some("response.failed" | "error") => {
                 let detail = event.get("error").unwrap_or(&event["response"]["error"]);
                 return Err(stream_failure(detail, data, secret));
             }
@@ -2011,7 +2032,9 @@ fn codex(
     });
     io.capture_partial(&sample);
     check_stream(end, complete)?;
-    io.reject_output_if(!complete);
+    // A bounded model-only turn fails closed on truncation: a partial
+    // answer is never returned as if it were complete.
+    io.reject_output_if(!complete || truncated);
     sample.latency_ms = start.elapsed().as_millis().max(1) as u64;
     let completion = acc.finish(sample);
     Ok(Turn {
@@ -2020,6 +2043,7 @@ fn codex(
         tool_calls: calls,
         sample: completion.sample,
         ttft_ms: first.elapsed.get(),
+        truncated,
         reported,
         ..Default::default()
     })
@@ -2090,7 +2114,7 @@ fn anthropic(
         "model": provider.model,
         "system": system_text(messages),
         "messages": anthropic_messages(messages),
-        "max_tokens": if io.response_limit.is_some() { 2048 } else { 4096 },
+        "max_tokens": if io.response_limit.is_some() { 2048 } else { crate::agent::reply_budget(provider.context_window(&provider.model)) },
         "stream": true,
     });
     if !tools.is_empty() {
@@ -2119,6 +2143,7 @@ fn anthropic(
     // block index -> (id, name, partial json)
     let mut reported = ReportedUsage::default();
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+    let mut truncated = false;
     if first.streaming {
         let mut complete = false;
         let end = io.sse(response, |name, data| {
@@ -2194,6 +2219,9 @@ fn anthropic(
                 }
                 Some("message_delta") => {
                     io.reject_output_if(anthropic_non_stop(&event["delta"]));
+                    if event["delta"]["stop_reason"].as_str() == Some("max_tokens") {
+                        truncated = true;
+                    }
                     if let Some(output) = event["usage"]["output_tokens"].as_u64() {
                         sample.output_tokens = output;
                         reported.output = true;
@@ -2213,6 +2241,9 @@ fn anthropic(
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
         io.reject_output_if(anthropic_non_stop(&parsed));
+        if parsed["stop_reason"].as_str() == Some("max_tokens") {
+            truncated = true;
+        }
         for (index, block) in parsed["content"]
             .as_array()
             .into_iter()
@@ -2269,6 +2300,7 @@ fn anthropic(
         sample: completion.sample,
         reasoning_tokens: 0,
         ttft_ms: first.elapsed.get(),
+        truncated,
         reported,
     })
 }
@@ -2347,7 +2379,7 @@ fn gemini(
     let mut body = json!({
         "contents": contents,
         "systemInstruction": {"parts": [{"text": system_text(messages)}]},
-        "generationConfig": {"maxOutputTokens": if io.response_limit.is_some() { 2048 } else { 4096 }},
+        "generationConfig": {"maxOutputTokens": if io.response_limit.is_some() { 2048 } else { crate::agent::reply_budget(provider.context_window(&provider.model)) }},
     });
     if !tools.is_empty() {
         body["tools"] = json!([{"functionDeclarations": tools
@@ -2379,6 +2411,7 @@ fn gemini(
             .as_str()
             .is_some_and(|reason| reason != "STOP"),
     );
+    let truncated = parsed["candidates"][0]["finishReason"] == "MAX_TOKENS";
     let mut acc = Accumulator::new(sink);
     let mut tool_calls = Vec::new();
     for part in parsed["candidates"][0]["content"]["parts"]
@@ -2430,6 +2463,7 @@ fn gemini(
         sample: completion.sample,
         reasoning_tokens,
         ttft_ms: None,
+        truncated,
         reported,
     })
 }
@@ -3325,7 +3359,12 @@ impl ModelAdapter for ProviderAdapter {
                 meter.count_turn();
             }
         }
-        Ok(if turn.tool_calls.is_empty() {
+        // A provider token-limit stop is never a usable answer: report it
+        // as truncated with the partial text, after the same usage and
+        // spending accounting as any other completed turn.
+        Ok(if turn.truncated {
+            ModelResponse::Truncated(turn.text)
+        } else if turn.tool_calls.is_empty() {
             ModelResponse::Text(turn.text)
         } else {
             ModelResponse::ToolCalls(turn.tool_calls)
@@ -3409,5 +3448,263 @@ mod anthropic_builder_tests {
         }
         assert_eq!(blocks[2]["type"], "text");
         assert_eq!(blocks[2]["text"], "a note after the results");
+    }
+}
+
+#[cfg(test)]
+mod token_limit_stop_tests {
+    use super::*;
+    use crate::provider_config::{AuthSource, ProviderProtocol};
+
+    fn fixture(endpoint: &str, protocol: ProviderProtocol) -> ProviderConfig {
+        ProviderStore::open_in_memory()
+            .unwrap()
+            .create_with_protocol(
+                "fixture",
+                ProviderKind::Local,
+                "model",
+                Some(endpoint),
+                AuthSource::None,
+                protocol,
+            )
+            .unwrap()
+    }
+
+    fn sse(body: &str) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+        tiny_http::Response::from_string(body.to_string()).with_header(
+            tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+        )
+    }
+
+    /// One turn against a one-shot fixture server: send the request, reply
+    /// with `respond`, and return the adapter result.
+    fn serve(
+        adapter: &ProviderAdapter,
+        server: &tiny_http::Server,
+        respond: impl FnOnce(tiny_http::Request),
+    ) -> Result<ModelResponse, AgentError> {
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| adapter.infer(&[ModelMessage::User("hello".into())]));
+            let mut received = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let mut body = String::new();
+            received.as_reader().read_to_string(&mut body).unwrap();
+            if !received.url().ends_with("/responses") {
+                assert_reply_budget(&body);
+            }
+            respond(received);
+            request.join().unwrap()
+        })
+    }
+
+    fn assert_reply_budget(body: &str) {
+        let sent: Value = serde_json::from_str(body).unwrap();
+        // The generation request scales its reply budget with the model's
+        // context window instead of a fixed default.
+        let requested = sent
+            .get("max_tokens")
+            .filter(|value| !value.is_null())
+            .or_else(|| {
+                sent["generationConfig"]
+                    .get("maxOutputTokens")
+                    .filter(|value| !value.is_null())
+            })
+            .expect("a generation request must set a reply budget");
+        assert_eq!(
+            requested,
+            &json!(4096),
+            "fixture model has no known window: {sent}"
+        );
+    }
+
+    /// OpenAI SSE: a `length` stop with a partial tool call must not become
+    /// ToolCalls; the partial text comes back as Truncated.
+    #[test]
+    fn openai_sse_length_finish_with_partial_tool_call_is_not_usable() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let adapter = ProviderAdapter::new(
+            fixture(
+                &format!("http://{}", server.server_addr()),
+                ProviderProtocol::OpenAI,
+            ),
+            None,
+            vec![json!({"name": "glob", "description": "d", "input_schema": {"type": "object"}})],
+            None,
+        );
+        let result = serve(&adapter, &server, |request| {
+            request.respond(sse(concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pat\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ))).unwrap()
+        });
+        assert!(
+            matches!(&result, Ok(ModelResponse::Truncated(text)) if text.contains("partial answer")),
+            "{result:?}"
+        );
+    }
+
+    /// OpenAI plain JSON: the same `length` stop on the non-streaming body.
+    #[test]
+    fn openai_json_length_finish_is_not_usable() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let adapter = ProviderAdapter::new(
+            fixture(
+                &format!("http://{}", server.server_addr()),
+                ProviderProtocol::OpenAI,
+            ),
+            None,
+            vec![],
+            None,
+        );
+        let result =
+            serve(&adapter, &server, |request| {
+                request.respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}"#,
+            )).unwrap()
+            });
+        assert!(
+            matches!(&result, Ok(ModelResponse::Truncated(text)) if text.contains("partial")),
+            "{result:?}"
+        );
+    }
+
+    /// Anthropic SSE: `max_tokens` stop with truncated tool arguments.
+    #[test]
+    fn anthropic_max_tokens_stop_is_not_usable() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let adapter = ProviderAdapter::new(
+            fixture(
+                &format!("http://{}", server.server_addr()),
+                ProviderProtocol::Anthropic,
+            ),
+            None,
+            vec![json!({"name": "glob", "description": "d", "input_schema": {"type": "object"}})],
+            None,
+        );
+        let result = serve(&adapter, &server, |request| {
+            request.respond(sse(concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"glob\",\"input\":{}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pat\"}}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":50}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            ))).unwrap()
+        });
+        assert!(
+            matches!(result, Ok(ModelResponse::Truncated(_))),
+            "{result:?}"
+        );
+    }
+
+    /// Gemini: a `MAX_TOKENS` finish reason is a truncation, not an answer.
+    #[test]
+    fn gemini_max_tokens_finish_is_not_usable() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let adapter = ProviderAdapter::new(
+            fixture(
+                &format!("http://{}", server.server_addr()),
+                ProviderProtocol::Gemini,
+            ),
+            None,
+            vec![],
+            None,
+        );
+        let result = serve(&adapter, &server, |request| {
+            request.respond(tiny_http::Response::from_string(concat!(
+                r#"{"candidates":[{"content":{"parts":[{"text":"partial answer"}]},"finishReason":"MAX_TOKENS"}],"#,
+                r#""usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":9}}"#,
+            ))).unwrap()
+        });
+        assert!(
+            matches!(&result, Ok(ModelResponse::Truncated(text)) if text.contains("partial answer")),
+            "{result:?}"
+        );
+    }
+
+    /// Codex Responses API: `response.incomplete` with `max_output_tokens`
+    /// is a truncation, not a stream failure.
+    #[test]
+    fn codex_max_output_tokens_incomplete_is_not_usable() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut provider = fixture(
+            &format!("http://{}", server.server_addr()),
+            ProviderProtocol::OpenAI,
+        );
+        provider.auth = AuthSource::OAuth {
+            preset: "codex".into(),
+            context: None,
+        };
+        let adapter = ProviderAdapter::new(provider, None, vec![], None);
+        let result = serve(&adapter, &server, |request| {
+            request.respond(sse(concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial answer\"}\n\n",
+                "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":9}}}\n\n",
+                "data: [DONE]\n\n",
+            ))).unwrap()
+        });
+        assert!(
+            matches!(&result, Ok(ModelResponse::Truncated(text)) if text.contains("partial answer")),
+            "{result:?}"
+        );
+    }
+
+    /// The bounded model-only path keeps its 2048 cap and fails closed: a
+    /// truncated Codex reply carries no text.
+    #[test]
+    fn model_only_codex_truncation_fails_closed() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut provider = fixture(
+            &format!("http://{}", server.server_addr()),
+            ProviderProtocol::OpenAI,
+        );
+        provider.auth = AuthSource::OAuth {
+            preset: "codex".into(),
+            context: None,
+        };
+        let turn = ModelOnlyTurn::new(true, &provider, None).unwrap();
+        let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
+        let permit = gate.try_acquire_owned(&provider.id).unwrap();
+        let (reply, request) = std::thread::scope(|scope| {
+            let listener = scope.spawn(move || {
+                let mut received = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                let mut body = String::new();
+                received.as_reader().read_to_string(&mut body).unwrap();
+                let sent: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(sent["tool_choice"], json!("none"));
+                received.respond(sse(concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial answer\"}\n\n",
+                    "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":9}}}\n\n",
+                    "data: [DONE]\n\n",
+                ))).unwrap();
+            });
+            let reply = turn.run(
+                &provider,
+                None,
+                "system",
+                "data".into(),
+                &gate,
+                &crate::provider_queue::ProviderQueue::open_in_memory().unwrap(),
+                permit,
+                |_| true,
+                || Ok(()),
+                || Ok(()),
+            );
+            (reply, listener.join())
+        });
+        request.unwrap();
+        let reply = reply.unwrap();
+        assert!(
+            reply.text.is_none(),
+            "a truncated model-only reply must fail closed"
+        );
     }
 }

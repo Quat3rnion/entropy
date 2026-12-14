@@ -5,7 +5,7 @@
 
 use harness::agent::{
     AgentError, AgentLoop, InferenceRoute, InferenceRouter, ModelAdapter, ModelMessage,
-    ModelResponse, ProjectPolicy, ToolCall,
+    ModelResponse, ProjectPolicy, RunOptions, ToolCall,
 };
 use harness::fixture::DisposableRepo;
 use harness::tools::{ToolContext, ToolRegistry, ToolServices};
@@ -60,6 +60,107 @@ fn read_call(id: &str) -> ToolCall {
         name: "read".into(),
         arguments: json!({"path": "loop.txt"}),
     }
+}
+
+#[test]
+fn a_length_stop_continues_the_worker_without_executing_partial_calls() {
+    use harness::chat_tools::ProviderAdapter;
+    use harness::controller::Controller;
+    use harness::provider_config::{AuthSource, ProviderKind};
+    use serde_json::Value;
+    let repo = DisposableRepo::new("worker-output-limit");
+    repo.write("loop.txt", "alpha\n");
+    let c = Controller::open_fixture(&Controller::scratch("worker-output"), 1).unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mut provider = c
+        .providers
+        .create(
+            "fixture",
+            ProviderKind::Local,
+            "worker",
+            Some(&format!("http://{}", server.server_addr())),
+            AuthSource::None,
+        )
+        .unwrap();
+    provider.context_windows.insert("worker".into(), 524288);
+    let adapter = ProviderAdapter::new(provider, None, vec![], None);
+    let worker = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(adapter)]),
+        ToolRegistry::builtins(),
+    );
+    let edit = |id: &str, new: &str| {
+        json!({"id":id,"type":"function","function":{
+            "name":"attributed_edit","arguments":json!({"path":"loop.txt","old_string":"alpha","new_string":new}).to_string()
+        }})
+    };
+    let requests = std::thread::scope(|scope| {
+        let model = scope.spawn(|| {
+            let mut seen = Vec::new();
+            for choice in [
+                json!({"finish_reason":"length","message":{"content":"Step 3 ("}}),
+                json!({"finish_reason":"length","message":{"tool_calls":[edit("discard","wrong")]}}),
+                json!({"finish_reason":"tool_calls","message":{"tool_calls":[edit("apply","omega")]}}),
+                json!({"finish_reason":"stop","message":{"content":"Done."}}),
+            ] {
+                let Some(mut req) = server.recv_timeout(std::time::Duration::from_secs(3)).unwrap() else {break};
+                seen.push(serde_json::from_reader::<_,Value>(req.as_reader()).unwrap());
+                req.respond(tiny_http::Response::from_string(json!({"choices":[choice]}).to_string())).unwrap();
+            }
+            seen
+        });
+        let steps = worker
+            .run_with(
+                "Change alpha to omega",
+                ProjectPolicy::local(),
+                &context(&repo),
+                RunOptions {
+                    usage_kind: harness::usage::UsageKind::Card,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            steps.len(),
+            1,
+            "a partial response is not a completed worker run"
+        );
+        model.join().unwrap()
+    });
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0]["max_tokens"], 16384);
+    assert_eq!(requests[0]["messages"][0], requests[1]["messages"][0]);
+    assert!(requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "assistant" && m["content"] == "Step 3 ("));
+    assert!(!requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["tool_calls"].is_array()));
+    assert_eq!(repo.read("loop.txt"), "omega\n");
+}
+
+#[test]
+fn repeated_reasoning_only_cutoffs_do_not_finish_or_spin() {
+    let repo = DisposableRepo::new("worker-output-no-progress");
+    let script =
+        harness::agent::ScriptedModel::new(vec![ModelResponse::Truncated(String::new()); 3]);
+    let result = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(script)]),
+        ToolRegistry::builtins(),
+    )
+    .run_with(
+        "Edit the fixture",
+        ProjectPolicy::scripted(),
+        &context(&repo),
+        RunOptions {
+            usage_kind: harness::usage::UsageKind::Card,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(result, Err(AgentError::Tool(reason)) if reason.contains("output limit")));
 }
 
 /// Five identical reads with no edit in between: the third result carries the

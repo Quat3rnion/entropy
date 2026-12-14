@@ -181,9 +181,17 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
+/// Keep the request and prompt-compaction reserve in sync. Leave at least
+/// seven eighths of a large window for history, tools and instructions.
+pub(crate) fn reply_budget(window: Option<u64>) -> u64 {
+    window.map_or(4096, |size| (size / 8).clamp(4096, 16_384))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelResponse {
     Text(String),
+    /// A provider-confirmed output cutoff, never a complete tool invocation.
+    Truncated(String),
     ToolCalls(Vec<ToolCall>),
     /// The current turn can be sent again on a different route target.
     ModelSwitched {
@@ -1702,6 +1710,7 @@ impl AgentLoop {
                 let mut first_task = options.first_task.clone();
                 let mut task_ids = std::collections::HashSet::new();
                 let mut turn_complete = false;
+                let mut consecutive_cutoffs = 0;
                 let mut started = false;
                 let mut checkpoint = options.checkpoint;
                 let mut retry_context = false;
@@ -1834,7 +1843,7 @@ impl AgentLoop {
                     let hard_budget = model
                         .as_ref()
                         .and_then(|(_, window, _)| *window)
-                        .map(|window| window.saturating_sub(4096) as usize);
+                        .map(|window| window.saturating_sub(reply_budget(Some(window))) as usize);
                     let adapter_budget = adapter.context_budget().or(options.context_budget);
                     let page_budget = hard_budget.or(adapter_budget);
                     let result_limit =
@@ -2262,7 +2271,42 @@ impl AgentLoop {
                             previous_model_tools.push(std::mem::take(&mut usage_tools));
                             continue;
                         }
+                        ModelResponse::Truncated(text) => {
+                            adapter.take_partial();
+                            if let (Some(sessions), Some(id)) = (wiring.sessions, &session_id) {
+                                sessions
+                                    .append(id, "assistant_interrupted", &text)
+                                    .map_err(|e| AgentError::Tool(e.to_string()))?;
+                            }
+                            // Chat also uses a session ID in ctx.card_id. Do
+                            // not authorize extra chat or scheduled requests.
+                            if wiring.usage_kind != UsageKind::Card {
+                                return Err(AgentError::Tool("The model reached its output limit before finishing the response.".into()));
+                            }
+                            // An unlimited run must not spin on reasoning-only
+                            // replies or the same incomplete tool arguments.
+                            consecutive_cutoffs += 1;
+                            if consecutive_cutoffs >= 3 {
+                                return Err(AgentError::Tool("The worker reached the model output limit three times without a complete turn. No partial tool calls were executed.".into()));
+                            }
+                            if !text.is_empty() {
+                                messages.push(ModelMessage::Assistant {
+                                    text,
+                                    tool_calls: Vec::new(),
+                                });
+                            }
+                            let task = if context.plan_output() {
+                                "Return a complete, concise plan in the required format."
+                            } else {
+                                "Continue the task. Use the available tools to perform required work instead of describing proposed changes."
+                            };
+                            messages.push(ModelMessage::User(format!(
+                                "The previous response reached the output token limit. {task} No tools ran from that response. Reissue any incomplete call in full. Do not repeat completed actions. Keep reasoning brief."
+                            )));
+                            continue;
+                        }
                         ModelResponse::Text(text) => {
+                            consecutive_cutoffs = 0;
                             plugin_event(
                                 PluginHook::ModelResponse,
                                 serde_json::json!({"agent": agent_name, "text": text}),
@@ -2297,6 +2341,7 @@ impl AgentLoop {
                             turn_complete = true;
                         }
                         ModelResponse::ToolCalls(mut calls) => {
+                            consecutive_cutoffs = 0;
                             if calls.is_empty() {
                                 turn_complete = true;
                                 continue;
