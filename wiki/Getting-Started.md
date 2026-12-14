@@ -33,6 +33,18 @@ approve the request once. This approval does not change the agent definition.
 If the definition or policy changes before Entropy saves the rules, request a
 new approval.
 
+## Use mini chat
+
+Open mini chat to ask about the page without leaving it. Mini chat and Chat
+use the same conversation. If you change pages while you type, the message
+uses the page that is open when you send it.
+
+Select **Page** to check the summary. It can include filters and an excerpt
+from the selected card or plan. Clear **Include** to send only your message.
+Check excerpts for sensitive text before you send them. The summary becomes
+part of the message and can appear in the recorded transcript. Slash commands
+do not include the summary.
+
 ## Return to a chat
 
 When you return to Chat or reload the panel, it opens the last recorded chat you viewed in that project. This includes completed chats. Opening the transcript does not restart the run.

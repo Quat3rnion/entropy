@@ -41,6 +41,8 @@
   const options = $derived(scopedRows.map(r => ({value: String(r.iid), label: `#${r.iid} ${redactText(r.title || 'Untitled')}`,
     sub: [r.state, r.author && `by ${redactText(r.author)}`].filter(Boolean).join(' | '), keywords: (r.labels ?? []).join(' ')})));
   const chosen = $derived(scopedRows.find(r => String(r.iid) === pick));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('gitlab', () => ({provider, kind, number: chosen?.iid, title: chosen?.title, state: chosen?.state}));
   const cards = $derived((ui.cardList ?? []).filter(c => c.project_id === project));
   const cardId = $derived(card?.project_id === project ? card.id : cards.find(c => c.id === target)?.id);
   const matches = $derived(chosen ? (ui.forgeLinks ?? []).filter(l => l.project_id === project && l.gitlab_project === source.repository_key && l.kind === kind && l.iid === chosen.iid) : []);

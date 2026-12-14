@@ -20,6 +20,8 @@
   let actionError = $state(''), result = $state(null), interval = $state(3600);
   let listToken = 0, detailToken = 0;
   const schema = $derived(detail?.recipe.parameters ?? {});
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('recipes', () => ({recipe: detail?.recipe.name, version: detail?.recipe.version, excerpt: detail?.recipe.description}));
   const nextExample = $derived(intervalExample(interval, Date.now()));
   const form = $derived(parameterInput(schema, fields, refs));
   const options = $derived((list ?? []).map(row => ({value: row.name, label: row.name, sub: row.error || row.description})));

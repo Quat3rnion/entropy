@@ -35,6 +35,7 @@
       <!-- aria-disabled, not disabled: a disabled button drops the keyboard focus while the retry runs. -->
       <button class="btn small primary" onclick={() => { if (!loading) start(); }} aria-disabled={loading} data-chunk-retry>{loading ? 'Trying again…' : 'Try again'}</button>
       <button class="btn small" onclick={reload} data-chunk-reload>Reload panel</button>
+      {#if rest.mini}<button class="btn small" onclick={rest.oncollapse}>Collapse chat</button>{/if}
     </span>
   </div>
 {:else}<PanelSkeleton label="Loading {label}…" />{/if}

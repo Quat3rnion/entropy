@@ -20,6 +20,8 @@
   let token = 0;
   const role = $derived(ui.auth.required ? need('POST', '/hosts') : 'operator');
   const host = $derived(hosts?.find(item => item.id === hostId));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('hosts', () => ({hosts: hosts?.length, host: host?.name}));
   const hostChoices = $derived((hosts ?? []).map(item => ({value: item.id, label: item.name, sub: item.address})));
   const bookChoices = $derived((catalog ?? []).map(item => ({value: item.name, label: item.name, sub: item.description})));
   const installed = $derived((keys ?? []).map(key => ({value: key, label: key})));

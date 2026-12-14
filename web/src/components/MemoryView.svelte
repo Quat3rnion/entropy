@@ -30,6 +30,8 @@
   const agentNames = $derived([...(ui.agentsGlobal ? [ui.agentsGlobal] : []), ...(ui.agents ?? [])]);
   const ctx = $derived({projects: rows, agents: agentNames, sessions});
   const view = $derived(applyFilters(graph, f));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('memory', () => ({panel, mode, filters: filterText, entry: view.nodes.find(n => n.id === sel)?.title}));
   const ownerOptions = $derived({projects: scopeOptions({projects: rows}).filter(o => o.value.startsWith('project:')).map(o => ({...o, value: o.value.slice(8)})),
     agents: scopeOptions({agents: agentNames}).filter(o => o.value.startsWith('agent:')).map(o => ({...o, value: o.value.slice(6)})),
     sessions: scopeOptions({sessions}).filter(o => o.value.startsWith('session:')).map(o => ({...o, value: o.value.slice(8)}))});

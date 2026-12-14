@@ -8,6 +8,8 @@
   import {redactText} from '../lib/format.js';
 
   let {project, repository} = $props();
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('gitlab', () => ({provider: 'GitHub', repository}));
   const uid = $props.id();
   const base = $derived(`/projects/${enc(project)}/forge/github`);
   const credential = $derived(`${base}/credential`);

@@ -20,6 +20,8 @@
   const shown = $derived(viewRows(rows, {q, sort, show, archived: ui.archivedProjects, costs}));
   const archivedCount = $derived(rows.filter(r => ui.archivedProjects.includes(r.id)).length);
   const loaded = $derived(summary !== null || (sumAbsent && Array.isArray(ui.projects)));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('projects', () => ({show, sort, search: q, matches: loaded ? shown.length : null}));
 
   let tok = 0;
   async function load() {

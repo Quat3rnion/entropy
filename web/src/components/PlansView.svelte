@@ -94,6 +94,8 @@
   onMount(() => { if (takePlanListFocus('plans')) tick().then(() => listHeading?.focus()); });
 
   const plan = $derived((plans ?? []).find(p => p.id === selPlan) ?? null);
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('plans', () => ({plans: plans?.length, title: plan?.title, state: plan?.state, excerpt: plan?.markdown}));
   let originalMd = $state('');
   const reviewDraft = {
     scope: 'view', label: 'plan review',

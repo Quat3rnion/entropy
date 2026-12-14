@@ -11,6 +11,8 @@
   import {localAndUtc} from '../lib/scheduleTime.js';
   const rows = $derived(queueRows(ui.board));
   const visible = $derived(rows.filter(r => r.card && filterCards([r.card], ui.filters, ui.meta).length));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('queue', () => ({matchingRows: ui.board && visible.length}));
   const missing = $derived(rows.filter(r => !r.card).length);
   // 2.06: the filter bar counts the cards of the queue rows, not every card of the board.
   const queued = $derived(rows.filter(r => r.card).map(r => r.card));

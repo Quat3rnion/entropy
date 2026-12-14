@@ -5,6 +5,8 @@
   import CatalogPanel from './CatalogPanel.svelte';
   import RegistryBrowser from './RegistryBrowser.svelte';
   let tab = $state('installed'), reload = $state(0);
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('mcp', () => ({tab}));
   const tabs = [{id: 'installed', label: 'Installed'}, {id: 'browse', label: 'Browse registries'}];
 </script>
 

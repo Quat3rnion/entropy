@@ -15,6 +15,8 @@
   let revision = $state(0), request = 0;
   const rows = $derived(inventoryRows(list ?? [], query, order));
   const current = $derived(rows.find(w => w.agent === selected) ?? rows[0]);
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('workstations', () => ({agent: current?.agent, search: query, order}));
 
   async function load() {
     const id = ++request, project = ui.project;

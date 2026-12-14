@@ -13,6 +13,8 @@
   import {gitQuery, statusView, isNoDirectory, isNotRepo, enrolledDirectory, NO_DIRECTORY} from '../lib/git.js';
   let status = $state(null), err = $state(''), tab = $state('timeline'), forProject = '', token = 0, reload = $state(0);
   const st = $derived(statusView(status));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('git', () => st.known ? {tab, branch: st.branch, head: st.head, sync: st.sync, uncommitted: st.dirty} : {});
   const dir = $derived(enrolledDirectory(projectRows().rows, ui.project));
   const noDir = $derived(isNoDirectory(err)), notRepo = $derived(isNotRepo(err));
   const tabs = [{id: 'timeline', label: 'Timeline'}, {id: 'branches', label: 'Branches'}, {id: 'stashes', label: 'Stashes'}];

@@ -51,6 +51,11 @@
   const NEEDS_WORKFLOW = new Set(['draft', 'triage', 'todo', 'blocked', 'review', 'done', 'canceled']);
 
   const d = $derived(ui.detail);
+  import {inspector} from '../lib/pageSummary.svelte.js';
+  $effect(() => {
+    inspector.open = true;
+    return () => { inspector.open = false; };
+  });
   const card = $derived(d?.card);
   // 3.04: each tab reads its own evidence. Opening a tab reads what it shows when it is not loaded or older than one poll;
   // until the first read of that evidence answers, the tab says it is loading, never "unavailable".

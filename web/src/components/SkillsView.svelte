@@ -6,6 +6,8 @@
   import RegistryBrowser from './RegistryBrowser.svelte';
   import SkillsHub from './SkillsHub.svelte';
   let tab = $state('installed'), reload = $state(0);
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('skills', () => ({tab}));
   const tabs = [{id: 'installed', label: 'Installed'}, {id: 'hub', label: 'Skills Hub'}, {id: 'browse', label: 'Browse skills.sh'}];
 </script>
 

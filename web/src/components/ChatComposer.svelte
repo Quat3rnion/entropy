@@ -24,7 +24,7 @@
   let {text = $bindable(''), draft = null, sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
     onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
     conversation, agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject, jump = null,
-    acp = false, sendDisabled = false} = $props();
+    acp = false, mini = false, sendDisabled = false} = $props();
   let injecting = $state(false);
 
   let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
@@ -186,7 +186,7 @@
     if (r.missing.length) { uploadErr = `${r.missing.map(c => c.name).join(', ')} is not in the controller's attachment list any more, so it was not sent. Remove it from the message or attach it again.`; return; }
     uploadErr = '';
     // M7.32: the files go as attachment_ids; the text carries no path. The records travel with the turn, so its thumbnails show at once.
-    const done = owner?.submitting(acp || r.input !== owner.text || /^[/@]/.test(r.input));
+    const done = owner?.submitting(mini || acp || r.input !== owner.text || /^[/@]/.test(r.input));
     const ok = await onsend(r.input, {ids: r.ids, records: r.sent}, done);
     if (ok && accepted()) { chips = chips.filter(c => !r.sent.some(x => x.id === c.id)); undo = null; }
     await tick(); area?.focus();

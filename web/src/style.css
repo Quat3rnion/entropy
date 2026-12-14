@@ -472,7 +472,8 @@ details.disclosure.flat > summary { padding-left: 14px; }
 .show-s { display: none; }
 @media (max-width: 1180px) {
   .app.has-drawer { grid-template-columns: var(--rail-w) minmax(0, 1fr); }
-  .drawer { position: fixed; z-index: var(--z-drawer); top: var(--chrome-h); right: 0; bottom: var(--foot-h); height: auto; width: min(460px, 100%); border-left: 1px solid var(--line); background: var(--surface); }
+  .app { --drawer-w-floating: 460px; }
+  .drawer { position: fixed; z-index: var(--z-drawer); top: var(--chrome-h); right: 0; bottom: var(--foot-h); height: auto; width: min(var(--drawer-w-floating), 100%); border-left: 1px solid var(--line); background: var(--surface); }
 }
 @media (max-width: 760px) {
   .app, .app.has-drawer { grid-template-columns: minmax(0, 1fr); min-height: calc(100dvh - var(--chrome-h)); padding-bottom: var(--foot-h); }

@@ -12,6 +12,8 @@
   import {settingsView} from '../lib/forge.js';
   let settings = $state(null), err = $state(''), tab = $state('issues'), forProject = '';
   const v = $derived(settingsView(settings));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('gitlab', () => ({tab}));
   const tabs = $derived([{id: 'issues', label: 'Issues'}, {id: 'merge_requests', label: 'Merge requests'}, {id: 'links', label: 'Links', count: ui.forgeLinks?.length}]);
   async function load() {
     const p = ui.project; if (!p) return;

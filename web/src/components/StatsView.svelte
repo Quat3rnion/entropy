@@ -138,6 +138,8 @@
   const TABLES = [['project', 'By project', 'Requests, tokens and cost per project. Choose a project to filter the page to it.'], ['provider', 'By provider', ''], ['kind', 'By kind', 'Chat turns, card runs and scheduled runs.'], ['agent', 'By agent', ''], ['phase', 'By phase', 'Requests made in the planner or the editor phase. A request without a phase is not counted here.'], ['tools', 'Tools', 'Tool calls and the calls that ended in an error.']];
   const KIND_LABEL = {all: 'All', chat: 'Chat', card: 'Card', schedule: 'Schedule'};
   const scopeText = $derived(filters.project === 'all' ? 'all projects' : projectName(filters.project));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('stats', () => ({scope: scopeText, range: rangeText, provider: filters.provider, model: filters.model, bucket}));
   const rangeText = $derived(filters.range === 'custom' ? `${filters.from} to ${filters.to} (UTC days)` : filters.range === 'all' ? 'all time' : `the last ${filters.range}`);
 </script>
 

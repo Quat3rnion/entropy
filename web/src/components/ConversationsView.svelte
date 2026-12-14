@@ -39,6 +39,8 @@
   const chanOpts = $derived(channelOptions(threads));
   const partOpts = $derived(participantOptions((agents ?? []).map(a => a.value), threads));
   const current = $derived((threads ?? []).find(t => t.rootId === root) ?? null);
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  if (page) pageSummary('conversations', () => ({channel, participant, unreadOnly, subject: mode === 'new' ? null : current?.subject}));
   // The list rows carry no direction: a message is sent when the operator (this sign-in) wrote it, else received.
   const tree = $derived(threadTree((msgs ?? []).map(m => ({...m, direction: m.sender === me ? 'sent' : 'received'}))));
   const sendNeed = $derived(need('POST', '/messages'));

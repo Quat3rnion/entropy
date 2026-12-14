@@ -31,6 +31,8 @@
   const byId = $derived(new Map(all.map(c => [c.id, c])));
   const searchable = $derived(choices.map(o => ({...o, keywords: `${o.keywords} ${byId.get(o.value)?.body ?? ''}`})));
   const shown = $derived(filterCards(all, ui.filters, ui.meta));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('board', () => ({matchingCards: ui.board && shown.length}));
   const filters = $derived(filterCount(true));
   // The same total as the filter bar: archived cards count only while they are shown, or when they are all there is.
   const hiddenCount = $derived(statusCounts(all, ui.filters.showArchived || ui.filters.status.includes('archived')).all || all.length);

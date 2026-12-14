@@ -6,6 +6,7 @@
   import JobStrip from './components/JobStrip.svelte';
   // 3.08: pages and the inspector load on demand; see lib/lazyView.js.
   import LazyView from './components/LazyView.svelte';
+  import ChatDock from './components/ChatDock.svelte';
   import {VIEW_LOADERS, loadInspector} from './lib/lazyView.js';
   import HealthFooter from './components/HealthFooter.svelte';
   import Palette from './components/Palette.svelte';
@@ -108,7 +109,7 @@
       ui.palette = !ui.palette; return;
     }
     if (e.key === 'Escape' && !ui.palette) {
-      if (document.querySelector('[role=dialog]')) return; // the open dialog owns Escape
+      if (document.querySelector('[role=dialog]:not([hidden])')) return; // the open dialog owns Escape
       if (ui.rail) { ui.rail = false; return; }
       if (drawerOpen && !typing(e.target)) selectCard('');
       return;
@@ -154,13 +155,14 @@
         <div class="note info between"><span><b>Panel update available:</b> {update.release.version}{update.release.prerelease ? ' (pre-release)' : ''}</span>
           <button class="btn small" onclick={showUpdates}>View update</button></div>
       {/if}
-      {#if ui.view === 'chat'}
-        {#key JSON.stringify([ui.project, chatScope(ui.auth, ui.project)])}<LazyView load={VIEW_LOADERS.chat} label={viewName} />{/key}
-      {:else if ui.view === 'conversations'}<LazyView load={VIEW_LOADERS.conversations} label={viewName} page />
+      {#if ui.view === 'conversations'}<LazyView load={VIEW_LOADERS.conversations} label={viewName} page />
       {:else if ui.view === 'plans'}<LazyView load={VIEW_LOADERS.plans} label={viewName} {inspectGeneratedCard} />
-      {:else}
+      {:else if ui.view !== 'chat'}
         {#key ui.view}<LazyView load={VIEW_LOADERS[ui.view] ?? VIEW_LOADERS.settings} label={viewName} />{/key}
       {/if}
+      {#key JSON.stringify([ui.project, chatScope(ui.auth, ui.project)])}
+        <ChatDock {drawerOpen} />
+      {/key}
     </div>
   </main>
   {#if drawerOpen}

@@ -22,6 +22,8 @@
   const tabStop = $derived(rows.some(r => r.entry?.path === focus) ? focus : rows.find(r => r.entry)?.entry.path);
   const entryOf = path => { for (const d of Object.values(dirs)) { const e = (d.entries ?? []).find(x => x.path === path); if (e) return e; } return null; };
   const selEntry = $derived(selected ? entryOf(selected) : null);
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('files', () => ({path: selEntry?.path, kind: selEntry?.kind}));
   const q = rel => `/fs/project?project=${enc(ui.project)}&path=${encPath(rel)}`;
   const matchName = pathTypeahead();
   let notice = $state('');

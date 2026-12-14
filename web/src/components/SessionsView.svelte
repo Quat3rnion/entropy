@@ -69,6 +69,12 @@
   const reviewerSession = $derived(isReviewerSession(ui.session));
   const reconcileOutcomes = $derived(reviewerSession ? RECONCILE_OUTCOMES.filter(o => o !== 'completed') : RECONCILE_OUTCOMES);
   let q = $state(''), filter = $state('all');
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('sessions', () => {
+    if (top !== 'sessions') return {tab: top};
+    const session = sel?.project === ui.project ? sel : null;
+    return {scope, filter, search: q, session: session?.id, title: session?.title, status: session?.status};
+  });
   // M7.24/6.03: with scope "This project" the controller's goal and transcript search replaces the list;
   // otherwise the loaded list is filtered here. Controller search pages with an explicit continuation.
   const searchPath = $derived(scope === 'project' && ui.project ? sessionSearchPath(ui.project, q) : null);

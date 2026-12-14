@@ -124,6 +124,8 @@
   onMount(() => () => { version++; });
 
   const feed = $derived(feedRows(rows, phase));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('activity', () => ({phase, matchingEvents: initialized ? feed.length : null}));
   const titles = $derived(new Map((ui.board?.cards ?? []).map(c => [c.id, c.title])));
   const titleOf = id => titles.get(id);
   const phases = $derived(['all', ...new Set(rows.flatMap(r => (r.events ?? []).map(e => phaseOf(e.kind))))]);

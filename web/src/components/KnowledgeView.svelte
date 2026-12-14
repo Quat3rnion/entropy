@@ -114,6 +114,11 @@
   const todos = $derived(found ? found.todos : data.todos);
   const plans = $derived(found ? found.plans : data.plans);
   const plan = $derived((data.plans ?? []).find(p => p.id === selPlan));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('knowledge', () => {
+    const item = tab === 'plans' ? plan : tab === 'notes' ? data.notes?.find(n => n.id === noteSel) : null;
+    return {tab, title: item?.title, excerpt: item?.markdown ?? item?.body};
+  });
   const receipts = $derived(plan && history.plan === plan.id ? history.items : undefined);
   const planTodos = $derived(plan ? (data.todos ?? []).filter(t => t.plan_id === plan.id) : []);
   const progress = $derived(plan ? planChecklist(plan.markdown) : null);

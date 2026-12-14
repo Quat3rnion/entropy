@@ -27,6 +27,8 @@
   const uid = Math.random().toString(36).slice(2, 7);
   const rows = $derived(projectRows().rows);
   const handle = $derived(slug(f.name));
+  import {pageSummary} from '../lib/pageSummary.svelte.js';
+  pageSummary('plugins', () => ({plugins: list?.length, receiptsFor: openRc}));
   const replaces = $derived(!!handle && (list ?? []).some(p => p.manifest.id === handle));
   const problem = $derived(pluginProblem(f));
   const missing = $derived(err && /\(404\)/.test(err));

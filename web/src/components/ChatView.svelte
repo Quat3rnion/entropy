@@ -10,6 +10,7 @@
   import HarnessNotice from './HarnessNotice.svelte';
   import NoProject from './NoProject.svelte';
   import ChatComposer from './ChatComposer.svelte';
+  import MiniContext from './MiniContext.svelte';
   import AcpModelPicker from './AcpModelPicker.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import {blockOf} from '../lib/auth.js';
@@ -70,6 +71,11 @@
   import {messagesPath, readsById, isMessagingLine} from '../lib/messages.js';
   import {allParts, asksIn, agentCompletions} from '../lib/subagents.js';
 
+  let {mini = false, onminimize, onexpand, oncollapse} = $props();
+  let miniContext = $state();
+  // Only the request carries the page. A failed turn can be put back and
+  // retried from a different page without copying the previous context.
+  const outgoing = input => miniContext?.attach(input) ?? input;
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
   let commands = $state(null), cmdErr = $state(''), cmdLoading = $state(false), skills = $state(null), skillErr = $state(''), tools = $state(null), toolErr = $state('');
   let usage = $state(null), usageErr = $state(''), routes = $state(null), providers = $state(null), modelErr = $state(''), noRoutes = $state(false), routesErr = $state('');
@@ -220,7 +226,7 @@
   async function sendAcp(input, att, cleanup) {
     if (!att || att.ids.length || !input.trim() || blocked || acpUnavailable || starting || !mounted || chatScope(ui.auth, ui.project) !== scope) return false;
     const here = visit, session = sid, agent = acpAgent, prompt = input.trim();
-    const body = {agent, prompt};
+    const body = {agent, prompt: outgoing(prompt)};
     if (session) body.session_id = session;
     else if (draftProfile) body.profile_id = draftProfile;
     if (modelId) body.model_id = modelId;
@@ -497,7 +503,7 @@
     }
     sending = true; follow = true; const k = key, at = new Date().toISOString(), id = at + (ui.chat[k]?.length ?? 0);
     const selectedProfile = profileId || activeProfile?.id;
-    const body = {project_id: ui.project, ...(eff ? {session_id: eff} : !input.trimStart().startsWith('/') ? {record_session: true} : {}), ...(selectedProfile ? {profile_id: selectedProfile} : {}), ...(!activeProfile?.model ? chatModelFields(modelSel, modelOpts) : {}), input, ...(ids.length ? {attachment_ids: ids} : {})};
+    const body = {project_id: ui.project, ...(eff ? {session_id: eff} : !input.trimStart().startsWith('/') ? {record_session: true} : {}), ...(selectedProfile ? {profile_id: selectedProfile} : {}), ...(!activeProfile?.model ? chatModelFields(modelSel, modelOpts) : {}), input: outgoing(input), ...(ids.length ? {attachment_ids: ids} : {})};
     if (ids.length) rememberRecords(recs);
     const withAtt = turn => (ids.length ? Object.assign(turn, {attachments: recs}) : turn);
     const ctl = new AbortController();
@@ -598,7 +604,8 @@
     const id = guidanceSession;
     if (!id || stopping) return false;
     injectErr = '';
-    const ok = await submit(() => post(`/sessions/${enc(id)}/inject`, {kind, text}),
+    const message = outgoing(text);
+    const ok = await submit(() => post(`/sessions/${enc(id)}/inject`, {kind, text: message}),
       kind === 'steer' ? 'Steer requested.' : 'Message queued.', id, {concurrent: true});
     if (id === guidanceSession) { if (ok) queueRevision++; else injectErr = `${kind === 'steer' ? 'The steer message was not sent' : 'The message was not queued'}: ${String(ui.failure || 'another action is still running').replace(/\.\s*$/, '')}. Your text is still in the message box.`; }
     return ok;
@@ -878,7 +885,17 @@
       {/if}
       {#if runState || eff}<span class="badge" data-tone={runState ? runState.tone : sel && liveSession(sel) ? 'ok' : 'info'} data-context="session" data-run-state={runState?.k}><span class="shape" aria-hidden="true"></span>{runState ? runState.label : sid ? `session ${sel?.status ?? 'selected'}` : 'recorded'}</span>{/if}
       <span class="c-break" aria-hidden="true"></span>
-      <span class="c-modes"><ChatDensityToggle /><ZenToggle /></span>
+      <span class="c-modes">
+        {#if mini}
+          <button type="button" class="btn small" aria-label="Expand chat" onclick={onexpand}>Expand</button>
+          <button type="button" class="btn small" aria-label="Collapse chat" onclick={oncollapse}>Collapse</button>
+        {:else}
+          <ChatDensityToggle /><ZenToggle />
+          <button type="button" class="btn small" aria-label="Minimize chat" title="Minimize chat" onclick={onminimize}>
+            <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 12h12" stroke="currentColor" stroke-width="2" /></svg>
+          </button>
+        {/if}
+      </span>
     </header>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -1091,9 +1108,10 @@
       <button type="button" class="btn small" data-open-parent onclick={() => selectSession(parentOf)}>Open the parent chat</button></div>{/if}
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
     {#if injectErr}<p class="note bad slim" role="alert" data-inject-error>{injectErr}</p>{/if}
+    {#if mini && !reviewerSession}<MiniContext bind:this={miniContext} />{/if}
     {#if reviewerSession}<p class="note info slim" role="status">Reviewer session: read-only transcript.</p>
     {:else}<ChatComposer bind:this={composer} draft={promptDraft} bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} jump={follow ? null : jump} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
-      {acp} sendDisabled={checking || (acp && (blocked || acpUnavailable))} onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
+      {acp} {mini} sendDisabled={checking || (acp && (blocked || acpUnavailable))} onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
     {/if}
     {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>
       <p>The transcript stays. The next turn uses the selected profile’s memory, skills and secret grants.</p>
