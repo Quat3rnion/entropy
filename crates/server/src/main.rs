@@ -7,6 +7,23 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+const USAGE: &str = "\
+usage: entropy-server [COMMAND]
+
+Start the controller HTTP service. Without a command the service reads
+ENTROPY_STATE_DIR (default /var/lib/entropy), ENTROPY_LISTEN (default
+127.0.0.1:8080) and ENTROPY_CAPACITY (default 2).
+
+Commands:
+  store-configure MODE [URL NS DB SYNC]   configure the storage backend
+  surreal-credentials USER < private-file store the SurrealDB password
+  messaging-secret PLATFORM FIELD < private-file store a messaging credential
+
+Options:
+  -h, --help      print this help and exit
+  -V, --version   print the version and exit
+";
+
 fn main() {
     let state =
         std::env::var("ENTROPY_STATE_DIR").unwrap_or_else(|_| "/var/lib/entropy".to_string());
@@ -17,6 +34,18 @@ fn main() {
         .unwrap_or(2);
     let dir = PathBuf::from(&state);
     let args: Vec<_> = std::env::args().skip(1).collect();
+    // Version and help answer before any state, socket or listener is touched.
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("entropy-server {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--help" | "-h") => {
+            print!("{USAGE}");
+            return;
+        }
+        _ => {}
+    }
     if matches!(
         args.first().map(String::as_str),
         Some("store-configure" | "surreal-credentials")
@@ -69,6 +98,12 @@ fn main() {
             }
         }
         return;
+    }
+    if let Some(command) = args.first() {
+        eprintln!(
+            "entropy-server: unknown command '{command}'. Run 'entropy-server --help' for usage."
+        );
+        std::process::exit(1);
     }
     if let Err(err) = run(dir, &addr, capacity) {
         eprintln!("server error: {err}");

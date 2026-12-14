@@ -192,6 +192,11 @@ echo "RED: Copying only the main database file lost the committed WAL row."
 before="$(cat "$scratch/writes")"
 ENTROPY_STATE_DIR="$state" "$ROOT/scripts/backup.sh" "$scratch/backups" > "$scratch/backup.log"
 backup="$(cat "$scratch/backups/latest")"
+# A server that answers --version must be the version recorded in the manifest.
+if reported="$("$ENTROPY_BIN" --version 2>/dev/null)"; then
+  jq -e --arg version "$reported" \
+    '.controller_version == $version' "$backup/MANIFEST.json" >/dev/null
+fi
 jq -e --arg probe "state/$probe" '
   (.timestamp | length > 0) and (.controller_version | length > 0) and
   any(.files[]; .path == $probe and .sqlite_integrity_check == "ok" and

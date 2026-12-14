@@ -22,7 +22,7 @@ mod m100_tui;
 mod tui;
 
 #[derive(Parser)]
-#[command(name = "entropy", about = "Entropy harness operator CLI")]
+#[command(name = "entropy", version, about = "Entropy harness operator CLI")]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -980,15 +980,25 @@ fn main() {
 }
 
 fn open(dir: &PathBuf, capacity: usize) -> harness::controller::Controller {
-    harness::controller::Controller::open(dir, capacity)
-        .unwrap_or_else(|err| panic!("cannot open controller state {}: {err}", dir.display()))
+    harness::controller::Controller::open(dir, capacity).unwrap_or_else(|err| {
+        eprintln!(
+            "entropy: cannot open controller state {}: {err}",
+            dir.display()
+        );
+        std::process::exit(1)
+    })
 }
 
 /// Open for a read/list command: no restart recovery and no network pricing,
 /// so inspection never mutates live state.
 fn open_readonly(dir: &PathBuf, capacity: usize) -> harness::controller::Controller {
-    harness::controller::Controller::open_quiet(dir, capacity)
-        .unwrap_or_else(|err| panic!("cannot open controller state {}: {err}", dir.display()))
+    harness::controller::Controller::open_quiet(dir, capacity).unwrap_or_else(|err| {
+        eprintln!(
+            "entropy: cannot open controller state {}: {err}",
+            dir.display()
+        );
+        std::process::exit(1)
+    })
 }
 
 /// Open for a `bugfix` run. With `--offline` the controller must never contact
