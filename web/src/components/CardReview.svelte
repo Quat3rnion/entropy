@@ -163,11 +163,17 @@
   {/if}
   {#if review.manual_rework && card.status === 'todo'}<p class="note info">Changes requested. This card stays in Todo until an operator starts the next run.</p>{/if}
   {#if review.attempt_id}
-    <h4>Candidate diff</h4>
     <p class="hint">Candidate checks: regression {review.checks?.regression ?? 'not_run'}, base {review.checks?.base ?? 'not_run'}.</p>
     {#if phone && review.checks?.candidate_revision}<a class="btn small" href={apiUrl(`${base}/patch`)} download="entropy-card.patch">Download patch</a>{/if}
-    {#if canDecide}<p class="hint">Select a line number to add a comment.</p>{/if}
-    <GitDiff patch={review.patch ?? ''} truncated={review.truncated} reviewThread={inlineThread} onanchor={canDecide ? chooseAnchor : undefined} threadsFor={threads.at} />
+    {#key review.attempt_id}
+      <details class="disclosure">
+        <summary><h4>Candidate diff</h4></summary>
+        <div class="dbody">
+          {#if canDecide}<p class="hint">Select a line number to add a comment.</p>{/if}
+          <GitDiff patch={review.patch ?? ''} truncated={review.truncated} reviewThread={inlineThread} onanchor={canDecide ? chooseAnchor : undefined} threadsFor={threads.at} />
+        </div>
+      </details>
+    {/key}
     <h4>General comments</h4>
     {#each threads.general as comment (comment.id)}{@render commentRow(comment)}{/each}
     {#if canDecide}
