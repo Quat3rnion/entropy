@@ -127,6 +127,7 @@ fn fixture(display: Display) -> App {
         notice: String::new(),
         quit: false,
         scrollback: 0,
+        in_flight: vec![],
     }
 }
 
@@ -281,6 +282,7 @@ async fn connected_forge_token_uses_current_project_and_never_echoes_input() {
     forge_key(&mut app, KeyCode::Char('p')).await;
     forge_key(&mut app, KeyCode::Down).await;
     forge_key(&mut app, KeyCode::Enter).await;
+    wait_for_idle(&mut app).await;
     forge_key(&mut app, KeyCode::F(6)).await;
     let shown = screen(&app);
     for label in [
@@ -321,6 +323,7 @@ async fn connected_forge_token_uses_current_project_and_never_echoes_input() {
     forge_key(&mut app, KeyCode::Esc).await;
     forge_key(&mut app, KeyCode::Char('p')).await;
     forge_key(&mut app, KeyCode::Enter).await;
+    wait_for_idle(&mut app).await;
     forge_key(&mut app, KeyCode::F(6)).await;
     assert!(screen(&app).contains("Other workshop"));
     assert!(!screen(&app).contains("Token:"));
@@ -787,7 +790,9 @@ async fn spend_segment_uses_card_or_session_scope_and_hides_when_unavailable() {
         (2, None),
     ] {
         app.row = index;
-        app.open_session().await;
+        app.page = Page::Sessions;
+        app.request_open_session();
+        wait_for_idle(&mut app).await;
         for skin in SKINS {
             app.display = display(&["--skin", skin, "--glyphs", "ascii"]);
             for width in [48, 100] {
@@ -801,6 +806,17 @@ async fn spend_segment_uses_card_or_session_scope_and_hides_when_unavailable() {
         }
     }
     fixture.join().unwrap();
+}
+
+async fn wait_for_idle(app: &mut App) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !app.in_flight.is_empty() {
+            app.drain();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("controller requests did not finish"));
 }
 
 fn fixture_app_for_spend(client: Client) -> App {
@@ -929,6 +945,7 @@ async fn project_approval_only_sends_when_scope_is_advertised() {
     })
     .await;
     app.key(key).await;
+    wait_for_idle(&mut app).await;
     assert_eq!(app.asks.len(), 1);
     fixture.join().unwrap();
 }
@@ -1294,4 +1311,169 @@ async fn live_workshop_renders_an_in_flight_delta() {
     })
     .await
     .unwrap();
+}
+
+const SLOW_CARD: &str = r#"{"id":"c1","project_id":"p","title":"Slow card","body":"body","status":"ready","priority":1,"dependencies":[]}"#;
+const SECOND_CARD: &str = r#"{"id":"c2","project_id":"p","title":"Second card","body":"body","status":"ready","priority":1,"dependencies":[]}"#;
+
+fn slow_mock(
+    server: tiny_http::Server,
+    held: std::sync::mpsc::Receiver<()>,
+) -> std::thread::JoinHandle<()> {
+    use tiny_http::Response;
+    std::thread::spawn(move || loop {
+        let Some(mut request) = server.recv_timeout(Duration::from_secs(8)).unwrap() else {
+            break;
+        };
+        let url = request.url().to_string();
+        if url == "/api/cards/c1" {
+            held.recv().unwrap();
+        }
+        let body = match url.as_str() {
+            "/api/auth/state" => json!({"required":false,"principal":null}).to_string(),
+            "/api/projects" => json!([{"id":"p","name":"Work"}]).to_string(),
+            "/api/projects/p/cards" => {
+                let cards: Vec<serde_json::Value> = [SLOW_CARD, SECOND_CARD]
+                    .iter()
+                    .map(|card| serde_json::from_str(card).unwrap())
+                    .collect();
+                serde_json::to_string(&cards).unwrap()
+            }
+            "/api/cards/c1" => SLOW_CARD.to_string(),
+            "/api/cards/c2" => SECOND_CARD.to_string(),
+            "/api/checks/c1" | "/api/checks/c2" => "[]".to_string(),
+            "/api/cards/c1/spending" | "/api/cards/c2/spending" => String::new(),
+            "/api/updates" => {
+                r#"{"status":"unavailable","checked_at":null,"release":null}"#.to_string()
+            }
+            _ => panic!("unexpected request {url}"),
+        };
+        let status = if body.is_empty() { 404 } else { 200 };
+        request
+            .respond(Response::from_string(body).with_status_code(status))
+            .unwrap();
+    })
+}
+
+#[tokio::test]
+async fn slow_inspect_keeps_help_navigation_and_quit_responsive() {
+    use tiny_http::Server;
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let client = Client::new(&format!("http://{}", server.server_addr()), Auth::None).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let mock = slow_mock(server, receive);
+    let mut app = App::open(client, display(&[])).await.unwrap();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let screen = |app: &App| text(&draw(app, 80, 20));
+    // The inspect request is held by the mock; the key must still return at once.
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Enter)))
+        .await
+        .expect("Enter must not wait for the slow card read");
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Char('?'))))
+        .await
+        .expect("help must open during the slow read");
+    assert!(screen(&app).contains("Keyboard help"));
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Esc)))
+        .await
+        .expect("help must close during the slow read");
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Down)))
+        .await
+        .expect("navigation must work during the slow read");
+    assert_eq!(app.row, 1);
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Up)))
+        .await
+        .expect("navigation must work during the slow read");
+    assert_eq!(app.row, 0);
+    send.send(()).unwrap();
+    wait_for_idle(&mut app).await;
+    let shown = screen(&app);
+    assert!(shown.contains("Slow card"), "{shown}");
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Esc)))
+        .await
+        .expect("Esc must close the inspector");
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Char('q'))))
+        .await
+        .expect("quit must work after the slow read");
+    assert!(app.quit);
+    mock.join().unwrap();
+}
+
+#[tokio::test]
+async fn late_inspect_does_not_replace_a_new_selection() {
+    use tiny_http::Server;
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let client = Client::new(&format!("http://{}", server.server_addr()), Auth::None).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let mock = slow_mock(server, receive);
+    let mut app = App::open(client, display(&[])).await.unwrap();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Enter)))
+        .await
+        .expect("Enter must not wait for the slow card read");
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::Down)))
+        .await
+        .expect("navigation must work during the slow read");
+    send.send(()).unwrap();
+    wait_for_idle(&mut app).await;
+    assert!(
+        app.inspector.is_none(),
+        "late data replaced another selection"
+    );
+    mock.join().unwrap();
+}
+
+#[tokio::test]
+async fn stop_receipt_is_kept_and_never_retried() {
+    use tiny_http::{Response, Server};
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let client = Client::new(&format!("http://{}", server.server_addr()), Auth::None).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let mock = std::thread::spawn(move || {
+        let mut request = server
+            .recv_timeout(Duration::from_secs(8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.url(), "/api/sessions/s_workshop_12/stop");
+        let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
+        assert_eq!(body, json!({"project_id":"p"}));
+        receive.recv().unwrap();
+        request
+            .respond(Response::from_string(
+                json!({"session_id":"s_workshop_12","status":"stopped",
+                    "cleanup":{"state":"failed","error":"pool busy"}})
+                .to_string(),
+            ))
+            .unwrap();
+        assert!(
+            server
+                .recv_timeout(Duration::from_millis(300))
+                .unwrap()
+                .is_none(),
+            "the stop was silently retried"
+        );
+    });
+    let mut app = fixture(display(&[]));
+    app.client = client;
+    app.page = Page::Chat;
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::F(4))))
+        .await
+        .expect("confirm must not wait");
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::F(4))))
+        .await
+        .expect("stop must not wait for the slow receipt");
+    tokio::time::timeout(Duration::from_secs(2), app.key(key(KeyCode::F(4))))
+        .await
+        .expect("the repeat guard must not wait");
+    assert_eq!(app.notice, "Stop already requested.");
+    send.send(()).unwrap();
+    wait_for_idle(&mut app).await;
+    assert!(
+        app.notice
+            .contains("Stop committed; resource cleanup failed: pool busy"),
+        "{}",
+        app.notice
+    );
+    assert_eq!(app.chat.status, "Stopping");
+    mock.join().unwrap();
 }

@@ -229,9 +229,10 @@ async fn keyboard_drives_board_chat_guidance_and_asks() {
     let board = screen(&app, &mut terminal);
     assert!(board.contains("Running") && board.contains("Fix build") && board.contains("P2"));
     key(&mut app, KeyCode::Enter).await;
-    assert!(screen(&app, &mut terminal).contains("Repair the test"));
-    assert!(screen(&app, &mut terminal).contains("not_run"));
-    assert!(screen(&app, &mut terminal).contains("$0.75 (1 unpriced)"));
+    wait_for(&mut app, &mut terminal, "Repair the test").await;
+    let shown = screen(&app, &mut terminal);
+    assert!(shown.contains("not_run"), "{shown}");
+    assert!(shown.contains("$0.75 (1 unpriced)"), "{shown}");
     key(&mut app, KeyCode::Esc).await;
     key(&mut app, KeyCode::Char('?')).await;
     assert!(screen(&app, &mut terminal).contains("Keyboard help"));
@@ -252,21 +253,30 @@ async fn keyboard_drives_board_chat_guidance_and_asks() {
     assert!(chat.contains("Read") && chat.contains("42 / 100"));
     key(&mut app, KeyCode::Char('i')).await;
     key(&mut app, KeyCode::Char('a')).await;
+    app.notice.clear();
+    wait_for(&mut app, &mut terminal, "Response sent.").await;
     key(&mut app, KeyCode::Enter).await;
     text(&mut app, "local").await;
     key(&mut app, KeyCode::Enter).await;
+    app.notice.clear();
+    wait_for(&mut app, &mut terminal, "Response sent.").await;
     key(&mut app, KeyCode::Esc).await;
-    for (message, code) in [("later", KeyCode::Enter), ("instead", KeyCode::F(2))] {
+    for (message, code, receipt) in [
+        ("later", KeyCode::Enter, "Message queued."),
+        ("instead", KeyCode::F(2), "Steer requested."),
+    ] {
         key(&mut app, KeyCode::Char('e')).await;
         text(&mut app, message).await;
         key(&mut app, code).await;
+        app.notice.clear();
+        wait_for(&mut app, &mut terminal, receipt).await;
     }
     key(&mut app, KeyCode::F(4)).await;
     key(&mut app, KeyCode::F(4)).await;
     wait_for(&mut app, &mut terminal, "Stopped").await;
     wait_for(&mut app, &mut terminal, "$0.25 (0 unpriced)").await;
     key(&mut app, KeyCode::Char('s')).await;
-    assert!(screen(&app, &mut terminal).contains("Talk with Ada"));
+    wait_for(&mut app, &mut terminal, "Talk with Ada").await;
     mock.join().unwrap();
     let actual: Vec<_> = observed.try_iter().collect();
     assert_eq!(

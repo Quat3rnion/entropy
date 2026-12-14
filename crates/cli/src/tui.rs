@@ -7,7 +7,7 @@ use crossterm::{
 };
 use entropy_client::{
     Access, ApprovalScope, Card, CardStatus, Chat, ChatEvent, Client, Guidance, InteractionRequest,
-    Project, Role, Session, Spend,
+    PendingInteraction, Project, Role, Session, Spend, StopReceipt,
 };
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -142,6 +142,86 @@ struct CardInspector {
     spend: Option<Spend>,
 }
 
+/// A key-triggered controller request that must not block the key loop.
+/// `drain()` applies each result only while its scope still holds; a late
+/// result for a changed selection is dropped instead of replacing it.
+enum InFlight {
+    Cards {
+        project: String,
+        rx: oneshot::Receiver<Result<Vec<Card>, String>>,
+    },
+    Sessions {
+        rx: oneshot::Receiver<Result<Vec<Session>, String>>,
+    },
+    Asks {
+        project: Option<String>,
+        rx: oneshot::Receiver<Result<Vec<PendingInteraction>, String>>,
+    },
+    Inspect {
+        card: String,
+        rx: oneshot::Receiver<Result<CardInspector, String>>,
+    },
+    Open {
+        session: String,
+        rx: oneshot::Receiver<Result<ChatState, String>>,
+    },
+    Decide {
+        ask: String,
+        rx: oneshot::Receiver<Result<(), String>>,
+    },
+    Stop {
+        rx: oneshot::Receiver<Result<StopReceipt, String>>,
+    },
+    Inject {
+        notice: &'static str,
+        restore: String,
+        rx: oneshot::Receiver<Result<(), String>>,
+    },
+    Answer {
+        item: String,
+        restore: String,
+        rx: oneshot::Receiver<Result<(), String>>,
+    },
+}
+
+/// The selection a result is only valid for when it arrives late.
+enum Scope {
+    None,
+    Cards(Option<String>),
+    Asks(Option<String>),
+    Inspect(String),
+    Open(String),
+    Decide(String),
+    Answer(String, String),
+    Inject(&'static str, String),
+}
+
+/// The outcome of one completed controller request.
+enum Reply {
+    Cards(Result<Vec<Card>, String>),
+    Sessions(Result<Vec<Session>, String>),
+    Asks(Result<Vec<PendingInteraction>, String>),
+    Inspect(Result<CardInspector, String>),
+    Open(Result<ChatState, String>),
+    Sent(Result<(), String>),
+    Stop(Result<StopReceipt, String>),
+}
+
+/// Run one controller request in the background. The key loop stays
+/// responsive and the result arrives through the returned receiver. A
+/// request is sent exactly once; nothing is retried automatically.
+fn request<T, F>(future: F) -> oneshot::Receiver<Result<T, String>>
+where
+    F: std::future::Future<Output = Result<T, entropy_client::Error>> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let _ = tx.send(future.await.map_err(|error| error.to_string()));
+    });
+    rx
+}
+
 pub(super) struct App {
     client: Client,
     access: Access,
@@ -168,9 +248,10 @@ pub(super) struct App {
     updates: Updates,
     thinking: bool,
     confirm_stop: bool,
-    notice: String,
+    pub(super) notice: String,
     quit: bool,
     scrollback: usize,
+    in_flight: Vec<InFlight>,
 }
 
 impl App {
@@ -217,6 +298,7 @@ impl App {
             notice: String::new(),
             quit: false,
             scrollback: 0,
+            in_flight: vec![],
         };
         app.load_board().await;
         app.updates.start(&app.client, false);
@@ -259,7 +341,53 @@ impl App {
         }
     }
 
-    async fn inspect(&mut self) {
+    /// Load the board in the background for the current project. Repeated
+    /// presses while a load is pending do not send a second request.
+    fn request_board(&mut self) {
+        let Some(project) = self.project_id().map(str::to_owned) else {
+            return;
+        };
+        if self.in_flight.iter().any(|request| {
+            matches!(request, InFlight::Cards { project: known, .. } if *known == project)
+        }) {
+            return;
+        }
+        let client = self.client.clone();
+        let requested = project.clone();
+        let rx = request(async move { client.cards(&requested).await });
+        self.in_flight.push(InFlight::Cards { project, rx });
+    }
+
+    fn request_sessions(&mut self) {
+        if self
+            .in_flight
+            .iter()
+            .any(|request| matches!(request, InFlight::Sessions { .. }))
+        {
+            return;
+        }
+        let client = self.client.clone();
+        let rx = request(async move { client.sessions().await });
+        self.in_flight.push(InFlight::Sessions { rx });
+    }
+
+    fn request_asks(&mut self) {
+        if self
+            .in_flight
+            .iter()
+            .any(|request| matches!(request, InFlight::Asks { .. }))
+        {
+            return;
+        }
+        let client = self.client.clone();
+        let project = self.project_id().map(str::to_owned);
+        let rx = request(async move { client.pending_interactions().await });
+        self.in_flight.push(InFlight::Asks { project, rx });
+    }
+
+    /// Inspect the selected card in the background. The result is only shown
+    /// while that card is still the selection.
+    fn request_inspect(&mut self) {
         let Some(id) = self
             .column_cards(self.column)
             .nth(self.row)
@@ -267,35 +395,342 @@ impl App {
         else {
             return;
         };
-        match self.client.card(&id).await {
-            Ok(card) => {
-                let checks = match self.client.checks(&id).await {
-                    Ok(checks) if checks.is_empty() => "Verification: not_run".into(),
-                    Ok(checks) => format!(
-                        "Verification: {}",
-                        checks
-                            .iter()
-                            .map(|check| format!(
-                                "{}: {}",
-                                check.name,
-                                if check.passed { "passed" } else { "failed" }
-                            ))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    Err(error) => format!("Verification unavailable: {error}"),
-                };
-                self.inspector = Some(CardInspector {
-                    summary: vec![
-                        card.title,
-                        card_summary(&card.status, card.priority, card.dependencies.len()),
-                        checks,
-                        card.body,
-                    ],
-                    spend: self.client.card_spend(&id).await.ok().flatten(),
-                });
+        if self
+            .in_flight
+            .iter()
+            .any(|request| matches!(request, InFlight::Inspect { card, .. } if *card == id))
+        {
+            return;
+        }
+        let client = self.client.clone();
+        let requested = id.clone();
+        let rx = request(async move {
+            let card = client.card(&requested).await?;
+            let checks = match client.checks(&requested).await {
+                Ok(checks) if checks.is_empty() => "Verification: not_run".into(),
+                Ok(checks) => format!(
+                    "Verification: {}",
+                    checks
+                        .iter()
+                        .map(|check| format!(
+                            "{}: {}",
+                            check.name,
+                            if check.passed { "passed" } else { "failed" }
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Err(error) => format!("Verification unavailable: {error}"),
+            };
+            Ok(CardInspector {
+                summary: vec![
+                    card.title,
+                    card_summary(&card.status, card.priority, card.dependencies.len()),
+                    checks,
+                    card.body,
+                ],
+                spend: client.card_spend(&requested).await.ok().flatten(),
+            })
+        });
+        self.in_flight.push(InFlight::Inspect { card: id, rx });
+    }
+
+    /// Open the selected session in the background. The transcript replaces
+    /// the chat only while that session is still the selection.
+    fn request_open_session(&mut self) {
+        if self.chat.live {
+            self.notice = "Finish or stop the current turn before opening another session.".into();
+            return;
+        }
+        let Some(session) = self.session_options().nth(self.row) else {
+            return;
+        };
+        let id = session.id.clone();
+        if self
+            .in_flight
+            .iter()
+            .any(|request| matches!(request, InFlight::Open { session: known, .. } if *known == id))
+        {
+            return;
+        }
+        let card = session.card_id.clone();
+        let profile = session.profile_id.clone();
+        let can_continue = session.card_id.is_none()
+            && !matches!(
+                session.status,
+                entropy_client::SessionStatus::Running | entropy_client::SessionStatus::Unknown
+            );
+        let client = self.client.clone();
+        let requested = id.clone();
+        let rx = request(async move {
+            let entries = client.transcript(&requested).await?;
+            let spend = match card.as_deref() {
+                Some(card) => client.card_spend(card).await,
+                None => client.session_spend(&requested).await,
             }
-            Err(error) => self.notice = error.to_string(),
+            .ok()
+            .flatten();
+            Ok(ChatState {
+                id: Some(requested.clone()),
+                profile: Some(profile),
+                spend,
+                status: if can_continue {
+                    "Idle"
+                } else {
+                    "Read-only transcript"
+                }
+                .into(),
+                visit: entries
+                    .into_iter()
+                    .filter(|e| !e.reverted)
+                    .map(|e| match e.role.as_str() {
+                        "user" => Row::User(e.text),
+                        "assistant" => Row::Reply(e.text),
+                        "thinking" => Row::Thinking(e.text),
+                        "tool" => {
+                            let data: Value = serde_json::from_str(&e.text).unwrap_or(Value::Null);
+                            Row::Tool {
+                                id: String::new(),
+                                name: data["name"].as_str().unwrap_or("Tool").into(),
+                                detail: data
+                                    .get("arguments")
+                                    .map(Value::to_string)
+                                    .unwrap_or_default(),
+                                state: ToolState::Recorded,
+                            }
+                        }
+                        _ => Row::Text(format!("{}: {}", e.role, e.text)),
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        });
+        self.in_flight.push(InFlight::Open { session: id, rx });
+    }
+
+    fn drain_requests(&mut self) -> bool {
+        let mut changed = false;
+        let mut index = 0;
+        while index < self.in_flight.len() {
+            let reply = match &mut self.in_flight[index] {
+                InFlight::Cards { rx, .. } => rx.try_recv().map(Reply::Cards),
+                InFlight::Sessions { rx } => rx.try_recv().map(Reply::Sessions),
+                InFlight::Asks { rx, .. } => rx.try_recv().map(Reply::Asks),
+                InFlight::Inspect { rx, .. } => rx.try_recv().map(Reply::Inspect),
+                InFlight::Open { rx, .. } => rx.try_recv().map(Reply::Open),
+                InFlight::Decide { rx, .. }
+                | InFlight::Inject { rx, .. }
+                | InFlight::Answer { rx, .. } => rx.try_recv().map(Reply::Sent),
+                InFlight::Stop { rx } => rx.try_recv().map(Reply::Stop),
+            };
+            match reply {
+                Err(oneshot::error::TryRecvError::Empty) => index += 1,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.in_flight.remove(index);
+                    self.notice = "The controller did not answer the request.".into();
+                    changed = true;
+                }
+                Ok(reply) => {
+                    let scope = match &self.in_flight[index] {
+                        InFlight::Cards { project, .. } => Scope::Cards(Some(project.clone())),
+                        InFlight::Sessions { .. } | InFlight::Stop { .. } => Scope::None,
+                        InFlight::Asks { project, .. } => Scope::Asks(project.clone()),
+                        InFlight::Inspect { card, .. } => Scope::Inspect(card.clone()),
+                        InFlight::Open { session, .. } => Scope::Open(session.clone()),
+                        InFlight::Decide { ask, .. } => Scope::Decide(ask.clone()),
+                        InFlight::Inject {
+                            notice, restore, ..
+                        } => Scope::Inject(notice, restore.clone()),
+                        InFlight::Answer { item, restore, .. } => {
+                            Scope::Answer(item.clone(), restore.clone())
+                        }
+                    };
+                    self.in_flight.remove(index);
+                    changed |= self.apply_request(reply, scope);
+                }
+            }
+        }
+        changed
+    }
+
+    fn apply_request(&mut self, reply: Reply, scope: Scope) -> bool {
+        match (reply, scope) {
+            (Reply::Cards(result), Scope::Cards(project)) => match result {
+                Ok(cards) => {
+                    if self.project_id() == project.as_deref() {
+                        self.cards = cards;
+                        if self.column_cards(self.column).next().is_none() {
+                            self.column = (0..COLUMNS.len())
+                                .find(|i| self.column_cards(*i).next().is_some())
+                                .unwrap_or(0);
+                        }
+                        self.clamp_row();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(error) => {
+                    self.notice = error;
+                    true
+                }
+            },
+            (Reply::Sessions(result), Scope::None) => match result {
+                Ok(sessions) => {
+                    self.sessions = sessions.into_iter().rev().collect();
+                    self.clamp_row();
+                    true
+                }
+                Err(error) => {
+                    self.notice = error;
+                    true
+                }
+            },
+            (Reply::Asks(result), Scope::Asks(project)) => match result {
+                Ok(items) => {
+                    if project.is_some() && self.project_id() == project.as_deref() {
+                        for pending in items {
+                            if self.project_id() == Some(&pending.project_id) {
+                                self.add_interaction(pending.request);
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(error) => {
+                    self.notice = error;
+                    true
+                }
+            },
+            (Reply::Inspect(result), Scope::Inspect(card)) => match result {
+                Ok(inspector) => {
+                    let selected = matches!(self.page, Page::Board)
+                        && self
+                            .column_cards(self.column)
+                            .nth(self.row)
+                            .map(|selected| selected.id.as_str())
+                            == Some(card.as_str());
+                    if selected {
+                        self.inspector = Some(inspector);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(error) => {
+                    self.notice = error;
+                    true
+                }
+            },
+            (Reply::Open(result), Scope::Open(session)) => match result {
+                Ok(chat) => {
+                    let selected = matches!(self.page, Page::Sessions)
+                        && !self.chat.live
+                        && self
+                            .session_options()
+                            .nth(self.row)
+                            .map(|selected| selected.id.as_str())
+                            == Some(session.as_str());
+                    if selected {
+                        self.chat = chat;
+                        self.page = Page::Chat;
+                        self.scrollback = 0;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(error) => {
+                    self.notice = error;
+                    true
+                }
+            },
+            (Reply::Sent(result), Scope::Decide(id)) => match result {
+                Ok(()) => {
+                    if self.remove_ask(&id) {
+                        self.notice = "Response sent.".into();
+                    }
+                    true
+                }
+                Err(error) => {
+                    self.notice = error;
+                    true
+                }
+            },
+            (Reply::Sent(result), Scope::Inject(notice, restore)) => match result {
+                Ok(()) => {
+                    self.notice = notice.into();
+                    true
+                }
+                Err(error) => {
+                    self.notice = error;
+                    if self.draft.is_empty() {
+                        self.draft = restore;
+                        self.typing = true;
+                    }
+                    true
+                }
+            },
+            (Reply::Sent(result), Scope::Answer(id, restore)) => match result {
+                Ok(()) => {
+                    if self.remove_ask(&id) {
+                        self.notice = "Response sent.".into();
+                    }
+                    true
+                }
+                Err(error) => {
+                    self.restore_answer(&id, restore);
+                    self.notice = error;
+                    true
+                }
+            },
+            (Reply::Stop(result), Scope::None) => match result {
+                Ok(receipt) => {
+                    self.chat.status = "Stopping".into();
+                    match receipt.cleanup {
+                        Some(cleanup) if cleanup.state == "failed" => self.notice = format!(
+                            "Stop committed; resource cleanup failed: {}. Inspect Resources; cancelling a ticket needs an Admin.",
+                            cleanup.error.unwrap_or_else(|| "unknown reason".into())
+                        ),
+                        _ => self.notice = "Stop requested.".into(),
+                    }
+                    true
+                }
+                Err(error) => {
+                    self.notice = error;
+                    true
+                }
+            },
+            _ => false,
+        }
+    }
+
+    fn remove_ask(&mut self, id: &str) -> bool {
+        let Some(index) = self.asks.iter().position(|ask| match ask {
+            Ask::Approval { id: known, .. } => known == id,
+            Ask::Interaction { item, .. } => item.id == id,
+        }) else {
+            return false;
+        };
+        self.asks.remove(index);
+        self.ask = self.ask.min(self.asks.len().saturating_sub(1));
+        true
+    }
+
+    fn restore_answer(&mut self, id: &str, text: String) {
+        let mut text = text;
+        if let Some(Ask::Interaction { answers, .. }) = self
+            .asks
+            .iter_mut()
+            .find(|ask| matches!(ask, Ask::Interaction { item, .. } if item.id == id))
+        {
+            answers.push(std::mem::take(&mut text));
+        }
+        if self.draft.is_empty() {
+            self.draft = text;
+            self.typing = true;
         }
     }
 
@@ -325,80 +760,6 @@ impl App {
             _ => return,
         };
         self.row = self.row.min(count.saturating_sub(1));
-    }
-
-    async fn load_sessions(&mut self) {
-        match self.client.sessions().await {
-            Ok(sessions) => self.sessions = sessions.into_iter().rev().collect(),
-            Err(error) => self.notice = error.to_string(),
-        }
-        self.clamp_row();
-    }
-
-    async fn open_session(&mut self) {
-        if self.chat.live {
-            self.notice = "Finish or stop the current turn before opening another session.".into();
-            return;
-        }
-        let Some(session) = self.session_options().nth(self.row) else {
-            return;
-        };
-        let id = session.id.clone();
-        let card = session.card_id.clone();
-        let profile = session.profile_id.clone();
-        let can_continue = session.card_id.is_none()
-            && !matches!(
-                session.status,
-                entropy_client::SessionStatus::Running | entropy_client::SessionStatus::Unknown
-            );
-        match self.client.transcript(&id).await {
-            Ok(entries) => {
-                let spend = match card.as_deref() {
-                    Some(card) => self.client.card_spend(card).await,
-                    None => self.client.session_spend(&id).await,
-                }
-                .ok()
-                .flatten();
-                self.chat = ChatState {
-                    id: Some(id),
-                    profile: Some(profile),
-                    spend,
-                    status: if can_continue {
-                        "Idle"
-                    } else {
-                        "Read-only transcript"
-                    }
-                    .into(),
-                    visit: entries
-                        .into_iter()
-                        .filter(|e| !e.reverted)
-                        .map(|e| match e.role.as_str() {
-                            "user" => Row::User(e.text),
-                            "assistant" => Row::Reply(e.text),
-                            "thinking" => Row::Thinking(e.text),
-                            "tool" => {
-                                let data: Value =
-                                    serde_json::from_str(&e.text).unwrap_or(Value::Null);
-                                Row::Tool {
-                                    id: String::new(),
-                                    name: data["name"].as_str().unwrap_or("Tool").into(),
-                                    detail: data
-                                        .get("arguments")
-                                        .map(Value::to_string)
-                                        .unwrap_or_default(),
-                                    state: ToolState::Recorded,
-                                }
-                            }
-                            _ => Row::Text(format!("{}: {}", e.role, e.text)),
-                        })
-                        .collect(),
-                    ..Default::default()
-                };
-                self.page = Page::Chat;
-                self.scrollback = 0;
-            }
-            Err(error) => self.notice = error.to_string(),
-        }
     }
 
     fn start_chat(&mut self, text: String) {
@@ -451,6 +812,7 @@ impl App {
 
     pub(super) fn drain(&mut self) -> bool {
         let mut changed = self.updates.drain();
+        changed |= self.drain_requests();
         if let Some(refresh) = &mut self.chat.spend_refresh {
             match refresh.try_recv() {
                 Ok(spend) => {
@@ -604,7 +966,7 @@ impl App {
         }
     }
 
-    async fn submit(&mut self, steer: bool) {
+    fn submit(&mut self, steer: bool) {
         if !self.operator() {
             self.notice = "The operator role is required.".into();
             return;
@@ -623,20 +985,17 @@ impl App {
             else {
                 return;
             };
-            answers.push(text);
-            if answers.len() == questions.len() {
-                let data = json!({"answers":answers});
-                match self.client.answer_interaction(&item.id, Some(&data)).await {
-                    Ok(()) => self.resolved(),
-                    Err(error) => {
-                        answers.pop();
-                        self.notice = error.to_string();
-                        return;
-                    }
-                }
+            answers.push(text.clone());
+            let answer = (answers.len() == questions.len())
+                .then(|| (item.id.clone(), json!({"answers": answers.clone()})));
+            if let Some((id, data)) = answer {
+                self.dispatch_answer(id, data, text);
+                self.typing = false;
+                self.draft.clear();
+                return;
             }
         } else if self.chat.live {
-            let Some(id) = self.chat.id.as_deref() else {
+            let Some(id) = self.chat.id.clone() else {
                 self.notice = "Wait for the controller to start the session.".into();
                 return;
             };
@@ -645,20 +1004,19 @@ impl App {
             } else {
                 Guidance::Queue
             };
-            match self.client.guide(id, kind, &text).await {
-                Ok(()) => {
-                    self.notice = if steer {
-                        "Steer requested."
-                    } else {
-                        "Message queued."
-                    }
-                    .into()
-                }
-                Err(error) => {
-                    self.notice = error.to_string();
-                    return;
-                }
-            }
+            let notice = if steer {
+                "Steer requested."
+            } else {
+                "Message queued."
+            };
+            let client = self.client.clone();
+            let guidance = text.clone();
+            let rx = request(async move { client.guide(&id, kind, &guidance).await });
+            self.in_flight.push(InFlight::Inject {
+                notice,
+                restore: text,
+                rx,
+            });
         } else if self.chat.status == "Read-only transcript" {
             self.notice = "Press n to open a new chat.".into();
             return;
@@ -669,12 +1027,40 @@ impl App {
         self.draft.clear();
     }
 
-    async fn stop(&mut self) {
+    /// Send one answer exactly once. A duplicate while the answer is pending
+    /// is refused instead of retried.
+    fn dispatch_answer(&mut self, id: String, data: Value, restore: String) {
+        if self
+            .in_flight
+            .iter()
+            .any(|request| matches!(request, InFlight::Answer { item: known, .. } if *known == id))
+        {
+            return;
+        }
+        let client = self.client.clone();
+        let requested = id.clone();
+        let rx = request(async move { client.answer_interaction(&requested, Some(&data)).await });
+        self.in_flight.push(InFlight::Answer {
+            item: id,
+            restore,
+            rx,
+        });
+    }
+
+    fn stop(&mut self) {
         if !self.operator() || !self.chat.live {
             return;
         }
         if self.chat.id.is_none() {
             self.notice = "Wait for the controller to start the session.".into();
+            return;
+        }
+        if self
+            .in_flight
+            .iter()
+            .any(|request| matches!(request, InFlight::Stop { .. }))
+        {
+            self.notice = "Stop already requested.".into();
             return;
         }
         if !self.confirm_stop {
@@ -683,65 +1069,75 @@ impl App {
             return;
         }
         self.confirm_stop = false;
-        let (Some(session), Some(project)) = (self.chat.id.as_deref(), self.project_id()) else {
+        let (Some(session), Some(project)) =
+            (self.chat.id.clone(), self.project_id().map(str::to_owned))
+        else {
             return;
         };
-        match self.client.stop(session, project).await {
-            Ok(receipt) => {
-                self.chat.status = "Stopping".into();
-                match receipt.cleanup {
-                    Some(cleanup) if cleanup.state == "failed" => self.notice = format!(
-                        "Stop committed; resource cleanup failed: {}. Inspect Resources; cancelling a ticket needs an Admin.",
-                        cleanup.error.unwrap_or_else(|| "unknown reason".into())
-                    ),
-                    _ => self.notice = "Stop requested.".into(),
-                }
-            }
-            Err(error) => self.notice = error.to_string(),
-        }
+        let client = self.client.clone();
+        let rx = request(async move { client.stop(&session, &project).await });
+        self.in_flight.push(InFlight::Stop { rx });
     }
 
-    fn resolved(&mut self) {
-        self.asks.remove(self.ask);
-        self.ask = self.ask.min(self.asks.len().saturating_sub(1));
-        self.notice = "Response sent.".into();
-    }
-
-    async fn decide(&mut self, action: char) {
+    fn decide(&mut self, action: char) {
         if !self.operator() {
             return;
         }
-        let result = match (self.asks.get(self.ask), action) {
-            (Some(Ask::Approval { name, .. }), 'a' | 'A')
-                if harness::tool_permissions::requires_approval_preview(name) =>
-            {
-                self.notice = "Review the exact change in Control Center > Permissions.".into();
-                return;
+        let Some(ask) = self.asks.get(self.ask) else {
+            return;
+        };
+        enum Write {
+            Decide(String, bool),
+            Scope(String),
+            Decline(String),
+        }
+        let write = match ask {
+            Ask::Approval {
+                id,
+                name,
+                remember_project,
+                ..
+            } => {
+                if matches!(action, 'a' | 'A')
+                    && harness::tool_permissions::requires_approval_preview(name)
+                {
+                    self.notice = "Review the exact change in Control Center > Permissions.".into();
+                    return;
+                }
+                match action {
+                    'a' | 'd' => Write::Decide(id.clone(), action == 'a'),
+                    'A' if *remember_project => Write::Scope(id.clone()),
+                    _ => return,
+                }
             }
-            (Some(Ask::Approval { id, .. }), 'a' | 'd') => {
-                self.client.decide_approval(id, action == 'a').await
-            }
-            (
-                Some(Ask::Approval {
-                    id,
-                    remember_project: true,
-                    ..
-                }),
-                'A',
-            ) => {
-                self.client
-                    .approve_with_scope(id, Some(ApprovalScope::Project))
-                    .await
-            }
-            (Some(Ask::Interaction { item, .. }), 'd') => {
-                self.client.answer_interaction(&item.id, None).await
-            }
+            Ask::Interaction { item, .. } if action == 'd' => Write::Decline(item.id.clone()),
             _ => return,
         };
-        match result {
-            Ok(()) => self.resolved(),
-            Err(error) => self.notice = error.to_string(),
+        let id = match &write {
+            Write::Decide(id, _) | Write::Scope(id) | Write::Decline(id) => id.clone(),
+        };
+        if self.in_flight.iter().any(|request| {
+            matches!(request,
+                InFlight::Decide { ask: known, .. } | InFlight::Answer { item: known, .. }
+                    if *known == id)
+        }) {
+            return;
         }
+        let client = self.client.clone();
+        let rx = match write {
+            Write::Decide(id, approve) => {
+                request(async move { client.decide_approval(&id, approve).await })
+            }
+            Write::Scope(id) => request(async move {
+                client
+                    .approve_with_scope(&id, Some(ApprovalScope::Project))
+                    .await
+            }),
+            Write::Decline(id) => {
+                request(async move { client.answer_interaction(&id, None).await })
+            }
+        };
+        self.in_flight.push(InFlight::Decide { ask: id, rx });
     }
 
     pub(super) async fn key(&mut self, key: KeyEvent) {
@@ -786,13 +1182,10 @@ impl App {
                     self.typing = false;
                     self.draft.clear();
                 }
-                KeyCode::Enter | KeyCode::F(2) => {
-                    self.submit(
-                        key.code == KeyCode::F(2) || key.modifiers.contains(KeyModifiers::CONTROL),
-                    )
-                    .await
-                }
-                KeyCode::F(4) if matches!(self.page, Page::Chat) => self.stop().await,
+                KeyCode::Enter | KeyCode::F(2) => self.submit(
+                    key.code == KeyCode::F(2) || key.modifiers.contains(KeyModifiers::CONTROL),
+                ),
+                KeyCode::F(4) if matches!(self.page, Page::Chat) => self.stop(),
                 KeyCode::Backspace => {
                     self.draft.pop();
                 }
@@ -831,13 +1224,13 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('b') => {
                 self.change(Page::Board);
-                self.load_board().await;
+                self.request_board();
             }
             KeyCode::Char('p') => self.change(Page::Projects),
             KeyCode::F(6) if key.kind == KeyEventKind::Press => self.open_forge_credentials().await,
             KeyCode::Char('s') => {
                 self.change(Page::Sessions);
-                self.load_sessions().await;
+                self.request_sessions();
             }
             KeyCode::Char('c') => self.change(Page::Chat),
             KeyCode::Char('i') => {
@@ -845,16 +1238,7 @@ impl App {
                 self.change(Page::Inbox);
                 self.ask = 0;
                 if !self.chat.live {
-                    match self.client.pending_interactions().await {
-                        Ok(items) => {
-                            for pending in items {
-                                if self.project_id() == Some(&pending.project_id) {
-                                    self.add_interaction(pending.request);
-                                }
-                            }
-                        }
-                        Err(error) => self.notice = error.to_string(),
-                    }
+                    self.request_asks();
                 }
             }
             KeyCode::Esc if matches!(self.page, Page::Inbox) => self.change(self.previous),
@@ -905,17 +1289,17 @@ impl App {
                 self.chat = ChatState::default()
             }
             KeyCode::Char('t') if matches!(self.page, Page::Chat) => self.thinking = !self.thinking,
-            KeyCode::F(4) if matches!(self.page, Page::Chat) => self.stop().await,
+            KeyCode::F(4) if matches!(self.page, Page::Chat) => self.stop(),
             KeyCode::Char(action @ ('a' | 'A' | 'd'))
                 if matches!(self.page, Page::Inbox)
                     && key.kind == KeyEventKind::Press
                     && (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
             {
-                self.decide(action).await
+                self.decide(action)
             }
             KeyCode::Enter => match self.page {
-                Page::Board => self.inspect().await,
-                Page::Sessions => self.open_session().await,
+                Page::Board => self.request_inspect(),
+                Page::Sessions => self.request_open_session(),
                 Page::Projects => {
                     let selected = self.project_options().nth(self.row).map(|(index, _)| index);
                     if let Some(index) = selected {
@@ -930,7 +1314,7 @@ impl App {
                             self.asks.clear();
                             self.chat = ChatState::default();
                             self.change(Page::Board);
-                            self.load_board().await;
+                            self.request_board();
                         }
                     }
                 }
