@@ -21,6 +21,23 @@ To enroll an existing folder, use a supported Linux controller, including when y
 
 **Project location** lists the named remotes from the checkout's local Git configuration. If a remote uses different fetch and push addresses, the panel shows both. The list is read-only. It does not set the project's forge or publication target.
 
+### Edit files and use the host terminal
+
+Sign in as an Admin or Owner. If sign-in is off, connect directly to the
+controller on loopback. Do not use this mode on a shared host. Other local
+users can also get shell access.
+
+In **Files**, select a text file. The preview masks secrets and can show
+only part of a file. Select **Edit file** to load the original text, including
+secrets. Check the changes before you select **Save**. If the file changed
+on disk, copy your edits before you reload it. Apply them to the new text.
+
+**Terminal** starts a shell in the selected project's folder on the
+controller host. Check the working directory before you run commands. The shell runs
+as the controller account, outside the agent sandbox. It can access files
+and credentials outside the project. Check commands before you paste them.
+Changes from the editor and shell affect the checkout directly.
+
 ### Publish to a secondary upstream
 
 In **Forge > Secondary upstreams**, add a GitHub or GitLab repository and select **Publish target**. A signed-in Admin or Owner must store a token for this project and repository. The checkout must have a matching Git remote. A mirror label alone does not copy code or permit publication.

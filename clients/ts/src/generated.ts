@@ -6807,6 +6807,64 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/fs/access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST fs/access */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FsAccessRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FsAccessCheck"];
+                    };
+                };
+                /** @description The request body exceeds 4096 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/fs/browse": {
         parameters: {
             query?: never;
@@ -6846,6 +6904,76 @@ export interface paths {
         };
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fs/edit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST fs/edit
+         * @description Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FsEditRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FsEditContent"];
+                    };
+                };
+                /** @description The caller is not a signed-in admin and holds no valid loopback proof. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 4096 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
         delete?: never;
         options?: never;
         head?: never;
@@ -7028,6 +7156,85 @@ export interface paths {
         };
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fs/save": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST fs/save
+         * @description Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["FsSaveRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FsSaveVersion"];
+                    };
+                };
+                /** @description The caller is not a signed-in admin and holds no valid loopback proof. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The file changed after the read version; nothing was saved. Reload the file. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 8388608 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
         delete?: never;
         options?: never;
         head?: never;
@@ -23903,6 +24110,356 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/terminal/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST terminal/close
+         * @description Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TerminalCloseRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": unknown;
+                    };
+                };
+                /** @description The caller is not a signed-in admin and holds no valid loopback proof. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 4096 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/terminal/input": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST terminal/input
+         * @description Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TerminalInputRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": unknown;
+                    };
+                };
+                /** @description The caller is not a signed-in admin and holds no valid loopback proof. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 131072 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/terminal/open": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST terminal/open
+         * @description Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TerminalOpenRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TerminalSession"];
+                    };
+                };
+                /** @description The caller is not a signed-in admin and holds no valid loopback proof. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 4096 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/terminal/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST terminal/poll
+         * @description Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TerminalPollRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TerminalOutput"];
+                    };
+                };
+                /** @description The caller is not a signed-in admin and holds no valid loopback proof. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 4096 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/terminal/resize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST terminal/resize
+         * @description Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TerminalResizeRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": unknown;
+                    };
+                };
+                /** @description The caller is not a signed-in admin and holds no valid loopback proof. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 4096 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tick": {
         parameters: {
             query?: never;
@@ -25519,6 +26076,34 @@ export interface components {
         ForgeUpstreamPlatform: "github" | "gitlab";
         /** @enum {string} */
         ForgeUpstreamRole: "mirror" | "publish_target";
+        FsAccessCheck: {
+            edit: boolean;
+            terminal: boolean;
+        };
+        FsAccessRequest: {
+            project: string;
+        };
+        FsEditContent: {
+            /** @description Whole file content, unredacted and complete. */
+            text: string;
+            /** @description Content revision. Pass it back to save; a stale version is refused. */
+            version: string;
+        };
+        FsEditRequest: {
+            /** @description Project-relative path of an existing file. No traversal or symlink components. */
+            path: string;
+            project: string;
+        };
+        FsSaveRequest: {
+            path: string;
+            project: string;
+            text: string;
+            /** @description Version returned by the last read. A stale version is refused with 409. */
+            version: string;
+        };
+        FsSaveVersion: {
+            version: string;
+        };
         GitFileHistoryRow: {
             /** Format: date-time */
             at: string;
@@ -26246,6 +26831,40 @@ export interface components {
             session_id: string;
             /** @constant */
             status: "stopped";
+        };
+        TerminalCloseRequest: {
+            project: string;
+            session: string;
+        };
+        TerminalInputRequest: {
+            /** @description Raw bytes as standard base64. */
+            data: string;
+            project: string;
+            session: string;
+        };
+        TerminalOpenRequest: {
+            cols: number;
+            project: string;
+            rows: number;
+        };
+        TerminalOutput: {
+            exited: boolean;
+            /** @description Raw bytes since the last poll as standard base64. */
+            output: string;
+        };
+        TerminalPollRequest: {
+            project: string;
+            session: string;
+        };
+        TerminalResizeRequest: {
+            cols: number;
+            project: string;
+            rows: number;
+            session: string;
+        };
+        TerminalSession: {
+            /** @description Opaque owner-bound handle. Only the caller that opened it may drive it. */
+            session: string;
         };
         ToolCall: {
             arguments: unknown;

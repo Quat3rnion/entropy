@@ -6,6 +6,9 @@
 <script>
   import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
+  import FileEditor from './FileEditor.svelte';
+  import {editableText} from '../lib/checkout.js';
+  import {leaveDrafts} from '../lib/unsaved.js';
   // Tree browser for the open project's enrolled directory. Entries come from GET /api/fs/project, previews from GET /api/fs/read.
   // Every path is chosen from the tree; nothing is typed.
   import {tick, onDestroy, untrack} from 'svelte';
@@ -26,7 +29,8 @@
   pageSummary('files', () => ({path: selEntry?.path, kind: selEntry?.kind}));
   const q = rel => `/fs/project?project=${enc(ui.project)}&path=${encPath(rel)}`;
   const matchName = pathTypeahead();
-  let notice = $state('');
+  let notice = $state(''), editing = $state.raw(null);
+  const inEditor = $derived(editing && editing.project === ui.project && editing.directory === directory && editing.path === selected);
   function select(path) {
     rtoken++; notice = ''; selected = path; focus = path;
     if (path) lastSelection.set(project, {checkout, path}); else lastSelection.delete(project);
@@ -62,7 +66,7 @@
   $effect(() => {
     const id = ui.project, dir = directory;
     if (id !== project || dir !== checkout) {
-      project = id; checkout = dir; rtoken++;
+      project = id; checkout = dir; rtoken++; editing = null;
       dirs = {}; expanded = {}; selected = ''; focus = ''; preview = null; revealed = ''; notice = ''; nav.reset();
       const saved = lastSelection.get(id);
       if (dir && saved?.checkout === dir) { untrack(() => restore(saved.path)); return; }
@@ -84,6 +88,8 @@
   const nav = listDetail();
   let treePanel = $state(), previewPanel = $state(), revealed = $state('');
   async function choose(entry, opener = null) {
+    if (!leaveDrafts('file')) return;
+    editing = null;
     select(entry.path);
     if (entry.kind === 'directory') { preview = null; revealed = ''; nav.reset(); await toggle(entry); return; }
     const path = entry.path, loading = read(path);
@@ -94,6 +100,8 @@
   }
   function backToTree() { revealed = ''; nav.back(); }
   async function pickDir(path) {
+    if (!leaveDrafts('file')) return;
+    editing = null;
     // Breadcrumb: make sure the directory and its parents are open, then select it.
     let acc = ''; for (const c of crumbsOf(path)) { acc = c.path; if (!dirs[acc]) { const e = entryOf(acc); if (e) await toggle(e, true); } else expanded[acc] = true; }
     select(path); preview = null; await tick2();
@@ -134,7 +142,7 @@
       <div class="body">
         <p class="small muted path-text" title={directory}>Project directory <code class="mono">{directory}</code></p>
         <nav aria-label="Path" class="pk-crumbs files-crumbs"><ol class="plain cluster">
-          <li><button class="link" onclick={() => { select(''); preview = null; }}>{projectLabel(ui.project)}</button></li>
+          <li><button class="link" onclick={() => pickDir('')}>{projectLabel(ui.project)}</button></li>
           {#each crumbsOf(selected) as c (c.path)}<li class="cluster"><span class="faint" aria-hidden="true">/</span><button class="link" onclick={() => pickDir(c.path === selected && selEntry?.kind !== 'directory' ? parentPath(c.path) : c.path)} aria-current={c.path === selected ? 'location' : undefined}>{c.name}</button></li>{/each}
         </ol></nav>
         {#if dirs[''] === undefined || (dirs[''].loading && !(dirs[''].entries ?? []).length)}<p class="hint">Loading files...</p>
@@ -165,11 +173,13 @@
     </section>
 
     <section class="panel" aria-labelledby="pv-h" bind:this={previewPanel}>
-      <header class="preview-head"><h2 id="pv-h">{selEntry && selEntry.kind !== 'directory' ? 'Preview' : selEntry ? 'Directory' : 'Preview'}</h2>{#if selected}<code class="mono path-text">{selected}</code><button class="btn small" onclick={copyPath} aria-label={selEntry?.kind === 'directory' ? 'Copy directory path' : 'Copy file path'}>Copy path</button>{/if}
+      <header class="preview-head"><h2 id="pv-h">{inEditor ? 'Editor' : selEntry?.kind === 'directory' ? 'Directory' : 'Preview'}</h2>{#if selected}<code class="mono path-text">{selected}</code><button class="btn small" onclick={copyPath} aria-label={selEntry?.kind === 'directory' ? 'Copy directory path' : 'Copy file path'}>Copy path</button>{/if}
         {#if revealed && revealed === selected}<button type="button" class="btn small" data-detail-back onclick={backToTree}>Back to files</button>{/if}</header>
       <div class="body">
         <span role="status" class:sr={!notice}>{notice || (selEntry?.kind === 'directory' ? `Directory: ${selected}` : '')}</span>
         {#if !selected}<div class="empty left"><p>Choose a file in the tree to preview it, or a directory to list it. The controller returns a bounded, redacted text preview.</p></div>
+        {:else if inEditor}
+          <FileEditor project={editing.project} path={editing.path} close={() => { editing = null; read(selected); load(parentPath(selected)); }} />
         {:else if selEntry?.kind === 'directory'}
           {@const d = dirs[selected]}
           <p class="muted">{d?.loading ? 'Loading...' : d?.error ? '' : `${(d?.entries ?? []).length} ${(d?.entries ?? []).length === 1 ? 'entry' : 'entries'}`}</p>
@@ -189,7 +199,13 @@
             {#if maskedCount(text)}<span class="badge" data-tone="info"><span class="shape" aria-hidden="true"></span>{maskedCount(text)} value{maskedCount(text) === 1 ? '' : 's'} redacted</span>{/if}
             {#if looksBinary(text)}<span class="badge warn wrap" data-tone="warn"><span class="shape" aria-hidden="true"></span>Looks binary: shown as lossy text</span>{/if}
           </div>
-          <p class="hint">Secrets are redacted.<InfoNote topic="redaction in files">Secrets are redacted by the controller before it sends the text, and this page masks again. Redaction cannot be switched off here.</InfoNote></p>
+          <p class="hint">Secrets are redacted in this preview.<InfoNote topic="redaction in files">The controller masks secrets in the preview, and this page masks them again. Redaction cannot be switched off here. The editor requests the original file separately.</InfoNote></p>
+          {#if editableText(selEntry, preview.data)}
+            <div class="cluster">
+              <button class="btn small primary" aria-describedby="edit-warning" onclick={() => editing = {project: ui.project, directory, path: selected}}>Edit file</button>
+              <span class="small warn-t" id="edit-warning">The editor shows the full file, including unmasked secrets.</span>
+            </div>
+          {/if}
           {#if !text}<div class="empty left"><p>The file is empty.</p></div>
           {:else}<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <pre class="file" tabindex="0" aria-label="Contents of {preview.path}">{#each lines(text) as l, n (n)}<span class="ln">{n + 1}</span>{l}

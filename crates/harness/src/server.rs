@@ -56,6 +56,7 @@ mod sessions;
 mod settings;
 mod skills_hub;
 mod system;
+mod terminals;
 pub(crate) mod tool_catalogue;
 mod tools;
 mod trajectories;
@@ -83,6 +84,22 @@ fn chat_selection(payload: &Value) -> Result<ChatSelection<'_>, &'static str> {
 #[doc(hidden)]
 pub use openapi::{document as openapi_document, excluded_operations as openapi_exclusions};
 
+/// What the HTTP layer saw about one request's transport. The loopback
+/// proof counts only when the peer is a direct loopback address and the
+/// request carries the exact positive Host and Origin of this listener;
+/// stripped or forwarded headers disqualify it.
+#[derive(Clone, Copy)]
+pub struct Transport {
+    pub loopback: bool,
+    pub direct_authority: bool,
+}
+
+impl Transport {
+    pub(crate) fn direct_loopback(self) -> bool {
+        self.loopback && self.direct_authority
+    }
+}
+
 pub struct Api {
     pub controller: Arc<Controller>,
     push_relay: Option<push::Relay>,
@@ -90,6 +107,15 @@ pub struct Api {
     panel: Option<panel::Panel>,
     local_origin: Option<std::net::SocketAddr>,
     phone_token: Option<String>,
+    /// Launch-scoped loopback proof for interactive routes while sign-in is
+    /// off. The panel carries it in a SameSite=Strict cookie; the value is
+    /// never derivable from a request an attacker can forge.
+    interactive_token: String,
+    /// The address the controller listens on, recorded once serving starts.
+    /// Proof issuance only accepts a Host/Origin that names this exact
+    /// loopback address, port included.
+    listen_address: std::sync::OnceLock<std::net::SocketAddr>,
+    terminals: terminals::Sessions,
     editor_requests: crate::editor_chat::Requests,
     provider_sign_ins: Arc<crate::provider_oauth::Attempts>,
     #[cfg(test)]
@@ -117,6 +143,9 @@ impl Api {
             panel: None,
             local_origin: None,
             phone_token: None,
+            interactive_token: format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
+            listen_address: std::sync::OnceLock::new(),
+            terminals: Default::default(),
             editor_requests: Default::default(),
             provider_sign_ins: Default::default(),
             #[cfg(test)]
@@ -519,6 +548,31 @@ impl Api {
         body: &str,
         token: Option<&str>,
     ) -> (u16, String) {
+        self.handle_with_proof(method, path, body, token, None, None)
+    }
+
+    /// The launch-scoped loopback proof. Only the panel and local tooling
+    /// that read it from this process or its cookie can present it.
+    #[doc(hidden)]
+    pub fn interactive_proof(&self) -> &str {
+        &self.interactive_token
+    }
+
+    /// Handle a call with an optional session token and, separately, the
+    /// launch-scoped loopback proof a caller may present. Interactive routes
+    /// accept a signed-in admin or that proof while sign-in is off, and
+    /// refuse everything else. `transport` describes the HTTP layer's view
+    /// of the peer and headers; a proof only counts with a direct loopback
+    /// transport, so a cookie replayed through a stripping proxy fails.
+    pub fn handle_with_proof(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        token: Option<&str>,
+        proof: Option<&str>,
+        transport: Option<Transport>,
+    ) -> (u16, String) {
         let route = path.split('?').next().unwrap_or(path);
         let parts: Vec<_> = route.trim_matches('/').split('/').collect();
         if self.controller.on_phone() && phone_endpoint_forbidden(method, &parts) {
@@ -527,6 +581,18 @@ impl Api {
         let entry = routes::find(method, route, &parts);
         if let Err(refusal) = self.authorize_route(entry, route, token) {
             return refusal;
+        }
+        if entry.is_some_and(|entry| entry.interactive) {
+            // Fail closed: the role check above only binds while sign-in is
+            // on. Without it, only the proof stands between a forged request
+            // and a host shell, and the proof only counts over a direct
+            // loopback transport.
+            if !self.passes_interactive_guard(token, proof, transport) {
+                return (
+                    403,
+                    json!({"error":"interactive access requires a signed-in admin or the loopback proof"}).to_string(),
+                );
+            }
         }
         if entry
             .and_then(|route| route.max_body_bytes)
@@ -540,10 +606,101 @@ impl Api {
             path,
             body,
             token,
+            proof,
+            transport,
         };
         match entry {
             Some(entry) => entry.dispatch(self, &call),
             None => not_found("not found"),
+        }
+    }
+
+    /// One half of the interactive guard: a signed-in admin always passes;
+    /// the launch proof passes only while sign-in is off and the request
+    /// arrived over a direct loopback transport.
+    fn passes_interactive_guard(
+        &self,
+        token: Option<&str>,
+        proof: Option<&str>,
+        transport: Option<Transport>,
+    ) -> bool {
+        if let Some(token) = token {
+            if let Ok(Some(principal)) = self.controller.auth.session(token) {
+                if principal.role >= crate::auth::Role::Admin {
+                    return true;
+                }
+            }
+        }
+        !self.auth_required()
+            && transport.is_some_and(Transport::direct_loopback)
+            && proof.is_some_and(|proof| {
+                proof.len() == self.interactive_token.len()
+                    && proof
+                        .bytes()
+                        .zip(self.interactive_token.bytes())
+                        .fold(0, |result, (a, b)| result | (a ^ b))
+                        == 0
+            })
+    }
+
+    /// What the HTTP layer observed about one request. Proof issuance and
+    /// proof use both consume this: only a direct loopback peer that names
+    /// this listener's exact Host and Origin qualifies. A missing Origin or
+    /// Host, a forwarded header, or a wildcard bind reached from elsewhere
+    /// all disqualify the request.
+    fn request_transport(&self, request: &tiny_http::Request) -> Transport {
+        let loopback = request
+            .remote_addr()
+            .is_some_and(|peer| peer.ip().is_loopback());
+        let forwarded = [
+            "Forwarded",
+            "X-Forwarded-For",
+            "X-Forwarded-Host",
+            "X-Forwarded-Proto",
+            "X-Forwarded-Server",
+            "Via",
+        ];
+        let forwarded = request
+            .headers()
+            .iter()
+            .any(|header| forwarded.iter().any(|name| header.field.equiv(name)));
+        let direct_authority = !forwarded
+            && self.listen_address.get().is_some_and(|address| {
+                let port = address.port();
+                // The loopback spellings of this listener's port. A wildcard
+                // bind still only serves direct loopback callers.
+                let hosts: Vec<String> =
+                    if address.ip().is_loopback() || address.ip().is_unspecified() {
+                        vec![
+                            "127.0.0.1".to_string(),
+                            "localhost".to_string(),
+                            "[::1]".to_string(),
+                        ]
+                    } else {
+                        let host = match address.ip() {
+                            std::net::IpAddr::V6(ipv6) => format!("[{ipv6}]"),
+                            ipv4 => ipv4.to_string(),
+                        };
+                        vec![host, "localhost".to_string(), "[::1]".to_string()]
+                    };
+                let mut host_ok = false;
+                let mut origin_ok = false;
+                for header in request.headers() {
+                    if header.field.equiv("Host") {
+                        host_ok = hosts
+                            .iter()
+                            .any(|host| header.value.as_str() == format!("{host}:{port}"));
+                    } else if header.field.equiv("Origin") {
+                        origin_ok = hosts
+                            .iter()
+                            .any(|host| header.value.as_str() == format!("http://{host}:{port}"));
+                    }
+                }
+                host_ok && origin_ok
+            });
+        Transport {
+            loopback,
+            direct_authority,
         }
     }
 
@@ -1625,6 +1782,7 @@ impl Api {
         std::thread::spawn(move || warmup.prepare_worker_sandbox());
         if let Some(address) = server.server_addr().to_ip() {
             self.controller.browser.set_controller_address(address);
+            let _ = self.listen_address.set(address);
         }
         if !self.controller.on_phone() {
             self.controller.start_messaging();
@@ -1860,8 +2018,33 @@ impl Api {
                         .map(|token| token.trim().to_string())
                 })
             });
+        // The interactive proof travels in its own SameSite=Strict cookie, so
+        // a cross-site request never carries it and an attacker cannot read
+        // it back out of a forged response.
+        let proof = request
+            .headers()
+            .iter()
+            .find(|header| {
+                header
+                    .field
+                    .as_str()
+                    .as_str()
+                    .eq_ignore_ascii_case("cookie")
+            })
+            .and_then(|header| {
+                header.value.as_str().split(';').find_map(|part| {
+                    let (name, value) = part.trim().split_once('=')?;
+                    if name.eq_ignore_ascii_case("entropy_interactive") {
+                        Some(value.to_string())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .filter(|proof| !proof.is_empty());
         let route = path.split('?').next().unwrap_or(&path).to_string();
         let parts: Vec<_> = route.split('/').skip(1).collect();
+        let transport = self.request_transport(&request);
         let lane = routes::socket(&method, &parts);
         if let Some(Socket::PhonePatch) = lane {
             let card = parts[2];
@@ -2021,7 +2204,14 @@ impl Api {
             }
             return;
         }
-        let (status, text) = self.handle_with_auth(&method, &path, &body, token.as_deref());
+        let (status, text) = self.handle_with_proof(
+            &method,
+            &path,
+            &body,
+            token.as_deref(),
+            proof.as_deref(),
+            Some(transport),
+        );
         if route.trim_matches('/') == "api/export/trajectories" {
             let dry_run = parse_json(&body)["dry_run"] == true;
             let response = Response::from_string(text)
@@ -2102,6 +2292,31 @@ impl Api {
             if let Ok(header) = Header::from_bytes(&b"Set-Cookie"[..], cookie.as_bytes()) {
                 response = response.with_header(header);
             }
+        }
+        // While sign-in is off the access probe hands a direct loopback
+        // caller its proof, replacing any stale cookie from a previous
+        // launch. HttpOnly keeps it out of page script and
+        // SameSite=Strict keeps cross-site requests from carrying it.
+        if route.trim_matches('/') == "api/fs/access"
+            && status == 200
+            && !self.auth_required()
+            && transport.direct_loopback()
+        {
+            let cookie = format!(
+                "entropy_interactive={}; Path=/; HttpOnly; SameSite=Strict",
+                self.interactive_token
+            );
+            if let Ok(header) = Header::from_bytes(&b"Set-Cookie"[..], cookie.as_bytes()) {
+                response = response.with_header(header);
+            }
+        }
+        // Terminal polls, the probe and unredacted file text are per-call
+        // state; never cache them.
+        if route.trim_matches('/').starts_with("api/terminal/")
+            || route.trim_matches('/') == "api/fs/access"
+            || route.trim_matches('/') == "api/fs/edit"
+        {
+            response = response.with_header(http_header("Cache-Control", "no-store"));
         }
         let _ = request.respond(response);
     }

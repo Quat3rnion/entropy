@@ -1,1 +1,0 @@
-import{gc as e,mc as t,sc as n,tc as r,vc as i}from"./index-BWk3OrXo.js";var a=i(null),o=t({open:!1});function s(t,i){n(()=>{let n={view:t,read:i};return e(a,n),()=>{r(a)===n&&e(a,null)}})}function c(e){return r(a)?.view===e?r(a).read():{}}export{s as n,c as r,o as t};

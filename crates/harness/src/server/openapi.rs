@@ -62,6 +62,17 @@ pub fn document() -> Value {
             operation["responses"]["403"] =
                 error_response("The caller does not have the required role.");
         }
+        if route.interactive {
+            operation["description"] = json!("Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.");
+            operation["responses"]["403"] = error_response(
+                "The caller is not a signed-in admin and holds no valid loopback proof.",
+            );
+        }
+        if path == "/api/fs/save" {
+            operation["responses"]["409"] = error_response(
+                "The file changed after the read version; nothing was saved. Reload the file.",
+            );
+        }
         if let Some(max) = route.max_body_bytes {
             operation["responses"]["413"] =
                 error_response(&format!("The request body exceeds {max} bytes."));

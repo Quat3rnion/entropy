@@ -13,6 +13,7 @@ impl Api {
             path,
             body,
             token,
+            ..
         } = *call;
         match operation {
             PostSessionsIdUndo => {

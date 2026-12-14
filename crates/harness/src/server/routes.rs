@@ -24,6 +24,12 @@ pub(super) struct Call<'a> {
     pub path: &'a str,
     pub body: &'a str,
     pub token: Option<&'a str>,
+    /// The launch-scoped loopback proof a caller presented, when any. Only
+    /// interactive routes consult it, and only while sign-in is off.
+    pub proof: Option<&'a str>,
+    /// What the HTTP layer observed about the peer and headers. The access
+    /// probe answers truthfully only for a direct loopback transport.
+    pub transport: Option<super::Transport>,
 }
 
 pub(super) struct Route {
@@ -37,6 +43,9 @@ pub(super) struct Route {
     pub requires_sign_in: bool,
     pub max_body_bytes: Option<usize>,
     native: Option<NativeControl>,
+    /// Interactive host access (real PTY, full-text writes): a signed-in
+    /// admin, or the launch-scoped proof while sign-in is off. Fail closed.
+    pub interactive: bool,
     handler: fn(&Api, &Call<'_>) -> (u16, String),
 }
 
@@ -186,6 +195,7 @@ macro_rules! route {
             requires_sign_in: false,
             max_body_bytes: None,
             native: None,
+            interactive: false,
             handler: $handler,
         }
     };
@@ -196,6 +206,9 @@ macro_rules! metadata {
     ($route:expr) => { $route };
     ($route:expr; signed_in $($rest:tt)*) => {
         metadata!(Route { requires_sign_in: true, ..$route } $($rest)*)
+    };
+    ($route:expr; interactive $($rest:tt)*) => {
+        metadata!(Route { interactive: true, ..$route } $($rest)*)
     };
     ($route:expr; max_body_bytes [$limit:expr] $($rest:tt)*) => {
         metadata!(Route { max_body_bytes: Some($limit), ..$route } $($rest)*)
@@ -382,7 +395,7 @@ pub(super) use outer::{
     Compaction, Concurrency, Environment, EventMemory, Extensions, Forge, Fs, Git, Hosts,
     Interactions, Knowledge, Lsp, Mcp, Memory, Messages, ModelRoutes, Notifications, Permissions,
     Plans, Plugins, Pricing, Profiles, Projects, Providers, Queue, Recipes, Registry, Review, Runs,
-    Schedules, SessionNaming, Sessions, SkillsHub, System, Tools,
+    Schedules, SessionNaming, Sessions, SkillsHub, System, Terminal, Tools,
 };
 
 // The Strict-cookie auth helpers used the raw path; normal JSON routes
@@ -511,6 +524,7 @@ fn ordinary() -> impl Iterator<Item = &'static Route> {
         Registry::ROUTES,
         Permissions::ROUTES,
         Fs::ROUTES,
+        Terminal::ROUTES,
         Interactions::ROUTES,
         Messages::ROUTES,
         Checkpoints::ROUTES,

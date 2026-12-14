@@ -10,6 +10,7 @@ export const VIEW_LOADERS = {
   recipes: () => import('../components/RecipesView.svelte'),
   hosts: () => import('../components/HostsView.svelte'),
   files: () => import('../components/FilesView.svelte'),
+  terminal: () => import('../components/TerminalView.svelte'),
   git: () => import('../components/GitView.svelte'),
   gitlab: () => import('../components/ForgeView.svelte'),
   knowledge: () => import('../components/KnowledgeView.svelte'),

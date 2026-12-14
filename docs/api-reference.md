@@ -89,9 +89,22 @@ does not discard the edit. The tool reports its failure or a missing program.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/fs/roots`, `/api/fs/browse`, `/api/fs/project`, `/api/fs/read` | Browse enrolled roots. |
+| POST | `/api/fs/access` | Check editor and terminal access for `project`. |
+| POST | `/api/fs/edit` | Load the original `text` and `version` for `project` and `path`. Do not use a redacted preview as the source for a save. |
+| POST | `/api/fs/save` | Send `project`, `path`, `version` and `text`. If the version changed, reload the file and reconcile the edits. |
+| POST | `/api/terminal/open` | Start a host shell in the project directory. Send `project`, `cols` and `rows`. Keep the returned `session` private. |
+| POST | `/api/terminal/input`, `/api/terminal/poll` | Send `project` and `session`. Input takes base64 `data`. Poll returns base64 `output` and `exited`. |
+| POST | `/api/terminal/resize`, `/api/terminal/close` | Send `project` and `session`. Resize also takes `cols` and `rows`. |
 | GET | `/api/fs/enrollment?path=…` | Check a folder under an allowed browse root. Returns `kind: "checkout"` or `kind: "plain"` without writing. |
 | POST | `/api/projects/clone` | Clone a repository. |
 | POST | `/api/projects/:id/location` | Set the project directory. Send `directory`; set `initialize_git: true` only after the operator confirms Git initialization in a plain folder. |
+
+Use an Admin or Owner session for the editor and terminal. When sign-in is
+off, connect directly to the controller on loopback. Send a matching Host
+and Origin with each request and retain the cookie from `/api/fs/access`.
+Do not proxy this unauthenticated connection. The shell runs outside the
+worker sandbox as the controller account. File edits require an existing
+UTF-8 text file of at most 4 MiB. A stale version returns HTTP 409.
 
 The enrollment check and write require the Operator role when sign-in is on.
 Initialization is available on Linux. If Git initialization succeeds but

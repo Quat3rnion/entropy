@@ -987,6 +987,35 @@ group! {
     GetFsRead {
         ("GET", "/api/fs/read", Viewer),
     }
+    PostFsEdit {
+        ("POST", "/api/fs/edit", Admin, Json("FsEditRequest"), "200", "FsEditContent"; interactive; max_body_bytes [4096]),
+    }
+    PostFsSave {
+        ("POST", "/api/fs/save", Admin, Json("FsSaveRequest"), "200", "FsSaveVersion"; interactive; max_body_bytes [8_388_608]),
+    }
+    PostFsAccess {
+        ("POST", "/api/fs/access", Admin, Json("FsAccessRequest"), "200", "FsAccessCheck"; max_body_bytes [4096]),
+    }
+}
+
+group! {
+    Terminal, |api, call, op| api.handle_terminal(op, call),
+    // interactive host terminals
+    PostTerminalOpen {
+        ("POST", "/api/terminal/open", Admin, Json("TerminalOpenRequest"), "200", "TerminalSession"; interactive; max_body_bytes [4096]),
+    }
+    PostTerminalPoll {
+        ("POST", "/api/terminal/poll", Admin, Json("TerminalPollRequest"), "200", "TerminalOutput"; interactive; max_body_bytes [4096]),
+    }
+    PostTerminalInput {
+        ("POST", "/api/terminal/input", Admin, Json("TerminalInputRequest"), "200", ""; interactive; max_body_bytes [131_072]),
+    }
+    PostTerminalResize {
+        ("POST", "/api/terminal/resize", Admin, Json("TerminalResizeRequest"), "200", ""; interactive; max_body_bytes [4096]),
+    }
+    PostTerminalClose {
+        ("POST", "/api/terminal/close", Admin, Json("TerminalCloseRequest"), "200", ""; interactive; max_body_bytes [4096]),
+    }
 }
 
 group! {

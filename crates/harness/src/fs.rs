@@ -32,6 +32,9 @@ pub struct FsEntry {
 pub enum FsError {
     Escape(String),
     NotFound(String),
+    /// The file changed after the caller validated it, so the replace was
+    /// refused. Callers map this to a conflict response.
+    Conflict(String),
     Io(String),
 }
 
@@ -40,6 +43,9 @@ impl fmt::Display for FsError {
         match self {
             Self::Escape(path) => write!(f, "path escapes the allowed root: {path}"),
             Self::NotFound(path) => write!(f, "path not found: {path}"),
+            Self::Conflict(path) => {
+                write!(f, "file changed before the save could be applied: {path}")
+            }
             Self::Io(msg) => write!(f, "filesystem error: {msg}"),
         }
     }
@@ -50,6 +56,9 @@ impl std::error::Error for FsError {}
 pub struct FileExplorer {
     roots: Vec<PathBuf>,
     hidden: Option<PathBuf>,
+    /// Serializes editable saves so a version recheck and its replace cannot
+    /// interleave with another save on the same file.
+    saves: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl FileExplorer {
@@ -60,6 +69,7 @@ impl FileExplorer {
                 .filter_map(|root| fs::canonicalize(root).ok())
                 .collect(),
             hidden: None,
+            saves: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -224,4 +234,199 @@ impl FileExplorer {
         let text = String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).to_string();
         Ok((TraceStore::redact(&text), truncated))
     }
+
+    /// Resolve a project-relative path for full-text editing. Traversal,
+    /// symlink components (anywhere in the path), missing or non-regular
+    /// targets are refused; only a real file directly inside the root
+    /// remains.
+    pub(crate) fn editable_target(&self, root: &Path, rel: &str) -> Result<PathBuf, FsError> {
+        if rel.is_empty()
+            || rel.contains('\0')
+            // Platform-hostile spellings: absolute paths, Windows separators
+            // and drive/ADS colons never name a file inside the root.
+            || rel.starts_with('/')
+            || rel.contains('\\')
+            || rel.contains(':')
+            || rel
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".." || part == ".git")
+        {
+            return Err(FsError::Escape(rel.to_string()));
+        }
+        let candidate = root.join(rel);
+        let canonical_root =
+            fs::canonicalize(root).map_err(|_| FsError::NotFound(root.display().to_string()))?;
+        let target =
+            fs::canonicalize(&candidate).map_err(|_| FsError::NotFound(rel.to_string()))?;
+        // Any symlink component makes the canonical path differ from the
+        // lexical join, so this rejects symlinked parents and the target.
+        if target != canonical_root.join(rel) {
+            return Err(FsError::Escape(rel.to_string()));
+        }
+        let meta = fs::symlink_metadata(&candidate).map_err(|e| FsError::Io(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(FsError::NotFound(rel.to_string()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err(FsError::Io("hard links are not editable".into()));
+            }
+        }
+        Ok(target)
+    }
+
+    /// Whole file content for editing. No redaction and no lossy decoding;
+    /// files above the cap are refused instead of truncated. The read is
+    /// bounded by the cap and does not follow a final symlink, so a file
+    /// swapped for a link between validation and open cannot widen it.
+    pub fn read_editable(
+        &self,
+        root: &Path,
+        rel: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FsError> {
+        let target = self.editable_target(root, rel)?;
+        Self::read_bounded(Self::open_nofollow(&target)?, max_bytes)
+    }
+
+    /// Read a whole file bounded by `max_bytes`; a file one byte over the cap
+    /// is refused instead of read.
+    fn read_bounded(file: fs::File, max_bytes: usize) -> Result<Vec<u8>, FsError> {
+        use std::io::Read;
+        let mut limited = file.take(max_bytes as u64 + 1);
+        let mut bytes = Vec::new();
+        limited
+            .read_to_end(&mut bytes)
+            .map_err(|e| FsError::Io(e.to_string()))?;
+        if bytes.len() > max_bytes {
+            return Err(FsError::Io("file is too large to edit".into()));
+        }
+        Ok(bytes)
+    }
+
+    /// Open a path for reading without following a final symlink. Falls back
+    /// to a plain open where dir-relative nofollow is not available.
+    fn open_nofollow(path: &Path) -> Result<fs::File, FsError> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+            let directory = path
+                .parent()
+                .ok_or_else(|| FsError::Io("file has no parent directory".into()))?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| FsError::Io("file has no name".into()))?;
+            let directory_fd = fs::File::open(directory).map_err(|e| FsError::Io(e.to_string()))?;
+            let name = std::ffi::CString::new(name.as_encoded_bytes().to_vec())
+                .map_err(|_| FsError::Io("file name is not valid".into()))?;
+            // SAFETY: openat yields a fresh descriptor or -1.
+            let fd = unsafe {
+                libc::openat(
+                    directory_fd.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if fd < 0 {
+                return Err(FsError::Io(std::io::Error::last_os_error().to_string()));
+            }
+            // SAFETY: the descriptor is owned by the returned File.
+            Ok(unsafe { fs::File::from_raw_fd(fd) })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            fs::File::open(path).map_err(|e| FsError::Io(e.to_string()))
+        }
+    }
+
+    /// Replace a whole existing file with an atomic same-directory rename.
+    /// The bytes land in a temporary file that is synced first, so a failed
+    /// write (for example ENOSPC) leaves the original untouched. The
+    /// replacement mode is set on the temporary before any content is
+    /// written, so the temp never exposes file content under a looser mode
+    /// than the original. Saves are serialized by an internal lock; when
+    /// `expected_version` is given, the current content is rechecked against
+    /// it at replace time and a change yields `FsError::Conflict`.
+    pub fn write_editable(
+        &self,
+        root: &Path,
+        rel: &str,
+        bytes: &[u8],
+        expected_version: Option<&str>,
+    ) -> Result<(), FsError> {
+        use std::io::Write;
+        let _guard = self
+            .saves
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let target = self.editable_target(root, rel)?;
+        let meta = fs::symlink_metadata(&target).map_err(|e| FsError::Io(e.to_string()))?;
+        let directory = target
+            .parent()
+            .ok_or_else(|| FsError::Io("file has no parent directory".into()))?;
+        let temporary = directory.join(format!(".entropy-edit-{}", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::MetadataExt;
+            meta.mode()
+        };
+        let result = (|| -> Result<(), FsError> {
+            let mut file = {
+                #[cfg(unix)]
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut options = fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                options.mode(mode);
+                options
+                    .open(&temporary)
+                    .map_err(|e| FsError::Io(e.to_string()))?
+            };
+            // Set the replacement mode before any content lands; umask only
+            // narrows the create mode, so set it exactly.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&temporary, fs::Permissions::from_mode(mode))
+                    .map_err(|e| FsError::Io(e.to_string()))?;
+            }
+            file.write_all(bytes)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            file.sync_all().map_err(|e| FsError::Io(e.to_string()))?;
+            drop(file);
+            // Recheck at replace: the target must still be a regular file and
+            // its content must still match the version the caller validated.
+            if let Some(expected) = expected_version {
+                let current = match fs::symlink_metadata(&target) {
+                    Ok(meta) if meta.is_file() => {
+                        match Self::read_bounded(Self::open_nofollow(&target)?, RECHECK_CAP) {
+                            Ok(current) => current,
+                            Err(_) => return Err(FsError::Conflict(rel.to_string())),
+                        }
+                    }
+                    _ => return Err(FsError::Conflict(rel.to_string())),
+                };
+                if crate::types::revision_of(&current) != expected {
+                    return Err(FsError::Conflict(rel.to_string()));
+                }
+            }
+            fs::rename(&temporary, &target).map_err(|e| FsError::Io(e.to_string()))?;
+            // Best-effort durability of the directory entry itself.
+            if let Ok(directory) = fs::File::open(directory) {
+                let _ = directory.sync_all();
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
 }
+
+/// Cap for the replace-time content recheck. A file larger than this has
+/// changed by definition and is refused as a conflict.
+const RECHECK_CAP: usize = 16 * 1024 * 1024;

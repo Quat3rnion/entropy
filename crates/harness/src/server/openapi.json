@@ -1812,6 +1812,106 @@
         ],
         "type": "string"
       },
+      "FsAccessCheck": {
+        "additionalProperties": false,
+        "properties": {
+          "edit": {
+            "type": "boolean"
+          },
+          "terminal": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "edit",
+          "terminal"
+        ],
+        "type": "object"
+      },
+      "FsAccessRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "type": "object"
+      },
+      "FsEditContent": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "description": "Whole file content, unredacted and complete.",
+            "type": "string"
+          },
+          "version": {
+            "description": "Content revision. Pass it back to save; a stale version is refused.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "version"
+        ],
+        "type": "object"
+      },
+      "FsEditRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "Project-relative path of an existing file. No traversal or symlink components.",
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "path"
+        ],
+        "type": "object"
+      },
+      "FsSaveRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "version": {
+            "description": "Version returned by the last read. A stale version is refused with 409.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "path",
+          "version",
+          "text"
+        ],
+        "type": "object"
+      },
+      "FsSaveVersion": {
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "type": "object"
+      },
       "GitFileHistoryRow": {
         "properties": {
           "at": {
@@ -4387,6 +4487,141 @@
         "required": [
           "session_id",
           "status"
+        ],
+        "type": "object"
+      },
+      "TerminalCloseRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "session"
+        ],
+        "type": "object"
+      },
+      "TerminalInputRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "description": "Raw bytes as standard base64.",
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "session",
+          "data"
+        ],
+        "type": "object"
+      },
+      "TerminalOpenRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "cols": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "project": {
+            "type": "string"
+          },
+          "rows": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project",
+          "cols",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "TerminalOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "exited": {
+            "type": "boolean"
+          },
+          "output": {
+            "description": "Raw bytes since the last poll as standard base64.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "output",
+          "exited"
+        ],
+        "type": "object"
+      },
+      "TerminalPollRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "session"
+        ],
+        "type": "object"
+      },
+      "TerminalResizeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "cols": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "project": {
+            "type": "string"
+          },
+          "rows": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "session",
+          "cols",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "TerminalSession": {
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "description": "Opaque owner-bound handle. Only the caller that opened it may drive it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
         ],
         "type": "object"
       },
@@ -10702,6 +10937,57 @@
         ]
       }
     },
+    "/api/fs/access": {
+      "post": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FsAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FsAccessCheck"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 4096 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST fs/access",
+        "tags": [
+          "fs"
+        ]
+      }
+    },
     "/api/fs/browse": {
       "get": {
         "parameters": [],
@@ -10726,6 +11012,68 @@
           }
         },
         "summary": "GET fs/browse",
+        "tags": [
+          "fs"
+        ]
+      }
+    },
+    "/api/fs/edit": {
+      "post": {
+        "description": "Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FsEditRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FsEditContent"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller is not a signed-in admin and holds no valid loopback proof."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 4096 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST fs/edit",
         "tags": [
           "fs"
         ]
@@ -10852,6 +11200,78 @@
           }
         },
         "summary": "GET fs/roots",
+        "tags": [
+          "fs"
+        ]
+      }
+    },
+    "/api/fs/save": {
+      "post": {
+        "description": "Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FsSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FsSaveVersion"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller is not a signed-in admin and holds no valid loopback proof."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The file changed after the read version; nothing was saved. Reload the file."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 8388608 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST fs/save",
         "tags": [
           "fs"
         ]
@@ -26813,6 +27233,310 @@
         "summary": "GET stats",
         "tags": [
           "stats"
+        ]
+      }
+    },
+    "/api/terminal/close": {
+      "post": {
+        "description": "Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TerminalCloseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller is not a signed-in admin and holds no valid loopback proof."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 4096 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST terminal/close",
+        "tags": [
+          "terminal"
+        ]
+      }
+    },
+    "/api/terminal/input": {
+      "post": {
+        "description": "Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TerminalInputRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller is not a signed-in admin and holds no valid loopback proof."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 131072 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST terminal/input",
+        "tags": [
+          "terminal"
+        ]
+      }
+    },
+    "/api/terminal/open": {
+      "post": {
+        "description": "Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TerminalOpenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TerminalSession"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller is not a signed-in admin and holds no valid loopback proof."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 4096 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST terminal/open",
+        "tags": [
+          "terminal"
+        ]
+      }
+    },
+    "/api/terminal/poll": {
+      "post": {
+        "description": "Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TerminalPollRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TerminalOutput"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller is not a signed-in admin and holds no valid loopback proof."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 4096 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST terminal/poll",
+        "tags": [
+          "terminal"
+        ]
+      }
+    },
+    "/api/terminal/resize": {
+      "post": {
+        "description": "Requires a signed-in admin. When sign-in is off, the launch-scoped proof cookie issued by the access probe stands in, and only over a direct loopback request that names this listener's exact Host and Origin; a bare loopback request, a replayed cookie, or a forwarded request is refused.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TerminalResizeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller is not a signed-in admin and holds no valid loopback proof."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 4096 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST terminal/resize",
+        "tags": [
+          "terminal"
         ]
       }
     },
