@@ -44,7 +44,7 @@ module.exports = suite('evidence', [
     assert.match(await t.page.locator('.foot').innerText(), /\d+ visible errors?/); await t.shot('after-board-error.png');
   }},
   {name: 'failed runs, sessions, traces and knowledge reads show their error text (mocked 500)', needs: ['project'], allowResourceErrors: true, fn: async t => {
-    for (const p of ['runs', 'traces', 'knowledge/*']) await fake(t.page).route(['GET /api/knowledge/notes', 'GET /api/knowledge/plans', 'GET /api/knowledge/todos', 'GET /api/runs', 'GET /api/traces'], r => json(r, {error: 'store down'}, 500), {url: '**/api/' + p + '*'});
+    for (const [p, glob] of [['runs', '**/api/runs*'], ['traces', '**/api/traces**'], ['knowledge/*', '**/api/knowledge/*']]) await fake(t.page).route(['GET /api/knowledge/notes', 'GET /api/knowledge/plans', 'GET /api/knowledge/todos', 'GET /api/runs', 'GET /api/traces', 'GET /api/traces/summaries'], r => json(r, {error: 'store down'}, 500), {url: glob});
     await fake(t.page).route(['GET /api/sessions'], r => json(r, {error: 'sessions down'}, 500));
     await t.open({view: 'sessions'}); assert.match(await t.page.locator('#st-panel').innerText(), /sessions down/);
     await t.page.locator('#st-runs').click(); await t.page.locator('#st-panel .note.bad[role=alert]').first().waitFor(); assert.match(await t.page.locator('#st-panel').innerText(), /store down/);

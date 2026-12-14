@@ -182,12 +182,21 @@ module.exports = suite('markdown', [
     assert.equal(await hist.locator('figcaption').innerText(), 'sh'); assert.equal(await hist.locator('h4').count() + await hist.locator('h3').count(), 1); assert.equal(await t.page.evaluate(() => window.__pwned), undefined);
     await t.shot('md-injections.png');
   }},
-  {name: 'trace event details render Markdown in the Traces tab and the raw detail is not lost', needs: ['project'], fn: async t => {
+  {name: 'trace event details render Markdown in the Traces tab and the raw detail is not lost', needs: ['project'], allowResourceErrors: true, fn: async t => {
     const trace = {id: 'trace-md-1', session_id: 'x', agent: 'worker', goal: 'Markdown trace', status: 'Succeeded', started_at: at, finished_at: at,
       events: [{kind: 'tool_call', detail: 'Ran **`cargo test`** and got:\n\n```text\n12 passed\n```', at, session_id: 'x'}, {kind: 'note', detail: '<img src=x onerror="window.__pwned = 12"> plain', at, session_id: 'x'}]};
-    await fake(t.page).route(['GET /api/traces'], r => json(r, [trace])); await t.open({view: 'sessions'}); await t.page.locator('#st-traces').click(); await t.page.locator('details.disclosure > summary').first().click();
+    // 6.05: the list is a bounded summary page; the events load from the detail endpoint when the disclosure opens.
+    await fake(t.page).route(['GET /api/traces/summaries'], r => json(r, {sessions: [{id: 'trace-md-1', agent: 'worker', goal: 'Markdown trace', status: 'Succeeded', started_at: at, finished_at: at, event_count: 2}], total: 1, limit: 50, offset: 0}));
+    let reads = 0;
+    await fake(t.page).route(['GET /api/traces/trace-md-1'], r => ++reads === 1 ? json(r, {error: 'Trace read failed'}, 500) : json(r, trace));
+    await t.open({view: 'sessions'}); await t.page.locator('#st-traces').click();
+    const row = t.page.locator('details.disclosure').filter({hasText: 'Markdown trace'});
+    await row.waitFor(); assert.equal(reads, 0);
+    await row.locator('summary').click();
+    await row.getByRole('button', {name: 'Retry'}).click();
     const ev = t.page.getByRole('list', {name: 'Trace events'}); await ev.waitFor(); assert.equal(await ev.locator('li').nth(0).locator('strong code').innerText(), 'cargo test'); assert.equal(await ev.locator('figcaption').innerText(), 'text');
     assert.equal(await ev.locator('img').count(), 0); assert.match(await ev.locator('li').nth(1).innerText(), /<img src=x onerror="window\.__pwned = 12">/); assert.equal(await t.page.evaluate(() => window.__pwned), undefined);
+    assert.equal(reads, 2);
     await noOverflow(t); await t.shot(`md-trace-${t.vpName}.png`);
   }},
   {name: 'activity feed: an expanded event shows its detail as Markdown above the redacted raw event', needs: ['cards'], fn: async t => {

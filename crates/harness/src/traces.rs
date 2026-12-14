@@ -19,6 +19,11 @@ use adapter::SurrealStorage;
 const DETAIL_LIMIT: usize = 4096;
 const REDACTED: &str = "[redacted]";
 
+/// Default page size for the bounded summary list.
+pub const TRACE_SUMMARY_PAGE_SIZE: usize = 50;
+/// A single summary query never returns more sessions than this.
+pub const SUMMARY_LIMIT_MAX: usize = 200;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TraceOutcome {
     Completed,
@@ -53,6 +58,32 @@ pub struct TraceSession {
     pub metadata: Value,
 }
 
+/// One trace session header with its event count. A summary never carries
+/// event payloads, so listing can stay bounded while detail stays complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceSummary {
+    pub id: String,
+    pub agent: String,
+    pub goal: String,
+    pub status: TraceOutcome,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    /// Stored event payloads are never read to build a summary.
+    #[serde(default)]
+    pub event_count: usize,
+}
+
+/// One bounded page of summaries plus the total number of sessions. `limit`
+/// and `offset` echo the request after clamping, so a caller can see that a
+/// page was bounded instead of complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceSummaryPage {
+    pub sessions: Vec<TraceSummary>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+}
+
 crate::store_facade::store_facade! {
 TraceStore(TraceStorage, SqliteTraceStore) -> String;
     [in_memory open_in_memory;]
@@ -60,6 +91,13 @@ TraceStore(TraceStorage, SqliteTraceStore) -> String;
     pub(crate) fn finish_with_events(&self, session_id: &str, outcome: TraceOutcome, events: &[TraceEvent]) -> Result<(), String>;
     pub fn get(&self, session_id: &str) -> Result<Option<TraceSession>, String>;
     pub fn list(&self) -> Result<Vec<TraceSession>, String>;
+    /// Bounded, event-free page of session headers in start order. `limit` is
+    /// clamped to 1..=SUMMARY_LIMIT_MAX; an out-of-range offset is an empty
+    /// page with the full total.
+    pub fn list_summaries(&self, limit: usize, offset: usize) -> Result<TraceSummaryPage, String>;
+    /// Bounded targeted lookup for one session's summary, independent of any
+    /// global page. `None` means no trace references that session id.
+    pub fn find_summary(&self, session_id: &str) -> Result<Option<TraceSummary>, String>;
     fn write_event(&self, event: &TraceEvent, detail: &str, sensitive: bool) -> Result<(), String>;
 }
 
@@ -345,6 +383,91 @@ impl SqliteTraceStore {
         Ok(sessions)
     }
 
+    fn list_summaries(&self, limit: usize, offset: usize) -> Result<TraceSummaryPage, String> {
+        let conn = self.lock()?;
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM trace_sessions", [], |row| row.get(0))
+            .map_err(db_error)?;
+        let limit = limit.clamp(1, SUMMARY_LIMIT_MAX);
+        // Headers only: the payload column stays unread, so the page cost
+        // does not grow with stored event bodies.
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, agent, goal, status, started_at, finished_at
+                 FROM trace_sessions ORDER BY rowid LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    i64::try_from(limit).unwrap_or(0),
+                    i64::try_from(offset).unwrap_or(0)
+                ],
+                read_summary,
+            )
+            .map_err(db_error)?;
+        let mut sessions: Vec<TraceSummary> =
+            rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?;
+        if !sessions.is_empty() {
+            // One grouped count query for the whole page, never a payload read.
+            let ids: Vec<&str> = sessions.iter().map(|summary| summary.id.as_str()).collect();
+            let marks = vec!["?"; ids.len()].join(",");
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT session_id, COUNT(*) FROM trace_events
+                     WHERE session_id IN ({marks}) GROUP BY session_id"
+                ))
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(ids), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(db_error)?;
+            let counts: std::collections::HashMap<String, i64> = rows
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?
+                .into_iter()
+                .collect();
+            for summary in &mut sessions {
+                summary.event_count = counts.get(&summary.id).copied().unwrap_or(0).max(0) as usize;
+            }
+        }
+        Ok(TraceSummaryPage {
+            sessions,
+            total: total.max(0) as usize,
+            limit,
+            offset,
+        })
+    }
+
+    fn find_summary(&self, session_id: &str) -> Result<Option<TraceSummary>, String> {
+        let conn = self.lock()?;
+        // One indexed header row plus one grouped count; no payload reads.
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, agent, goal, status, started_at, finished_at
+                 FROM trace_sessions WHERE id = ?1",
+            )
+            .map_err(db_error)?;
+        let mut summary: Option<TraceSummary> = stmt
+            .query_map([session_id], read_summary)
+            .map_err(db_error)?
+            .next()
+            .transpose()
+            .map_err(db_error)?;
+        if let Some(summary) = &mut summary {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM trace_events WHERE session_id = ?1",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            summary.event_count = count.max(0) as usize;
+        }
+        Ok(summary)
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
         self.conn
             .lock()
@@ -433,6 +556,24 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<TraceSession> {
         finished_at: timestamp(row, 5)?,
         events: Vec::new(),
         metadata: Value::Null,
+    })
+}
+
+fn read_summary(row: &Row<'_>) -> rusqlite::Result<TraceSummary> {
+    let status = match row.get::<_, String>(3)?.as_str() {
+        "Completed" => TraceOutcome::Completed,
+        "Failed" => TraceOutcome::Failed,
+        "Unknown" => TraceOutcome::Unknown,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    Ok(TraceSummary {
+        id: row.get(0)?,
+        agent: row.get(1)?,
+        goal: row.get(2)?,
+        status,
+        started_at: timestamp(row, 4)?.ok_or(rusqlite::Error::InvalidQuery)?,
+        finished_at: timestamp(row, 5)?,
+        event_count: 0,
     })
 }
 

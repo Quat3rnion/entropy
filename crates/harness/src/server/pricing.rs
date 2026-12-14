@@ -101,6 +101,44 @@ impl Api {
                 Ok(traces) => ok(json!(traces)),
                 Err(err) => bad(&err),
             },
+            GetTracesSummaries => {
+                // An absent bound falls back to the default page; a present but
+                // invalid bound is rejected instead of silently reading page one.
+                // The storage layer clamps a valid limit to SUMMARY_LIMIT_MAX.
+                let limit = match query_param(path, "limit") {
+                    None => crate::traces::TRACE_SUMMARY_PAGE_SIZE,
+                    Some(value) => match value.parse() {
+                        Ok(parsed) => parsed,
+                        Err(_) => return bad("limit must be a non-negative integer"),
+                    },
+                };
+                let offset = match query_param(path, "offset") {
+                    None => 0,
+                    Some(value) => match value.parse() {
+                        Ok(parsed) => parsed,
+                        Err(_) => return bad("offset must be a non-negative integer"),
+                    },
+                };
+                if let Some(session) =
+                    query_param(path, "session").filter(|value| !value.is_empty())
+                {
+                    // Targeted lookup: one session's summary, independent of the
+                    // global page a caller may be reading.
+                    return match self.controller.traces.find_summary(&session) {
+                        Ok(found) => ok(json!(crate::traces::TraceSummaryPage {
+                            total: usize::from(found.is_some()),
+                            sessions: found.into_iter().collect(),
+                            limit,
+                            offset,
+                        })),
+                        Err(err) => bad(&err),
+                    };
+                }
+                match self.controller.traces.list_summaries(limit, offset) {
+                    Ok(page) => ok(json!(page)),
+                    Err(err) => bad(&err),
+                }
+            }
             GetTracesTraceId => {
                 let trace_id = &parts[2];
                 match self.controller.traces.get(trace_id) {

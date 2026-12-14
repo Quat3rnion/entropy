@@ -125,7 +125,8 @@ module.exports = suite('prefixed-proxy', [
     const {page} = t;
     const trace = {id: 'trc-prefix-1', status: 'completed', agent: 'worker', goal: 'Fixture trace', started_at: '2026-12-01T10:00:00Z',
       finished_at: '2026-12-01T10:05:00Z', events: [{session_id: t.data.sessions[0]?.id ?? '', kind: 'message', at: '2026-12-01T10:01:00Z'}]};
-    await page.route(u => u.pathname.endsWith('/api/traces'), route => route.fulfill({status: 200, headers: {'Content-Type': 'application/json'}, body: JSON.stringify([trace])}));
+    await page.route(u => u.pathname.endsWith('/api/traces/summaries'), route => route.fulfill({status: 200, headers: {'Content-Type': 'application/json'}, body: JSON.stringify({sessions: [{id: 'trc-prefix-1', status: 'completed', agent: 'worker', goal: 'Fixture trace', started_at: '2026-12-01T10:00:00Z', finished_at: '2026-12-01T10:05:00Z', event_count: 1}], total: 1, limit: 50, offset: 0})}));
+    await page.route(u => u.pathname.endsWith('/api/traces/trc-prefix-1'), route => route.fulfill({status: 200, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(trace)}));
     await t.open({view: 'settings'});
     await page.locator('.cc-nav').getByRole('button', {name: 'Usage', exact: true}).click();
     const usageLink = page.getByRole('link', {name: 'Open raw usage export (JSON)'});

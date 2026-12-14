@@ -84,7 +84,8 @@ module.exports = suite('state-art', [
   }},
   {name: 'sessions, search and traces', viewports: sizes, needs: ['project'], fn: async t => {
     const fake = controller(t.page, 'state-art');
-    for (const key of ['sessions', 'sessions/search', 'traces']) await fake.json(`GET /api/${key}`, []);
+    for (const key of ['sessions', 'sessions/search']) await fake.json(`GET /api/${key}`, []);
+    await fake.json('GET /api/traces/summaries', {sessions: [], total: 0, limit: 50, offset: 0});
     await open(t, {view: 'sessions'});
     await check(t, 'No sessions', 'sessions');
     await t.page.locator('#sess-q').fill('missing');

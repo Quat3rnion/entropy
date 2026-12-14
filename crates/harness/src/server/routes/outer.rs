@@ -682,6 +682,9 @@ group! {
     GetTraces {
         ("GET", "/api/traces", Viewer),
     }
+    GetTracesSummaries {
+        ("GET", "/api/traces/summaries", Viewer; query ["limit", "offset", "session"]),
+    }
     GetTracesTraceId {
         ("GET", "/api/traces/{trace_id}", Viewer),
     }

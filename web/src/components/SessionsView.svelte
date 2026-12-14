@@ -56,7 +56,10 @@
   let list = $state(null), listErr = $state('');
   let transcript = $state(null), trErr = $state(''), usage = $state(null), usageErr = $state('');
   let trSource = $state(false), sctx = $state(undefined), sctxErr = $state('');
-  let inj = $state(null), injErr = $state(''), traces = $state(null), traceErr = $state('');
+  let inj = $state(null), injErr = $state(''), traces = $state(null), traceErr = $state(''), traceOffset = 0, traceMoreBusy = $state(false);
+  // 6.05: the tab list is a bounded summary page and a trace's events load only when its disclosure opens.
+  // The session panel runs its own targeted, bounded lookup; a stale answer never lands on a new selection.
+  let traceDetail = $state({}), traceDetailErr = $state({}), myTrace = $state(undefined), myTraceErr = $state(''), traceLookupTok = 0;
   let goal = $state(''), agent = $state(''), showNew = $state(false);
   let found = $state(null), foundErr = $state(''), rcErr = $state({id: '', msg: ''});
   let runs = $state(null), runsErr = $state(''), runSel = $state(''), runScope = $state('project'), hbNote = $state('operator heartbeat'), reclaimSecs = $state(60), reclaimLimit = $state(2), reclaimed = $state(null);
@@ -106,7 +109,6 @@
   const queued = $derived(splitInjections(inj));
   const archivedCount = $derived((list ?? []).filter(s => ui.archived.includes(s.id)).length);
   const pinnedCount = $derived((list ?? []).filter(s => ui.pinned.includes(s.id) && !ui.archived.includes(s.id)).length);
-  const myTraces = $derived((traces ?? []).filter(t => sel && (t.id === sel.id || t.events.some(e => e.session_id === sel.id))));
   const stats = $derived(usageStats(usage));
   const cardIds = $derived(new Set((ui.board?.cards ?? []).map(c => c.id)));
   // The controller refuses a threshold that is not a whole number from 1 to its bound; the form says so
@@ -146,11 +148,42 @@
     if (ui.project) refreshStalled();
     try { runs = await api('/runs'); runsErr = ''; } catch (e) { runsErr = e.message; }
   }
-  async function loadTraces() { try { traces = await api('/traces'); traceErr = ''; } catch (e) { traceErr = e.message; } }
+  async function loadTraces() {
+    traceOffset = 0; traceDetail = {}; traceDetailErr = {};
+    try { traces = await api('/traces/summaries?limit=50&offset=0'); traceOffset = traces.sessions.length; traceErr = ''; }
+    catch (e) { traceErr = e.message; }
+  }
+  async function loadMoreTraces() {
+    if (!traces || traceMoreBusy) return;
+    traceMoreBusy = true;
+    try {
+      const next = await api(`/traces/summaries?limit=${traces.limit}&offset=${traceOffset}`);
+      traceOffset += next.sessions.length;
+      traces = {...traces, sessions: [...traces.sessions, ...next.sessions]};
+      traceErr = '';
+    } catch (e) { traceErr = e.message; } finally { traceMoreBusy = false; }
+  }
+  async function readTraceDetail(id) {
+    try { const t = await api(`/traces/${enc(id)}`); traceDetail = {...traceDetail, [id]: t}; }
+    catch (e) { traceDetailErr = {...traceDetailErr, [id]: e.message}; }
+  }
+  async function openTraceDetail(id) {
+    if (traceDetail[id] || traceDetailErr[id]) return;
+    await readTraceDetail(id);
+  }
+  function retryTraceDetail(id) { traceDetailErr = {...traceDetailErr, [id]: ''}; openTraceDetail(id); }
+  async function loadMyTrace(id) {
+    const tok = ++traceLookupTok; myTrace = undefined; myTraceErr = '';
+    try {
+      const r = await api(`/traces/summaries?session=${enc(id)}`);
+      if (tok === traceLookupTok) myTrace = r.sessions[0] ?? null;
+    } catch (e) { if (tok === traceLookupTok) myTraceErr = e.message; }
+  }
   $effect(() => { scope; ui.project; loadList(); });
   $effect(() => { ui.session; rcErr = {id: '', msg: ''}; transcript = null; trErr = ''; inj = null; injErr = ''; follow = true; seen = 0; loadTranscript(); loadUsage(); loadInj(); loadSessCtx(); });
   $effect(() => { if (top === 'runs') loadRuns(); });
-  $effect(() => { if (top === 'traces' || (top === 'sessions' && ui.session)) loadTraces(); });
+  $effect(() => { if (top === 'traces') loadTraces(); });
+  $effect(() => { const id = ui.session, t = top; if (t === 'sessions' && id) loadMyTrace(id); else { traceLookupTok++; myTrace = undefined; myTraceErr = ''; } });
   // 3.06: the list poll carries every session's status and updated_at. Only a live session polls the detail panels on screen; a finished
   // one is read again on Refresh, or once when its summary changes (the run ended, was resumed or reconciled, or wrote after it ended).
   onMount(() => {
@@ -542,13 +575,11 @@
                 </dl>
               {:else if !usageErr}<p class="hint">Loading usage...</p>{/if}
               <h4>Persisted trace</h4>
-              {#if traceErr}<p class="note bad" role="alert">{traceErr}</p>
-              {:else if !traces}<p class="hint">Loading traces...</p>
-              {:else if !myTraces.length}<p class="hint">No persisted trace references this session.</p>
-              {:else}{#each myTraces as t (t.id)}
-                <p class="sub"><code class="state {outcome(t)}">{outcome(t)}</code> trace <code>{shortId(t.id)}</code> | {t.events.length} events
-                  | <a href={apiUrl(`/traces/${enc(t.id)}/export/markdown`)} target="_blank" rel="noopener">Markdown</a> | <a href={apiUrl(`/traces/${enc(t.id)}/export/jsonl`)} target="_blank" rel="noopener">JSONL</a></p>
-              {/each}{/if}
+              {#if myTraceErr}<p class="note bad" role="alert">{myTraceErr} <button type="button" class="btn small" onclick={() => loadMyTrace(sel.id)}>Retry</button></p>
+              {:else if myTrace === undefined}<p class="hint">Loading traces...</p>
+              {:else if !myTrace}<p class="hint">No persisted trace references this session.</p>
+              {:else}<p class="sub"><code class="state {outcome(myTrace)}">{outcome(myTrace)}</code> trace <code>{shortId(myTrace.id)}</code> | {myTrace.event_count} events
+                | <a href={apiUrl(`/traces/${enc(myTrace.id)}/export/markdown`)} target="_blank" rel="noopener">Markdown</a> | <a href={apiUrl(`/traces/${enc(myTrace.id)}/export/jsonl`)} target="_blank" rel="noopener">JSONL</a></p>{/if}
             </div>
           </section>
         {/if}
@@ -559,20 +590,23 @@
     <p class="hint">Persisted traces. An unknown outcome is not a success.<InfoNote topic="traces">Persisted traces. An outcome of unknown means the controller could not confirm how the session ended; it is not a success.</InfoNote></p>
     {#if traceErr}<p class="note bad" role="alert">{traceErr}</p>{/if}
     <section class="panel" aria-labelledby="tc-h">
-      <header><h2 id="tc-h">Traces {#if traces}<span class="count">{traces.length}</span>{/if}</h2></header>
+      <header><h2 id="tc-h">Traces {#if traces}<span class="count">{traces.sessions.length}{traces.total > traces.sessions.length ? ` of ${traces.total}` : ''}</span>{/if}</h2></header>
       <div class="body">
         {#if !traces}<p class="hint">Loading traces...</p>
-        {:else if !traces.length}<div class="empty"><StateArt name="sessions" /><h3>No traces</h3><p>No session trace has been persisted yet.</p></div>
-        {:else}<div class="stack tight">{#each traces as t (t.id)}
-          <details class="disclosure">
-            <summary><code class="state {outcome(t)}">{outcome(t)}</code> <b>{t.goal || t.agent}</b> <span class="faint">{t.agent} | {t.events.length} events | {relTime(t.started_at, ui.now)}</span></summary>
+        {:else if !traces.sessions.length}<div class="empty"><StateArt name="sessions" /><h3>No traces</h3><p>No session trace has been persisted yet.</p></div>
+        {:else}<div class="stack tight">{#each traces.sessions as t (t.id)}
+          <details class="disclosure" ontoggle={e => { if (e.currentTarget.open) openTraceDetail(t.id); }}>
+            <summary><code class="state {outcome(t)}">{outcome(t)}</code> <b>{t.goal || t.agent}</b> <span class="faint">{t.agent} | {t.event_count} events | {relTime(t.started_at, ui.now)}</span></summary>
             <div class="dbody">
               <p class="sub">Trace <code>{t.id}</code>{t.finished_at ? `, finished ${relTime(t.finished_at, ui.now)}` : ', not finished'}
                 | <a href={apiUrl(`/traces/${enc(t.id)}/export/markdown`)} target="_blank" rel="noopener">Export Markdown</a> | <a href={apiUrl(`/traces/${enc(t.id)}/export/jsonl`)} target="_blank" rel="noopener">Export JSONL</a></p>
-              <ol class="plain trace-events" aria-label="Trace events">{#each t.events as e, i (i)}<li class="trace-ev"><div class="ev"><code>{e.kind}</code><span class="grow"></span><time class="faint xs" datetime={e.at}>{relTime(e.at, ui.now)}</time></div>{#if e.detail}<Markdown text={e.detail} label="{e.kind} detail" compact />{/if}</li>{/each}</ol>
+              {#if traceDetailErr[t.id]}<p class="note bad" role="alert">{traceDetailErr[t.id]} <button type="button" class="btn small" onclick={() => retryTraceDetail(t.id)}>Retry</button></p>
+              {:else if !traceDetail[t.id]}<p class="hint">The complete redacted events load when you open this trace.</p>
+              {:else}<ol class="plain trace-events" aria-label="Trace events">{#each traceDetail[t.id].events as e, i (i)}<li class="trace-ev"><div class="ev"><code>{e.kind}</code><span class="grow"></span><time class="faint xs" datetime={e.at}>{relTime(e.at, ui.now)}</time></div>{#if e.detail}<Markdown text={e.detail} label="{e.kind} detail" compact />{/if}</li>{/each}</ol>{/if}
             </div>
           </details>
-        {/each}</div>{/if}
+        {/each}</div>
+        {#if traces.sessions.length < traces.total}<div><button type="button" class="btn small" disabled={traceMoreBusy} onclick={loadMoreTraces} data-more-traces>{traceMoreBusy ? 'Loading...' : 'Load more'}</button></div>{/if}{/if}
       </div>
     </section>
 

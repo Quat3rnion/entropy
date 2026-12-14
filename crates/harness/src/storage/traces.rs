@@ -106,6 +106,72 @@ impl TraceStorage for SurrealStorage {
         })
     }
 
+    fn list_summaries(&self, limit: usize, offset: usize) -> Result<TraceSummaryPage, String> {
+        let limit = limit.clamp(1, SUMMARY_LIMIT_MAX);
+        self.0.transaction(|tx| {
+            let totals: Vec<i64> = tx.value(
+                "SELECT VALUE count() FROM entropy_trace GROUP ALL",
+                json!({}),
+            )?;
+            let total = totals.first().copied().unwrap_or(0).max(0) as usize;
+            // Header fields only; the event payload records stay unread.
+            let mut summaries: Vec<TraceSummary> = tx.value(
+                "SELECT VALUE {id: data.id, agent: data.agent, goal: data.goal, status: data.status, started_at: data.started_at, finished_at: data.finished_at}
+                 FROM entropy_trace ORDER BY seq LIMIT $limit START $offset",
+                json!({"limit": i64::try_from(limit).unwrap_or(0), "offset": i64::try_from(offset).unwrap_or(0)}),
+            )?;
+            if !summaries.is_empty() {
+                // Grouping stays in Rust so the count query cannot drift with
+                // GROUP BY support across server versions (same precedent as
+                // the session project activity read).
+                let ids: Vec<String> = summaries.iter().map(|summary| summary.id.clone()).collect();
+                let sids: Vec<Value> = tx.value(
+                    "SELECT VALUE data.session_id FROM entropy_trace_event WHERE data.session_id IN $ids",
+                    json!({"ids": ids}),
+                )?;
+                let mut counts: std::collections::HashMap<String, usize> = Default::default();
+                for sid in sids {
+                    if let Some(sid) = sid.as_str() {
+                        *counts.entry(sid.to_string()).or_default() += 1;
+                    }
+                }
+                for summary in &mut summaries {
+                    summary.event_count = counts.get(&summary.id).copied().unwrap_or(0);
+                }
+            }
+            Ok(TraceSummaryPage {
+                sessions: summaries,
+                total,
+                limit,
+                offset,
+            })
+        })
+    }
+
+    fn find_summary(&self, session_id: &str) -> Result<Option<TraceSummary>, String> {
+        self.0.transaction(|tx| {
+            // The record id is the primary key; the count read stays on the
+            // by_trace index and never loads event payloads.
+            let stored: Option<TraceSession> = tx.get("entropy_trace", session_id)?;
+            let Some(session) = stored else { return Ok(None) };
+            let mut summary = TraceSummary {
+                id: session.id,
+                agent: session.agent,
+                goal: session.goal,
+                status: session.status,
+                started_at: session.started_at,
+                finished_at: session.finished_at,
+                event_count: 0,
+            };
+            let totals: Vec<i64> = tx.value(
+                "SELECT VALUE count() FROM entropy_trace_event WHERE data.session_id = $id GROUP ALL",
+                json!({"id": session_id}),
+            )?;
+            summary.event_count = totals.first().copied().unwrap_or(0).max(0) as usize;
+            Ok(Some(summary))
+        })
+    }
+
     fn write_event(&self, event: &TraceEvent, detail: &str, sensitive: bool) -> Result<(), String> {
         self.0
             .transaction(|tx| Self::insert(tx, event, detail, sensitive))
