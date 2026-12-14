@@ -424,12 +424,20 @@ See `docs/schedules.md` for target and cadence shapes.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET, POST | `/api/schedules` | List or create. |
-| POST | `/api/schedules/run-due` | Execute all due schedules. |
-| POST | `/api/cards/:id/schedule` | Create a card target from a card. |
-| POST | `/api/schedules/:id/run` | Execute one schedule. |
-| POST | `/api/schedules/:id/enable` | Enable or disable. |
-| DELETE | `/api/schedules/:id` | Delete. |
+| GET, POST | `/api/schedules` | List or create. Writes need `admin`. |
+| POST | `/api/schedules/run-due` | Execute all due schedules. Needs `admin`. |
+| POST | `/api/cards/:id/schedule` | Create a card target from a card. Needs `operator`. |
+| POST | `/api/schedules/:id/run` | Execute one schedule. Needs `admin`. |
+| POST | `/api/schedules/:id/enable` | Enable or disable. Needs `admin`. |
+| DELETE | `/api/schedules/:id` | Delete. Needs `admin`. |
+| GET | `/api/projects/:project/recipes/schedules` | List recipe schedules. Needs `viewer`. |
+| POST | `/api/projects/:project/recipes/:name/schedule` | Create a recipe schedule. Needs `operator`. |
+| POST | `/api/projects/:project/recipes/schedules/:id/run` | Execute one recipe schedule. Needs `operator`. |
+| POST | `/api/projects/:project/recipes/schedules/:id/enable` | Enable or disable. Needs `operator`. |
+| DELETE | `/api/projects/:project/recipes/schedules/:id/delete` | Delete. Needs `operator`. |
+
+Recipe schedules need `operator` for writes; the general schedules above need
+`admin`. See [Roles](#roles).
 
 ## Sessions, runs and messaging
 
@@ -606,6 +614,22 @@ least role that the request needs. The roles are ordered:
 | Writes to cards, chat, runs, the queue, projects, and `/api/permissions/approvals/...` | `operator` |
 | Writes to `providers`, `permissions`, `plugins`, `mcp`, `extensions`, `registry`, `skills`, `schedules`, `model-routes`, `concurrency`, `lsp`, `agents`, `otlp`, `maintenance`, `settings`, `sections` and `pricing` | `admin` |
 | `/api/auth/password`, `/api/auth/settings` and `/api/auth/users` (all methods) | `owner` |
+
+Verified exceptions (t_f6adc678; the route catalogue is the source of truth):
+
+- Recipe schedules and card-target schedules need `operator` for writes, not
+  `admin`: `POST /api/projects/:project/recipes/:name/schedule`,
+  `POST /api/projects/:project/recipes/schedules/:id/run`,
+  `POST /api/projects/:project/recipes/schedules/:id/enable` and
+  `DELETE /api/projects/:project/recipes/schedules/:id/delete`, and
+  `POST /api/cards/:id/schedule`. Only the general `/api/schedules` writes
+  need `admin`. Their reads need `viewer`.
+- Board event memory reads need `operator`, not `viewer`:
+  `GET /api/projects/:project/event-memory/events`. Profile event-memory reads
+  (`.../profiles/:profile/event-memory...`) need `viewer`. Event-memory purges
+  (`DELETE .../event-memory/events/:seq`, both scopes) need `admin`.
+- Anonymous: with sign-in on, every route in these families returns 401
+  without a session. With sign-in off, they are open.
 
 A request without a session returns 401 `{"error": "sign in required"}`. A
 role that is too low returns 403, for example

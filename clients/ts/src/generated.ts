@@ -4310,7 +4310,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** POST cards/{card}/schedule */
+        /**
+         * POST cards/{card}/schedule
+         * @description Requires the operator role when sign-in is enabled.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -17742,7 +17745,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** GET projects/{project}/recipes/schedules */
+        /**
+         * GET projects/{project}/recipes/schedules
+         * @description Requires the viewer role when sign-in is enabled.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -17792,7 +17798,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** DELETE projects/{project}/recipes/schedules/{id}/delete */
+        /**
+         * DELETE projects/{project}/recipes/schedules/{id}/delete
+         * @description Requires the operator role when sign-in is enabled.
+         */
         delete: {
             parameters: {
                 query?: never;
@@ -17839,7 +17848,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** POST projects/{project}/recipes/schedules/{id}/enable */
+        /**
+         * POST projects/{project}/recipes/schedules/{id}/enable
+         * @description Requires the operator role when sign-in is enabled.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -17891,7 +17903,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** POST projects/{project}/recipes/schedules/{id}/run */
+        /**
+         * POST projects/{project}/recipes/schedules/{id}/run
+         * @description Requires the operator role when sign-in is enabled.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -18130,7 +18145,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** POST projects/{project}/recipes/{name}/schedule */
+        /**
+         * POST projects/{project}/recipes/{name}/schedule
+         * @description Requires the operator role when sign-in is enabled.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -22346,7 +22364,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** GET schedules */
+        /**
+         * GET schedules
+         * @description Requires the viewer role when sign-in is enabled.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -22377,7 +22398,10 @@ export interface paths {
             };
         };
         put?: never;
-        /** POST schedules */
+        /**
+         * POST schedules
+         * @description Requires the admin role when sign-in is enabled.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -22426,7 +22450,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** POST schedules/run-due */
+        /**
+         * POST schedules/run-due
+         * @description Requires the admin role when sign-in is enabled.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -22476,7 +22503,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** DELETE schedules/{id} */
+        /**
+         * DELETE schedules/{id}
+         * @description Requires the admin role when sign-in is enabled.
+         */
         delete: {
             parameters: {
                 query?: never;
@@ -22522,7 +22552,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** POST schedules/{id}/enable */
+        /**
+         * POST schedules/{id}/enable
+         * @description Requires the admin role when sign-in is enabled.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -22573,7 +22606,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** POST schedules/{id}/run */
+        /**
+         * POST schedules/{id}/run
+         * @description Requires the admin role when sign-in is enabled.
+         */
         post: {
             parameters: {
                 query?: never;

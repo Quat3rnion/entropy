@@ -63,9 +63,29 @@ execution happens on the controller's next sweep.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/schedules?project=` | List schedules. |
-| POST | `/api/schedules` | Create `{project_id,target,kind}`. |
-| POST | `/api/cards/:id/schedule` | Create a card target from a card. |
-| POST | `/api/schedules/:id/run` | Execute one schedule. |
-| POST | `/api/schedules/run-due` | Execute all due schedules. |
-| POST | `/api/schedules/:id/enable` | Set `{enabled}`. |
-| DELETE | `/api/schedules/:id` | Delete. |
+| POST | `/api/schedules` | Create `{project_id,target,kind}`. Needs `admin`. |
+| POST | `/api/cards/:id/schedule` | Create a card target from a card. Needs `operator`. |
+| POST | `/api/schedules/:id/run` | Execute one schedule. Needs `admin`. |
+| POST | `/api/schedules/run-due` | Execute all due schedules. Needs `admin`. |
+| POST | `/api/schedules/:id/enable` | Set `{enabled}`. Needs `admin`. |
+| DELETE | `/api/schedules/:id` | Delete. Needs `admin`. |
+
+## Recipe schedules
+
+A recipe schedule belongs to a project and repeats one recipe run:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/projects/:project/recipes/schedules` | List recipe schedules. |
+| POST | `/api/projects/:project/recipes/:name/schedule` | Create from a recipe and a cadence. |
+| POST | `/api/projects/:project/recipes/schedules/:id/run` | Execute one schedule. |
+| POST | `/api/projects/:project/recipes/schedules/:id/enable` | Set `{enabled}`. |
+| DELETE | `/api/projects/:project/recipes/schedules/:id/delete` | Delete. |
+
+## Roles
+
+Reads of both schedule families need the `viewer` role when sign-in is on.
+General schedule writes need `admin`. Recipe schedule writes and card-target
+schedule creation need `operator`. This is intentional, not a gap; the route
+catalogue and the OpenAPI `x-entropy-role` field are the source of truth. See
+[api-reference roles](api-reference.md#roles).

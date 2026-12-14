@@ -550,6 +550,129 @@ mod tests {
     }
 
     #[test]
+    fn schedule_and_event_memory_role_matrix_is_stable_and_documented() {
+        use serde_json::json;
+
+        // 6.18 (t_f6adc678): the audited families keep their effective matrix.
+        // General schedules: reads viewer, writes admin. Recipe and card-target
+        // schedules: reads viewer, writes operator. Profile event memory: reads
+        // viewer, writes operator, purge admin. Board event memory: reads
+        // operator, purge admin. A role change must update the docs and the
+        // OpenAPI projection in the same commit.
+        let pinned: &[(&str, &str, Role)] = &[
+            ("GET", "/api/schedules", Viewer),
+            ("POST", "/api/schedules", Admin),
+            ("POST", "/api/schedules/run-due", Admin),
+            ("POST", "/api/schedules/{id}/run", Admin),
+            ("POST", "/api/schedules/{id}/enable", Admin),
+            ("DELETE", "/api/schedules/{id}", Admin),
+            ("GET", "/api/projects/{project}/recipes/schedules", Viewer),
+            (
+                "POST",
+                "/api/projects/{project}/recipes/{name}/schedule",
+                Operator,
+            ),
+            (
+                "POST",
+                "/api/projects/{project}/recipes/schedules/{id}/run",
+                Operator,
+            ),
+            (
+                "POST",
+                "/api/projects/{project}/recipes/schedules/{id}/enable",
+                Operator,
+            ),
+            (
+                "DELETE",
+                "/api/projects/{project}/recipes/schedules/{id}/delete",
+                Operator,
+            ),
+            ("POST", "/api/cards/{card}/schedule", Operator),
+            (
+                "GET",
+                "/api/projects/{project}/profiles/{profile}/event-memory",
+                Viewer,
+            ),
+            (
+                "PUT",
+                "/api/projects/{project}/profiles/{profile}/event-memory/mode",
+                Operator,
+            ),
+            (
+                "GET",
+                "/api/projects/{project}/profiles/{profile}/event-memory/events",
+                Viewer,
+            ),
+            (
+                "GET",
+                "/api/projects/{project}/profiles/{profile}/event-memory/facts",
+                Viewer,
+            ),
+            (
+                "POST",
+                "/api/projects/{project}/profiles/{profile}/event-memory/facts",
+                Operator,
+            ),
+            (
+                "PUT",
+                "/api/projects/{project}/profiles/{profile}/event-memory/facts/{fact}",
+                Operator,
+            ),
+            (
+                "DELETE",
+                "/api/projects/{project}/profiles/{profile}/event-memory/facts/{fact}",
+                Operator,
+            ),
+            (
+                "GET",
+                "/api/projects/{project}/profiles/{profile}/event-memory/episodes",
+                Viewer,
+            ),
+            (
+                "DELETE",
+                "/api/projects/{project}/profiles/{profile}/event-memory/events/{seq}",
+                Admin,
+            ),
+            (
+                "GET",
+                "/api/projects/{project}/event-memory/events",
+                Operator,
+            ),
+            (
+                "DELETE",
+                "/api/projects/{project}/event-memory/events/{seq}",
+                Admin,
+            ),
+        ];
+        let is_family = |path: &str| {
+            path.contains("/schedules")
+                || path.ends_with("/schedule")
+                || path.contains("/event-memory")
+        };
+        let mut catalogued: Vec<(&str, &str, Role)> = operations()
+            .filter(|route| is_family(route.path))
+            .map(|route| (route.method, route.path, route.required_role().unwrap()))
+            .collect();
+        let mut expected: Vec<(&str, &str, Role)> = pinned.to_vec();
+        catalogued.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            catalogued, expected,
+            "role matrix drift in the audited schedule and event-memory families"
+        );
+        // The panel projection documents the same role for every family route.
+        // The document keys operations by lower-case verb.
+        let document = crate::server::openapi_document();
+        for (method, path, role) in pinned {
+            assert_eq!(
+                document["paths"][path][method.to_ascii_lowercase()]["x-entropy-role"],
+                json!(role.key()),
+                "OpenAPI does not document the effective role for {method} {path}"
+            );
+        }
+    }
+
+    #[test]
     fn catalogue_entries_have_unique_methods_and_paths_and_declare_shapes() {
         let mut seen = HashSet::new();
         let mut prior: Vec<&Route> = Vec::new();

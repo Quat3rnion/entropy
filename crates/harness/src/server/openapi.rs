@@ -118,7 +118,14 @@ pub fn document() -> Value {
         if path.contains("/user-model") || path.contains("/skills-hub") {
             operation["description"] = json!("Requires the operator role when sign-in is enabled.");
         }
-        if path.contains("/event-memory") {
+        if path.contains("/event-memory")
+            || path.contains("/schedules")
+            || path.ends_with("/schedule")
+        {
+            // The schedule and event-memory families document their effective
+            // role per operation (6.18, t_f6adc678): recipe and card-target
+            // schedule writes are operator, general schedule writes admin,
+            // board event-memory reads operator, and every purge admin.
             let role = route.required_role().unwrap().key();
             operation["x-entropy-role"] = json!(role);
             operation["description"] =

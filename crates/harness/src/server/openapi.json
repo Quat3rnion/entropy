@@ -8513,6 +8513,7 @@
     },
     "/api/cards/{card}/schedule": {
       "post": {
+        "description": "Requires the operator role when sign-in is enabled.",
         "parameters": [
           {
             "in": "path",
@@ -8554,7 +8555,8 @@
         "summary": "POST cards/{card}/schedule",
         "tags": [
           "cards"
-        ]
+        ],
+        "x-entropy-role": "operator"
       }
     },
     "/api/cards/{card}/specify": {
@@ -20961,6 +20963,7 @@
     },
     "/api/projects/{project}/recipes/schedules": {
       "get": {
+        "description": "Requires the viewer role when sign-in is enabled.",
         "parameters": [
           {
             "in": "path",
@@ -20994,11 +20997,13 @@
         "summary": "GET projects/{project}/recipes/schedules",
         "tags": [
           "projects"
-        ]
+        ],
+        "x-entropy-role": "viewer"
       }
     },
     "/api/projects/{project}/recipes/schedules/{id}/delete": {
       "delete": {
+        "description": "Requires the operator role when sign-in is enabled.",
         "parameters": [
           {
             "in": "path",
@@ -21040,11 +21045,13 @@
         "summary": "DELETE projects/{project}/recipes/schedules/{id}/delete",
         "tags": [
           "projects"
-        ]
+        ],
+        "x-entropy-role": "operator"
       }
     },
     "/api/projects/{project}/recipes/schedules/{id}/enable": {
       "post": {
+        "description": "Requires the operator role when sign-in is enabled.",
         "parameters": [
           {
             "in": "path",
@@ -21094,11 +21101,13 @@
         "summary": "POST projects/{project}/recipes/schedules/{id}/enable",
         "tags": [
           "projects"
-        ]
+        ],
+        "x-entropy-role": "operator"
       }
     },
     "/api/projects/{project}/recipes/schedules/{id}/run": {
       "post": {
+        "description": "Requires the operator role when sign-in is enabled.",
         "parameters": [
           {
             "in": "path",
@@ -21148,7 +21157,8 @@
         "summary": "POST projects/{project}/recipes/schedules/{id}/run",
         "tags": [
           "projects"
-        ]
+        ],
+        "x-entropy-role": "operator"
       }
     },
     "/api/projects/{project}/recipes/validate": {
@@ -21351,6 +21361,7 @@
     },
     "/api/projects/{project}/recipes/{name}/schedule": {
       "post": {
+        "description": "Requires the operator role when sign-in is enabled.",
         "parameters": [
           {
             "in": "path",
@@ -21400,7 +21411,8 @@
         "summary": "POST projects/{project}/recipes/{name}/schedule",
         "tags": [
           "projects"
-        ]
+        ],
+        "x-entropy-role": "operator"
       }
     },
     "/api/projects/{project}/repo-map": {
@@ -25205,6 +25217,7 @@
     },
     "/api/schedules": {
       "get": {
+        "description": "Requires the viewer role when sign-in is enabled.",
         "parameters": [],
         "responses": {
           "2XX": {
@@ -25229,9 +25242,11 @@
         "summary": "GET schedules",
         "tags": [
           "schedules"
-        ]
+        ],
+        "x-entropy-role": "viewer"
       },
       "post": {
+        "description": "Requires the admin role when sign-in is enabled.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -25264,11 +25279,13 @@
         "summary": "POST schedules",
         "tags": [
           "schedules"
-        ]
+        ],
+        "x-entropy-role": "admin"
       }
     },
     "/api/schedules/run-due": {
       "post": {
+        "description": "Requires the admin role when sign-in is enabled.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -25301,11 +25318,13 @@
         "summary": "POST schedules/run-due",
         "tags": [
           "schedules"
-        ]
+        ],
+        "x-entropy-role": "admin"
       }
     },
     "/api/schedules/{id}": {
       "delete": {
+        "description": "Requires the admin role when sign-in is enabled.",
         "parameters": [
           {
             "in": "path",
@@ -25339,11 +25358,13 @@
         "summary": "DELETE schedules/{id}",
         "tags": [
           "schedules"
-        ]
+        ],
+        "x-entropy-role": "admin"
       }
     },
     "/api/schedules/{id}/enable": {
       "post": {
+        "description": "Requires the admin role when sign-in is enabled.",
         "parameters": [
           {
             "in": "path",
@@ -25385,11 +25406,13 @@
         "summary": "POST schedules/{id}/enable",
         "tags": [
           "schedules"
-        ]
+        ],
+        "x-entropy-role": "admin"
       }
     },
     "/api/schedules/{id}/run": {
       "post": {
+        "description": "Requires the admin role when sign-in is enabled.",
         "parameters": [
           {
             "in": "path",
@@ -25431,7 +25454,8 @@
         "summary": "POST schedules/{id}/run",
         "tags": [
           "schedules"
-        ]
+        ],
+        "x-entropy-role": "admin"
       }
     },
     "/api/screenshots/{id}": {
