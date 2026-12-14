@@ -11,6 +11,8 @@ Use one card for one unit of work. Write a goal and checks that the operator can
 
 Creating or viewing a card does not start it. The controller runs dispatched work with the card owner's configured agent. A Ready card can still wait for capacity, dependencies, provider availability, or a worker sandbox. A healthy controller listener does not prove that worker isolation is ready.
 
+In **Execution**, the live run, thinking blocks, and transcript scroll to the latest output. Scroll up in a section to read earlier text. Scroll back to the bottom to follow new output again.
+
 Do not treat a missing check as success. Inspect the transcript and patch, then use [Review and Publish](Review-and-Publish) if the attempt is ready for review.
 
 ## Turn auto-dispatch off

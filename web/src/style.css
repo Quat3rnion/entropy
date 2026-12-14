@@ -1306,6 +1306,8 @@ code.tc-t { white-space: normal; }
 .tc-raw { display: grid; gap: var(--s-1); min-width: 0; }
 .tc-raw[hidden] { display: none; }
 .ctr { display: grid; gap: var(--gap-in); min-width: 0; }
+[data-card-live-parts], .ctr-list { max-height: 52vh; overflow: auto; }
+[data-card-live-parts] > * { flex-shrink: 0; }
 .ctr-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-in); margin: 0; padding: 0; list-style: none; }
 .ctr-msg { min-width: 0; padding: var(--s-2) var(--pad-card); border: 1px solid var(--line-soft); border-radius: var(--r-tile); }
 .ctr-msg[data-role='user'] { background: var(--surface-2); }

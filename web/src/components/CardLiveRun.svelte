@@ -1,5 +1,6 @@
 <script>
   import {onMount} from 'svelte';
+  import {followOutput} from '../lib/followOutput.js';
   import {enc, noteStatus, apiUrl} from '../lib/api.js';
   import {applyEvent, splitTurn, sseParser, streamTurn, thinkLabel} from '../lib/chatstream.js';
   import {zenParts} from '../lib/zen.js';
@@ -98,7 +99,11 @@
   {#if p.kind === 'run_model'}
     <span class="badge plain wrap" data-run-model={p.phase}>{redactText(phaseLabel(p.phase, p.model))}</span>
   {:else if p.kind === 'thinking'}
-    <details class="think" data-thinking open={p.endedAt === null}><summary class="think-t">{thinkLabel(p)}</summary><p class="think-b pre-wrap wrap-any">{redactText(p.text)}</p></details>
+    <details class="think" data-thinking open={p.endedAt === null}>
+      <summary class="think-t">{thinkLabel(p)}</summary>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard scrolling) -->
+      <p class="think-b pre-wrap wrap-any" tabindex="0" use:followOutput={[p.startedAt, p.text]}>{redactText(p.text)}</p>
+    </details>
   {:else if p.kind === 'text'}
     <AnswerText text={p.text} label="Assistant message" compact copy />
   {:else if p.kind === 'guidance'}
@@ -131,7 +136,8 @@
   {#if error}<div class="note bad slim" role="alert">{error} {#if status === 'failed'}<button type="button" class="btn small" onclick={connect}>Retry</button>{/if}</div>{/if}
   {#if status === 'live' && !live?.parts.length}<p class="hint" role="status">Waiting for the agent...</p>{/if}
   {#if live}
-    <div class="stack tight" data-card-live-parts>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard scrolling) -->
+    <div class="stack tight" data-card-live-parts role="region" aria-label="Live run output" tabindex="0" use:followOutput={[card.id, live]}>
       {#if ui.zen}
         {#each zenParts(live.parts, live.streaming) as group (group.key)}
           {#if group.work}

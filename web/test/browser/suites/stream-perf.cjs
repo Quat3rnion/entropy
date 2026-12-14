@@ -96,6 +96,51 @@ const settle = (t, sel) => t.page.evaluate(s => { for (const e of document.query
 const play = (t, events) => t.page.evaluate(([e, g]) => window.__sse.play(e, g), [events, GAP]);
 
 module.exports = suite('stream-perf', [
+  {name: 'Card output follows thinking, live answers and saved transcripts without interrupting scrollback', viewports: ['desktop', 'mobile'], needs: ['cards'], noWaitRows: true, fn: async t => {
+    const card = {...t.data.cards[0], title: 'Review the test results', status: 'running', plan: undefined};
+    const path = `/api/cards/${card.id}`;
+    await t.page.addInitScript(INIT);
+    await fake(t.page).route(['GET /api/board'], r => json(r, {cards: [card], decisions: []}), {url: '**/api/board?*'});
+    await fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [card]), {url: `**/api/projects/${card.project_id}/cards`});
+    await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**${path}`});
+    const entries = Array.from({length: 35}, (_, i) => ({at: '2026-12-02T12:00:00Z', role: 'assistant', text: `Checked test group ${i + 1}.`}));
+    await fake(t.page).route(['GET /api/cards/{card}/transcript'], r => json(r, {
+      session: {id: SID, status: 'running'}, runs: [SID], entries,
+    }), {url: `**${path}/transcript`});
+    await t.open(); await t.openDrawer(card.title); await t.inspect('Execution');
+    await t.page.waitForFunction(() => window.__sse.ctl);
+    const send = (name, data) => t.page.evaluate(([n, d]) => window.__sse.send(n, d), [name, data]);
+    const settleScroll = el => el.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))));
+    async function atEnd(el) {
+      await settleScroll(el);
+      const [top, max] = await el.evaluate(n => [n.scrollTop, n.scrollHeight - n.clientHeight]);
+      assert.ok(max > 50 && max - top <= 2, `${el} should follow output: ${top} of ${max}`);
+    }
+    await send('session_started', {session_id: SID});
+    for (const [event, selector] of [['thinking', '[data-card-live] .think-b'], ['delta', '[data-card-live-parts]']]) {
+      const el = t.page.locator(selector);
+      const append = async start => {
+        const text = Array.from({length: 50}, (_, i) => `Checking test group ${start + i}.\n\n`).join('');
+        await send(event, text);
+        await t.page.waitForFunction(([sel, last]) => document.querySelector(sel)?.textContent.includes(last), [selector, `group ${start + 49}.`]);
+      };
+      await append(1); await atEnd(el);
+      await el.evaluate(n => n.scrollTop = 32); await settleScroll(el);
+      await append(51); await settleScroll(el);
+      assert.ok(Math.abs(await el.evaluate(n => n.scrollTop) - 32) <= 2, 'reading position changed');
+      await el.evaluate(n => n.scrollTop = n.scrollHeight); await settleScroll(el);
+      await append(101); await atEnd(el);
+      await el.evaluate(n => n.scrollIntoView({block: 'center', behavior: 'instant'}));
+      await t.shot(`card-follow-${event}-${t.vpName}.png`);
+    }
+    const transcript = t.page.locator('[data-card-transcript]');
+    await transcript.locator('summary').first().click();
+    const list = transcript.getByRole('list', {name: 'Run transcript'});
+    await list.waitFor(); await atEnd(list);
+    await list.evaluate(n => n.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await t.shot(`card-follow-transcript-${t.vpName}.png`);
+    await noOverflow(t);
+  }},
   {name: 'stream-perf chat: a long tool-heavy turn keeps every row, the final text and one approval; the image mounts once and spend reads are coalesced', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = {spend: [], content: 0, record: 0, approve: []};
     await t.page.addInitScript(INIT);

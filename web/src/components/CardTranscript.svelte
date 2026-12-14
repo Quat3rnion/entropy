@@ -2,6 +2,7 @@
   // Card run transcript (M7.28): GET /api/cards/:id/transcript -> {session, entries, runs} or null when the card never ran with a recorded session.
   // ?session=ID picks an older run; runs come newest first. Model turns are Markdown, tool calls are ToolCallRows with raw data behind Raw.
   import Combo from './Combo.svelte';
+  import {followOutput} from '../lib/followOutput.js';
   import AnswerText from './AnswerText.svelte';
   import HarnessNotice from './HarnessNotice.svelte';
   import InteractionCard from './InteractionCard.svelte';
@@ -62,8 +63,8 @@
     try {
       const r = await api(`/cards/${enc(id)}/transcript${q}`);
       if (my !== token) return;
+      if (!session && (!data || run !== r?.session?.id)) open = !!r && transcriptItems(r.entries).length <= LONG;
       data = r; run = r?.session?.id ?? '';
-      if (!session) open = !!r && transcriptItems(r.entries).length <= LONG;
       if (r && Array.isArray(r.runs) && r.runs.length > 1 && sessions === null && ui.project) loadSessions();
     } catch (e) {
       if (my !== token) return;
@@ -139,7 +140,8 @@
         <span class="cluster"><ChatDensityToggle /><ZenToggle note={false} /></span></div>
       {#if !items.length}<p class="hint">This run recorded no entries.</p>
       {:else}
-        <ol class="ctr-list" aria-label="Run transcript" data-chat-density={dense ? 'compact' : undefined}>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard scrolling) -->
+        <ol class="ctr-list" aria-label="Run transcript" tabindex="0" use:followOutput={[run, items]} data-chat-density={dense ? 'compact' : undefined}>
           {#if ui.zen}
             {#each zenItems as g (g.key)}
               {#if g.work}<li data-role="tool" data-zen-group><ZenWork stats={callStats(g.items.map(x => x.item.call ?? x.item.sub ?? x.item.msg))} images={callImages(g.items.map(x => x.item.call).filter(Boolean))}>{#each g.items as x (x.item.i)}{@render tool(x.item)}{/each}</ZenWork></li>
