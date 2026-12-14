@@ -212,35 +212,32 @@ pub(crate) fn search_hybrid(
             let query_vector = vectors.pop();
             let query_vector = query_vector.unwrap_or_default();
             let candidates = store.vectors_for_model(&settings.model_label(), library, version)?;
-            let mut scored: Vec<(f64, i64)> = candidates
-                .iter()
-                .map(|(chunk_id, vector)| (cosine_similarity(&query_vector, vector), *chunk_id))
-                .collect();
-            scored.sort_by(|left, right| {
-                right
-                    .0
-                    .partial_cmp(&left.0)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| left.1.cmp(&right.1))
-            });
-            scored.truncate(VECTOR_FETCH_LIMIT);
+            let ranked = rank_vector_candidates(&query_vector, &candidates, VECTOR_FETCH_LIMIT);
             let fused = fuse_ranks(
                 full_text.iter().map(|hit| hit.chunk_id),
-                scored.iter().map(|(_, chunk_id)| *chunk_id),
+                ranked.iter().copied(),
             );
             let by_chunk: HashMap<i64, RawHit> = full_text
                 .into_iter()
                 .map(|hit| (hit.chunk_id, hit))
                 .collect();
-            let mut hits = Vec::with_capacity(fused.len().min(limit));
-            for chunk_id in fused.into_iter().take(limit) {
+            // A vector hit full text missed: show it with its own chunk
+            // data, never a fabricated excerpt. One batched read covers all
+            // of them instead of one query per hit.
+            let selected: Vec<i64> = fused.iter().copied().take(limit).collect();
+            let missing: Vec<i64> = selected
+                .iter()
+                .copied()
+                .filter(|chunk_id| !by_chunk.contains_key(chunk_id))
+                .collect();
+            let chunk_hits = store.hits_for_chunks(&missing)?;
+            let mut hits = Vec::with_capacity(selected.len());
+            for chunk_id in selected {
                 match by_chunk.get(&chunk_id) {
                     Some(hit) => hits.push(hit.clone()),
                     None => {
-                        // A vector hit full text missed: show it with its own
-                        // chunk data, never a fabricated excerpt.
-                        if let Some(hit) = store.hit_for_chunk(chunk_id)? {
-                            hits.push(hit);
+                        if let Some(hit) = chunk_hits.get(&chunk_id) {
+                            hits.push(hit.clone());
                         }
                     }
                 }
@@ -350,7 +347,58 @@ pub(crate) fn fuse_ranks(
     fused.into_iter().map(|(chunk_id, _)| chunk_id).collect()
 }
 
+/// Rank vector candidates by cosine similarity to one query vector, best
+/// first, at most `limit`. The result is identical to scoring every
+/// candidate with `cosine_similarity` and sorting: a length mismatch never
+/// matches and a zero-length side scores 0.0. The query norm is computed
+/// once instead of once per candidate.
+pub(crate) fn rank_vector_candidates(
+    query: &[f32],
+    candidates: &[(i64, Vec<f32>)],
+    limit: usize,
+) -> Vec<i64> {
+    let mut left_norm = 0f64;
+    for a in query {
+        let a = *a as f64;
+        left_norm += a * a;
+    }
+    let zero_query = left_norm <= 0.0;
+    let left_norm = left_norm.sqrt();
+    let mut scored: Vec<(f64, i64)> = candidates
+        .iter()
+        .map(|(chunk_id, vector)| {
+            if vector.len() != query.len() {
+                return (f64::NEG_INFINITY, *chunk_id);
+            }
+            if zero_query {
+                return (0.0, *chunk_id);
+            }
+            let mut dot = 0f64;
+            let mut right_norm = 0f64;
+            for (a, b) in query.iter().zip(vector.iter()) {
+                let (a, b) = (*a as f64, *b as f64);
+                dot += a * b;
+                right_norm += b * b;
+            }
+            if right_norm <= 0.0 {
+                return (0.0, *chunk_id);
+            }
+            (dot / (left_norm * right_norm.sqrt()), *chunk_id)
+        })
+        .collect();
+    scored.sort_by(|left, right| {
+        right
+            .0
+            .partial_cmp(&left.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, chunk_id)| chunk_id).collect()
+}
+
 /// Cosine similarity of two vectors. A length mismatch never matches.
+#[cfg(test)]
 pub(crate) fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
     if left.len() != right.len() {
         return f64::NEG_INFINITY;

@@ -6,6 +6,7 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -1297,6 +1298,48 @@ impl DocsStore {
             .optional()
             .map_err(error)?;
         Ok(hit)
+    }
+
+    /// Display data for many chunks in one query, keyed by chunk id. Chunks
+    /// that do not exist are simply absent from the map.
+    pub fn hits_for_chunks(&self, chunk_ids: &[i64]) -> Result<HashMap<i64, RawHit>, String> {
+        let mut out = HashMap::new();
+        if chunk_ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = vec!["?"; chunk_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT c.id, l.name, ver.version, p.uri, c.heading_path,
+                    c.text, c.byte_start, c.byte_end
+             FROM chunks c
+             JOIN pages p ON p.id = c.page_id
+             JOIN versions ver ON ver.id = p.version_id
+             JOIN libraries l ON l.id = ver.library_id
+             WHERE c.id IN ({placeholders})"
+        );
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&sql).map_err(error)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk_ids.iter()), |row| {
+                let heading: String = row.get(4)?;
+                Ok(RawHit {
+                    chunk_id: row.get(0)?,
+                    library: row.get(1)?,
+                    version: row.get(2)?,
+                    page_uri: row.get(3)?,
+                    heading_path: serde_json::from_str(&heading).unwrap_or_default(),
+                    excerpt: row.get(5)?,
+                    score: 0.0,
+                    byte_start: row.get::<_, i64>(6)?.max(0) as u64,
+                    byte_end: row.get::<_, i64>(7)?.max(0) as u64,
+                })
+            })
+            .map_err(error)?;
+        for hit in rows {
+            let hit = hit.map_err(error)?;
+            out.insert(hit.chunk_id, hit);
+        }
+        Ok(out)
     }
 
     // ---------- settings and misc ----------

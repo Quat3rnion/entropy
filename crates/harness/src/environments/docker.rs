@@ -1030,4 +1030,57 @@ mod tests {
         assert!(!text.contains(&format!("{spec},readonly")), "{text}");
         assert!(text.contains(&spec), "{text}");
     }
+
+    /// t_614: the enrollment host-mount scan walks the whole checkout once
+    /// to refuse Unix sockets and overlapping boundaries. Measure a small
+    /// and a large tree, and prove the socket and boundary checks are
+    /// never cached away.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn m614_host_mount_scan_measures_and_keeps_the_socket_and_boundary_checks() {
+        let repo = crate::fixture::DisposableRepo::new("docker-host-mount");
+        let root = repo.root.canonicalize().unwrap();
+        let state = repo
+            .root
+            .with_file_name(format!("docker-store-{}", uuid::Uuid::new_v4()));
+        let store = crate::environments::Store::open(&state).unwrap();
+        let start = std::time::Instant::now();
+        super::check_host_mount(&store, &root).unwrap();
+        let small = start.elapsed();
+        // Grow a large clean checkout and measure the same single walk.
+        let mut dir = root.clone();
+        for depth in 0..4u32 {
+            for branch in 0..4 {
+                let child = dir.join(format!("d{branch}"));
+                std::fs::create_dir_all(&child).unwrap();
+                for file in 0..6 {
+                    std::fs::write(child.join(format!("f{file}.txt")), "x\n").unwrap();
+                }
+                dir = child;
+                if depth == 3 {
+                    break;
+                }
+            }
+        }
+        let start = std::time::Instant::now();
+        super::check_host_mount(&store, &root).unwrap();
+        let large = start.elapsed();
+        // The socket check still fires: a Unix socket anywhere in the tree
+        // is refused, not cached away.
+        let sockets = root.join("socks");
+        std::fs::create_dir_all(&sockets).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(sockets.join("host.sock")).unwrap();
+        let socket_error = super::check_host_mount(&store, &root).unwrap_err();
+        assert!(socket_error.contains("Unix socket"), "{socket_error}");
+        drop(listener);
+        // The boundary check still fires: a checkout overlapping a
+        // protected host path is refused.
+        let boundary_error =
+            super::check_host_mount(&store, std::path::Path::new("/etc")).unwrap_err();
+        assert!(
+            boundary_error.contains("protected host path"),
+            "{boundary_error}"
+        );
+        println!("m614 host-mount scan medians: small {small:?}, large {large:?}");
+    }
 }

@@ -1354,6 +1354,34 @@ fn seam_rows(store: &Checkpoints, selected: &Checkpoint) -> Result<Vec<Checkpoin
 mod tests {
     use super::{validated, WalkErr};
 
+    /// t_614: the stats walk sums every byte under the snapshots store by
+    /// recursing the whole tree. Measure it at a realistic size so the
+    /// cost of the health surface is known; the walk stays exact and is
+    /// not cached.
+    #[test]
+    fn m614_checkpoint_stats_walk_measures_the_store() {
+        let state =
+            crate::types::scratch_root().join(format!("m614-checkpoints-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&state).unwrap();
+        let store = super::Checkpoints::open(&state).unwrap();
+        let snapshots = state.join("snapshots");
+        for index in 0..1500u32 {
+            let dir = snapshots.join(format!("w{}", index % 16));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("f{index}.bin")), [0u8; 4096]).unwrap();
+        }
+        let start = std::time::Instant::now();
+        let stats = store.stats().unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(stats.checkpoints, 0);
+        assert!(stats.bytes >= 1500 * 4096);
+        println!(
+            "m614 checkpoint stats walk: {elapsed:?} for {} workspace dirs and {} bytes",
+            stats.workspaces, stats.bytes
+        );
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
     #[test]
     fn validated_accepts_plain_relative_paths() {
         assert_eq!(

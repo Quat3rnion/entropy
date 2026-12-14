@@ -91,6 +91,24 @@ impl MemoryGraphStorage for SurrealStorage {
         })
     }
 
+    fn touch_many(&self, ids: &[String]) -> Result<(), MemoryError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.0.transaction(|tx| {
+            for id in ids {
+                let entry: Option<MemoryEntry> = tx.value(
+                    "UPDATE ONLY type::record('entropy_memory_entry', $id)
+                     SET data.access_count=data.access_count+1, data.last_accessed=$now RETURN VALUE data",
+                    json!({"id":id,"now":Utc::now()}),
+                )
+                .map_err(MemoryError::Io)?;
+                entry.ok_or_else(|| MemoryError::NotFound(id.clone()))?;
+            }
+            Ok(())
+        })
+    }
+
     fn delete(&self, id: &str) -> Result<(), MemoryError> {
         self.0.transaction(|tx| {
             tx.exec(

@@ -871,3 +871,132 @@ impl Controller {
             .transpose()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Definition, Store};
+    use crate::sandbox::ProjectSettings;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    /// t_614: two unrelated environment builds serialize on the single
+    /// build gate. The gate has no timeout of its own; the effective
+    /// timeout is the per-operation 900 s in docker.rs. Measure the wait a
+    /// builder experiences while the gate is held, then measure two real
+    /// unrelated builds serialized on it.
+    #[test]
+    #[ignore = "requires Docker with the pinned Alpine image already available locally"]
+    fn m614_two_unrelated_builds_serialize_on_the_gate() {
+        const ALPINE: &str =
+            "alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2";
+        let state =
+            crate::types::scratch_root().join(format!("m614-gate-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&state).unwrap();
+        let store = Arc::new(Store::open(&state).unwrap());
+        // The checkout must not overlap the controller state directory.
+        let root = crate::types::scratch_root()
+            .join(format!("m614-gate-checkout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let settings = ProjectSettings::default();
+        let definition = |name: &str, image: &str| Definition {
+            name: name.to_owned(),
+            image: Some(image.to_owned()),
+            dockerfile: None,
+            setup: "true".to_owned(),
+            variables: super::Env::new(),
+            secrets: super::Env::new(),
+            caches: Default::default(),
+        };
+        // The wait itself: hold the gate, then let a builder through. The
+        // builder must block until the gate frees and must not fail or
+        // time out early; its build then fails fast on a missing local
+        // image because the default policy forbids network pulls.
+        let hold = std::time::Duration::from_millis(600);
+        let gate = store.build_gate.lock().unwrap();
+        let store_for_wait = store.clone();
+        let root_for_wait = root.clone();
+        let waiter = std::thread::spawn(move || {
+            let start = Instant::now();
+            let result = store_for_wait.prepare(
+                "gate-wait",
+                definition("gate-wait", "entropy-m614-missing:latest"),
+                &root_for_wait,
+                &ProjectSettings::default(),
+                true,
+                None,
+                None,
+            );
+            (start.elapsed(), result)
+        });
+        std::thread::sleep(hold);
+        drop(gate);
+        let (waited, result) = waiter.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("not local"),
+            "the builder must proceed after the gate frees: {error}"
+        );
+        assert!(
+            waited >= hold,
+            "the builder must wait for the gate: {waited:?} < {hold:?}"
+        );
+        println!("m614 build gate wait: held {hold:?}, blocked builder waited {waited:?}");
+        // Two unrelated real builds at once: the gate must serialize them.
+        let mut handles = Vec::new();
+        for name in ["alpha", "beta"] {
+            let store = store.clone();
+            let root = root.clone();
+            let settings = settings.clone();
+            handles.push(std::thread::spawn(move || {
+                let start = Instant::now();
+                let result = store
+                    .prepare(
+                        name,
+                        definition(name, ALPINE),
+                        &root,
+                        &settings,
+                        true,
+                        None,
+                        None,
+                    )
+                    .map(|snapshot| snapshot.name.clone());
+                (start.elapsed(), result)
+            }));
+        }
+        let mut totals = Vec::new();
+        for handle in handles {
+            let (elapsed, result) = handle.join().unwrap();
+            totals.push(elapsed);
+            assert!(
+                result.is_ok(),
+                "the concurrent builds must succeed: {result:?}"
+            );
+        }
+        println!(
+            "m614 concurrent unrelated builds: {:?} and {:?} (serialized on one gate; the gate itself has no timeout, docker operations cap at 900 s)",
+            totals[0], totals[1]
+        );
+        // Durable intent: the two real builds are recorded as ready and the
+        // gated probe as failed.
+        let db = rusqlite::Connection::open(store.dir.join("state.db")).unwrap();
+        let ready: i64 = db
+            .query_row(
+                "SELECT count(*) FROM builds WHERE state='ready'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ready, 2, "the two concurrent builds");
+        let failed: i64 = db
+            .query_row(
+                "SELECT count(*) FROM builds WHERE state='failed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(failed, 1, "the gated probe is recorded, not lost");
+        std::fs::remove_dir_all(&state).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

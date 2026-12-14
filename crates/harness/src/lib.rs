@@ -195,6 +195,8 @@ mod run_context;
 mod run_services;
 mod run_wiring;
 pub mod sandbox;
+#[cfg(test)]
+mod scale611_tests;
 pub mod scheduler;
 pub mod secret_store;
 pub mod sections;

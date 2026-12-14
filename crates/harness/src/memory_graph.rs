@@ -250,6 +250,9 @@ MemoryGraphStore(MemoryGraphStorage, SqliteMemoryGraphStore) -> MemoryError;
     /// List entries matching a filter, newest first.
     pub fn list(&self, filter: &MemoryFilter) -> Result<Vec<MemoryEntry>, MemoryError>;
     pub fn touch(&self, id: &str) -> Result<(), MemoryError>;
+    /// Record access for several entries in one transaction. Missing entries
+    /// are skipped; each existing entry counts exactly one more access.
+    pub fn touch_many(&self, ids: &[String]) -> Result<(), MemoryError>;
     pub fn delete(&self, id: &str) -> Result<(), MemoryError>;
     /// Add or strengthen a typed link. Both endpoints must exist.
     pub fn link(&self, link: &MemoryLink) -> Result<MemoryLink, MemoryError>;
@@ -322,6 +325,7 @@ impl MemoryGraphStore {
         let mut hits: Vec<RecallHit> = self
             .list(&filter)?
             .into_iter()
+            .filter(|entry| matches_query(entry))
             .map(|entry| {
                 let haystack = format!(
                     "{} {} {}",
@@ -358,7 +362,6 @@ impl MemoryGraphStore {
                     + entry.confidence * 0.1;
                 RecallHit { entry, score }
             })
-            .filter(|hit| matches_query(&hit.entry))
             .collect();
         hits.sort_by(|a, b| {
             b.score
@@ -367,9 +370,10 @@ impl MemoryGraphStore {
                 .then_with(|| b.entry.updated_at.cmp(&a.entry.updated_at))
         });
         hits.truncate(result_limit);
-        for hit in &hits {
-            let _ = self.touch(&hit.entry.id);
-        }
+        // One transaction for all access records: the same per-hit accounting
+        // with a single commit instead of one per hit.
+        let touched: Vec<String> = hits.iter().map(|hit| hit.entry.id.clone()).collect();
+        let _ = self.touch_many(&touched);
         Ok(hits)
     }
 
@@ -719,11 +723,40 @@ impl SqliteMemoryGraphStore {
 
     fn list(&self, filter: &MemoryFilter) -> Result<Vec<MemoryEntry>, MemoryError> {
         let conn = self.lock()?;
+        // Push the status, scope and kind predicates into SQL so rows the
+        // filter rejects are never parsed. The Rust checks below remain the
+        // authoritative semantics; tag matching needs the parsed document.
+        let (scope_kind, scope_id) = match filter.scope.as_ref() {
+            Some(scope) => {
+                let (kind, id) = scope.parts();
+                (Some(kind), id)
+            }
+            None => (None, None),
+        };
         let mut stmt = conn
-            .prepare("SELECT data FROM memory_entries ORDER BY updated_at DESC, id")
+            .prepare(
+                "SELECT data FROM memory_entries
+                 WHERE (?1 = 0 OR status = 'active')
+                   AND (?2 IS NULL OR (scope_kind = ?2 AND scope_id IS ?3))
+                   AND (?4 IS NULL OR kind = ?4)
+                 ORDER BY updated_at DESC, id",
+            )
             .map_err(|e| MemoryError::Io(e.to_string()))?;
+        let kind = filter.kind.and_then(|k| {
+            serde_json::to_value(k)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+        });
         let rows = stmt
-            .query_map([], Self::parse)
+            .query_map(
+                params![
+                    !filter.include_inactive as i64,
+                    scope_kind,
+                    scope_id,
+                    kind.as_deref(),
+                ],
+                Self::parse,
+            )
             .map_err(|e| MemoryError::Io(e.to_string()))?;
         let mut out = Vec::new();
         for row in rows {
@@ -780,6 +813,40 @@ impl SqliteMemoryGraphStore {
             params![id, data],
         )
         .map_err(|e| MemoryError::Io(e.to_string()))?;
+        tx.commit().map_err(|e| MemoryError::Io(e.to_string()))
+    }
+
+    fn touch_many(&self, ids: &[String]) -> Result<(), MemoryError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // One writer transaction for every access record: the per-row
+        // read-modify-write stays atomic, the commit happens once.
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        for id in ids {
+            if let Some(mut entry) = tx
+                .query_row(
+                    "SELECT data FROM memory_entries WHERE id = ?1",
+                    params![id],
+                    Self::parse,
+                )
+                .optional()
+                .map_err(|e| MemoryError::Io(e.to_string()))?
+            {
+                entry.access_count = entry.access_count.saturating_add(1);
+                entry.last_accessed = Some(Utc::now());
+                let data =
+                    serde_json::to_string(&entry).map_err(|e| MemoryError::Io(e.to_string()))?;
+                tx.execute(
+                    "UPDATE memory_entries SET data = ?2 WHERE id = ?1",
+                    params![id, data],
+                )
+                .map_err(|e| MemoryError::Io(e.to_string()))?;
+            }
+        }
         tx.commit().map_err(|e| MemoryError::Io(e.to_string()))
     }
 

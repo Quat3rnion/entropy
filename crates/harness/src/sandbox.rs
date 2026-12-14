@@ -203,6 +203,12 @@ impl WorkspaceAccess {
     pub(crate) fn can_write(&self, relative: &str) -> bool {
         self.can_read(relative) && allowed(&self.project_write, &self.agent_write, relative)
     }
+
+    /// The write-list permission alone, for callers that already know the
+    /// path is readable. Avoids re-running the read matchlists per file.
+    fn write_allowed(&self, relative: &str) -> bool {
+        allowed(&self.project_write, &self.agent_write, relative)
+    }
 }
 
 fn allowed(
@@ -319,90 +325,61 @@ pub(crate) fn narrow_workspace(
     root: &Path,
     access: &WorkspaceAccess,
 ) -> Result<NarrowedPaths, String> {
+    let tree = classify(root, "", access)?;
     let mut plan = NarrowedPaths::default();
-    enforce_directory(root, access, "", &mut plan.ops)?;
+    emit_level(root, &tree, &mut plan.ops);
     Ok(plan)
 }
 
-/// Enforce the policy inside `dir`, which is currently fully visible. When
-/// any entry is denied, `dir` is masked and only the allowed entries are
-/// re-bound; a directory with denials below recurses after its bind. When
-/// no entry at this level is denied the level itself stays visible through
-/// the read-only root, but entries that need action are still re-bound: a
-/// write-allowlisted file gets its read-write bind and a dirty subtree
-/// recurses after its bind and mask. `prefix` is `dir`'s workspace-relative
-/// path with a trailing slash.
-fn enforce_directory(
-    dir: &Path,
-    access: &WorkspaceAccess,
-    prefix: &str,
-    ops: &mut Vec<NarrowOp>,
-) -> Result<(), String> {
-    let (allowed, denied) = classify_entries(dir, access, prefix)?;
-    if denied {
-        ops.push(NarrowOp::Mask(dir.to_path_buf()));
-        return rebind_allowed(access, prefix, &allowed, ops);
-    }
-    let needed: Vec<_> = allowed
-        .iter()
-        .filter(|(_, write, dirty)| *write || *dirty)
-        .cloned()
-        .collect();
-    if needed.is_empty() {
-        return Ok(());
-    }
-    rebind_allowed(access, prefix, &needed, ops)
+/// One classified directory level plus the flags its parent needs. The
+/// whole tree is classified in a single bottom-up pass, so every file is
+/// inspected exactly once and the masking decisions below reuse the
+/// precomputed levels instead of walking the subtree again.
+struct Level {
+    entries: Vec<Entry>,
+    /// True when at least one entry at this level is denied.
+    denied: bool,
+    /// True when some file at or below this level is denied or
+    /// write-allowlisted, so the subtree needs a mask and re-binds.
+    dirty: bool,
+    /// True when at least one file at or below this level is readable.
+    readable: bool,
 }
 
-/// `dir` was just masked: re-bind its allowed entries and recurse into
-/// the dirty ones. A dirty directory is materialized with a bind, then
-/// masked again so only its allowed entries remain visible.
-fn rebind_allowed(
-    access: &WorkspaceAccess,
-    prefix: &str,
-    allowed: &[(PathBuf, bool, bool)],
-    ops: &mut Vec<NarrowOp>,
-) -> Result<(), String> {
-    for (path, write, dirty) in allowed {
-        ops.push(NarrowOp::Bind {
-            path: path.clone(),
-            write: *write,
-        });
-        if *dirty {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            let child_prefix = format!("{prefix}{name}/");
-            ops.push(NarrowOp::Mask(path.clone()));
-            let (allowed, _denied) = classify_entries(path, access, &child_prefix)?;
-            rebind_allowed(access, &child_prefix, &allowed, ops)?;
-        }
-    }
-    Ok(())
+/// One allowed entry of a classified level. `write` is the explicit
+/// read-write opt-in. `dirty` marks a directory whose subtree needs inner
+/// operations; it carries that subtree's precomputed classification.
+struct Entry {
+    path: PathBuf,
+    write: bool,
+    dirty: bool,
+    subtree: Option<Box<Level>>,
 }
 
-/// Classify one directory level. Returns the allowed entries as
-/// `(path, write, dirty)`; `dirty` marks a directory whose subtree still
-/// contains denials and needs recursion after its bind. The bool says
-/// whether any entry at this level is denied.
-fn classify_entries(
-    dir: &Path,
-    access: &WorkspaceAccess,
-    prefix: &str,
-) -> Result<(Vec<(PathBuf, bool, bool)>, bool), String> {
-    let entries = std::fs::read_dir(dir)
+/// Classify one directory level and everything below it in one pass.
+/// `prefix` is `dir`'s workspace-relative path with a trailing slash.
+fn classify(dir: &Path, prefix: &str, access: &WorkspaceAccess) -> Result<Level, String> {
+    let found = std::fs::read_dir(dir)
         .map_err(|err| format!("read workspace for the managed policy: {err}"))?;
-    let mut allowed = Vec::new();
-    let mut denied = false;
-    for entry in entries {
+    let mut level = Level {
+        entries: Vec::new(),
+        denied: false,
+        dirty: false,
+        readable: false,
+    };
+    for entry in found {
         let entry = entry.map_err(|err| err.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         // Git metadata is controller-owned; it stays visible so the worker
         // can still commit its deltas.
         if name == ".git" {
-            allowed.push((path, false, false));
+            level.entries.push(Entry {
+                path,
+                write: false,
+                dirty: false,
+                subtree: None,
+            });
             continue;
         }
         let relative = format!("{prefix}{name}");
@@ -410,79 +387,82 @@ fn classify_entries(
             .file_type()
             .map_err(|err| format!("inspect {}: {err}", path.display()))?;
         if kind.is_dir() {
-            if !readable_subtree(&path, &format!("{relative}/"), access) {
-                // No readable file below: the whole directory is denied.
-                denied = true;
+            let child = classify(&path, &format!("{relative}/"), access)?;
+            if !child.readable {
+                // No readable file below: the whole directory is denied. An
+                // empty denied subtree is clean, so it does not make this
+                // level dirty.
+                level.denied = true;
+                level.dirty |= child.dirty;
                 continue;
             }
-            let dirty = !clean_subtree(&path, &format!("{relative}/"), access);
-            allowed.push((path, false, dirty));
+            level.readable = true;
+            level.dirty |= child.dirty;
+            level.entries.push(Entry {
+                path,
+                write: false,
+                dirty: child.dirty,
+                subtree: Some(Box::new(child)),
+            });
             continue;
         }
         if access.can_read(&relative) {
-            allowed.push((path, access.can_write(&relative), false));
+            let write = access.write_allowed(&relative);
+            level.readable = true;
+            level.dirty |= write;
+            level.entries.push(Entry {
+                path,
+                write,
+                dirty: false,
+                subtree: None,
+            });
         } else {
-            denied = true;
+            level.denied = true;
+            level.dirty = true;
         }
     }
-    Ok((allowed, denied))
+    Ok(level)
 }
 
-/// True when at least one file below `dir` is readable. `prefix` is
-/// `dir`'s workspace-relative path with a trailing slash.
-fn readable_subtree(dir: &Path, prefix: &str, access: &WorkspaceAccess) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            if readable_subtree(&entry.path(), &format!("{prefix}{name}/"), access) {
-                return true;
-            }
-            continue;
-        }
-        if access.can_read(&format!("{prefix}{name}")) {
-            return true;
-        }
+/// Emit the masking decisions for one classified level, which is currently
+/// fully visible. When any entry is denied, `dir` is masked and only the
+/// allowed entries are re-bound. When no entry at this level is denied the
+/// level itself stays visible through the read-only root, but entries that
+/// need action are still re-bound: a write-allowlisted file gets its
+/// read-write bind and a dirty subtree recurses after its bind and mask.
+fn emit_level(dir: &Path, level: &Level, ops: &mut Vec<NarrowOp>) {
+    if level.denied {
+        ops.push(NarrowOp::Mask(dir.to_path_buf()));
+        emit_entries(level.entries.iter(), ops);
+        return;
     }
-    false
+    let needed: Vec<&Entry> = level
+        .entries
+        .iter()
+        .filter(|entry| entry.write || entry.dirty)
+        .collect();
+    emit_entries(needed.into_iter(), ops);
 }
 
-/// True when no entry below `dir` needs an inner operation: no denied
-/// file and no write-allowlisted file (those need an explicit rw re-bind
-/// inside the masked directory). `prefix` is `dir`'s workspace-relative
-/// path with a trailing slash.
-fn clean_subtree(dir: &Path, prefix: &str, access: &WorkspaceAccess) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return true;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            if !clean_subtree(&entry.path(), &format!("{prefix}{name}/"), access) {
-                return false;
-            }
-            continue;
-        }
-        let relative = format!("{prefix}{name}");
-        if !access.can_read(&relative) || access.can_write(&relative) {
-            return false;
+/// `dir` was just masked: re-bind its allowed entries and recurse into
+/// the dirty ones, using their precomputed classifications. A dirty
+/// directory is materialized with a bind, then masked again so only its
+/// allowed entries remain visible.
+fn emit_entries<'a>(entries: impl Iterator<Item = &'a Entry>, ops: &mut Vec<NarrowOp>) {
+    for entry in entries {
+        ops.push(NarrowOp::Bind {
+            path: entry.path.clone(),
+            write: entry.write,
+        });
+        if entry.dirty {
+            ops.push(NarrowOp::Mask(entry.path.clone()));
+            let subtree = entry
+                .subtree
+                .as_ref()
+                .expect("a dirty entry always carries its subtree");
+            emit_entries(subtree.entries.iter(), ops);
         }
     }
-    true
 }
 
 /// Per-project opt-in for WSL2 worker execution (Windows milestone W4).
@@ -4187,5 +4167,370 @@ mod tests {
             "{:?}",
             plan.readable
         );
+    }
+
+    // ---- t_614: single-pass workspace walk equivalence and timing ----
+
+    /// Deterministic generator for reproducible random trees.
+    struct WalkRng(u64);
+
+    impl WalkRng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn projection(ops: &[super::NarrowOp], root: &std::path::Path) -> Vec<(String, bool)> {
+        let relative = |path: &std::path::Path| {
+            path.strip_prefix(root)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        };
+        ops.iter()
+            .map(|op| match op {
+                super::NarrowOp::Mask(path) => (format!("mask:{}", relative(path)), false),
+                super::NarrowOp::Bind { path, write } => {
+                    (format!("bind:{}", relative(path)), *write)
+                }
+            })
+            .collect()
+    }
+
+    /// The pre-fusion walk, kept verbatim as the equivalence baseline and
+    /// the RED timing reference: every directory level ran two separate
+    /// recursive walks (`readable_subtree` plus `clean_subtree`), and each
+    /// dirty level was walked again while its ops were emitted.
+    mod naive_walk {
+        use crate::sandbox::{NarrowOp, WorkspaceAccess};
+        use std::path::{Path, PathBuf};
+
+        pub fn narrow(root: &Path, access: &WorkspaceAccess) -> Result<Vec<NarrowOp>, String> {
+            let mut ops = Vec::new();
+            enforce_directory(root, access, "", &mut ops)?;
+            Ok(ops)
+        }
+
+        fn enforce_directory(
+            dir: &Path,
+            access: &WorkspaceAccess,
+            prefix: &str,
+            ops: &mut Vec<NarrowOp>,
+        ) -> Result<(), String> {
+            let (allowed, denied) = classify_entries(dir, access, prefix)?;
+            if denied {
+                ops.push(NarrowOp::Mask(dir.to_path_buf()));
+                return rebind_allowed(access, prefix, &allowed, ops);
+            }
+            let needed: Vec<_> = allowed
+                .iter()
+                .filter(|(_, write, dirty)| *write || *dirty)
+                .cloned()
+                .collect();
+            if needed.is_empty() {
+                return Ok(());
+            }
+            rebind_allowed(access, prefix, &needed, ops)
+        }
+
+        fn rebind_allowed(
+            access: &WorkspaceAccess,
+            prefix: &str,
+            allowed: &[(PathBuf, bool, bool)],
+            ops: &mut Vec<NarrowOp>,
+        ) -> Result<(), String> {
+            for (path, write, dirty) in allowed {
+                ops.push(NarrowOp::Bind {
+                    path: path.clone(),
+                    write: *write,
+                });
+                if *dirty {
+                    let name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("");
+                    let child_prefix = format!("{prefix}{name}/");
+                    ops.push(NarrowOp::Mask(path.clone()));
+                    let (allowed, _denied) = classify_entries(path, access, &child_prefix)?;
+                    rebind_allowed(access, &child_prefix, &allowed, ops)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn classify_entries(
+            dir: &Path,
+            access: &WorkspaceAccess,
+            prefix: &str,
+        ) -> Result<(Vec<(PathBuf, bool, bool)>, bool), String> {
+            let entries = std::fs::read_dir(dir)
+                .map_err(|err| format!("read workspace for the managed policy: {err}"))?;
+            let mut allowed = Vec::new();
+            let mut denied = false;
+            for entry in entries {
+                let entry = entry.map_err(|err| err.to_string())?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                if name == ".git" {
+                    allowed.push((path, false, false));
+                    continue;
+                }
+                let relative = format!("{prefix}{name}");
+                let kind = entry
+                    .file_type()
+                    .map_err(|err| format!("inspect {}: {err}", path.display()))?;
+                if kind.is_dir() {
+                    if !readable_subtree(&path, &format!("{relative}/"), access) {
+                        denied = true;
+                        continue;
+                    }
+                    let dirty = !clean_subtree(&path, &format!("{relative}/"), access);
+                    allowed.push((path, false, dirty));
+                    continue;
+                }
+                if access.can_read(&relative) {
+                    allowed.push((path, access.can_write(&relative), false));
+                } else {
+                    denied = true;
+                }
+            }
+            Ok((allowed, denied))
+        }
+
+        fn readable_subtree(dir: &Path, prefix: &str, access: &WorkspaceAccess) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".git" {
+                    continue;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    if readable_subtree(&entry.path(), &format!("{prefix}{name}/"), access) {
+                        return true;
+                    }
+                    continue;
+                }
+                if access.can_read(&format!("{prefix}{name}")) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn clean_subtree(dir: &Path, prefix: &str, access: &WorkspaceAccess) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return true;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".git" {
+                    continue;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    if !clean_subtree(&entry.path(), &format!("{prefix}{name}/"), access) {
+                        return false;
+                    }
+                    continue;
+                }
+                let relative = format!("{prefix}{name}");
+                if !access.can_read(&relative) || access.can_write(&relative) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    fn access_for(rules: WorkspaceRules) -> super::WorkspaceAccess {
+        super::workspace_access(&managed_settings(rules), None)
+            .unwrap()
+            .expect("a nonempty allowlist must produce an access object")
+    }
+
+    const RANDOM_DIR_NAMES: [&str; 4] = ["a", "b", "c", "x"];
+    const RANDOM_FILE_NAMES: [&str; 4] = ["r0.rs", "r1.rs", "w.rs", "s.rs"];
+
+    fn make_symlink(target: &str, link: &std::path::Path) {
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(target, link);
+        #[cfg(not(unix))]
+        let _ = (target, link);
+    }
+
+    fn grow_random_tree(dir: &std::path::Path, rng: &mut WalkRng, depth: u32) {
+        let files = 1 + rng.below(4) as usize;
+        for _ in 0..files {
+            let name = RANDOM_FILE_NAMES[rng.below(RANDOM_FILE_NAMES.len() as u64) as usize];
+            std::fs::write(dir.join(name), "x\n").unwrap();
+        }
+        if depth > 0 {
+            let branches = rng.below(3) as usize;
+            for _ in 0..branches {
+                let name = RANDOM_DIR_NAMES[rng.below(RANDOM_DIR_NAMES.len() as u64) as usize];
+                let child = dir.join(name);
+                std::fs::create_dir_all(&child).unwrap();
+                grow_random_tree(&child, rng, depth - 1);
+            }
+        }
+        match rng.below(10) {
+            0 => {
+                // Git metadata stays controller-owned at every level.
+                std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+                std::fs::write(dir.join(".git/index"), "x").unwrap();
+            }
+            1 => std::fs::create_dir_all(dir.join("empty")).unwrap(),
+            2 => {
+                make_symlink("r0.rs", &dir.join("link"));
+            }
+            3 => {
+                // A symlink to a directory is classified by its path.
+                make_symlink("a", &dir.join("dirlink"));
+            }
+            _ => {}
+        }
+    }
+
+    /// Grow a tree of readable (`r*.rs`), writable (`w.rs`) and denied
+    /// (`s.rs`) files so every directory ends up dirty and the recursion
+    /// paths are exercised.
+    fn grow_dirty_tree(dir: &std::path::Path, depth: u32) -> std::io::Result<()> {
+        for index in 0..8 {
+            std::fs::write(dir.join(format!("r{index}.rs")), "x\n")?;
+        }
+        std::fs::write(dir.join("w.rs"), "x\n")?;
+        std::fs::write(dir.join("s.rs"), "x\n")?;
+        if depth > 0 {
+            for branch in 0..3 {
+                let child = dir.join(format!("d{branch}"));
+                std::fs::create_dir_all(&child)?;
+                grow_dirty_tree(&child, depth - 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn median_walk(
+        root: &std::path::Path,
+        access: &super::WorkspaceAccess,
+        reps: usize,
+    ) -> std::time::Duration {
+        let mut times: Vec<std::time::Duration> = (0..reps)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                super::narrow_workspace(root, access).unwrap();
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        times[reps / 2]
+    }
+
+    #[test]
+    fn m614_single_pass_walk_matches_the_two_pass_reference() {
+        let read_sets: &[&[&str]] = &[
+            &["r*.rs", "w.rs"],
+            &["r0.rs"],
+            &["a/**", "x/**"],
+            &["**/r*.rs", "**/w.rs"],
+            &["**"],
+        ];
+        let write_sets: &[&[&str]] = &[&["w.rs"], &["r0.rs", "w.rs"], &["**"], &["s.rs"]];
+        let mut rng = WalkRng(0x614);
+        for case in 0..200 {
+            let root =
+                crate::types::scratch_root().join(format!("m614-equiv-{case}-{:#x}", rng.next()));
+            std::fs::create_dir_all(&root).unwrap();
+            grow_random_tree(&root, &mut rng, 3);
+            let rules = WorkspaceRules {
+                read: read_sets[rng.below(read_sets.len() as u64) as usize]
+                    .iter()
+                    .map(|pattern| (*pattern).to_owned())
+                    .collect(),
+                write: write_sets[rng.below(write_sets.len() as u64) as usize]
+                    .iter()
+                    .map(|pattern| (*pattern).to_owned())
+                    .collect(),
+                ..Default::default()
+            };
+            let access = access_for(rules);
+            let root = root.canonicalize().unwrap();
+            let expected = naive_walk::narrow(&root, &access).unwrap();
+            let plan = super::narrow_workspace(&root, &access).unwrap();
+            assert_eq!(
+                projection(&plan.ops, &root),
+                projection(&expected, &root),
+                "case {case} diverged from the two-pass reference"
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn m614_workspace_walk_timing_small_and_large() {
+        let rules = WorkspaceRules {
+            read: vec!["r*.rs".to_owned(), "w.rs".to_owned()],
+            write: vec!["w.rs".to_owned()],
+            ..Default::default()
+        };
+        let access = access_for(rules);
+        let base =
+            crate::types::scratch_root().join(format!("m614-timing-{:#x}", WalkRng(7).next()));
+        let small = base.join("small");
+        let large = base.join("large");
+        std::fs::create_dir_all(&small).unwrap();
+        std::fs::create_dir_all(&large).unwrap();
+        grow_dirty_tree(&small, 1).unwrap();
+        grow_dirty_tree(&large, 5).unwrap();
+        let canonical = |path: &std::path::Path| path.canonicalize().unwrap();
+        let (small, large) = (canonical(&small), canonical(&large));
+        // Equivalence first: the plans must agree at both sizes.
+        let expected_small = naive_walk::narrow(&small, &access).unwrap();
+        let plan_small = super::narrow_workspace(&small, &access).unwrap();
+        assert_eq!(
+            projection(&plan_small.ops, &small),
+            projection(&expected_small, &small)
+        );
+        let expected_large = naive_walk::narrow(&large, &access).unwrap();
+        let plan_large = super::narrow_workspace(&large, &access).unwrap();
+        assert_eq!(
+            projection(&plan_large.ops, &large),
+            projection(&expected_large, &large)
+        );
+        let reps = 3;
+        let small_new = median_walk(&small, &access, reps);
+        let large_new = median_walk(&large, &access, reps);
+        let mut large_old_times: Vec<std::time::Duration> = (0..reps)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                naive_walk::narrow(&large, &access).unwrap();
+                start.elapsed()
+            })
+            .collect();
+        large_old_times.sort();
+        let large_old = large_old_times[reps / 2];
+        println!(
+            "m614 walk median of {reps}: small single-pass {:?} ({} ops), large single-pass {:?} ({} ops), large two-pass reference {:?}",
+            small_new,
+            plan_small.ops.len(),
+            large_new,
+            plan_large.ops.len(),
+            large_old
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
