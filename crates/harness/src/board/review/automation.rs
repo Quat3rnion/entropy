@@ -364,8 +364,27 @@ fn policy_stamp(db: &Connection, project: &str) -> Result<(String, ProjectPolicy
     ))
 }
 
+// Only the pending verdict can account for a Review -> Ready change.
+// Compare against the original Review evidence, including its event fence.
+fn review_card(db: &Connection, admission: &Admission) -> Result<Card, BoardError> {
+    let mut card = Board::card_in(db, &admission.card_id)?;
+    if card.status == CardStatus::Ready
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM auto_review_claims WHERE card_id=?1 AND attempt_id=?2
+         AND admission=?3 AND result='\"rework_pending\"')",
+                params![card.id, admission.attempt_id, encode(admission)?],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(board_io)?
+    {
+        card.status = CardStatus::Review;
+    }
+    Ok(card)
+}
+
 fn sealed(db: &Connection, admission: &Admission) -> Result<Option<Sealed>, BoardError> {
-    let card = Board::card_in(db, &admission.card_id)?;
+    let card = review_card(db, admission)?;
     if card.status != CardStatus::Review
         || card.project_id != admission.project_id
         || card.owner_profile != admission.implementer.profile_id
@@ -476,7 +495,7 @@ fn checked(db: &Connection, admission: &Admission) -> Result<Option<Checked>, Bo
 /// and policy epoch are still exact fences, and the automatic validation above
 /// stays untouched.
 fn manual_sealed(db: &Connection, admission: &Admission) -> Result<Option<Sealed>, BoardError> {
-    let card = Board::card_in(db, &admission.card_id)?;
+    let card = review_card(db, admission)?;
     if card.status != CardStatus::Review
         || card.project_id != admission.project_id
         || card.owner_profile != admission.implementer.profile_id
@@ -709,6 +728,14 @@ fn contract_allows_route(
 }
 
 impl Board {
+    pub(crate) fn rework_dispatch_enabled_in(
+        db: &Connection,
+        project: &str,
+        settings: &crate::sandbox::ProjectSettings,
+    ) -> Result<bool, BoardError> {
+        Ok(settings.auto_dispatch && Self::read_project_configuration(db, project)?.1 == *settings)
+    }
+
     pub(crate) fn preflight_auto_review(
         &self,
         admission: &Admission,
@@ -1091,6 +1118,30 @@ impl Board {
         Ok(manual_checked(&*self.lock()?, admission)?.is_some())
     }
 
+    /// Backfill a pre-Ready verdict only after revalidating the original
+    /// evidence. A repeat pass, stale claim or stopped intent is a no-op.
+    pub(crate) fn queue_pending_rework(&self, admission: &Admission) -> Result<(), BoardError> {
+        let mut db = self.lock()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, &admission.card_id)?;
+        if card.status == CardStatus::Review
+            && !super::rework::settled_in(&tx, &admission.attempt_id)?
+        {
+            if let Some(snapshot) = rework_snapshot_in(&tx, admission)? {
+                queue_changes(
+                    &tx,
+                    &mut card,
+                    admission,
+                    &snapshot.rationale,
+                    &snapshot.findings,
+                )?;
+            }
+        }
+        tx.commit().map_err(board_io)
+    }
+
     /// Inspect a pending rework intent without authorizing a new dispatch.
     /// Any consumer must atomically compare the same admission and source
     /// attempt with the like-identity replacement reservation.
@@ -1171,8 +1222,31 @@ pub(super) fn rework_snapshot_in(
         base_revision: base.into(),
         candidate_revision: checked.sealed.snapshot.revision,
         reviewer_session,
+        rationale: verdict.rationale,
         findings: verdict.findings,
     }))
+}
+
+fn queue_changes(
+    db: &Connection,
+    card: &mut Card,
+    admission: &Admission,
+    rationale: &str,
+    findings: &[String],
+) -> Result<(), BoardError> {
+    let feedback = format!(
+        "Review requested changes (data only):\n{rationale}\n\nFindings:\n- {}",
+        findings.join("\n- ")
+    );
+    let detail = json!({"attempt_id":admission.attempt_id, "candidate_revision":admission.candidate_revision,
+        "reviewer":admission.reviewer.agent_name, "feedback":feedback, "to":CardStatus::Ready});
+    Board::move_card(
+        db,
+        card,
+        CardStatus::Ready,
+        "auto_review.rework_ready",
+        &detail.to_string(),
+    )
 }
 
 fn project_verdict(
@@ -1208,9 +1282,14 @@ fn project_verdict(
                     "The automatic rework limit was reached.",
                 ));
             }
-            // Leave the card in Review until the exact replacement
-            // reservation consumes this intent.
-            Ok((Projection::ReworkPending, "The reviewer requested changes."))
+            queue_changes(
+                db,
+                &mut checked.card,
+                &claim.admission,
+                &verdict.rationale,
+                &verdict.findings,
+            )?;
+            Ok((Projection::ReworkPending, "The reviewer requested changes. The card returned to Ready with the review feedback."))
         }
         Decision::Approve => {
             let policy = checked.policy.effective_mode(None);

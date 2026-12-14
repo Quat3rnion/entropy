@@ -10,6 +10,7 @@ pub(crate) struct Snapshot {
     pub base_revision: String,
     pub candidate_revision: String,
     pub reviewer_session: String,
+    pub rationale: String,
     pub findings: Vec<String>,
 }
 
@@ -62,7 +63,9 @@ impl Board {
 }
 
 fn snapshot_in(db: &Connection, admission: &Admission) -> Result<Option<Snapshot>, BoardError> {
-    if settled_in(db, &admission.attempt_id)? {
+    if settled_in(db, &admission.attempt_id)?
+        || Board::auto_dispatch_held_in(db, &admission.card_id)?
+    {
         return Ok(None);
     }
     automation::rework_snapshot_in(db, admission)

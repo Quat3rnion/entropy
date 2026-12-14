@@ -587,6 +587,75 @@ mod tests {
     }
 
     #[test]
+    fn recovered_rework_queues_once_and_dispatches_without_auto_triage() {
+        let (c, project, card, attempt, reviewer) = recovered_card(Policy::PatchOnly);
+        let mut settings = c.board.project_settings(&project).unwrap();
+        settings.auto_dispatch = true;
+        c.board.set_project_settings(&project, &settings).unwrap();
+        let verdict = json!({"decision":"request_changes","rationale":"Fix both operands.","findings":["First operand.","Second operand."]});
+        std::thread::scope(|scope| {
+            let model = scope.spawn(|| {
+                respond(
+                    &reviewer,
+                    json!({"role":"assistant","content":verdict.to_string()}),
+                )
+            });
+            let result = c
+                .run_review_now(&card, &attempt, REVISION, "patch_only")
+                .unwrap();
+            model.join().unwrap();
+            assert_eq!(result["status"], "rework_pending");
+        });
+        assert_eq!(
+            c.board.card(&card).unwrap().status,
+            crate::board::CardStatus::Ready
+        );
+        // Recreate the pre-upgrade state: terminal verdict but no Ready event.
+        {
+            let db = c.board.conn_for_events().unwrap();
+            db.execute(
+                "DELETE FROM events WHERE card_id=?1 AND kind='auto_review.rework_ready'",
+                [&card],
+            )
+            .unwrap();
+            db.execute("UPDATE cards SET status='review',payload=json_set(payload,'$.status','review') WHERE id=?1",[&card]).unwrap();
+        }
+        let admission = c.board.pending_auto_review_rework(&card).unwrap().unwrap();
+        c.board.queue_pending_rework(&admission).unwrap();
+        c.board.queue_pending_rework(&admission).unwrap();
+        assert_eq!(
+            events(&c, &card)
+                .iter()
+                .filter(|e| e.kind == "auto_review.rework_ready")
+                .count(),
+            1
+        );
+        let snapshot = c.board.preview_review_rework(&admission).unwrap().unwrap();
+        assert_eq!(snapshot.rationale, "Fix both operands.");
+        assert_eq!(snapshot.findings, ["First operand.", "Second operand."]);
+        let session = c.sessions.get(&snapshot.reviewer_session).unwrap().unwrap();
+        let binding = crate::board::run_binding::Pending {
+            implementer: admission.implementer.clone(),
+            reviewer: admission.reviewer.clone(),
+            work_policy_stamp: admission.work_policy_stamp.clone(),
+        };
+        assert!(c
+            .dispatcher
+            .claim_review_rework(
+                "attempt-next",
+                &c.lifecycle,
+                &admission,
+                &snapshot,
+                &session,
+                &settings,
+                &binding
+            )
+            .unwrap()
+            .is_some());
+        assert!(c.board.pending_auto_review_rework(&card).unwrap().is_none());
+    }
+
+    #[test]
     fn manual_review_never_replays_an_uncertain_request() {
         let (c, _project, card, attempt, reviewer) = recovered_card(Policy::PatchOnly);
         let result = std::thread::scope(|scope| {

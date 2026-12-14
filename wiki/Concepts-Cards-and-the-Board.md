@@ -48,7 +48,11 @@ a new implementation attempt.
 
 The controller applies the reviewer's decision. Approval can complete the
 card or request publication, including auto-merge if the project permits it.
-A request for changes can start a new implementation attempt. Check
+When the reviewer requests changes, Entropy returns the card to **Ready**.
+The next worker brief includes the rationale and all findings. With automatic
+dispatch, the worker starts from the verified candidate when a slot is free.
+Open review comments or the automatic rework limit can require an operator
+instead. Check
 **Adversarial review records** for the result before you take further action.
 
 If the reviewer finishes without a verdict, check **Previous review** for

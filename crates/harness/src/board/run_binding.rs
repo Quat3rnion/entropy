@@ -207,7 +207,10 @@ impl Board {
         let mut db = self.lock()?;
         let tx = db.transaction().map_err(board_io)?;
         let card = Self::card_in(&tx, card_id)?;
-        if card.status != CardStatus::Review {
+        if card.status != CardStatus::Review && !(card.status == CardStatus::Ready && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM auto_review_claims WHERE card_id=?1 AND attempt_id=?2 AND result='\"rework_pending\"')",
+            params![card_id, review::current_attempt(&tx, card_id)?], |row| row.get::<_, bool>(0)
+        ).map_err(board_io)?) {
             return Ok(None);
         }
         match review::require_not_pending(&tx, card_id) {

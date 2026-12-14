@@ -514,7 +514,7 @@ fn approved_forge_candidate_waits_for_the_existing_publisher() {
 }
 
 #[test]
-fn changes_persist_bounded_pending_intents_without_ready_or_a_new_attempt() {
+fn changes_return_to_ready_with_feedback_before_a_new_attempt() {
     let mut fixture = Fixture::new();
     for index in 0..3 {
         let session = fixture.session();
@@ -527,7 +527,14 @@ fn changes_persist_bounded_pending_intents_without_ready_or_a_new_attempt() {
                 Projection::ReworkPending
             }
         );
-        assert_eq!(fixture.status(), CardStatus::Review);
+        assert_eq!(
+            fixture.status(),
+            if index == 2 {
+                CardStatus::Review
+            } else {
+                CardStatus::Ready
+            }
+        );
         let reopened = Board::open(&fixture.dir.join("board.db")).unwrap();
         assert_eq!(
             reopened.attempts(&fixture.admission.card_id).unwrap().len(),
@@ -540,26 +547,18 @@ fn changes_persist_bounded_pending_intents_without_ready_or_a_new_attempt() {
             assert_eq!(pending, None);
         } else {
             assert_eq!(pending.as_ref(), Some(&fixture.admission));
-            // The fixture simulates a manually advanced attempt; unresolved
-            // intents are never made eligible for the ordinary dispatcher.
-            fixture
-                .board
-                .request_review_changes(
-                    &fixture.admission.card_id,
-                    "Try again",
-                    Some(&fixture.admission.attempt_id),
-                    Reviewer {
-                        id: "operator",
-                        name: "Operator",
-                    },
-                    true,
-                )
+            let events = reopened.events(&fixture.admission.card_id).unwrap();
+            let event = events
+                .iter()
+                .rev()
+                .find(|e| e.kind == "auto_review.rework_ready")
                 .unwrap();
-            assert_eq!(
-                reopened
-                    .pending_auto_review_rework(&fixture.admission.card_id)
-                    .unwrap(),
-                None
+            let detail: Value = decode(&event.detail).unwrap();
+            assert_eq!(detail["attempt_id"], fixture.admission.attempt_id);
+            let feedback = detail["feedback"].as_str().unwrap();
+            assert!(
+                feedback.contains("The criterion failed.")
+                    && feedback.contains("example:1 remains incorrect.")
             );
             verified_attempt(
                 &fixture.board,
@@ -1129,7 +1128,14 @@ fn manual_review_bounds_the_pending_rework_intents() {
                 Projection::ReworkPending
             }
         );
-        assert_eq!(fixture.status(), CardStatus::Review);
+        assert_eq!(
+            fixture.status(),
+            if index == 2 {
+                CardStatus::Review
+            } else {
+                CardStatus::Ready
+            }
+        );
         if index == 2 {
             assert!(fixture
                 .board
@@ -1148,19 +1154,6 @@ fn manual_review_bounds_the_pending_rework_intents() {
                 .as_ref(),
             Some(&admission)
         );
-        fixture
-            .board
-            .request_review_changes(
-                &admission.card_id,
-                "Try again",
-                Some(&admission.attempt_id),
-                Reviewer {
-                    id: "operator",
-                    name: "Operator",
-                },
-                true,
-            )
-            .unwrap();
         verified_attempt(
             &fixture.board,
             &fixture.sessions,

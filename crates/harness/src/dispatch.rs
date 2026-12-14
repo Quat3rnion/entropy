@@ -286,7 +286,15 @@ impl Dispatcher {
             ..
         }) = run
         {
-            if !Board::autonomous_admission_in(&tx, project_id, card_id, settings)?
+            // A verified rejection on an auto-dispatch project has its own
+            // admission, even when the original card was not auto-triaged.
+            // consume_in below fences the exact candidate and reviewer.
+            let authorized = if rework.is_some() && settings.auto_dispatch {
+                Board::rework_dispatch_enabled_in(&tx, project_id, settings)?
+            } else {
+                Board::autonomous_admission_in(&tx, project_id, card_id, settings)?
+            };
+            if !authorized
                 || Board::auto_review_policy_stamp_in(&tx, project_id)? != binding.work_policy_stamp
                 || settings.auto_review_profile.as_deref() != Some(&binding.reviewer.profile_id)
                 || settings.auto_review_binding.as_deref() != Some(&binding.reviewer.fingerprint)
@@ -362,7 +370,7 @@ impl Dispatcher {
         let payload: Option<String> = tx
             .query_row(
                 "SELECT payload FROM cards WHERE id = ?1 AND project_id = ?2
-                 AND ((?6 AND status='review') OR
+                 AND ((?6 AND status='ready') OR
                     (NOT ?6 AND ?5 IS NULL AND (status = 'ready' OR (?3 AND status = 'running')))
                    OR (status='blocked' AND EXISTS(
                      SELECT 1 FROM blocks WHERE card_id=?1 AND kind='waiting_on_model' AND reason=?5 AND active)))

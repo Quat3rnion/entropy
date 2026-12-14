@@ -73,11 +73,11 @@ impl Controller {
         if !reviewed && !settings.auto_dispatch {
             return Ok(false);
         }
-        // A pending rejection reserves directly from Review. Do not let
+        // A pending rejection reserves its verified predecessor. Do not let
         // newly planned work take this project's only slot first.
-        if reviewed {
+        if settings.auto_review_profile.is_some() {
             for card in self.board.cards(project_id).map_err(display)? {
-                if card.status != CardStatus::Review {
+                if !matches!(card.status, CardStatus::Ready | CardStatus::Review) {
                     continue;
                 }
                 let Some(admission) = self
@@ -87,6 +87,11 @@ impl Controller {
                 else {
                     continue;
                 };
+                if card.status == CardStatus::Review {
+                    self.board
+                        .queue_pending_rework(&admission)
+                        .map_err(display)?;
+                }
                 if self.run_autonomous_review_rework(&admission)?.is_some() {
                     return Ok(true);
                 }

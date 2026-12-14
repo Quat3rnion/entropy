@@ -1771,9 +1771,8 @@ mod tests {
             r#"{"decision":"request_changes","rationale":"An edge case failed.","findings":["Check the addition."]}"#,
         ).unwrap(), Projection::ReworkPending);
         let preview = c.board.preview_review_rework(&admission).unwrap().unwrap();
-        c.board
-            .request_changes(&card.id, "human", "Take over this round.")
-            .unwrap();
+        assert_eq!(c.board.card(&card.id).unwrap().status, CardStatus::Ready);
+        c.board.cancel(&card.id).unwrap();
         let pending = Pending {
             implementer: admission.implementer.clone(),
             reviewer: admission.reviewer.clone(),
