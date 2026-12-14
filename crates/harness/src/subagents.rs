@@ -282,6 +282,7 @@ pub(crate) fn mentioned_agent<'a>(
 }
 
 pub(crate) struct Tasks<'a> {
+    pub recorded_calls: &'a Mutex<std::collections::HashSet<String>>,
     pub controller: &'a Controller,
     pub ctx: &'a ToolContext<'a>,
     pub policy: ProjectPolicy,
@@ -422,6 +423,9 @@ impl Tasks<'_> {
                 status == "error",
             )
             .map_err(|e| err(e.to_string()))?;
+        if let Ok(mut recorded) = self.recorded_calls.lock() {
+            recorded.insert(call.id.clone());
+        }
         emit(self.observer, ChatEvent::SubagentFinished(data));
         let link = format!("\n\nfull transcript: session {}", child.id);
         let prefix = if status == "done" { "" } else { "subagent: " };

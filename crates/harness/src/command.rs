@@ -129,14 +129,12 @@ impl CommandLog {
 
     /// Return at most `max_bytes` bytes plus the handle, so the model never
     /// receives an unbounded tool response but can ask for the full log.
+    /// The clip never splits a character and always names the handle.
     pub fn excerpt(&self, handle: &str, max_bytes: usize) -> Result<String, CommandLogError> {
         let record = self.full(handle)?;
-        let mut excerpt = record
-            .full_output
-            .chars()
-            .take(max_bytes)
-            .collect::<String>();
-        if record.full_output.chars().count() > max_bytes {
+        let clipped = crate::types::excerpt(&record.full_output, max_bytes);
+        let mut excerpt = clipped.to_owned();
+        if clipped.len() < record.full_output.len() {
             excerpt.push_str("\n[truncated]");
         }
         Ok(format!("{excerpt}\n[log: {handle}]"))

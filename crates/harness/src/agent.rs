@@ -871,12 +871,23 @@ impl PreparedExact {
 fn record_tool(
     sessions: Option<&SessionRegistry>,
     session_id: Option<&str>,
-    name: &str,
-    arguments: &serde_json::Value,
+    call: &ToolCall,
+    recorded_calls: &Mutex<std::collections::HashSet<String>>,
     output: &str,
     resource_wait: Option<serde_json::Value>,
 ) {
-    if name == "task" && output.contains("\n\nfull transcript: session ses-") {
+    // Only finish_subagent can replace this entry. Validation failures
+    // have no child transcript and must remain visible in the parent.
+    let ToolCall {
+        name,
+        arguments,
+        id,
+    } = call;
+    if name == "task"
+        && recorded_calls
+            .lock()
+            .is_ok_and(|mut calls| calls.remove(id))
+    {
         return;
     }
     if let (Some(sessions), Some(id)) = (sessions, session_id) {
@@ -1277,7 +1288,9 @@ impl AgentLoop {
             .as_deref()
             .and_then(crate::instructions::Instructions::root)
             .map(std::path::Path::to_path_buf);
+        let recorded_calls = Mutex::new(std::collections::HashSet::new());
         let tasks = wiring.interactions.map(|scope| Tasks {
+            recorded_calls: &recorded_calls,
             controller: scope.controller,
             ctx,
             policy,
@@ -2592,8 +2605,8 @@ impl AgentLoop {
                                     record_tool(
                                         wiring.sessions,
                                         session_id.as_deref(),
-                                        &call.name,
-                                        &call.arguments,
+                                        call,
+                                        &recorded_calls,
                                         &step.result.output,
                                         None,
                                     );
@@ -2668,8 +2681,8 @@ impl AgentLoop {
                                     record_tool(
                                         wiring.sessions,
                                         session_id.as_deref(),
-                                        &call.name,
-                                        &call.arguments,
+                                        &call,
+                                        &recorded_calls,
                                         &output,
                                         None,
                                     );
@@ -2904,8 +2917,8 @@ impl AgentLoop {
                                         record_tool(
                                             wiring.sessions,
                                             session_id.as_deref(),
-                                            &call.name,
-                                            &call.arguments,
+                                            &call,
+                                            &recorded_calls,
                                             &result.output,
                                             None,
                                         );
@@ -3227,8 +3240,8 @@ impl AgentLoop {
                                             record_tool(
                                                 wiring.sessions,
                                                 session_id.as_deref(),
-                                                &call.name,
-                                                &call.arguments,
+                                                &call,
+                                                &recorded_calls,
                                                 &result,
                                                 None,
                                             );
@@ -3369,8 +3382,8 @@ impl AgentLoop {
                                 record_tool(
                                     wiring.sessions,
                                     session_id.as_deref(),
-                                    &call.name,
-                                    &call.arguments,
+                                    &call,
+                                    &recorded_calls,
                                     &result.output,
                                     resource_wait,
                                 );
@@ -3696,5 +3709,62 @@ impl AgentLoop {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod transcript_recording_tests {
+    use super::record_tool;
+    use crate::sessions::SessionRegistry;
+
+    fn recorded(name: &str, id: &str, output: &str) -> Vec<String> {
+        let registry = SessionRegistry::open_in_memory().unwrap();
+        let session = registry.create("general", "proj", "goal").unwrap();
+        record_tool(
+            Some(&registry),
+            Some(&session.id),
+            &super::ToolCall {
+                name: name.into(),
+                id: id.into(),
+                arguments: serde_json::json!({}),
+            },
+            &std::sync::Mutex::new(std::collections::HashSet::from(["finished".into()])),
+            output,
+            None,
+        );
+        registry
+            .transcript(&session.id)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect()
+    }
+
+    #[test]
+    fn only_finished_child_calls_replace_the_tool_entry() {
+        assert!(recorded("task", "finished", "answer with a new link format").is_empty());
+        assert_eq!(
+            recorded(
+                "task",
+                "invalid",
+                "error: workspace error: task requires a project"
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn link_wording_never_hides_other_tools() {
+        let entries = recorded(
+            "shell",
+            "finished",
+            "child said:\n\nfull transcript: session ses-child",
+        );
+        assert_eq!(
+            entries.len(),
+            1,
+            "an unrelated tool result must stay recorded"
+        );
     }
 }
