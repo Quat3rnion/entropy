@@ -191,6 +191,8 @@ pub struct Controller {
     pub lsp: Arc<LspSettings>,
     /// Controller naming-model setting and background title runner state.
     pub session_naming: Arc<crate::session_naming::Store>,
+    /// Bounds pending naming tasks and counts skips and failures in aggregate.
+    pub naming_budget: Arc<crate::session_naming::NamingBudget>,
     // Set by the served API so background naming can reach the controller;
     // standalone callers never name sessions.
     pub(crate) naming_owner: std::sync::OnceLock<std::sync::Weak<Self>>,
@@ -501,6 +503,9 @@ impl Controller {
                 crate::session_naming::Store::open(&dir.join("session-naming.db"))
                     .map_err(|e| e.to_string())?,
             ),
+            naming_budget: Arc::new(crate::session_naming::NamingBudget::new(
+                crate::session_naming::MAX_NAMING_TASKS,
+            )),
             naming_owner: std::sync::OnceLock::new(),
             registry: Arc::new(RegistryIndex::open(
                 &dir.join("registry.db"),
@@ -2721,10 +2726,12 @@ impl Controller {
     /// Queue the background title naming for a first operator chat turn.
     /// Every unmet condition skips silently: chat never waits on naming.
     fn maybe_spawn_session_naming(&self, session_id: &str, excerpt: &str) {
+        use crate::session_naming::NamingSkip;
         if self.naming_owner.get().is_none() {
             return;
         }
         let Ok(Some(session)) = self.sessions.get(session_id) else {
+            self.naming_budget.record(NamingSkip::SessionNotEligible);
             return;
         };
         if session.title.is_some()
@@ -2732,12 +2739,19 @@ impl Controller {
             || session.card_id.is_some()
             || session.is_auto_review()
         {
+            self.naming_budget.record(NamingSkip::SessionNotEligible);
             return;
         }
         let Ok(settings) = self.board.project_settings(&session.project) else {
+            self.naming_budget.record(NamingSkip::StorageError);
             return;
         };
-        if !settings.session_naming_enabled || self.session_naming.get().model.is_none() {
+        if !settings.session_naming_enabled {
+            self.naming_budget.record(NamingSkip::ProjectOptOut);
+            return;
+        }
+        if self.session_naming.get().model.is_none() {
+            self.naming_budget.record(NamingSkip::NoModel);
             return;
         }
         crate::session_naming::spawn(self, session_id, excerpt);

@@ -362,11 +362,15 @@ impl EventLog {
         }
     }
 
+    /// Build a fresh redaction snapshot for one batch scope. Every batch
+    /// reads current credentials, so a rotation through any store handle is
+    /// visible at once; plaintext lives only for the batch. A failed build is
+    /// never worked around: recording fails closed and stays degraded.
     fn redactor(&self) -> Result<Redactor, String> {
         use crate::provider_config::AuthSource;
         let mut values = self.secrets.redaction_values()?;
-        for provider in self.providers.list().map_err(error)? {
-            match provider.auth {
+        for (id, auth) in self.providers.auth_sources().map_err(error)? {
+            match auth {
                 AuthSource::None => {}
                 AuthSource::Env { var } => values.extend(std::env::var(var).ok()),
                 AuthSource::File { path } => {
@@ -379,9 +383,7 @@ impl EventLog {
                     values.push(pair);
                 }
                 AuthSource::OAuth { .. } => {
-                    if let Some(tokens) =
-                        self.providers.oauth_tokens(&provider.id).map_err(error)?
-                    {
+                    if let Some(tokens) = self.providers.oauth_tokens(&id).map_err(error)? {
                         values.push(tokens.access);
                         values.extend(tokens.refresh);
                     }
@@ -999,5 +1001,264 @@ mod tests {
             [], |r| r.get(0)
         ).unwrap();
         assert_eq!(shadows, 0);
+    }
+}
+
+/// 6.12 (t_28791728): provider lookup and event redaction under a fixed
+/// synthetic fixture. The measurement test prints timings for before/after
+/// evidence; the regression tests guard rotation immediacy, fail-closed
+/// behavior and explicit health. Fixtures are synthetic only: no network,
+/// no production data.
+#[cfg(test)]
+mod t612 {
+    use super::*;
+    use crate::controller::Controller;
+    use crate::provider_config::{AuthSource, ProviderKind};
+    use std::time::Instant;
+
+    const PROVIDERS: usize = 200;
+    const INLINE_EVERY: usize = 2;
+    const SECRETS: usize = 50;
+    const BATCHES: usize = 60;
+
+    struct Fixture {
+        dir: PathBuf,
+        log: Arc<EventLog>,
+        secrets: Arc<SecretStore>,
+        providers: Arc<ProviderStore>,
+        ids: Vec<String>,
+        inline_keys: Vec<String>,
+        named_values: Vec<String>,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = Controller::scratch("t612-redaction");
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = Board::open(&dir.join("board.db")).unwrap();
+        let secrets = Arc::new(SecretStore::open(&dir).unwrap());
+        let providers = Arc::new(
+            ProviderStore::open(&dir.join("providers.db"))
+                .unwrap()
+                .with_secrets(secrets.clone()),
+        );
+        let mut ids = Vec::new();
+        let mut inline_keys = Vec::new();
+        for i in 0..PROVIDERS {
+            let auth = if i % INLINE_EVERY == 0 {
+                let key = format!("key-{i:04}-{}", "x".repeat(24));
+                inline_keys.push(key.clone());
+                AuthSource::Inline {
+                    secret: secrets.encrypt(&key).unwrap(),
+                }
+            } else {
+                AuthSource::None
+            };
+            let config = providers
+                .create(
+                    &format!("p{i:04}"),
+                    ProviderKind::Local,
+                    "model",
+                    None,
+                    auth,
+                )
+                .unwrap();
+            ids.push(config.id);
+        }
+        let mut named_values = Vec::new();
+        for i in 0..SECRETS {
+            let value = format!("secret-{i:04}-{}", "y".repeat(24));
+            named_values.push(value.clone());
+            secrets
+                .save_named(&format!("proj{i:03}"), "fixture", &value)
+                .unwrap();
+        }
+        let log = Arc::new(EventLog::open(
+            &dir,
+            &board,
+            true,
+            secrets.clone(),
+            providers.clone(),
+        ));
+        assert_eq!(log.health(), json!({"state": "on"}));
+        Fixture {
+            dir,
+            log,
+            secrets,
+            providers,
+            ids,
+            inline_keys,
+            named_values,
+        }
+    }
+
+    fn scope() -> Scope<'static> {
+        Scope {
+            project: "p",
+            profile: "general",
+            session: None,
+            card: None,
+        }
+    }
+
+    #[test]
+    fn t612_measure_provider_lookup_and_redaction() {
+        let f = fixture();
+        let start = Instant::now();
+        let mut found = 0usize;
+        for _ in 0..5 {
+            for id in &f.ids {
+                if f.providers.get(id).unwrap().is_some() {
+                    found += 1;
+                }
+            }
+        }
+        let hits = start.elapsed();
+        assert_eq!(found, PROVIDERS * 5);
+        let start = Instant::now();
+        for _ in 0..500 {
+            assert!(f.providers.get("prv-missing").unwrap().is_none());
+        }
+        let misses = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..BATCHES {
+            drop(f.log.redactor().unwrap());
+        }
+        let builds = start.elapsed();
+        let start = Instant::now();
+        for i in 0..BATCHES {
+            f.log.record(
+                scope(),
+                "message",
+                json!({"text": format!("contains {} event {i}", f.inline_keys[0])}),
+                None,
+            );
+        }
+        let batches = start.elapsed();
+        let events = f.log.read("p", "general", 1, i64::MAX, 100).unwrap();
+        assert_eq!(events.len(), BATCHES);
+        assert_eq!(
+            events[0].body["text"], "contains [redacted] event 0",
+            "the recorded event was not redacted"
+        );
+        assert_eq!(f.log.health(), json!({"state": "on"}));
+        eprintln!(
+            "MEASURE t612 providers={PROVIDERS} secrets={SECRETS} batches={BATCHES} \
+             get_hits_1000={hits:?} get_misses_500={misses:?} \
+             redactor_builds_60={builds:?} redact_batches={batches:?}"
+        );
+    }
+
+    #[test]
+    fn t612_rotated_credential_changes_redaction_immediately() {
+        let f = fixture();
+        let old = f.inline_keys[0].clone();
+        f.log.record(
+            scope(),
+            "message",
+            json!({"text": format!("leak {old}")}),
+            None,
+        );
+        let mut config = f.providers.get(&f.ids[0]).unwrap().unwrap();
+        let rotated = format!("rotated-key-two-{}", "z".repeat(24));
+        config.auth = AuthSource::Inline {
+            secret: f.secrets.encrypt(&rotated).unwrap(),
+        };
+        f.providers.upsert(&config).unwrap();
+        f.log.record(
+            scope(),
+            "message",
+            json!({"text": format!("leak {old} and {rotated}")}),
+            None,
+        );
+        let events = f.log.read("p", "general", 1, i64::MAX, 100).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].body["text"], "leak [redacted]");
+        // The rotated credential is redacted at once; the retired one is no
+        // longer a secret, so it stays visible. A stale snapshot would fail
+        // either half of this assertion.
+        assert_eq!(
+            events[1].body["text"],
+            format!("leak {old} and [redacted]"),
+            "rotation did not take effect immediately"
+        );
+        assert_eq!(f.log.health(), json!({"state": "on"}));
+    }
+
+    #[test]
+    fn t612_rotation_through_a_second_store_handle_is_seen_at_once() {
+        let f = fixture();
+        let old = f.inline_keys[0].clone();
+        f.log.record(
+            scope(),
+            "message",
+            json!({"text": format!("leak {old}")}),
+            None,
+        );
+        // Rotate through an independent pair of store handles on the same
+        // files: a snapshot cached against the log's own handles could never
+        // see this rotation.
+        let secrets2 = Arc::new(SecretStore::open(&f.dir).unwrap());
+        let providers2 = Arc::new(
+            ProviderStore::open(&f.dir.join("providers.db"))
+                .unwrap()
+                .with_secrets(secrets2.clone()),
+        );
+        let mut config = providers2.get(&f.ids[0]).unwrap().unwrap();
+        let rotated = format!("rotated-handle-two-{}", "z".repeat(24));
+        config.auth = AuthSource::Inline {
+            secret: secrets2.encrypt(&rotated).unwrap(),
+        };
+        providers2.upsert(&config).unwrap();
+        f.log.record(
+            scope(),
+            "message",
+            json!({"text": format!("leak {old} and {rotated}")}),
+            None,
+        );
+        let events = f.log.read("p", "general", 1, i64::MAX, 100).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].body["text"], "leak [redacted]");
+        assert_eq!(
+            events[1].body["text"],
+            format!("leak {old} and [redacted]"),
+            "a rotation through another handle was not picked up"
+        );
+        assert_eq!(f.log.health(), json!({"state": "on"}));
+    }
+
+    #[test]
+    fn t612_redaction_failure_is_fail_closed_and_visible() {
+        let f = fixture();
+        {
+            let db = rusqlite::Connection::open(f.dir.join("secrets.db")).unwrap();
+            db.execute("UPDATE secrets SET encrypted='not-json' WHERE rowid=1", [])
+                .unwrap();
+        }
+        f.log.record(
+            scope(),
+            "message",
+            json!({"text": format!("leak {}", f.named_values[0])}),
+            None,
+        );
+        assert!(
+            f.log
+                .read("p", "general", 1, i64::MAX, 100)
+                .unwrap()
+                .is_empty(),
+            "a failed redaction still stored the event"
+        );
+        let health = f.log.health();
+        assert_eq!(health["state"], "degraded", "{health}");
+    }
+
+    #[test]
+    fn t612_indexed_lookup_matches_row_semantics() {
+        let f = fixture();
+        let record = f.providers.get(&f.ids[7]).unwrap().expect("record gone");
+        assert_eq!(record.id, f.ids[7]);
+        assert!(f.providers.get("prv-missing").unwrap().is_none());
+        f.providers.delete(&f.ids[7]).unwrap();
+        assert!(f.providers.get(&f.ids[7]).unwrap().is_none());
+        assert_eq!(f.providers.list().unwrap().len(), PROVIDERS - 1);
     }
 }

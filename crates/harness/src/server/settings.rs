@@ -11,9 +11,12 @@ impl Api {
         match operation {
             GetSessionNaming => {
                 let settings = c.session_naming.get();
-                // The response never carries credentials: only the selected
-                // provider id and model name.
-                ok(json!({"model": settings.model}))
+                // The response never carries credentials or excerpts: only
+                // the selected provider id, model name and aggregate naming
+                // counters.
+                ok(json!(
+                    {"model": settings.model, "stats": c.naming_budget.report()}
+                ))
             }
             PutSessionNaming => {
                 let payload: Value = match serde_json::from_str(call.body) {

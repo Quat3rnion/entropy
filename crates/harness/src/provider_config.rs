@@ -320,6 +320,65 @@ impl fmt::Display for ProviderError {
 }
 impl std::error::Error for ProviderError {}
 
+const PROVIDER_COLUMNS: &str = "id, name, kind, model, endpoint, auth, protocol, models, enabled, context_windows, modalities, models_dev_provider, model_source, headers, request_timeout_secs, max_retries, retry_base_delay_ms, reasoning_effort, tls_skip_verify";
+
+/// Maps one providers row to a record. Shared by `list` and the indexed
+/// `get` so both return the same shape; keep in sync with PROVIDER_COLUMNS.
+fn provider_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderConfig> {
+    let kind: String = row.get(2)?;
+    let auth: String = row.get(5)?;
+    let protocol: String = row.get(6)?;
+    let models: String = row.get(7)?;
+    let enabled: i64 = row.get(8)?;
+    let windows: String = row.get(9)?;
+    let modalities: String = row.get(10)?;
+    let headers: String = row.get(13)?;
+    let reasoning_effort: String = row.get(17)?;
+    let tls_skip_verify: i64 = row.get(18)?;
+    Ok(ProviderConfig {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: if kind == "hosted" {
+            ProviderKind::Hosted
+        } else {
+            ProviderKind::Local
+        },
+        model: row.get(3)?,
+        endpoint: row.get(4)?,
+        auth: serde_json::from_str(&auth).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        protocol: match protocol.as_str() {
+            "anthropic" => ProviderProtocol::Anthropic,
+            "gemini" => ProviderProtocol::Gemini,
+            _ => ProviderProtocol::OpenAI,
+        },
+        models: serde_json::from_str(&models).unwrap_or_default(),
+        model_source: match row.get::<_, Option<String>>(12)?.as_deref() {
+            Some("provider") => Some(ModelSource::Provider),
+            Some("models.dev") => Some(ModelSource::ModelsDev),
+            _ => None,
+        },
+        context_windows: serde_json::from_str(&windows).unwrap_or_default(),
+        modalities: serde_json::from_str(&modalities).unwrap_or_default(),
+        models_dev_provider: row.get(11)?,
+        enabled: enabled != 0,
+        headers: serde_json::from_str(&headers).unwrap_or_default(),
+        request_timeout_secs: row
+            .get::<_, Option<i64>>(14)?
+            .filter(|value| *value > 0)
+            .map(|value| value as u64),
+        max_retries: row
+            .get::<_, Option<i64>>(15)?
+            .filter(|value| *value >= 0)
+            .map(|value| value as u32),
+        retry_base_delay_ms: row
+            .get::<_, Option<i64>>(16)?
+            .filter(|value| *value >= 0)
+            .map(|value| value as u64),
+        reasoning_effort: serde_json::from_str(&reasoning_effort).unwrap_or_default(),
+        tls_skip_verify: tls_skip_verify != 0,
+    })
+}
+
 pub struct ProviderStore {
     conn: Mutex<Connection>,
     secrets: Option<Arc<SecretStore>>,
@@ -635,70 +694,52 @@ impl ProviderStore {
     pub fn list(&self) -> Result<Vec<ProviderConfig>, ProviderError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, enabled, context_windows, modalities, models_dev_provider, model_source, headers, request_timeout_secs, max_retries, retry_base_delay_ms, reasoning_effort, tls_skip_verify FROM providers ORDER BY name")
+            .prepare(&format!(
+                "SELECT {PROVIDER_COLUMNS} FROM providers ORDER BY name"
+            ))
             .map_err(|e| ProviderError::Io(e.to_string()))?;
         let rows = stmt
-            .query_map([], |row| {
-                let kind: String = row.get(2)?;
-                let auth: String = row.get(5)?;
-                let protocol: String = row.get(6)?;
-                let models: String = row.get(7)?;
-                let enabled: i64 = row.get(8)?;
-                let windows: String = row.get(9)?;
-                let modalities: String = row.get(10)?;
-                let headers: String = row.get(13)?;
-                let reasoning_effort: String = row.get(17)?;
-                let tls_skip_verify: i64 = row.get(18)?;
-                Ok(ProviderConfig {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    kind: if kind == "hosted" {
-                        ProviderKind::Hosted
-                    } else {
-                        ProviderKind::Local
-                    },
-                    model: row.get(3)?,
-                    endpoint: row.get(4)?,
-                    auth: serde_json::from_str(&auth).map_err(|_| rusqlite::Error::InvalidQuery)?,
-                    protocol: match protocol.as_str() {
-                        "anthropic" => ProviderProtocol::Anthropic,
-                        "gemini" => ProviderProtocol::Gemini,
-                        _ => ProviderProtocol::OpenAI,
-                    },
-                    models: serde_json::from_str(&models).unwrap_or_default(),
-                    model_source: match row.get::<_, Option<String>>(12)?.as_deref() {
-                        Some("provider") => Some(ModelSource::Provider),
-                        Some("models.dev") => Some(ModelSource::ModelsDev),
-                        _ => None,
-                    },
-                    context_windows: serde_json::from_str(&windows).unwrap_or_default(),
-                    modalities: serde_json::from_str(&modalities).unwrap_or_default(),
-                    models_dev_provider: row.get(11)?,
-                    enabled: enabled != 0,
-                    headers: serde_json::from_str(&headers).unwrap_or_default(),
-                    request_timeout_secs: row
-                        .get::<_, Option<i64>>(14)?
-                        .filter(|value| *value > 0)
-                        .map(|value| value as u64),
-                    max_retries: row
-                        .get::<_, Option<i64>>(15)?
-                        .filter(|value| *value >= 0)
-                        .map(|value| value as u32),
-                    retry_base_delay_ms: row
-                        .get::<_, Option<i64>>(16)?
-                        .filter(|value| *value >= 0)
-                        .map(|value| value as u64),
-                    reasoning_effort: serde_json::from_str(&reasoning_effort).unwrap_or_default(),
-                    tls_skip_verify: tls_skip_verify != 0,
-                })
-            })
+            .query_map([], provider_row)
             .map_err(|e| ProviderError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| ProviderError::Io(e.to_string()))
     }
 
+    /// Indexed lookup: the primary key resolves one row without reading the
+    /// rest of the table. Returns the same record shape as `list`.
     pub fn get(&self, id: &str) -> Result<Option<ProviderConfig>, ProviderError> {
-        Ok(self.list()?.into_iter().find(|provider| provider.id == id))
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {PROVIDER_COLUMNS} FROM providers WHERE id = ?1"
+            ))
+            .map_err(|e| ProviderError::Io(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![id], provider_row)
+            .map_err(|e| ProviderError::Io(e.to_string()))?;
+        rows.next()
+            .transpose()
+            .map_err(|e| ProviderError::Io(e.to_string()))
+    }
+
+    /// Minimal (id, auth) pairs for redaction snapshots; the catalog columns
+    /// stay unparsed.
+    pub(crate) fn auth_sources(&self) -> Result<Vec<(String, AuthSource)>, ProviderError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id, auth FROM providers")
+            .map_err(|e| ProviderError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let auth: String = row.get(1)?;
+                Ok((
+                    row.get(0)?,
+                    serde_json::from_str(&auth).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                ))
+            })
+            .map_err(|e| ProviderError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| ProviderError::Io(e.to_string()))
     }
 
     pub fn delete(&self, id: &str) -> Result<(), ProviderError> {

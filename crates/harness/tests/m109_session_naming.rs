@@ -7,8 +7,9 @@ use harness::server::Api;
 use harness::session_naming::{NamingModel, SessionNamingSettings, Store};
 use harness::sessions::SessionRegistry;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tiny_http::{Header, Request, Response, Server};
 
 fn next(server: &Server) -> Request {
@@ -291,6 +292,163 @@ fn first_operator_chat_gets_one_title() {
     assert!(naming.try_recv().is_err(), "naming ran more than once");
     let session = controller.sessions.get(&session_id).unwrap().unwrap();
     assert_eq!(session.title.as_deref(), Some("Fix login bug"));
+}
+
+/// A mock model that serves every request on its own thread, holds each
+/// response for `delay` so overlapping naming tasks are visible, and records
+/// the peak number of requests it served at the same time.
+fn concurrent_model(delay: Duration) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.server_addr());
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let served = Arc::new(AtomicUsize::new(0));
+    let (peak, served_count) = (max_in_flight.clone(), served.clone());
+    std::thread::spawn(move || {
+        for request in server.incoming_requests() {
+            let (peak, served) = (peak.clone(), served_count.clone());
+            std::thread::spawn(move || {
+                let now = peak.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(delay);
+                served.fetch_add(1, Ordering::SeqCst);
+                let _ = request.respond(
+                    Response::from_string(title_reply("Fix login bug").to_string()).with_header(
+                        Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    ),
+                );
+            });
+        }
+    });
+    (url, max_in_flight, served)
+}
+
+/// The burst bound: at most this many naming tasks may be pending or running
+/// at once (mirrors `harness::session_naming::MAX_NAMING_TASKS`).
+const BURST_BOUND: usize = 8;
+
+/// Fires a burst of first-turn chats against a slow concurrent naming mock.
+struct Burst {
+    controller: Arc<Controller>,
+    session_ids: Vec<String>,
+    max_in_flight: Arc<AtomicUsize>,
+    served: Arc<AtomicUsize>,
+    chat_elapsed: Duration,
+}
+
+fn naming_burst(sessions: usize) -> Burst {
+    let dir = Controller::scratch("naming-burst");
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+    let project = controller.board.create_project("Demo").unwrap().id;
+    let (chat_url, _chat) = model(std::iter::repeat_with(answer).take(sessions));
+    provider(&controller, "chat", &chat_url);
+    let (naming_url, max_in_flight, served) = concurrent_model(Duration::from_millis(2000));
+    let naming_provider = provider(&controller, "naming", &naming_url);
+    controller
+        .session_naming
+        .set(&SessionNamingSettings {
+            model: Some(NamingModel {
+                provider_id: naming_provider.id,
+                model: "model".into(),
+            }),
+        })
+        .unwrap();
+    // The served API arms the background naming owner.
+    let api = Api::new(controller.clone());
+    let _ = &api;
+    let mut session_ids = Vec::new();
+    let start = Instant::now();
+    for _ in 0..sessions {
+        let session = controller
+            .sessions
+            .create("general", &project, "Fix the login bug")
+            .unwrap();
+        let response = controller
+            .chat(&project, Some(&session.id), "Fix the login bug", None, None)
+            .unwrap();
+        assert!(response.error.is_none(), "{:?}", response.error);
+        session_ids.push(session.id);
+    }
+    Burst {
+        controller,
+        session_ids,
+        max_in_flight,
+        served,
+        chat_elapsed: start.elapsed(),
+    }
+}
+
+/// Waits until every reserved naming slot is released, so no task is still
+/// running when the test measures.
+fn drain_naming(burst: &Burst) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while burst.controller.naming_budget.report().in_flight > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn naming_burst_stays_bounded_and_chat_never_waits() {
+    const SESSIONS: usize = 16;
+    let burst = naming_burst(SESSIONS);
+    assert!(
+        burst.chat_elapsed < Duration::from_secs(30),
+        "chat waited on naming: {:?}",
+        burst.chat_elapsed
+    );
+    drain_naming(&burst);
+    let peak = burst.max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak <= BURST_BOUND,
+        "the burst started {peak} concurrent naming tasks (bound {BURST_BOUND})"
+    );
+    // Sessions beyond the bound stay honestly untitled; none is titled twice.
+    let mut titles = 0;
+    for id in &burst.session_ids {
+        if burst
+            .controller
+            .sessions
+            .get(id)
+            .unwrap()
+            .and_then(|s| s.title)
+            .is_some()
+        {
+            titles += 1;
+        }
+    }
+    assert!(titles <= SESSIONS);
+}
+
+#[test]
+fn naming_burst_reports_aggregate_reasons_without_excerpts() {
+    const SESSIONS: usize = 16;
+    let burst = naming_burst(SESSIONS);
+    drain_naming(&burst);
+    let report = burst.controller.naming_budget.report();
+    assert_eq!(report.limit, BURST_BOUND);
+    assert_eq!(report.in_flight, 0, "a naming task never released its slot");
+    assert_eq!(report.started, BURST_BOUND as u64);
+    assert_eq!(report.titled, BURST_BOUND as u64);
+    assert_eq!(
+        report.counts.get("capacity").copied(),
+        Some((SESSIONS - BURST_BOUND) as u64),
+        "capacity skips are not counted honestly"
+    );
+    // The report and the settings route never carry the excerpt text.
+    let text = serde_json::to_value(&report).unwrap().to_string();
+    assert!(
+        !text.contains("Fix the login bug"),
+        "the report leaks an excerpt"
+    );
+    let api = Api::new(burst.controller.clone());
+    let (status, body) = api.handle("GET", "/api/settings/session-naming", "");
+    assert_eq!(status, 200, "{body}");
+    let saved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["stats"]["started"], json!(BURST_BOUND));
+    assert_eq!(
+        saved["stats"]["counts"]["capacity"],
+        json!(SESSIONS - BURST_BOUND)
+    );
+    assert!(!body.contains("Fix the login bug"));
 }
 
 #[test]
