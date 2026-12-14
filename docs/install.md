@@ -357,12 +357,14 @@ is deleted. Keep backups private because they can contain secrets.
    a custom listen address, set `ENTROPY_LISTEN` to that address. The
    restore script uses `ss` from `iproute2` to check the port. It also checks
    `entropy.service` if systemd is available.
-2. Set `ENTROPY_STATE_DIR` to a fresh state directory. Run
-   `./scripts/restore.sh <backup-directory>`. You can also pass a `latest`
-   pointer file. With no argument, the script uses
+2. Set `ENTROPY_STATE_DIR` to a fresh state directory. The script refuses
+   a target that already holds files, so unrelated old state cannot survive
+   a restore. Run `./scripts/restore.sh <backup-directory>`. You can also
+   pass a `latest` pointer file. With no argument, the script uses
    `/arboretum/entropy-backup/latest`.
 3. The script requires `MANIFEST.json`. It checks all file sizes, checksums,
-   and database integrity before it copies files. Backups from earlier
+   and database integrity before it copies files, and a failed check leaves
+   the target directory untouched. Backups from earlier
    versions that do not have a manifest cannot be restored by this script.
 4. Reconcile claims and remote effects before you resume dispatch. See
    [the recovery checklist](evidence/M8.2-reconcile.md).

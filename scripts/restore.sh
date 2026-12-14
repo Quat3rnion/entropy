@@ -51,6 +51,20 @@ check_stopped() {
 check_stopped
 python3 "$SCRIPTS/backup-state.py" verify "$SOURCE" "$STATE" "$LOGS"
 check_stopped
+python3 - "$STATE" <<'PY'
+import os
+import sys
+
+state = sys.argv[1]
+try:
+    with os.scandir(state) as entries:
+        if next(entries, None) is not None:
+            sys.exit(f"State directory {state} is not empty. Restore to a fresh state directory.")
+except FileNotFoundError:
+    pass  # The target will be created below.
+except OSError as error:
+    sys.exit(f"Cannot inspect the restore target: {error}")
+PY
 echo "restoring $SOURCE into $STATE"
 mkdir -p "$STATE"
 if [ -d "$SOURCE/state" ]; then
