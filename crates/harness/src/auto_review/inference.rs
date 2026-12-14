@@ -80,6 +80,9 @@ impl fmt::Display for ReviewError {
                     "The reviewer model response stream ended before the completion marker; \
                      the request may have run and was not retried.",
                 ),
+                ModelOnlyFailure::StreamTooLarge => f.write_str(
+                    "The reviewer response stream exceeded the 2 MiB size limit. The request was not retried.",
+                ),
                 ModelOnlyFailure::Response => f.write_str(
                     "The reviewer model response exceeded the size limit or could not be \
                      decoded; the request may have run and was not retried.",
@@ -1129,6 +1132,46 @@ mod tests {
         }
         assert!(server.try_recv().unwrap().is_none());
         assert_eq!(f.c.usage.summary_all().unwrap().records, 5);
+    }
+
+    #[test]
+    fn reviewer_accepts_framed_stream_but_reports_wire_limit() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let f = Fixture::new(&server);
+        let input = f.input("");
+        let frame = format!(
+            "data: {}\n\n",
+            json!({
+                "id":"x".repeat(128), "object":"chat.completion.chunk",
+                "choices":[{"delta":{"reasoning_content":"a"}}]
+            })
+        );
+        let tail = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices":[{"delta":{"content":APPROVE},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":13,"completion_tokens":2048}
+            })
+        );
+        let send = |body: String| {
+            let response = Response::from_string(body).with_header(
+                tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+            );
+            let session = f.session();
+            capture(&server, response, || {
+                f.prepare(&input)?
+                    .admit_matching(&f.c, &input, &session, || true)?
+                    .run()
+            })
+            .0
+        };
+        let normal = frame.repeat(2000) + &tail;
+        assert!(normal.len() > 256 * 1024);
+        assert_eq!(send(normal).unwrap(), APPROVE);
+        let oversized = format!(":{}\n\n{tail}", "x".repeat(2 * 1024 * 1024));
+        let error = send(oversized).unwrap_err().to_string();
+        assert!(error.contains("size limit"), "{error}");
+        assert!(!error.contains("completion marker"));
     }
 
     #[test]

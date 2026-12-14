@@ -351,6 +351,10 @@ fn provider_client(
     builder
 }
 
+// SSE repeats the provider's JSON envelope for each token. Allow up to
+// 1 KiB per requested token on average, without relaxing the plain JSON cap.
+const MODEL_ONLY_STREAM_BYTES: usize = 2 * 1024 * 1024;
+
 /// A synchronous facade for the provider request and its body. Dropping the
 /// selected I/O future on Stop closes our stream without abandoning a thread.
 struct RequestIo<'a> {
@@ -359,6 +363,7 @@ struct RequestIo<'a> {
     cancellation: Option<&'a crate::subagents::Cancellation>,
     partial_usage: std::cell::RefCell<Option<UsageSample>>,
     response_limit: Option<usize>,
+    stream_limit_hit: std::cell::Cell<bool>,
     unexpected_output: std::cell::Cell<bool>,
 }
 
@@ -385,6 +390,7 @@ impl<'a> RequestIo<'a> {
             cancellation,
             partial_usage: Default::default(),
             response_limit,
+            stream_limit_hit: Default::default(),
             unexpected_output: Default::default(),
         })
     }
@@ -467,10 +473,12 @@ impl<'a> RequestIo<'a> {
                     else {
                         return Ok(0);
                     };
-                    self.remaining = self
-                        .remaining
-                        .checked_sub(chunk.len())
-                        .ok_or_else(|| io::Error::other("Provider response is too large."))?;
+                    self.remaining = self.remaining.checked_sub(chunk.len()).ok_or_else(|| {
+                        // Protocol completion checks otherwise collapse read
+                        // failures into a missing completion marker.
+                        self.io.stream_limit_hit.set(true);
+                        io::Error::other("Provider response is too large.")
+                    })?;
                     self.pending = Cursor::new(chunk.to_vec());
                 }
             }
@@ -480,7 +488,9 @@ impl<'a> RequestIo<'a> {
                 io: self,
                 response,
                 pending: Cursor::default(),
-                remaining: self.response_limit.unwrap_or(usize::MAX),
+                remaining: self
+                    .response_limit
+                    .map_or(usize::MAX, |_| MODEL_ONLY_STREAM_BYTES),
             }),
             on_data,
         )
@@ -521,6 +531,7 @@ pub(crate) enum ModelOnlyFailure {
     Timeout,
     /// The response stream ended before its completion marker.
     StreamIncomplete,
+    StreamTooLarge,
     /// The response exceeded the size limit or could not be decoded.
     Response,
     /// The reply arrived but its usage could not be settled.
@@ -710,7 +721,11 @@ impl ModelOnlyTurn {
                         sample
                     });
                     return Err(ModelOnlyRequestError::Uncertain(
-                        failure_category(&error),
+                        if self.0.stream_limit_hit.get() {
+                            ModelOnlyFailure::StreamTooLarge
+                        } else {
+                            failure_category(&error)
+                        },
                         sample,
                     ));
                 }
