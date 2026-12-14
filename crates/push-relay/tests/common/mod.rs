@@ -22,6 +22,7 @@ pub struct FakeDelivery {
     attempts: Mutex<Vec<Attempt>>,
     script: Mutex<std::collections::VecDeque<Result<(), DeliveryError>>>,
     hook: Mutex<Option<Box<dyn Fn(&BTreeMap<String, String>) + Send + Sync>>>,
+    delay: Mutex<std::time::Duration>,
 }
 
 impl FakeDelivery {
@@ -30,7 +31,13 @@ impl FakeDelivery {
             attempts: Mutex::new(Vec::new()),
             script: Mutex::new(std::collections::VecDeque::new()),
             hook: Mutex::new(None),
+            delay: Mutex::new(std::time::Duration::ZERO),
         })
+    }
+
+    /// Make every `send` block for this long, simulating a slow transport.
+    pub fn set_delay(&self, delay: std::time::Duration) {
+        *self.delay.lock().unwrap() = delay;
     }
 
     /// Queue the result for the next `send` call.
@@ -66,6 +73,10 @@ impl FakeDelivery {
 impl Delivery for FakeDelivery {
     fn send(&self, token: &str, data: &BTreeMap<String, String>) -> Result<(), DeliveryError> {
         let result = self.script.lock().unwrap().pop_front();
+        let delay = *self.delay.lock().unwrap();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let hook = self.hook.lock().unwrap().take();
         if let Some(hook) = hook {
             hook(data);

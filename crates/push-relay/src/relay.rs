@@ -18,12 +18,14 @@
 //!
 //! State lives in one SQLite file kept separate from the harness database.
 //! Bindings expire, request bodies and fields are bounded, per-source request
-//! rates are capped, challenges are single use and tokens the transport
-//! reports as unregistered are pruned.
+//! rates are capped, challenges are single use, tokens the transport
+//! reports as unregistered are pruned, and concurrent wake sends are capped
+//! so a slow transport sheds overflow instead of queueing it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -68,6 +70,11 @@ pub struct RelayConfig {
     /// the cap is full of live windows, a new source key is refused until an
     /// old window expires.
     pub rate_limit_state_cap: usize,
+    /// Maximum number of wake deliveries in flight. Keep this below the
+    /// number of request worker threads: the reserved worker keeps install
+    /// endpoints (enroll, complete, revoke) servable during a wake flood.
+    /// Overflowing wakes are shed as retryable, never queued or replayed.
+    pub max_concurrent_wake_sends: usize,
 }
 
 impl Default for RelayConfig {
@@ -79,6 +86,7 @@ impl Default for RelayConfig {
             rate_limit_window_secs: 10,
             max_body_bytes: 8_192,
             rate_limit_state_cap: RATE_STATE_CAP,
+            max_concurrent_wake_sends: 3,
         }
     }
 }
@@ -715,6 +723,59 @@ impl RateLimiter {
 }
 
 // ---------------------------------------------------------------------------
+// Wake send gate
+// ---------------------------------------------------------------------------
+
+/// Caps concurrent wake deliveries so a slow transport cannot turn a wake
+/// burst into an unbounded worker queue. The cap stays below the worker
+/// count, which reserves a worker for install endpoints; enrollment sends
+/// are not gated at all. Overflowing wakes are shed immediately as retryable:
+/// never queued, never replayed by the relay.
+struct SendGate {
+    limit: usize,
+    inflight: AtomicUsize,
+}
+
+impl SendGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            inflight: AtomicUsize::new(0),
+        }
+    }
+
+    /// Reserves a send slot when one is free. `None` sheds the caller.
+    fn try_acquire(&self) -> Option<SendSlot<'_>> {
+        let mut observed = self.inflight.load(Ordering::Acquire);
+        loop {
+            if observed >= self.limit {
+                return None;
+            }
+            match self.inflight.compare_exchange_weak(
+                observed,
+                observed + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(SendSlot { gate: self }),
+                Err(current) => observed = current,
+            }
+        }
+    }
+}
+
+/// A reserved wake send slot. Releases the slot on drop.
+struct SendSlot<'a> {
+    gate: &'a SendGate,
+}
+
+impl Drop for SendSlot<'_> {
+    fn drop(&mut self) {
+        self.gate.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // HTTP boundary
 // ---------------------------------------------------------------------------
 
@@ -825,6 +886,13 @@ fn respond_error(request: tiny_http::Request, status: u16, code: &str) -> std::i
     respond_json(request, status, &format!(r#"{{"error":"{code}"}}"#), None)
 }
 
+/// The wake gate is full: shed the request as retryable with a retry hint.
+/// Nothing was delivered, the binding stays active and the relay will not
+/// replay the wake; the controller decides when to retry.
+fn respond_overload(request: tiny_http::Request) -> std::io::Result<()> {
+    respond_json(request, 503, r#"{"error":"delivery_retryable"}"#, Some(1))
+}
+
 fn respond_store_error(request: tiny_http::Request, error: StoreError) -> std::io::Result<()> {
     match error {
         StoreError::Conflict => respond_error(request, 409, "registration_conflict"),
@@ -849,6 +917,7 @@ pub struct RelayHttp {
     unifiedpush: Option<Arc<dyn Delivery>>,
     config: RelayConfig,
     rate: RateLimiter,
+    wake_gate: SendGate,
 }
 
 impl RelayHttp {
@@ -867,12 +936,14 @@ impl RelayHttp {
             config.rate_limit_window_secs,
             config.rate_limit_state_cap,
         );
+        let wake_gate = SendGate::new(config.max_concurrent_wake_sends);
         Self {
             store,
             fcm,
             unifiedpush,
             config,
             rate,
+            wake_gate,
         }
     }
 
@@ -1196,6 +1267,12 @@ impl RelayHttp {
             .wake(&wake.controller_id, &wake.registration_id, &capability, now)
         {
             Ok(WakeOutcome::Wakeable { binding_id, target }) => {
+                // Bound the queue: when every wake send slot is busy, shed as
+                // retryable instead of blocking a worker on a slow transport.
+                // The binding stays active and nothing is delivered or replayed.
+                let Some(_slot) = self.wake_gate.try_acquire() else {
+                    return respond_overload(request);
+                };
                 let mut data = BTreeMap::new();
                 data.insert("kind".to_string(), "wake".to_string());
                 data.insert("binding_id".to_string(), binding_id.clone());
