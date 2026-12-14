@@ -63,7 +63,7 @@ test('quickLabel and autoRunOffered', () => {
   assert.equal(autoRunOffered('running'), false);
   assert.equal(autoRunOffered('done'), false);
   assert.equal(autoRunOffered('ready'), true);
-  assert.equal(autoRunOffered('review'), true);
+  assert.equal(autoRunOffered('review'), false);
 });
 
 // 2.06: a card's hold, owner and blockers are in its accessible name, so they do not depend on color.

@@ -40,6 +40,17 @@ confirm the reviewer again. Sign-off does not replace required publication
 checks. If automatic review cannot finish, inspect the card and use the
 manual review controls.
 
+For a card already in **Review**, open **Workflow**. Expand **Candidate
+diff** to inspect the patch or add inline comments. Collapse it to reach
+the decision controls. To ask the configured reviewer to check the current
+verified candidate, select **Run review** and confirm. This does not start
+a new implementation attempt.
+
+The controller applies the reviewer's decision. Approval can complete the
+card or request publication, including auto-merge if the project permits it.
+A request for changes can start a new implementation attempt. Check
+**Adversarial review records** for the result before you take further action.
+
 In a patch-only project, a prerequisite can reach Done before its patch
 lands. A dependent child waits until Entropy can verify the prerequisite
 change in the Git base for that child. Entropy does not apply the patch

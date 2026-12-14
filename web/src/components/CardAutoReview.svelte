@@ -27,7 +27,7 @@
     for (const e of events ?? []) {
       if (e.card_id !== card.id) continue;
       const dispatched = e.kind === 'auto_review.rework_dispatched', blocked = e.kind === 'auto_review.rework_needs_operator';
-      if (!dispatched && !blocked && !['auto_review.claimed', 'auto_review.finished', 'auto_review.stopped'].includes(e.kind)) continue;
+      if (!dispatched && !blocked && !['auto_review.claimed', 'auto_review.finished', 'auto_review.stopped', 'manual_review.claimed', 'manual_review.finished'].includes(e.kind)) continue;
       try {
         const d = JSON.parse(e.detail);
         if (dispatched || blocked) {
@@ -44,7 +44,7 @@
           (stopped ? d.result !== 'needs_operator' || Object.hasOwn(d, 'reviewer_session') || Object.hasOwn(d, 'verdict') : !id(d.reviewer_session))) {
           unreadable = true; continue;
         }
-        const finished = e.kind === 'auto_review.finished' || stopped;
+        const finished = e.kind === 'auto_review.finished' || e.kind === 'manual_review.finished' || stopped;
         const outcome = finished && Object.hasOwn(outcomes, d.result) ? outcomes[d.result] : null;
         const v = outcome && d.result !== 'stale' && d.verdict;
         const verdict = v && Object.hasOwn(verdicts, v.decision) && typeof v.rationale === 'string' && Array.isArray(v.findings) ? v : null;

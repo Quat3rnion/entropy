@@ -9,14 +9,27 @@ const event = (kind, detail) => ({kind: `auto_review.${kind}`, detail: JSON.stri
 const approval = {decision: 'approve', rationale: 'The candidate passes the required checks.', findings: []};
 const finished = (result, verdict, extra = {}) => event('finished', {...claim, result, verdict, reason: 'Recorded outcome.', ...extra});
 
-async function open(t, rows) {
+async function open(t, rows, run = null) {
   const fake = controller(t.page, 'card-auto-review');
   const card = {...t.data.cards[0], title: 'Check the release candidate', status: 'review'};
   await fake.json('GET /api/board', {cards: [card], decisions: []});
   await fake.json('GET /api/projects/{project}/cards', [card]);
   await fake.json('GET /api/cards/{card}', card);
-  await fake.json('GET /api/cards/{card}/review/comments', {attempt_id: 'attempt-2', attempts: [{id: 'attempt-1', number: 1}, {id: 'attempt-2', number: 2}],
-    history: [], comments: [], checks: {regression: 'passed', base: 'passed'}, patch: '', publish_policy: 'patch_only'});
+  const review = {attempt_id: 'attempt-2', attempts: [{id: 'attempt-1', number: 1}, {id: 'attempt-2', number: 2}],
+    history: [], comments: [], checks: {regression: 'passed', base: 'passed'}, patch: '', publish_policy: 'patch_only'};
+  if (run) {
+    review.checks.candidate_revision = revision;
+    review.publish_policy = 'auto_merge';
+    run.review = review;
+    await fake.route('GET /api/auth/state', r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'rae', name: 'Rae', role: run.role ?? 'operator'}}));
+    await fake.json('GET /api/projects/{project}/settings', {project_id: card.project_id, publish_policy: review.publish_policy,
+      enforced_by: 'controller', auto_triage: false, auto_review_profile: run.unconfigured ? null : claim.reviewer_profile});
+    await fake.route('POST /api/cards/{card}/review/run', r => {
+      run.calls.push(r.request().postDataJSON());
+      return run.respond(r);
+    });
+  }
+  await fake.json('GET /api/cards/{card}/review/comments', review);
   await fake.route('GET /api/cards/{card}/events', r => rows === null ? json(r, {error: 'Unavailable'}, 503)
     : json(r, rows.map((row, i) => ({seq: i + 1, at: card.created_at, card_id: card.id, ...row}))));
   await t.open(); await t.openDrawer(card.title);
@@ -26,6 +39,70 @@ async function open(t, rows) {
 }
 
 module.exports = suite('card-auto-review', [
+  {name: 'operator review receipt shows the verdict and prevents a duplicate request', needs: ['cards'], fn: async t => {
+    const run = {calls: []};
+    const panel = await open(t, [{...finished('needs_operator', approval), kind: 'manual_review.finished'}], run);
+    await panel.getByText('Operator needed', {exact: true}).click();
+    await panel.getByText(approval.rationale).waitFor();
+    assert.equal(await t.page.getByRole('button', {name: 'Run review', exact: true}).count(), 0);
+  }},
+  {name: 'Run review confirms and applies the current verdict once, then reloads publication', needs: ['cards'], viewports: ['desktop','mobile'], fn: async t => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const run = {calls: [], respond: async r => {
+      await gate;
+      run.review.publish_requested = {attempt_id: claim.attempt_id, policy: 'auto_merge'};
+      return json(r, {status: 'publication_requested', message: 'Publication requested.'});
+    }};
+    await open(t, [], run);
+    const panel = t.page.getByRole('region', {name: 'Run adversarial review'});
+    const start = panel.getByRole('button', {name: 'Run review', exact: true});
+    await start.waitFor();
+    assert.equal(await t.page.locator('[data-autorun-go]').count(), 0);
+    await start.focus(); await t.page.keyboard.press('Enter');
+    const confirm = panel.getByRole('button', {name: 'Confirm and apply verdict'});
+    await confirm.waitFor();
+    assert.match(await panel.innerText(), /Auto-merge:[\s\S]*rework/);
+    assert.equal(run.calls.length, 0);
+    assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await panel.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await t.shot(`run-review-confirm-${t.vpName}.png`);
+    try {
+      await t.page.keyboard.press('Enter');
+      await panel.getByText(/Review in progress/).waitFor();
+      assert.equal(await panel.getByRole('button').count(), 0);
+    } finally { release(); }
+    await panel.getByText('Publication requested.', {exact: true}).waitFor();
+    await t.page.locator('[data-publish-requested]').waitFor();
+    assert.equal(await start.count(), 0);
+    assert.deepEqual(run.calls, [{attempt_id: claim.attempt_id, candidate_revision: revision, publish_policy: 'auto_merge'}]);
+  }},
+  {name: 'Run review drops confirmation on candidate change and shows controller conflicts', needs: ['cards'], allowResourceErrors: true, fn: async t => {
+    const run = {calls: [], respond: r => json(r, {error: 'Candidate is no longer current.'}, 409)};
+    await open(t, [], run);
+    const panel = t.page.getByRole('region', {name: 'Run adversarial review'});
+    const start = panel.getByRole('button', {name: 'Run review', exact: true});
+    await start.press('Enter');
+    await panel.getByRole('button', {name: 'Confirm and apply verdict'}).waitFor();
+    run.review.checks.candidate_revision = 'b'.repeat(40);
+    await panel.getByText('b'.repeat(12), {exact: true}).waitFor({timeout: 12000});
+    assert.equal(run.calls.length, 0);
+    await start.press('Enter');
+    await panel.getByRole('button', {name: 'Confirm and apply verdict'}).press('Enter');
+    await panel.getByRole('alert').filter({hasText: 'Candidate is no longer current'}).waitFor();
+    assert.equal(run.calls.length, 1);
+  }},
+  ...[{role: 'viewer'}, {unconfigured: true}].map(options => ({
+    name: `Run review is disabled for ${options.role ?? 'missing reviewer'}`, needs: ['cards'], viewports: ['desktop','mobile'], fn: async t => {
+      const run = {...options, calls: []};
+      await open(t, [], run);
+      const panel = t.page.getByRole('region', {name: 'Run adversarial review'});
+      assert.ok(await panel.getByRole('button', {name: 'Run review', exact: true}).isDisabled());
+      if (options.role) await panel.locator('[data-role-need="operator"]').waitFor();
+      else await panel.getByText(/No reviewer configured/).waitFor();
+      assert.equal(run.calls.length, 0);
+    },
+  })),
   {name: 'rework receipts attach only to the preceding rejection and preserve its findings', needs: ['cards'], viewports: ['desktop','mobile'], fn: async t => {
     const rejected = {decision: 'request_changes', rationale: 'Handle missing input.', findings: ['Add a missing-input test.']};
     const reason = 'The verified predecessor could not be opened exactly. Review it manually.';

@@ -243,6 +243,7 @@ impl Board {
             implementer: bound.pending.implementer,
             reviewer: bound.pending.reviewer,
             work_policy_stamp: bound.pending.work_policy_stamp,
+            manual: false,
         }))
     }
 }

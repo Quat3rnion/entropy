@@ -934,6 +934,7 @@ mod tests {
                     fingerprint,
                 },
                 work_policy_stamp: "fixture-policy".into(),
+                manual: false,
             };
             Self {
                 c,

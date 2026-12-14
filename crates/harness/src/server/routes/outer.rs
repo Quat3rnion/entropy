@@ -247,6 +247,9 @@ group! {
     GetCardsCardReviewComments {
         ("GET", "/api/cards/{card}/review/comments", Viewer),
     }
+    PostCardsCardReviewRun {
+        ("POST", "/api/cards/{card}/review/run", Operator, Json("RunReview"), "200", "RunReviewResult"),
+    }
     PostCardsCardReviewComments {
         ("POST", "/api/cards/{card}/review/comments", Operator),
     }

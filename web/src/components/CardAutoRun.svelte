@@ -12,6 +12,7 @@
   import {api, post, enc} from '../lib/api.js';
   import {DEFAULT_ATTEMPTS, MAX_ATTEMPTS, attemptsProblem, attemptsPayload, autoRunView} from '../lib/autorun.js';
   import {shortId} from '../lib/format.js';
+  import {autoRunOffered} from '../lib/boardText.js';
   let {card, onrunning = undefined} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   let attempts = $state(String(DEFAULT_ATTEMPTS)), view = $state(null), err = $state('');
@@ -39,7 +40,8 @@
   // 1.06: a run holds the card's own key, so a run on another card or another long action elsewhere does not block this one,
   // and a second press on this card (here or from the board) starts nothing.
   const running = $derived(isBusy(`card:${card.id}`));
-  const disabled = $derived(running || ui.moving[card.id] || !!required || !!problem ||
+  const offered = $derived(autoRunOffered(card.status));
+  const disabled = $derived(!offered || running || ui.moving[card.id] || !!required || !!problem ||
     (external && (!!acpNeed || !!unsupported || blocked || !options.some(o => o.value === agent))));
 
   async function run() {
@@ -73,6 +75,7 @@
 </script>
 
 <div class="autorun" data-autorun={card.id}>
+  {#if offered}
   <label class="check"><input type="checkbox" bind:checked={external} disabled={running || !!required || (!!acpNeed && !external)}> Use an ACP agent</label>
   <RoleNeed need={acpNeed} role="operator" what="ACP card runs" />
   {#if external}
@@ -97,6 +100,7 @@
   </form>
   {#if problem}<p class="hint bad-t xs" id="ae-{uid}" data-problem>{problem}</p>{/if}
   <p class="hint xs">Failed runs in a row before the controller stops.<InfoNote topic="automatic runs" id="ah-{uid}" data-autorun-note>The controller runs the agent, verifies the result and moves the card to review, or blocks it. After this many failed runs in a row, it stops retrying.</InfoNote></p>
+  {/if}
   {#if running}<p class="hint" aria-live="polite" data-autorun-running>The controller is running the card. This can take minutes.</p>{/if}
   {#if err}<p class="note bad" role="alert" data-autorun-error>{err}</p>
   {:else if view}

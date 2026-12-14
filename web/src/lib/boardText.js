@@ -69,8 +69,8 @@ export function queueDecision(row) {
 const QUICK_LABEL = {ready: 'Mark ready', review: 'Request review', pause: 'Pause', resume: 'Resume'};
 export const quickLabel = a => QUICK_LABEL[a] ?? (a ? a[0].toUpperCase() + a.slice(1) : '');
 
-// Automatic runs are offered until the card is finished. A running card already has a run, so the form would do nothing.
-const NO_AUTORUN = new Set(['done', 'canceled', 'archived', 'plan_ready', 'running']);
+// Review acts on the verified candidate instead of starting another implementation run.
+const NO_AUTORUN = new Set(['done', 'canceled', 'archived', 'plan_ready', 'running', 'review']);
 export const autoRunOffered = status => !NO_AUTORUN.has(status);
 
 // 2.06: the open dependencies of a card, in words. Three names at most, so a long list stays readable.

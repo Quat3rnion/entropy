@@ -1081,6 +1081,37 @@ impl Api {
             None => return (401, json!({"error": "sign in required"}).to_string()),
         };
         let result = match operation {
+            PostCardsCardReviewRun => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct RunReview {
+                    attempt_id: String,
+                    candidate_revision: String,
+                    publish_policy: String,
+                }
+                let request: RunReview = match serde_json::from_str(body) {
+                    Ok(request) => request,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                if request.attempt_id.is_empty()
+                    || request.candidate_revision.is_empty()
+                    || Policy::from_key(&request.publish_policy).is_none()
+                {
+                    return bad("Select a verified candidate and a valid publication policy.");
+                }
+                if self.controller.on_phone() {
+                    return bad("Run the reviewer on a desktop controller.");
+                }
+                self.controller
+                    .run_review_now(
+                        card,
+                        &request.attempt_id,
+                        &request.candidate_revision,
+                        &request.publish_policy,
+                    )
+                    .map(ok)
+                    .map_err(BoardError::ReviewConflict)
+            }
             GetCardsCardReviewComments => board.review_state(card).map(|mut state| {
                 if self.controller.on_phone() {
                     state["phone_branch"] =

@@ -124,6 +124,37 @@ impl Fixture {
 }
 
 #[test]
+fn run_review_requires_the_current_candidate_and_an_operator() {
+    let f = Fixture::new();
+    f.run(7, 70);
+    let review = f.review();
+    let payload = json!({
+        "attempt_id": review["attempt_id"],
+        "candidate_revision": review["checks"]["candidate_revision"],
+        "publish_policy": review["publish_policy"]
+    });
+    assert_eq!(f.request("POST", "run", json!({}), None).0, 400);
+    let (status, problem) = f.request("POST", "run", payload.clone(), None);
+    assert_eq!(status, 409, "{problem}");
+    assert!(problem["error"].is_string());
+    assert_eq!(f.review(), review);
+    assert_eq!(f.api.controller.board.attempts(&f.card).unwrap().len(), 1);
+
+    let auth = &f.api.controller.auth;
+    let password = "test-password-for-review";
+    auth.set_password("owner", harness::auth::Role::Owner, password)
+        .unwrap();
+    auth.set_password("viewer", harness::auth::Role::Viewer, password)
+        .unwrap();
+    let viewer = auth.authenticate("viewer", password).unwrap().unwrap();
+    auth.set_required(true).unwrap();
+    assert_eq!(
+        f.request("POST", "run", payload, Some(&viewer.token)).0,
+        403
+    );
+}
+
+#[test]
 fn comments_follow_the_verified_attempt_and_feed_the_next_model_request() {
     let f = Fixture::new();
     f.run(7, 70);

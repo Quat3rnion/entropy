@@ -1,0 +1,1 @@
+import{_c as e,cc as t,hc as n,nc as r,yc as i}from"./index-CkVjSV5E.js";var a=i(null),o=n({open:!1});function s(n,i){t(()=>{let t={view:n,read:i};return e(a,t),()=>{r(a)===t&&e(a,null)}})}function c(e){return r(a)?.view===e?r(a).read():{}}export{s as n,c as r,o as t};

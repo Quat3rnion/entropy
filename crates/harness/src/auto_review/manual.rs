@@ -1,0 +1,448 @@
+//! Explicit operator-run review of one verified candidate.
+//!
+//! The manual path reuses the automatic review's evidence, independence,
+//! budget and verdict machinery, but it never requires the original
+//! autonomous binding, never emits autonomous events, and fences the exact
+//! attempt, revision and publication policy the operator confirmed.
+
+use super::inference::{PreparedReview, ReviewError};
+use crate::board::review::automation::ManualPreflight;
+use crate::controller::Controller;
+use crate::policy::Policy;
+use crate::sessions::SessionStatus;
+use serde_json::{json, Value};
+
+const SESSION_GOAL: &str = "Independent candidate review";
+
+impl Controller {
+    /// Run the configured reviewer once against the exact verified candidate
+    /// and apply its verdict. `publish_policy` must match the review state's
+    /// publication policy; a changed policy makes the action stale.
+    pub(crate) fn run_review_now(
+        &self,
+        card_id: &str,
+        attempt_id: &str,
+        candidate_revision: &str,
+        publish_policy: &str,
+    ) -> Result<Value, String> {
+        let expected_policy =
+            Policy::from_key(publish_policy).ok_or("Select a valid publication policy.")?;
+        let (admission, profile, agent) =
+            self.manual_review_admission_for(card_id, attempt_id, candidate_revision)?;
+        // Fence the operator-confirmed publication mode before any model I/O.
+        if self
+            .board
+            .publication_mode(&admission.project_id)
+            .map_err(|error| error.to_string())?
+            != expected_policy
+        {
+            return Err("The publication policy changed. Review it before approving.".into());
+        }
+        let input = match self
+            .board
+            .manual_review_preflight(&admission)
+            .map_err(|error| error.to_string())?
+        {
+            ManualPreflight::Ready(input) => input,
+            ManualPreflight::Blocked(gate) => return Err(gate.message().to_owned()),
+        };
+        let prepared = match PreparedReview::prepare(self, &admission, &profile, &agent, &input) {
+            Ok(prepared) => prepared,
+            Err(ReviewError::Busy) => return Err(ReviewError::Busy.to_string()),
+            Err(error) => return Err(error.to_string()),
+        };
+
+        // The definition lock may fence admission records, never model I/O.
+        let reservation = self.with_current_autonomous_review_worker(&admission, || {
+            let session = self
+                .sessions
+                .create_auto_review(
+                    &admission.reviewer.agent_name,
+                    &admission.project_id,
+                    SESSION_GOAL,
+                    &admission.reviewer.profile_id,
+                )
+                .map_err(|error| error.to_string())?;
+            match self.board.claim_auto_review(&admission, &session) {
+                Ok(Some(claim)) => Ok(Some((session, claim))),
+                Ok(None) => {
+                    self.sessions
+                        .set_status(&session.id, SessionStatus::Stopped)
+                        .map_err(|error| error.to_string())?;
+                    Ok(None)
+                }
+                Err(error) => {
+                    let _ = self.sessions.set_status(&session.id, SessionStatus::Failed);
+                    Err(error.to_string())
+                }
+            }
+        })?;
+        let Some((session, claim)) = reservation.flatten() else {
+            return Err("The candidate or review binding changed. Reload and try again.".into());
+        };
+        let current = self.with_current_autonomous_review_worker(&admission, || {
+            self.board
+                .auto_review_claim_is_current(&claim)
+                .map_err(|error| error.to_string())
+        });
+        let result = match current {
+            Ok(Some(true)) => prepared
+                .admit(self, &claim, &session)
+                .and_then(|request| request.run()),
+            _ => Err(ReviewError::Stale),
+        };
+        let status = match &result {
+            Ok(_) => SessionStatus::Completed,
+            Err(ReviewError::Uncertain) => SessionStatus::Unknown,
+            Err(ReviewError::Stale) => SessionStatus::Stopped,
+            Err(_) => SessionStatus::Failed,
+        };
+        if let Err(error) = self.sessions.set_status(&session.id, status) {
+            self.board
+                .abandon_auto_review(claim)
+                .map_err(|error| error.to_string())?;
+            return Err(error.to_string());
+        }
+        let Ok(verdict) = result else {
+            let recorded = self
+                .board
+                .abandon_auto_review(claim)
+                .map_err(|error| error.to_string())?;
+            return Ok(json!({
+                "status": recorded_status(&recorded),
+                "message": if recorded == crate::board::review::automation::Projection::Stale {
+                    "The reviewer result is unknown and the candidate changed; nothing was retried."
+                } else {
+                    "The reviewer produced no usable result; it was not retried."
+                },
+            }));
+        };
+
+        // No approval can precede the durable terminal session. Revalidate the
+        // current definitions and the exact candidate inside the Board CAS.
+        let mut pending = Some(claim);
+        let applied = self.with_current_autonomous_review_worker(&admission, || {
+            let terminal = self
+                .sessions
+                .get(&session.id)
+                .map_err(|error| error.to_string())?
+                .filter(|session| session.status == SessionStatus::Completed)
+                .ok_or("The reviewer session is not completed.")?;
+            let claim = pending.take().expect("the callback is called only once");
+            self.board
+                .apply_review(
+                    claim,
+                    &admission,
+                    &terminal,
+                    &verdict,
+                    Some(expected_policy),
+                )
+                .map_err(|error| error.to_string())
+        });
+        if let Some(claim) = pending {
+            self.board
+                .abandon_auto_review(claim)
+                .map_err(|error| error.to_string())?;
+        }
+        let Some((projection, reason)) = applied.map_err(|error| error.to_string())? else {
+            return Err("The candidate or review binding changed. Reload and try again.".into());
+        };
+        if projection == crate::board::review::automation::Projection::Stale {
+            return Err(reason.to_owned());
+        }
+        Ok(json!({
+            "status": recorded_status(&projection),
+            "message": reason,
+        }))
+    }
+}
+
+fn recorded_status(projection: &crate::board::review::automation::Projection) -> &'static str {
+    use crate::board::review::automation::Projection;
+    match projection {
+        Projection::Done => "done",
+        Projection::PublicationRequested => "publication_requested",
+        Projection::ReworkPending => "rework_pending",
+        Projection::NeedsOperator | Projection::Stale => "needs_operator",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::{AgentDefinition, AgentScope};
+    use crate::board::review::Candidate;
+    use crate::model_routing::{ModelRoute, ModelTarget};
+    use crate::profiles::ProfileConfig;
+    use crate::provider_config::{AuthSource, ProviderKind};
+    use crate::sandbox::ProjectSettings;
+    use crate::verifier::CandidatePatch;
+    use serde_json::json;
+    use std::time::Duration;
+    use tiny_http::{Response, Server};
+
+    const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+    const REVISION: &str = "123456789abcdef0123456789abcdef012345678";
+    const LOCKED: &str = "cargo test --locked --quiet";
+    const APPROVE: &str =
+        r#"{"decision":"approve","rationale":"The operands were swapped.","findings":[]}"#;
+    const BODY: &str = "Swap the operands in the addition helper and keep the tests green.";
+
+    /// A recovered, non-autonomous candidate: no binding, no autonomous event,
+    /// no saved spec acceptance, the stricter locked verification command, and
+    /// the independent reviewer configured only after the worker ran.
+    fn recovered_card(policy: Policy) -> (Controller, String, String, String, Server) {
+        let c = Controller::open_fixture(&Controller::scratch("manual-review"), 1).unwrap();
+        let project = c.board.create_project("Manual fixture").unwrap().id;
+        let card = c
+            .board
+            .create_triage_card(&project, "Change addition", BODY, 0)
+            .unwrap();
+        c.board
+            .specify_card(
+                &card.id,
+                "Change addition",
+                "Edit the helper",
+                "The operands are swapped.",
+            )
+            .unwrap();
+        let attempt = c.dispatcher.dispatch(&project).unwrap().pop().unwrap();
+        let patch = CandidatePatch {
+            text: "diff --git a/app.rs b/app.rs\n--- a/app.rs\n+++ b/app.rs\n@@ -1 +1 @@\n-a + b\n+b + a\n".into(),
+            truncated: false,
+        };
+        let checks = json!({
+            "base_revision": BASE,
+            "candidate_revision": REVISION,
+            "command": LOCKED,
+            "base": "failed",
+            "regression": "passed",
+        });
+        assert_eq!(
+            c.board
+                .finish_card_run(
+                    &attempt.id,
+                    "{}",
+                    None,
+                    Some(Candidate {
+                        patch: &patch,
+                        revision: REVISION,
+                        checks: &checks
+                    })
+                )
+                .unwrap(),
+            crate::board::CardStatus::Review
+        );
+        // The recovered shape: the saved spec acceptance is gone; the body
+        // carries the requirements.
+        c.board
+            .conn_for_events()
+            .unwrap()
+            .execute("DELETE FROM card_specs WHERE card_id=?1", [&card.id])
+            .unwrap();
+        // The independent project specialist is configured after the worker ran.
+        let reviewer = Server::http("127.0.0.1:0").unwrap();
+        let provider = route(&c, &project, &reviewer, "manual-reviewer", "review-fixture");
+        let definition = AgentDefinition {
+            name: "manual-reviewer".into(),
+            scope: AgentScope::Project(project.clone()),
+            soul_md: String::new(),
+            system_prompt: "Check the addition change.".into(),
+            model: String::new(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: vec![],
+        };
+        c.agents.upsert(&definition).unwrap();
+        let profile = c
+            .save_profile(
+                &project,
+                None,
+                ProfileConfig {
+                    name: "ManualReviewer".into(),
+                    agent: Some(definition.name.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        c.board
+            .set_project_settings(
+                &project,
+                &ProjectSettings {
+                    auto_triage: false,
+                    auto_review_profile: Some(profile.id.clone()),
+                    auto_review_binding: Some(
+                        c.auto_review_identity(&project, &profile.id).unwrap().2,
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        if policy != Policy::PatchOnly {
+            c.board
+                .update_project_configuration_and_policy(&project, Some(policy), |_, _, _| Ok(()))
+                .unwrap();
+        }
+        assert_eq!(provider.is_empty(), false);
+        (c, project, card.id, attempt.id, reviewer)
+    }
+
+    fn route(c: &Controller, project: &str, server: &Server, name: &str, model: &str) -> String {
+        let provider = c
+            .providers
+            .create(
+                name,
+                ProviderKind::Local,
+                model,
+                Some(&format!("http://{}/v1", server.server_addr())),
+                AuthSource::None,
+            )
+            .unwrap();
+        c.routes
+            .upsert(&ModelRoute {
+                key: name.into(),
+                project_id: Some(project.into()),
+                primary: ModelTarget {
+                    provider_id: provider.id.clone(),
+                    model: model.into(),
+                },
+                fallbacks: vec![],
+            })
+            .unwrap();
+        provider.id
+    }
+
+    fn respond(server: &Server, message: Value) -> Value {
+        let mut request = server
+            .recv_timeout(Duration::from_secs(8))
+            .unwrap()
+            .expect("the configured loopback model should receive a request");
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        request
+            .respond(Response::from_string(
+                json!({"choices":[{"message":message}],"usage":{"prompt_tokens":11,"completion_tokens":7}})
+                    .to_string(),
+            ))
+            .unwrap();
+        serde_json::from_str(&body).unwrap()
+    }
+
+    fn events(c: &Controller, card: &str) -> Vec<crate::board::Event> {
+        c.board.events(card).unwrap()
+    }
+
+    #[test]
+    fn manual_review_runs_the_configured_reviewer_and_never_fakes_autonomy() {
+        let (c, _project, card, attempt, reviewer) = recovered_card(Policy::PatchOnly);
+        let evidence = std::thread::scope(|scope| {
+            let model =
+                scope.spawn(|| respond(&reviewer, json!({"role":"assistant","content":APPROVE})));
+            let result = c.run_review_now(&card, &attempt, REVISION, "patch_only");
+            let request = model.join().unwrap();
+            (result, request)
+        });
+        let (result, request) = evidence;
+        let result = result.unwrap();
+        assert_eq!(result["status"], "done", "{result}");
+        assert_eq!(
+            c.board.card(&card).unwrap().status,
+            crate::board::CardStatus::Done
+        );
+        assert_eq!(request["model"], "review-fixture");
+        assert!(request["tools"].is_null());
+        let evidence: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(evidence["attempt_id"], attempt);
+        assert_eq!(evidence["candidate_revision"], REVISION);
+        // The body is the requirements fallback for the explicit operator run.
+        assert_eq!(evidence["acceptance"], BODY);
+        let events = events(&c, &card);
+        assert!(events.iter().any(|e| e.kind == "manual_review.claimed"));
+        let finished = events
+            .iter()
+            .find(|e| e.kind == "manual_review.finished")
+            .unwrap();
+        let receipt: Value = serde_json::from_str(&finished.detail).unwrap();
+        assert_eq!(receipt["verdict"]["decision"], "approve");
+        assert!(!events.iter().any(|e| e.kind == "auto_review.claimed"));
+        assert!(!events.iter().any(|e| e.kind == "auto_review.finished"));
+        assert!(!events
+            .iter()
+            .any(|e| e.kind == crate::dispatch::AUTONOMOUS_ATTEMPT_EVENT));
+        // A duplicate run is refused, not replayed.
+        let again = c.run_review_now(&card, &attempt, REVISION, "patch_only");
+        assert!(again.is_err());
+    }
+
+    #[test]
+    fn manual_review_with_auto_merge_and_no_destination_asks_for_follow_up() {
+        let (c, _project, card, attempt, reviewer) = recovered_card(Policy::AutoMerge);
+        let result = std::thread::scope(|scope| {
+            let model =
+                scope.spawn(|| respond(&reviewer, json!({"role":"assistant","content":APPROVE})));
+            let result = c.run_review_now(&card, &attempt, REVISION, "auto_merge");
+            model.join().unwrap();
+            result
+        })
+        .unwrap();
+        assert_eq!(result["status"], "needs_operator", "{result}");
+        assert!(result["message"]
+            .as_str()
+            .unwrap()
+            .contains("forge destination"));
+        assert!(c.board.publication(&card).unwrap().is_none());
+        assert_eq!(
+            c.board.card(&card).unwrap().status,
+            crate::board::CardStatus::Review
+        );
+    }
+
+    #[test]
+    fn manual_review_refuses_stale_attempt_revision_and_policy() {
+        let (c, _project, card, attempt, reviewer) = recovered_card(Policy::PatchOnly);
+        assert!(c
+            .run_review_now(&card, "other-attempt", REVISION, "patch_only")
+            .is_err());
+        assert!(c
+            .run_review_now(&card, &attempt, BASE, "patch_only")
+            .is_err());
+        assert!(c
+            .run_review_now(&card, &attempt, REVISION, "auto_merge")
+            .is_err());
+        assert!(c
+            .run_review_now(&card, &attempt, REVISION, "not-a-policy")
+            .is_err());
+        assert!(c
+            .run_review_now(&card, &attempt, REVISION, "patch_only")
+            .is_ok());
+        assert!(reviewer.try_recv().unwrap().is_some());
+    }
+
+    #[test]
+    fn manual_review_never_replays_an_uncertain_request() {
+        let (c, _project, card, attempt, reviewer) = recovered_card(Policy::PatchOnly);
+        let result = std::thread::scope(|scope| {
+            let model = scope.spawn(|| {
+                let mut request = reviewer
+                    .recv_timeout(Duration::from_secs(8))
+                    .unwrap()
+                    .unwrap();
+                request.respond(Response::empty(503)).unwrap();
+            });
+            let result = c.run_review_now(&card, &attempt, REVISION, "patch_only");
+            model.join().unwrap();
+            result
+        })
+        .unwrap();
+        assert_eq!(result["status"], "needs_operator", "{result}");
+        assert_eq!(
+            c.board.card(&card).unwrap().status,
+            crate::board::CardStatus::Review
+        );
+        assert!(reviewer.try_recv().unwrap().is_none());
+        // The attempt is consumed: no second request, no retry.
+        let again = c.run_review_now(&card, &attempt, REVISION, "patch_only");
+        assert!(again.is_err());
+    }
+}

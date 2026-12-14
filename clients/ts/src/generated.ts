@@ -4247,6 +4247,69 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/cards/{card}/review/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST cards/{card}/review/run
+         * @description Run the configured project reviewer on the specified verified candidate and apply its decision under the current publication policy. Requires the operator role.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    card: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["RunReview"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["RunReviewResult"];
+                    };
+                };
+                /** @description The requested candidate is not eligible for review or the reviewer is unavailable. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/cards/{card}/run-stream": {
         parameters: {
             query?: never;
@@ -26745,6 +26808,16 @@ export interface components {
             path: string;
             /** @enum {string} */
             required?: "viewer" | "operator" | "admin" | "owner";
+        };
+        RunReview: {
+            attempt_id: string;
+            candidate_revision: string;
+            /** @enum {string} */
+            publish_policy: "patch_only" | "draft_pr" | "approval" | "auto_merge";
+        };
+        RunReviewResult: {
+            message: string;
+            status: string;
         };
         SecondaryPublicationSelection: {
             /** @enum {string} */

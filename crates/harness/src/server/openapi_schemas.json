@@ -1,4 +1,6 @@
 {
+  "RunReview": {"type":"object","additionalProperties":false,"required":["attempt_id","candidate_revision","publish_policy"],"properties":{"attempt_id":{"type":"string","minLength":1},"candidate_revision":{"type":"string","minLength":1},"publish_policy":{"type":"string","enum":["patch_only","draft_pr","approval","auto_merge"]}}},
+  "RunReviewResult": {"type":"object","required":["status","message"],"properties":{"status":{"type":"string"},"message":{"type":"string"}}},
   "FsEditRequest": {"type":"object","additionalProperties":false,"required":["project","path"],"properties":{"project":{"type":"string"},"path":{"type":"string","description":"Project-relative path of an existing file. No traversal or symlink components."}}},
   "FsSaveRequest": {"type":"object","additionalProperties":false,"required":["project","path","version","text"],"properties":{"project":{"type":"string"},"path":{"type":"string"},"version":{"type":"string","description":"Version returned by the last read. A stale version is refused with 409."},"text":{"type":"string"}}},
   "FsAccessRequest": {"type":"object","additionalProperties":false,"required":["project"],"properties":{"project":{"type":"string"}}},

@@ -51,8 +51,7 @@ function fakeQueue(t, depths, {status = 200, drain = {ran: 2, failed: 1}, drainS
 }
 
 // A card the auto-run control is offered for, from the live board.
-// BD-6: the Inspector offers Run automatically only on cards that can start a run (not running, finished or plan_ready).
-const runnable = t => t.data.cards.find(c => !['done', 'canceled', 'archived', 'plan_ready', 'running'].includes(c.status));
+const runnable = t => t.data.cards.find(c => !['done', 'canceled', 'archived', 'plan_ready', 'running', 'review'].includes(c.status));
 function fakeAutoRun(t, card, outcome, {status = 200} = {}) {
   const st = {calls: [], card: {...card}};
   fake(t.page).route(['POST /api/cards/{card}/auto-run'], r => {
@@ -187,6 +186,7 @@ module.exports = suite('m722', [
     assert.equal(await r.getAttribute('data-autorun-result'), 'ok'); assert.equal(await r.getAttribute('role'), 'status'); assert.match(await r.innerText(), /Run landed on review/);
     assert.equal(await r.locator('[data-autorun-check="regression"]').innerText(), 'passed'); assert.equal(await r.locator('[data-autorun-check="base"]').innerText(), 'failed');
     await t.page.waitForFunction(() => document.querySelector('[aria-label="Card inspector"] .badge[data-status]')?.dataset.status === 'review', null, {timeout: 5000});
+    assert.equal(await a.locator('[data-autorun-go], [data-autorun-attempts]').count(), 0);
     await noOverflow(t); await r.scrollIntoViewIfNeeded(); await t.shot(`m722-autorun-review-${t.vpName}.png`);
   }},
   {name: 'm722 card: blocked is warning, circuit_broken is an error that explains the breaker, already_running is info, a missing check is not_run, a refused run is an alert', viewports: ['desktop'], needs: ['project', 'cards'], allowResourceErrors: true, fn: async t => {

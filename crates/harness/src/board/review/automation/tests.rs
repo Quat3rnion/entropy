@@ -5,6 +5,7 @@ use crate::dispatch::Dispatcher;
 use crate::policy::Policy;
 use crate::sessions::SessionRegistry;
 use crate::verifier::CandidatePatch;
+use rusqlite::params;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -87,6 +88,7 @@ impl Fixture {
             implementer: identity(&card.owner_profile, "editor"),
             reviewer: identity("review", "reviewer"),
             work_policy_stamp,
+            manual: false,
         };
         let sessions = SessionRegistry::open_in_memory().unwrap();
         verified_attempt(&board, &sessions, &mut admission, autonomous, bind_worker);
@@ -817,4 +819,284 @@ fn only_dedicated_completed_reviewer_sessions_can_sign_off() {
         Projection::Stale,
     );
     assert_eq!(fixture.status(), CardStatus::Review);
+}
+
+/// A recovered, non-autonomous candidate: no binding, no autonomous event.
+fn manual_fixture(policy: Policy) -> (Fixture, Admission) {
+    let fixture = Fixture::with_worker(policy, false, false);
+    let mut admission = fixture.admission.clone();
+    admission.manual = true;
+    admission.implementer_session = String::new();
+    (fixture, admission)
+}
+
+#[test]
+fn manual_review_admits_a_recovered_candidate_without_a_binding() {
+    let (fixture, admission) = manual_fixture(Policy::PatchOnly);
+    assert!(matches!(
+        fixture.board.manual_review_preflight(&admission).unwrap(),
+        ManualPreflight::Ready(_),
+    ));
+    let session = fixture.session();
+    let claim = fixture
+        .board
+        .claim_auto_review(&admission, &session)
+        .unwrap()
+        .unwrap();
+    assert!(fixture
+        .board
+        .manual_review_candidate_current(&admission)
+        .unwrap());
+    let completed = fixture.complete_session(&session);
+    let (projection, _) = fixture
+        .board
+        .apply_review(
+            claim,
+            &admission,
+            &completed,
+            APPROVE,
+            Some(Policy::PatchOnly),
+        )
+        .unwrap();
+    assert_eq!(projection, Projection::Done);
+    assert_eq!(fixture.status(), CardStatus::Done);
+    let events = fixture.board.events(&admission.card_id).unwrap();
+    assert!(events.iter().any(|e| e.kind == "manual_review.claimed"));
+    let finished = events
+        .iter()
+        .find(|e| e.kind == "manual_review.finished")
+        .unwrap();
+    let receipt: Value = decode(&finished.detail).unwrap();
+    assert_eq!(receipt["verdict"]["decision"], "approve");
+    assert_eq!(receipt["reviewer_session"], session.id);
+    assert!(!events.iter().any(|e| e.kind == "auto_review.claimed"));
+    assert!(!events
+        .iter()
+        .any(|e| e.kind == crate::dispatch::AUTONOMOUS_ATTEMPT_EVENT));
+    assert!(!events.iter().any(|e| e.kind == "auto_review.finished"));
+}
+
+#[test]
+fn manual_review_accepts_the_body_fallback_and_only_the_locked_command() {
+    let (fixture, admission) = manual_fixture(Policy::PatchOnly);
+    // The recovered shape: no saved spec acceptance, the body carries it.
+    fixture
+        .board
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM card_specs WHERE card_id=?1",
+            [&admission.card_id],
+        )
+        .unwrap();
+    assert!(matches!(
+        fixture.board.manual_review_preflight(&admission).unwrap(),
+        ManualPreflight::Ready(_),
+    ));
+    // The automatic path keeps requiring the saved spec acceptance.
+    assert!(fixture
+        .board
+        .auto_review_input(&fixture.admission)
+        .unwrap()
+        .is_none());
+
+    let set_command = |command: &str| {
+        fixture
+            .board
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE review_candidates SET checks=?1 WHERE attempt_id=?2",
+                params![
+                    json!({
+                        "regression": "passed",
+                        "base": "failed",
+                        "candidate_revision": REVISION,
+                        "base_revision": BASE,
+                        "command": command,
+                    })
+                    .to_string(),
+                    admission.attempt_id
+                ],
+            )
+            .unwrap();
+    };
+    set_command("cargo test --locked --quiet");
+    assert!(matches!(
+        fixture.board.manual_review_preflight(&admission).unwrap(),
+        ManualPreflight::Ready(_),
+    ));
+    let mut settings = fixture
+        .board
+        .project_settings(&admission.project_id)
+        .unwrap();
+    settings.verification_command = Some("cargo test --all-features".into());
+    fixture
+        .board
+        .set_project_settings(&admission.project_id, &settings)
+        .unwrap();
+    let mut admission = admission.clone();
+    admission.work_policy_stamp = fixture
+        .board
+        .auto_review_policy_stamp(&admission.project_id)
+        .unwrap();
+    assert!(matches!(
+        fixture.board.manual_review_preflight(&admission).unwrap(),
+        ManualPreflight::Blocked(ManualGate::Ineligible),
+    ));
+    set_command("cargo test");
+    assert!(matches!(
+        fixture.board.manual_review_preflight(&admission).unwrap(),
+        ManualPreflight::Blocked(ManualGate::Ineligible),
+    ));
+    // The automatic validation never accepts the locked variant here.
+    assert!(fixture
+        .board
+        .auto_review_input(&fixture.admission)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn manual_review_claims_are_one_shot_and_revision_fenced() {
+    let (fixture, admission) = manual_fixture(Policy::PatchOnly);
+    let mut stale = admission.clone();
+    stale.candidate_revision = BASE.into();
+    assert!(fixture
+        .board
+        .claim_auto_review(&stale, &fixture.session())
+        .unwrap()
+        .is_none());
+    let mut forged = admission.clone();
+    forged.candidate_revision = REVISION.into();
+    forged.attempt_id = "other-attempt".into();
+    assert!(fixture
+        .board
+        .claim_auto_review(&forged, &fixture.session())
+        .unwrap()
+        .is_none());
+    let session = fixture.session();
+    assert!(fixture
+        .board
+        .claim_auto_review(&admission, &session)
+        .unwrap()
+        .is_some());
+    // One claim per attempt: a second reviewer cannot join.
+    assert!(fixture
+        .board
+        .claim_auto_review(&admission, &fixture.session())
+        .unwrap()
+        .is_none());
+    assert_eq!(fixture.status(), CardStatus::Review);
+}
+
+#[test]
+fn manual_review_fences_the_publication_policy() {
+    let (fixture, admission) = manual_fixture(Policy::PatchOnly);
+    let session = fixture.session();
+    let claim = fixture
+        .board
+        .claim_auto_review(&admission, &session)
+        .unwrap()
+        .unwrap();
+    let completed = fixture.complete_session(&session);
+    let (projection, reason) = fixture
+        .board
+        .apply_review(
+            claim,
+            &admission,
+            &completed,
+            REWORK,
+            Some(Policy::AutoMerge),
+        )
+        .unwrap();
+    assert_eq!(projection, Projection::Stale);
+    assert!(reason.contains("publication policy"));
+    assert_eq!(fixture.status(), CardStatus::Review);
+    assert!(fixture
+        .board
+        .publication(&admission.card_id)
+        .unwrap()
+        .is_none());
+    // The stale policy record is terminal for this attempt.
+    assert!(fixture
+        .board
+        .claim_auto_review(&admission, &fixture.session())
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn manual_review_bounds_the_pending_rework_intents() {
+    let (mut fixture, mut admission) = manual_fixture(Policy::PatchOnly);
+    for index in 0..3 {
+        let session = fixture.session();
+        let claim = fixture
+            .board
+            .claim_auto_review(&admission, &session)
+            .unwrap()
+            .unwrap();
+        let completed = fixture.complete_session(&session);
+        let (projection, _) = fixture
+            .board
+            .apply_review(
+                claim,
+                &admission,
+                &completed,
+                REWORK,
+                Some(Policy::PatchOnly),
+            )
+            .unwrap();
+        assert_eq!(
+            projection,
+            if index == 2 {
+                Projection::NeedsOperator
+            } else {
+                Projection::ReworkPending
+            }
+        );
+        assert_eq!(fixture.status(), CardStatus::Review);
+        if index == 2 {
+            assert!(fixture
+                .board
+                .pending_auto_review_rework(&admission.card_id)
+                .unwrap()
+                .is_none());
+            break;
+        }
+        // The pending intent is visible to the existing rework consumer while
+        // this attempt is still current.
+        assert_eq!(
+            fixture
+                .board
+                .pending_auto_review_rework(&admission.card_id)
+                .unwrap()
+                .as_ref(),
+            Some(&admission)
+        );
+        fixture
+            .board
+            .request_review_changes(
+                &admission.card_id,
+                "Try again",
+                Some(&admission.attempt_id),
+                Reviewer {
+                    id: "operator",
+                    name: "Operator",
+                },
+                true,
+            )
+            .unwrap();
+        verified_attempt(
+            &fixture.board,
+            &fixture.sessions,
+            &mut fixture.admission,
+            false,
+            false,
+        );
+        // The next candidate needs the fresh attempt id in the manual admission.
+        admission = fixture.admission.clone();
+        admission.manual = true;
+        admission.implementer_session = String::new();
+    }
 }

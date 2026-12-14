@@ -68,6 +68,10 @@ pub fn document() -> Value {
                 "The caller is not a signed-in admin and holds no valid loopback proof.",
             );
         }
+        if path == "/api/cards/{card}/review/run" {
+            operation["description"] = json!("Run the configured project reviewer on the specified verified candidate and apply its decision under the current publication policy. Requires the operator role.");
+            operation["responses"]["409"] = error_response("The requested candidate is not eligible for review or the reviewer is unavailable.");
+        }
         if path == "/api/fs/save" {
             operation["responses"]["409"] = error_response(
                 "The file changed after the read version; nothing was saved. Reload the file.",

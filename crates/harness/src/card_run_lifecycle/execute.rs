@@ -823,6 +823,9 @@ impl crate::controller::Controller {
         run: &CardRunPolicy,
         apply: impl FnOnce() -> Result<T, String>,
     ) -> Result<Option<T>, String> {
+        if admission.manual {
+            return self.with_current_manual_review_worker(admission, apply);
+        }
         let card = self
             .board
             .card(&admission.card_id)
@@ -907,6 +910,155 @@ impl crate::controller::Controller {
                 return Ok(None);
             }
             apply().map(Some)
+        })
+    }
+
+    /// Validate a manual review admission: the configured reviewer and the
+    /// resolved implementer identity must still match the admission exactly,
+    /// the exact candidate must still be current, and the run must have a
+    /// proper terminal record. There is no bound worker session to verify.
+    fn with_current_manual_review_worker<T>(
+        &self,
+        admission: &crate::board::review::automation::Admission,
+        apply: impl FnOnce() -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        let card = self
+            .board
+            .card(&admission.card_id)
+            .map_err(|error| error.to_string())?;
+        if card.project_id != admission.project_id
+            || card.owner_profile != admission.implementer.profile_id
+        {
+            return Ok(None);
+        }
+        let settings = self
+            .board
+            .project_settings(&card.project_id)
+            .map_err(|error| error.to_string())?;
+        let Ok(profile) = self.active_profile(&card.project_id, &card.owner_profile) else {
+            return Ok(None);
+        };
+        let resolve = || self.review_worker_agent(&card, &profile);
+        let Ok(agent) = resolve() else {
+            return Ok(None);
+        };
+        let Ok(routes) = implementer_routes(
+            self,
+            &card,
+            &profile,
+            agent.as_ref(),
+            &settings,
+            &CardRunPolicy::default(),
+        ) else {
+            return Ok(None);
+        };
+        self.agents.with_definition_bindings(|| {
+            if resolve().ok().as_ref() != Some(&agent) {
+                return Ok(None);
+            }
+            let Ok(implementer) =
+                implementer_identity(self, &card, &profile, agent.as_ref(), &routes)
+            else {
+                return Ok(None);
+            };
+            let Ok((reviewer, definition, binding)) =
+                self.bound_auto_review_identity(&card.project_id, &settings)
+            else {
+                return Ok(None);
+            };
+            if implementer != admission.implementer
+                || reviewer.id != admission.reviewer.profile_id
+                || definition.name != admission.reviewer.agent_name
+                || definition.scope != admission.reviewer.scope
+                || binding != admission.reviewer.fingerprint
+            {
+                return Ok(None);
+            }
+            if !self
+                .board
+                .manual_review_candidate_current(admission)
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(None);
+            }
+            apply().map(Some)
+        })
+    }
+
+    /// Build the exact manual review admission for a card: the configured
+    /// reviewer and the resolved owner implementer identity, fenced by the
+    /// current policy epoch. The manual path has no bound worker session.
+    /// Also returns the resolved reviewer profile and agent so the caller can
+    /// run inference against the same exact identity under one fence.
+    pub(crate) fn manual_review_admission_for(
+        &self,
+        card_id: &str,
+        attempt_id: &str,
+        candidate_revision: &str,
+    ) -> Result<
+        (
+            crate::board::review::automation::Admission,
+            crate::profiles::Profile,
+            crate::agents::AgentDefinition,
+        ),
+        String,
+    > {
+        use crate::board::review::automation::{Admission, Identity};
+        let card = self
+            .board
+            .card(card_id)
+            .map_err(|error| error.to_string())?;
+        let settings = self
+            .board
+            .project_settings(&card.project_id)
+            .map_err(|error| error.to_string())?;
+        let profile = self.active_profile(&card.project_id, &card.owner_profile)?;
+        let agent = self.review_worker_agent(&card, &profile)?;
+        let routes = implementer_routes(
+            self,
+            &card,
+            &profile,
+            agent.as_ref(),
+            &settings,
+            &CardRunPolicy::default(),
+        )?;
+        let stamp = self
+            .board
+            .auto_review_policy_stamp(&card.project_id)
+            .map_err(|error| error.to_string())?;
+        self.agents.with_definition_bindings(|| {
+            if self.review_worker_agent(&card, &profile)? != agent {
+                return Err("The implementer configuration changed before the review.".into());
+            }
+            let implementer = implementer_identity(self, &card, &profile, agent.as_ref(), &routes)?;
+            let (reviewer, definition, binding) =
+                self.bound_auto_review_identity(&card.project_id, &settings)?;
+            let reviewer_identity = Identity {
+                profile_id: reviewer.id.clone(),
+                agent_name: definition.name.clone(),
+                scope: definition.scope.clone(),
+                fingerprint: binding,
+            };
+            if implementer.profile_id == reviewer_identity.profile_id
+                || (implementer.scope == reviewer_identity.scope
+                    && implementer.agent_name == reviewer_identity.agent_name)
+            {
+                return Err(
+                    "The configured reviewer must be independent from the card owner.".into(),
+                );
+            }
+            let admission = Admission {
+                project_id: card.project_id,
+                card_id: card.id,
+                attempt_id: attempt_id.into(),
+                candidate_revision: candidate_revision.into(),
+                implementer_session: String::new(),
+                implementer,
+                reviewer: reviewer_identity,
+                work_policy_stamp: stamp,
+                manual: true,
+            };
+            Ok((admission, reviewer, definition))
         })
     }
 
@@ -2045,18 +2197,22 @@ fn run_card_inner(
             let reserved = if let Some(rework) = rework {
                 let reviewer = controller.sessions.get(&rework.snapshot.reviewer_session)
                     .map_err(|error| error.to_string())?;
-                let worker = controller.sessions.get(&rework.admission.implementer_session)
-                    .map_err(|error| error.to_string())?;
                 let Some(reviewer) = reviewer else { return Ok(Err("The original reviewer session is missing.")); };
-                if worker.as_ref().is_none_or(|worker|
-                    worker.status != SessionStatus::Completed
-                    || worker.project != card.project_id
-                    || worker.card_id.as_deref() != Some(card_id)
-                    || worker.profile_id != binding.implementer.profile_id
-                    || worker.agent != binding.implementer.agent_name
-                    || worker.parent_id.is_some())
-                {
-                    return Ok(Err("The original worker session is no longer valid."));
+                // A manual admission has no bound worker session to verify;
+                // the verified attempt record is its implementation proof.
+                if !rework.admission.manual {
+                    let worker = controller.sessions.get(&rework.admission.implementer_session)
+                        .map_err(|error| error.to_string())?;
+                    if worker.as_ref().is_none_or(|worker|
+                        worker.status != SessionStatus::Completed
+                        || worker.project != card.project_id
+                        || worker.card_id.as_deref() != Some(card_id)
+                        || worker.profile_id != binding.implementer.profile_id
+                        || worker.agent != binding.implementer.agent_name
+                        || worker.parent_id.is_some())
+                    {
+                        return Ok(Err("The original worker session is no longer valid."));
+                    }
                 }
                 controller.reserve_review_rework(
                     &attempt, rework.admission, &rework.snapshot, &reviewer, settings, &binding,

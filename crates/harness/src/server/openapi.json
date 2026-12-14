@@ -4172,6 +4172,49 @@
         ],
         "type": "object"
       },
+      "RunReview": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "candidate_revision": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "publish_policy": {
+            "enum": [
+              "patch_only",
+              "draft_pr",
+              "approval",
+              "auto_merge"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt_id",
+          "candidate_revision",
+          "publish_policy"
+        ],
+        "type": "object"
+      },
+      "RunReviewResult": {
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "message"
+        ],
+        "type": "object"
+      },
       "SecondaryPublicationSelection": {
         "additionalProperties": false,
         "properties": {
@@ -8784,6 +8827,67 @@
           }
         },
         "summary": "POST cards/{card}/review/request-changes",
+        "tags": [
+          "cards"
+        ]
+      }
+    },
+    "/api/cards/{card}/review/run": {
+      "post": {
+        "description": "Run the configured project reviewer on the specified verified candidate and apply its decision under the current publication policy. Requires the operator role.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunReview"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunReviewResult"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The requested candidate is not eligible for review or the reviewer is unavailable."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST cards/{card}/review/run",
         "tags": [
           "cards"
         ]

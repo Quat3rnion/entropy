@@ -10,6 +10,7 @@
   import ContractPanel from './ContractPanel.svelte';
   import CardReview from './CardReview.svelte';
   import CardAutoReview from './CardAutoReview.svelte';
+  import RunReview from './RunReview.svelte';
   import {publicationOwnsCard} from '../lib/publication.js';
   import {ui, cardChoices, cardAction, workflow, dispatchTick, moveCard, need} from '../lib/store.svelte.js';
   import {checkState} from '../lib/checks.js';
@@ -101,6 +102,9 @@
     <p class="hint">The controller enforces every transition.<InfoNote topic="the card lifecycle">Lifecycle: triage, todo, ready, running, then review, blocked or done, then archived. Canceled is the operator's stop. The controller enforces every transition.</InfoNote></p>
   </section>
 
+  {#key ui.auth.principal?.id}
+    <RunReview {card} {review} {publicationOwns} {events} />
+  {/key}
   <CardAutoReview {card} {events} />
 
   <section class="stack tight" aria-label="Move">

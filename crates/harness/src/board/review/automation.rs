@@ -84,6 +84,11 @@ pub(crate) struct Admission {
     pub implementer: Identity,
     pub reviewer: Identity,
     pub work_policy_stamp: String,
+    /// True only for an explicit operator-run review (`run_review_now`). The
+    /// automatic sweep never sets this, and persisted automatic rows decode it
+    /// as `false`, so their provenance and validation are unchanged.
+    #[serde(default)]
+    pub manual: bool,
 }
 
 impl Admission {
@@ -177,6 +182,43 @@ impl StopReason {
     }
 }
 
+/// Why an explicit operator review run cannot start. Only `Ready` admits a
+/// claim; every other variant maps to one honest operator-facing reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ManualGate {
+    AlreadyRecorded,
+    NotInReview,
+    Superseded,
+    RevisionChanged,
+    Ineligible,
+    Evidence,
+}
+
+impl ManualGate {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::AlreadyRecorded => "This attempt already has a recorded review decision.",
+            Self::NotInReview => "The card is not in review.",
+            Self::Superseded => "A different attempt is in review. Reload and try again.",
+            Self::RevisionChanged => "The candidate revision changed. Reload and try again.",
+            Self::Ineligible => {
+                "The verified candidate is not eligible for review. Reload and try again."
+            }
+            Self::Evidence => "The verified candidate lacks complete review evidence.",
+        }
+    }
+}
+
+pub(crate) enum ManualPreflight {
+    Ready(ReviewInput),
+    Blocked(ManualGate),
+}
+
+/// The stricter locked variant of the default review command that the manual
+/// path also accepts. Automatic validation stays strict about the configured
+/// command, and no other command bypass exists.
+const MANUAL_LOCKED_COMMAND: &str = "cargo test --locked --quiet";
+
 fn finish(
     db: &Connection,
     claim: &Claim,
@@ -184,6 +226,11 @@ fn finish(
     verdict: Option<&Verdict>,
     reason: &str,
 ) -> Result<(), BoardError> {
+    let kind = if claim.admission.manual {
+        "manual_review.finished"
+    } else {
+        "auto_review.finished"
+    };
     let result = encode(&projection)?;
     db.execute(
         "UPDATE auto_review_claims SET verdict=?3, result=?4
@@ -199,7 +246,7 @@ fn finish(
     Board::event(
         db,
         &claim.admission.card_id,
-        "auto_review.finished",
+        kind,
         &json!({
             "attempt_id": claim.admission.attempt_id,
             "candidate_revision": claim.admission.candidate_revision,
@@ -243,6 +290,45 @@ impl Sealed {
             title: &self.card.title,
             body: &self.card.body,
             acceptance: acceptance.as_deref().unwrap_or_default(),
+            patch: &self.snapshot.patch,
+            checks: &self.snapshot.checks,
+        })
+        .ok())
+    }
+
+    /// The explicit operator review accepts the card body as the requirements
+    /// fallback when the saved spec has no acceptance text. The automatic path
+    /// keeps requiring the saved spec acceptance, and the command was already
+    /// validated by `manual_sealed`.
+    fn manual_review_input(&self, db: &Connection) -> Result<Option<ReviewInput>, BoardError> {
+        let acceptance: Option<String> = db
+            .query_row(
+                "SELECT acceptance FROM card_specs WHERE card_id=?1",
+                [&self.card.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(board_io)?;
+        let acceptance = acceptance
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let body = self.card.body.trim();
+                (!body.is_empty()).then(|| body.to_owned())
+            });
+        let Some(acceptance) = acceptance else {
+            return Ok(None);
+        };
+        Ok(ReviewInput::prepare(ReviewEvidence {
+            project_id: &self.card.project_id,
+            card_id: &self.card.id,
+            attempt_id: &self.snapshot.attempt,
+            candidate_revision: &self.snapshot.revision,
+            title: &self.card.title,
+            body: &self.card.body,
+            acceptance: &acceptance,
             patch: &self.snapshot.patch,
             checks: &self.snapshot.checks,
         })
@@ -381,6 +467,110 @@ fn checked(db: &Connection, admission: &Admission) -> Result<Option<Checked>, Bo
     let Some(input) = sealed.review_input(db)? else {
         return Ok(None);
     };
+    checked_evidence(db, sealed, input)
+}
+
+/// Explicit operator review of the current verified candidate. It never
+/// requires the original autonomous binding or autonomous attempt event, so a
+/// recovered non-autonomous attempt stays reviewable. The configured reviewer
+/// and policy epoch are still exact fences, and the automatic validation above
+/// stays untouched.
+fn manual_sealed(db: &Connection, admission: &Admission) -> Result<Option<Sealed>, BoardError> {
+    let card = Board::card_in(db, &admission.card_id)?;
+    if card.status != CardStatus::Review
+        || card.project_id != admission.project_id
+        || card.owner_profile != admission.implementer.profile_id
+        || card.recipe.is_some()
+        || crate::delegation::is_delegated(&card)
+        || best_of::active(db, &card.id)?
+        || !admission.implementer.applies_to(&card.project_id)
+        || !admission.reviewer.applies_to(&card.project_id)
+        || admission.implementer.profile_id == admission.reviewer.profile_id
+        || (admission.implementer.scope == admission.reviewer.scope
+            && admission.implementer.agent_name == admission.reviewer.agent_name)
+    {
+        return Ok(None);
+    }
+    let (_, settings, _) = Board::read_project_configuration(db, &card.project_id)?;
+    let (stamp, policy) = policy_stamp(db, &card.project_id)?;
+    if stamp != admission.work_policy_stamp
+        || settings.auto_review_profile.as_deref() != Some(&admission.reviewer.profile_id)
+        || settings.auto_review_binding.as_deref() != Some(&admission.reviewer.fingerprint)
+    {
+        return Ok(None);
+    }
+    let finished_at: Option<String> = db
+        .query_row(
+            "SELECT json_extract(a.payload,'$.finished_at') FROM attempts a
+             WHERE a.id=?1 AND a.card_id=?2 AND a.status='finished'
+               AND json_extract(a.payload,'$.finished_at') IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM best_of_attempts b WHERE b.id=a.id)
+               AND NOT EXISTS(SELECT 1 FROM events
+                  WHERE card_id=a.card_id
+                    AND kind IN ('review.approved', 'review.changes_requested', 'review.publish_requested')
+                    AND (json_extract(detail,'$.attempt_id')=a.id
+                      OR (kind='review.changes_requested' AND json_extract(detail,'$.attempt_id') IS NULL
+                        AND seq > (SELECT MAX(seq) FROM events
+                          WHERE card_id=a.card_id AND kind='attempt.reserved' AND detail=a.id))))",
+            params![admission.attempt_id, card.id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(board_io)?;
+    let Some(finished_at) = finished_at else {
+        return Ok(None);
+    };
+    let finished_at = finished_at
+        .parse()
+        .map_err(|_| BoardError::Corrupt("The verified attempt has an invalid end time.".into()))?;
+    let snapshot = match require_review(db, &card, Some(&admission.attempt_id)) {
+        Ok(snapshot) => snapshot,
+        Err(BoardError::ReviewConflict(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if snapshot.revision != admission.candidate_revision
+        || snapshot.checks["regression"] != "passed"
+        || snapshot.checks["candidate_revision"]
+            .as_str()
+            .is_some_and(|revision| !revision.is_empty() && revision != snapshot.revision)
+        || !matches!(snapshot.revision.len(), 40 | 64)
+        || !snapshot
+            .revision
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || !snapshot.checks["command"].as_str().is_some_and(|command| {
+            command == settings.verification_command()
+                || (settings.verification_command() == ProjectPolicy::DEFAULT_REVIEW_CHECK
+                    && command == MANUAL_LOCKED_COMMAND)
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(Sealed {
+        card,
+        snapshot,
+        finished_at,
+        policy,
+        network_forbidden: settings.network_forbidden(),
+        command: settings.verification_command().into(),
+    }))
+}
+
+fn manual_checked(db: &Connection, admission: &Admission) -> Result<Option<Checked>, BoardError> {
+    let Some(sealed) = manual_sealed(db, admission)? else {
+        return Ok(None);
+    };
+    let Some(input) = sealed.manual_review_input(db)? else {
+        return Ok(None);
+    };
+    checked_evidence(db, sealed, input)
+}
+
+fn checked_evidence(
+    db: &Connection,
+    sealed: Sealed,
+    input: ReviewInput,
+) -> Result<Option<Checked>, BoardError> {
     let event_seq: i64 = db
         .query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM events WHERE card_id=?1 AND (
@@ -402,6 +592,16 @@ fn checked(db: &Connection, admission: &Admission) -> Result<Option<Checked>, Bo
         evidence,
         input,
     }))
+}
+
+/// Validate a stored claim for the rework paths. Manual admissions validate
+/// through the manual seal; automatic admissions keep the exact binding check.
+fn review_checked(db: &Connection, admission: &Admission) -> Result<Option<Checked>, BoardError> {
+    if admission.manual {
+        manual_checked(db, admission)
+    } else {
+        checked(db, admission)
+    }
 }
 
 fn already_recorded(db: &Connection, attempt: &str) -> Result<bool, BoardError> {
@@ -558,7 +758,7 @@ impl Board {
         let mut db = self.lock()?;
         let tx = db.transaction().map_err(board_io)?;
         Ok(live_claim(&tx, claim)?
-            && checked(&tx, &claim.admission)?
+            && review_checked(&tx, &claim.admission)?
                 .is_some_and(|checked| checked.evidence == claim.evidence))
     }
 
@@ -579,7 +779,7 @@ impl Board {
         if already_recorded(&tx, &admission.attempt_id)? {
             return Ok(None);
         }
-        let Some(checked) = checked(&tx, admission)? else {
+        let Some(checked) = review_checked(&tx, admission)? else {
             return Ok(None);
         };
         if reviewer_session.created_at < checked.sealed.finished_at {
@@ -605,7 +805,11 @@ impl Board {
         Self::event(
             &tx,
             &admission.card_id,
-            "auto_review.claimed",
+            if admission.manual {
+                "manual_review.claimed"
+            } else {
+                "auto_review.claimed"
+            },
             &json!({
                 "attempt_id": admission.attempt_id,
                 "candidate_revision": admission.candidate_revision,
@@ -624,8 +828,6 @@ impl Board {
         }))
     }
 
-    /// The runner must verify the fresh reviewer session and re-resolve both
-    /// live identities under their registry fences before supplying `current`.
     pub(crate) fn apply_auto_review(
         &self,
         claim: Claim,
@@ -633,6 +835,88 @@ impl Board {
         reviewer_session: &Session,
         response: &str,
     ) -> Result<Projection, BoardError> {
+        self.apply_review(claim, current, reviewer_session, response, None)
+            .map(|(result, _)| result)
+    }
+
+    /// Consume the one-shot claim on inference failure without recording
+    /// provider text, retrying, or changing the card phase.
+    pub(crate) fn abandon_auto_review(&self, claim: Claim) -> Result<Projection, BoardError> {
+        let mut db = self.lock()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        if !live_claim(&tx, &claim)? {
+            return Ok(Projection::Stale);
+        }
+        let result = if review_checked(&tx, &claim.admission)?
+            .is_some_and(|checked| checked.evidence == claim.evidence)
+        {
+            Projection::NeedsOperator
+        } else {
+            Projection::Stale
+        };
+        finish(
+            &tx,
+            &claim,
+            result,
+            None,
+            "The reviewer produced no usable result.",
+        )?;
+        tx.commit().map_err(board_io)?;
+        Ok(result)
+    }
+
+    /// Staged, read-only gate for an explicit operator review run. It reports
+    /// one honest reason and never consumes the claim or changes the card.
+    pub(crate) fn manual_review_preflight(
+        &self,
+        admission: &Admission,
+    ) -> Result<ManualPreflight, BoardError> {
+        let mut db = self.lock()?;
+        let tx = db.transaction().map_err(board_io)?;
+        if already_recorded(&tx, &admission.attempt_id)? {
+            return Ok(ManualPreflight::Blocked(ManualGate::AlreadyRecorded));
+        }
+        let card = Board::card_in(&tx, &admission.card_id)?;
+        if card.status != CardStatus::Review {
+            return Ok(ManualPreflight::Blocked(ManualGate::NotInReview));
+        }
+        if super::current_attempt(&tx, &admission.card_id)?.as_deref()
+            != Some(admission.attempt_id.as_str())
+        {
+            return Ok(ManualPreflight::Blocked(ManualGate::Superseded));
+        }
+        let snapshot = match require_review(&tx, &card, Some(&admission.attempt_id)) {
+            Ok(snapshot) => snapshot,
+            Err(BoardError::ReviewConflict(_)) => {
+                return Ok(ManualPreflight::Blocked(ManualGate::NotInReview));
+            }
+            Err(error) => return Err(error),
+        };
+        if snapshot.revision != admission.candidate_revision {
+            return Ok(ManualPreflight::Blocked(ManualGate::RevisionChanged));
+        }
+        let Some(sealed) = manual_sealed(&tx, admission)? else {
+            return Ok(ManualPreflight::Blocked(ManualGate::Ineligible));
+        };
+        Ok(match sealed.manual_review_input(&tx)? {
+            Some(input) => ManualPreflight::Ready(input),
+            None => ManualPreflight::Blocked(ManualGate::Evidence),
+        })
+    }
+
+    /// Apply the manual reviewer's verdict under the exact claim, the current
+    /// binding and the caller's expected publication policy. A changed policy,
+    /// candidate or binding is stale and never issues an action.
+    pub(crate) fn apply_review(
+        &self,
+        claim: Claim,
+        current: &Admission,
+        reviewer_session: &Session,
+        response: &str,
+        expected_policy: Option<Policy>,
+    ) -> Result<(Projection, &'static str), BoardError> {
         let verdict = claim.input.parse_verdict(response).map(|mut verdict| {
             let redact = crate::traces::TraceStore::redact;
             verdict.rationale = redact(&verdict.rationale);
@@ -642,8 +926,6 @@ impl Board {
                 .for_each(|finding| *finding = redact(finding));
             verdict
         });
-        // Resolve the historical destination before the SQLite writer lock.
-        // The exact settings epoch is rechecked after taking the lock.
         let destination = {
             let project = self.project(&claim.admission.project_id)?;
             if project.git_url.is_some() && project.default_branch.is_some() {
@@ -657,12 +939,22 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         if !live_claim(&tx, &claim)? {
-            return Ok(Projection::Stale);
+            return Ok((Projection::Stale, "The claim is no longer live."));
+        }
+        if claim.admission.manual != expected_policy.is_some()
+            || (expected_policy.is_some()
+                && Some(super::publication_mode(&tx, &claim.admission.project_id)?)
+                    != expected_policy)
+        {
+            let reason = "The publication policy changed before the decision was recorded.";
+            finish(&tx, &claim, Projection::Stale, None, reason)?;
+            tx.commit().map_err(board_io)?;
+            return Ok((Projection::Stale, reason));
         }
         let checked = if claim.matches_session_identity(current, reviewer_session)
             && reviewer_session.status == SessionStatus::Completed
         {
-            checked(&tx, current)?.filter(|checked| {
+            review_checked(&tx, current)?.filter(|checked| {
                 checked.evidence == claim.evidence
                     && reviewer_session.created_at >= checked.sealed.finished_at
             })
@@ -694,35 +986,16 @@ impl Board {
             reason,
         )?;
         tx.commit().map_err(board_io)?;
-        Ok(projection)
+        Ok((projection, reason))
     }
 
-    /// Consume the one-shot claim on inference failure without recording
-    /// provider text, retrying, or changing the card phase.
-    pub(crate) fn abandon_auto_review(&self, claim: Claim) -> Result<Projection, BoardError> {
-        let mut db = self.lock()?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(board_io)?;
-        if !live_claim(&tx, &claim)? {
-            return Ok(Projection::Stale);
-        }
-        let result = if checked(&tx, &claim.admission)?
-            .is_some_and(|checked| checked.evidence == claim.evidence)
-        {
-            Projection::NeedsOperator
-        } else {
-            Projection::Stale
-        };
-        finish(
-            &tx,
-            &claim,
-            result,
-            None,
-            "The reviewer produced no usable result.",
-        )?;
-        tx.commit().map_err(board_io)?;
-        Ok(result)
+    /// True while the exact manual candidate is still the current verified
+    /// review candidate. Used to fence a manual claim or verdict.
+    pub(crate) fn manual_review_candidate_current(
+        &self,
+        admission: &Admission,
+    ) -> Result<bool, BoardError> {
+        Ok(manual_checked(&*self.lock()?, admission)?.is_some())
     }
 
     /// Inspect a pending rework intent without authorizing a new dispatch.
@@ -749,7 +1022,7 @@ impl Board {
             return Ok(None);
         };
         let admission = decode(&admission)?;
-        if checked(&db, &admission)?.is_some_and(|checked| checked.evidence == evidence)
+        if review_checked(&db, &admission)?.is_some_and(|checked| checked.evidence == evidence)
             && !super::rework::settled_in(&db, &attempt)?
         {
             Ok(Some(admission))
@@ -782,7 +1055,8 @@ pub(super) fn rework_snapshot_in(
     {
         return Ok(None);
     }
-    let Some(checked) = checked(db, expected)?.filter(|checked| checked.evidence == evidence)
+    let Some(checked) =
+        review_checked(db, expected)?.filter(|checked| checked.evidence == evidence)
     else {
         return Ok(None);
     };
@@ -875,10 +1149,15 @@ fn project_verdict(
                 ));
             }
             let note = &verdict.rationale;
+            let source = if claim.admission.manual {
+                "Manual"
+            } else {
+                "Autonomous"
+            };
             let detail = json!({
                 "attempt_id": checked.snapshot.attempt,
                 "candidate_revision": checked.snapshot.revision,
-                "reviewer": format!("Autonomous reviewer ({})", claim.admission.reviewer.agent_name),
+                "reviewer": format!("{source} reviewer ({})", claim.admission.reviewer.agent_name),
                 "reviewer_profile": claim.admission.reviewer.profile_id,
                 "reviewer_session": claim.session_id,
                 "policy": policy.key(),
@@ -900,7 +1179,11 @@ fn project_verdict(
                 } else {
                     Projection::PublicationRequested
                 },
-                "Autonomous sign-off recorded.",
+                if claim.admission.manual {
+                    "Reviewer sign-off recorded."
+                } else {
+                    "Autonomous sign-off recorded."
+                },
             ))
         }
     }

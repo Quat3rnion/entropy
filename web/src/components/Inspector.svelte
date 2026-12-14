@@ -47,7 +47,6 @@
 
   // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
   const QUICK = {draft: ['ready'], ready: ['pause'], running: ['review', 'pause'], paused: ['resume']};
-  // Automatic runs (M7.22) are offered until the card is finished. A running card has a run, so the form is hidden (see autoRunOffered).
   const NEEDS_WORKFLOW = new Set(['draft', 'triage', 'todo', 'blocked', 'review', 'done', 'canceled']);
 
   const d = $derived(ui.detail);
@@ -111,8 +110,7 @@
   }
   let artifactRev = $state(0);
   function markLaunching(id, active) { if (active) launching = id; else if (launching === id) launching = ''; }
-  // The card the operator started an automatic run on here. Its form stays mounted when the card turns running (BD-6), so the outcome the
-  // controller sent (for example "Already running") stays readable instead of disappearing with the form.
+  // Keep the result mounted when a status change hides the automatic run form.
   let autoRanOn = $state('');
   const markAutoRun = (id, active) => { if (active) autoRanOn = id; markLaunching(id, active); };
   $effect(() => {
