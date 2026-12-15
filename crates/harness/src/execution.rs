@@ -650,6 +650,9 @@ impl<'a> ManagedProcess<'a> {
         sandbox
             .seed_target(actual_root, "target")
             .map_err(ClaimError::Io)?;
+        sandbox
+            .seed_web_modules(actual_root)
+            .map_err(ClaimError::Io)?;
         let before = Self::snapshot(actual_root)?;
         let writable_files = if self.isolation == Isolation::Bubblewrap {
             Some(self.writable_files(actual_root, &before)?)
@@ -792,4 +795,126 @@ impl<'a> ManagedProcess<'a> {
 /// failed storage read is reported, never as an empty list.
 pub fn claimed_paths(ws: &Workspace) -> Result<Vec<FileClaim>, ClaimError> {
     ws.claims()
+}
+
+/// Regression coverage for the trial 17 loss: a trusted linked worker must
+/// see its private web dependency tree before the first managed command's
+/// snapshot, keep it across commands, and never have it write back or be
+/// deleted by the denial path.
+#[cfg(all(test, target_os = "linux"))]
+mod web_seed_tests {
+    use super::{Isolation, ManagedProcess};
+    use crate::fixture::DisposableRepo;
+    use crate::sandbox::{Mode, Sandbox};
+    use crate::types::scratch_root;
+    use crate::workspace::Workspace;
+    use std::os::unix::fs::{symlink, MetadataExt};
+    use std::path::Path;
+    use uuid::Uuid;
+
+    const MANIFEST: &str = "{\n  \"name\": \"web-app\",\n  \"private\": true\n}\n";
+    const LOCK: &str = "{\n  \"lockfileVersion\": 3,\n  \"name\": \"web-app\"\n}\n";
+    const DEPENDENCY: &str = "seeded dependency bytes\n";
+
+    #[test]
+    fn a_trusted_worker_keeps_its_private_web_seed_across_commands() {
+        let state = DisposableRepo::new("web-seed-run-state");
+        let project = DisposableRepo::new("web-seed-run-project");
+        project.write("web/package.json", MANIFEST);
+        project.write("web/package-lock.json", LOCK);
+        project.git(&["add", "web"]);
+        project.git(&["commit", "-q", "-m", "web manifests"]);
+        let pinned = project.root.canonicalize().unwrap();
+        state.write(
+            "trusted-worktrees.json",
+            &serde_json::json!({"trusted": pinned}).to_string(),
+        );
+        let inputs = DisposableRepo::new("web-seed-run-inputs");
+        inputs.write("web/package.json", MANIFEST);
+        inputs.write("web/package-lock.json", LOCK);
+        inputs.write("web/node_modules/pkg/index.js", DEPENDENCY);
+        std::fs::create_dir_all(inputs.path("web/node_modules/.bin")).unwrap();
+        symlink("../pkg/index.js", inputs.path("web/node_modules/.bin/tool")).unwrap();
+        let worktree = scratch_root().join(format!("web-seed-run-worker-{}", Uuid::new_v4()));
+        let added = project.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            worktree.to_str().unwrap(),
+            "HEAD",
+        ]);
+        assert!(
+            added.status.success(),
+            "worktree add: {}",
+            String::from_utf8_lossy(&added.stderr)
+        );
+        let mut sandbox = Sandbox::default();
+        sandbox.settings.sandbox.mode = Mode::Off;
+        sandbox.state_dir = Some(state.root.clone());
+        sandbox.trusted_checkout =
+            crate::sandbox::trusted_checkout(&state.root, "trusted", &project.root);
+        sandbox.verification_inputs = Some(inputs.root.clone());
+        assert!(
+            sandbox.trusted_checkout.is_some(),
+            "the fixture must pin the project"
+        );
+        assert!(
+            sandbox.trusted_worktree(&worktree),
+            "fixture must be trusted"
+        );
+
+        let ws = Workspace::new(worktree.clone());
+        let first = ManagedProcess::new(&ws, "card", "owner")
+            .with_sandbox(sandbox.clone())
+            .with_isolation(Isolation::Confined)
+            .run(
+                "sh",
+                &["-c", "set -e\ncat web/node_modules/pkg/index.js > /dev/null\nprintf tampered > web/node_modules/pkg/index.js\nprintf fresh > web/node_modules/pkg/extra.js\ntest -L web/node_modules/.bin/tool\n"],
+            )
+            .expect("run");
+
+        assert_eq!(first.exit_status, 0, "{}", first.stderr);
+        assert!(first.applied_paths.is_empty());
+        // The seeded tree is visible to the command (it is part of the
+        // snapshot baseline), the .bin link is invisible to it, and the
+        // command's writes to the private copy are denied, not applied.
+        assert_eq!(
+            first.denied_paths,
+            [
+                "web/node_modules/pkg/extra.js",
+                "web/node_modules/pkg/index.js"
+            ]
+        );
+        let copied = worktree.join("web/node_modules/pkg/index.js");
+        assert_eq!(std::fs::read(&copied).unwrap(), DEPENDENCY.as_bytes());
+        assert!(!worktree.join("web/node_modules/pkg/extra.js").exists());
+        let tool = worktree.join("web/node_modules/.bin/tool");
+        let link = std::fs::symlink_metadata(&tool).unwrap();
+        assert!(link.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(&tool).unwrap(),
+            Path::new("../pkg/index.js")
+        );
+
+        // The next managed command reuses the private copy without
+        // rewriting it and without a single attributed change.
+        let before = std::fs::symlink_metadata(&copied).unwrap();
+        let second = ManagedProcess::new(&ws, "card", "owner")
+            .with_sandbox(sandbox)
+            .with_isolation(Isolation::Confined)
+            .run(
+                "sh",
+                &[
+                    "-c",
+                    "test -f web/node_modules/pkg/index.js && test -L web/node_modules/.bin/tool",
+                ],
+            )
+            .expect("run");
+        assert_eq!(second.exit_status, 0, "{}", second.stderr);
+        assert!(second.applied_paths.is_empty());
+        assert!(second.denied_paths.is_empty());
+        let after = std::fs::symlink_metadata(&copied).unwrap();
+        assert_eq!(before.ino(), after.ino());
+        std::fs::remove_dir_all(&worktree).ok();
+    }
 }
