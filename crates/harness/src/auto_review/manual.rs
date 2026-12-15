@@ -580,10 +580,15 @@ mod tests {
         assert!(c
             .run_review_now(&card, &attempt, REVISION, "not-a-policy")
             .is_err());
-        assert!(c
-            .run_review_now(&card, &attempt, REVISION, "patch_only")
-            .is_ok());
-        assert!(reviewer.try_recv().unwrap().is_some());
+        assert!(reviewer.try_recv().unwrap().is_none());
+        std::thread::scope(|scope| {
+            let model =
+                scope.spawn(|| respond(&reviewer, json!({"role":"assistant","content":APPROVE})));
+            c.run_review_now(&card, &attempt, REVISION, "patch_only")
+                .unwrap();
+            model.join().unwrap();
+        });
+        assert!(reviewer.try_recv().unwrap().is_none());
     }
 
     #[test]
