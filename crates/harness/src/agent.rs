@@ -3348,6 +3348,19 @@ impl AgentLoop {
                                             );
                                             return Err(AgentError::ForgePending(wait));
                                         }
+                                        // Never translate or execute the unknown call. The
+                                        // replacement must pass normal authorization itself.
+                                        Err(crate::tools::ToolError::Missing(_))
+                                            if call.name == "write"
+                                                && !plan_read_only
+                                                && completion.as_ref().is_some_and(completion::Gate::can_edit_files) =>
+                                        {
+                                            ToolResult {
+                                                output: "error: write is unavailable. Use attributed_edit with path and after for a new file, or path and old_string/new_string for an existing file. Nothing was written.".into(),
+                                                log_handle: None,
+                                                revision: None,
+                                            }
+                                        }
                                         Err(error)
                                             if options.tool_errors_to_model
                                                 || error.recoverable()

@@ -574,6 +574,27 @@ fn varied_inspections_prompt_implementation_before_the_turn_limit() {
 }
 
 #[test]
+fn a_worker_corrects_an_unknown_write_without_executing_it() {
+    let mut f = Fixture::new(1);
+    let calls = f.scripted_provider(Gate::open(), |n, body| match n {
+        0 => json!({"choices":[{"message":{"tool_calls":[{"id":"wrong","type":"function",
+            "function":{"name":"write","arguments":json!({"path":"app.rs","content":"wrong"}).to_string()}}]}}]}),
+        1 => {
+            assert!(body.contains("write is unavailable. Use attributed_edit"));
+            edit()
+        }
+        _ => answer("Updated app.rs."),
+    });
+    let card = f.ready_card("Implement the change in app.rs", 1);
+    f.sweep();
+    f.wait_until(&card, |s| {
+        matches!(s, CardStatus::Blocked | CardStatus::Review)
+    });
+    assert_eq!(f.status(&card), CardStatus::Review);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn a_worker_can_correct_a_missing_read_in_the_same_run() {
     let mut f = Fixture::new(1);
     let calls = f.scripted_provider(Gate::open(), |n, body| match n {

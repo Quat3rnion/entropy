@@ -34,10 +34,14 @@ impl Gate {
         })
     }
 
+    pub(super) fn can_edit_files(&self) -> bool {
+        self.editors.iter().any(|s| s == "attributed_edit")
+    }
+
     pub(super) fn instructions(&self) -> String {
         let mut text = format!("\n\nImplementation required. Apply the change, not just a proposal. Available editing tools: {}.",self.editors.join(", "));
-        if self.editors.iter().any(|s| s == "attributed_edit") {
-            text.push_str(" Use attributed_edit with path and exact old_string/new_string.");
+        if self.can_edit_files() {
+            text.push_str(" Use attributed_edit with path and exact old_string/new_string. For a new file, use attributed_edit with path and after (the full contents), without old_string.");
         }
         if !self.editors.iter().any(|s| s == "managed_shell") {
             text.push_str(
