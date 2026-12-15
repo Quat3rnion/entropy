@@ -310,20 +310,13 @@ fn transient_delay(error: &ChatModelError, retry: u32, policy: RetryPolicy) -> O
     }
 }
 
-fn reconnect_delay(
-    error: &ChatModelError,
-    output: bool,
-    retries: u32,
-    deadline: &mut Option<Instant>,
-) -> Option<Duration> {
+fn reconnect_delay(error: &ChatModelError, output: bool, retries: u32) -> Option<Duration> {
     if output || !matches!(error, ChatModelError::NotSent) {
         return None;
     }
-    let now = Instant::now();
-    let until = *deadline.get_or_insert_with(|| now + Duration::from_secs(120));
-    let wait = crate::chat_model::retry_backoff(Duration::from_secs(1), retries + 1)
+    let wait = crate::chat_model::retry_backoff(Duration::from_secs(1), retries.saturating_add(1))
         .min(Duration::from_secs(10));
-    (now + wait < until).then_some(wait)
+    Some(wait)
 }
 
 fn wait_for_retry(
@@ -804,8 +797,7 @@ pub(crate) mod provider_recovery_tests {
     }
 
     #[test]
-    fn reconnect_never_replays_uncertain_requests_or_extends_the_window() {
-        let mut until = None;
+    fn reconnect_never_replays_uncertain_requests_and_has_no_cutoff() {
         for error in [
             ChatModelError::Timeout,
             ChatModelError::Unknown,
@@ -816,29 +808,19 @@ pub(crate) mod provider_recovery_tests {
                 rejected_before_inference: false,
             },
         ] {
-            assert_eq!(reconnect_delay(&error, false, 0, &mut until), None);
+            assert_eq!(reconnect_delay(&error, false, 0), None);
         }
+        assert_eq!(reconnect_delay(&ChatModelError::NotSent, true, 0), None);
         assert_eq!(
-            reconnect_delay(&ChatModelError::NotSent, true, 0, &mut until),
-            None
-        );
-        assert!(until.is_none());
-        assert_eq!(
-            reconnect_delay(&ChatModelError::NotSent, false, 0, &mut until),
+            reconnect_delay(&ChatModelError::NotSent, false, 0),
             Some(Duration::from_secs(1))
         );
-        let deadline = until.unwrap();
-        assert!(deadline <= Instant::now() + Duration::from_secs(120));
-        assert_eq!(
-            reconnect_delay(&ChatModelError::NotSent, false, 6, &mut until),
-            Some(Duration::from_secs(10))
-        );
-        assert_eq!(until, Some(deadline));
-        until = Some(Instant::now());
-        assert_eq!(
-            reconnect_delay(&ChatModelError::NotSent, false, 0, &mut until),
-            None
-        );
+        for retries in [6, 15, 400, u32::MAX] {
+            assert_eq!(
+                reconnect_delay(&ChatModelError::NotSent, false, retries),
+                Some(Duration::from_secs(10))
+            );
+        }
     }
 
     #[test]
@@ -3097,7 +3079,6 @@ impl ModelAdapter for ProviderAdapter {
             });
         let mut retries = 0;
         let mut retry_budget = crate::chat_model::MAX_RETRY_AFTER;
-        let mut reconnect_until: Option<Instant> = None;
         // The client carries the admitted target's request timeout and local
         // TLS opt-in, so every provider this loop can reach is honoured. A
         // failover returns ModelSwitched and the run loop re-enters this
@@ -3112,14 +3093,8 @@ impl ModelAdapter for ProviderAdapter {
         let io = RequestIo::build(self.cancellation.as_ref(), client, None)
             .map_err(|err| AgentError::Tool(err.to_string()))?;
         let turn = loop {
-            let deadline = reconnect_until;
             let check_retry = || {
                 self.check_cancelled()?;
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    return Err(AgentError::Tool(
-                        "Worker provider reconnect window expired before send.".into(),
-                    ));
-                }
                 if let Some(validate) = &self.validate_send {
                     validate().map_err(AgentError::Tool)?;
                 }
@@ -3276,18 +3251,18 @@ impl ModelAdapter for ProviderAdapter {
                     let delay = if self.connection_recovery {
                         // This opt-in replaces, rather than extends, general
                         // retries. A response or ambiguous send is terminal.
-                        reconnect_delay(&error, provider_output, retries, &mut reconnect_until)
+                        reconnect_delay(&error, provider_output, retries)
                     } else {
                         transient_delay(&error, retries, RetryPolicy::of(&active.provider))
+                            .filter(|delay| *delay <= retry_budget)
                     };
-                    if let Some(delay) = delay
-                        .filter(|_| self.validate_send.is_some())
-                        .filter(|delay| *delay <= retry_budget)
-                    {
+                    if let Some(delay) = delay.filter(|_| self.validate_send.is_some()) {
                         drop(active.permit.take());
                         wait_for_retry(delay, self.cancellation.as_ref())?;
-                        retry_budget -= delay;
-                        retries += 1;
+                        if !self.connection_recovery {
+                            retry_budget -= delay;
+                        }
+                        retries = retries.saturating_add(1);
                         // Each request, including a retry, passes through
                         // spending admission and gets its own usage intent.
                         continue;
@@ -3377,7 +3352,7 @@ impl ModelAdapter for ProviderAdapter {
                         ChatModelError::Transient { .. } | ChatModelError::NotSent => {
                             AgentError::Tool(format!(
                                 "{target}: temporary failure after {} attempts ({error}).",
-                                retries + 1
+                                retries.saturating_add(1)
                             ))
                         }
                         _ => AgentError::Tool(format!("{target}: {error}")),

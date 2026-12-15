@@ -410,8 +410,10 @@ For local OpenAI-compatible workers, map a project ID to a provider ID in
 `worker-connection-recovery.json` in the controller state directory. Example:
 `{"prj-example":"prv-example"}`. Remove the entry to disable it for new runs.
 
-For that pair, automatic workers replace the general retry policy with up
-to two minutes of reconnects after a confirmed unsent connection failure.
+For that pair, automatic workers keep reconnecting after a confirmed unsent
+connection failure. There is no reconnect count or time limit. The delay
+increases from one second to a maximum of ten seconds between attempts.
+The normal run limits still apply.
 The worker releases the provider slot during backoff and rechecks permission,
 credentials, cancellation and spending before sending. It does not retry a
 timeout, an uncertain send or a provider response. This does not restart a
