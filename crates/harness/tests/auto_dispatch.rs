@@ -547,6 +547,24 @@ fn releasing_a_running_card_holds_it_and_the_sweep_does_not_start_it_again() {
 /// run must return that error to the model so it can re-target and finish,
 /// bounded by the turn limit, instead of ending the whole run on one miss.
 #[test]
+fn a_worker_can_correct_a_missing_read_in_the_same_run() {
+    let mut f = Fixture::new(1);
+    let calls = f.scripted_provider(Gate::open(), |n, body| match n {
+        0 => json!({"choices":[{"message":{"tool_calls":[{"id":"miss","type":"function",
+            "function":{"name":"read","arguments":json!({"path":"live_status.rs"}).to_string()}}]}}]}),
+        1 => {
+            assert!(body.contains("\"role\":\"tool\"") && body.contains("file not found: live_status.rs"));
+            edit()
+        }
+        _ => answer("Updated app.rs."),
+    });
+    let card = f.ready_card("Correct a missing read", 1);
+    f.sweep();
+    f.wait_for(&card, CardStatus::Review);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn a_worker_recovers_from_a_mistargeted_edit_instead_of_failing_the_run() {
     let mut f = Fixture::new(1);
     // Request 0: an edit whose old_string is absent. Once the error returns as

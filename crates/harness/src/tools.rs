@@ -966,7 +966,7 @@ impl Builtin {
                 }
                 if args.get("byte_offset").is_some() || args.get("max_bytes").is_some() {
                     let file = File::open(workspace_path(&ctx.root, path, access.as_ref(), false)?)
-                        .map_err(|e| ToolError::Io(format!("read {path}: {e}")))?;
+                        .map_err(|e| read_error(path, e))?;
                     if let Some(paths) = touched {
                         paths.insert(ctx.root.join(path));
                     }
@@ -978,7 +978,7 @@ impl Builtin {
                     access.as_ref(),
                     false,
                 )?)
-                .map_err(|e| ToolError::Io(format!("read {path}: {e}")))?;
+                .map_err(|e| read_error(path, e))?;
                 if let Some(paths) = touched {
                     paths.insert(ctx.root.join(path));
                 }
@@ -3779,6 +3779,16 @@ fn walk(root: &PathBuf) -> Vec<PathBuf> {
     out
 }
 
+fn read_error(path: &str, err: std::io::Error) -> ToolError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        ToolError::BadArguments(format!(
+            "file not found: {path}. Use glob to locate the file."
+        ))
+    } else {
+        ToolError::Io(format!("read {path}: {err}"))
+    }
+}
+
 fn workspace_path(
     root: &Path,
     relative: &str,
@@ -3794,10 +3804,13 @@ fn workspace_path(
     let root = root
         .canonicalize()
         .map_err(|err| ToolError::Io(err.to_string()))?;
-    let file = root
-        .join(path)
-        .canonicalize()
-        .map_err(|err| ToolError::Io(format!("read {relative}: {err}")))?;
+    let file = root.join(path).canonicalize().map_err(|err| {
+        if !write && access.is_none_or(|policy| policy.can_read(relative)) {
+            read_error(relative, err)
+        } else {
+            ToolError::Io(format!("read {relative}: {err}"))
+        }
+    })?;
     if file != root.join(path) || !file.is_file() {
         return Err(ToolError::BadArguments("path escapes the workspace".into()));
     }
@@ -5028,6 +5041,22 @@ pub fn arg_str(value: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_read_does_not_make_other_io_errors_recoverable() {
+        let repo = crate::fixture::DisposableRepo::new("read-miss");
+        let missing = repo.root.join("missing");
+        assert!(workspace_path(&repo.root, "missing", None, false)
+            .unwrap_err()
+            .recoverable());
+        assert!(!workspace_path(&repo.root, "missing", None, true)
+            .unwrap_err()
+            .recoverable());
+        assert!(!workspace_path(&missing, "app.rs", None, false)
+            .unwrap_err()
+            .recoverable());
+        assert!(!read_error("app.rs", std::io::ErrorKind::PermissionDenied.into()).recoverable());
+    }
 
     #[test]
     fn manual_schedule_run_dispatches_through_the_controller_path() {
