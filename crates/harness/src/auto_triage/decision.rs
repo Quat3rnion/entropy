@@ -50,20 +50,41 @@ pub(crate) struct Child {
     pub(crate) depends_on: Vec<usize>,
 }
 
+// Only static messages may reach the board. Never include model prose.
+macro_rules! validate_text {
+    ($value:expr, $limit:expr, $field:literal) => {{
+        let text: &str = $value;
+        if text.len() > $limit {
+            Err(concat!($field, " exceeds the byte limit."))
+        } else if text.trim().is_empty() {
+            Err(concat!($field, " is blank."))
+        } else if text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
+        {
+            Err(concat!($field, " contains a control character."))
+        } else {
+            Ok(())
+        }
+    }};
+}
+
 impl Decision {
     /// Constrain generation, but still enforce byte limits, sensitive text
     /// checks and dependency ordering on the returned decision.
     pub(super) fn schema() -> serde_json::Value {
         use serde_json::json;
-        let prose = json!({"type":"string","minLength":1,"maxLength":MAX_PROSE_BYTES});
-        let short = json!({"type":"string","minLength":1,"maxLength":MAX_SHORT_PROSE_BYTES});
+        // JSON Schema counts code points. One code point can take four UTF-8 bytes.
+        let text = |bytes: usize| json!({"type":"string","minLength":1,"maxLength":bytes / 4});
+        let prose = text(MAX_PROSE_BYTES);
+        let short = text(MAX_SHORT_PROSE_BYTES);
         let checks = json!({"type":"array","items":short,"minItems":1,"maxItems":MAX_CHECKS});
         let spec = json!({"type":"object","additionalProperties":false,
             "required":["goal","approach","acceptance_checks"],
             "properties":{"goal":prose,"approach":prose,"acceptance_checks":checks}});
         let child = json!({"type":"object","additionalProperties":false,
             "required":["title","goal","acceptance_checks","depends_on"],
-            "properties":{"title":{"type":"string","minLength":1,"maxLength":MAX_TITLE_BYTES},
+            "properties":{"title":text(MAX_TITLE_BYTES),
                 "goal":prose,"acceptance_checks":checks,
                 "depends_on":{"type":"array","maxItems":MAX_CHILDREN-1,
                     "items":{"type":"integer","minimum":1,"maximum":MAX_CHILDREN-1}}}});
@@ -104,8 +125,8 @@ impl Decision {
                 }
                 let mut titles = HashSet::new();
                 for (earlier_count, child) in children.iter().enumerate() {
-                    validate_text(&child.title, MAX_TITLE_BYTES)?;
-                    validate_text(&child.goal, MAX_PROSE_BYTES)?;
+                    validate_text!(&child.title, MAX_TITLE_BYTES, "Child title")?;
+                    validate_text!(&child.goal, MAX_PROSE_BYTES, "Child goal")?;
                     validate_checks(&child.acceptance_checks)?;
                     let title = child
                         .title
@@ -126,15 +147,17 @@ impl Decision {
                 }
                 Ok(())
             }
-            Self::Clarification { reason } => validate_text(reason, MAX_SHORT_PROSE_BYTES),
+            Self::Clarification { reason } => {
+                validate_text!(reason, MAX_SHORT_PROSE_BYTES, "Clarification reason")
+            }
         }
     }
 }
 
 impl Specification {
     fn validate(&self) -> Result<(), &'static str> {
-        validate_text(&self.goal, MAX_PROSE_BYTES)?;
-        validate_text(&self.approach, MAX_PROSE_BYTES)?;
+        validate_text!(&self.goal, MAX_PROSE_BYTES, "Goal")?;
+        validate_text!(&self.approach, MAX_PROSE_BYTES, "Approach")?;
         validate_checks(&self.acceptance_checks)
     }
 }
@@ -145,19 +168,7 @@ fn validate_checks(checks: &[String]) -> Result<(), &'static str> {
     }
     checks
         .iter()
-        .try_for_each(|check| validate_text(check, MAX_SHORT_PROSE_BYTES))
-}
-
-fn validate_text(text: &str, max_bytes: usize) -> Result<(), &'static str> {
-    if text.len() > max_bytes
-        || text.trim().is_empty()
-        || text
-            .chars()
-            .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
-    {
-        return Err("Triage text is blank, too long, or contains a control character.");
-    }
-    Ok(())
+        .try_for_each(|check| validate_text!(check, MAX_SHORT_PROSE_BYTES, "Acceptance check"))
 }
 
 // Derived Serde structs (and tagged variants) can accept positional arrays.
@@ -203,6 +214,39 @@ mod tests {
     use serde_json::{json, Value};
 
     const SINGLE: &str = r#"{"kind":"single","specification":{"goal":"Show the total","approach":"Sum the rows","acceptance_checks":["Empty rows produce zero"]}}"#;
+
+    #[test]
+    fn triage_prose_errors_name_the_field_without_echoing_it() {
+        let mut d = split_fixture();
+        d["children"][0]["title"] = json!("🦀".repeat(31));
+        assert_eq!(
+            Decision::parse(&d.to_string()).unwrap_err(),
+            "Child title exceeds the byte limit."
+        );
+        d["children"][0]["title"] = json!(" \t");
+        assert_eq!(
+            Decision::parse(&d.to_string()).unwrap_err(),
+            "Child title is blank."
+        );
+        d["specification"]["approach"] = json!("private\u{0001}");
+        assert_eq!(
+            Decision::parse(&d.to_string()).unwrap_err(),
+            "Approach contains a control character."
+        );
+    }
+
+    #[test]
+    fn triage_prose_schema_fits_utf8_byte_limits() {
+        let schema = Decision::schema();
+        let child = &schema["anyOf"][1]["properties"]["children"]["items"]["properties"];
+        for (field, limit) in [
+            (&child["title"], 120),
+            (&child["goal"], 2048),
+            (&child["acceptance_checks"]["items"], 512),
+        ] {
+            assert!(field["maxLength"].as_u64().unwrap() * 4 <= limit);
+        }
+    }
 
     #[test]
     fn accepts_a_single_specification_object_but_not_a_positional_array() {
