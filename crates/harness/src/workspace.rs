@@ -169,6 +169,10 @@ impl Workspace {
         log.record_from(self, card_id, path, owner, after, expected, worker_base)
     }
 
+    pub(crate) fn edit_count(&self) -> usize {
+        self.log.lock().expect("log lock").all().len()
+    }
+
     pub fn deltas_for(&self, card_id: &str) -> Vec<Delta> {
         self.log.lock().expect("log lock").for_card(card_id)
     }

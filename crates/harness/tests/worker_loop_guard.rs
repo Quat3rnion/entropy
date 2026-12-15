@@ -63,6 +63,46 @@ fn read_call(id: &str) -> ToolCall {
 }
 
 #[test]
+fn repeated_shell_inspection_survives_intervening_read_windows() {
+    let repo = DisposableRepo::new("loop-guard-alternating");
+    repo.write("loop.txt", "alpha\nbeta\ngamma\ndelta\n");
+    let nudges = Arc::new(AtomicUsize::new(0));
+    let script = Script {
+        turn: AtomicUsize::new(0),
+        nudges: nudges.clone(),
+        calls: (0..4)
+            .flat_map(|i| {
+                [
+                    ToolCall {
+                        id: format!("shell-{i}"),
+                        name: "managed_shell".into(),
+                        arguments: json!({"command":"sed -n '1,2p' loop.txt"}),
+                    },
+                    ToolCall {
+                        id: format!("read-{i}"),
+                        name: "read".into(),
+                        arguments: json!({"path":"loop.txt","offset":i,"limit":1}),
+                    },
+                ]
+            })
+            .collect(),
+    };
+    let steps = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(script)]),
+        ToolRegistry::builtins(),
+    )
+    .run(
+        "inspect the file",
+        ProjectPolicy::scripted(),
+        &context(&repo),
+    )
+    .unwrap();
+    assert_eq!(steps.len(), 8);
+    assert!(steps[0].result.output.contains("alpha"));
+    assert_eq!(nudges.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn a_length_stop_continues_the_worker_without_executing_partial_calls() {
     use harness::chat_tools::ProviderAdapter;
     use harness::controller::Controller;
