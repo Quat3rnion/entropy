@@ -404,6 +404,19 @@ output budget for reasoning and the decision. The controller
 still validates the decision. It does not retry a rejected schema request
 without the schema. Remove the entry to disable it for future cards.
 
+### Automatic worker connection recovery
+
+For local OpenAI-compatible workers, map a project ID to a provider ID in
+`worker-connection-recovery.json` in the controller state directory. Example:
+`{"prj-example":"prv-example"}`. Remove the entry to disable it for new runs.
+
+For that pair, automatic workers replace the general retry policy with up
+to two minutes of reconnects after a confirmed unsent connection failure.
+The worker releases the provider slot during backoff and rechecks permission,
+credentials, cancellation and spending before sending. It does not retry a
+timeout, an uncertain send or a provider response. This does not restart a
+blocked card or change chat, triage or review requests.
+
 ## Stop, rollback and restore
 
 - Stop: `systemctl stop entropy`.

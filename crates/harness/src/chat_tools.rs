@@ -310,6 +310,22 @@ fn transient_delay(error: &ChatModelError, retry: u32, policy: RetryPolicy) -> O
     }
 }
 
+fn reconnect_delay(
+    error: &ChatModelError,
+    output: bool,
+    retries: u32,
+    deadline: &mut Option<Instant>,
+) -> Option<Duration> {
+    if output || !matches!(error, ChatModelError::NotSent) {
+        return None;
+    }
+    let now = Instant::now();
+    let until = *deadline.get_or_insert_with(|| now + Duration::from_secs(120));
+    let wait = crate::chat_model::retry_backoff(Duration::from_secs(1), retries + 1)
+        .min(Duration::from_secs(10));
+    (now + wait < until).then_some(wait)
+}
+
 fn wait_for_retry(
     delay: Duration,
     cancellation: Option<&crate::subagents::Cancellation>,
@@ -785,6 +801,99 @@ pub(crate) mod provider_recovery_tests {
         let listener = runtime.block_on(async { socket.listen(16).unwrap().into_std().unwrap() });
         listener.set_nonblocking(false).unwrap();
         tiny_http::Server::from_listener(listener, None).unwrap()
+    }
+
+    #[test]
+    fn reconnect_never_replays_uncertain_requests_or_extends_the_window() {
+        let mut until = None;
+        for error in [
+            ChatModelError::Timeout,
+            ChatModelError::Unknown,
+            ChatModelError::StreamIncomplete,
+            ChatModelError::Transient {
+                message: "HTTP 503".into(),
+                retry_after: None,
+                rejected_before_inference: false,
+            },
+        ] {
+            assert_eq!(reconnect_delay(&error, false, 0, &mut until), None);
+        }
+        assert_eq!(
+            reconnect_delay(&ChatModelError::NotSent, true, 0, &mut until),
+            None
+        );
+        assert!(until.is_none());
+        assert_eq!(
+            reconnect_delay(&ChatModelError::NotSent, false, 0, &mut until),
+            Some(Duration::from_secs(1))
+        );
+        let deadline = until.unwrap();
+        assert!(deadline <= Instant::now() + Duration::from_secs(120));
+        assert_eq!(
+            reconnect_delay(&ChatModelError::NotSent, false, 6, &mut until),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(until, Some(deadline));
+        until = Some(Instant::now());
+        assert_eq!(
+            reconnect_delay(&ChatModelError::NotSent, false, 0, &mut until),
+            None
+        );
+    }
+
+    #[test]
+    fn pinned_worker_recovers_only_an_unsent_connection() {
+        let (socket, endpoint) = paused_listener();
+        let providers = Arc::new(ProviderStore::open_in_memory().unwrap());
+        let provider = providers
+            .create(
+                "fixture",
+                ProviderKind::Local,
+                "model",
+                Some(&endpoint),
+                crate::provider_config::AuthSource::None,
+            )
+            .unwrap();
+        let gate = Arc::new(ConcurrencyGate::open_in_memory().unwrap());
+        let permit = gate.try_acquire_owned(&provider.id).unwrap();
+        let id = provider.id.clone();
+        let mut adapter = ProviderAdapter::new(provider, None, vec![], None)
+            .with_fixed_target(
+                permit,
+                providers,
+                gate.clone(),
+                Arc::new(crate::provider_queue::ProviderQueue::open_in_memory().unwrap()),
+                true,
+            )
+            .with_send_validation(|| Ok(()));
+        let state = crate::fixture::DisposableRepo::new("worker-recovery");
+        state.write(
+            "worker-connection-recovery.json",
+            &json!({"project":id}).to_string(),
+        );
+        adapter = adapter.with_worker_recovery(&state.root, "other");
+        assert!(!adapter.connection_recovery);
+        adapter = adapter.with_worker_recovery(&state.root, "project");
+        assert!(adapter.connection_recovery);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| adapter.infer(&[ModelMessage::User("hello".into())]));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while gate.status(&id).unwrap().in_flight != 0 && !worker.is_finished() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let server = start_listener(socket);
+            let req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("reconnect");
+            req.respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#,
+            ))
+            .unwrap();
+            assert!(matches!(worker.join().unwrap(),Ok(ModelResponse::Text(text)) if text=="ok"));
+            assert!(server.try_recv().unwrap().is_none());
+        });
     }
 
     #[test]
@@ -1346,10 +1455,12 @@ pub(crate) mod provider_recovery_tests {
 }
 
 pub(crate) fn transport_error(err: reqwest::Error) -> ChatModelError {
-    if err.is_connect() || err.is_dns() {
-        ChatModelError::NotSent
-    } else if err.is_timeout() {
+    // A connect timeout can also satisfy is_connect(). Never treat a
+    // timeout as proof that an inference request was not sent.
+    if err.is_timeout() {
         ChatModelError::Timeout
+    } else if err.is_connect() || err.is_dns() {
+        ChatModelError::NotSent
     } else if err.is_request() || err.is_body() {
         // Reqwest's request errors also include a peer that consumed the
         // POST and closed before headers. We cannot prove it did not run.
@@ -2543,6 +2654,7 @@ pub struct ContextSink {
 
 /// A real provider behind the agent loop's `ModelAdapter` trait.
 pub struct ProviderAdapter {
+    connection_recovery: bool,
     initial_route: InferenceRoute,
     active: Mutex<ActiveTarget>,
     fallback: Option<Failover>,
@@ -2710,6 +2822,7 @@ impl ProviderAdapter {
             }),
             fallback: None,
             fixed_target: None,
+            connection_recovery: false,
             inline_drain: false,
             validate_send: None,
             tools,
@@ -2762,6 +2875,21 @@ impl ProviderAdapter {
         validate: impl Fn() -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         self.validate_send = Some(Arc::new(validate));
+        self
+    }
+
+    pub(crate) fn with_worker_recovery(mut self, state: &std::path::Path, project: &str) -> Self {
+        let provider = &self.active.get_mut().expect("new adapter").provider;
+        self.connection_recovery = self.fixed_target.is_some()
+            && provider.kind == ProviderKind::Local
+            && provider.protocol == ProviderProtocol::OpenAI
+            && std::fs::read(state.join("worker-connection-recovery.json"))
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&bytes)
+                        .ok()
+                })
+                .is_some_and(|pins| pins.get(project) == Some(&provider.id));
         self
     }
 
@@ -2969,6 +3097,7 @@ impl ModelAdapter for ProviderAdapter {
             });
         let mut retries = 0;
         let mut retry_budget = crate::chat_model::MAX_RETRY_AFTER;
+        let mut reconnect_until: Option<Instant> = None;
         // The client carries the admitted target's request timeout and local
         // TLS opt-in, so every provider this loop can reach is honoured. A
         // failover returns ModelSwitched and the run loop re-enters this
@@ -2983,8 +3112,14 @@ impl ModelAdapter for ProviderAdapter {
         let io = RequestIo::build(self.cancellation.as_ref(), client, None)
             .map_err(|err| AgentError::Tool(err.to_string()))?;
         let turn = loop {
+            let deadline = reconnect_until;
             let check_retry = || {
                 self.check_cancelled()?;
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Err(AgentError::Tool(
+                        "Worker provider reconnect window expired before send.".into(),
+                    ));
+                }
                 if let Some(validate) = &self.validate_send {
                     validate().map_err(AgentError::Tool)?;
                 }
@@ -3138,11 +3273,15 @@ impl ModelAdapter for ProviderAdapter {
                         record.errors += 1;
                         record.sample.latency_ms += latency;
                     }
-                    let policy = RetryPolicy::of(&active.provider);
-                    if let Some(delay) = self
-                        .validate_send
-                        .as_ref()
-                        .and_then(|_| transient_delay(&error, retries, policy))
+                    let delay = if self.connection_recovery {
+                        // This opt-in replaces, rather than extends, general
+                        // retries. A response or ambiguous send is terminal.
+                        reconnect_delay(&error, provider_output, retries, &mut reconnect_until)
+                    } else {
+                        transient_delay(&error, retries, RetryPolicy::of(&active.provider))
+                    };
+                    if let Some(delay) = delay
+                        .filter(|_| self.validate_send.is_some())
                         .filter(|delay| *delay <= retry_budget)
                     {
                         drop(active.permit.take());

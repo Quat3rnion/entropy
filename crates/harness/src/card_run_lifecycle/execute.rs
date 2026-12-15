@@ -3033,6 +3033,7 @@ fn run_card_inner(
                         adapter = adapter.with_run_meter(meter);
                     }
                     if let Some(binding) = autonomous_binding.clone() {
+                        adapter = adapter.with_worker_recovery(&controller.dir, &card.project_id);
                         let board = controller.board.clone();
                         let sessions = controller.sessions.clone();
                         let project = card.project_id.clone();
