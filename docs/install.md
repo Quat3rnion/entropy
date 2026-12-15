@@ -399,7 +399,8 @@ Worker commands and web checks keep their normal limits.
 For a local OpenAI-compatible provider that supports strict JSON Schema
 responses, map the project ID to the provider ID in `triage-schema.json`
 in the controller state directory. Example: `{"prj-example":"prv-example"}`.
-Only automatic triage on that pair requests the schema. The controller
+Only automatic triage on that pair requests the schema and a 4,096-token
+output budget for reasoning and the decision. The controller
 still validates the decision. It does not retry a rejected schema request
 without the schema. Remove the entry to disable it for future cards.
 

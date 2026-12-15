@@ -238,6 +238,11 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
     spend
         .finish(&request_id, &reply.sample, reply.metrics)
         .map_err(|_| PlanError::Uncertain)?;
+    if reply.truncated {
+        return Err(PlanError::InvalidDecision(
+            "Triage reached the model output limit.",
+        ));
+    }
     let text = reply.text.ok_or(PlanError::InvalidDecision(
         "Triage requires a text response without tool calls.",
     ))?;
@@ -671,6 +676,30 @@ mod tests {
     }
 
     #[test]
+    fn triage_cutoff_rejects_even_valid_partial_text_without_replay() {
+        let (c, card) = fixture();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        route(&c, &card, &server, ProviderKind::Local);
+        let claim = c.board.claim_auto_triage(&card).unwrap().unwrap();
+        let reply = Response::from_string(
+            json!({
+                "choices":[{"message":{"content":VALID},"finish_reason":"length"}],
+                "usage":{"prompt_tokens":11,"completion_tokens":2048}
+            })
+            .to_string(),
+        );
+        let (result, _) = request(&server, &c, &claim, reply);
+        assert_eq!(
+            result,
+            Err(PlanError::InvalidDecision(
+                "Triage reached the model output limit."
+            ))
+        );
+        assert_eq!(c.usage.summary_all().unwrap().records, 1);
+        assert!(server.try_recv().unwrap().is_none());
+    }
+
+    #[test]
     fn structured_triage_is_pinned_to_the_local_provider() {
         let (c, card) = fixture();
         let server = Server::http("127.0.0.1:0").unwrap();
@@ -690,6 +719,7 @@ mod tests {
             let (result, seen) = request(&server, &c, &claim, json_reply(VALID));
             result.unwrap();
             let body = seen.unwrap().1;
+            assert_eq!(body["max_tokens"], if enabled { 4096 } else { 2048 });
             if enabled {
                 let format = &body["response_format"];
                 assert_eq!(format["type"], "json_schema");

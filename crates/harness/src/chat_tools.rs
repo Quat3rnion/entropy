@@ -574,6 +574,7 @@ fn failure_category(error: &ChatModelError) -> ModelOnlyFailure {
 
 pub(crate) struct ModelOnlyReply {
     pub(crate) text: Option<String>,
+    pub(crate) truncated: bool,
     pub(crate) sample: UsageSample,
     pub(crate) metrics: crate::agent::InferenceMeasurements,
 }
@@ -752,6 +753,7 @@ impl ModelOnlyTurn {
         let mut sample = UsageSample::default();
         accumulate(&mut sample, &turn.sample, provider.protocol, true);
         Ok(ModelOnlyReply {
+            truncated: turn.truncated,
             text: text_only.then_some(turn.text),
             sample,
             metrics: crate::agent::InferenceMeasurements {
@@ -1695,6 +1697,8 @@ fn openai(
         "stream_options": {"include_usage": true},
     });
     if let Some(format) = &io.response_format {
+        // Local structured triage shares the output budget with reasoning.
+        body["max_tokens"] = json!(4096);
         body["response_format"] = format.clone();
     }
     if !tools.is_empty() {
