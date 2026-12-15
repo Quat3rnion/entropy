@@ -8,7 +8,7 @@ use harness::session_naming::{NamingModel, SessionNamingSettings, Store};
 use harness::sessions::SessionRegistry;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Request, Response, Server};
 
@@ -294,23 +294,28 @@ fn first_operator_chat_gets_one_title() {
     assert_eq!(session.title.as_deref(), Some("Fix login bug"));
 }
 
-/// A mock model that serves every request on its own thread, holds each
-/// response for `delay` so overlapping naming tasks are visible, and records
-/// the peak number of requests it served at the same time.
-fn concurrent_model(delay: Duration) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+/// Keep every slot occupied until the last chat returns, even on slow hosts.
+type Release = Arc<(Mutex<bool>, Condvar)>;
+fn concurrent_model(release: Release) -> (String, Arc<AtomicUsize>) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let url = format!("http://{}", server.server_addr());
     let max_in_flight = Arc::new(AtomicUsize::new(0));
-    let served = Arc::new(AtomicUsize::new(0));
-    let (peak, served_count) = (max_in_flight.clone(), served.clone());
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = max_in_flight.clone();
     std::thread::spawn(move || {
         for request in server.incoming_requests() {
-            let (peak, served) = (peak.clone(), served_count.clone());
+            let (peak, active, release) = (peak.clone(), active.clone(), release.clone());
             std::thread::spawn(move || {
-                let now = peak.fetch_add(1, Ordering::SeqCst) + 1;
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
-                std::thread::sleep(delay);
-                served.fetch_add(1, Ordering::SeqCst);
+                let (lock, ready) = &*release;
+                let (released, _) = ready
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(30), |done| {
+                        !*done
+                    })
+                    .unwrap();
+                drop(released);
+                active.fetch_sub(1, Ordering::SeqCst);
                 let _ = request.respond(
                     Response::from_string(title_reply("Fix login bug").to_string()).with_header(
                         Header::from_bytes("Content-Type", "application/json").unwrap(),
@@ -319,7 +324,7 @@ fn concurrent_model(delay: Duration) -> (String, Arc<AtomicUsize>, Arc<AtomicUsi
             });
         }
     });
-    (url, max_in_flight, served)
+    (url, max_in_flight)
 }
 
 /// The burst bound: at most this many naming tasks may be pending or running
@@ -331,7 +336,6 @@ struct Burst {
     controller: Arc<Controller>,
     session_ids: Vec<String>,
     max_in_flight: Arc<AtomicUsize>,
-    served: Arc<AtomicUsize>,
     chat_elapsed: Duration,
 }
 
@@ -341,7 +345,8 @@ fn naming_burst(sessions: usize) -> Burst {
     let project = controller.board.create_project("Demo").unwrap().id;
     let (chat_url, _chat) = model(std::iter::repeat_with(answer).take(sessions));
     provider(&controller, "chat", &chat_url);
-    let (naming_url, max_in_flight, served) = concurrent_model(Duration::from_millis(2000));
+    let release = Release::default();
+    let (naming_url, max_in_flight) = concurrent_model(release.clone());
     let naming_provider = provider(&controller, "naming", &naming_url);
     controller
         .session_naming
@@ -368,11 +373,12 @@ fn naming_burst(sessions: usize) -> Burst {
         assert!(response.error.is_none(), "{:?}", response.error);
         session_ids.push(session.id);
     }
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
     Burst {
         controller,
         session_ids,
         max_in_flight,
-        served,
         chat_elapsed: start.elapsed(),
     }
 }
@@ -398,7 +404,7 @@ fn naming_burst_stays_bounded_and_chat_never_waits() {
     drain_naming(&burst);
     let peak = burst.max_in_flight.load(Ordering::SeqCst);
     assert!(
-        peak <= BURST_BOUND,
+        (1..=BURST_BOUND).contains(&peak),
         "the burst started {peak} concurrent naming tasks (bound {BURST_BOUND})"
     );
     // Sessions beyond the bound stay honestly untitled; none is titled twice.
@@ -415,7 +421,7 @@ fn naming_burst_stays_bounded_and_chat_never_waits() {
             titles += 1;
         }
     }
-    assert!(titles <= SESSIONS);
+    assert_eq!(titles, BURST_BOUND);
 }
 
 #[test]
