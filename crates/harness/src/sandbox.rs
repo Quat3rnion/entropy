@@ -679,6 +679,8 @@ impl ProjectSettings {
 
 #[derive(Clone, Default)]
 pub(crate) struct Sandbox {
+    /// Host-provisioned inputs for this project's verifier only.
+    pub verification_inputs: Option<PathBuf>,
     /// Controller-issued session identity, never a caller-supplied host path.
     /// ACP agents persist their session/load data in this isolated HOME.
     pub acp_home_session: Option<String>,
@@ -1249,6 +1251,20 @@ impl WslEnv {
 }
 
 impl Sandbox {
+    pub(crate) fn verification_root(&self) -> Option<&Path> {
+        #[cfg(target_os = "linux")]
+        if self.mode() == Mode::Required
+            && self.settings.sandbox.workspace.is_trusted_local()
+            && self.environment.is_none()
+            && self.settings.verification_command()
+                == crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK
+            && self.verification_inputs.is_some()
+            && self.confined()
+        {
+            return self.verification_inputs.as_deref();
+        }
+        None
+    }
     pub(crate) fn prepare_command(&self, program: &str, args: &[&str]) -> Result<Self, String> {
         let mut sandbox = self.clone();
         if !sandbox.resource_prepared {
@@ -2387,6 +2403,24 @@ impl Sandbox {
             }
             Ok(())
         };
+        let mut compiler_cache = false;
+        if target == ".verify-target" {
+            if let Some(inputs) = self.verification_root() {
+                bind_ro(
+                    &inputs.join("web/node_modules"),
+                    Path::new("/tmp/entropy-modules"),
+                )?;
+                let wrapper = inputs.join("sccache");
+                let seed = inputs.join("compiler");
+                if wrapper.symlink_metadata().is_ok_and(|m| m.is_file())
+                    && seed.symlink_metadata().is_ok_and(|m| m.is_dir())
+                {
+                    bind_ro(&wrapper, Path::new("/tmp/sccache"))?;
+                    bind_ro(&seed, Path::new("/tmp/compiler"))?;
+                    compiler_cache = true;
+                }
+            }
+        }
         for path in SYSTEM_MOUNTS {
             bind_ro(Path::new(path), Path::new(path))?;
         }
@@ -2571,6 +2605,20 @@ impl Sandbox {
         }
         // Record the environment allowlist exactly as the invocation sets
         // it: the confined run sees only these variables.
+        if compiler_cache {
+            // Private socket in the invocation's tmpfs. The seed is only
+            // written by a trusted host build, never by a candidate.
+            for (key, value) in [
+                ("SCCACHE_DIR", "/tmp/compiler"),
+                ("SCCACHE_SERVER_UDS", "/tmp/cache.sock"),
+                ("SCCACHE_LOCAL_RW_MODE", "READ_ONLY"),
+                ("SCCACHE_CACHE_SIZE", "4G"),
+                ("SCCACHE_IGNORE_SERVER_IO_ERROR", "1"),
+            ] {
+                command.args(["--setenv", key, value]);
+                plan.env.insert(key.into(), value.into());
+            }
+        }
         plan.env.insert(
             "HOME".to_string(),
             workstation

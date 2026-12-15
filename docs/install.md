@@ -319,6 +319,34 @@ local adapter runs without outbound access. A local-only project refuses any
 hosted fallback; an offline project refuses all hosted inference and network
 tools. Tool egress is configured independently from inference routing.
 
+## Optional verification inputs for trusted local projects
+
+On Linux, the controller can use a read-only compiler cache and run web
+checks first. This requires bubblewrap in required mode, a trusted local
+workspace, and the default `cargo test --quiet` check. Docker and custom
+verification commands keep their normal behavior.
+
+In the controller state directory, `verification-inputs.json` maps project
+IDs to absolute, canonical directories. Give each project a separate
+host-owned directory outside the checkout and controller state. Do not let
+workers write to it. Remove a project's entry to disable the optimization
+for new runs.
+
+- For compiler caching, put the trusted `sccache` executable and a `compiler/`
+  cache seeded from a trusted build in the directory. Limit the seed to
+  4 GiB. Each verification uses its own socket and a fresh Cargo target.
+  Refresh the seed on the host after toolchain or dependency changes.
+- For an Entropy-style web project, copy `web/package.json` and
+  `web/package-lock.json` from the trusted revision and run
+  `npm ci --ignore-scripts` in that copy of `web/`. Refresh this snapshot
+  when either file changes. The verifier checks both files before use.
+
+For an eligible web-only diff, the verifier runs `npm test` and
+`npm run build` on the baseline and candidate. The baseline result is for
+the web checks only. If the candidate passes, the verifier runs the required
+Rust check on a fresh checkout of that same commit. It does not run the
+shared-tree check. Mixed changes and unknown paths keep the normal checks.
+
 ## Stop, rollback and restore
 
 - Stop: `systemctl stop entropy`.

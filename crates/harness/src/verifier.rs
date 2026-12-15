@@ -9,6 +9,17 @@ use crate::workspace::Workspace;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
+mod web_paths;
+
+pub(crate) const WEB_CHECK: &str = "cd web && npm test && npm run build";
+
+pub(crate) fn inputs(state: &Path, project: &str) -> Option<PathBuf> {
+    let config = std::fs::read_to_string(state.join("verification-inputs.json")).ok()?;
+    let paths: std::collections::BTreeMap<String, PathBuf> = serde_json::from_str(&config).ok()?;
+    let path = paths.get(project)?;
+    (path.is_absolute() && path.is_dir() && path.canonicalize().ok().as_ref() == Some(path))
+        .then(|| path.clone())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckOutcome {
@@ -32,6 +43,7 @@ pub struct Verification {
 
 #[derive(Default)]
 pub(crate) struct FailedExcerpts {
+    pub web_checks: Option<(CheckOutcome, CheckOutcome)>,
     /// Bounded failure excerpt of the base check, as before.
     pub base: String,
     /// Bounded failure excerpt of the candidate check, as before.
@@ -59,7 +71,14 @@ fn run(
     // A per-checkout cargo target dir keeps artifacts from one verification
     // from satisfying another's fingerprints (same package name, shared
     // target dir => cargo skips compilation and stale binaries pass).
-    let script = format!("exec 2>&1\n{command}");
+    let script = if command == crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK
+        && sandbox.verification_root().is_some()
+    {
+        // Probe before running any project code. A failed test is never retried.
+        format!("exec 2>&1\nif [ -x /tmp/sccache ] && /tmp/sccache --start-server; then export RUSTC_WRAPPER=/tmp/sccache CARGO_INCREMENTAL=0; fi\n{command}")
+    } else {
+        format!("exec 2>&1\n{command}")
+    };
     match sandbox.run_interruptible(
         dir,
         "sh",
@@ -284,6 +303,7 @@ pub(crate) fn seal_without_checks(
             sandbox_notices: Vec::new(),
         },
         FailedExcerpts {
+            web_checks: None,
             base: String::new(),
             candidate: String::new(),
             logs: Vec::new(),
@@ -304,16 +324,7 @@ pub(crate) fn verify_at_revision(
     cancel: Option<&crate::subagents::Cancellation>,
 ) -> Result<(Verification, FailedExcerpts, Option<CandidatePatch>), String> {
     let base_revision = base_revision.to_string();
-    let base_dir = checkout(repo, "verify-base", &base_revision, mode)?;
     let mut sandbox_notices = Vec::new();
-    let (base, base_output, base_log) = run(
-        &base_dir,
-        regression_command,
-        sandbox,
-        &mut sandbox_notices,
-        cancel,
-    );
-    remove_checkout(repo, &base_dir)?;
     check_cancel(cancel)?;
     let candidate_dir = checkout(repo, "verify-candidate", &base_revision, mode)?;
 
@@ -331,6 +342,28 @@ pub(crate) fn verify_at_revision(
         let revision = capture_patch
             .then(|| seal_candidate(&candidate_dir, &base_revision, card_id, deltas, true, mode))
             .transpose()?;
+        if let Some(sha) = &revision {
+            if web_only(
+                &candidate_dir,
+                &base_revision,
+                sha,
+                regression_command,
+                sandbox,
+                mode,
+            ) {
+                return Ok((None, patch, revision));
+            }
+        }
+        let base = check_revision(
+            repo,
+            &base_revision,
+            regression_command,
+            sandbox,
+            &mut sandbox_notices,
+            mode,
+            cancel,
+        )?;
+        check_cancel(cancel)?;
         let (check, output, log) = if let Some(sha) = &revision {
             check_revision(
                 repo,
@@ -350,12 +383,26 @@ pub(crate) fn verify_at_revision(
                 cancel,
             )
         };
-        Ok(((check, output, log), patch, revision))
+        Ok((Some((base, (check, output, log))), patch, revision))
     })();
     let cleanup = remove_checkout(repo, &candidate_dir);
-    let ((candidate, candidate_output, candidate_log), patch, sealed) = checked?;
+    let (checks, patch, sealed) = checked?;
     cleanup?;
     check_cancel(cancel)?;
+    let Some(((base, base_output, base_log), (candidate, candidate_output, candidate_log))) =
+        checks
+    else {
+        return verify_web(
+            repo,
+            card_id,
+            &base_revision,
+            sealed.as_deref().ok_or("Missing sealed candidate")?,
+            patch,
+            sandbox,
+            mode,
+            cancel,
+        );
+    };
     let applied = deltas;
     let candidate_revision = if let Some(sealed) = sealed {
         sealed
@@ -397,12 +444,107 @@ pub(crate) fn verify_at_revision(
     Ok((
         result,
         FailedExcerpts {
+            web_checks: None,
             base: base_output,
             candidate: candidate_output,
             logs: vec![
                 ("base", base_log),
                 ("candidate", candidate_log),
                 ("shared_tree", shared_log),
+            ],
+        },
+        patch,
+    ))
+}
+
+fn web_only(
+    dir: &Path,
+    base: &str,
+    candidate: &str,
+    command: &str,
+    sandbox: &Sandbox,
+    mode: GitMode,
+) -> bool {
+    let Some(inputs) = sandbox.verification_root() else {
+        return false;
+    };
+    command == crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK
+        && inputs.join("web/node_modules").is_dir()
+        && dir.join("web").symlink_metadata().is_ok_and(|m| m.is_dir())
+        && ["web/package.json", "web/package-lock.json"]
+            .iter()
+            .all(|name| {
+                let file = dir.join(name);
+                file.symlink_metadata().is_ok_and(|m| m.is_file())
+                    && std::fs::read(file).is_ok_and(|data| {
+                        std::fs::read(inputs.join(name)).is_ok_and(|expected| data == expected)
+                    })
+            })
+        && web_paths::eligible(dir, base, candidate, mode)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_web(
+    repo: &DisposableRepo,
+    card: &str,
+    base: &str,
+    candidate: &str,
+    patch: Option<CandidatePatch>,
+    sandbox: &Sandbox,
+    mode: GitMode,
+    cancel: Option<&crate::subagents::Cancellation>,
+) -> Result<(Verification, FailedExcerpts, Option<CandidatePatch>), String> {
+    let mut notices = Vec::new();
+    // Vite writes temporary files inside node_modules. Copy the immutable
+    // snapshot inside the sandbox, never install from the network.
+    let web = format!("cp -a /tmp/entropy-modules web/node_modules && {WEB_CHECK}");
+    let (baseline, base_excerpt, base_log) =
+        check_revision(repo, base, &web, sandbox, &mut notices, mode, cancel)?;
+    check_cancel(cancel)?;
+    let (frontend, mut excerpt, mut log) =
+        check_revision(repo, candidate, &web, sandbox, &mut notices, mode, cancel)?;
+    check_cancel(cancel)?;
+    let command = crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK;
+    let rust = if frontend == CheckOutcome::Passed {
+        let (outcome, tail, full) = check_revision(
+            repo,
+            candidate,
+            command,
+            sandbox,
+            &mut notices,
+            mode,
+            cancel,
+        )?;
+        check_cancel(cancel)?;
+        excerpt = tail;
+        log.push_str(&format!("\n$ {command}\n{full}"));
+        outcome
+    } else {
+        CheckOutcome::NotRun
+    };
+    Ok((
+        Verification {
+            card_id: card.into(),
+            base_revision: base.into(),
+            candidate_revision: candidate.into(),
+            regression_command: command.into(),
+            base: baseline,
+            candidate: if frontend == CheckOutcome::Passed {
+                rust
+            } else {
+                frontend
+            },
+            shared_tree: CheckOutcome::NotRun,
+            dirty_false_positive: false,
+            sandbox_notices: notices,
+        },
+        FailedExcerpts {
+            base: base_excerpt,
+            candidate: excerpt,
+            web_checks: Some((frontend, rust)),
+            logs: vec![
+                ("base", format!("$ {WEB_CHECK}\n{base_log}")),
+                ("candidate", format!("$ {WEB_CHECK}\n{log}")),
             ],
         },
         patch,
@@ -713,6 +855,18 @@ pub(crate) fn verify_rework(
         if patch.truncated || patch.text.trim().is_empty() {
             return Err("The rework does not have a complete, non-empty candidate patch.".into());
         }
+        if web_only(&dir, base_revision, &candidate, command, sandbox, mode) {
+            return verify_web(
+                repo,
+                card_id,
+                base_revision,
+                &candidate,
+                Some(patch),
+                sandbox,
+                mode,
+                cancel,
+            );
+        }
         let mut sandbox_notices = Vec::new();
         let (base, base_output, base_log) = check_revision(
             repo,
@@ -747,6 +901,7 @@ pub(crate) fn verify_rework(
                 sandbox_notices,
             },
             FailedExcerpts {
+                web_checks: None,
                 base: base_output,
                 candidate: candidate_output,
                 logs: vec![("base", base_log), ("candidate", candidate_log)],
@@ -777,6 +932,8 @@ mod tests {
     use super::{run, CheckOutcome, GitMode};
     use crate::sandbox::{Mode, Sandbox};
     use crate::types::scratch_root;
+    #[cfg(target_os = "linux")]
+    use std::path::{Path, PathBuf};
     use uuid::Uuid;
 
     /// A scratch directory for one check run under test.
@@ -856,6 +1013,164 @@ printf 'candidate revision verified\n'
         assert!(log.contains("all 12 checks passed"));
         assert!(log.contains("candidate revision verified"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires a host-prepared Entropy verification snapshot and bubblewrap"]
+    fn offline_entropy_inputs_smoke() {
+        let inputs = PathBuf::from(std::env::var_os("ENTROPY_TEST_INPUTS").unwrap());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let repo = crate::fixture::DisposableRepo::wrap(root.to_owned());
+        let sandbox = Sandbox {
+            verification_inputs: Some(inputs),
+            ..Default::default()
+        };
+        let web = format!(
+            "cp -a /tmp/entropy-modules web/node_modules && {}",
+            super::WEB_CHECK
+        );
+        let (status, tail, _) = super::check_revision(
+            &repo,
+            &repo.head(),
+            &web,
+            &sandbox,
+            &mut vec![],
+            GitMode::Standard,
+            None,
+        )
+        .unwrap();
+        assert_eq!(status, CheckOutcome::Passed, "{tail}");
+        let (status,tail,log) = super::check_revision(&repo,&repo.head(),
+            "set -e; /tmp/sccache --start-server; export RUSTC_WRAPPER=/tmp/sccache CARGO_INCREMENTAL=0; cargo build --offline --locked -p harness --lib; /tmp/sccache --show-stats",
+            &sandbox,&mut vec![],GitMode::Standard,None).unwrap();
+        assert_eq!(status, CheckOutcome::Passed, "{tail}");
+        let hits = log
+            .lines()
+            .find(|line| line.starts_with("Cache hits (Rust)"))
+            .unwrap();
+        println!("{hits}");
+        assert!(
+            hits.split_whitespace()
+                .last()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+                > 0
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn compiler_seed_is_project_scoped_and_read_only() {
+        if !crate::sandbox::runtime().available {
+            return;
+        }
+        let repo = crate::fixture::DisposableRepo::new("compiler-seed");
+        let inputs = crate::fixture::DisposableRepo::new("trusted-inputs");
+        inputs.write("compiler/marker", "seed");
+        inputs.write("sccache", "#!/bin/sh\nexit 1\n");
+        repo.write(
+            "verification-inputs.json",
+            &serde_json::json!({"trusted":inputs.root}).to_string(),
+        );
+        assert!(super::inputs(&repo.root, "other").is_none());
+        let sandbox = Sandbox {
+            verification_inputs: super::inputs(&repo.root, "trusted"),
+            ..Default::default()
+        };
+        let (result,_,log) = run(&repo.root, "test -f /tmp/compiler/marker && ! touch /tmp/compiler/new && test -n \"$SCCACHE_SERVER_UDS\"", &sandbox,&mut vec![],None);
+        assert_eq!(result, CheckOutcome::Passed, "{log}");
+        assert!(!inputs.path("compiler/new").exists());
+        let (result, _, _) = run(
+            &repo.root,
+            "test ! -e /tmp/compiler/marker && test -z \"$RUSTC_WRAPPER\"",
+            &Sandbox::default(),
+            &mut vec![],
+            None,
+        );
+        assert_eq!(result, CheckOutcome::Passed);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn web_only_verifies_sealed_candidate_without_running_shared_tree() {
+        if !crate::sandbox::runtime().available || !Path::new("/usr/bin/npm").exists() {
+            return;
+        }
+        let repo = crate::fixture::DisposableRepo::new("web-fast");
+        let inputs = crate::fixture::DisposableRepo::new("web-inputs");
+        let package = r#"{"scripts":{"test":"echo WEB_TEST && grep good src/app.js","build":"echo WEB_BUILD && touch ../generated"}}"#;
+        for root in [&repo, &inputs] {
+            root.write("web/package.json", package);
+            root.write("web/package-lock.json", "{}");
+        }
+        inputs.write("web/node_modules/fixture", "test");
+        repo.write("web/src/app.js", "good baseline");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        repo.write(
+            "src/lib.rs",
+            r#"#[test] fn clean(){
+                assert!(!std::path::Path::new("generated").exists());
+                assert!(!include_str!("../web/src/app.js").contains("reject"));
+            }"#,
+        );
+        repo.git_ok(&["add", "web", "Cargo.toml", "src"]);
+        repo.git_ok(&["commit", "-qm", "fixture"]);
+        let sandbox = Sandbox {
+            verification_inputs: Some(inputs.root.clone()),
+            ..Default::default()
+        };
+        for (source, expected, rust) in [
+            ("good candidate", CheckOutcome::Passed, CheckOutcome::Passed),
+            ("bad", CheckOutcome::Failed, CheckOutcome::NotRun),
+            (
+                "good web, reject in Rust",
+                CheckOutcome::Failed,
+                CheckOutcome::Failed,
+            ),
+        ] {
+            let delta = crate::attribution::Delta {
+                card_id: "card-web".into(),
+                path: "web/src/app.js".into(),
+                owner: "worker".into(),
+                claim_generation: 1,
+                base_revision: repo.baseline_revision("web/src/app.js"),
+                result_revision: crate::types::revision_of(source.as_bytes()),
+                after: source.into(),
+                recorded_at: chrono::Utc::now(),
+            };
+            let (v, logs, _) = super::verify_at_revision(
+                &repo,
+                "card-web",
+                &[delta],
+                "cargo test --quiet",
+                &sandbox,
+                true,
+                &repo.head(),
+                GitMode::Standard,
+                None,
+            )
+            .unwrap();
+            assert_eq!(v.shared_tree, CheckOutcome::NotRun);
+            assert_eq!(v.base, CheckOutcome::Passed, "{:?}", logs.logs);
+            assert_eq!(v.candidate, expected, "{:?}", logs.logs);
+            assert!(logs.logs[0].1.contains("WEB_BUILD"));
+            let candidate = &logs.logs[1].1;
+            assert!(candidate.contains("WEB_TEST"));
+            assert_eq!(
+                candidate.contains("running 1 test"),
+                rust != CheckOutcome::NotRun
+            );
+            assert_eq!(logs.web_checks.unwrap().1, rust);
+        }
     }
 
     #[test]

@@ -3912,6 +3912,7 @@ fn run_card_inner(
         verify_scope
     };
     let sandbox = crate::sandbox::Sandbox {
+        verification_inputs: crate::verifier::inputs(&controller.dir, &card.project_id),
         environment,
         settings,
         state_dir: Some(controller.dir.clone()),
@@ -4098,6 +4099,14 @@ fn verified_outcome(
         "environment": sandbox.environment.as_ref().map(|env| env.identity()),
         "sandbox_notices": verification.as_ref().ok().map(|(v, _, _)| &v.sandbox_notices),
     });
+    if let Ok((_, output, _)) = &verification {
+        if let Some((web, rust)) = output.web_checks {
+            checks["base_command"] = json!(crate::verifier::WEB_CHECK);
+            checks["web_candidate"] = json!(outcome_name(Some(&web)));
+            checks["rust_candidate"] = json!(outcome_name(Some(&rust)));
+            checks["shared_tree"] = json!("not_run");
+        }
+    }
     if controller.on_phone() {
         checks["notice"] = json!(crate::platform::PHONE_WORKSPACE_NOTICE);
     }
