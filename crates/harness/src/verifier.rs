@@ -32,8 +32,15 @@ pub struct Verification {
 
 #[derive(Default)]
 pub(crate) struct FailedExcerpts {
+    /// Bounded failure excerpt of the base check, as before.
     pub base: String,
+    /// Bounded failure excerpt of the candidate check, as before.
     pub candidate: String,
+    /// Full redacted output of every check phase that ran, keyed by phase
+    /// name: `base`, `candidate` and `shared_tree`. Unlike the bounded
+    /// failure excerpts above, each phase keeps its complete output on
+    /// success and on failure alike.
+    pub logs: Vec<(&'static str, String)>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -48,7 +55,7 @@ fn run(
     sandbox: &Sandbox,
     notices: &mut Vec<String>,
     cancel: Option<&crate::subagents::Cancellation>,
-) -> (CheckOutcome, String) {
+) -> (CheckOutcome, String, String) {
     // A per-checkout cargo target dir keeps artifacts from one verification
     // from satisfying another's fingerprints (same package name, shared
     // target dir => cargo skips compilation and stale binaries pass).
@@ -63,30 +70,44 @@ fn run(
         cancel,
     ) {
         Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.output.stdout);
+            let stderr = String::from_utf8_lossy(&out.output.stderr);
+            let combined = format!("{stdout}\n{stderr}");
             if let Some(reason) = out.interrupted {
                 notices.push(reason.into());
-                return (CheckOutcome::NotRun, reason.into());
+                return (CheckOutcome::NotRun, reason.into(), redacted_log(&combined));
             }
             if let Some(reason) = out.unconfined {
                 notices.push(format!("unconfined: {reason}"));
             }
             if out.output.status.success() {
-                (CheckOutcome::Passed, String::new())
+                (CheckOutcome::Passed, String::new(), redacted_log(&combined))
             } else {
-                let stdout = String::from_utf8_lossy(&out.output.stdout);
-                let stderr = String::from_utf8_lossy(&out.output.stderr);
                 (
                     CheckOutcome::Failed,
-                    output_tail(&format!("{stdout}\n{stderr}")),
+                    output_tail(&combined),
+                    redacted_log(&combined),
                 )
             }
         }
         Err(err) => {
             let excerpt = output_tail(&err);
             notices.push(excerpt.clone());
-            (CheckOutcome::NotRun, excerpt)
+            (
+                CheckOutcome::NotRun,
+                excerpt,
+                crate::traces::TraceStore::redact(&err),
+            )
         }
     }
+}
+
+/// The complete redacted output of one check phase, without the bounded
+/// tail cut that `output_tail` applies to failure excerpts.
+fn redacted_log(text: &str) -> String {
+    crate::traces::TraceStore::redact(text)
+        .trim_end()
+        .to_owned()
 }
 
 fn output_tail(text: &str) -> String {
@@ -265,6 +286,7 @@ pub(crate) fn seal_without_checks(
         FailedExcerpts {
             base: String::new(),
             candidate: String::new(),
+            logs: Vec::new(),
         },
         Some(patch),
     ))
@@ -284,7 +306,7 @@ pub(crate) fn verify_at_revision(
     let base_revision = base_revision.to_string();
     let base_dir = checkout(repo, "verify-base", &base_revision, mode)?;
     let mut sandbox_notices = Vec::new();
-    let (base, base_output) = run(
+    let (base, base_output, base_log) = run(
         &base_dir,
         regression_command,
         sandbox,
@@ -309,7 +331,7 @@ pub(crate) fn verify_at_revision(
         let revision = capture_patch
             .then(|| seal_candidate(&candidate_dir, &base_revision, card_id, deltas, true, mode))
             .transpose()?;
-        let (check, output) = if let Some(sha) = &revision {
+        let (check, output, log) = if let Some(sha) = &revision {
             check_revision(
                 repo,
                 sha,
@@ -328,10 +350,10 @@ pub(crate) fn verify_at_revision(
                 cancel,
             )
         };
-        Ok(((check, output), patch, revision))
+        Ok(((check, output, log), patch, revision))
     })();
     let cleanup = remove_checkout(repo, &candidate_dir);
-    let ((candidate, candidate_output), patch, sealed) = checked?;
+    let ((candidate, candidate_output, candidate_log), patch, sealed) = checked?;
     cleanup?;
     check_cancel(cancel)?;
     let applied = deltas;
@@ -347,7 +369,7 @@ pub(crate) fn verify_at_revision(
             crate::types::revision_of(ids.join("").as_bytes())
         )
     };
-    let (shared_tree, _) = run(
+    let (shared_tree, _, shared_log) = run(
         &repo.root,
         regression_command,
         sandbox,
@@ -377,6 +399,11 @@ pub(crate) fn verify_at_revision(
         FailedExcerpts {
             base: base_output,
             candidate: candidate_output,
+            logs: vec![
+                ("base", base_log),
+                ("candidate", candidate_log),
+                ("shared_tree", shared_log),
+            ],
         },
         patch,
     ))
@@ -432,7 +459,7 @@ fn check_revision(
     notices: &mut Vec<String>,
     mode: GitMode,
     cancel: Option<&crate::subagents::Cancellation>,
-) -> Result<(CheckOutcome, String), String> {
+) -> Result<(CheckOutcome, String, String), String> {
     // Verify a fresh checkout of the same commit the publisher will push.
     let dir = checkout(repo, "verify-sealed", sha, mode)?;
     let checked = run(&dir, command, sandbox, notices, cancel);
@@ -476,7 +503,7 @@ pub(crate) fn rebuild(
 ) -> Result<(Revision, CheckOutcome), String> {
     let mode = GitMode::Standard;
     let base_dir = checkout(repo, "publish-base", new_base, mode)?;
-    let (base_check, _) = run(&base_dir, command, sandbox, &mut Vec::new(), None);
+    let (base_check, _, _) = run(&base_dir, command, sandbox, &mut Vec::new(), None);
     remove_checkout(repo, &base_dir)?;
     let dir = checkout(repo, "publish-candidate", new_base, mode)?;
     let result = (|| {
@@ -512,7 +539,7 @@ pub(crate) fn rebuild(
             format!("the approved patch does not apply on {new_base}: {message}")
         })?;
         let revision = commit_index(&dir, new_base, card, true, mode)?;
-        let (check, log) = check_revision(
+        let (check, log, _) = check_revision(
             repo,
             &revision,
             command,
@@ -687,7 +714,7 @@ pub(crate) fn verify_rework(
             return Err("The rework does not have a complete, non-empty candidate patch.".into());
         }
         let mut sandbox_notices = Vec::new();
-        let (base, base_output) = check_revision(
+        let (base, base_output, base_log) = check_revision(
             repo,
             base_revision,
             command,
@@ -697,7 +724,7 @@ pub(crate) fn verify_rework(
             cancel,
         )?;
         check_cancel(cancel)?;
-        let (candidate_check, candidate_output) = check_revision(
+        let (candidate_check, candidate_output, candidate_log) = check_revision(
             repo,
             &candidate,
             command,
@@ -722,6 +749,7 @@ pub(crate) fn verify_rework(
             FailedExcerpts {
                 base: base_output,
                 candidate: candidate_output,
+                logs: vec![("base", base_log), ("candidate", candidate_log)],
             },
             Some(patch),
         ))
@@ -741,5 +769,118 @@ fn remove_checkout(repo: &DisposableRepo, dir: &std::path::Path) -> Result<(), S
             "remove verifier checkout: {}",
             output_tail(&String::from_utf8_lossy(&output.stderr))
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run, CheckOutcome, GitMode};
+    use crate::sandbox::{Mode, Sandbox};
+    use crate::types::scratch_root;
+    use uuid::Uuid;
+
+    /// A scratch directory for one check run under test.
+    fn scratch_dir(label: &str) -> std::path::PathBuf {
+        let dir = scratch_root().join(format!("verifier-logs-{label}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    /// Mode Off keeps every test on the unconfined path on any host.
+    fn unconfined_sandbox() -> Sandbox {
+        let mut sandbox = Sandbox::default();
+        sandbox.settings.sandbox.mode = Mode::Off;
+        sandbox
+    }
+
+    #[test]
+    fn a_final_error_beyond_the_excerpt_limit_stays_in_the_full_log() {
+        // The bounded failure excerpt keeps at most the last 4 KiB, so the
+        // head of a final error longer than that is lost there. The full
+        // log must keep every byte of the failing run instead.
+        let dir = scratch_dir("huge-error");
+        let script = r#"
+i=0
+while [ "$i" -lt 200 ]; do
+  printf 'filler line %03d of the regression run\n' "$i"
+  i=$((i + 1))
+done
+printf 'FATAL-START'
+head -c 6000 /dev/zero | tr '\0' 'x'
+printf 'FATAL-END'
+exit 1
+"#;
+        let mut notices = Vec::new();
+        let (outcome, excerpt, log) = run(&dir, script, &unconfined_sandbox(), &mut notices, None);
+        assert_eq!(outcome, CheckOutcome::Failed);
+        // The existing bounded excerpt behaviour is unchanged.
+        assert!(excerpt.len() <= 4096, "excerpt grew past the 4 KiB bound");
+        assert!(!excerpt.contains("FATAL-START"));
+        // The full log keeps the head of the final error and all earlier output.
+        assert!(log.contains("FATAL-START"));
+        assert!(log.contains("FATAL-END"));
+        assert!(log.contains("filler line 000"));
+        assert!(log.len() > excerpt.len());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_full_log_redacts_secrets() {
+        let dir = scratch_dir("secrets");
+        let script = r#"
+printf 'api_key=sk-ant-api03-SUPERSECRETVALUE123\n'
+printf 'ghp_ABCDEFGHIJKLMNOPQRSTUVWX1234567890\n'
+exit 1
+"#;
+        let mut notices = Vec::new();
+        let (outcome, _excerpt, log) = run(&dir, script, &unconfined_sandbox(), &mut notices, None);
+        assert_eq!(outcome, CheckOutcome::Failed);
+        assert!(!log.contains("SUPERSECRETVALUE123"));
+        assert!(!log.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWX1234567890"));
+        assert!(log.contains("[redacted]"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_passing_run_keeps_its_output_in_the_full_log() {
+        let dir = scratch_dir("passing");
+        let script = r#"
+printf 'all 12 checks passed\n'
+printf 'candidate revision verified\n'
+"#;
+        let mut notices = Vec::new();
+        let (outcome, excerpt, log) = run(&dir, script, &unconfined_sandbox(), &mut notices, None);
+        assert_eq!(outcome, CheckOutcome::Passed);
+        // Success keeps no bounded excerpt, as before.
+        assert_eq!(excerpt, "");
+        assert!(log.contains("all 12 checks passed"));
+        assert!(log.contains("candidate revision verified"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_phase_is_logged_under_its_own_key() {
+        let repo = crate::fixture::DisposableRepo::new("verifier-phase-logs");
+        let (result, excerpts, patch) = super::verify_at_revision(
+            &repo,
+            "card-phase-logs",
+            &[],
+            r#"printf 'phase output\n'"#,
+            &unconfined_sandbox(),
+            false,
+            &repo.head(),
+            GitMode::Standard,
+            None,
+        )
+        .expect("verification runs");
+        assert_eq!(result.base, CheckOutcome::Passed);
+        assert_eq!(result.candidate, CheckOutcome::Passed);
+        assert_eq!(result.shared_tree, CheckOutcome::Passed);
+        let keys: Vec<&str> = excerpts.logs.iter().map(|(key, _)| *key).collect();
+        assert_eq!(keys, ["base", "candidate", "shared_tree"]);
+        for (_, log) in &excerpts.logs {
+            assert!(log.contains("phase output"));
+        }
+        assert!(patch.is_none());
     }
 }

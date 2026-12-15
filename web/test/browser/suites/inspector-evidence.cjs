@@ -44,6 +44,41 @@ const apiBytes = (page, from) => page.evaluate(start => performance.getEntriesBy
   .reduce((n, e) => n + (e.encodedBodySize || 0), 0), from);
 
 module.exports = suite('inspector-evidence', [
+  {name: 'Checks reads build logs on demand and collapses full output', needs: ['cards'], viewports: ['desktop', 'mobile'], fn: async t => {
+    const card = stableCard(t), reads = [];
+    const preview = 'Compiling workspace\n', output = preview + 'error: missing <widget>';
+    await fake(t.page).route({op: 'GET /api/cards/{card}/build-logs', params: {card: card.id}}, r => {
+      const query = new URL(r.request().url()).searchParams;
+      reads.push(Object.fromEntries(query));
+      if (query.has('attempt')) return json(r, {output});
+      return json(r, [
+        {attempt_id: 'attempt-two', phase: 'candidate', status: 'failed', preview, truncated: true, bytes: output.length},
+        {attempt_id: 'attempt-one', phase: 'base', status: 'passed', preview: 'Build complete', truncated: false, bytes: 14}
+      ]);
+    });
+    await t.open(); await t.openDrawer(card.title);
+    assert.deepEqual(reads, []);
+    await t.inspect(/^Checks/);
+    const logs = panel(t).getByRole('region', {name: 'Build logs'});
+    const toggle = logs.getByRole('button', {name: 'Show full output'});
+    await toggle.waitFor();
+    assert.equal(await logs.locator('pre').textContent(), preview);
+    assert.deepEqual(reads, [{}]);
+    await toggle.press('Enter');
+    await logs.getByText('missing <widget>', {exact: false}).waitFor();
+    assert.deepEqual(reads, [{}, {attempt: 'attempt-two', phase: 'candidate'}]);
+    await logs.scrollIntoViewIfNeeded();
+    await t.shot(`build-log-expanded-${t.vpName}.png`);
+    await logs.getByRole('button', {name: 'Collapse output'}).press('Space');
+    await toggle.waitFor();
+    assert.equal(await logs.locator('pre').textContent(), preview);
+    const picker = logs.getByRole('combobox');
+    await picker.fill('attempt-one');
+    await picker.press('Enter');
+    await logs.getByText('Build complete').waitFor();
+    assert.equal(await toggle.count(), 0);
+    assert.equal(reads.length, 2);
+  }},
   {name: '3.04 an idle Overview reads no patch, workspace or budget, and counts its requests', needs: ['cards'], viewports: ['desktop'], fn: async t => {
     const card = stableCard(t), state = {attempts: [], patch: 'one', checks: []};
     await routeEvidence(t, card, state);

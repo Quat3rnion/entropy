@@ -4065,7 +4065,7 @@ fn verified_outcome(
     mut evidence: RunEvidence,
     steps: &[crate::agent::Step],
     sandbox: &crate::sandbox::Sandbox,
-    verification: Result<
+    mut verification: Result<
         (
             crate::verifier::Verification,
             crate::verifier::FailedExcerpts,
@@ -4100,6 +4100,45 @@ fn verified_outcome(
     });
     if controller.on_phone() {
         checks["notice"] = json!(crate::platform::PHONE_WORKSPACE_NOTICE);
+    }
+    if let Ok((result, output, _)) = &mut verification {
+        let saved = controller
+            .secrets
+            .redaction_values()
+            .and_then(|mut secrets| {
+                secrets.retain(|s| !s.is_empty());
+                secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+                let scrub = |text: &mut String| {
+                    for secret in &secrets {
+                        if text.contains(secret.as_str()) {
+                            *text = text.replace(secret.as_str(), "[REDACTED]");
+                        }
+                    }
+                };
+                scrub(&mut output.base);
+                scrub(&mut output.candidate);
+                let mut logs = Vec::new();
+                for (phase, mut text) in std::mem::take(&mut output.logs) {
+                    let outcome = match phase {
+                        "base" => &result.base,
+                        "candidate" => &result.candidate,
+                        "shared_tree" => &result.shared_tree,
+                        _ => return Err("Unknown verification phase".to_string()),
+                    };
+                    scrub(&mut text);
+                    logs.push((phase, outcome_name(Some(outcome)), text));
+                }
+                controller
+                    .board
+                    .save_build_logs(&evidence.attempt_id, &logs)
+                    .map_err(|e| e.to_string())
+            });
+        if saved.is_err() {
+            output.base.clear();
+            output.candidate.clear();
+            checks["log_error"] = json!("Build logs could not be saved safely.");
+            eprintln!("Could not save verification logs for card {}", card.id);
+        }
     }
     // Link verification to the exact run transcript, not the card's latest
     // review candidate, which may belong to a later attempt.

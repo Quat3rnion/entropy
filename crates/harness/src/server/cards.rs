@@ -31,6 +31,26 @@ impl Api {
                 };
                 self.environment_selection(method, &card.project_id, &card.id, body)
             }
+            GetCardsCardBuildLogs => {
+                let board = &self.controller.board;
+                match (
+                    query_param_text(path, "attempt"),
+                    query_param_text(path, "phase"),
+                ) {
+                    (None, None) => match board.build_log_previews(&parts[2]) {
+                        Ok(rows) => ok(Value::Array(rows)),
+                        Err(err) => bad(&err.to_string()),
+                    },
+                    (Some(attempt), Some(phase)) => {
+                        match board.build_log(&parts[2], &attempt, &phase) {
+                            Ok(Some(output)) => ok(json!({"output":output})),
+                            Ok(None) => not_found("No build log for this attempt and phase."),
+                            Err(err) => bad(&err.to_string()),
+                        }
+                    }
+                    _ => bad("Specify both attempt and phase for full output."),
+                }
+            }
             // Latest run transcript: {session, entries, runs}, or null when the
             // card never ran with a recorded session.
             GetCardsCardTranscript => {

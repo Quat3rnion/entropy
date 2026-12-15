@@ -562,6 +562,66 @@
         },
         "type": "object"
       },
+      "CardBuildLogs": {
+        "oneOf": [
+          {
+            "items": {
+              "properties": {
+                "attempt_id": {
+                  "type": "string"
+                },
+                "bytes": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "phase": {
+                  "enum": [
+                    "base",
+                    "candidate",
+                    "shared_tree"
+                  ],
+                  "type": "string"
+                },
+                "preview": {
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "passed",
+                    "failed",
+                    "not_run"
+                  ],
+                  "type": "string"
+                },
+                "truncated": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "attempt_id",
+                "phase",
+                "status",
+                "preview",
+                "truncated",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          {
+            "properties": {
+              "output": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "output"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "CardExecution": {
         "additionalProperties": true,
         "properties": {
@@ -6972,6 +7032,60 @@
           }
         },
         "summary": "GET cards/{card}/budget",
+        "tags": [
+          "cards"
+        ]
+      }
+    },
+    "/api/cards/{card}/build-logs": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "attempt",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "phase",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardBuildLogs"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET cards/{card}/build-logs",
         "tags": [
           "cards"
         ]

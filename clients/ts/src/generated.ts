@@ -2179,6 +2179,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/cards/{card}/build-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET cards/{card}/build-logs */
+        get: {
+            parameters: {
+                query?: {
+                    attempt?: string;
+                    phase?: string;
+                };
+                header?: never;
+                path: {
+                    card: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CardBuildLogs"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/cards/{card}/cancel": {
         parameters: {
             query?: never;
@@ -25786,6 +25836,18 @@ export interface components {
                 model_id?: string;
             };
             max_attempts?: number;
+        };
+        CardBuildLogs: {
+            attempt_id: string;
+            bytes: number;
+            /** @enum {string} */
+            phase: "base" | "candidate" | "shared_tree";
+            preview: string;
+            /** @enum {string} */
+            status: "passed" | "failed" | "not_run";
+            truncated: boolean;
+        }[] | {
+            output: string;
         };
         CardExecution: {
             card_id: string;

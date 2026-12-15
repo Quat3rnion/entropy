@@ -20,6 +20,7 @@
   import {publicationLabel} from '../lib/publication.js';
   import CardWorktree from './CardWorktree.svelte';
   import CardRunBudget from './CardRunBudget.svelte';
+  import CardBuildLogs from './CardBuildLogs.svelte';
   import EnvironmentSelection from './EnvironmentSelection.svelte';
   import Markdown from './Markdown.svelte';
   import ContractPanel from './ContractPanel.svelte';
@@ -269,6 +270,7 @@
               {/each}
             </ul>
           {/if}
+          {#key `${card.id}:${d.key}`}<CardBuildLogs cardId={card.id} />{/key}
           <ContractPanel events={d.events} checks={d.checks} />
         {:else if ui.tab === 'activity'}
           {#key card.id}<CardForgeActivity {card} />{/key}

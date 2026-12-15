@@ -15,6 +15,11 @@ In **Execution**, the live run, thinking blocks, and transcript scroll to the la
 
 Do not treat a missing check as success. Inspect the transcript and patch, then use [Review and Publish](Review-and-Publish) if the attempt is ready for review.
 
+Open **Review → Checks → Build logs** to inspect verification output. Select
+the attempt and phase. The preview shows the end of the log. Select **Show
+full output** to read the complete redacted log, then **Collapse output** to
+return to the preview. Older attempts can have no saved log.
+
 For implementation requests and reviewer rework, a proposed edit is not an
 applied edit. If the worker only describes a change, Entropy asks it once to
 apply the change in the same run. If the worker still makes no edits, the

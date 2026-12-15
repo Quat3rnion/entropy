@@ -1307,6 +1307,9 @@ group! {
     GetCardsCardTranscript {
         ("GET", "/api/cards/{card}/transcript", Viewer),
     }
+    GetCardsCardBuildLogs {
+        ("GET", "/api/cards/{card}/build-logs", Viewer, NoBody, "200", "CardBuildLogs"; query ["attempt","phase"]),
+    }
     PostCardsCardRelease {
         ("POST", "/api/cards/{card}/release", Operator),
     }

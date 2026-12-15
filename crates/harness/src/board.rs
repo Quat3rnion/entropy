@@ -14,6 +14,7 @@ use uuid::Uuid;
 pub(crate) mod agent_writes;
 pub(crate) mod auto_triage;
 pub(crate) mod best_of;
+mod build_logs;
 mod delegation;
 mod operator_moves;
 pub mod plan;
@@ -471,6 +472,11 @@ impl Board {
               CREATE TABLE IF NOT EXISTS card_specs (
                   card_id TEXT PRIMARY KEY, goal TEXT NOT NULL,
                   approach TEXT NOT NULL, acceptance TEXT NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS verification_logs (
+                  attempt_id TEXT NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL,
+                  preview TEXT NOT NULL, bytes INTEGER NOT NULL, output TEXT NOT NULL,
+                  PRIMARY KEY(attempt_id, phase)
               );
               CREATE TABLE IF NOT EXISTS card_handoffs (
                   card_id TEXT PRIMARY KEY, summary TEXT NOT NULL,

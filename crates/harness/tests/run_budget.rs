@@ -171,6 +171,60 @@ fn file_call(name: &str, args: Value) -> Value {
 }
 
 #[test]
+fn build_logs_keep_all_three_passes_and_scope_full_output_to_the_card() {
+    let mut f = Fixture::new();
+    let mut settings = f.api.controller.board.project_settings(&f.project).unwrap();
+    settings.verification_command = Some("echo FIRST; echo 'password=private-fixture-value'; i=0; while [ $i -lt 550 ]; do echo 'build progress'; i=$((i+1)); done; echo LAST >&2; exit 1".into());
+    f.api
+        .controller
+        .board
+        .set_project_settings(&f.project, &settings)
+        .unwrap();
+    f.provider(vec![answer("Done")]);
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(out.checks["regression"], "failed");
+    let path = format!("/api/cards/{}/build-logs", f.card);
+    let (status, body) = f.api.handle("GET", &path, "");
+    assert_eq!(status, 200, "{body}");
+    let logs: Vec<Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(logs.len(), 3);
+    let other = f
+        .api
+        .controller
+        .board
+        .create_card(&f.project, "Other", "", 1, &[])
+        .unwrap();
+    for phase in ["base", "candidate", "shared_tree"] {
+        let log = logs.iter().find(|v| v["phase"] == phase).unwrap();
+        assert_eq!(log["truncated"], true);
+        assert_eq!(log["status"], "failed");
+        assert!(log["preview"].as_str().unwrap().contains("LAST"));
+        assert!(!body.contains("FIRST"));
+        let query = format!(
+            "?attempt={}&phase={phase}",
+            log["attempt_id"].as_str().unwrap()
+        );
+        let (status, body) = f.api.handle("GET", &format!("{path}{query}"), "");
+        assert_eq!(status, 200);
+        let full: Value = serde_json::from_str(&body).unwrap();
+        let text = full["output"].as_str().unwrap();
+        assert!(text.contains("FIRST") && text.contains("LAST"));
+        assert_eq!(text.matches("build progress").count(), 550);
+        assert!(!text.contains("private-fixture-value"));
+        assert_eq!(
+            f.api
+                .handle(
+                    "GET",
+                    &format!("/api/cards/{}/build-logs{query}", other.id),
+                    ""
+                )
+                .0,
+            404
+        );
+    }
+}
+
+#[test]
 fn implementation_corrects_prose_and_applies_the_edit_in_the_same_attempt() {
     let mut f = Fixture::with_task("Fix the addition in app.rs", "Replace a + b with b + a.");
     let mut settings = f.api.controller.board.project_settings(&f.project).unwrap();
