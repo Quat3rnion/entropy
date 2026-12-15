@@ -629,13 +629,17 @@ impl ModelOnlyTurn {
         provider: &ProviderConfig,
         cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<Self, ModelOnlyRequestError> {
-        // A model-only turn stays short by default; the provider's own request
-        // timeout and local TLS opt-in layer on top, so a configured provider
-        // is honoured here too.
+        // Local models may need to load weights and finish reasoning before
+        // returning text. Wait on the original request, never replay it.
+        // Explicit provider timeouts still take precedence.
+        let seconds = match provider.kind {
+            ProviderKind::Local => 300,
+            ProviderKind::Hosted => 45,
+        };
         let mut client = provider_client(
             Some(provider),
             Duration::from_secs(5),
-            Duration::from_secs(45),
+            Duration::from_secs(seconds),
         );
         if no_proxy {
             client = client.no_proxy();

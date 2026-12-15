@@ -9,6 +9,11 @@ only its primary target. If the target is unavailable, triage stops. Remove
 the route to restore General chat routing. This does not change worker or
 reviewer routing.
 
+For model-only requests such as automatic triage and review, the default
+request timeout is 300 seconds for local providers and 45 seconds for hosted
+providers. A positive provider request timeout overrides these defaults.
+Entropy does not resend a request that may have run.
+
 ## Panels
 
 | Panel | What it controls |
