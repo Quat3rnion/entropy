@@ -1407,7 +1407,9 @@ impl Builtin {
                 let timeout_secs = args["timeout"].as_u64().unwrap_or(120).clamp(1, 900);
                 #[cfg(target_os = "linux")]
                 let terminal = terminal_scope(ctx, run, sandbox)
-                    .filter(|_| sandbox.confined())
+                    .filter(|_| {
+                        !sandbox.trusted_worktree(&ctx.workspace.root) && sandbox.confined()
+                    })
                     .map(|(state, project, agent, session)| {
                         crate::terminal::Terminal::open(
                             state,
@@ -1437,6 +1439,7 @@ impl Builtin {
                 let run_overlay = run.and_then(|run| run.workstation);
                 #[cfg(target_os = "linux")]
                 let temporary_overlay = if run_overlay.is_none()
+                    && !sandbox.trusted_worktree(&ctx.workspace.root)
                     && sandbox.confined()
                     // A workspace policy forbids extra host mounts, so the
                     // shell runs without a workstation overlay under it.
@@ -4192,7 +4195,22 @@ impl ToolRegistry {
         } else {
             resources
         };
+        let trusted_checkout = run.and_then(|run| {
+            run.worker_run_id?;
+            run.interaction.card_id?;
+            crate::sandbox::worker_checkout(
+                run.interaction.controller,
+                ctx.services.project.as_deref()?,
+            )
+        });
         let sandbox = Sandbox {
+            verification_inputs: trusted_checkout.as_ref().and_then(|_| {
+                crate::verifier::inputs(
+                    &run?.interaction.controller.dir,
+                    ctx.services.project.as_deref()?,
+                )
+            }),
+            trusted_checkout,
             settings,
             read_only: plan_read_only,
             environment: run.and_then(|run| run.environment.cloned()),

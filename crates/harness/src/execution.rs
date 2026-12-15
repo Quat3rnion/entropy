@@ -647,6 +647,9 @@ impl<'a> ManagedProcess<'a> {
             .sandbox
             .prepare_command(program, args)
             .map_err(ClaimError::Io)?;
+        sandbox
+            .seed_target(actual_root, "target")
+            .map_err(ClaimError::Io)?;
         let before = Self::snapshot(actual_root)?;
         let writable_files = if self.isolation == Isolation::Bubblewrap {
             Some(self.writable_files(actual_root, &before)?)

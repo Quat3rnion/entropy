@@ -2003,6 +2003,8 @@ fn run_card_inner(
         .filter(|path| path.is_dir())
         .ok_or_else(|| "the project has no enrolled directory".to_string())?;
 
+    let trusted_checkout =
+        crate::sandbox::trusted_checkout(&controller.dir, &card.project_id, &directory);
     let opens_child_checkout = assignment.is_some() && !planning;
     if rework.is_some() && (planning || assignment.is_some() || assembling) {
         return Err("Automatic rework cannot bypass a plan or delegation gate.".into());
@@ -3912,6 +3914,7 @@ fn run_card_inner(
         verify_scope
     };
     let sandbox = crate::sandbox::Sandbox {
+        trusted_checkout,
         verification_inputs: crate::verifier::inputs(&controller.dir, &card.project_id),
         environment,
         settings,
@@ -4162,16 +4165,25 @@ fn verified_outcome(
         {
             // A test can print arbitrary text. Preserve its failure even
             // when the log suggests an infrastructure problem.
-            evidence.error = Some(if output.candidate.contains("No space left on device") {
-                evidence.failure_stage = Some("infrastructure".into());
-                "Verification failed. The log reports no disk space left. Edits kept for inspection."
+            evidence.error = Some(
+                if result
+                    .sandbox_notices
+                    .iter()
+                    .any(|n| n == crate::resource_guard::HOLD_TIMEOUT)
+                {
+                    evidence.failure_stage = Some("infrastructure".into());
+                    "Verification stopped at the resource hold time limit. Checks did not finish. Edits kept for inspection.".into()
+                } else if output.candidate.contains("No space left on device") {
+                    evidence.failure_stage = Some("infrastructure".into());
+                    "Verification failed. The log reports no disk space left. Edits kept for inspection."
                     .into()
-            } else {
-                format!(
-                    "verification did not pass (regression {}); deltas kept for inspection",
-                    outcome_name(Some(&result.candidate)),
-                )
-            });
+                } else {
+                    format!(
+                        "verification did not pass (regression {}); deltas kept for inspection",
+                        outcome_name(Some(&result.candidate)),
+                    )
+                },
+            );
             for (name, status, excerpt) in [
                 ("regression", result.candidate, output.candidate),
                 ("base", result.base, output.base),
@@ -4767,16 +4779,21 @@ mod restart_tests {
                     };
                     let path = request.url().to_owned();
                     std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+                    // A successful worker must make an edit before finishing.
+                    // OAuth refresh happens between that edit and its summary.
+                    let edit = || Response::from_string(r#"{"choices":[{"message":{"tool_calls":[{"id":"call","type":"function","function":{"name":"attributed_edit","arguments":"{\"path\":\"app.rs\",\"old_string\":\"a + b\",\"new_string\":\"[a, b].into_iter().sum()\"}"}}]}}]}"#);
                     let mut response = if change == ProviderChange::RenewOAuth && path == "/api/oauth/token" {
                         Response::from_string(r#"{"access_token":"renewed-access","refresh_token":"rotated-refresh","expires_in":3600}"#)
                     } else if change == ProviderChange::RenewOAuth && path == "/chat/completions" && paths.is_empty() {
                         assert!(request.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer initial-access"));
                         c.providers.expire_oauth_fixture_token(&primary_id);
-                        Response::from_string(r#"{"choices":[{"message":{"tool_calls":[{"id":"call","type":"function","function":{"name":"glob","arguments":"{\"pattern\":\"*.rs\"}"}}]}}]}"#)
+                        edit()
                     } else if path.starts_with("/first/")
                         && (!recover || paths.is_empty())
                     {
                         Response::from_string(body.to_owned()).with_status_code(status)
+                    } else if path.starts_with("/first/") && paths.len() == 1 {
+                        edit()
                     } else {
                         if change == ProviderChange::RenewOAuth && path == "/chat/completions" {
                             assert!(request.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer renewed-access"));
@@ -4872,7 +4889,8 @@ mod restart_tests {
             false,
             ProviderChange::None,
         );
-        assert_eq!(requests, ["/first/chat/completions"; 2], "{result:?}");
+        // Rejected request, successful retry with edit, then summary.
+        assert_eq!(requests, ["/first/chat/completions"; 3], "{result:?}");
         assert_eq!(result.card_state, CardStatus::Review, "{result:?}");
         assert!(result.error.is_none(), "{result:?}");
         assert!(block.is_none(), "{block:?}");
@@ -4910,7 +4928,7 @@ mod restart_tests {
         );
         assert_eq!(result.card_state, CardStatus::Review, "{result:?}");
         assert_eq!(json!(block.unwrap().kind), "provider_quota");
-        assert_eq!(requests, ["/first/chat/completions"; 2]);
+        assert_eq!(requests, ["/first/chat/completions"; 3]);
     }
 
     #[test]

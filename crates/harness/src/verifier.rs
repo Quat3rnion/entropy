@@ -9,6 +9,7 @@ use crate::workspace::Workspace;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
+pub(crate) mod target_seed;
 mod web_paths;
 
 pub(crate) const WEB_CHECK: &str = "cd web && npm test && npm run build";
@@ -68,17 +69,45 @@ fn run(
     notices: &mut Vec<String>,
     cancel: Option<&crate::subagents::Cancellation>,
 ) -> (CheckOutcome, String, String) {
+    if notices
+        .iter()
+        .any(|n| n == crate::resource_guard::HOLD_TIMEOUT)
+    {
+        let reason = "Skipped after an earlier verification phase exceeded its resource hold.";
+        return (CheckOutcome::NotRun, reason.into(), reason.into());
+    }
     // A per-checkout cargo target dir keeps artifacts from one verification
     // from satisfying another's fingerprints (same package name, shared
     // target dir => cargo skips compilation and stale binaries pass).
     let script = if command == crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK
+        && !sandbox.trusted_worktree(dir)
         && sandbox.verification_root().is_some()
     {
         // Probe before running any project code. A failed test is never retried.
-        format!("exec 2>&1\nif [ -x /tmp/sccache ] && /tmp/sccache --start-server; then export RUSTC_WRAPPER=/tmp/sccache CARGO_INCREMENTAL=0; fi\n{command}")
+        format!("exec 2>&1\nexport CARGO_PROFILE_TEST_DEBUG=0\nif [ -x /tmp/sccache ] && /tmp/sccache --start-server; then export RUSTC_WRAPPER=/tmp/sccache CARGO_INCREMENTAL=0; fi\n{command}")
     } else {
         format!("exec 2>&1\n{command}")
     };
+    // Keep the exact permit through result classification. A program can
+    // exit 124 itself, so its status alone cannot establish a guard timeout.
+    let sandbox = match sandbox.prepare_command("sh", &["-c", &script]) {
+        Ok(sandbox) => sandbox,
+        Err(error) => {
+            let excerpt = output_tail(&error);
+            notices.push(excerpt.clone());
+            return (CheckOutcome::NotRun, excerpt, redacted_log(&error));
+        }
+    };
+    if command == crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK {
+        if let Err(error) = sandbox.seed_target(dir, ".verify-target") {
+            notices.push(error.clone());
+            return (
+                CheckOutcome::NotRun,
+                output_tail(&error),
+                redacted_log(&error),
+            );
+        }
+    }
     match sandbox.run_interruptible(
         dir,
         "sh",
@@ -92,6 +121,19 @@ fn run(
             let stdout = String::from_utf8_lossy(&out.output.stdout);
             let stderr = String::from_utf8_lossy(&out.output.stderr);
             let combined = format!("{stdout}\n{stderr}");
+            if sandbox
+                .resource_permit
+                .as_ref()
+                .is_some_and(|p| p.timed_out())
+            {
+                let reason = crate::resource_guard::HOLD_TIMEOUT;
+                notices.push(reason.into());
+                return (
+                    CheckOutcome::NotRun,
+                    reason.into(),
+                    redacted_log(&format!("{combined}\n{reason}")),
+                );
+            }
             if let Some(reason) = out.interrupted {
                 notices.push(reason.into());
                 return (CheckOutcome::NotRun, reason.into(), redacted_log(&combined));
@@ -465,7 +507,13 @@ fn web_only(
     sandbox: &Sandbox,
     mode: GitMode,
 ) -> bool {
-    let Some(inputs) = sandbox.verification_root() else {
+    let Some(inputs) = sandbox.verification_root().or_else(|| {
+        if sandbox.trusted_worktree(dir) {
+            sandbox.verification_inputs.as_deref()
+        } else {
+            None
+        }
+    }) else {
         return false;
     };
     command == crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK
@@ -497,7 +545,9 @@ fn verify_web(
     let mut notices = Vec::new();
     // Vite writes temporary files inside node_modules. Copy the immutable
     // snapshot inside the sandbox, never install from the network.
-    let web = format!("cp -a /tmp/entropy-modules web/node_modules && {WEB_CHECK}");
+    let web = format!(
+        "cp -a \"${{ENTROPY_WEB_MODULES:-/tmp/entropy-modules}}\" web/node_modules && {WEB_CHECK}"
+    );
     let (baseline, base_excerpt, base_log) =
         check_revision(repo, base, &web, sandbox, &mut notices, mode, cancel)?;
     check_cancel(cancel)?;
@@ -1171,6 +1221,136 @@ printf 'candidate revision verified\n'
             );
             assert_eq!(logs.web_checks.unwrap().1, rust);
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "runs the full default check with host-prepared Entropy inputs"]
+    fn entropy_worktree_verification() {
+        use crate::resource_guard::{Scope, Store};
+        let state = crate::fixture::DisposableRepo::new("cold-verify-state");
+        let root = PathBuf::from(std::env::var_os("ENTROPY_TEST_CHECKOUT").unwrap());
+        let repo = crate::fixture::DisposableRepo::wrap(root.clone());
+        std::fs::create_dir(state.path("profile-memory")).unwrap();
+        state.write(
+            "trusted-worktrees.json",
+            &serde_json::json!({"entropy":root}).to_string(),
+        );
+        let sandbox = Sandbox {
+            state_dir: Some(state.root.clone()),
+            trusted_checkout: crate::sandbox::trusted_checkout(&state.root, "entropy", &root),
+            verification_inputs: Some(PathBuf::from(
+                std::env::var_os("ENTROPY_TEST_INPUTS").unwrap(),
+            )),
+            resources: Some(Scope::new(
+                std::sync::Arc::new(Store::open(&state.root).unwrap()),
+                "cold-check",
+                None,
+                None,
+            )),
+            ..unconfined_sandbox()
+        };
+        let mut notices = vec![];
+        let (status, tail, log) = super::check_revision(
+            &repo,
+            &repo.head(),
+            crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK,
+            &sandbox,
+            &mut notices,
+            GitMode::Standard,
+            None,
+        )
+        .unwrap();
+        println!("{log}");
+        assert!(
+            notices.iter().any(|s| s.contains("operator-authorized")),
+            "{notices:?}"
+        );
+        assert_eq!(status, CheckOutcome::Passed, "{tail}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn trusted_worktree_allows_nested_verification_only_for_pinned_checkout() {
+        use crate::fixture::DisposableRepo;
+        let state = DisposableRepo::new("trust-state");
+        let repo = DisposableRepo::new("trust-project");
+        let other = DisposableRepo::new("other-project");
+        std::fs::create_dir(state.path("profile-memory")).unwrap();
+        state.write(
+            "trusted-worktrees.json",
+            &serde_json::json!({"trusted":repo.root}).to_string(),
+        );
+        let mut sandbox = unconfined_sandbox();
+        sandbox.state_dir = Some(state.root.clone());
+        sandbox.trusted_checkout =
+            crate::sandbox::trusted_checkout(&state.root, "trusted", &repo.root);
+        assert!(crate::sandbox::trusted_checkout(&state.root, "other", &repo.root).is_none());
+        assert!(crate::sandbox::trusted_checkout(&state.root, "trusted", &other.root).is_none());
+        let dir = super::checkout(&repo, "trust-test", &repo.head(), GitMode::Standard).unwrap();
+        assert!(!sandbox.trusted_worktree(&repo.root));
+        assert!(sandbox.trusted_worktree(&dir));
+        sandbox.read_only = true;
+        assert!(!sandbox.trusted_worktree(&dir));
+        sandbox.read_only = false;
+        sandbox.settings.offline = true;
+        assert!(!sandbox.trusted_worktree(&dir));
+        sandbox.settings.offline = false;
+        let nested = "bwrap --unshare-all --unshare-user --disable-userns --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --proc /proc /usr/bin/true";
+        let mut notices = vec![];
+        let (status, _, log) = run(&dir, nested, &sandbox, &mut notices, None);
+        super::remove_checkout(&repo, &dir).unwrap();
+        assert_eq!(status, CheckOutcome::Passed, "{log}");
+        assert!(notices.iter().any(|s| s.contains("unconfined")));
+        assert_ne!(
+            run(&other.root, nested, &sandbox, &mut vec![], None).0,
+            CheckOutcome::Passed
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn verifier_distinguishes_expired_hold_from_exit_124() {
+        use crate::resource_guard::{Scope, Store, HOLD_TIMEOUT};
+        let repo = crate::fixture::DisposableRepo::new("hold-expiry");
+        let state = crate::fixture::DisposableRepo::new("hold-state");
+        let mut sandbox = unconfined_sandbox();
+        sandbox.resources = Some(
+            Scope::new(
+                std::sync::Arc::new(Store::open(&state.root).unwrap()),
+                "fixture",
+                None,
+                None,
+            )
+            .explicit("build", false, Some(1)),
+        );
+        let mut notices = Vec::new();
+        let (status, _, _) = run(&repo.root, "exit 124", &sandbox, &mut notices, None);
+        assert_eq!(status, CheckOutcome::Failed);
+        let (v, logs, _) = super::verify_at_revision(
+            &repo,
+            "fixture",
+            &[],
+            "echo compiling; sleep 5",
+            &sandbox,
+            false,
+            &repo.head(),
+            GitMode::Standard,
+            None,
+        )
+        .unwrap();
+        assert_eq!(v.base, CheckOutcome::NotRun);
+        assert_eq!(v.candidate, CheckOutcome::NotRun);
+        assert_eq!(v.shared_tree, CheckOutcome::NotRun);
+        assert_eq!(
+            v.sandbox_notices
+                .iter()
+                .filter(|s| s.as_str() == HOLD_TIMEOUT)
+                .count(),
+            1
+        );
+        assert!(logs.logs[0].1.contains("compiling"));
+        assert!(logs.logs[0].1.contains(HOLD_TIMEOUT));
     }
 
     #[test]

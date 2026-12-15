@@ -336,6 +336,9 @@ for new runs.
   cache seeded from a trusted build in the directory. Limit the seed to
   4 GiB. Each verification uses its own socket and a fresh Cargo target.
   Refresh the seed on the host after toolchain or dependency changes.
+  Opted-in default Cargo checks omit debug symbols to reduce linker work.
+  This does not disable debug assertions or tests. If the resource hold
+  expires, the verifier records `not_run` and skips the remaining passes.
 - For an Entropy-style web project, copy `web/package.json` and
   `web/package-lock.json` from the trusted revision and run
   `npm ci --ignore-scripts` in that copy of `web/`. Refresh this snapshot
@@ -346,6 +349,44 @@ For an eligible web-only diff, the verifier runs `npm test` and
 the web checks only. If the candidate passes, the verifier runs the required
 Rust check on a fresh checkout of that same commit. It does not run the
 shared-tree check. Mixed changes and unknown paths keep the normal checks.
+
+### Trusted local worktrees (Linux)
+
+Use this option only if you trust **all** code, dependencies, and workers
+in the project. Git worktrees separate files, not processes. Commands run
+as the controller user. They can access that user's files, credentials,
+network, and other worktrees, even when the controller has profile memory.
+The sandbox network setting does not restrict host commands.
+
+Set the project workspace to `trusted_local` and `sandbox.mode` to `off`.
+In the controller state directory, create `trusted-worktrees.json`. Map
+each approved project ID to the canonical path of its enrolled clone:
+
+```json
+{"prj-example": "/srv/entropy/trusted-clone"}
+```
+
+The controller checks the project and the Git worktree link. This exception
+does not apply to the main checkout, read-only or planning commands, offline
+or local-only runs, Docker, or controllers with stored SSH keys. Remove the
+entry to revoke the exception before the next run.
+
+For faster Cargo checks, put a dependency-only `target/` under the project's
+`verification-inputs.json` directory. From a clean, trusted Entropy clone,
+use a new, empty target directory:
+
+```bash
+export CARGO_TARGET_DIR="$PWD/target" CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+cargo test --locked --no-run
+cargo clean -p harness -p entropy-cli -p entropy-server -p entropy-client \
+  -p entropy-desktop -p entropy-plugin-sdk -p entropy-push-relay
+```
+
+Copy the remaining directory to the inputs directory. Never seed from a
+worker or a candidate. Refresh it after dependency or toolchain changes.
+Workers get private copies. Each default verification uses a separate
+`.verify-target` and runs the tests again. The web checks use the same
+pinned dependencies and run before Rust for eligible web-only changes.
 
 ## Stop, rollback and restore
 

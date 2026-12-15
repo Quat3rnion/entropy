@@ -345,6 +345,11 @@ pub(crate) struct Permit {
 }
 
 impl Permit {
+    pub(crate) fn timed_out(&self) -> bool {
+        self.expired.load(std::sync::atomic::Ordering::Relaxed)
+            || self.additional.as_deref().is_some_and(Self::timed_out)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn record_group(&self, group: &super::process::Group) -> Result<(), String> {
         self.store.record_group(&self.ticket, group)

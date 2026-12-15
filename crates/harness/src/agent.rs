@@ -1142,13 +1142,21 @@ impl AgentLoop {
                 if let Some(profile) = context.profile() {
                     profile.restrict_sandbox(&mut settings);
                 }
+                let card_run = interactions.card_id.is_some() && wiring.run_id.is_some();
                 let sandbox = crate::sandbox::Sandbox {
+                    trusted_checkout: card_run
+                        .then(|| crate::sandbox::worker_checkout(controller, project))
+                        .flatten(),
                     settings,
                     state_dir: Some(controller.dir.clone()),
                     read_only: false,
                     environment: None,
                     ..Default::default()
                 };
+                if sandbox.trusted_worktree(&ctx.workspace.root) {
+                    terminal_brief.push_str("\nCommands run directly in a trusted host worktree. There is no persistent sandbox terminal.\n");
+                    return Ok(None);
+                }
                 // A workspace policy forbids extra host mounts: the
                 // workstation home and overlay are such mounts, so they are
                 // never opened under Folder or Managed.
@@ -1176,7 +1184,6 @@ impl AgentLoop {
                             .map(|(_, session)| session.as_str())
                     })
                     .unwrap_or(&ctx.card_id);
-                let card_run = interactions.card_id.is_some() && wiring.run_id.is_some();
                 let overlay = (inherited_workstation.is_none() && sandbox.confined())
                     .then(|| {
                         station.begin(

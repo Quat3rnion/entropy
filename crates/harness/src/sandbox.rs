@@ -679,6 +679,7 @@ impl ProjectSettings {
 
 #[derive(Clone, Default)]
 pub(crate) struct Sandbox {
+    pub trusted_checkout: Option<PathBuf>,
     /// Host-provisioned inputs for this project's verifier only.
     pub verification_inputs: Option<PathBuf>,
     /// Controller-issued session identity, never a caller-supplied host path.
@@ -1250,7 +1251,72 @@ impl WslEnv {
     }
 }
 
+pub(crate) fn worker_checkout(
+    controller: &crate::controller::Controller,
+    project: &str,
+) -> Option<PathBuf> {
+    let row = controller.board.project(project).ok()?;
+    let root = controller.workspace_root(&row).ok()??;
+    trusted_checkout(&controller.dir, project, &root)
+}
+
+pub(crate) fn trusted_checkout(state: &Path, project: &str, root: &Path) -> Option<PathBuf> {
+    let config = std::fs::read(state.join("trusted-worktrees.json")).ok()?;
+    let paths: std::collections::BTreeMap<String, PathBuf> =
+        serde_json::from_slice(&config).ok()?;
+    let pinned = paths.get(project)?;
+    (pinned.is_absolute() && root.canonicalize().ok()? == *pinned && pinned.join(".git").is_dir())
+        .then(|| pinned.clone())
+}
+
 impl Sandbox {
+    pub(crate) fn seed_target(&self, root: &Path, name: &str) -> Result<(), String> {
+        if let Some(inputs) = &self.verification_inputs {
+            let seed = inputs.join("target");
+            if self.trusted_worktree(root) && seed.is_dir() {
+                // Worker commands reuse their own private build. A verifier
+                // checkout must never accept a pre-existing target instead.
+                if name == "target" && root.join(name).symlink_metadata().is_ok_and(|m| m.is_dir())
+                {
+                    return Ok(());
+                }
+                crate::verifier::target_seed::prepare(&seed, root, name)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Never grant host execution to the enrolled checkout itself. Check the
+    // reverse link too: a candidate can write a plausible .git file.
+    pub(crate) fn trusted_worktree(&self, root: &Path) -> bool {
+        let Some(pinned) = &self.trusted_checkout else {
+            return false;
+        };
+        if !cfg!(target_os = "linux")
+            || self.settings.sandbox.mode != Mode::Off
+            || !self.settings.sandbox.workspace.is_trusted_local()
+            || self.settings.network_forbidden()
+            || self.settings.plan_mode
+            || self.read_only
+            || self.environment.is_some()
+            || self.acp_home_session.is_some()
+            || self
+                .state_dir
+                .as_deref()
+                .is_none_or(crate::hosts::has_local_keys)
+        {
+            return false;
+        }
+        let git = root.join(".git");
+        let Some((common, metadata)) = linked_git_metadata(root, &git) else {
+            return false;
+        };
+        common == pinned.join(".git")
+            && git.symlink_metadata().is_ok_and(|m| m.is_file())
+            && std::fs::read_to_string(metadata.join("gitdir"))
+                .is_ok_and(|back| Path::new(back.trim()) == git)
+    }
+
     pub(crate) fn verification_root(&self) -> Option<&Path> {
         #[cfg(target_os = "linux")]
         if self.mode() == Mode::Required
@@ -1323,6 +1389,10 @@ impl Sandbox {
     }
 
     fn fallback_reason(&self, reason: String) -> Result<String, String> {
+        self.check_fallback(reason, self.mode())
+    }
+
+    fn check_fallback(&self, reason: String, mode: Mode) -> Result<String, String> {
         #[cfg(windows)]
         if self.mode() != Mode::Off {
             return Err(format!("worker sandbox required: {reason}"));
@@ -1339,10 +1409,9 @@ impl Sandbox {
         {
             return Err("Worker isolation is required while the controller holds SSH keys.".into());
         }
-        if self.mode() == Mode::Required
+        if mode == Mode::Required
             || self.settings.network_forbidden()
-            || (self.mode() != Mode::Off
-                && std::env::var("ENTROPY_LOCAL_APP").as_deref() == Ok("1"))
+            || (mode != Mode::Off && std::env::var("ENTROPY_LOCAL_APP").as_deref() == Ok("1"))
         {
             return Err(format!("worker sandbox required: {reason}"));
         }
@@ -1926,8 +1995,11 @@ impl Sandbox {
         }
         let check_mount = |path: &Path| check_mount(&protected, path);
 
-        let mode = self.mode();
-        let reason = if mode == Mode::Off {
+        let trusted = writable_files.is_none() && self.trusted_worktree(&root);
+        let mode = if trusted { Mode::Off } else { self.mode() };
+        let reason = if trusted {
+            "operator-authorized trusted local worktree".to_string()
+        } else if mode == Mode::Off {
             "project sandbox.mode is off".to_string()
         } else {
             let (bwrap, status) = detect();
@@ -1986,7 +2058,7 @@ impl Sandbox {
         if let Some(refusal) = self.workspace_unconfined_refusal(&reason) {
             return Err(refusal);
         }
-        let reason = self.fallback_reason(reason)?;
+        let reason = self.check_fallback(reason, mode)?;
         // An explicit opt-out cannot promise filesystem or network isolation.
         // Do not pass ambient controller credentials even in this mode.
         //
@@ -2033,6 +2105,15 @@ impl Sandbox {
             } else {
                 Self::unconfined_command(&root, program, args, target)
             };
+        if trusted {
+            command.env("TMPDIR", crate::types::scratch_root());
+            if let Some(inputs) = &self.verification_inputs {
+                command.env("ENTROPY_WEB_MODULES", inputs.join("web/node_modules"));
+                command
+                    .env("CARGO_PROFILE_TEST_DEBUG", "0")
+                    .env("CARGO_INCREMENTAL", "0");
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if permit.is_some() {
             use std::os::unix::process::CommandExt;
