@@ -7,7 +7,180 @@ const {json} = require('./_shared.cjs');
 const RAW_ID = /card-[0-9a-f]{8}-[0-9a-f]{4}-/;
 const drawer = t => t.page.getByRole('complementary', {name: 'Card inspector'});
 
+// A busy inbox, several active lanes and completed work past the right edge.
+async function largeBoard(t, size) {
+  const start = performance.now();
+  const lanes = ['triage', 'triage', 'triage', 'triage', 'todo', 'ready', 'running', 'blocked', 'review', 'done'];
+  const counts = {}, meta = {};
+  const cards = Array.from({length: size}, (_, i) => {
+    const status = lanes[i % lanes.length], index = counts[status] ?? 0;
+    counts[status] = index + 1;
+    const id = `card-${status}-${index}`;
+    meta[id] = {owner: index % 3 ? 'release-engineering' : null, attempts: index % 4};
+    const topic = ['Update changelog', 'Check the deployment manifest for stale image references before the next release', 'Retry failed integration tests'][index % 3];
+    return {...t.data.cards[0], id, status, title: `${topic} #${i}`, priority: status === 'blocked' ? 2 : 0,
+      created_at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), labels: index % 5 ? [] : ['proposal'],
+      dependencies: i && i % 7 === 0 ? ['card-triage-0'] : [], auto_dispatch_hold: status === 'ready' && index % 2 === 0};
+  });
+  await fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}));
+  await fake(t.page).route(['GET /api/board/meta'], r => json(r, {project: t.data.projectId, total: size, cards: meta}));
+  await t.open();
+  // Owner badges change row heights. Exclude the first metadata render from the idle interval.
+  await t.page.waitForFunction(() =>
+    document.querySelector('.k-card[data-card="card-triage-1"]')?.textContent.includes('release-engineering') ||
+    document.querySelector('.board-panel td[data-label="Owner"]:not(.faint)')?.textContent.includes('release-engineering'));
+  await settle(t.page);
+  return {counts, readyMs: Math.round(performance.now() - start)};
+}
+
+const settle = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+
+// Report timings, not timing gates. Compare the same scroll workload in List and Kanban.
+async function measureBoard(t, scroller) {
+  const cdp = await t.ctx.newCDPSession(t.page);
+  await cdp.send('Performance.enable');
+  const metrics = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(m => [m.name, m.value]));
+  const start = await metrics();
+  await t.page.waitForTimeout(2200); // Include at least one 2s UI clock tick.
+  const end = await metrics();
+  await cdp.detach();
+  const {frames, distance} = await scroller.evaluate(async el => {
+    const frame = () => new Promise(requestAnimationFrame);
+    const frames = [], top = el.scrollTop;
+    let prev = await frame();
+    for (let i = 0; i < 30; i++) {
+      el.scrollTop += 64;
+      const now = await frame();
+      frames.push(now - prev);
+      prev = now;
+    }
+    return {frames, distance: el.scrollTop - top};
+  });
+  assert.ok(distance > 0, 'the benchmark did not scroll');
+  frames.sort((a, b) => a - b);
+  const ms = n => Number(n.toFixed(2));
+  return {distance, p50Ms: ms(frames[14]), p95Ms: ms(frames[28]), maxMs: ms(frames[29]),
+    idleTaskMsPerSec: ms(1000 * (end.TaskDuration - start.TaskDuration) / (end.Timestamp - start.Timestamp))};
+}
+
+async function lanesOnScreen(board) {
+  return board.evaluate(el => {
+    const bounds = el.getBoundingClientRect();
+    return [...el.querySelectorAll('.k-col')].map(col => {
+      const {left, right} = col.getBoundingClientRect();
+      return {status: col.dataset.status, visible: left < bounds.right && right > bounds.left,
+        total: Number(col.querySelector('.count').textContent), mounted: col.querySelectorAll('.k-card').length};
+    });
+  });
+}
+
+async function benchmarkKanban(t, size) {
+  const {counts, readyMs} = await largeBoard(t, size);
+  const board = t.page.locator('.kanban'), list = board.locator('.k-cards').first();
+  const metrics = await measureBoard(t, list);
+  const lanes = await lanesOnScreen(board);
+  console.log(`# board-window kanban ${size} ${t.vpName}`, JSON.stringify({lanes, readyMs, ...metrics}));
+  await t.shot(`board-window-${size}-${t.vpName}.png`);
+  assert.equal(lanes.reduce((n, l) => n + l.total, 0), size);
+  for (const lane of lanes) {
+    assert.equal(lane.total, counts[lane.status] ?? 0, lane.status);
+    if (lane.visible && lane.total) assert.ok(lane.mounted > 0, `${lane.status} is blank`);
+    assert.ok(lane.mounted <= 32, `${lane.status} mounted ${lane.mounted} cards`);
+  }
+  assert.equal(lanes.find(l => l.status === 'done').mounted, 0, 'far offscreen column is not suspended');
+}
+
+async function walk(page, status, steps) {
+  const lane = page.locator(`.k-col[data-status="${status}"]`);
+  await lane.scrollIntoViewIfNeeded();
+  await lane.locator(`[data-card="card-${status}-0"]`).focus();
+  for (let i = 1; i <= steps; i++) {
+    await page.keyboard.press('ArrowDown');
+    await page.waitForFunction(id => document.activeElement.dataset.card === id, `card-${status}-${i}`, {timeout: 3000});
+  }
+}
+
+async function checkWindow(t) {
+  const {page} = t;
+  await largeBoard(t, 1000);
+  const board = page.locator('.kanban'), list = board.locator('.k-cards').first();
+  assert.ok(await list.locator('.k-card').evaluateAll(rows => new Set(rows.map(r => r.offsetHeight)).size > 1));
+  await walk(page, 'triage', 37);
+  await page.keyboard.press('ArrowUp');
+  const focused = page.locator('[data-card="card-triage-36"]:focus');
+  await focused.waitFor();
+  const item = list.getByRole('listitem').filter({has: focused});
+  assert.equal(await item.getAttribute('aria-posinset'), '37');
+  assert.equal(await item.getAttribute('aria-setsize'), '400');
+  await page.keyboard.press('Space');
+  await page.keyboard.press('ArrowRight');
+  await board.locator('.k-col.over[data-status="todo"]').waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.k-card.grabbed').count(), 0);
+  // Release focus before scrolling: a focused row may legitimately stay mounted.
+  await page.locator('#filter-toggle').focus();
+  await board.evaluate(el => el.scrollLeft = 0);
+  await list.evaluate(el => el.scrollTop = Math.floor(el.scrollHeight / 2));
+  await settle(page);
+  const anchor = await list.evaluate(el => {
+    const bounds = el.getBoundingClientRect();
+    return [...el.querySelectorAll('.k-card')].find(row => {
+      const rect = row.getBoundingClientRect();
+      return rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+    })?.dataset.card;
+  });
+  assert.ok(anchor, 'no complete row in the middle of the list');
+  const row = list.locator(`[data-card="${anchor}"]`);
+  const offset = () => row.evaluate(el => el.getBoundingClientRect().top - el.closest('.k-cards').getBoundingClientRect().top);
+  const before = await offset();
+  await board.evaluate(el => el.scrollLeft = el.scrollWidth);
+  await board.locator('.k-col[data-status="done"] .k-card').first().waitFor();
+  await page.waitForFunction(() => !document.querySelector('.k-col[data-status="triage"] .k-card'), null, {timeout: 3000});
+  await board.evaluate(el => el.scrollLeft = 0);
+  await row.waitFor();
+  await settle(page);
+  assert.ok(Math.abs(await offset() - before) <= 2, `scroll position changed for ${anchor}`);
+  await page.setViewportSize({width: t.vpName === 'mobile' ? 390 : 1181, height: t.vp.height - 70});
+  await settle(page);
+  assert.ok(await row.evaluate(el => {
+    const bounds = el.closest('.k-cards').getBoundingClientRect(), rect = el.getBoundingClientRect();
+    return rect.bottom > bounds.top && rect.top < bounds.bottom;
+  }), `resize lost ${anchor}`);
+  assert.ok(await list.locator('.k-card').count() <= 32);
+  await t.shot(`board-window-resized-${t.vpName}.png`);
+}
+
 module.exports = suite('board-ui', [
+  {name: 'board-window bounds active jobs and rail animations', needs: ['cards'], fn: async t => {
+    await largeBoard(t, 1000);
+    const rail = t.page.locator('.rail-item[data-status]');
+    const jobs = t.page.locator('.jobs button.chip');
+    const counts = [await rail.count(), await jobs.count()];
+    assert.ok(counts.every(n => n > 0 && n <= 30), `mounted rail and jobs: ${counts}`);
+    for (const [key, entries] of [['work', rail], ['jobs', jobs]]) {
+      const first = await entries.first().textContent();
+      await t.page.locator(`[data-${key}-next]`).click();
+      assert.notEqual(await entries.first().textContent(), first);
+      assert.equal(await entries.count(), 30);
+      await t.page.locator(`[data-${key}-prev]`).click();
+      assert.equal(await entries.first().textContent(), first);
+    }
+  }},
+  {name: 'board-window keyboard, column suspension, scroll anchor and resize', boardMode: 'kanban',
+    viewports: ['desktop', 'mobile'], needs: ['cards'], fn: checkWindow},
+  ...[100, 1000, 10000].flatMap(size => [
+    {name: `board-window Kanban ${size} cards`, boardMode: 'kanban', viewports: size === 1000 ? ['desktop', 'mobile'] : ['desktop'],
+      needs: ['cards'], fn: t => benchmarkKanban(t, size)},
+    {name: `board-window List ${size} cards`, needs: ['cards'], fn: async t => {
+      const {readyMs} = await largeBoard(t, size);
+      const list = t.page.locator('.board-panel .table-wrap');
+      const metrics = await measureBoard(t, list);
+      const mounted = await list.locator('[data-row]').count();
+      console.log(`# board-window list ${size} desktop`, JSON.stringify({mounted, readyMs, ...metrics}));
+      assert.equal(await t.page.locator('#board-h .count').textContent(), String(size));
+      assert.ok(mounted > 0 && mounted <= 40, `List mounted ${mounted} rows`);
+    }}
+  ]),
   {name: 'Kanban lists scroll independently under fixed headers', boardMode: 'kanban', needs: ['cards'], viewports: ['desktop', 'mobile'], fn: async t => {
     const cards = ['triage', 'todo'].flatMap(status => Array.from({length: 20}, (_, i) => ({
       ...t.data.cards[0], id: `card-${status}-${i}`, title: `Review ${status} item ${i + 1}`, status, dependencies: []
@@ -22,12 +195,11 @@ module.exports = suite('board-ui', [
     assert.ok((await board.boundingBox()).height <= t.page.viewportSize().height);
     const header = board.locator('.k-head').first();
     const top = (await header.boundingBox()).y;
-    for (let i = 1; i < 20; i++) await t.page.keyboard.press('ArrowDown');
-    assert.ok(await first.last().evaluate(el => el === document.activeElement));
+    await walk(t.page, 'triage', 19);
     assert.ok(await lists.first().evaluate(el => el.scrollTop > 0));
     assert.equal(await lists.nth(1).evaluate(el => el.scrollTop), 0);
     assert.equal((await header.boundingBox()).y, top);
-    await lists.nth(1).locator('.k-card').last().focus();
+    await walk(t.page, 'todo', 19);
     assert.ok(await lists.nth(1).evaluate(el => el.scrollTop > 0));
     assert.ok(await lists.first().evaluate(el => el.scrollTop > 0));
     await board.locator('.k-col').last().scrollIntoViewIfNeeded();
@@ -67,7 +239,7 @@ module.exports = suite('board-ui', [
   }},
   {name: '2.06: Kanban with zero matches says so and one Clear restores the cards', boardMode: 'kanban', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
     await t.open();
-    const total = await t.page.locator('.k-card').count();
+    const total = Number(await t.page.locator('#board-h .count').textContent());
     await t.page.keyboard.press('/');
     await t.combo('Open a card').fill('zz-no-card-matches-this');
     const empty = t.page.locator('[data-filter-empty]');
@@ -80,7 +252,7 @@ module.exports = suite('board-ui', [
     const clear = empty.getByRole('button', {name: 'Clear 1 filter'});
     await clear.focus(); await t.page.keyboard.press('Enter');
     await t.page.locator('.k-card').first().waitFor();
-    assert.equal(await t.page.locator('.k-card').count(), total);
+    assert.equal(Number(await t.page.locator('#board-h .count').textContent()), total);
     assert.equal(await empty.count(), 0);
     const focus = await t.page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName);
     // The Filters toggle stays after Clear; the search box would open its card list on focus.
@@ -95,13 +267,15 @@ module.exports = suite('board-ui', [
     await fake(t.page).route(['GET /api/board/meta'], r => json(r, {project: t.data.projectId, total: 2, cards: {[held.id]: {owner: 'alice', attempts: 1}, [blocker.id]: {owner: null, attempts: 0}}}));
     await t.open();
     const card = t.page.locator(`.k-card[data-card="${held.id}"]`);
+    await t.page.locator('.k-col[data-status="ready"]').scrollIntoViewIfNeeded();
     await t.page.waitForFunction(id => /owner alice/.test(document.querySelector(`.k-card[data-card="${id}"]`)?.getAttribute('aria-label') ?? ''), held.id);
     const label = await card.getAttribute('aria-label');
     assert.match(label, /^Release notes, status ready, priority 2, on hold: automatic dispatch skips it, owner alice, waits on 1 open dependency: Signing key rotation$/);
     assert.match(await card.innerText(), /On hold/);
     assert.match(await card.innerText(), /Waits on 1/);
-    assert.match(await t.page.locator(`.k-card[data-card="${blocker.id}"]`).getAttribute('aria-label'), /, no owner$/);
     await t.shot(`2.06-held-card-${t.vpName}.png`);
+    await t.page.locator('.k-col[data-status="todo"]').scrollIntoViewIfNeeded();
+    assert.match(await t.page.locator(`.k-card[data-card="${blocker.id}"]`).getAttribute('aria-label'), /, no owner$/);
   }},
   {name: '2.06: Queue counts its own rows, and Clear keeps focus in the filter bar', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
     const base = {...t.data.cards[0], labels: [], plan: null, dependencies: [], allowed_moves: [], allowed_actions: []};

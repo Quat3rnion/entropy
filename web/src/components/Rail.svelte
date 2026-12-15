@@ -9,6 +9,13 @@
   // `inert`: App sets it while the inspector is a full-screen sheet (760px and narrower).
   let {inert = false, narrow} = $props();
   const inWork = $derived(cards().filter(c => ['running', 'review', 'blocked', 'paused'].includes(c.status)));
+  const pageSize = 30;
+  let workPage = $state(0);
+  const lastPage = $derived(Math.max(0, Math.ceil(inWork.length / pageSize) - 1));
+  const start = $derived(Math.min(workPage, lastPage) * pageSize);
+  const workRows = $derived(inWork.slice(start, start + pageSize));
+  $effect(() => { ui.project; workPage = 0; });
+  $effect(() => { if (workPage > lastPage) workPage = lastPage; });
   const live = $derived((ui.sessions ?? []).filter(liveSession));
   const railSessions = $derived([...(ui.sessions ?? [])].filter(s => !ui.archived.includes(s.id))
     .sort((a, b) => (ui.pinned.includes(b.id) - ui.pinned.includes(a.id)) || (liveSession(b) - liveSession(a)) || String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, 8));
@@ -130,9 +137,16 @@
       {:else if !ui.board}<p class="hint" style="padding: var(--s-2)">Loading...</p>
       {:else if !inWork.length}<p class="hint" style="padding: var(--s-2)">No running, review, blocked or paused cards.</p>
       {:else}
+        {#if lastPage}
+          <div class="work-pages" role="group" aria-label="In work pages">
+            <button class="btn small ghost" data-work-prev aria-label="Previous in work cards" disabled={!start} onclick={() => workPage--}>Previous</button>
+            <span class="xs" role="status">{start + 1}–{start + workRows.length} of {inWork.length}</span>
+            <button class="btn small ghost" data-work-next aria-label="Next in work cards" disabled={workPage >= lastPage} onclick={() => workPage++}>Next</button>
+          </div>
+        {/if}
         <ul class="plain">
-          {#each inWork as c (c.id)}
-            <li><button class="rail-item" aria-current={c.id === ui.selected ? 'true' : undefined} onclick={() => openWork(c.id)} data-status={c.status}>
+          {#each workRows as c, i (c.id)}
+            <li aria-posinset={start + i + 1} aria-setsize={inWork.length}><button class="rail-item" aria-current={c.id === ui.selected ? 'true' : undefined} onclick={() => openWork(c.id)} data-status={c.status}>
               <span class="shape" aria-hidden="true"></span><span class="grow truncate">{c.title}</span><span class="faint xs">{c.status}</span>
             </button></li>
           {/each}
@@ -174,6 +188,9 @@
 </nav>
 
 <style>
+  .work-pages { display: flex; align-items: center; justify-content: space-between; gap: var(--s-1); }
+  .work-pages .btn { padding-inline: var(--s-1); }
+  .work-pages .xs { text-align: center; font-variant-numeric: tabular-nums; }
   /* Icons only: style.css hides every rail child but the view list; these keep the project actions (2.13). */
   /* Sticky at the bottom edge, so the actions stay in view when the view list is taller than the window. */
   :global(.app.icons-only) .rail > .rail-actions { display: flex; flex-direction: column; align-items: center; gap: var(--s-1); position: sticky; bottom: calc(-1 * var(--s-3)); z-index: 1;

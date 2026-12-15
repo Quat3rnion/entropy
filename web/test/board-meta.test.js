@@ -49,6 +49,43 @@ function controller(routes) {
 }
 const base = {status: [], owner: 'all', priority: 'all', search: '', showArchived: false};
 
+test('hidden tabs suspend polling and clock updates, and resume only once', async t => {
+  const doc = new EventTarget();
+  const visibility = hidden => { doc.hidden = hidden; doc.dispatchEvent(new Event('visibilitychange')); };
+  globalThis.document = doc;
+  t.after(() => { store.stopPolling(); delete globalThis.document; });
+  t.mock.timers.enable({apis: ['Date', 'setTimeout', 'setInterval'], now: 10000});
+  const seen = controller([]);
+  const health = () => seen.filter(path => path === '/api/health').length;
+  visibility(true);
+  store.startPolling();
+  const old = ui.now;
+  t.mock.timers.tick(12000);
+  assert.equal(ui.now, old);
+  assert.equal(health(), 0);
+  visibility(false);
+  await settle();
+  assert.equal(ui.now, Date.now());
+  assert.equal(health(), 1);
+  t.mock.timers.tick(5000);
+  visibility(true); // hide while refresh promises are still outstanding
+  await settle();
+  const paused = ui.now;
+  t.mock.timers.tick(10000);
+  assert.equal(ui.now, paused);
+  assert.equal(health(), 2);
+  visibility(false);
+  await settle();
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(health(), 4);
+  store.stopPolling();
+  visibility(true);
+  visibility(false);
+  t.mock.timers.tick(5000);
+  assert.equal(health(), 4);
+});
+
 test('100 cards, only card 81 owned by X: one summary read, X is offered and the filter returns card 81', async () => {
   const seen = controller([['/api/board?', {cards: hundred, decisions: []}], ['/api/board/meta?project=P1', summary('P1')]]);
   openProject('P1');

@@ -16,9 +16,20 @@
   import {buildColumns, shortId, closesDependency} from '../lib/format.js';
   import {moveTarget, cardStateText} from '../lib/boardText.js';
   import {metaCell} from '../lib/boardMeta.js';
+  import VirtualList from './VirtualList.svelte';
   let {cards, byId} = $props();
   const built = $derived(buildColumns(ui.sections ?? [], cards, {showArchived: ui.filters.showArchived || ui.filters.status.includes('archived')}));
   const cols = $derived(built.columns);
+  const focusLists = new Map();
+  function register(section, focus) {
+    focusLists.set(section, focus);
+    return () => focusLists.delete(section);
+  }
+  function restoreFocus(id) {
+    if (document.activeElement !== document.body && document.activeElement?.dataset.card !== id) return;
+    const col = cols.find(c => c.cards.some(card => card.id === id));
+    focusLists.get(col?.section.id ?? 'unmapped')?.(id);
+  }
   let drag = $state(null), over = $state(''), grab = $state(null), live = $state('');
   // Overflow cue: fade the edge where more columns are hidden, so a cut column does not look like the end of the board.
   let more = $state({left: false, right: false});
@@ -56,7 +67,7 @@
     live = ok ? (target.action === 'workflow' ? target.hint : ui.notice) : ui.failure;
   }
 
-  function cardKey(e, card, ci) {
+  function cardKey(e, card, ci, arrow) {
     if (grab && grab.id === card.id) {
       if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
         e.preventDefault(); grab.col = Math.max(0, Math.min(cols.length - 1, grab.col + (e.key === 'ArrowRight' ? 1 : -1)));
@@ -67,17 +78,14 @@
       else if (e.key === ' ' || e.key === 'Enter') {
         e.preventDefault(); const col = cols[grab.col]; const id = card.id; grab = null; over = '';
         const restore = moveTarget(card, col.section.status).action === 'move';
-        place(card, col).then(() => { if (restore && document.activeElement === document.body) document.querySelector(`[data-card="${id}"]`)?.focus(); });
+        place(card, col).then(() => { if (restore) restoreFocus(id); });
       }
-      else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); grab = null; over = ''; live = 'Move cancelled.'; }
+      else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); grab = null; over = ''; live = 'Move cancelled.'; restoreFocus(card.id); }
       return;
     }
     if (e.key === ' ') { e.preventDefault(); grab = {id: card.id, col: ci}; over = cols[ci].section.id; live = `Picked up "${card.title}" from ${cols[ci].section.name}. Left and Right choose a column, Space drops, Escape cancels.`; }
     else if (e.key === 'Enter') { e.preventDefault(); selectCard(card.id); }
-    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault(); const list = [...e.currentTarget.closest('.k-cards').querySelectorAll('[data-card]')]; const i = list.indexOf(e.currentTarget);
-      list[Math.max(0, Math.min(list.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))]?.focus();
-    }
+    else arrow(e);
   }
 </script>
 
@@ -90,11 +98,12 @@
         data-section={col.section.id} data-status={col.section.status} aria-label="{col.section.name}, status {col.section.status}, {col.cards.length} cards" ondragover={e => allow(e, col)} ondragleave={e => { if (over === col.section.id && !e.currentTarget.contains(e.relatedTarget)) over = ''; }} ondrop={e => drop(e, col)}>
         <header class="k-head"><span class="badge plain" data-status={col.section.status}><span class="shape" aria-hidden="true"></span>{col.section.name}</span><span class="count">{col.cards.length}</span></header>
         {#if !built.usingDefaults}<p class="k-map xs faint">status {col.section.status}{#if col.shares} | cards show in {col.shares.name}{/if}</p>{/if}
-        <ul class="k-cards plain">
-          {#each col.cards as card (card.id)}
-            <li><button class="k-card" class:grabbed={grab?.id === card.id} class:dragging={drag?.id === card.id} class:secondary={card.status === 'archived'} draggable="true" data-card={card.id} data-status={card.status}
+        <VirtualList class="k-cards plain" items={col.cards} scrollRoot=".kanban" pin={held?.id}
+          aria-label={col.section.name} register={focus => register(col.section.id, focus)}>
+          {#snippet children(card, index, arrow)}
+            <button class="k-card" class:grabbed={grab?.id === card.id} class:dragging={drag?.id === card.id} class:secondary={card.status === 'archived'} draggable="true" data-card={card.id} data-status={card.status}
               aria-current={ui.selected === card.id ? 'true' : undefined} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label={label(card)}
-              ondragstart={e => dragStart(e, card)} ondragend={dragEnd} onclick={() => selectCard(card.id)} onkeydown={e => cardKey(e, card, ci)}>
+              ondragstart={e => dragStart(e, card)} ondragend={dragEnd} onclick={() => selectCard(card.id)} onkeydown={e => cardKey(e, card, ci, arrow)}>
               <span class="k-title">{card.title} {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}</span>
               <span class="k-meta"><span class="prio" class:hi={card.priority > 0} class:lo={card.priority < 0}>P{card.priority > 0 ? '+' : ''}{card.priority}</span><code class="xs">{shortId(card.id)}</code>
                 <ForgeBadges id={card.id} /><ForgeUnreadBadge count={card.forge_unread} /><StalledMark id={card.id} plain /><ContextMeter compact snap={cardContextOf(card.id)} name="Card context" /><SpendMark row={cardSpendingOf(card.id)} badge />
@@ -102,9 +111,10 @@
                 {#if openDeps(card)}<span class="badge warn xs" data-blockers title="Waits on: {blockers(card).join(', ')}">Waits on {openDeps(card)}</span>{/if}
                 {#if owner(card) && owner(card) !== 'unclaimed'}<span class="faint xs">{owner(card)}</span>{/if}
                 {#if ui.moving[card.id]}<span class="faint xs">moving...</span>{/if}</span>
-            </button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}</li>
-          {:else}<li class="k-empty faint small">No cards</li>{/each}
-        </ul>
+            </button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}
+          {/snippet}
+          {#snippet empty()}<li class="k-empty faint small">No cards</li>{/snippet}
+        </VirtualList>
         {#if over === col.section.id && target?.action === 'blocked'}<p class="k-refuse xs" data-refuse-hint>{target.hint}</p>
         {:else if over === col.section.id && target && !['same', 'move'].includes(target.action)}<p class="hint xs">{target.hint}</p>{/if}
       </section>
@@ -113,11 +123,12 @@
       <section class="k-col k-unmapped" aria-label="Unmapped, {built.unmapped.length} cards" data-section="unmapped">
         <header class="k-head"><span class="badge plain" data-tone="warn"><span class="shape" aria-hidden="true"></span>Unmapped</span><span class="count">{built.unmapped.length}</span></header>
         <p class="k-map xs faint">no section maps to these statuses; not a drop target</p>
-        <ul class="k-cards plain">
-          {#each built.unmapped as card (card.id)}
-            <li><button class="k-card" data-card={card.id} data-status={card.status} onclick={() => selectCard(card.id)} aria-label="{card.title}, status {card.status}, unmapped"><span class="k-title">{card.title} {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}</span><span class="k-meta"><StatusMark status={card.status} /></span></button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}</li>
-          {/each}
-        </ul>
+        <VirtualList class="k-cards plain" items={built.unmapped} scrollRoot=".kanban" aria-label="Unmapped"
+          register={focus => register('unmapped', focus)}>
+          {#snippet children(card, index, arrow)}
+            <button class="k-card" data-card={card.id} data-status={card.status} onclick={() => selectCard(card.id)} onkeydown={arrow} aria-current={ui.selected === card.id ? 'true' : undefined} aria-label="{card.title}, status {card.status}, unmapped"><span class="k-title">{card.title} {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}</span><span class="k-meta"><StatusMark status={card.status} /></span></button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}
+          {/snippet}
+        </VirtualList>
       </section>
     {/if}
   </div>
@@ -126,7 +137,7 @@
 
 <style>
   .kanban { align-items: stretch; height: max(240px, calc(100dvh - var(--chrome-h) - var(--foot-h) - 264px)); padding: var(--s-3); }
-  .k-cards { overflow-y: auto; scrollbar-width: thin; }
+  .k-wrap { --row-gap: var(--s-2); }
   .k-card:focus-visible, .k-card.grabbed { outline-offset: -2px; }
   .k-head { padding: var(--s-1) var(--s-1) var(--s-2); }
   .k-head .badge { border: none; background: none; padding: 0; font-size: var(--fs-md); overflow-wrap: anywhere; }
