@@ -62,6 +62,17 @@ pub(crate) struct CandidatePatch {
     pub truncated: bool,
 }
 
+fn extended_check(dir: &Path, command: &str, sandbox: &Sandbox) -> bool {
+    command == crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK
+        && sandbox.trusted_worktree(dir)
+        && sandbox.verification_inputs.as_ref().is_some_and(|inputs| {
+            inputs
+                .join("cargo-check-30m")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        })
+}
+
 fn run(
     dir: &std::path::Path,
     command: &str,
@@ -90,7 +101,13 @@ fn run(
     };
     // Keep the exact permit through result classification. A program can
     // exit 124 itself, so its status alone cannot establish a guard timeout.
-    let sandbox = match sandbox.prepare_command("sh", &["-c", &script]) {
+    let mut scoped = sandbox.clone();
+    if extended_check(dir, command, sandbox) {
+        scoped.resources = scoped
+            .resources
+            .map(|scope| scope.explicit("build", false, Some(1800)));
+    }
+    let sandbox = match scoped.prepare_command("sh", &["-c", &script]) {
         Ok(sandbox) => sandbox,
         Err(error) => {
             let excerpt = output_tail(&error);
@@ -1290,10 +1307,18 @@ printf 'candidate revision verified\n'
         let dir = super::checkout(&repo, "trust-test", &repo.head(), GitMode::Standard).unwrap();
         assert!(!sandbox.trusted_worktree(&repo.root));
         assert!(sandbox.trusted_worktree(&dir));
+        let command = crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK;
+        sandbox.verification_inputs = Some(state.root.clone());
+        assert!(!super::extended_check(&dir, command, &sandbox));
+        state.write("cargo-check-30m", "");
+        assert!(super::extended_check(&dir, command, &sandbox));
+        assert!(!super::extended_check(&dir, super::WEB_CHECK, &sandbox));
+        assert!(!super::extended_check(&other.root, command, &sandbox));
         sandbox.read_only = true;
         assert!(!sandbox.trusted_worktree(&dir));
         sandbox.read_only = false;
         sandbox.settings.offline = true;
+        assert!(!super::extended_check(&dir, command, &sandbox));
         assert!(!sandbox.trusted_worktree(&dir));
         sandbox.settings.offline = false;
         let nested = "bwrap --unshare-all --unshare-user --disable-userns --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --proc /proc /usr/bin/true";

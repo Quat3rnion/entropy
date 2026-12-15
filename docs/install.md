@@ -388,6 +388,12 @@ Workers get private copies. Each default verification uses a separate
 `.verify-target` and runs the tests again. The web checks use the same
 pinned dependencies and run before Rust for eligible web-only changes.
 
+For a large suite, create an empty `cargo-check-30m` file in that project's
+verification inputs directory. Only the default Cargo check in a trusted
+linked worktree requests a 30-minute build hold. The controller rejects the
+request if its maximum is lower. Remove the file to use the default hold.
+Worker commands and web checks keep their normal limits.
+
 ## Stop, rollback and restore
 
 - Stop: `systemctl stop entropy`.
