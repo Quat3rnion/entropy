@@ -8,6 +8,31 @@ const RAW_ID = /card-[0-9a-f]{8}-[0-9a-f]{4}-/;
 const drawer = t => t.page.getByRole('complementary', {name: 'Card inspector'});
 
 module.exports = suite('board-ui', [
+  {name: 'Kanban lists scroll independently under fixed headers', boardMode: 'kanban', needs: ['cards'], viewports: ['desktop', 'mobile'], fn: async t => {
+    const cards = ['triage', 'todo'].flatMap(status => Array.from({length: 20}, (_, i) => ({
+      ...t.data.cards[0], id: `card-${status}-${i}`, title: `Review ${status} item ${i + 1}`, status, dependencies: []
+    })));
+    await fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}));
+    await t.open();
+    const board = t.page.getByRole('group', {name: 'Kanban board'});
+    const lists = board.locator('.k-cards');
+    const first = lists.first().locator('.k-card');
+    await first.first().focus();
+    await t.shot(`kanban-scroll-${t.vpName}.png`);
+    assert.ok((await board.boundingBox()).height <= t.page.viewportSize().height);
+    const header = board.locator('.k-head').first();
+    const top = (await header.boundingBox()).y;
+    for (let i = 1; i < 20; i++) await t.page.keyboard.press('ArrowDown');
+    assert.ok(await first.last().evaluate(el => el === document.activeElement));
+    assert.ok(await lists.first().evaluate(el => el.scrollTop > 0));
+    assert.equal(await lists.nth(1).evaluate(el => el.scrollTop), 0);
+    assert.equal((await header.boundingBox()).y, top);
+    await lists.nth(1).locator('.k-card').last().focus();
+    assert.ok(await lists.nth(1).evaluate(el => el.scrollTop > 0));
+    assert.ok(await lists.first().evaluate(el => el.scrollTop > 0));
+    await board.locator('.k-col').last().scrollIntoViewIfNeeded();
+    assert.ok(await board.evaluate(el => el.scrollLeft > 0));
+  }},
   {name: 'Assigned owner finds card 81 with a single metadata read', needs: ['cards'], viewports:['desktop', 'mobile'], fn: async t => {
     const cards = Array.from({length:100}, (_, i) => ({...t.data.cards[0], id:`card-${i+1}`, title:`Scoped item ${i+1}`, status:'todo', dependencies:[]}));
     const meta = Object.fromEntries(cards.map((c, i) => [c.id, {owner:i === 80 ? 'X' : '', attempts:i === 80 ? 2 : 0}]));

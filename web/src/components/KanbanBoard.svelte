@@ -125,7 +125,9 @@
 </div>
 
 <style>
-  .kanban { align-items: stretch; min-height: max(240px, calc(100dvh - var(--chrome-h) - var(--foot-h) - 264px)); padding: var(--s-3); }
+  .kanban { align-items: stretch; height: max(240px, calc(100dvh - var(--chrome-h) - var(--foot-h) - 264px)); padding: var(--s-3); }
+  .k-cards { overflow-y: auto; scrollbar-width: thin; }
+  .k-card:focus-visible, .k-card.grabbed { outline-offset: -2px; }
   .k-head { padding: var(--s-1) var(--s-1) var(--s-2); }
   .k-head .badge { border: none; background: none; padding: 0; font-size: var(--fs-md); overflow-wrap: anywhere; }
   .k-card { padding: var(--pad-card); gap: var(--gap-in); }
