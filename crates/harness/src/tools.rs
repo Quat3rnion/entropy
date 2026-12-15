@@ -1230,14 +1230,29 @@ impl Builtin {
             }
             Self::Edit => {
                 let path = Self::arg_str(args, "path")?;
-                if ctx.services.platform.app_private()
-                    && args["after"].is_string()
-                    && args.get("old_string").is_none()
-                {
-                    prepare_phone_file(&ctx.root, path)?;
-                }
-                let file = workspace_path(&ctx.root, path, access.as_ref(), true)?;
-                let current = std::fs::read_to_string(file).unwrap_or_default();
+                let creating = crate::policy::canonical_path(path)
+                    && ctx
+                        .root
+                        .join(path)
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                let current = if creating {
+                    if access
+                        .as_ref()
+                        .is_some_and(|policy| !policy.can_write(path))
+                    {
+                        return Err(ToolError::Denied(
+                            "workspace policy denies file creation".into(),
+                        ));
+                    }
+                    if args.get("old_string").is_some() || !args["after"].is_string() {
+                        return Err(ToolError::BadArguments(format!("file not found: {path}. To create it, supply after without old_string.")));
+                    }
+                    String::new()
+                } else {
+                    let file = workspace_path(&ctx.root, path, access.as_ref(), true)?;
+                    std::fs::read_to_string(file).map_err(|e| read_error(path, e))?
+                };
                 // Two edit styles: whole-file write (after) or exact snippet
                 // replacement (old_string/new_string, [CC] semantics).
                 let edited = if let Some(old) = args["old_string"].as_str() {
@@ -1298,6 +1313,12 @@ impl Builtin {
                 // Formatting uses a private copy. Snapshot only after it has
                 // finished, and keep the original revision guard on the write.
                 let delta = capture_tool(checkpoint, &ctx.root, self.name(), || {
+                    if creating {
+                        return ctx
+                            .workspace
+                            .create_file(&ctx.card_id, path, &ctx.owner, &edited)
+                            .map_err(|e| ToolError::Workspace(e.to_string()));
+                    }
                     ctx.workspace
                         .edit_from(
                             &ctx.card_id,
@@ -3880,33 +3901,6 @@ fn byte_page(
     })
 }
 
-fn prepare_phone_file(root: &Path, relative: &str) -> Result<(), ToolError> {
-    if !crate::policy::canonical_path(relative) {
-        return Err(ToolError::BadArguments(
-            "path must be relative to the workspace".into(),
-        ));
-    }
-    let root = root
-        .canonicalize()
-        .map_err(|err| ToolError::Io(err.to_string()))?;
-    let file = root.join(relative);
-    let parent = file.parent().expect("relative workspace file has a parent");
-    if parent.canonicalize().ok().as_deref() != Some(parent) {
-        return Err(ToolError::BadArguments(
-            "parent directory must exist in the workspace".into(),
-        ));
-    }
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(file)
-    {
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(ToolError::Io(err.to_string())),
-    }
-}
-
 fn collect_files(
     root: &PathBuf,
     pattern: &crate::glob_pattern::GlobPattern,
@@ -4556,7 +4550,7 @@ pub fn schema(name: &str) -> Option<Value> {
                 "old_string": {"type": "string", "description": "Exact text to replace (must be unique)"},
                 "new_string": {"type": "string", "description": "Replacement text"},
                 "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)"},
-                "after": {"type": "string", "description": "Whole-file content (overwrites)"}
+                "after": {"type": "string", "description": "Whole-file content. Creates a new file in an existing directory or overwrites an existing file. Omit old_string."}
             }),
             json!(["path"]),
         ),

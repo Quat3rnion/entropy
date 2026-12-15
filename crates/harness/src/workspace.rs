@@ -80,6 +80,48 @@ impl Workspace {
         self.edit_from(card_id, path, owner, after, None)
     }
 
+    pub(crate) fn create_file(
+        &self,
+        card_id: &str,
+        path: &str,
+        owner: &str,
+        after: &str,
+    ) -> Result<Delta, AttributionError> {
+        if !crate::policy::canonical_path(path) || self.is_protected(path) {
+            return Err(ClaimError::Io("invalid or protected workspace path".into()).into());
+        }
+        let root = self
+            .root
+            .canonicalize()
+            .map_err(|e| ClaimError::Io(e.to_string()))?;
+        let file = root.join(path);
+        let parent = file
+            .parent()
+            .ok_or_else(|| ClaimError::Io("missing parent".into()))?;
+        if parent.canonicalize().ok().as_deref() != Some(parent) || !parent.is_dir() {
+            return Err(
+                ClaimError::Io("parent directory must exist in the workspace".into()).into(),
+            );
+        }
+        let mut log = self.log.lock().map_err(|e| ClaimError::Io(e.to_string()))?;
+        let base = crate::types::revision_of(b"");
+        let claim = FileClaim {
+            path: path.into(),
+            owner: owner.into(),
+            generation: 0,
+            base_revision: base.clone(),
+        };
+        if !file
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(ClaimError::Io("file already exists".into()).into());
+        }
+        self.fence_edit(path, &base)?;
+        self.store.insert(&claim)?;
+        log.create(&file, card_id, claim, after)
+    }
+
     pub(crate) fn edit_from(
         &self,
         card_id: &str,

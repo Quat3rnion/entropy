@@ -322,6 +322,14 @@ fn folder_file_tools_stay_inside_the_root() {
     // A symlink that resolves outside the root is refused.
     let err = tool(&ctx, "read", json!({"path": "escape-link"})).unwrap_err();
     assert!(err.contains("escapes the workspace"), "{err}");
+    std::os::unix::fs::symlink(&host.root, repo.path("outside-dir")).unwrap();
+    assert!(tool(
+        &ctx,
+        "attributed_edit",
+        json!({"path":"outside-dir/new.rs","after":"new"})
+    )
+    .is_err());
+    assert!(!host.path("new.rs").exists());
     // An edit cannot write outside the root either.
     let err = tool(
         &ctx,
@@ -394,6 +402,13 @@ fn managed_allowlists_narrow_worker_and_file_tools() {
     assert!(std::fs::read_to_string(repo.path("src/hidden.rs"))
         .unwrap()
         .contains("hidden"));
+    assert!(!repo.path("src/new.rs").exists());
+    assert!(tool(
+        &ctx,
+        "attributed_edit",
+        json!({"path":"src/new.rs","after":"new"})
+    )
+    .is_err());
     assert!(!repo.path("src/new.rs").exists());
 
     // File-tool seam: the same allowlist governs reads, edits, glob, grep

@@ -98,6 +98,37 @@ impl AttributionLog {
         self.record_from(ws, card_id, path, owner, after, None, None)
     }
 
+    pub(crate) fn create(
+        &mut self,
+        file: &Path,
+        card_id: &str,
+        claim: crate::types::FileClaim,
+        after: &str,
+    ) -> Result<Delta, AttributionError> {
+        use std::io::Write;
+        // Publish complete contents without ever overwriting a racing creator.
+        let tmp = file.with_file_name(format!(".entropy-create-{}", uuid::Uuid::new_v4()));
+        let mut out = std::fs::File::create_new(&tmp).map_err(|e| ClaimError::Io(e.to_string()))?;
+        let result = out
+            .write_all(after.as_bytes())
+            .and_then(|_| std::fs::hard_link(&tmp, file));
+        drop(out);
+        let _ = std::fs::remove_file(tmp);
+        result.map_err(|e| ClaimError::Io(format!("create {}: {e}", claim.path)))?;
+        let delta = Delta {
+            card_id: card_id.into(),
+            path: claim.path,
+            owner: claim.owner,
+            claim_generation: claim.generation,
+            base_revision: claim.base_revision,
+            result_revision: crate::types::revision_of(after.as_bytes()),
+            after: after.into(),
+            recorded_at: Utc::now(),
+        };
+        self.deltas.push(delta.clone());
+        Ok(delta)
+    }
+
     pub(crate) fn record_from(
         &mut self,
         ws: &Workspace,

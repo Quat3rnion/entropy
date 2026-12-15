@@ -225,6 +225,33 @@ fn build_logs_keep_all_three_passes_and_scope_full_output_to_the_card() {
 }
 
 #[test]
+fn implementation_can_correct_a_missing_snippet_and_create_a_verified_file() {
+    let mut f = Fixture::with_task("Implement a new module", "Create long_command.rs.");
+    let mut settings = f.api.controller.board.project_settings(&f.project).unwrap();
+    settings.verification_command = Some("grep -q 'fn active' long_command.rs".into());
+    f.api
+        .controller
+        .board
+        .set_project_settings(&f.project, &settings)
+        .unwrap();
+    let calls = f.provider(vec![
+        file_call(
+            "attributed_edit",
+            json!({"path":"long_command.rs","old_string":"missing","new_string":"fn active() {}"}),
+        ),
+        file_call(
+            "attributed_edit",
+            json!({"path":"long_command.rs","after":"fn active() {}\n"}),
+        ),
+        answer("Created the module."),
+    ]);
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "{out:?}");
+    assert_eq!(out.checks["base"], "failed", "{out:?}");
+    assert_eq!(out.checks["regression"], "passed", "{out:?}");
+}
+
+#[test]
 fn implementation_corrects_prose_and_applies_the_edit_in_the_same_attempt() {
     let mut f = Fixture::with_task("Fix the addition in app.rs", "Replace a + b with b + a.");
     let mut settings = f.api.controller.board.project_settings(&f.project).unwrap();
