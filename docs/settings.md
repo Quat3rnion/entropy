@@ -3,6 +3,12 @@
 Control Center holds operator configuration. Board-specific filters and card
 budgets stay with their views because they are not global settings.
 
+To pin automatic triage to one model, create a project-scoped model route
+with the key `triage-<project_id>` (include the `prj-` prefix). Triage uses
+only its primary target. If the target is unavailable, triage stops. Remove
+the route to restore General chat routing. This does not change worker or
+reviewer routing.
+
 ## Panels
 
 | Panel | What it controls |
