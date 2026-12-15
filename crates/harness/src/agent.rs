@@ -18,6 +18,7 @@ use crate::tool_permissions::PermissionStore;
 use crate::tools::{authorize, Authorization, ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord, UsageSample};
+mod completion;
 
 /// The short form of the Entropy guide for card workers and subagents. Chat
 /// carries the full guide through its own prompt sections instead.
@@ -83,6 +84,8 @@ impl ProjectPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentError {
+    MissingEditor,
+    NoEdits,
     NoHostedFallback,
     Offline(String),
     ScriptExhausted,
@@ -100,6 +103,8 @@ pub enum AgentError {
 impl fmt::Display for AgentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingEditor => f.write_str("Implementation blocked: the worker has no permitted editing tool. Check the agent, profile and project permissions."),
+            Self::NoEdits => f.write_str("The worker made no attributed edits after a reminder and did not substantiate a no-change claim."),
             Self::NoHostedFallback => write!(f, "hosted fallback refused on a local-only project"),
             Self::Offline(what) => write!(f, "offline project refuses outbound {what}"),
             Self::ScriptExhausted => write!(f, "scripted model has no more responses"),
@@ -1356,6 +1361,10 @@ impl AgentLoop {
                 format!("{identity}\n\nYou are a harness worker. Use tools, then finish with text.")
             }
         };
+        let mut completion = wiring
+            .no_change
+            .map(|_| completion::Gate::new(context, &self.tools))
+            .transpose()?;
         if plan_read_only {
             system.push_str("\n\nPlan mode: the workspace is read only. On the board, you can only create an unlinked proposal or add a proposal comment.");
             if context.plan_output() {
@@ -1371,10 +1380,13 @@ impl AgentLoop {
             }
             if ctx.services.platform.shell_family() == crate::platform::ShellFamily::Unavailable {
                 system.push_str("\n\nUse the in-process file tools to inspect or change this phone workspace. Local checks cannot run. Use Git status and diff only to inspect changes.");
-            } else {
+            } else if completion.is_none() {
                 system.push_str(
             "\n\nTools: read returns up to 2000 numbered lines. For long lines or saved grep output, use byte_offset/max_bytes and follow the continuation offset. grep saves all matching lines and returns a bounded preview with totals and the saved path. Use a narrow glob for a faster search. symbol_navigation finds definitions. attributed_edit prefers old_string/new_string exact replacement: old_string must match exactly once unless replace_all is true; it returns a bounded diff, and on failure tells you why (not found, or ambiguous with the first match location) so you can retry with more context. managed_shell is confined: only allowed paths are applied; it reports exit status, applied and denied paths, stderr and truncation. Check your work: run tests or diagnostics after edits, and verify the diff the edit returns matches your intent.",
         );
+            }
+            if let Some(gate) = &completion {
+                system.push_str(&gate.instructions());
             }
             // Card workers and subagents get the short form; chat carries the
             // full guide through its own prompt sections.
@@ -2307,6 +2319,30 @@ impl AgentLoop {
                         }
                         ModelResponse::Text(text) => {
                             consecutive_cutoffs = 0;
+                            if let (Some(gate), Some(claim)) = (&mut completion, wiring.no_change) {
+                                if !gate.accept(ctx, &text, claim)? {
+                                    adapter.take_partial();
+                                    let reminder = gate.reminder();
+                                    if let (Some(sessions), Some(id)) =
+                                        (wiring.sessions, &session_id)
+                                    {
+                                        sessions
+                                            .append(id, "assistant_interrupted", &text)
+                                            .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                        sessions
+                                            .append(id, "system", &reminder)
+                                            .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                    }
+                                    if !text.is_empty() {
+                                        messages.push(ModelMessage::Assistant {
+                                            text,
+                                            tool_calls: Vec::new(),
+                                        });
+                                    }
+                                    messages.push(ModelMessage::User(reminder));
+                                    continue;
+                                }
+                            }
                             plugin_event(
                                 PluginHook::ModelResponse,
                                 serde_json::json!({"agent": agent_name, "text": text}),
@@ -2621,6 +2657,9 @@ impl AgentLoop {
                                             return Err(AgentError::Tool(error.to_string()))
                                         }
                                     };
+                                    if let Some(gate) = &mut completion {
+                                        gate.observe(call, &result.output);
+                                    }
                                     let step = Step {
                                         tool: Some(call.name.clone()),
                                         result,
@@ -3326,6 +3365,9 @@ impl AgentLoop {
                                     }
                                     executed
                                 };
+                                if let Some(gate) = &mut completion {
+                                    gate.observe(&call, &result.output);
+                                }
                                 if result.output.starts_with("error:") {
                                     count.errors += 1;
                                 }

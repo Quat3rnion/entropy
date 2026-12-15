@@ -15,6 +15,18 @@ In **Execution**, the live run, thinking blocks, and transcript scroll to the la
 
 Do not treat a missing check as success. Inspect the transcript and patch, then use [Review and Publish](Review-and-Publish) if the attempt is ready for review.
 
+For implementation requests and reviewer rework, a proposed edit is not an
+applied edit. If the worker only describes a change, Entropy asks it once to
+apply the change in the same run. If the worker still makes no edits, the
+card moves to **Blocked**. If no editing tool is available, check the agent
+and project permissions. Rework uses `attributed_edit` without shell access.
+The controller runs the checks.
+
+If the requested behavior already exists, the worker can cite a source line
+it read and explain why no change is necessary. The card goes to **Review**
+for a person to check. Entropy does not mark tests as passed or create a
+patch for automatic approval.
+
 ## Turn auto-dispatch off
 
 Auto-dispatch is on by default for every project, also for projects that existed before it. The controller checks Ready cards in the background. It starts each card that can run, manual or triaged, while capacity allows. It starts cards with a higher priority first, and then older cards first. A card still waits for its dependencies, a free checkout, spending limits, provider policy, and a free model slot. The controller does not start a card that has an open question, a recipe, an active best-of run, or a review that is not finished. It stops at the retry limit of the card (3 failed runs by default).

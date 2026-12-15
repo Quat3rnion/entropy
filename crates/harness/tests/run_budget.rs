@@ -22,6 +22,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_task("Explore", "Read the project.")
+    }
+
+    fn with_task(title: &str, body: &str) -> Self {
         let dir = Controller::scratch("run-budget");
         std::fs::create_dir_all(&dir).unwrap();
         let controller = Controller::open_fixture(&dir, 1).unwrap();
@@ -31,7 +35,7 @@ impl Fixture {
             .unwrap();
         let card = controller
             .board
-            .create_card(&project, "Explore", "Read the project.", 1, &[])
+            .create_card(&project, title, body, 1, &[])
             .unwrap()
             .id;
         Self {
@@ -157,6 +161,122 @@ fn tool(prompt_tokens: u64, id: &str) -> Value {
 fn answer(text: &str) -> Value {
     json!({"choices":[{"message":{"content":text}}],
         "usage":{"prompt_tokens":1,"completion_tokens":1}})
+}
+
+fn file_call(name: &str, args: Value) -> Value {
+    let mut reply = tool(1, name);
+    reply["choices"][0]["message"]["tool_calls"][0]["function"] =
+        json!({"name":name,"arguments":args.to_string()});
+    reply
+}
+
+#[test]
+fn implementation_corrects_prose_and_applies_the_edit_in_the_same_attempt() {
+    let mut f = Fixture::with_task("Fix the addition in app.rs", "Replace a + b with b + a.");
+    let mut settings = f.api.controller.board.project_settings(&f.project).unwrap();
+    settings.verification_command = Some("grep -q 'b + a' app.rs".into());
+    f.api
+        .controller
+        .board
+        .set_project_settings(&f.project, &settings)
+        .unwrap();
+    let calls = f.provider(vec![
+        answer("Here is the change to apply: b + a."),
+        file_call(
+            "attributed_edit",
+            json!({"path":"app.rs","old_string":"a + b","new_string":"b + a"}),
+        ),
+        answer("Applied the change."),
+    ]);
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "{out:?}");
+    assert_eq!(f.api.controller.board.attempts(&f.card).unwrap().len(), 1);
+    assert_eq!(out.steps, 1, "{out:?}");
+    assert_eq!(out.checks["regression"], "passed", "{out:?}");
+}
+
+#[test]
+fn implementation_requires_a_real_read_for_no_change_review() {
+    let mut f = Fixture::with_task("Implement addition in app.rs", "Add the two operands.");
+    let claim = "NO_CHANGE: app.rs:1 - The add function already returns a + b.";
+    let calls = f.provider(vec![
+        answer(claim),
+        file_call("read", json!({"path":"app.rs"})),
+        answer(claim),
+    ]);
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "{out:?}");
+    assert_eq!(out.status, "review", "{out:?}");
+    assert_eq!(out.checks["regression"], "not_run");
+    assert!(f
+        .api
+        .controller
+        .board
+        .events(&f.card)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "card.commented" && e.detail.contains("app.rs:1")));
+}
+
+#[test]
+fn implementation_inaction_is_not_a_test_failure() {
+    let mut f = Fixture::with_task("Implement addition in app.rs", "Add the two operands.");
+    let calls = f.provider(vec![
+        answer("I suggest changing the code."),
+        answer("NO_CHANGE: app.rs:1 - Already implemented here."),
+    ]);
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "{out:?}");
+    assert!(f.block_reason().contains("no attributed edits"), "{out:?}");
+    assert_eq!(out.checks["regression"], "not_run");
+    f.api.controller.board.unblock_card(&f.card).unwrap();
+    let repeated = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(repeated.card_state, harness::board::CardStatus::Blocked);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn research_with_a_fix_title_does_not_require_edits() {
+    let mut f = Fixture::with_task("Fix the parser", "Research only. Do not edit files.");
+    let calls = f.provider(vec![answer("The parser trims input.")]);
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "{out:?}");
+}
+
+#[test]
+fn implementation_without_an_editor_blocks_before_inference() {
+    use harness::tool_permissions::{PermissionSet, ToolPermission};
+    let mut f = Fixture::with_task("Implement addition in app.rs", "Add the two operands.");
+    let calls = f.provider(vec![]);
+    f.api
+        .controller
+        .permissions
+        .set(
+            "worker",
+            &PermissionSet {
+                default: ToolPermission::Deny,
+                rules: vec![],
+                order: None,
+            },
+        )
+        .unwrap();
+    let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "{out:?}");
+    assert!(
+        f.block_reason().contains("no permitted editing tool"),
+        "{out:?}"
+    );
+    assert_eq!(
+        f.api
+            .controller
+            .board
+            .blocks(&f.card)
+            .unwrap()
+            .last()
+            .unwrap()
+            .kind,
+        harness::board::BlockKind::Capability
+    );
 }
 
 fn tools(count: usize, prompt_tokens: u64) -> Vec<Value> {

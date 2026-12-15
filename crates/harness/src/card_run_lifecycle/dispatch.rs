@@ -1570,10 +1570,13 @@ mod tests {
         let policy = CardRunPolicy {
             router_builder: Some(Box::new(move || {
                 let next = pending.lock().unwrap().pop_front().unwrap();
-                InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
-                    next,
-                    ModelResponse::Text("Updated the fixture.".into()),
-                ]))])
+                let mut replies = Vec::new();
+                if pending.lock().unwrap().len() == 1 {
+                    // The rework worker proposes an edit before applying it.
+                    replies.push(ModelResponse::Text("I would trim the parser input.".into()));
+                }
+                replies.extend([next, ModelResponse::Text("Updated the fixture.".into())]);
+                InferenceRouter::new(vec![Box::new(ScriptedModel::new(replies))])
             })),
             ..Default::default()
         };

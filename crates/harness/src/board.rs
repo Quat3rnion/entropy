@@ -1636,6 +1636,16 @@ impl Board {
         kind: BlockKind,
         reason: &str,
     ) -> Result<Card, BoardError> {
+        Self::block_with_recurrence(conn, id, kind, reason, true)
+    }
+
+    fn block_with_recurrence(
+        conn: &Connection,
+        id: &str,
+        kind: BlockKind,
+        reason: &str,
+        triage_repeats: bool,
+    ) -> Result<Card, BoardError> {
         let mut card = Self::card_in(conn, id)?;
         if !card.status.can_block(false) || Self::active_block_source(conn, id)?.is_some() {
             return Err(BoardError::InvalidTransition {
@@ -1659,7 +1669,8 @@ impl Board {
             source_phase: card.status,
             created_at: Utc::now(),
         };
-        let (to, event) = if block.count >= BLOCK_RECURRENCE_LIMIT
+        let (to, event) = if triage_repeats
+            && block.count >= BLOCK_RECURRENCE_LIMIT
             && !matches!(
                 kind,
                 BlockKind::SpendingLimit
@@ -2761,7 +2772,16 @@ impl Board {
         if let Some((kind, reason)) = failure {
             Self::event(&tx, &card.id, "attempt.released", attempt_id)?;
             if !stopped {
-                card = Self::block_in(&tx, &card.id, kind, reason)?;
+                // Worker inaction and unavailable verification are not
+                // repeated test failures. Keep the card actionable in Blocked.
+                let triage_repeats =
+                    !serde_json::from_str::<serde_json::Value>(detail).is_ok_and(|v| {
+                        matches!(
+                            v["failure_stage"].as_str(),
+                            Some("implementation" | "infrastructure" | "verification_setup")
+                        )
+                    });
+                card = Self::block_with_recurrence(&tx, &card.id, kind, reason, triage_repeats)?;
             }
         } else {
             if let Some(result) = result {
@@ -2769,6 +2789,11 @@ impl Board {
             }
             if let Some(candidate) = candidate {
                 review::record_candidate(&tx, &card.id, attempt_id, candidate)?;
+            }
+            if let Ok(outcome) = serde_json::from_str::<serde_json::Value>(detail) {
+                if let Some(claim) = outcome["no_change"].as_str() {
+                    Self::event(&tx, &card.id, "card.commented", &format!("Human review required. The worker reported no changes. No checks ran.\n{claim}"))?;
+                }
             }
             Self::move_card(&tx, &mut card, CardStatus::Review, "card.review", "review")?;
         }

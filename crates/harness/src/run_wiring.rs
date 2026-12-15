@@ -22,6 +22,9 @@ pub(crate) struct PhaseStatus {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RunWiring<'a> {
+    /// Set only for an implementation phase. A cited no-change claim
+    /// goes to the operator, never to automatic verification or approval.
+    pub no_change: Option<&'a std::sync::Mutex<Option<String>>>,
     pub sessions: Option<&'a SessionRegistry>,
     pub session_id: Option<&'a str>,
     pub traces: Option<&'a TraceStore>,
@@ -142,6 +145,7 @@ impl<'a> RunWiring<'a> {
 
     pub(crate) fn standalone(options: &RunOptions<'a>) -> Self {
         Self {
+            no_change: None,
             sessions: options.sessions,
             session_id: options.session_id,
             traces: options.traces,

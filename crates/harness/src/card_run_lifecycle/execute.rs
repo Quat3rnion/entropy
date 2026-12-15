@@ -31,6 +31,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+mod intent;
 
 #[derive(Default)]
 pub(crate) struct CardStreams(Mutex<HashMap<String, Arc<CardStream>>>);
@@ -327,6 +328,10 @@ fn card_model_targets(
 
 #[derive(Default, Serialize, Deserialize)]
 struct RunEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    no_change: Option<String>,
     attempt_id: String,
     instructions: Vec<String>,
     error: Option<String>,
@@ -3098,11 +3103,19 @@ fn run_card_inner(
         Ok(None) => {}
         Err(error) => return before_model_failure(controller, &card, &worker, &error.to_string()),
     }
-    if let Ok(fields) = controller.board.agent_card_fields(card_id) {
-        if !fields.acceptance_checks.is_empty() {
-            goal.push_str("\n\nCard acceptance checks (requested checks, not verified results):\n");
-            goal.push_str(&json!(fields.acceptance_checks).to_string());
-        }
+    let fields = controller
+        .board
+        .agent_card_fields(card_id)
+        .map_err(|e| e.to_string())?;
+    let implementation = rework.is_some()
+        || assignment
+            .as_ref()
+            .is_some_and(|child| !child.spec.files.is_empty())
+        || intent::requires_edits(&card.title, &card.body, &fields.labels);
+    let no_change = Mutex::new(None);
+    if !fields.acceptance_checks.is_empty() {
+        goal.push_str("\n\nCard acceptance checks (requested checks, not verified results):\n");
+        goal.push_str(&json!(fields.acceptance_checks).to_string());
     }
     if let Some(plan) = &active_plan {
         if planning {
@@ -3257,7 +3270,7 @@ fn run_card_inner(
             };
             let claim = begin(stage)?;
             let phase_status = Mutex::new(crate::run_wiring::PhaseStatus::default());
-            let context = phase_context(read_only).with_wiring(RunWiring::card(
+            let mut wiring = RunWiring::card(
                 controller,
                 card_id,
                 &session.id,
@@ -3266,7 +3279,11 @@ fn run_card_inner(
                 run.approval_wait,
                 comparing,
                 lifecycle.as_ref().map(|_| &phase_status),
-            ));
+            );
+            if !read_only && implementation {
+                wiring.no_change = Some(&no_change);
+            }
+            let context = phase_context(read_only).with_wiring(wiring);
             let (loop_, policy) = match model_loop(phase.as_ref(), &context) {
                 Ok(result) => result,
                 Err(error) => {
@@ -3489,7 +3506,9 @@ fn run_card_inner(
     // Errors before model dispatch do not pass through the agent's handoff.
     let explicit_failure = matches!(
         steps,
-        Err(crate::agent::AgentError::Tool(_) | crate::agent::AgentError::ProviderQuota(_))
+        Err(crate::agent::AgentError::Tool(_)
+            | crate::agent::AgentError::ProviderQuota(_)
+            | crate::agent::AgentError::MissingEditor)
     );
     if steps.is_err()
         && docker_handoff
@@ -3741,22 +3760,87 @@ fn run_card_inner(
         Err(err) => {
             let _handoff = begin(Stage::Handoff)?;
             evidence.error = Some(bounded(&err.to_string()));
+            let incomplete = matches!(
+                err,
+                crate::agent::AgentError::NoEdits | crate::agent::AgentError::MissingEditor
+            );
+            if incomplete {
+                evidence.failure_stage = Some("implementation".into());
+                controller
+                    .sessions
+                    .record_verification(
+                        &session.id,
+                        &json!({"regression":"not_run","base":"not_run"}),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            if matches!(err, crate::agent::AgentError::MissingEditor) {
+                evidence.block_kind = Some(crate::board::BlockKind::Capability);
+            }
             if matches!(err, crate::agent::AgentError::ProviderQuota(_)) {
                 evidence.block_kind = Some(crate::board::BlockKind::ProviderQuota);
             }
             let card_state = finish_run(&controller.board, &evidence)?;
             return Ok(CardRunOutcome {
                 card_id: card.id.clone(),
-                status: "failed".to_string(),
+                status: if incomplete { "blocked" } else { "failed" }.to_string(),
                 card_state,
                 steps: 0,
-                checks: json!({}),
+                checks: if incomplete {
+                    json!({"regression":"not_run","base":"not_run"})
+                } else {
+                    json!({})
+                },
                 error: evidence.error,
                 steps_summary: Vec::new(),
                 instructions,
             });
         }
     };
+    if let Some(reason) = no_change
+        .into_inner()
+        .map_err(|e| e.to_string())?
+        .filter(|_| deltas.is_empty())
+    {
+        let _handoff = begin(Stage::Handoff)?;
+        let checks = json!({"regression":"not_run","base":"not_run","human_review_required":true});
+        controller
+            .sessions
+            .record_verification(&session.id, &checks)
+            .map_err(|e| e.to_string())?;
+        if docker_handoff {
+            project_status(
+                Some((session.id.clone(), SessionStatus::Completed)),
+                Some(TerminalKind::Review),
+            )?;
+        }
+        evidence.no_change = Some(bounded(&reason));
+        let card_state = if comparing {
+            controller
+                .board
+                .finish_best_of(
+                    &worker.attempt_id,
+                    "failed",
+                    Some("No edits. Operator review required."),
+                    &checks,
+                    None,
+                    false,
+                )
+                .map_err(|e| e.to_string())?
+        } else {
+            finish_run(&controller.board, &evidence)?
+        };
+        return Ok(CardRunOutcome {
+            card_id: card.id.clone(),
+            status: if comparing { "failed" } else { "review" }.into(),
+            card_state,
+            steps: steps.len(),
+            checks,
+            error: None,
+            steps_summary: Vec::new(),
+            instructions,
+        });
+    }
     if let Some(child) = assignment.as_ref().filter(|_| !planning) {
         let summary = controller
             .sessions
@@ -4028,10 +4112,18 @@ fn verified_outcome(
             if !controller.on_phone()
                 && result.candidate != crate::verifier::CheckOutcome::Passed =>
         {
-            evidence.error = Some(format!(
-                "verification did not pass (regression {}); deltas kept for inspection",
-                outcome_name(Some(&result.candidate)),
-            ));
+            // A test can print arbitrary text. Preserve its failure even
+            // when the log suggests an infrastructure problem.
+            evidence.error = Some(if output.candidate.contains("No space left on device") {
+                evidence.failure_stage = Some("infrastructure".into());
+                "Verification failed. The log reports no disk space left. Edits kept for inspection."
+                    .into()
+            } else {
+                format!(
+                    "verification did not pass (regression {}); deltas kept for inspection",
+                    outcome_name(Some(&result.candidate)),
+                )
+            });
             for (name, status, excerpt) in [
                 ("regression", result.candidate, output.candidate),
                 ("base", result.base, output.base),
@@ -4046,7 +4138,8 @@ fn verified_outcome(
         }
         Ok((_, _, patch)) => patch,
         Err(error) => {
-            evidence.error = Some("verification could not run; deltas kept for inspection".into());
+            evidence.failure_stage = Some("verification_setup".into());
+            evidence.error = Some(format!("Verification could not run: {}", bounded(&error)));
             evidence
                 .failed_checks
                 .push(("regression not_run".into(), bounded(&error)));
