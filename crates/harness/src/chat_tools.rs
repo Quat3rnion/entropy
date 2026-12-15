@@ -361,6 +361,7 @@ const MODEL_ONLY_STREAM_BYTES: usize = 2 * 1024 * 1024;
 /// A synchronous facade for the provider request and its body. Dropping the
 /// selected I/O future on Stop closes our stream without abandoning a thread.
 struct RequestIo<'a> {
+    response_format: Option<Value>,
     runtime: tokio::runtime::Runtime,
     client: reqwest::Client,
     cancellation: Option<&'a crate::subagents::Cancellation>,
@@ -389,6 +390,7 @@ impl<'a> RequestIo<'a> {
             .map_err(|err| ChatModelError::Http(err.to_string()))?;
         Ok(Self {
             runtime,
+            response_format: None,
             client: client.build().map_err(transport_error)?,
             cancellation,
             partial_usage: Default::default(),
@@ -624,6 +626,14 @@ pub(crate) fn validate_model_only_target(
 }
 
 impl ModelOnlyTurn {
+    pub(crate) fn with_json_schema(mut self, schema: Value) -> Self {
+        self.0.response_format = Some(json!({
+            "type":"json_schema",
+            "json_schema":{"name":"triage_decision","strict":true,"schema":schema}
+        }));
+        self
+    }
+
     pub(crate) fn new(
         no_proxy: bool,
         provider: &ProviderConfig,
@@ -1684,6 +1694,9 @@ fn openai(
         "stream": true,
         "stream_options": {"include_usage": true},
     });
+    if let Some(format) = &io.response_format {
+        body["response_format"] = format.clone();
+    }
     if !tools.is_empty() {
         body["tools"] = json!(tools
             .iter()

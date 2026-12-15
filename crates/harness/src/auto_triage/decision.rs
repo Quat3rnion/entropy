@@ -51,6 +51,33 @@ pub(crate) struct Child {
 }
 
 impl Decision {
+    /// Constrain generation, but still enforce byte limits, sensitive text
+    /// checks and dependency ordering on the returned decision.
+    pub(super) fn schema() -> serde_json::Value {
+        use serde_json::json;
+        let prose = json!({"type":"string","minLength":1,"maxLength":MAX_PROSE_BYTES});
+        let short = json!({"type":"string","minLength":1,"maxLength":MAX_SHORT_PROSE_BYTES});
+        let checks = json!({"type":"array","items":short,"minItems":1,"maxItems":MAX_CHECKS});
+        let spec = json!({"type":"object","additionalProperties":false,
+            "required":["goal","approach","acceptance_checks"],
+            "properties":{"goal":prose,"approach":prose,"acceptance_checks":checks}});
+        let child = json!({"type":"object","additionalProperties":false,
+            "required":["title","goal","acceptance_checks","depends_on"],
+            "properties":{"title":{"type":"string","minLength":1,"maxLength":MAX_TITLE_BYTES},
+                "goal":prose,"acceptance_checks":checks,
+                "depends_on":{"type":"array","maxItems":MAX_CHILDREN-1,
+                    "items":{"type":"integer","minimum":1,"maximum":MAX_CHILDREN-1}}}});
+        json!({"anyOf":[
+            {"type":"object","additionalProperties":false,"required":["kind","specification"],
+             "properties":{"kind":{"const":"single"},"specification":spec}},
+            {"type":"object","additionalProperties":false,"required":["kind","specification","children"],
+             "properties":{"kind":{"const":"split"},"specification":spec,
+                "children":{"type":"array","minItems":2,"maxItems":MAX_CHILDREN,"items":child}}},
+            {"type":"object","additionalProperties":false,"required":["kind","reason"],
+             "properties":{"kind":{"const":"clarification"},"reason":short}}
+        ]})
+    }
+
     /// Accept only one bounded JSON decision. The result contains prose and local
     /// dependencies, never tool settings, approvals, or existing card IDs.
     pub(crate) fn parse(text: &str) -> Result<Self, &'static str> {

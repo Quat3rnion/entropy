@@ -394,6 +394,15 @@ linked worktree requests a 30-minute build hold. The controller rejects the
 request if its maximum is lower. Remove the file to use the default hold.
 Worker commands and web checks keep their normal limits.
 
+### Structured automatic triage
+
+For a local OpenAI-compatible provider that supports strict JSON Schema
+responses, map the project ID to the provider ID in `triage-schema.json`
+in the controller state directory. Example: `{"prj-example":"prv-example"}`.
+Only automatic triage on that pair requests the schema. The controller
+still validates the decision. It does not retry a rejected schema request
+without the schema. Remove the entry to disable it for future cards.
+
 ## Stop, rollback and restore
 
 - Stop: `systemctl stop entropy`.

@@ -109,8 +109,19 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
     if !matches!(provider.auth, AuthSource::None) && secret.is_none() {
         return Err(Unavailable(credential_error));
     }
-    let request = ModelOnlyTurn::new(restricted, &provider, None)
+    let mut request = ModelOnlyTurn::new(restricted, &provider, None)
         .map_err(|_| Unavailable("The triage model connection could not be prepared."))?;
+    if provider.kind == crate::provider_config::ProviderKind::Local
+        && provider.protocol == crate::provider_config::ProviderProtocol::OpenAI
+        && std::fs::read(controller.dir.join("triage-schema.json"))
+            .ok()
+            .and_then(|bytes| {
+                serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&bytes).ok()
+            })
+            .is_some_and(|pins| pins.get(project) == Some(&provider.id))
+    {
+        request = request.with_json_schema(Decision::schema());
+    }
     let redact = |text: &str| {
         let mut text = TraceStore::redact(text);
         if let Some(secret) = secret {
@@ -657,6 +668,43 @@ mod tests {
         let usage = c.usage.summary_all().unwrap();
         assert_eq!(usage.records, 1);
         assert_eq!(usage.cost, Some(0.0));
+    }
+
+    #[test]
+    fn structured_triage_is_pinned_to_the_local_provider() {
+        let (c, card) = fixture();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider = route(&c, &card, &server, ProviderKind::Local);
+        for enabled in [false, true] {
+            let id = if enabled {
+                provider.id.as_str()
+            } else {
+                "other"
+            };
+            std::fs::write(
+                c.dir.join("triage-schema.json"),
+                json!({(card.project_id.clone()):id}).to_string(),
+            )
+            .unwrap();
+            let claim = next_claim(&c, &card);
+            let (result, seen) = request(&server, &c, &claim, json_reply(VALID));
+            result.unwrap();
+            let body = seen.unwrap().1;
+            if enabled {
+                let format = &body["response_format"];
+                assert_eq!(format["type"], "json_schema");
+                assert_eq!(format["json_schema"]["strict"], true);
+                assert_eq!(
+                    format["json_schema"]["schema"]["anyOf"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    3
+                );
+            } else {
+                assert!(body.get("response_format").is_none());
+            }
+        }
     }
 
     #[test]
