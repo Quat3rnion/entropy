@@ -2389,6 +2389,16 @@ impl AgentLoop {
                                 turn_complete = true;
                                 continue;
                             }
+                            let inspecting = calls.iter().any(|call| {
+                                matches!(
+                                    call.name.as_str(),
+                                    "read"
+                                        | "glob"
+                                        | "grep"
+                                        | "managed_shell"
+                                        | "symbol_navigation"
+                                )
+                            });
                             let inline_head = adapter.inline_queue_head();
                             if !plan_read_only && calls.iter().any(|call| call.name == "task") {
                                 adapter.yield_provider();
@@ -3520,6 +3530,14 @@ impl AgentLoop {
                             append_tool_images(&mut messages, &mut tool_image_positions, feedback);
                             if let Some(working) = &mut working {
                                 working.complete_tools(messages.len());
+                            }
+                            if inspecting && !direct && !plan_read_only {
+                                if let Some(note) = completion
+                                    .as_mut()
+                                    .and_then(|gate| gate.inspection_checkpoint(ctx))
+                                {
+                                    messages.push(ModelMessage::User(note));
+                                }
                             }
                             if !guidance.is_empty() {
                                 messages.push(ModelMessage::User(format!(

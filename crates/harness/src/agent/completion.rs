@@ -6,6 +6,7 @@ pub(super) struct Gate {
     editors: Vec<String>,
     inspected: BTreeMap<String, BTreeSet<usize>>,
     reminded: bool,
+    inspections: usize,
 }
 
 impl Gate {
@@ -29,6 +30,7 @@ impl Gate {
             editors,
             inspected: BTreeMap::new(),
             reminded: false,
+            inspections: 0,
         })
     }
 
@@ -51,6 +53,26 @@ impl Gate {
             "No attributed edits were recorded. Continue this task in the current workspace.{}",
             self.instructions()
         )
+    }
+
+    /// Varying the search arguments evades the identical-call guard. Check
+    /// actual attribution, not whether a shell command *could* have written.
+    pub(super) fn inspection_checkpoint(&mut self, ctx: &ToolContext<'_>) -> Option<String> {
+        self.inspections += 1;
+        if !matches!(self.inspections, 16 | 48 | 96)
+            || self.reminded
+            || !ctx.workspace.deltas_for(&ctx.card_id).is_empty()
+            || ctx
+                .board
+                .as_ref()
+                .is_some_and(|board| board.has_assignments(&ctx.card_id).unwrap_or(true))
+        {
+            return None;
+        }
+        Some(format!(
+            "After {} inspection turns, no attributed edits are recorded. Stop broad searches. Use the evidence already gathered to implement the smallest testable part of the request. If blocked, identify the specific missing fact instead of repeating the survey.{}",
+            self.inspections, self.instructions()
+        ))
     }
 
     pub(super) fn observe(&mut self, call: &ToolCall, output: &str) {

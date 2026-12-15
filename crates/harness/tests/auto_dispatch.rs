@@ -547,6 +547,33 @@ fn releasing_a_running_card_holds_it_and_the_sweep_does_not_start_it_again() {
 /// run must return that error to the model so it can re-target and finish,
 /// bounded by the turn limit, instead of ending the whole run on one miss.
 #[test]
+fn varied_inspections_prompt_implementation_before_the_turn_limit() {
+    let mut f = Fixture::new(1);
+    let checkpoint = Arc::new(AtomicUsize::new(0));
+    let seen = checkpoint.clone();
+    let calls = f.scripted_provider(Gate::open(), move |n, body| match n {
+        0..=15 => json!({"choices":[{"message":{"tool_calls":[{"id":format!("inspect-{n}"),"type":"function",
+            "function":{"name":"glob","arguments":json!({"pattern":format!("file-{n}*")}).to_string()}}]}}]}),
+        16 => {
+            let request: Value = serde_json::from_str(body).unwrap();
+            for message in request["messages"].as_array().unwrap() {
+                if message["role"] == "user" && message["content"].as_str()
+                    .is_some_and(|text| text.contains("16 inspection turns") && text.contains("attributed_edit")) {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            edit()
+        }
+        _ => answer("Updated the fixture."),
+    });
+    let card = f.ready_card("Implement the change in app.rs", 1);
+    f.sweep();
+    f.wait_for(&card, CardStatus::Review);
+    assert_eq!(calls.load(Ordering::SeqCst), 18);
+    assert_eq!(checkpoint.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_worker_can_correct_a_missing_read_in_the_same_run() {
     let mut f = Fixture::new(1);
     let calls = f.scripted_provider(Gate::open(), |n, body| match n {
