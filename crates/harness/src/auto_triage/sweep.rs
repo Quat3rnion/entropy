@@ -54,7 +54,7 @@ impl Controller {
                     }
                     Err(PlanError::Denied(reason)) => Failure::Denied(reason),
                     Err(PlanError::Unavailable(reason)) => Failure::Unavailable(reason),
-                    Err(PlanError::InvalidDecision) => Failure::InvalidDecision,
+                    Err(PlanError::InvalidDecision(reason)) => Failure::InvalidDecision(reason),
                     Err(PlanError::Uncertain) => Failure::Interrupted,
                 };
                 self.board

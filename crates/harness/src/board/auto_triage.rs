@@ -74,7 +74,7 @@ pub(crate) enum ApplyResult {
 pub(crate) enum Failure {
     Unavailable(&'static str),
     Denied(&'static str),
-    InvalidDecision,
+    InvalidDecision(&'static str),
     Interrupted,
 }
 
@@ -84,7 +84,7 @@ impl Failure {
             Self::Unavailable(reason) | Self::Denied(reason) => {
                 format!("{reason} Specify this card manually.")
             }
-            Self::InvalidDecision => "Automatic triage returned an invalid result. Specify this card manually.".into(),
+            Self::InvalidDecision(reason) => format!("Automatic triage returned an invalid result. {reason} Specify this card manually."),
             Self::Interrupted => "The automatic triage request may have run. It was not retried. Specify this card manually.".into(),
         }
     }
@@ -1350,7 +1350,10 @@ mod tests {
         assert_eq!(board.cards(&project).unwrap(), [source.clone()]);
         assert_eq!(
             board
-                .fail_auto_triage(&claim, Failure::InvalidDecision)
+                .fail_auto_triage(
+                    &claim,
+                    Failure::InvalidDecision("Invalid triage decision JSON.")
+                )
                 .unwrap(),
             ApplyResult::Failed
         );
