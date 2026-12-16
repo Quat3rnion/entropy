@@ -3642,10 +3642,10 @@ impl AgentLoop {
                             if let Some(working) = &mut working {
                                 working.complete_tools(messages.len());
                             }
-                            if inspecting && !direct && !plan_read_only {
+                            if !direct && !plan_read_only {
                                 if let Some(note) = completion
                                     .as_mut()
-                                    .and_then(|gate| gate.inspection_checkpoint(ctx))
+                                    .and_then(|gate| gate.inspection_checkpoint(ctx, inspecting))
                                 {
                                     messages.push(ModelMessage::User(note));
                                 }

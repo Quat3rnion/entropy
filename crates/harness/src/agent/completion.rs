@@ -7,6 +7,7 @@ pub(super) struct Gate {
     inspected: BTreeMap<String, BTreeSet<usize>>,
     reminded: bool,
     inspections: usize,
+    last_edit_count: usize,
 }
 
 impl Gate {
@@ -31,6 +32,7 @@ impl Gate {
             inspected: BTreeMap::new(),
             reminded: false,
             inspections: 0,
+            last_edit_count: 0,
         })
     }
 
@@ -61,16 +63,36 @@ impl Gate {
 
     /// Varying the search arguments evades the identical-call guard. Check
     /// actual attribution, not whether a shell command *could* have written.
-    pub(super) fn inspection_checkpoint(&mut self, ctx: &ToolContext<'_>) -> Option<String> {
+    pub(super) fn inspection_checkpoint(
+        &mut self,
+        ctx: &ToolContext<'_>,
+        inspecting: bool,
+    ) -> Option<String> {
+        let edits = ctx.workspace.edit_count();
+        if edits != self.last_edit_count {
+            self.last_edit_count = edits;
+            self.inspections = 0;
+            return None;
+        }
+        if !inspecting {
+            return None;
+        }
         self.inspections += 1;
         if !matches!(self.inspections, 16 | 48 | 96)
-            || self.reminded
-            || !ctx.workspace.deltas_for(&ctx.card_id).is_empty()
             || ctx
                 .board
                 .as_ref()
                 .is_some_and(|board| board.has_assignments(&ctx.card_id).unwrap_or(true))
         {
+            return None;
+        }
+        if !ctx.workspace.deltas_for(&ctx.card_id).is_empty() {
+            return Some(format!(
+                "{} inspection turns since the last edit. Compare the changes with the requested behavior. If something is missing, use the evidence already gathered to implement the next part. Otherwise run the remaining focused checks and report the result. Do not repeat broad searches or make unnecessary edits.",
+                self.inspections
+            ));
+        }
+        if self.reminded {
             return None;
         }
         Some(format!(

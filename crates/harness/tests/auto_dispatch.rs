@@ -547,6 +547,29 @@ fn releasing_a_running_card_holds_it_and_the_sweep_does_not_start_it_again() {
 /// run must return that error to the model so it can re-target and finish,
 /// bounded by the turn limit, instead of ending the whole run on one miss.
 #[test]
+fn varied_inspections_restart_the_checkpoint_after_an_edit() {
+    let mut f = Fixture::new(1);
+    let checkpoint = Arc::new(AtomicUsize::new(0));
+    let seen = checkpoint.clone();
+    let calls = f.scripted_provider(Gate::open(), move |n, body| {
+        if body.contains("16 inspection turns since the last edit") {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        match n {
+            3 => edit(),
+            0..=19 => json!({"choices":[{"message":{"tool_calls":[{"id":format!("inspect-{n}"),"type":"function",
+                "function":{"name":"glob","arguments":json!({"pattern":format!("file-{n}*")}).to_string()}}]}}]}),
+            _ => answer("Updated app.rs."),
+        }
+    });
+    let card = f.ready_card("Implement the change in app.rs", 1);
+    f.sweep();
+    f.wait_for(&card, CardStatus::Review);
+    assert_eq!(calls.load(Ordering::SeqCst), 21);
+    assert_eq!(checkpoint.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn varied_inspections_prompt_implementation_before_the_turn_limit() {
     let mut f = Fixture::new(1);
     let checkpoint = Arc::new(AtomicUsize::new(0));
