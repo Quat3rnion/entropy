@@ -37,6 +37,34 @@ fn confined_process_applies_only_claimed_paths_and_keeps_human_edit() {
 }
 
 #[test]
+fn managed_writes_advance_only_to_the_recorded_output() {
+    let repo = DisposableRepo::new("managed-followup");
+    let ws = Workspace::new(repo.root.clone());
+    ws.claim("app.rs", "A").unwrap();
+    for command in ["printf first > app.rs", "printf second >> app.rs"] {
+        ManagedProcess::new(&ws, "card-A", "A")
+            .allow_path("app.rs")
+            .run("sh", &["-c", command])
+            .unwrap();
+    }
+    let last = ws.edit("card-A", "app.rs", "A", "third").unwrap();
+    let deltas = ws.deltas_for("card-A");
+    assert_eq!(deltas[1].after, "firstsecond");
+    assert_eq!(deltas[1].base_revision, deltas[0].result_revision);
+    assert_eq!(last.base_revision, deltas[1].result_revision);
+
+    ws.rebase("app.rs", "A").unwrap();
+    repo.write("app.rs", "external");
+    let err = ManagedProcess::new(&ws, "card-A", "A")
+        .allow_path("app.rs")
+        .run("sh", &["-c", "printf fourth > app.rs"])
+        .unwrap_err();
+    assert!(err.to_string().contains("stale base"));
+    assert_eq!(repo.read("app.rs"), "external");
+    assert_eq!(ws.deltas_for("card-A").len(), 3);
+}
+
+#[test]
 fn broad_writer_runs_in_an_isolated_worktree() {
     let repo = DisposableRepo::new("m1-4-isolated");
     let ws = Workspace::new(repo.root.clone());

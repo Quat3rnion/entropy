@@ -80,6 +80,33 @@ impl Workspace {
         self.edit_from(card_id, path, owner, after, None)
     }
 
+    /// Keep the next command on the revision we wrote, not a later disk
+    /// snapshot that could include an unrelated edit.
+    pub(crate) fn apply_command_output(
+        &self,
+        card_id: &str,
+        path: &str,
+        owner: &str,
+        after: &str,
+    ) -> Result<(), AttributionError> {
+        if self.claim_state(path)?.is_none() {
+            self.claim(path, owner)?;
+        }
+        let mut log = self.log.lock().map_err(|e| ClaimError::Io(e.to_string()))?;
+        let delta = log.record_from(self, card_id, path, owner, after, None, None)?;
+        self.store.cas(
+            path,
+            delta.claim_generation,
+            FileClaim {
+                path: delta.path,
+                owner: delta.owner,
+                generation: delta.claim_generation,
+                base_revision: delta.result_revision,
+            },
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn create_file(
         &self,
         card_id: &str,

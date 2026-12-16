@@ -759,7 +759,8 @@ impl<'a> ManagedProcess<'a> {
                         Self::rewind_existing(&self.ws.root, &path, original)?;
                     }
                 }
-                self.ws.edit(self.card_id, &path, self.owner, content)?;
+                self.ws
+                    .apply_command_output(self.card_id, &path, self.owner, content)?;
                 applied.push(path);
             } else {
                 denied.push(path.clone());
