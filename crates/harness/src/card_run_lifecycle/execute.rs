@@ -2526,6 +2526,20 @@ fn run_card_inner(
     } else {
         directory
     };
+    // The worker can commit in its worktree. Resolve HEAD before any model
+    // tools run so verification never treats that commit as its own baseline.
+    let base = if base.is_none()
+        && wants_worktree
+        && autonomous_settings.is_some()
+        && !controller.on_phone()
+    {
+        match crate::verifier::git(&directory, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+            Ok(revision) => Some(revision),
+            Err(error) => return before_model_failure(controller, &card, &worker, &error),
+        }
+    } else {
+        base
+    };
     // Read the checkpoint only after reservation, so a concurrent run cannot
     // take ownership while this attempt opens or restores the child's tree.
     let (mut child_tree, paused_checkout) = if opens_child_checkout {
@@ -4632,6 +4646,7 @@ mod restart_tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ProviderChange {
         None,
+        WorkerCommit,
         GoOffline,
         RenewOAuth,
     }
@@ -4680,7 +4695,7 @@ mod restart_tests {
             auto_triage: true,
             auto_review_binding: Some(c.auto_review_identity(&project, &profile.id).unwrap().2),
             auto_review_profile: Some(profile.id),
-            local_only: change == ProviderChange::None,
+            local_only: matches!(change, ProviderChange::None | ProviderChange::WorkerCommit),
             verification_command: Some("test -f app.rs".into()),
             ..Default::default()
         };
@@ -4716,7 +4731,7 @@ mod restart_tests {
                 .providers
                 .create(
                     name,
-                    if change == ProviderChange::None {
+                    if matches!(change, ProviderChange::None | ProviderChange::WorkerCommit) {
                         ProviderKind::Local
                     } else {
                         ProviderKind::Hosted
@@ -4798,6 +4813,11 @@ mod restart_tests {
                     } else if path.starts_with("/first/") && paths.len() == 1 {
                         edit()
                     } else {
+                        if change == ProviderChange::WorkerCommit && paths.len() == 2 {
+                            let (path, ..) = c.forge.worktree_get(&card.id).unwrap().unwrap();
+                            let tree = DisposableRepo::wrap(path.into());
+                            tree.git_ok(&["commit", "-qm", "worker edit", "--", "app.rs"]);
+                        }
                         if change == ProviderChange::RenewOAuth && path == "/chat/completions" {
                             assert!(request.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer renewed-access"));
                         }
@@ -4876,11 +4896,34 @@ mod restart_tests {
             finished.store(true, Ordering::Release);
             (result, handle.join().unwrap())
         });
-        (
-            result.unwrap(),
-            c.board.blocks(&card.id).unwrap().pop(),
-            requests,
-        )
+        let result = result.unwrap();
+        if change == ProviderChange::WorkerCommit {
+            let base = repo.head();
+            assert_eq!(result.checks["base_revision"], base);
+            let candidate = result.checks["candidate_revision"].as_str().unwrap();
+            assert_eq!(
+                crate::verifier::git(&repo.root, &["rev-parse", &format!("{candidate}^")]).unwrap(),
+                base
+            );
+            assert!(
+                crate::verifier::git(&repo.root, &["show", &format!("{candidate}:app.rs")])
+                    .unwrap()
+                    .contains("into_iter().sum()")
+            );
+        }
+        (result, c.board.blocks(&card.id).unwrap().pop(), requests)
+    }
+
+    #[test]
+    fn worker_commit_does_not_move_the_verification_base() {
+        let (result, _, _) = run_autonomous_with_provider_error(
+            503,
+            "fixture unavailable",
+            true,
+            false,
+            ProviderChange::WorkerCommit,
+        );
+        assert_eq!(result.card_state, CardStatus::Review, "{result:?}");
     }
 
     #[test]
