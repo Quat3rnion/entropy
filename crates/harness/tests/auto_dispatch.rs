@@ -604,6 +604,33 @@ fn check_unknown_write(name: &'static str) {
 }
 
 #[test]
+fn a_worker_can_correct_an_absolute_read_without_accessing_the_file() {
+    let mut f = Fixture::new(1);
+    let outside = Controller::scratch("outside-read").join("notes.txt");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::write(&outside, "outside-read-sentinel").unwrap();
+    let path = outside.clone();
+    let calls = f.scripted_provider(Gate::open(), move |n, body| match n {
+        0 => json!({"choices":[{"message":{"tool_calls":[{"id":"absolute","type":"function",
+            "function":{"name":"read","arguments":json!({"path":path}).to_string()}}]}}]}),
+        1 => {
+            assert!(body.contains("\"role\":\"tool\"") && body.contains("project-relative"));
+            assert!(!body.contains("outside-read-sentinel"));
+            edit()
+        }
+        _ => answer("Updated app.rs."),
+    });
+    let card = f.ready_card("Correct an absolute read", 1);
+    f.sweep();
+    f.wait_until(&card, |s| {
+        matches!(s, CardStatus::Review | CardStatus::Blocked)
+    });
+    std::fs::remove_file(outside).unwrap();
+    assert_eq!(f.status(&card), CardStatus::Review);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn a_worker_can_correct_a_missing_read_in_the_same_run() {
     let mut f = Fixture::new(1);
     let calls = f.scripted_provider(Gate::open(), |n, body| match n {

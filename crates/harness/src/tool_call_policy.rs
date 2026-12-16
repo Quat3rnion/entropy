@@ -417,6 +417,17 @@ fn check_resources(
     let evaluate = |set: &crate::tool_permissions::PermissionSet| {
         let check = |name| {
             ToolCheck::evaluate(set, name, args, ctx).map_err(|err| {
+                // Reject the call before execution. An absolute filename is a
+                // correctable argument error, not a request to grant access.
+                if name == "read"
+                    && args["path"]
+                        .as_str()
+                        .is_some_and(|path| std::path::Path::new(path.trim()).is_absolute())
+                {
+                    return Denial::Early(
+                        "Read refused. Use a project-relative path without '..'. Absolute paths are not supported. No file was read.".into(),
+                    );
+                }
                 Denial::Rule(format!("invalid permission resource for {name}: {err}"))
             })
         };
