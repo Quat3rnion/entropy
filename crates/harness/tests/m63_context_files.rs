@@ -365,6 +365,13 @@ fn cargo_repo(label: &str) -> DisposableRepo {
 #[test]
 fn card_instructions_and_verification_failure_reach_the_next_attempt_only_within_cap() {
     let repo = cargo_repo("m63-retry");
+    // Missing paths are recoverable within a turn. Use invalid UTF-8 so
+    // each read ends its attempt with a distinct, durable I/O error.
+    for path in ["second.bin", "third.bin"] {
+        std::fs::write(repo.root.join(path), [0xff]).unwrap();
+    }
+    repo.git_ok(&["add", "second.bin", "third.bin"]);
+    repo.git_ok(&["commit", "-qm", "binary fixtures"]);
     let noisy_failure = format!(
         "#[test]\nfn check() {{ panic!({:?}); }}\n",
         format!(
@@ -379,8 +386,8 @@ fn card_instructions_and_verification_failure_reach_the_next_attempt_only_within
             json!({"path":"src/lib.rs","after":noisy_failure}),
         ),
         DONE.into(),
-        call("read", json!({"path":"missing-second.txt"})),
-        call("read", json!({"path":"missing-third.txt"})),
+        call("read", json!({"path":"second.bin"})),
+        call("read", json!({"path":"third.bin"})),
         DONE.into(),
     ]);
     let state = Controller::scratch("m63-retry");
@@ -428,7 +435,7 @@ fn card_instructions_and_verification_failure_reach_the_next_attempt_only_within
         third.contains("Previous attempt 1 failed:")
             && third.contains("Previous attempt 2 failed:")
     );
-    assert!(third.contains("missing-second.txt"), "{third}");
+    assert!(third.contains("second.bin"), "{third}");
     let fourth = contents(&requests[4], "user");
     assert!(!fourth.contains("Previous attempt 1 failed:"), "{fourth}");
     assert!(
@@ -436,7 +443,7 @@ fn card_instructions_and_verification_failure_reach_the_next_attempt_only_within
             && fourth.contains("Previous attempt 3 failed:"),
         "{fourth}"
     );
-    assert!(fourth.contains("missing-third.txt"), "{fourth}");
+    assert!(fourth.contains("third.bin"), "{fourth}");
 }
 
 #[test]
