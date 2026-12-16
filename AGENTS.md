@@ -19,6 +19,7 @@
 
 ## Commands
 
+- After changing controller routes or authorization, run `cargo test -p harness --lib panel_role_hints_match_authorization`. If the expected role hints changed, regenerate them with `managed_shell` arguments `{"command":"ENTROPY_UPDATE_PANEL_FIXTURES=1 cargo test -p harness --lib panel_role_hints_match_authorization","allowed":["web/test/fixtures/controller-route-hints.json"]}`. Review and include the fixture diff, then rerun the check without the update variable.
 - Full Rust suite: `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test --workspace`
 - One integration test: `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test -p harness --test <name> -- --nocapture`
 - For storage changes, run the SurrealDB tests locally: `cargo test --locked -p harness --features surrealdb --lib storage --test m105_storage`. Run `cargo test --locked -p harness --features surrealdb --test m105_storage` separately to run the full integration matrix without the `storage` name filter.
