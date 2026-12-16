@@ -500,7 +500,15 @@ fn card_run_chooses_unlimited_or_saved_limits() {
 #[test]
 fn a_card_run_may_use_more_than_the_old_fixed_twenty_five_turns() {
     let mut f = Fixture::new();
-    let calls = f.provider(tools(30, 1));
+    // Exercise the turn budget, not the guard against identical inspections.
+    let replies = (0..30)
+        .map(|n| {
+            let path = format!("chapter-{n}.txt");
+            f._repo.write(&path, &format!("Chapter {n}"));
+            file_call("read", json!({"path":path}))
+        })
+        .collect();
+    let calls = f.provider(replies);
     let out = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
     assert_ne!(out.status, "failed", "{out:?}");
     assert_eq!(calls.load(Ordering::SeqCst), 31, "{out:?}");
