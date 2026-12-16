@@ -43,7 +43,21 @@ impl ModelAdapter for Script {
         InferenceRoute::Scripted
     }
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
-        if let Some(ModelMessage::ToolResult { output, .. }) = messages.last() {
+        let mut recent = messages.iter().rev();
+        let mut last = recent.next();
+        let prompted = matches!(last, Some(ModelMessage::User(text)) if text.contains("Declare intended outputs"));
+        if prompted {
+            last = recent.next();
+        }
+        if let Some(ModelMessage::ToolResult { output, .. }) = last {
+            assert_eq!(
+                prompted,
+                self.turn.load(Ordering::SeqCst) == 3
+                    && self
+                        .calls
+                        .get(2)
+                        .is_some_and(|call| call.id == "second-denial")
+            );
             if output.contains(GUIDANCE) {
                 assert!(output.contains("not a shell flag"), "{output}");
                 assert!(output.contains(r#""allowed":["gen.json"]"#), "{output}");
@@ -128,7 +142,7 @@ fn denied_writes_get_guidance_and_stop_the_loop_across_reads() {
         calls: vec![
             shell_write("write-1", "gen.json"),
             read_call("read-1"),
-            shell_write("write-2", "gen.json"),
+            shell_write("second-denial", "gen.json"),
             read_call("read-2"),
             shell_write("write-3", "gen.json"),
             shell_write("write-4", "gen.json"),

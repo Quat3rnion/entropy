@@ -1760,6 +1760,7 @@ impl AgentLoop {
                 // decided inside the guard and ends the run at the next loop
                 // top, after the current batch is fully recorded.
                 let mut denied_writes = 0usize;
+                let mut previous_denial = BTreeSet::new();
                 let mut denied_write_stop: Option<String> = None;
                 let mut inspection_stop = false;
                 loop {
@@ -2415,6 +2416,7 @@ impl AgentLoop {
                             turn_complete = true;
                         }
                         ModelResponse::ToolCalls(mut calls) => {
+                            let mut prompt_for_outputs = false;
                             consecutive_cutoffs = 0;
                             if calls.is_empty() {
                                 turn_complete = true;
@@ -2542,6 +2544,7 @@ impl AgentLoop {
                                 // streak the loop guard counts does not apply.
                                 recent.clear();
                                 denied_writes = 0;
+                                previous_denial.clear();
                                 if options.editor.is_some() {
                                     for call in &calls {
                                         notify(
@@ -3455,6 +3458,8 @@ impl AgentLoop {
                                         // An applied edit is real progress: the
                                         // denied-write streak starts over.
                                         denied_writes = 0;
+                                        previous_denial.clear();
+                                        prompt_for_outputs = false;
                                     } else {
                                         let key = (
                                             call.name.clone(),
@@ -3518,6 +3523,12 @@ impl AgentLoop {
                                                 )
                                             {
                                                 denied_writes += 1;
+                                                if denied_writes == 2 {
+                                                    prompt_for_outputs = paths
+                                                        .iter()
+                                                        .any(|path| previous_denial.contains(path));
+                                                }
+                                                previous_denial = paths.iter().cloned().collect();
                                                 if denied_writes >= DENIED_WRITE_STOP_AT
                                                     && denied_write_stop.is_none()
                                                 {
@@ -3641,6 +3652,17 @@ impl AgentLoop {
                             append_tool_images(&mut messages, &mut tool_image_positions, feedback);
                             if let Some(working) = &mut working {
                                 working.complete_tools(messages.len());
+                            }
+                            if !direct
+                                && !plan_read_only
+                                && prompt_for_outputs
+                                && denied_write_stop.is_none()
+                            {
+                                // Keep filenames and command output in the tool result, not
+                                // in controller instructions. Never replay or grant a write.
+                                messages.push(ModelMessage::User(
+                                    r#"Declare intended outputs before trying again. Two commands had writes restored. A successful exit does not mean the files changed. For a generator, put "allowed" beside "command" in the tool arguments, e.g. {"command":"generate","allowed":["path/to/output.json"]}. Use only the exact project-relative files you intend and are permitted to change. Do not add a shell flag. If you cannot declare the outputs, use attributed_edit where permitted or explain the blocker. Another denied write without an edit stops this run."#.into(),
+                                ));
                             }
                             if !direct && !plan_read_only {
                                 if let Some(note) = completion
