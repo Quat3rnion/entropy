@@ -365,6 +365,13 @@ pub struct ProcessOutcome {
     pub revision: Revision,
     pub unconfined: Option<String>,
     pub terminal_footer: String,
+    /// Set when the resource guard authoritatively expired this command's
+    /// hold: the permit's deadline was reached and the guard stopped the
+    /// command. The permit decides, never the numeric exit status, because a
+    /// command can exit 124 on its own and the `timeout` wrapper also exits
+    /// 124. `Some(seconds)` reports the approximate seconds the command ran
+    /// under its hold before the guard stopped it.
+    pub resource_hold_expired: Option<u64>,
 }
 
 /// A child process whose writes are checked against the workspace claims.
@@ -677,6 +684,10 @@ impl<'a> ManagedProcess<'a> {
                 )
                 .map(|output| (output, String::new()))
         };
+        // The permit was granted inside prepare_command above; time the run so
+        // an authoritative hold expiry can report how long the command actually
+        // held the slot before the guard stopped it.
+        let hold_started = std::time::Instant::now();
         #[cfg(target_os = "linux")]
         let (child, terminal_footer) =
             if let Some((terminal, command, timeout, workstation)) = self.terminal {
@@ -711,6 +722,15 @@ impl<'a> ManagedProcess<'a> {
         .map_err(ClaimError::Io)?;
         #[cfg(not(any(target_os = "linux", windows)))]
         let (child, terminal_footer) = execute().map_err(ClaimError::Io)?;
+        // Authoritative resource expiry: the permit decides, never the exit
+        // status. A command can exit 124 on its own and the `timeout` wrapper
+        // also exits 124, so neither number can establish a guard stop.
+        let hold_seconds = hold_started.elapsed().as_secs();
+        let resource_hold_expired = sandbox
+            .resource_permit
+            .as_ref()
+            .is_some_and(|permit| permit.timed_out())
+            .then_some(hold_seconds);
         let exit_status = child.output.status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&child.output.stdout);
         let stderr = String::from_utf8_lossy(&child.output.stderr);
@@ -786,6 +806,7 @@ impl<'a> ManagedProcess<'a> {
             revision,
             unconfined: child.unconfined,
             terminal_footer,
+            resource_hold_expired,
         };
         Ok((outcome, child.network_notice))
     }
@@ -916,5 +937,66 @@ mod web_seed_tests {
         let after = std::fs::symlink_metadata(&copied).unwrap();
         assert_eq!(before.ino(), after.ino());
         std::fs::remove_dir_all(&worktree).ok();
+    }
+}
+
+/// Regression coverage for authoritative resource-hold expiry: the permit
+/// decides, never the numeric exit status. A command that exits 124 on its own
+/// is an ordinary failure; a command the guard stops at its hold limit is an
+/// authoritative expiry. This is the managed-shell counterpart of the verifier
+/// rule that exit 124 alone cannot establish a guard timeout.
+#[cfg(all(test, target_os = "linux"))]
+mod hold_expiry_tests {
+    use super::ManagedProcess;
+    use crate::fixture::DisposableRepo;
+    use crate::resource_guard::{Scope, Store};
+    use crate::sandbox::{Mode, Sandbox};
+    use crate::workspace::Workspace;
+    use std::sync::Arc;
+
+    /// An unconfined sandbox holding one explicit `build` ticket with a fixed
+    /// hold limit, mirroring the verifier's hold-expiry fixture.
+    fn hold_sandbox(hold: u64) -> Sandbox {
+        let dir =
+            crate::types::scratch_root().join(format!("hold-expiry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let scope = Scope::new(store, "fixture", None, None).explicit("build", false, Some(hold));
+        let mut sandbox = Sandbox::default();
+        sandbox.settings.sandbox.mode = Mode::Off;
+        sandbox.resources = Some(scope);
+        sandbox
+    }
+
+    #[test]
+    fn a_plain_exit_124_is_not_reported_as_an_expired_hold() {
+        let repo = DisposableRepo::new("hold-expiry-plain");
+        let ws = Workspace::new(repo.root.clone());
+        // A roomy hold: the command ends on its own long before the limit.
+        let outcome = ManagedProcess::new(&ws, "card", "owner")
+            .with_sandbox(hold_sandbox(60))
+            .run("sh", &["-c", "exit 124"])
+            .expect("run");
+        assert_eq!(outcome.exit_status, 124);
+        assert!(
+            outcome.resource_hold_expired.is_none(),
+            "a command's own exit 124 must never be reported as a guard hold expiry"
+        );
+    }
+
+    #[test]
+    fn an_expired_resource_hold_is_reported_from_the_permit() {
+        let repo = DisposableRepo::new("hold-expiry-real");
+        let ws = Workspace::new(repo.root.clone());
+        // The hold is 1s but the command would run 5s: the guard must stop it
+        // and the permit, not the rewritten exit code, reports the expiry.
+        let outcome = ManagedProcess::new(&ws, "card", "owner")
+            .with_sandbox(hold_sandbox(1))
+            .run("sh", &["-c", "sleep 5"])
+            .expect("run");
+        assert!(
+            outcome.resource_hold_expired.is_some(),
+            "an expired hold must be reported authoritatively from the permit"
+        );
     }
 }

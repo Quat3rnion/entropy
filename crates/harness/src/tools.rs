@@ -1616,7 +1616,12 @@ impl Builtin {
                         } else {
                             format!("\nstderr:\n{stderr}")
                         },
-                        if outcome.exit_status != 0 {
+                        // Authoritative expiry: the permit decided, so report
+                        // the guard stop and its recovery instead of the generic
+                        // nudge, which would blind-retry the command.
+                        if let Some(held) = outcome.resource_hold_expired {
+                            resource_hold_guidance(held)
+                        } else if outcome.exit_status != 0 {
                             "\n[non-zero exit; inspect stderr and fix before retrying]".to_string()
                         } else {
                             String::new()
@@ -5047,9 +5052,36 @@ pub fn arg_str(value: &str) -> Value {
     json!(value)
 }
 
+/// Authoritative managed-shell recovery guidance for a resource hold the guard
+/// stopped. Reports the reason and the actual hold, and points at isolating
+/// the hanging work and inspecting lock lifetime, instead of the generic
+/// "fix before retrying" nudge that would blind-retry the command that just
+/// exhausted its hold.
+fn resource_hold_guidance(held_seconds: u64) -> String {
+    format!(
+        "\n[resource hold expired] {}: the resource guard stopped this command after about {held_seconds}s under its resource hold. That exit is the guard's stop, not a test verdict, so do not retry the command unchanged. Isolate the hanging work by running it alone under a short timeout, inspect what it waited on (lock lifetime, queue position, worker heartbeat), and only then rerun with a longer hold or a narrower command.",
+        crate::resource_guard::HOLD_TIMEOUT
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_hold_guidance_reports_the_guard_stop_and_recovery_not_a_blind_retry() {
+        let guidance = resource_hold_guidance(42);
+        // The authoritative reason, never the generic nudge that invites a
+        // blind retry of the very command that just exhausted its hold.
+        assert!(guidance.contains(crate::resource_guard::HOLD_TIMEOUT));
+        assert!(!guidance.contains("fix before retrying"));
+        // The actual hold is reported, not a bare exit code.
+        assert!(guidance.contains("about 42s"));
+        // Recovery: isolate the hanging work, inspect lock lifetime, avoid retry.
+        assert!(guidance.contains("do not retry"));
+        assert!(guidance.contains("lock lifetime"));
+        assert!(guidance.contains("Isolate"));
+    }
 
     #[test]
     fn missing_read_does_not_make_other_io_errors_recoverable() {

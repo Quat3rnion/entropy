@@ -415,6 +415,42 @@ pub struct Board {
     pub(crate) formatter_notices: crate::formatters::MissingNotices,
 }
 
+thread_local! {
+    // MutexGuard cannot move between threads. The borrow keeps each board
+    // at a stable address until its guard is dropped.
+    static HELD_BOARDS: std::cell::RefCell<Vec<*const Board>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Exclusive board access. Drop this guard before calling another board method.
+#[derive(Debug)]
+pub struct BoardConnection<'a> {
+    board: &'a Board,
+    guard: std::sync::MutexGuard<'a, Connection>,
+}
+
+impl std::ops::Deref for BoardConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for BoardConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.guard
+    }
+}
+
+impl Drop for BoardConnection<'_> {
+    fn drop(&mut self) {
+        let _ = HELD_BOARDS.try_with(|held| {
+            held.borrow_mut()
+                .retain(|&ptr| !std::ptr::eq(ptr, self.board));
+        });
+    }
+}
+
 /// Every dispatch decision input for one project, captured in one
 /// transaction (audit 1.12 follow-up, t_250a2649). A read-only board
 /// projection is evaluated from this snapshot alone, so no decision can
@@ -601,7 +637,7 @@ impl Board {
 
     /// Event-writing connection for integration adapters such as the Discord
     /// bridge. Callers must insert through the same schema as `Self::event`.
-    pub fn conn_for_events(&self) -> Result<std::sync::MutexGuard<'_, Connection>, BoardError> {
+    pub fn conn_for_events(&self) -> Result<BoardConnection<'_>, BoardError> {
         self.lock()
     }
 
@@ -637,10 +673,19 @@ impl Board {
         root.join(format!("board-{name}-{}.db", Uuid::new_v4()))
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, BoardError> {
-        self.conn
+    fn lock(&self) -> Result<BoardConnection<'_>, BoardError> {
+        let ptr = std::ptr::from_ref(self);
+        if HELD_BOARDS.with(|held| held.borrow().contains(&ptr)) {
+            return Err(BoardError::Io(
+                "This thread already holds the board lock. End the transaction and drop the conn_for_events() guard before calling another board method.".into(),
+            ));
+        }
+        let guard = self
+            .conn
             .lock()
-            .map_err(|e| BoardError::Io(format!("lock: {e}")))
+            .map_err(|e| BoardError::Io(format!("lock: {e}")))?;
+        HELD_BOARDS.with(|held| held.borrow_mut().push(ptr));
+        Ok(BoardConnection { board: self, guard })
     }
 
     fn event(conn: &Connection, card_id: &str, kind: &str, detail: &str) -> Result<(), BoardError> {
