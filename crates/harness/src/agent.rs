@@ -3482,7 +3482,7 @@ impl AgentLoop {
                                                     && denied_write_stop.is_none()
                                                 {
                                                     denied_write_stop = Some(format!(
-                                                        "{denied_writes} managed command results in a row had their writes denied by the workspace policy ({}) and no attributed edit was applied in between; the files were restored each time. Persist the change with attributed_edit, which records the edit through the permission gate and claims the file, or rerun the command with the target paths in its allowed list.",
+                                                        "{denied_writes} managed commands had writes denied by workspace policy ({}) with no intervening edit. The files were restored. Use attributed_edit or specify authorized output paths in the allowed JSON array beside command, not as a shell flag.",
                                                         paths.join(", ")
                                                     ));
                                                 }

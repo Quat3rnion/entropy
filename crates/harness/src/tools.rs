@@ -4579,7 +4579,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!({
                 "command": {"type": "string", "description": "Shell command"},
                 "terminal": {"type": "string", "description": "Terminal name; opens it on first use (max 4 including default)"},
-                "allowed": {"type": "array", "description": "Paths the command may write"},
+                "allowed": {"type": "array", "items": {"type": "string"}, "description": "Exact workspace-relative output paths. Set this JSON field beside command, not as a shell flag."},
                 "timeout": {"type": "integer", "description": "Seconds (1-900, default 120)"},
                 "secret_env": {"type":"object","additionalProperties":{"type":"string"},
                     "description":"Map each environment variable name to a secret stored in this project."}

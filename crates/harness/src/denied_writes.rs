@@ -66,10 +66,9 @@ pub(crate) fn reportable_denials(denied: &[String]) -> Vec<String> {
 /// path forward: `attributed_edit`, which records the edit through the
 /// permission gate and claims the file, or the command's own allowed list.
 pub(crate) fn guidance(paths: &[String]) -> String {
-    let listed: Vec<String> = paths.iter().map(|path| format!("{path:?}")).collect();
+    let example = serde_json::json!({"command": "<original command>", "allowed": paths});
     format!(
-        "\n[workspace policy denied these writes: {}. The files were restored and nothing was applied; retrying the same command will be denied the same way. Persist the change with attributed_edit, which records the edit through the permission gate and claims the file, or rerun the command with each target path in its allowed list.]",
-        listed.join(", ")
+        "\n[workspace policy denied these writes and restored the files. Nothing was applied. Persist the change with attributed_edit. For a generator, allowed is a top-level JSON tool argument beside command, not a shell flag. Do not add --allowed to the command. Keep the original command and include only intended, authorized output paths. Example tool arguments: {example}]"
     )
 }
 

@@ -45,6 +45,8 @@ impl ModelAdapter for Script {
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
         if let Some(ModelMessage::ToolResult { output, .. }) = messages.last() {
             if output.contains(GUIDANCE) {
+                assert!(output.contains("not a shell flag"), "{output}");
+                assert!(output.contains(r#""allowed":["gen.json"]"#), "{output}");
                 self.guidance.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -92,6 +94,24 @@ fn run(script: Script, repo: &DisposableRepo) -> Result<Vec<harness::agent::Step
         ProjectPolicy::scripted(),
         &context(repo),
     )
+}
+
+#[test]
+fn allowed_is_a_sibling_of_command_and_persists_the_generated_file() {
+    let repo = DisposableRepo::new("denied-write-recovery");
+    std::fs::write(repo.path("gen.json"), "original").unwrap();
+    let mut retry = shell_write("retry", "gen.json");
+    retry.arguments["allowed"] = json!(["gen.json"]);
+    let script = Script {
+        turn: AtomicUsize::new(0),
+        guidance: Arc::new(AtomicUsize::new(0)),
+        calls: vec![shell_write("first", "gen.json"), retry],
+    };
+    run(script, &repo).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.path("gen.json")).unwrap(),
+        "patched"
+    );
 }
 
 /// The trial 18 shape: every managed write is denied, the worker reads the
