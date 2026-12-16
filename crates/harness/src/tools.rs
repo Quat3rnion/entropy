@@ -1584,9 +1584,23 @@ impl Builtin {
                 if outcome.stdout.chars().count() > SHELL_CAP {
                     stdout.push_str("\n[output truncated at 65536 characters; rerun with a narrower command, e.g. head or tail]\n");
                 }
+                // Trial 18: a managed command whose writes the workspace policy
+                // denied, and which applied nothing, gets immediate guidance
+                // from the controller's structured outcome. Command stdout is
+                // never consulted for this.
+                let denied_notice = if outcome.applied_paths.is_empty() {
+                    let denied = crate::denied_writes::reportable_denials(&outcome.denied_paths);
+                    if denied.is_empty() {
+                        String::new()
+                    } else {
+                        crate::denied_writes::guidance(&denied)
+                    }
+                } else {
+                    String::new()
+                };
                 Ok(ToolResult {
                     output: format!(
-                        "{}exit {} applied {:?} denied {:?}\n[sandbox network: {}]\n{}{}{}{}{}",
+                        "{}exit {} applied {:?} denied {:?}\n[sandbox network: {}]\n{}{}{}{}{}{}",
                         outcome
                             .unconfined
                             .as_ref()
@@ -1607,6 +1621,7 @@ impl Builtin {
                         } else {
                             String::new()
                         },
+                        denied_notice,
                         merge_notice,
                         outcome.terminal_footer
                     ),

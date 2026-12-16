@@ -42,6 +42,7 @@ pub mod concurrency;
 pub mod controller;
 mod custom_commands;
 pub mod delegation;
+mod denied_writes;
 pub mod discord;
 pub mod dispatch;
 pub mod docs_cache;

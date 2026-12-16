@@ -3765,7 +3765,9 @@ fn run_card_inner(
             evidence.error = Some(bounded(&err.to_string()));
             let incomplete = matches!(
                 err,
-                crate::agent::AgentError::NoEdits | crate::agent::AgentError::MissingEditor
+                crate::agent::AgentError::NoEdits
+                    | crate::agent::AgentError::MissingEditor
+                    | crate::agent::AgentError::DeniedWriteLoop(_)
             );
             if incomplete {
                 evidence.failure_stage = Some("implementation".into());

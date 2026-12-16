@@ -36,6 +36,11 @@ const REPEAT_NUDGE_AT: usize = 3;
 /// The one-time nudge a repeated identical call receives in its tool result.
 /// It guides the worker; it never stops the run.
 const REPEAT_NUDGE: &str = "This call repeated with the same arguments and no file changed since the last one; the result will be the same. Change the code, try a different check, or stop.";
+/// The denied-write guard fires after this many consecutive managed command
+/// results whose writes the workspace policy denied, with no attributed edit
+/// in between. Three matches the loop guard: a worker may retry a transient
+/// failure twice, but a policy denial is not transient.
+const DENIED_WRITE_STOP_AT: usize = 3;
 use chrono::Utc;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -86,6 +91,10 @@ impl ProjectPolicy {
 pub enum AgentError {
     MissingEditor,
     NoEdits,
+    /// The run stopped on a denied-write loop: managed command results kept
+    /// reporting writes the workspace policy denied, with no attributed edit
+    /// in between. The reason names the denied paths and the recovery path.
+    DeniedWriteLoop(String),
     NoHostedFallback,
     Offline(String),
     ScriptExhausted,
@@ -105,6 +114,7 @@ impl fmt::Display for AgentError {
         match self {
             Self::MissingEditor => f.write_str("Implementation blocked: the worker has no permitted editing tool. Check the agent, profile and project permissions."),
             Self::NoEdits => f.write_str("The worker made no attributed edits after a reminder and did not substantiate a no-change claim."),
+            Self::DeniedWriteLoop(reason) => write!(f, "denied-write loop stopped: {reason}"),
             Self::NoHostedFallback => write!(f, "hosted fallback refused on a local-only project"),
             Self::Offline(what) => write!(f, "offline project refuses outbound {what}"),
             Self::ScriptExhausted => write!(f, "scripted model has no more responses"),
@@ -1742,12 +1752,25 @@ impl AgentLoop {
                 // Keep only fingerprints, never a second copy of tool output.
                 let mut recent = VecDeque::with_capacity(12);
                 let mut edits = ctx.workspace.edit_count();
+                // Trial 18: consecutive managed command results whose writes
+                // the controller denied. Reads and tests neither add to the
+                // streak nor reset it; an applied edit does. The stop is
+                // decided inside the guard and ends the run at the next loop
+                // top, after the current batch is fully recorded.
+                let mut denied_writes = 0usize;
+                let mut denied_write_stop: Option<String> = None;
                 loop {
                     if let Some(deadline) = options.deadline.filter(|d| d.reached()) {
                         return Err(AgentError::Tool(deadline.reason.into()));
                     }
                     if cancelled() {
                         return Ok(steps);
+                    }
+                    // Trial 18: the denied-write guard decided to stop this
+                    // run. The decision is made where the denial is observed;
+                    // acting on it here ends the loop before the next request.
+                    if let Some(reason) = denied_write_stop.take() {
+                        return Err(AgentError::DeniedWriteLoop(reason));
                     }
                     if let Some((sessions, id)) = session_scope {
                         if sessions
@@ -2510,6 +2533,7 @@ impl AgentLoop {
                                 // A batch runs at once; the one-call-at-a-time
                                 // streak the loop guard counts does not apply.
                                 recent.clear();
+                                denied_writes = 0;
                                 if options.editor.is_some() {
                                     for call in &calls {
                                         notify(
@@ -3416,6 +3440,9 @@ impl AgentLoop {
                                     if now != edits {
                                         edits = now;
                                         recent.clear();
+                                        // An applied edit is real progress: the
+                                        // denied-write streak starts over.
+                                        denied_writes = 0;
                                     } else {
                                         let key = (
                                             call.name.clone(),
@@ -3433,6 +3460,34 @@ impl AgentLoop {
                                             repeat_nudge = Some(REPEAT_NUDGE);
                                         }
                                         recent.push_back(key);
+                                        // Trial 18: a managed command result
+                                        // whose writes the controller denied
+                                        // made no progress. The streak
+                                        // survives intervening reads and
+                                        // tests; progress above reset it.
+                                        // Detection reads the controller's
+                                        // framing only, never the command's
+                                        // stdout, and fails closed.
+                                        if matches!(
+                                            call.name.as_str(),
+                                            "managed_shell" | "resource_run"
+                                        ) {
+                                            if let Some(paths) =
+                                                crate::denied_writes::parse_denied_shell_writes(
+                                                    &result.output,
+                                                )
+                                            {
+                                                denied_writes += 1;
+                                                if denied_writes >= DENIED_WRITE_STOP_AT
+                                                    && denied_write_stop.is_none()
+                                                {
+                                                    denied_write_stop = Some(format!(
+                                                        "{denied_writes} managed command results in a row had their writes denied by the workspace policy ({}) and no attributed edit was applied in between; the files were restored each time. Persist the change with attributed_edit, which records the edit through the permission gate and claims the file, or rerun the command with the target paths in its allowed list.",
+                                                        paths.join(", ")
+                                                    ));
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 if call.name == "skill_view" {
