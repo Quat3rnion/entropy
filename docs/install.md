@@ -163,22 +163,49 @@ host directory that you bind-mount at `/var/lib/entropy`. One service user
 must own that directory. Mode `0700` is enough.
 
 A project checkout is separate storage. The controller starts without it.
-To work on a host checkout:
+`ENTROPY_FS_ROOTS` names the in-container roots that the file picker and
+the Projects page may use. Set it to the in-container path of your mount.
+The picker then offers only those roots. Keep controller state outside the
+roots. Choose the mount pattern that matches your goal:
 
-1. Bind-mount the checkout at an in-container path, for example
-   `/projects`.
-2. Set `ENTROPY_FS_ROOTS` to that in-container path. The file picker then
-   offers only those roots. Keep controller state outside the roots.
-3. Enroll the checkout from the Entropy panel after the mount works.
+- **Mount the parent folder.** Bind-mount a folder that holds your
+  checkouts, for example `$HOME/Projects` at `/projects`, and set
+  `ENTROPY_FS_ROOTS=/projects`. The Projects page **New** action creates
+  one child Git folder per project inside this root. **Import** reaches
+  the checkouts as subfolders. A parent that holds many projects is not a
+  checkout itself. The picker lets you import the root only when it is
+  already a Git checkout.
+- **Mount one checkout.** Bind-mount the checkout itself, for example
+  `$HOME/Projects/example` at `/projects`, and set
+  `ENTROPY_FS_ROOTS=/projects`. Import it with **Import → Existing
+  directory**.
 
-The image runs as UID and GID `10001`. Match the host identity to the
-engine:
+The controller checks each root. It reports whether it can create a child
+folder there, whether the root itself is an importable checkout, and a
+reason for every root that it cannot use. The Projects page shows these
+results before it creates or imports anything.
 
-- Docker on a host without user-namespace remapping: run the container with
-  `--user <host-uid>:<host-gid>`, and let those IDs own the state and
-  checkout directories.
-- Rootless Podman: add `--userns=keep-id:uid=10001,gid=10001`. The
-  container runs as the image user, and host files keep the host owner.
+When a root shows a reason, check access on the host before you change
+anything:
+
+1. Confirm that the controller account can read, write, and enter the
+   directory. Compare the host folder owner (`ls -ln`) with the identity
+   the controller runs as. The image runs as UID and GID `10001`. Run
+   `docker exec entropy id` or `podman exec entropy id` to see the
+   identity inside the container.
+2. Confirm that the bind mount is read-write. A `:ro` mount option or a
+   read-only filesystem also blocks creation.
+3. Match the host identity to the engine, then make one targeted change:
+   - Docker on a host without user-namespace remapping: run the container
+     with `--user <host-uid>:<host-gid>`, and let those IDs own the state
+     and checkout directories. Files that the container writes then carry
+     your host identity.
+   - Rootless Podman: add `--userns=keep-id:uid=10001,gid=10001`. The
+     container runs as the image user, and host files keep the host owner.
+
+Do not run a blind `chown -R` or `chmod -R` over a shared root. A broad
+change can hide the real mapping problem, and it alters files that other
+projects and services also use.
 
 Example with a project bind under rootless Podman:
 
@@ -285,13 +312,17 @@ After approval, **Publish branch** pushes the approved commit. It does
 not open a pull request or merge the branch. Connect to a separate
 controller to use shell, checks, browser, Docker or SSH tools.
 
-## First start and project enrollment
+## First start and project setup
 
 1. Start the controller. It creates its SQLite schema on open; there is no
    separate migration step for the first start.
-2. Create a project from the CLI or the board:
-   `entropy project create --name demo` is represented by
-   `POST /api/projects {"name":"demo"}`.
+2. Set up a project on the **Projects** page. **New** creates one Git
+   folder inside a root that you choose; the root must be writable by the
+   controller account. **Import** links an existing checkout or clones a
+   remote. The API keeps the name-only form: `POST /api/projects
+   {"name":"demo"}` creates a project record without a directory. The CLI
+   offers `project-clone` and `project-locate`; it does not create empty
+   projects.
 3. Create cards with `POST /api/projects/:id/cards` and mark one Ready with
    `POST /api/cards/:id/ready`. Creating or viewing a card never starts it.
 4. Set `ENTROPY_CAPACITY` to the number of concurrent runs (default 2).

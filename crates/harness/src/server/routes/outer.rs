@@ -978,6 +978,9 @@ group! {
     GetFsRoots {
         ("GET", "/api/fs/roots", Viewer),
     }
+    GetFsProjectRoots {
+        ("GET", "/api/fs/project-roots", Operator, NoBody, "200", "ProjectRoots"),
+    }
     GetFsBrowse {
         ("GET", "/api/fs/browse", Viewer),
     }

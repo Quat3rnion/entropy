@@ -26,6 +26,9 @@ impl Api {
         let routes::Call { path, .. } = *call;
         match operation {
             GetFsRoots => ok(json!(self.controller.explorer.roots())),
+            // Picker roots for dedicated project creation and import, each
+            // with a read-only verdict. The preflight never writes.
+            GetFsProjectRoots => ok(json!(self.controller.project_root_statuses())),
             GetFsBrowse => {
                 let path = query_param_text(path, "path").unwrap_or_default();
                 match self.controller.explorer.browse(&path) {

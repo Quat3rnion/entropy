@@ -21,7 +21,7 @@ Entropy does not resend a request that may have run.
 | Health | Read-only controller status, latency, polling and thresholds. |
 | Security | Read-only connection and trust information, plus a local redaction preview. |
 | Access | Panel sign-in. While no user exists: create the first owner. An owner: the sign-in switch, the user list with Remove, and the form to add a user or change a password and role. Other users: their name, role and Sign out. Passwords are write-only. See "Sign-in and roles" below. |
-| Project location | Enroll or replace the folder for the current project. |
+| Project location | Import a directory for the current project, or replace its folder. |
 | Publication policy | Project setting. An admin can select a local patch, a draft PR or MR, human approval, or auto-merge. The controller records publication requests for approved attempts; this setting does not start a forge operation by itself. |
 | Agents | Orchestrator singleton, global and project definitions, and model routes with ordered fallbacks. |
 | Tool permissions | Per-agent default, ordered rules and approval decisions. |
@@ -41,18 +41,18 @@ panel also lists waiting requests under Queued work. An operator can remove
 an individual item. Removing a waiting item does not cancel an active run. See
 [Provider concurrency](api-reference.md#provider-concurrency).
 
-## Enroll a project folder
+## Import a project folder
 
-Use **Projects → Enroll** for a new or existing project. For the current
+Use **Projects → Import** for a new or existing project. For the current
 project, use **Control Center → Project location**. Select the folder with
-the controller's path picker. An Operator or higher can enroll it when
+the controller's path picker. An Operator or higher can import it when
 sign-in is on.
 
 For a plain folder on a Linux controller, review the path and confirm
-**Initialize Git and enroll**. This uses Git's configured default branch.
+**Initialize Git and import**. This uses Git's configured default branch.
 It keeps the existing files and does not stage, commit, add a remote, or push.
 Create a first commit separately before using features that need a Git
-revision. If initialization or enrollment fails, check the reported state
+revision. If initialization or the import fails, check the reported state
 before you try again.
 
 ## Controls outside Control Center
@@ -92,7 +92,10 @@ change them and never displays secret values:
 - `ENTROPY_SECRET_KEY` - key for inline credentials; otherwise a generated
   `secret.key` is used.
 - `ENTROPY_OTLP_ENDPOINT` - OTLP export destination.
-- `ENTROPY_FS_ROOTS` - colon-separated directory roots for the file picker.
+- `ENTROPY_FS_ROOTS` - colon-separated directory roots for the file picker
+  and the project roots on the Projects page. The controller checks whether
+  it can create a project folder in each root and reports a reason for a
+  root that it cannot use.
 - `TMPDIR` - root for scratch files and worktrees. Use a directory under
   `/arboretum`.
 

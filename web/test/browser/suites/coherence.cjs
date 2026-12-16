@@ -63,7 +63,7 @@ function fakeDreams(t, {runs = [], status = 200, failRestore = ''} = {}) {
 const STEPS = (o = {}) => ({ready: false, steps: [
   {id: 'provider', title: 'Add a model provider', done: !!o.provider, detail: 'Chat needs a provider and a model.', view: 'settings:providers'},
   {id: 'agent', title: 'Give an agent a model', done: !!o.agent, detail: 'The orchestrator has no model.', view: 'settings:agents'},
-  {id: 'project', title: 'Create or enroll a project', done: !!o.project, detail: 'A project holds cards and a checkout.', view: 'projects'},
+  {id: 'project', title: 'Create or import a project', done: !!o.project, detail: 'A project holds cards and a checkout.', view: 'projects'},
   {id: 'skills', title: 'Review a skill (optional)', done: !!o.skills, detail: 'Skills are optional.', view: 'skills'}]});
 function fakeReady(t, body, status = 200) { const st = {body, gets: 0}; fake(t.page).route(['GET /api/readiness'], r => { st.gets++; return status === 200 ? json(r, st.body) : json(r, {error: 'not found'}, status); }); return st; }
 const PERM_AGENTS = ['reviewer', 'worker'];
@@ -175,7 +175,7 @@ module.exports = suite('coherence', [
     await t.page.reload(); await t.page.locator('.topbar').waitFor(); await t.page.waitForTimeout(600); assert.equal(await t.page.locator('[data-readiness=card]').count(), 0, 'the card came back after a reload'); st.body = STEPS({project: true}); await t.page.waitForSelector('[data-readiness=card]', {timeout: 12000}); assert.equal(await t.page.locator('[data-readiness=card] [data-ready-count]').textContent(), '1 of 4');
   }},
   {name: 'onboarding: the Project step opens the canonical create form in the sidebar; an old controller without /api/readiness shows no checklist and invents none', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    fakeReady(t, STEPS({provider: true, agent: true})); await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); await t.open(); await t.page.locator('[data-readiness=card]').getByRole('button', {name: /Create or enroll a project: open/}).click(); await t.page.waitForTimeout(300); assert.ok(await t.page.getByRole('form', {name: /project/i}).first().isVisible().catch(() => false) || await t.page.getByText(/Create, enroll or clone/).first().isVisible());
+    fakeReady(t, STEPS({provider: true, agent: true})); await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); await t.open(); await t.page.locator('[data-readiness=card]').getByRole('button', {name: /Create or import a project: open/}).click(); await t.page.getByRole('form', {name: 'New project'}).waitFor();
     await fake(t.page).unroute(['GET /api/readiness']); fakeReady(t, null, 404); await t.page.reload(); await t.page.locator('.topbar').waitFor(); await t.page.waitForTimeout(500); assert.equal(await t.page.locator('[data-readiness]').count(), 0);
   }},
   {name: 'onboarding: Chat with no model shows the checklist inline and the error row links to Add a model provider', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
@@ -236,7 +236,7 @@ module.exports = suite('coherence', [
   {name: 'control center: groups say who owns the setting with a scope badge, Skills/MCP/Plugins are not settings, project creation points to the Projects page, and the action log is told apart from plugin receipts and delivery status', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.open({view: 'settings'}); const g = await t.page.locator('.cc-nav .group').evaluateAll(es => es.map(e => ({name: e.querySelector('.eyebrow').textContent.trim(), badge: e.querySelector('[data-scope-badge]').textContent.trim(), title: e.querySelector('[data-scope-badge]').title})));
     assert.deepEqual(g.map(x => [x.name, x.badge]), [['Controller', 'Global'], ['Models and agents', 'Global and project'], ['Project', 'Project'], ['This browser', 'Browser only']]); assert.ok(g.every(x => x.title.length > 20)); await t.shot(`co-cc-${t.vpName}.png`); await noOverflow(t);
-    await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location', exact: true}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[data-create-elsewhere]').innerText(), /Projects page[\s\S]*left sidebar/); assert.equal(await t.page.getByRole('heading', {name: /Create, enroll or clone/}).count(), 0);
+    await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location', exact: true}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[data-create-elsewhere]').innerText(), /Projects page[\s\S]*left sidebar/); assert.equal(await t.page.getByRole('heading', {name: /Create or import a project/}).count(), 0);
     await t.page.locator('.cc-nav').getByRole('button', {name: "This tab's action log", exact: true}).click(); await t.page.waitForTimeout(250); const n = await t.page.locator('[data-log-note]').innerText(); assert.match(n, /not\s+the controller's event log, not the durable receipts that plugins leave[\s\S]*not the delivery status of a message/); assert.equal(await t.page.getByText(/^Action receipts$/).count(), 0); await noOverflow(t);
   }},
 

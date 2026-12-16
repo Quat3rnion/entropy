@@ -1,0 +1,1 @@
+import{Kt as e}from"./index-B8_pN6di.js";var t=``;function n(n){return e.view=n,e.view===n&&(t=n,!0)}function r(e){return t===e&&(t=``,!0)}export{r as n,n as t};

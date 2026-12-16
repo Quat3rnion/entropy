@@ -94,7 +94,7 @@
           <Combo label="Forge collaborator or recent commenter" bind:value={pick} options={people.map(p => ({value: id(p), label: p.username, sub: p.host}))}
             loading={!options && !peopleError} empty="No more people. Verify an exact username below." placeholder="Search people" />
           <div><button class="btn small" disabled={!pick || ui.busy} onclick={add}>Add selected person</button></div>
-          <Combo label="Forge host" bind:value={host} options={hostOptions} empty="Enroll a project remote or link a forge item first." loading={!options && !peopleError} />
+          <Combo label="Forge host" bind:value={host} options={hostOptions} empty="Add a project remote or link a forge item first." loading={!options && !peopleError} />
           <label class="field"><span>Exact forge username</span><input bind:value={username} maxlength="100" autocomplete="off" disabled={!host || ui.busy} /></label>
           <div><button class="btn small" disabled={!host || !username.trim() || ui.busy} onclick={validate}>Verify and add username</button></div>
         {/if}

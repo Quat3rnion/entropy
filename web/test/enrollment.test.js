@@ -1,7 +1,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {sshUrlProblem, directoryProblem, shortPath, shortMiddle, remoteLabel, locationOf} from '../src/lib/format.js';
+import {sshUrlProblem, directoryProblem, shortPath, shortMiddle, remoteLabel, locationOf, newProjectFolder, projectSetupError} from '../src/lib/format.js';
 import {projectList} from '../src/lib/prefs.js';
+
+test('New previews exactly one child of a writable project root', () => {
+  const root = {path: '/projects', can_create: true};
+  assert.equal(newProjectFolder(root, '  My project ').path, '/projects/My project');
+  assert.equal(newProjectFolder({...root, path: '/'}, 'demo').path, '/demo');
+  for (const name of ['.', '..', '.git', 'a/b', 'a\\b', 'a\tb', 'a\0b', 'é'.repeat(128)]) {
+    assert.ok(newProjectFolder(root, name).problem, name);
+    assert.ok(!newProjectFolder(root, name).path);
+  }
+  for (const unavailable of [null, {...root, can_create: false}]) {
+    assert.ok(!newProjectFolder(unavailable, 'Demo').path);
+  }
+  assert.ok(!newProjectFolder(root, '  ').path);
+});
+
+test('project setup distinguishes filesystem access from controller role errors', () => {
+  for (const message of ['Permission denied (os error 13)', 'Read-only file system', 'EACCES']) {
+    const text = projectSetupError(message);
+    assert.ok(text.startsWith(message));
+    assert.match(text, /controller account.*UID.*GID.*read-write/);
+  }
+  assert.equal(projectSetupError('The operator role is required'), 'The operator role is required');
+});
 
 test('ssh URL checks match the controller rules', () => {
   for (const ok of ['git@github.com:org/repo.git', 'ssh://git@host.example/org/repo.git', 'ssh://host:2222/srv/repo', 'git@host:path/to/repo']) assert.equal(sshUrlProblem(ok), '', ok);

@@ -1751,10 +1751,10 @@ impl Controller {
             ),
             step(
                 "project",
-                "Create a project",
+                "Create or import a project",
                 !projects.is_empty(),
                 if projects.is_empty() {
-                    "No project yet. Create or enroll one to hold cards.".to_string()
+                    "Use New to create a project or Import to open an existing one.".to_string()
                 } else {
                     format!("{} project(s).", projects.len())
                 },

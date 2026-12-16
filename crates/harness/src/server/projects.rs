@@ -27,14 +27,42 @@ impl Api {
                 };
                 let name = payload["name"].as_str().unwrap_or("");
                 if self.controller.on_phone() {
+                    // Phones keep the legacy private-workspace creation; a
+                    // dedicated root is a desktop-controller concept.
+                    if payload.get("root").is_some_and(|value| !value.is_null()) {
+                        return bad("Project roots are not available on a phone controller.");
+                    }
                     return self
                         .controller
                         .create_phone_project(name, None)
                         .map_or_else(|err| bad(&err), |project| (201, json!(project).to_string()));
                 }
-                match self.controller.board.create_project(name) {
-                    Ok(project) => (201, serde_json::to_string(&project).unwrap_or_default()),
-                    Err(err) => bad(&err.to_string()),
+                match payload.get("root") {
+                    None | Some(Value::Null) => {
+                        // Absent (or null): legacy creation without a directory.
+                        match self.controller.board.create_project(name) {
+                            Ok(project) => {
+                                (201, serde_json::to_string(&project).unwrap_or_default())
+                            }
+                            Err(err) => bad(&err.to_string()),
+                        }
+                    }
+                    Some(Value::String(root)) => {
+                        match self.controller.create_project_folder(name, root) {
+                            Ok(project) => {
+                                (201, serde_json::to_string(&project).unwrap_or_default())
+                            }
+                            Err(err) => match err {
+                                crate::git_projects::CreateProjectFolderError::Conflict(
+                                    message,
+                                ) => conflict(&message),
+                                crate::git_projects::CreateProjectFolderError::Refused(message) => {
+                                    bad(&message)
+                                }
+                            },
+                        }
+                    }
+                    Some(_) => bad("root must be a string or absent."),
                 }
             }
             // One row per project for the Projects page. The browser does not read

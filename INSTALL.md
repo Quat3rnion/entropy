@@ -172,7 +172,11 @@ installer. For the container, use the separate Cosign steps. Check the tag first
    Expected: Docker prints the volume name and the container ID. The named
    volume holds controller state only; it is not a project checkout. If the
    controller must work on a host checkout, bind-mount that checkout and set
-   `ENTROPY_FS_ROOTS`. See
+   `ENTROPY_FS_ROOTS`. The Projects page **New** action creates the project
+   folder inside a root that you choose. That root must be writable by the
+   container user. If the root check reports a reason, check the host folder
+   owner, the container UID and GID, and the mount flags before you change
+   permissions. See
    [bind-mounted state and project checkouts](docs/install.md#bind-mounted-state-and-project-checkouts).
    Do [the health and sign-in checks](#health-and-first-sign-in). Use
    [the sandbox guide](docs/install.md#permit-worker-sandboxes) before
@@ -595,7 +599,9 @@ services.
   SQLite or embedded SurrealKV before first start.
   The installer reads `ENTROPY_SURREAL_URL`, `ENTROPY_SURREAL_NAMESPACE`,
   `ENTROPY_SURREAL_DATABASE`, and optionally `ENTROPY_SURREAL_DECLARED_SYNC`.
-- `ENTROPY_FS_ROOTS` limits file selection to colon-separated roots.
+- `ENTROPY_FS_ROOTS` limits file selection to colon-separated roots. The
+  Projects page uses these roots for new project folders and reports a
+  reason for every root that the controller cannot use.
   `ENTROPY_BWRAP` and `ENTROPY_CHROMIUM` override executable paths for the
   respective worker tools. Workstation overlays need bubblewrap 0.11 or later
   and kernel support for unprivileged overlays. Without that support, only the

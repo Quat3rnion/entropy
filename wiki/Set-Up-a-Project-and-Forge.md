@@ -1,23 +1,28 @@
 # Set Up a Project and Forge
 
-Enroll a project before you create cards for a repository. The controller uses the selected project to scope work, tools, profiles, and forge links.
+Set up a project before you create cards for a repository. The controller uses the selected project to scope work, tools, profiles, and forge links.
 
-To enroll an existing folder, use a supported Linux controller, including when you connect from Android. The controller built into the Android app does not enroll existing folders.
+Open the **Projects** page and choose **New** or **Import**.
 
-1. To create a project or enroll a folder, use the **Projects** page. To set the folder for the current project, open **Control Center → Project location**. Use **Browse** to select a folder from the controller's allowed roots.
-2. Submit the enrollment form. Review the selected folder and the option to
-   create a root `AGENTS.md`. Entropy selects that option by default when
-   the file is missing and the controller supports creation. Clear the
-   option to enroll without creating the file. Entropy keeps any existing
-   `AGENTS.md`. It does not create a starter that would replace `CLAUDE.md`
-   as the active guidance. If the folder is not in a Git repository, select
-   **Initialize Git and enroll**. Git uses its configured default branch.
-   Entropy does not stage files, create a commit, or add a remote. Check
-   that the project points to the selected folder.
-3. Review the project's sandbox, network, and tool permissions. Expected result: the project permits only the work and network access you intend.
-4. To use the controller host sign-in, run `glab auth login --hostname <host>` as the account that runs the controller. Select **Test connection** in the **Connection** panel on the **GitLab** page. A saved project token takes priority over the controller-host GitLab CLI sign-in. A signed-in Admin or Owner can instead add, replace, or remove a masked project-scoped personal access token with `api` scope in that panel. Save the token. Select **Test connection** separately. When the test succeeds, choose the GitLab project and default branch from the lists. Save the settings. Expected result: the panel shows the connected account, and the project uses the selected GitLab project and branch.
-5. To link or import a GitLab item, use the GitLab controls. To link or import a Forgejo, Gitea, or Codeberg item, open **Code > Forge** on a remote controller. Choose an issue or pull request, then link it to a card or create a card. Expected result: the controller saves the link in this project.
-6. Review imported text before you use it as instructions. Expected result: remote text remains ordinary, untrusted project data.
+- **New** creates one Git folder for the project. Choose a writable root. The controller creates a child folder with the project name inside that root and initializes Git there. It does not change the root or its other folders. Entropy trims spaces around the name and uses the result as the folder name.
+- **Import** uses code that already exists. **Existing directory** imports a Git checkout or a plain folder. **Clone remote** runs Git on the controller host with an SSH remote URL.
+
+Import rules:
+
+- The picker lists the allowed roots on the controller host. You can select a root itself only when it is already a Git checkout. Otherwise, select a subfolder.
+- A plain subfolder is not a checkout. Entropy initializes Git in it only after you select **Initialize Git and import**. Git uses its configured default branch. Entropy does not stage files, create a commit, or add a remote.
+- Importing an existing folder needs a Linux controller host. The controller built into the Android app cannot import existing folders. On the phone, **New** creates a private workspace, and **Import** clones an HTTPS remote.
+
+Steps:
+
+1. Open the **Projects** page. Select **New**, enter the project name, and choose a project root. The form shows the exact folder that the controller will create. Expected result: the project appears in the Projects list with its new folder.
+2. To import code instead, select **Import**, then **Existing directory** or **Clone remote**. For **Existing directory**, choose **New project** or **Existing project** as the destination, and use **Browse** to select the folder. To change the folder of an open project later, open **Control Center → Project location** and import a directory. You confirm a replacement before it changes.
+3. Review the selected folder and the option to create a root `AGENTS.md`. Entropy selects that option by default when the file is missing and the controller supports creation. Clear the option to import without creating the file. Entropy keeps any existing `AGENTS.md`. It does not create a starter that would replace `CLAUDE.md` as the active guidance. Check that the project points to the selected folder.
+4. If the page reports that no root is writable, or a root shows a reason, fix access on the host before you try again. Check that the controller account can read, write, and enter the folder. In a container, check the host folder owner, the container UID and GID, and that the mount is read-write. Do not change permissions blindly. See [Troubleshooting](Troubleshooting) and the [bind-mount guide](https://github.com/Quat3rnion/entropy/blob/main/docs/install.md#bind-mounted-state-and-project-checkouts).
+5. Review the project's sandbox, network, and tool permissions. Expected result: the project permits only the work and network access you intend.
+6. To use the controller host sign-in, run `glab auth login --hostname <host>` as the account that runs the controller. Select **Test connection** in the **Connection** panel on the **GitLab** page. A saved project token takes priority over the controller-host GitLab CLI sign-in. A signed-in Admin or Owner can instead add, replace, or remove a masked project-scoped personal access token with `api` scope in that panel. Save the token. Select **Test connection** separately. When the test succeeds, choose the GitLab project and default branch from the lists. Save the settings. Expected result: the panel shows the connected account, and the project uses the selected GitLab project and branch.
+7. To link or import a GitLab item, use the GitLab controls. To link or import a Forgejo, Gitea, or Codeberg item, open **Code > Forge** on a remote controller. Choose an issue or pull request, then link it to a card or create a card. Expected result: the controller saves the link in this project.
+8. Review imported text before you use it as instructions. Expected result: remote text remains ordinary, untrusted project data.
 
 **Project location** lists the named remotes from the checkout's local Git configuration. If a remote uses different fetch and push addresses, the panel shows both. The list is read-only. It does not set the project's forge or publication target.
 
@@ -46,9 +51,9 @@ When you approve a verified card, leave **Secondary destination** empty to use t
 
 Secondary publication is not available for patch-only projects or phone workspaces.
 
-If the controller cannot write to the folder before Git initialization starts, correct access and confirm enrollment again. If initialization starts but enrollment fails, check the folder before you try again. If it is now a checkout, enroll it as is. Create the first Git commit before you use features that require a commit or a worktree.
+If the controller cannot write to the folder before Git initialization starts, correct access and confirm the import again. If initialization starts but the import fails, check the folder before you try again. If it is now a checkout, import it as is. Create the first Git commit before you use features that require a commit or a worktree.
 
-If guidance creation fails, you can enroll again with **Create AGENTS.md if
+If guidance creation fails, you can import again with **Create AGENTS.md if
 missing** cleared. Git initialization, if it succeeded, is not undone.
 
 Use `AGENTS.md` for verified commands, conventions, and project constraints.
@@ -64,7 +69,7 @@ The token does not provide Git transport or autonomous publication credentials. 
 
 ## Connect GitHub
 
-Enroll a project with a `github.com` remote. Open **Code > Forge**. On the
+Import a project with a `github.com` remote. Open **Code > Forge**. On the
 controller host, run `gh auth login --hostname github.com` as the account that
 runs the controller. Or, as a signed-in Admin or Owner, add a personal access
 token in **GitHub connection**. The controller encrypts the token for this

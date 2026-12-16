@@ -421,6 +421,9 @@ details.disclosure.flat > summary { padding-left: 14px; }
 .rail details.mini { padding: var(--s-1) var(--s-2); } .rail details.mini summary { cursor: pointer; color: var(--text-2); font-size: var(--fs-sm); padding: 4px 0; }
 .rail form { display: grid; gap: var(--s-2); margin: var(--s-2) 0; }
 .main { position: relative; min-width: 0; padding: var(--s-4); isolation: isolate; }
+/* Leave the last form control and keyboard focus above the floating chat button. */
+html:has(.chat-launcher) { scroll-padding-bottom: calc(var(--foot-h) + var(--ctl) + 2 * var(--s-3)); }
+.main:has(.chat-launcher) { padding-bottom: calc(var(--ctl) + 2 * var(--s-3)); }
 .main:focus { outline: none; }
 .view-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-1) var(--s-3); }
 .scrim { position: fixed; inset: 0; background: var(--scrim); z-index: var(--z-modal-scrim); } .rail-scrim { display: none; z-index: var(--z-scrim); }

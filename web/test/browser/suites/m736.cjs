@@ -269,7 +269,7 @@ module.exports = suite('m736', [
     fail = false; await t.page.locator('[data-pj-error]').getByRole('button', {name: 'Retry'}).click();
     await t.page.locator('[data-pj-empty]').waitFor();
     assert.equal(await t.page.locator('[data-pj-create] details').getAttribute('open') !== null, true, 'the create form opens when there is no project');
-    await t.page.locator('[data-pj-create]').getByRole('button', {name: 'Enroll existing checkout'}).waitFor();
+    await t.page.locator('[data-pj-create]').getByRole('button', {name: 'Import'}).waitFor();
     await noOverflow(t); await t.shot(`m736-empty-${t.vpName}.png`);
   }},
   {name: 'm736 sessions grouped by project: running groups first, counts, nested subagent children with a badge, collapse by keyboard, project filter', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {

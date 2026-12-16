@@ -89,14 +89,14 @@
         <ul class="plain proj-list" id="rail-project-list" aria-label="Projects" bind:this={listEl} onkeydown={projectKeys}>
           {#each shownProjects as r (r.id)}
             <li><button class="proj-item" data-project={r.id} aria-current={r.id === ui.project ? 'true' : undefined} tabindex={r.id === tabStop ? 0 : -1} onclick={() => choose(r)}
-              title={`${r.id}${r.directory ? '\n' + r.directory : '\nno directory enrolled'}${r.git_url ? '\n' + remoteLabel(r.git_url) : ''}`}>
+              title={`${r.id}${r.directory ? '\n' + r.directory : '\nno directory'}${r.git_url ? '\n' + remoteLabel(r.git_url) : ''}`}>
               <span class="pi-top"><span class="pi-name">{label(r)}</span>{#if r.id === ui.project}<span class="badge pi-cur" data-tone="info"><span class="shape" aria-hidden="true"></span>Current</span>{/if}</span>
               <span class="pi-sub truncate"><code>{shortId(r.id)}</code> <span class="mono">{r.directory ? shortPath(r.directory, 30) : plist.source === 'controller' ? 'no directory' : 'location unknown'}</span></span>
               {#if r.git_url}<span class="pi-sub truncate">{remoteLabel(r.git_url)}</span>{/if}
             </button></li>
           {:else}<li class="hint" style="padding: var(--s-2)">No project matches "{pq}". <button class="link" onclick={() => (pq = '')}>Clear the search</button></li>{/each}
         </ul>
-      {:else if plist.source === 'controller'}<p class="hint" style="padding: var(--s-2)">The controller has no projects yet. Create one on the Projects page: choose All projects.</p>{/if}
+      {:else if plist.source === 'controller'}<p class="hint" style="padding: var(--s-2)">The controller has no projects yet. Choose All projects, then New or Import.</p>{/if}
     </div>
   </section>
 {/snippet}

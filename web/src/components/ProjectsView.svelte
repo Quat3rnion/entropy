@@ -81,7 +81,7 @@
       {#if sumAbsent}<p class="note warn" role="status" data-pj-absent>This controller has no project summary (GET /api/projects/summary answers 404). Names and folders come from the project list; every count is unknown.</p>{/if}
       {#if sumErr}<div class="note bad" role="alert" data-pj-error><p>Could not read the project summary: {sumErr}</p><button type="button" class="btn small" onclick={load}>Retry</button></div>{/if}
       {#if !loaded && !sumErr}<PanelSkeleton label="Loading projects..." />
-      {:else if loaded && !rows.length}<div class="empty left" data-pj-empty><StateArt name="beacon" /><h3>No projects yet</h3><p>The controller has no project. Create an empty project, enroll a checkout or clone a remote below.</p></div>
+      {:else if loaded && !rows.length}<div class="empty left" data-pj-empty><StateArt name="beacon" /><h3>No projects yet</h3><p>Choose New to start a project or Import to use an existing one.</p></div>
       {:else if loaded && !shown.length}<div class="empty left" data-pj-nomatch><StateArt name="search" /><h3>No project matches</h3><p>{show === 'archived' && !archivedCount ? 'No project is archived in this browser.' : 'Change the search or choose All.'}</p>
         {#if q}<button type="button" class="btn small" onclick={() => (q = '')}>Clear the search</button>{/if}</div>
       {:else if loaded}
@@ -93,7 +93,7 @@
               <div class="between pj-top">
                 <div class="grow">
                   <button type="button" class="cell-title pj-name" data-open-project aria-label="Open {label(r)} on the board" onclick={() => openBoard(r)}>{label(r)}</button>
-                  <span class="cell-sub mono wrap-any" title={r.directory ?? ''}>{r.directory ? shortPath(r.directory, 60) : r.fallback ? 'folder unknown' : 'no directory enrolled'}</span>
+                  <span class="cell-sub mono wrap-any" title={r.directory ?? ''}>{r.directory ? shortPath(r.directory, 60) : r.fallback ? 'folder unknown' : 'no directory'}</span>
                 </div>
                 <span class="badges">
                   {#if r.id === ui.project}<span class="badge" data-tone="info"><span class="shape" aria-hidden="true"></span>Current</span>{/if}
@@ -135,11 +135,11 @@
   </section>
 
   <section class="panel" id="pj-create" aria-labelledby="pj-create-h" data-pj-create>
-    <header><h2 id="pj-create-h">Create, enroll or clone</h2></header>
+    <header><h2 id="pj-create-h">Create or import a project</h2></header>
     <div class="body">
       <details class="disclosure flat" bind:open={createOpen}>
         <summary id="proj-create-summary">{createOpen ? 'Hide the form' : 'Show the form'}</summary>
-        <div class="dbody"><ProjectEnroll /></div>
+        <div class="dbody"><ProjectEnroll active={createOpen} /></div>
       </details>
     </div>
   </section>

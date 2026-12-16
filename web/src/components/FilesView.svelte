@@ -129,11 +129,11 @@
 </script>
 
 {#if !ui.project}
-  <NoProject text="Files are read from the directory enrolled for a project." />
+  <NoProject text="Files are read from the project directory." />
 {:else if !row}
-  <section class="panel"><div class="empty"><h2>The project is not in the controller list</h2><p>Its enrolled directory is unknown, so there is nothing to browse.</p></div></section>
+  <section class="panel"><div class="empty"><h2>The project is not in the controller list</h2><p>Its project directory is unknown, so there is nothing to browse.</p></div></section>
 {:else if !directory}
-  <section class="panel"><div class="empty"><h2>No directory is enrolled</h2><p>This project has no checkout, so there are no files to show. Enroll one from Control Center.</p>
+  <section class="panel"><div class="empty"><h2>No project directory</h2><p>This project has no checkout, so there are no files to show. Import one in Control Center, Project location.</p>
     <p style="margin-top: var(--s-3)"><button class="btn" onclick={() => { ui.view = 'settings'; ui.cc = 'location'; }}>Open Project location</button></p></div></section>
 {:else}
   <div class="grid-2 wide-l">

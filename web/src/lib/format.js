@@ -355,7 +355,22 @@ export function makeReceipt(ok, text, target = '', at = new Date().toISOString()
 }
 export const pushReceipt = (list, r, cap = 50) => [r, ...list].slice(0, cap);
 
-// ---- Project enrollment. Client checks are hints; the controller validates again. ----
+// ---- Project setup. Client checks are hints; the controller validates again. ----
+export const PROJECT_ACCESS_HINT = 'Check that the controller account can read, write and enter the folder. For containers, check the host folder owner, the container UID and GID, and that the mount is read-write.';
+export const projectSetupError = message => /permission denied|read-only file system|EACCES|EROFS|os error 13/i.test(message) && !/UID.*GID/i.test(message)
+  ? `${message} ${PROJECT_ACCESS_HINT}` : message;
+
+export function newProjectFolder(root, raw) {
+  const name = raw.trim();
+  if (!name) return {};
+  if (['.', '..', '.git'].includes(name.toLowerCase()) || /[\/\\\p{Cc}]/u.test(name)) {
+    return {problem: 'Use one folder name without slashes or control characters. Do not use ".", ".." or ".git".'};
+  }
+  if (new TextEncoder().encode(name).length > 255) return {problem: 'Shorten the folder name to 255 bytes or less.'};
+  if (!root?.can_create || !root.path) return {};
+  return {path: `${root.path.replace(/\/+$/, '')}/${name}`};
+}
+
 const URL_FORBIDDEN = new Set([' ', '\t', '\n', '\r', ';', '|', '&', '$', '`', "'", '"', '\\']);
 
 // Mirrors crates/harness/src/git_projects.rs validate_ssh_url. Returns '' when the URL

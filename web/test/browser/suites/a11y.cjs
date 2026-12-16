@@ -31,13 +31,13 @@ module.exports = suite('a11y', [
       const f = await t.page.evaluate(() => {
         const e = document.activeElement; if (!e || e === document.body) return null; const cs = getComputedStyle(e), r = e.getBoundingClientRect();
         const cx = Math.min(Math.max(r.left + r.width / 2, 1), innerWidth - 1), cy = Math.min(Math.max(r.top + r.height / 2, 1), innerHeight - 1), top = document.elementFromPoint(cx, cy);
-        return {name: `${e.tagName}${e.id ? '#' + e.id : ''}.${String(e.className).slice(0, 24)} "${(e.getAttribute('aria-label') || e.textContent || e.placeholder || '').trim().slice(0, 24)}"`,
+        return {cover: `${top?.tagName}.${top?.className} at ${cx},${cy}`, name: `${e.tagName}${e.id ? '#' + e.id : ''}.${String(e.className).slice(0, 24)} "${(e.getAttribute('aria-label') || e.textContent || e.placeholder || '').trim().slice(0, 24)}"`,
           outline: cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0, shadow: cs.boxShadow !== 'none', visible: r.width > 0 && r.height > 0, covered: !(top && (top === e || e.contains(top) || top.contains(e))), vis: cs.visibility};
       });
       if (!f) continue; if (seen.has(f.name)) continue; seen.add(f.name);
       if (!f.visible || f.vis === 'hidden') bad.push('invisible focus target ' + f.name);
       if (!f.outline && !f.shadow) bad.push('no focus indicator on ' + f.name);
-      if (f.covered) bad.push('covered while focused: ' + f.name);
+      if (f.covered) bad.push('covered while focused: ' + f.name + ' by ' + f.cover);
     }
     assert.ok(seen.size >= 15, 'only ' + seen.size + ' distinct tab stops reached'); assert.deepEqual(bad, []); console.log(`#   ${seen.size} distinct tab stops checked`);
     await t.shot(`after-focus-${t.vpName}.png`);
@@ -89,7 +89,7 @@ module.exports = suite('a11y', [
   }},
   {name: 'no overflow at 360px with the rail open, the drawer open, a list open and the palette open', viewports: ['mobile'], needs: ['cards'], fn: async t => {
     await t.open(); const sw = async w => { assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth) <= 360, w + ' overflows'); };
-    await t.openRail(); await sw('rail'); await t.openCreateForm(); for (const m of ['Enroll existing checkout', 'Clone from SSH remote']) { await t.createForm().getByRole('button', {name: m}).click(); await sw(m); }
+    await t.openRail(); await sw('rail'); await t.openCreateForm(); for (const m of ['Import', 'Clone remote']) { await t.createForm().getByRole('button', {name: m}).click(); await sw(m); }
     await t.page.keyboard.press('Escape'); await t.page.waitForTimeout(300); await t.go('board'); // M7.36: the create form is on the Projects page
     await t.combo('Open a card').click(); await sw('combo'); await t.page.keyboard.press('Escape');
     await t.openDrawer(); await sw('drawer'); for (const tab of ['Workflow', 'Links', 'Workspace', 'Patch', 'Checks', 'Activity', 'Publish', 'Knowledge']) { await t.inspect(new RegExp('^' + tab)); await sw('drawer/' + tab); }

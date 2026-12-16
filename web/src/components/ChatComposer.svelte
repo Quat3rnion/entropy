@@ -499,7 +499,7 @@
   <Dialog title={refKind === 'file' ? 'Reference a project file' : 'Reference a card'} onclose={() => (refKind = '')} label="Close the reference picker">
     {#if refErr}<p class="note bad" role="alert">The project files could not be listed: {refErr}</p>{/if}
     <label class="field"><span>{refKind === 'file' ? 'Search the project root' : 'Search cards'}</span><input data-autofocus bind:value={refQ} autocomplete="off" spellcheck="false" onkeydown={refKey}></label>
-    <p class="hint xs">{refKind === 'file' ? 'Top level of the enrolled directory.' : 'Cards of this project.'}<InfoNote topic="references">{refKind === 'file' ? 'Lists the top level of the enrolled directory. The text inserted is the absolute path on the controller host.' : 'Inserts the card title and its short id.'}</InfoNote></p>
+    <p class="hint xs">{refKind === 'file' ? 'Top level of the project directory.' : 'Cards of this project.'}<InfoNote topic="references">{refKind === 'file' ? 'Lists the top level of the project directory. The text inserted is the absolute path on the controller host.' : 'Inserts the card title and its short id.'}</InfoNote></p>
     {#if refKind === 'file' && refList === null && !refErr}<p class="hint">Loading...</p>
     {:else if !refShown.length}<p class="hint">{refOptions.length ? 'Nothing matches.' : refKind === 'file' ? 'The project root has no entries.' : 'This project has no cards.'}</p>
     {:else}<ul class="plain pk-list" aria-label={refKind === 'file' ? 'Project files' : 'Cards'}>

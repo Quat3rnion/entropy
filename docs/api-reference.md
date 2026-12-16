@@ -19,7 +19,7 @@ enough. See [Authentication](#authentication) for the role table.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET, POST | `/api/projects` | List or create projects. |
+| GET, POST | `/api/projects` | List or create projects. Create accepts an optional `root`; the controller creates the project folder inside that allowed root. |
 | GET | `/api/boards`, `/api/boards/current` | Boards. |
 | POST | `/api/boards`, `/api/boards/:slug/current`, `/api/boards/:slug/tenant` | Board and tenant control. |
 | GET | `/api/projects/:id/cards` | Cards in a project. |
@@ -96,6 +96,7 @@ does not discard the edit. The tool reports its failure or a missing program.
 | POST | `/api/terminal/input`, `/api/terminal/poll` | Send `project` and `session`. Input takes base64 `data`. Poll returns base64 `output` and `exited`. |
 | POST | `/api/terminal/resize`, `/api/terminal/close` | Send `project` and `session`. Resize also takes `cols` and `rows`. |
 | GET | `/api/fs/enrollment?path=…` | Check a folder under an allowed browse root. Returns `kind: "checkout"` or `kind: "plain"` without writing. |
+| GET | `/api/fs/project-roots` | Report the project roots for the Projects page. Operator role. Each row carries `path`, `can_create`, `can_import` and a `problem` reason. |
 | POST | `/api/projects/clone` | Clone a repository. |
 | POST | `/api/projects/:id/location` | Set the project directory. Send `directory`; set `initialize_git: true` only after the operator confirms Git initialization in a plain folder. |
 

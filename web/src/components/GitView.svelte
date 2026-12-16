@@ -34,7 +34,7 @@
 </script>
 
 {#if !ui.project}
-  <NoProject text="Git works on the enrolled checkout of one project." />
+  <NoProject text="Git uses the checkout of one project." />
 {:else}
 <div class="stack" data-git>
   <div class="view-head"><h2 style="font-size:var(--fs-lg)">Git</h2><InfoNote topic="the Git view" data-view-note>The checkout of {projectLabel(ui.project)}. The controller runs git on its host. Deleting a branch refuses unmerged work, and removing a card worktree refuses uncommitted files. Dropping a stash discards it, so Drop asks you to confirm first.</InfoNote></div>
@@ -43,12 +43,12 @@
     <header><h2 id="gs-h">Working copy</h2><button class="btn small" onclick={reloadAll} data-git-refresh>Refresh</button></header>
     <div class="body">
       {#if err && noDir}
-        <div class="empty left" data-git-nodir><h3>No directory is enrolled for this project</h3>
-          <p>Git needs the project's checkout on the controller host. Enroll a directory: open <b>Control Center, Project location</b> and choose the checkout, or create or clone the project with a directory from the Projects page.</p>
+        <div class="empty left" data-git-nodir><h3>No project directory</h3>
+          <p>Git needs the project's checkout on the controller host. Open <b>Control Center, Project location</b> and import the checkout.</p>
           <div class="cluster"><button class="btn small primary" onclick={() => goTo('settings:location')} data-git-goto-location>Open Project location</button></div>
-          <p class="hint xs" data-git-error>{err.startsWith('the project list') ? 'The project list from the controller has no directory for this project, so git was not asked.' : `The controller said: ${err}`}</p>
+          <p class="hint xs" data-git-error>{err.startsWith('the project list') ? 'The project list from the controller has no directory for this project, so git was not asked.' : 'The controller said this project has no directory.'}</p>
           <div class="cluster"><button class="btn small" onclick={reloadAll} data-git-recheck>Ask the controller again</button></div></div>
-      {:else if err}<p class="note bad" role="alert" data-git-error>{notRepo ? 'The enrolled directory is not a git repository. ' : 'The git status could not be read. '}{err}</p>
+      {:else if err}<p class="note bad" role="alert" data-git-error>{notRepo ? 'The project directory is not a git repository. ' : 'The git status could not be read. '}{err}</p>
       {:else if !st.known}<p class="hint">Reading the git status...</p>
       {:else}
         <dl class="kv small-kv git-status">

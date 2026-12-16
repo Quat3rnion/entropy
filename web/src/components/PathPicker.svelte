@@ -6,7 +6,9 @@
   import {api} from '../lib/api.js';
   import {pathTypeahead} from '../lib/pathTypeahead.js';
   import {pickerCrumbs, encPath, unsafePath} from '../lib/format.js';
-  let {title = 'Choose a directory', initial = '', onselect, onclose} = $props();
+  let {title = 'Choose a directory', initial = '', projectImport = false, onselect, onclose} = $props();
+  let projectRoots = $state([]);
+  const blocked = $derived(projectRoots.find(r => r.path === path && r.can_import !== true));
   let roots = $state(null), rootsError = $state(''), path = $state(''), entries = $state(null), error = $state(''), loading = $state(false), dialog = $state(), token = 0;
   const crumbs = $derived(pickerCrumbs(roots ?? [], path));
   const dirs = $derived((entries ?? []).filter(e => e.kind === 'directory'));
@@ -21,7 +23,15 @@
   }
 
   async function loadRoots() {
-    try { roots = await api('/fs/roots'); rootsError = ''; } catch (e) { rootsError = e.message; roots = []; }
+    try {
+      if (projectImport) {
+        const list = await api('/fs/project-roots');
+        if (!Array.isArray(list) || list.some(r => !r?.path?.startsWith('/'))) throw new Error('The controller did not return a valid list of project roots.');
+        projectRoots = list;
+        roots = projectRoots.map(r => r.path);
+      } else roots = await api('/fs/roots');
+      rootsError = '';
+    } catch (e) { rootsError = e.message; roots = []; }
     if (initial && roots?.some(r => initial === r || initial.startsWith(r + '/'))) await go(initial);
   }
   async function go(p) {
@@ -70,11 +80,12 @@
       {#if !roots.length}<div class="note warn"><b>The controller allows no browse roots.</b> Set <code>ENTROPY_FS_ROOTS</code> on the controller host (colon separated absolute paths). Nothing can be chosen until it is set.</div>
       {:else}<p class="hint">Allowed roots on the controller host.<InfoNote topic="allowed roots">Allowed roots on the controller host. The controller refuses any path outside them.</InfoNote></p>
         <ul class="plain pk-list" aria-label="Allowed roots">{#each roots as r, i (r)}<li><button class="pk-row" data-first={i === 0 || undefined} onclick={() => go(r)}><span class="pk-ico" aria-hidden="true"></span><span class="truncate grow" title={r}>{r}</span></button></li>{/each}</ul>{/if}
-    {:else if error}<p class="note bad" role="alert">Could not open {path}: {error}</p>
+    {:else if error}<p class="note bad wrap-any" role="alert">Could not open {path}: {error} {projectImport ? 'Check that the controller account can read and enter this folder on the host.' : ''}</p>
     {:else if loading || entries === null}<p class="hint">Loading {path}...</p>
     {:else}
       <p class="small muted path-line">{path} <button class="btn small" onclick={copyPath}>Copy path</button></p>
-      {#if !dirs.length}<div class="empty left"><p>No sub-directories here.{hidden ? ` ${hidden} ${hidden === 1 ? 'file is' : 'files are'} not shown.` : ''} You can still choose this directory.</p></div>
+      {#if blocked}<p class="note warn wrap-any" role="status">Choose a subfolder or a root that is itself a Git checkout. This root is for browsing only. {blocked.problem}</p>{/if}
+      {#if !dirs.length}<div class="empty left"><p>No sub-directories here.{hidden ? ` ${hidden} ${hidden === 1 ? 'file is' : 'files are'} not shown.` : ''} {blocked ? 'Use New to create a project in a writable root.' : 'You can still choose this directory.'}</p></div>
       {:else}<ul class="plain pk-list" aria-label="Directories in {path}">{#each dirs as d, i (d.path)}<li><button class="pk-row" data-first={i === 0 || undefined} onclick={() => go(d.path)}><span class="pk-ico" aria-hidden="true"></span><span class="truncate grow" title={d.path}>{d.name}</span>{#if unsafePath(d.path)}<span class="badge warn xs" title="The controller does not decode spaces or special characters in paths, so this folder may not open">special name</span>{/if}</button></li>{/each}</ul>
         {#if hidden}<p class="faint xs">{hidden} {hidden === 1 ? 'file is' : 'files are'} not shown. Hidden folders, target and node_modules are not listed by the controller.</p>{/if}{/if}
     {/if}
@@ -83,7 +94,7 @@
     <button class="btn small" onclick={up} disabled={!path}>Up</button>
     <span class="grow"></span>
     <button class="btn small ghost" onclick={onclose}>Cancel</button>
-    <button class="btn small primary" disabled={!path || !!error || loading || entries === null} onclick={() => onselect(path)}>Choose this directory</button>
+    <button class="btn small primary" disabled={!path || !!blocked || !!error || loading || entries === null} onclick={() => onselect(path)}>Choose this directory</button>
   </footer>
 </div>
 

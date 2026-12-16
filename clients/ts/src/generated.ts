@@ -7185,6 +7185,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/fs/project-roots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET fs/project-roots */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProjectRoots"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/fs/read": {
         parameters: {
             query?: never;
@@ -26498,6 +26543,8 @@ export interface components {
         };
         NewProject: {
             name: string;
+            /** @description Allowed parent directory for a new Git checkout. The controller creates a child directory with the project name. Omit for a project without a directory on a desktop controller. */
+            root?: string;
         };
         NewSession: {
             agent?: string;
@@ -26633,6 +26680,15 @@ export interface components {
             /** @description Initialize a plain folder inside the controller browse roots before enrollment. Omit or set to false to enroll an existing checkout. */
             initialize_git?: boolean;
         };
+        ProjectRoots: {
+            /** @description The controller can create a child project here. */
+            can_create: boolean;
+            /** @description The root itself is a Git checkout that can be imported. */
+            can_import: boolean;
+            path: string;
+            /** @description Reason creation is unavailable, or an empty string. */
+            problem: string;
+        }[];
         ProjectSettings: {
             /** @description Whether the background sweep starts every Ready card while capacity allows. Defaults to true, also for projects saved before this setting existed. */
             auto_dispatch?: boolean;

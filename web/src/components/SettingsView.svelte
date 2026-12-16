@@ -269,9 +269,9 @@
             <p class="hint">A path on the controller host.<InfoNote topic="the project location">The directory is on the controller host. Git remote names and URLs come from that checkout. They do not set the project's publication policy.</InfoNote></p>
             {#if ui.health?.platform !== 'android_local'}
             <form class="form narrow" onsubmit={e => { e.preventDefault(); enrollment?.review(); }}>
-              <PathField label={current?.directory ? 'Replace the enrolled directory on the controller host' : 'Enroll a directory on the controller host'} bind:value={relocate} hint="Choose a Git checkout or a plain folder. A plain folder needs your confirmation before Git is initialized." />
-              {#key JSON.stringify([ui.project, relocate])}
-                <EnrollDirectoryAction bind:this={enrollment} directory={relocate} label="Enroll checkout" ready={!!relocate} requiredRole={need('POST', '/projects/id/location')}
+              <PathField projectImport disabled={!!need('GET', '/fs/project-roots')} label={current?.directory ? 'Replace the project directory on the controller host' : 'Import a directory on the controller host'} bind:value={relocate} hint="Choose a Git checkout or a plain folder. A plain folder needs your confirmation before Git is initialized." />
+              {#key JSON.stringify([ui.project, relocate, current?.directory])}
+                <EnrollDirectoryAction bind:this={enrollment} directory={relocate} replaces={current?.directory} label="Import directory" ready={!!relocate} requiredRole={need('GET', '/fs/project-roots') || need('POST', '/projects/id/location')}
                   onenroll={async options => { if (await locateProject(ui.project, relocate, projectLabel(ui.project), options)) relocate = ''; }} />
               {/key}
             </form>
@@ -281,10 +281,10 @@
       </section>
       <section class="panel" aria-labelledby="pe-h">
         <header><h2 id="pe-h">Creating a project</h2></header>
-        <div class="body"><p class="hint">Create projects on the Projects page.<InfoNote topic="creating projects" data-create-elsewhere>Projects are created, enrolled and cloned in one place: the <b>Projects page</b> (Work group, or All projects in the left sidebar). This page only changes where the open project's checkout is.</InfoNote></p>
+        <div class="body"><p class="hint">Create or import projects on the Projects page.<InfoNote topic="creating projects" data-create-elsewhere>Choose New or Import on the <b>Projects page</b> (Work group, or All projects in the left sidebar). This page only changes where the open project's checkout is.</InfoNote></p>
           <div><button class="btn small primary" onclick={() => goTo('projects')}>Open the Projects page</button></div></div>
       </section>
-      <SshNote />
+      {#if ui.health?.platform !== 'android_local'}<SshNote />{/if}
 
     {:else if ui.cc === 'project'}
       <section class="panel cc-fields" aria-labelledby="p-h">

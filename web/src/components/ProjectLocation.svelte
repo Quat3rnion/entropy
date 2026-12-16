@@ -10,7 +10,7 @@
 {#if !project}
   <p class="hint">The project location is unknown. No location record is available from the controller.</p>
 {:else if !loc.enrolled}
-  <p class="hint"><span class="badge plain">no directory</span> No checkout is enrolled. {short ? '' : 'Enroll one or clone an SSH remote.'}</p>
+  <p class="hint"><span class="badge plain">no directory</span> {short ? '' : 'Import a checkout to use Git and Files.'}</p>
 {:else}
   <dl class="kv loc" class:short>
     <dt>Directory</dt><dd><code class="mono" title={loc.directory}>{short ? shortPath(loc.directory, 26) : loc.directory}</code></dd>

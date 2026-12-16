@@ -100,10 +100,10 @@ module.exports = suite('explorer', [
   }},
   {name: '5.15 picker announces the directory and selects a typed match only on activation', viewports: ['desktop', 'mobile'], fn: async t => {
     const root = '/fixture/root';
-    await fake(t.page).json('GET /api/fs/roots', [root]);
+    await fake(t.page).json('GET /api/fs/project-roots', [{path: root, can_create: true, can_import: false, problem: ''}]);
     await fake(t.page).route(['GET /api/fs/browse'], r => json(r, new URL(r.request().url()).searchParams.get('path') === root
       ? ['source', 'specs'].map(name => ({name, path: `${root}/${name}`, kind: 'directory', size: 0})) : []));
-    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Enroll existing checkout'}).click();
+    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Import'}).click();
     await t.createForm().getByRole('button', {name: 'Browse...'}).click();
     const dlg = t.page.getByRole('dialog'); await dlg.getByRole('button', {name: root}).press('Enter');
     const source = dlg.getByRole('button', {name: 'source'}); await source.waitFor();
@@ -165,7 +165,7 @@ module.exports = suite('explorer', [
     assert.equal(await tree(t).locator('[tabindex="0"]').count(), 1);
     assert.ok(await item(t, 'first').evaluate(e => e === document.activeElement));
   }},
-  {name: 'Files view: the tree lists the enrolled directory from the API, directories first, with no typed path field', viewports: ['desktop', 'mobile'], needs: ['fs', 'directory'], fn: async t => {
+  {name: 'Files view: the tree lists the project directory from the API, directories first, with no typed path field', viewports: ['desktop', 'mobile'], needs: ['fs', 'directory'], fn: async t => {
     await openFiles(t); const entries = await projectRoot(t); assert.deepEqual(await treeNames(t), entries.map(e => e.path));
     const kinds = await tree(t).locator('[role=treeitem]').evaluateAll(es => es.map(e => e.dataset.kind)); const firstFile = kinds.indexOf('file'); assert.ok(firstFile < 0 || !kinds.slice(firstFile).includes('directory'), 'a directory comes after a file: ' + kinds);
     assert.equal(await t.page.locator('main input:not([type=checkbox]):not([role=combobox]), main textarea').count(), 0, 'a typed field exists in Files');
@@ -232,7 +232,7 @@ module.exports = suite('explorer', [
   }},
   {name: 'Files view: a project without a directory says so and links to Project location (mocked)', needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, t.data.projects.map(p => ({...p, directory: null, git_url: null, default_branch: null}))) : r.continue());
-    await t.open({view: 'files'}); await t.page.getByRole('heading', {name: 'No directory is enrolled'}).waitFor(); assert.equal(await t.page.getByRole('tree').count(), 0);
+    await t.open({view: 'files'}); await t.page.getByRole('heading', {name: 'No project directory'}).waitFor(); assert.equal(await t.page.getByRole('tree').count(), 0);
     await t.page.getByRole('button', {name: 'Open Project location'}).click(); await t.page.getByRole('heading', {name: 'Project location'}).first().waitFor();
   }},
   {name: 'Files view at 360px: no horizontal overflow with a deep tree and a long preview', viewports: ['mobile'], needs: ['fs', 'directory'], fn: async t => {
@@ -241,7 +241,7 @@ module.exports = suite('explorer', [
   }},
   // ================= Path picker =================
   {name: 'path picker: roots, folders, breadcrumbs, Up and Choose; the chosen path is shown and nothing is typed', viewports: ['desktop', 'mobile'], needs: ['fs'], fn: async t => {
-    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Enroll existing checkout'}).click(); const out = t.createForm().locator('output.pf-out');
+    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Import'}).click(); const out = t.createForm().locator('output.pf-out');
     await t.createForm().getByRole('button', {name: 'Browse...'}).click(); const dlg = t.page.getByRole('dialog'); await dlg.waitFor(); assert.equal(await t.page.evaluate(() => document.activeElement.closest('[role=dialog]') !== null), true, 'focus did not move into the dialog');
     assert.equal(await dlg.locator('input, textarea').count(), 0, 'a typed field exists in the picker'); await dlg.getByRole('list', {name: 'Allowed roots'}).getByRole('button').first().waitFor(); const roots = await dlg.getByRole('list', {name: 'Allowed roots'}).getByRole('button').allInnerTexts(); assert.deepEqual(roots.map(x => x.trim()), t.data.fsRoots);
     assert.ok(await dlg.getByRole('button', {name: 'Choose this directory'}).isDisabled(), 'Choose is enabled at the roots level'); await t.shot(`ex-picker-roots-${t.vpName}.png`);
@@ -253,23 +253,23 @@ module.exports = suite('explorer', [
     assert.equal(await out.innerText(), first.path); assert.equal(await t.page.evaluate(() => document.activeElement.textContent.trim()), 'Browse...', 'focus did not return to Browse'); await t.createForm().getByRole('button', {name: 'Clear the chosen directory'}).click(); assert.equal(await out.innerText(), 'No directory chosen');
   }},
   {name: 'path picker: Escape closes only the dialog, the scrim closes it, Tab stays inside, and it sits above every layer', viewports: ['desktop', 'mobile'], needs: ['fs'], fn: async t => {
-    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Enroll existing checkout'}).click(); const dlg = t.page.getByRole('dialog');
+    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Import'}).click(); const dlg = t.page.getByRole('dialog');
     await t.createForm().getByRole('button', {name: 'Browse...'}).click(); await dlg.waitFor(); const cov = await t.page.evaluate(coveredShare, '[role=dialog]'); assert.equal(cov.ok, cov.total, 'dialog covered by ' + cov.bad.join(', '));
     for (let i = 0; i < 12; i++) { await t.page.keyboard.press('Tab'); assert.ok(await t.page.evaluate(() => !!document.activeElement.closest('[role=dialog]')), 'focus left the dialog on Tab ' + i); }
     assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth) <= t.vp.width); await t.page.keyboard.press('Escape'); await dlg.waitFor({state: 'detached'});
     assert.ok(await t.createForm().isVisible(), 'Escape closed the Projects page form too'); await t.createForm().getByRole('button', {name: 'Browse...'}).click(); await dlg.waitFor(); await t.page.mouse.click(4, 4); await dlg.waitFor({state: 'detached'});
   }},
   {name: 'path picker: errors and empty roots are visible and offer no manual field (mocked)', viewports: ['desktop'], allowResourceErrors: true, needs: ['project'], fn: async t => {
-    await fake(t.page).route(['GET /api/fs/roots'], r => json(r, [])); await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Enroll existing checkout'}).click(); await t.createForm().getByRole('button', {name: 'Browse...'}).click();
+    await fake(t.page).route(['GET /api/fs/project-roots'], r => json(r, [])); await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Import'}).click(); await t.createForm().getByRole('button', {name: 'Browse...'}).click();
     const dlg = t.page.getByRole('dialog'); await dlg.getByText('The controller allows no browse roots.').waitFor(); assert.match(await dlg.innerText(), /ENTROPY_FS_ROOTS/); assert.equal(await dlg.locator('input, textarea').count(), 0); await t.page.keyboard.press('Escape');
-    await fake(t.page).unroute(['GET /api/fs/roots']); await fake(t.page).route(['GET /api/fs/roots'], r => json(r, ['/srv/root'])); await fake(t.page).route(['GET /api/fs/browse'], r => json(r, {error: 'path escapes the allowed root: /srv/root'}, 400), {url: /\/api\/fs\/browse/});
+    await fake(t.page).unroute(['GET /api/fs/project-roots']); await fake(t.page).route(['GET /api/fs/project-roots'], r => json(r, [{path: '/srv/root', can_create: true, can_import: false, problem: ''}])); await fake(t.page).route(['GET /api/fs/browse'], r => json(r, {error: 'path escapes the allowed root: /srv/root'}, 400), {url: /\/api\/fs\/browse/});
     await t.createForm().getByRole('button', {name: 'Browse...'}).click(); await dlg.getByRole('button', {name: '/srv/root'}).click(); await dlg.getByRole('alert').waitFor(); assert.match(await dlg.getByRole('alert').innerText(), /path escapes the allowed root/); assert.ok(await dlg.getByRole('button', {name: 'Choose this directory'}).isDisabled());
-    await t.shot('ex-picker-error.png'); await t.page.keyboard.press('Escape'); await fake(t.page).unroute(['GET /api/fs/roots']); await fake(t.page).route(['GET /api/fs/roots'], r => json(r, {error: 'down'}, 500)); await t.createForm().getByRole('button', {name: 'Browse...'}).click(); await dlg.getByRole('alert').waitFor(); assert.match(await dlg.getByRole('alert').innerText(), /roots could not be loaded/);
+    await t.shot('ex-picker-error.png'); await t.page.keyboard.press('Escape'); await fake(t.page).unroute(['GET /api/fs/project-roots']); await fake(t.page).route(['GET /api/fs/project-roots'], r => json(r, {error: 'down'}, 500)); await t.createForm().getByRole('button', {name: 'Browse...'}).click(); await dlg.getByRole('alert').waitFor(); assert.match(await dlg.getByRole('alert').innerText(), /roots could not be loaded/);
   }},
   {name: 'Control Center location uses the same picker and Enroll stays disabled until a directory is chosen', viewports: ['desktop'], needs: ['fs'], fn: async t => {
     await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location'}).click(); assert.ok(await t.page.locator('form.narrow .btn.primary').isDisabled());
     await t.page.locator('form.narrow').getByRole('button', {name: 'Browse...'}).click(); const dlg = t.page.getByRole('dialog'); await dlg.getByRole('list', {name: 'Allowed roots'}).waitFor(); await dlg.getByRole('list', {name: 'Allowed roots'}).getByRole('button').first().click();
-    await dlg.getByRole('list', {name: /^Directories in/}).waitFor(); await dlg.getByRole('button', {name: 'Choose this directory'}).click(); assert.ok(!(await t.page.locator('form.narrow .btn.primary').isDisabled()));
+    await dlg.getByRole('list', {name: /^Directories in/}).getByRole('button').first().click(); await dlg.getByRole('button', {name: 'Choose this directory'}).click(); assert.ok(!(await t.page.locator('form.narrow .btn.primary').isDisabled()));
   }},
   {name: 'WRITE enroll through the picker: cancel, enroll a checkout, then confirm a plain folder for another project', writes: true, allowResourceErrors: true, needs: ['fs'], fn: async t => {
     const second = t.data.fsRoots.map(r => r + '/second-checkout')[0], plain = t.data.fsRoots[0] + '/plain-folder'; await api('GET', '/fs/browse?path=' + second).catch(() => { throw new Skip('fixture second-checkout missing'); });
@@ -278,17 +278,17 @@ module.exports = suite('explorer', [
       const path = new URL(request.url()).pathname;
       if (request.method() === 'POST' && /^\/api\/projects(?:\/[^/]+\/location)?$/.test(path)) enrollmentPosts.push(path);
     });
-    const name = uniq('Picker project'); await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Enroll existing checkout'}).click(); await t.createForm().getByRole('button', {name: 'New project'}).click(); await t.createForm().getByRole('textbox', {name: 'Project name'}).fill(name);
+    const name = uniq('Picker project'); await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Import'}).click(); await t.createForm().getByRole('button', {name: 'New project'}).click(); await t.createForm().getByRole('textbox', {name: 'Project name'}).fill(name);
     const choose = async (path, form = t.createForm()) => { await form.getByRole('button', {name: 'Browse...'}).click(); const dlg = t.page.getByRole('dialog'); await dlg.getByRole('button', {name: 'Roots', exact: true}).click(); await dlg.getByRole('list', {name: 'Allowed roots'}).getByRole('button').first().click(); await dlg.getByRole('list', {name: /^Directories in/}).getByRole('button', {name: path.split('/').pop(), exact: true}).click(); await dlg.getByRole('button', {name: 'Choose this directory'}).click(); };
-    await choose(plain); await t.createForm().getByRole('button', {name: 'Create and enroll'}).click();
+    await choose(plain); await t.createForm().getByRole('button', {name: 'Import directory'}).click();
     await t.createForm().getByRole('button', {name: 'Cancel', exact: true}).click();
     assert.equal((await api('GET', '/projects')).filter(p => p.name === name).length, 0);
     assert.equal((await api('GET', '/fs/enrollment?path=' + encodeURIComponent(plain))).kind, 'plain');
-    await choose(second); await t.createForm().getByRole('button', {name: 'Create and enroll'}).click();
-    const checkout = t.createForm().getByRole('group', {name: 'Confirm checkout enrollment'});
+    await choose(second); await t.createForm().getByRole('button', {name: 'Import directory'}).click();
+    const checkout = t.createForm().getByRole('group', {name: 'Confirm checkout import'});
     await checkout.getByRole('checkbox', {name: 'Create AGENTS.md if missing'}).uncheck();
     assert.deepEqual(enrollmentPosts, [], 'enrollment sent a POST before confirmation');
-    await checkout.getByRole('button', {name: 'Create and enroll'}).click();
+    await checkout.getByRole('button', {name: 'Import directory'}).click();
     await t.page.locator('.note.ok', {hasText: name}).waitFor();
     const same = (await api('GET', '/projects')).filter(p => p.name === name); assert.equal(same.length, 1); assert.equal(same[0].directory, second); await t.shot('ex-enrolled-via-picker.png');
     assert.equal((await api('GET', '/fs/enrollment?path=' + encodeURIComponent(second))).agents_md, 'missing');
@@ -296,8 +296,8 @@ module.exports = suite('explorer', [
     await t.open({view: 'settings', project: dest.id});
     await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location'}).click();
     const form = t.page.locator('form.narrow'); await choose(plain, form);
-    await form.getByRole('button', {name: 'Enroll checkout'}).click();
-    await form.getByRole('button', {name: 'Initialize Git and enroll'}).click();
+    await form.getByRole('button', {name: 'Import directory'}).click();
+    await form.getByRole('button', {name: 'Initialize Git and import'}).click();
     await t.page.locator('.note.ok', {hasText: plain}).waitFor();
     const saved = (await api('GET', '/projects')).find(p => p.id === dest.id);
     assert.equal(saved.directory, plain); assert.ok(saved.default_branch); assert.equal(saved.git_url, null);
@@ -476,6 +476,7 @@ module.exports = suite('explorer', [
     await dragTo(t, a, 'paused'); await t.page.locator('.note.ok', {hasText: 'to paused.'}).waitFor(); assert.equal((await api('GET', `/cards/${a}`)).status, 'paused'); assert.equal(await col(t, 'paused').locator(`[data-card="${a}"]`).count(), 1);
     await t.page.getByRole('button', {name: 'Dismiss'}).first().click(); await dragTo(t, a, 'review'); await t.page.locator('.note.bad[role=alert]').waitFor(); assert.match(await t.page.locator('.note.bad').innerText(), /Review requires a running attempt/); assert.equal((await api('GET', `/cards/${a}`)).status, 'paused');
     await t.page.waitForFunction(id => !!document.querySelector(`.k-col[data-status="paused"] [data-card="${id}"]`), a, {timeout: 5000}); await t.page.getByRole('button', {name: 'Dismiss'}).first().click();
+    await reveal(t, 'ready');
     const kb = card(t, b); await kb.focus(); await t.page.keyboard.press('Space');
     const statuses = await t.page.locator('.k-col').evaluateAll(cols => cols.map(col => col.dataset.status));
     const steps = statuses.indexOf('paused') - statuses.indexOf('ready');

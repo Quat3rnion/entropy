@@ -82,11 +82,10 @@ module.exports = suite('m730', [
     await t.page.locator('.topbar').waitFor(); assert.equal(new URL(t.page.url()).searchParams.get('view'), 'sessions');
     assert.equal(await t.page.locator('.rn-item[aria-current=page]').getAttribute('data-view'), 'sessions');
   }},
-  {name: 'm730 roles: a viewer sees admin and operator actions disabled with a reason; the header menu works by keyboard; a 403 that still reaches a component shows the controller text', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'm730 roles: a viewer sees admin and operator actions disabled with a reason; the header menu works by keyboard', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     let out = false;
     await mockState(t, () => STATE({principal: out ? null : {id: 'v', name: 'vera', role: 'viewer'}}));
     await fake(t.page).route(['POST /api/auth/logout'], r => { out = true; return json(r, {signed_out: true}); });
-    await fake(t.page).route(['GET /api/projects', 'POST /api/projects'], r => (r.request().method() === 'POST' ? json(r, {error: 'the operator role is required', required: 'operator', role: 'viewer'}, 403) : r.continue()));
     await openApp(t, 'settings'); await t.page.locator('.cc-nav').getByRole('button', {name: 'Providers', exact: true}).click();
     const add = t.page.getByRole('button', {name: 'Add provider', exact: true}); await add.waitFor(); assert.ok(await add.isDisabled(), 'Add provider is enabled for a viewer');
     const why = t.page.locator('[data-role-need=admin]').first(); assert.match(await why.textContent(), /Needs the admin role[\s\S]*vera[\s\S]*viewer/);
@@ -102,9 +101,9 @@ module.exports = suite('m730', [
     assert.equal(await sendReason.count(), 1);
     assert.match(await sendReason.textContent(), /Needs the operator role[\s\S]*vera[\s\S]*viewer/);
     await noOverflow(t);
-    // A request the page did not disable: the controller answers 403 and the normal error note shows its text.
-    await t.openCreateForm(); await t.createForm().getByRole('textbox', {name: 'Project name'}).fill('m730-denied'); await t.createForm().getByRole('button', {name: 'Create project'}).click();
-    const fail = t.page.locator('.note.bad[role=alert]', {hasText: 'Request failed.'}); await fail.waitFor(); assert.match(await fail.innerText(), /Request failed\. the operator role is required/);
+    await t.openCreateForm(); await t.createForm().getByRole('textbox', {name: 'Project name'}).fill('m730-denied');
+    assert.ok(await t.createForm().getByRole('button', {name: 'Create project'}).isDisabled());
+    await t.createForm().locator('[data-role-need=operator]').waitFor();
     if (t.vpName === 'mobile') await t.page.keyboard.press('Escape');
     // Header menu, keyboard only: focus the chip, Enter opens it with focus inside, Escape closes it and focus returns.
     const chip = t.page.locator('[data-user-btn]'); assert.equal(await chip.locator('[data-role-chip]').innerText(), 'viewer');
@@ -189,10 +188,11 @@ module.exports = suite('m730', [
       const add = p2.getByRole('button', {name: 'Add provider', exact: true}); await add.waitFor(); assert.ok(await add.isDisabled());
       assert.match(await p2.locator('[data-role-need=admin]').first().textContent(), /Needs the admin role/);
       if (SHOT()) await p2.screenshot({path: SHOT('m730-w-viewer-providers.png')});
-      // 7. A 403 from the real controller, shown inline: Create project on the Projects page.
+      // 7. A viewer cannot create a project or read the operator-only project roots.
       await p2.locator('#rail-all-projects').click(); const pf = p2.locator('[data-pj-create]'); await pf.waitFor(); if (await pf.locator('details').getAttribute('open') === null) await pf.locator('summary').click();
-      await pf.getByRole('textbox', {name: 'Project name'}).fill('m730-denied'); await pf.getByRole('button', {name: 'Create project'}).click();
-      const fail = p2.locator('.note.bad[role=alert]', {hasText: 'Request failed.'}); await fail.waitFor(); assert.match(await fail.innerText(), /Request failed\. the operator role is required/);
+      await pf.getByRole('textbox', {name: 'Project name'}).fill('m730-denied'); assert.ok(await pf.getByRole('button', {name: 'Create project'}).isDisabled());
+      await pf.locator('[data-role-need=operator]').waitFor();
+      const denied = await p2.request.get(`${BASE}api/fs/project-roots`); assert.equal(denied.status(), 403);
       if (SHOT()) await p2.screenshot({path: SHOT('m730-w-viewer-403.png')});
       // 8. Sign out from the header menu.
       await p2.locator('[data-user-btn]').click(); await p2.locator('[data-sign-out]').click(); await p2.locator('[data-signin]').waitFor();

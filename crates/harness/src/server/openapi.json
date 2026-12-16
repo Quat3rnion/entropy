@@ -2900,6 +2900,10 @@
         "properties": {
           "name": {
             "type": "string"
+          },
+          "root": {
+            "description": "Allowed parent directory for a new Git checkout. The controller creates a child directory with the project name. Omit for a project without a directory on a desktop controller.",
+            "type": "string"
           }
         },
         "required": [
@@ -3402,6 +3406,35 @@
           "directory"
         ],
         "type": "object"
+      },
+      "ProjectRoots": {
+        "items": {
+          "properties": {
+            "can_create": {
+              "description": "The controller can create a child project here.",
+              "type": "boolean"
+            },
+            "can_import": {
+              "description": "The root itself is a Git checkout that can be imported.",
+              "type": "boolean"
+            },
+            "path": {
+              "type": "string"
+            },
+            "problem": {
+              "description": "Reason creation is unavailable, or an empty string.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "can_create",
+            "can_import",
+            "problem"
+          ],
+          "type": "object"
+        },
+        "type": "array"
       },
       "ProjectSettings": {
         "additionalProperties": true,
@@ -11424,6 +11457,37 @@
           }
         },
         "summary": "GET fs/project",
+        "tags": [
+          "fs"
+        ]
+      }
+    },
+    "/api/fs/project-roots": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectRoots"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET fs/project-roots",
         "tags": [
           "fs"
         ]

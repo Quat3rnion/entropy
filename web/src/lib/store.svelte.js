@@ -3,7 +3,7 @@ import {initialAuth, authReduce, roleOf, needOf, credentials} from './auth.js';
 import {clearPush} from './webPush.js';
 import {sectionFromSearch, INBOX_SECTION} from './pushInbox.js';
 import * as prefs from './prefs.js';
-import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard} from './format.js';
+import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard, projectSetupError} from './format.js';
 import {moveRefusalText, moveTarget} from './boardText.js';
 import {attemptsPayload, autoRunView, DEFAULT_ATTEMPTS} from './autorun.js';
 import {readinessTarget} from './catalog.js';
@@ -457,11 +457,20 @@ export async function submit(fn, okMessage = '', target = '', {concurrent = fals
   }
 }
 
-export async function createProject(name) {
+async function projectPost(path, body) {
+  try { return await post(path, body); }
+  catch (cause) {
+    const message = projectSetupError(cause.message);
+    if (message === cause.message) throw cause;
+    throw new Error(message, {cause});
+  }
+}
+
+export async function createProject(name, root) {
   const here = liveProject(), account = accountGeneration;
   let created;
   const ok = await submit(async () => {
-    created = await post('/projects', {name: name.trim()});
+    created = await projectPost('/projects', {name: name.trim(), root});
     await refreshProjects();
   }, 'Project created.');
   if (ok && here() && account === accountGeneration && openProject(created.id, created.name) !== false) {
@@ -493,12 +502,12 @@ export async function cloneProject(name, gitUrl) {
 }
 
 // Associate an existing checkout with a project the controller already has.
-const enrollDirectory = (id, directory, options) => post(`/projects/${enc(id)}/location`, {directory, ...options});
+const enrollDirectory = (id, directory, options) => projectPost(`/projects/${enc(id)}/location`, {directory, ...options});
 export const locateProject = (id, directory, label = '', options = {}) => submit(async () => {
   const p = await enrollDirectory(id, directory, options);
   await refreshProjects();
   return p;
-}, p => `Enrolled ${p.directory ?? directory.trim()}${p.default_branch ? ` on branch ${p.default_branch}` : ''}.`, label || shortId(id));
+}, p => `Imported ${p.directory ?? directory.trim()}${p.default_branch ? ` on branch ${p.default_branch}` : ''}.`, label || shortId(id));
 
 // Create a project, then enroll a checkout. Two controller calls; if the second fails the
 // project exists without a location and the error says so.
@@ -507,14 +516,14 @@ export async function createAndLocate(name, directory, options = {}, onPartial) 
   ui.busy = true; ui.failure = ''; ui.notice = '';
   let created = null;
   try {
-    created = await post('/projects', {name: name.trim()});
+    created = await projectPost('/projects', {name: name.trim()});
     const p = await enrollDirectory(created.id, directory, options);
     await refreshProjects(); openProject(p.id, p.name);
-    ui.notice = `Created ${p.name} and enrolled ${p.directory ?? directory.trim()}${p.default_branch ? ` on branch ${p.default_branch}` : ''}.`;
+    ui.notice = `Created ${p.name} and imported ${p.directory ?? directory.trim()}${p.default_branch ? ` on branch ${p.default_branch}` : ''}.`;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(true, ui.notice, name.trim()));
     return true;
   } catch (e) {
-    ui.failure = created ? `Project ${created.name} (${shortId(created.id)}) was created, but enrolling the directory failed: ${e.message}` : e.message;
+    ui.failure = created ? `Project ${created.name} was created, but the directory import failed: ${e.message}` : e.message;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, ui.failure, name.trim()));
     if (created) { await refreshProjects(); onPartial?.(created); }
     return false;

@@ -6,7 +6,7 @@ Use these steps to set up a controller and run your first card. For package-spec
 2. Start the controller on a private host or loopback address. Open `/api/health`. Expected result: the response reports `status: "ok"` and the storage and sandbox fields.
 3. Open the panel on loopback. In **Control Center → Access**, create the first owner. Select **Turn sign-in on**, then **Confirm: everyone must sign in** if sign-in is off. Check that a signed-out browser asks you to sign in. Keep the listener private until that check passes.
 4. Add a provider in Control Center, then run its test. Select a provider and model for the required agent route. Expected result: the provider test reports available models, and the route has a usable target.
-5. Enroll or create a project, then create a card with a clear goal and acceptance checks. Expected result: the card appears on that project's board.
+5. Create a project or import an existing checkout on the Projects page, then create a card with a clear goal and acceptance checks. Expected result: the card appears on that project's board.
 6. Review the project's tool policy and sandbox status, then move the card to Ready. Expected result: the card becomes eligible for dispatch; creating it alone does not start a run.
 7. Open the card after the run. Review its changes, activity, and checks. Expected result: each check has recorded evidence or shows `not_run`.
 

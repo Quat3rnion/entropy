@@ -1,1 +1,0 @@
-import{bc as e,gc as t,lc as n,rc as r,vc as i}from"./index-B4NPeSI4.js";var a=e(null),o=t({open:!1});function s(e,t){n(()=>{let n={view:e,read:t};return i(a,n),()=>{r(a)===n&&i(a,null)}})}function c(e){return r(a)?.view===e?r(a).read():{}}export{s as n,c as r,o as t};

@@ -59,6 +59,39 @@ pub enum GitProjectError {
     Git(String),
 }
 
+/// One picker root and what the controller can do with it. `problem` is the
+/// reason creation is unavailable, or an empty string.
+#[derive(serde::Serialize)]
+pub(crate) struct ProjectRootStatus {
+    path: String,
+    can_create: bool,
+    can_import: bool,
+    problem: String,
+}
+
+/// The outcome of creating a dedicated project folder. `Refused` means the
+/// request or the root refuses creation; `Conflict` means a project folder
+/// with that name already exists. No project row and no folder survive an
+/// error.
+#[derive(Debug)]
+pub enum CreateProjectFolderError {
+    Refused(String),
+    Conflict(String),
+}
+
+impl std::fmt::Display for CreateProjectFolderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(message) | Self::Conflict(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for CreateProjectFolderError {}
+
+/// A plain collection root holds many project folders; it never becomes one
+/// project's directory. Subfolders and Git checkouts keep their own flows.
+const COLLECTION_ROOT_REFUSAL: &str = "This folder is a project collection root. A collection root stays a root for browsing and for creating new project folders; it never becomes one project's directory. Choose a subfolder or a Git checkout root.";
+
 impl std::fmt::Display for GitProjectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -142,6 +175,12 @@ impl crate::controller::Controller {
         if !self.on_phone() {
             if let Ok(pinned) = PinnedFolder::open(path, &folder) {
                 let (kind, is_checkout_root) = folder_kind_at(&folder, &pinned.proc_path())?;
+                // A plain collection root is never initialized as a project.
+                // `folder` is canonical, so a canonical alias of the root is
+                // refused as well.
+                if kind == FolderKind::Plain && self.is_collection_root(&folder) {
+                    return Err(COLLECTION_ROOT_REFUSAL.to_string());
+                }
                 let mut agents_md = None;
                 if (kind == FolderKind::Plain || is_checkout_root)
                     && pinned.verify_guidance_ancestors().is_ok()
@@ -163,8 +202,12 @@ impl crate::controller::Controller {
                 return Ok(FolderEnrollment { kind, agents_md });
             }
         }
+        let (kind, _) = folder_kind_at(&folder, &folder)?;
+        if kind == FolderKind::Plain && self.is_collection_root(&folder) {
+            return Err(COLLECTION_ROOT_REFUSAL.to_string());
+        }
         Ok(FolderEnrollment {
-            kind: folder_kind_at(&folder, &folder)?.0,
+            kind,
             agents_md: None,
         })
     }
@@ -237,6 +280,16 @@ impl crate::controller::Controller {
         let _guard = ENROLLMENT_GATE.lock().map_err(|e| e.to_string())?;
         self.board.project(id).map_err(|e| e.to_string())?;
         let folder = self.explorer.browse_path(path).map_err(|e| e.to_string())?;
+        // A plain collection root never becomes one project's folder. The
+        // canonical folder comparison covers canonical aliases of the root;
+        // subfolders and Git checkouts keep their existing flows.
+        if self.is_collection_root(&folder)
+            && folder_kind_at(&folder, &folder)
+                .map(|(kind, _)| kind == FolderKind::Plain)
+                .unwrap_or(false)
+        {
+            return Err(COLLECTION_ROOT_REFUSAL.to_string());
+        }
         let pinned = if create_agents_md {
             PinnedFolder::open(path, &folder)
                 .map_err(|err| format!("{err} Enroll without creating guidance."))?
@@ -740,6 +793,282 @@ impl crate::controller::Controller {
 
 fn phone_branch_result(branch: &str, sha: &str) -> serde_json::Value {
     serde_json::json!({"status":"branch_pushed","message":"Branch pushed (no PR on this phone)","branch":branch,"revision":sha})
+}
+
+/// Dedicated project folders under the allowed picker roots.
+///
+/// A creation makes one exclusive, dedicated Git checkout named by the
+/// trimmed project name, directly inside one exact allowed root. A plain
+/// collection root is protected: it stays a root for browsing and new
+/// projects, and the controller never initializes it as a single project.
+/// The access preflight is read-only; it never writes a probe file and
+/// never changes permissions.
+impl crate::controller::Controller {
+    /// True when the canonical `folder` is one of the allowed picker roots.
+    /// Callers pass the canonical path from `browse_path`, so canonical
+    /// aliases of a root are caught as well.
+    fn is_collection_root(&self, folder: &Path) -> bool {
+        self.explorer
+            .roots()
+            .iter()
+            .any(|root| Path::new(root) == folder)
+    }
+
+    /// The picker roots for project creation and import, each with what the
+    /// controller can do there. Read-only: the preflight never writes.
+    pub(crate) fn project_root_statuses(&self) -> Vec<ProjectRootStatus> {
+        self.explorer
+            .roots()
+            .into_iter()
+            .map(|path| {
+                let (can_create, can_import, problem) = self.project_root_verdict(Path::new(&path));
+                ProjectRootStatus {
+                    path,
+                    can_create,
+                    can_import,
+                    problem,
+                }
+            })
+            .collect()
+    }
+
+    /// What the controller can do with one root. Creation requires a plain,
+    /// writable root; import requires the root itself to be a Git checkout.
+    /// Anything else (missing, a symlink, a broken Git state, a folder
+    /// inside a checkout) refuses creation with a concrete problem.
+    fn project_root_verdict(&self, root: &Path) -> (bool, bool, String) {
+        match fs::symlink_metadata(root) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return (
+                    false,
+                    false,
+                    "The root folder is missing on the controller host. Recreate it or set ENTROPY_FS_ROOTS to a folder that exists.".into(),
+                );
+            }
+            // Path resolution failed: an ancestor folder cannot be entered.
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return (false, false, root_access_guidance(root, "enter"));
+            }
+            Err(err) => {
+                return (
+                    false,
+                    false,
+                    format!("Cannot inspect the root folder: {err}"),
+                );
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return (
+                    false,
+                    false,
+                    "The root folder is a symlink. Choose a real directory.".into(),
+                );
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return (false, false, "The root is not a directory.".into());
+            }
+            Ok(_) => {}
+        }
+        match folder_kind_at(root, root) {
+            Ok((FolderKind::Checkout, true)) => (
+                false,
+                true,
+                "This root is itself a Git checkout. Import it instead of creating a project inside it.".into(),
+            ),
+            Ok((FolderKind::Checkout, false)) => (
+                false,
+                false,
+                "This root is inside a Git checkout. Choose the checkout root itself or a plain collection root.".into(),
+            ),
+            Ok((FolderKind::Plain, _)) => match root_access_problem(root) {
+                None => (true, false, String::new()),
+                Some(problem) => (false, false, problem),
+            },
+            // Broken or unknown Git metadata is a hidden state: refuse it.
+            Err(problem) => (false, false, problem),
+        }
+    }
+
+    /// Create one dedicated project folder: a new exclusive Git checkout
+    /// named by the trimmed project name, directly inside one exact allowed
+    /// root. Any failure after the folder exists removes it and the project
+    /// row, so a failed creation never leaves an orphan behind.
+    pub(crate) fn create_project_folder(
+        &self,
+        name: &str,
+        root: &str,
+    ) -> Result<Project, CreateProjectFolderError> {
+        let name = safe_project_folder_name(name).map_err(CreateProjectFolderError::Refused)?;
+        // The root must be one exact allowed root: no traversal, no nested
+        // creation, no path the controller has not vouched for.
+        if !self
+            .explorer
+            .roots()
+            .iter()
+            .any(|allowed| allowed.as_str() == root)
+        {
+            return Err(CreateProjectFolderError::Refused(format!(
+                "{root} is not an allowed project root. Choose one of the listed roots; the controller creates the project folder directly inside it."
+            )));
+        }
+        let root = Path::new(root);
+        let (can_create, _, problem) = self.project_root_verdict(root);
+        if !can_create {
+            return Err(CreateProjectFolderError::Refused(problem));
+        }
+        let child = root.join(name);
+        // Persist the intent before any effect, then clean up both sides on
+        // every failure path.
+        let project = self
+            .board
+            .create_project(name)
+            .map_err(|err| CreateProjectFolderError::Refused(err.to_string()))?;
+        // Only the request that won the exclusive mkdir owns this directory.
+        let result = match fs::create_dir(&child) {
+            Ok(()) => {
+                let result = self.initialize_created_project_folder(&project.id, &child);
+                if result.is_err() {
+                    // Never recursively delete unrelated files added during setup.
+                    let _ = fs::remove_dir_all(child.join(".git"));
+                    let _ = fs::remove_dir(&child);
+                }
+                result
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(CreateProjectFolderError::Conflict(format!(
+                    "A project folder already exists at {}. Choose another name.",
+                    child.display()
+                )))
+            }
+            Err(err) => Err(CreateProjectFolderError::Refused(format!(
+                "Cannot create the project folder: {err}"
+            ))),
+        };
+        if result.is_err() {
+            let _ = self.board.delete_project(&project.id);
+        }
+        result
+    }
+
+    fn initialize_created_project_folder(
+        &self,
+        id: &str,
+        child: &Path,
+    ) -> Result<Project, CreateProjectFolderError> {
+        let refused = CreateProjectFolderError::Refused;
+        let out = enrollment_git(child)
+            .args(["init", "--quiet", "--template=", "--shared=false"])
+            .output()
+            .map_err(|err| refused(format!("Cannot start Git: {err}")))?;
+        if !out.status.success() {
+            return Err(refused(format!(
+                "Git initialization failed ({}).",
+                out.status
+            )));
+        }
+        let head = enrollment_git(child)
+            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .output()
+            .map_err(|err| refused(format!("Cannot confirm the initial branch: {err}")))?;
+        let branch = std::str::from_utf8(&head.stdout)
+            .ok()
+            .filter(|_| head.status.success())
+            .map(str::trim)
+            .filter(|branch| !branch.is_empty())
+            .ok_or_else(|| refused("Git did not report an initial branch.".to_string()))?;
+        let directory = child
+            .to_str()
+            .ok_or_else(|| refused("The project folder path is not valid UTF-8.".to_string()))?;
+        self.board
+            .set_project_location(id, directory, None, Some(branch))
+            .map_err(|err| refused(err.to_string()))
+    }
+}
+
+/// The trimmed project name as one safe folder component. Mirrors the client
+/// checks in the web form; the controller validates again.
+fn safe_project_folder_name(raw: &str) -> Result<&str, String> {
+    const SHAPE: &str = "Use one folder name without slashes or control characters. Do not use \".\", \"..\" or \".git\".";
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Enter the project name.".into());
+    }
+    if matches!(name, "." | "..") || name.eq_ignore_ascii_case(".git") {
+        return Err(SHAPE.into());
+    }
+    if name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+        return Err(SHAPE.into());
+    }
+    if name.len() > 255 {
+        return Err("Shorten the folder name to 255 bytes or less.".into());
+    }
+    Ok(name)
+}
+
+/// Read-only access preflight for one picker root: open it without following
+/// links and check write and traverse access for the controller account.
+/// It never writes a probe file and never changes permissions. `None` means
+/// the controller can create a child folder there.
+#[cfg(target_os = "linux")]
+fn root_access_problem(root: &Path) -> Option<String> {
+    use rustix::fs::{accessat, openat2, Access, AtFlags, Mode, ResolveFlags, CWD};
+    use rustix::io::Errno;
+    let fd = match openat2(
+        CWD,
+        root,
+        rustix::fs::OFlags::RDONLY
+            .union(rustix::fs::OFlags::DIRECTORY)
+            .union(rustix::fs::OFlags::NOFOLLOW)
+            .union(rustix::fs::OFlags::CLOEXEC),
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            return Some("The root folder is missing on the controller host. Recreate it or set ENTROPY_FS_ROOTS to a folder that exists.".into());
+        }
+        Err(Errno::NOTDIR) => return Some("The root is not a directory.".into()),
+        Err(Errno::LOOP) => {
+            return Some("The root folder is a symlink. Choose a real directory.".into());
+        }
+        Err(Errno::ACCESS) => return Some(root_access_guidance(root, "enter")),
+        Err(err) => return Some(format!("Cannot inspect the root folder: {err}")),
+    };
+    match accessat(
+        &fd,
+        ".",
+        Access::WRITE_OK | Access::EXEC_OK,
+        AtFlags::EACCESS,
+    ) {
+        Ok(()) => None,
+        Err(_) => Some(root_access_guidance(root, "write")),
+    }
+}
+
+/// Other controllers have no portable read-only access check; the exclusive
+/// create itself remains the enforcement point there.
+#[cfg(not(target_os = "linux"))]
+fn root_access_problem(_root: &Path) -> Option<String> {
+    None
+}
+
+/// Concrete, actionable guidance for a refused root: name the controller
+/// account. Container IDs can differ from the host IDs.
+#[cfg(target_os = "linux")]
+fn root_access_guidance(root: &Path, access: &str) -> String {
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    format!(
+        "Permission denied: the controller account (uid {uid}, gid {gid}) cannot {access} {}. Check that the bind-mount is read-write and that the mapped host account can write to and enter the folder. Container IDs can differ from host IDs. Entropy never changes folder permissions.",
+        root.display()
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn root_access_guidance(root: &Path, access: &str) -> String {
+    format!(
+        "Permission denied: the controller cannot {access} {}. Give the controller account the mount on the host. Entropy never changes folder permissions.",
+        root.display()
+    )
 }
 
 #[cfg(target_os = "linux")]

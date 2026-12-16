@@ -60,7 +60,7 @@
 
 <section class="stack tight" aria-labelledby="cw-h-{uid}" data-card-worktree>
   <div class="cluster"><h3 id="cw-h-{uid}">Worktree</h3><InfoNote topic="card worktrees" data-worktree-note>A separate checkout of this card on its own branch, <code>{worktreeBranch(card.id)}</code>, so its changes stay apart from the project checkout. The board does not show worktrees: the board data has no worktree field, so it is shown only here.</InfoNote></div>
-  {#if brErr && isNoDirectory(brErr)}<p class="note warn" role="status" data-worktree-nodir>This project has no enrolled directory, so it cannot have worktrees. Enroll one in Control Center, Project location.</p>
+  {#if brErr && isNoDirectory(brErr)}<p class="note warn" role="status" data-worktree-nodir>This project has no directory, so it cannot have worktrees. Import one in Control Center, Project location.</p>
   {:else}
     {#if brErr}<p class="note bad" role="alert">The branch list could not be read, so an existing worktree is not detected: {brErr}</p>{/if}
     {#if known}

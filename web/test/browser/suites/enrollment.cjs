@@ -2,11 +2,18 @@ const {suite, assert} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const {json} = require('./_shared.cjs');
 
-async function openFolder(t, surface) {
+async function openFolder(t, surface, viewer = false) {
+  const fake = controller(t.page, 'enrollment');
+  if (!viewer) {
+    await fake.json('GET /api/fs/project-roots', [{path: '/work', can_create: true, can_import: false, problem: ''}]);
+    await fake.route('GET /api/fs/browse', r => json(r, new URL(r.request().url()).searchParams.get('path') === '/work'
+      ? [{name: 'notes', path: '/work/notes', kind: 'directory', size: 0}] : []));
+    if (surface === 'Control Center') await fake.json('GET /api/projects', t.data.projects.map(p => ({...p, directory: null})));
+  }
   let form;
   if (surface === 'Projects') {
     await t.open({view: 'projects'}); await t.openCreateForm(); form = t.createForm();
-    await form.getByRole('button', {name: 'Enroll existing checkout'}).click();
+    await form.getByRole('button', {name: 'Import'}).click();
     await form.getByRole('button', {name: 'New project'}).click();
     await form.getByRole('textbox', {name: 'Project name'}).fill('Notes');
   } else {
@@ -14,11 +21,15 @@ async function openFolder(t, surface) {
     await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location'}).click();
     form = t.page.locator('form.narrow');
   }
-  await form.getByRole('button', {name: 'Browse...'}).click();
+  const submit = form.getByRole('button', {name: 'Import directory'});
+  const browse = form.getByRole('button', {name: 'Browse...'});
+  if (viewer) { assert.ok(await browse.isDisabled()); return {form, submit}; }
+  await browse.click();
   const dialog = t.page.getByRole('dialog');
   await dialog.getByRole('list', {name: 'Allowed roots'}).getByRole('button').first().click();
+  await dialog.getByRole('button', {name: 'notes'}).click();
   await dialog.getByRole('button', {name: 'Choose this directory'}).click();
-  return {form, submit: form.getByRole('button', {name: surface === 'Projects' ? 'Create and enroll' : 'Enroll checkout'})};
+  return {form, submit};
 }
 
 const BAD = [
@@ -28,6 +39,77 @@ const BAD = [
 const GOOD = ['git@github.com:org/repo.git', 'ssh://git@host.example/org/repo.git', 'ssh://host:2222/srv/repo'];
 
 module.exports = suite('enrollment', [
+  {name: 'Android New uses private storage and Import accepts only HTTPS without a directory picker',
+    viewports: ['mobile'], needs: ['project'], fn: async t => {
+      const fake = controller(t.page, 'enrollment'), writes = [], checks = [];
+      await fake.route('GET /api/health', async r => json(r, {...await (await r.fetch()).json(), platform: 'android_local'}));
+      await fake.route('GET /api/fs/project-roots', r => { checks.push(r.op); return json(r, []); });
+      await fake.route('POST /api/projects', r => { writes.push(r.request().postDataJSON()); return json(r, t.data.projects[0], 201); });
+      await t.open({view: 'projects'}); await t.openCreateForm();
+      const form = t.createForm();
+      await form.getByText(/private workspace on this phone/).waitFor();
+      await form.getByRole('button', {name: 'Import', exact: true}).click();
+      assert.equal(await form.getByRole('button', {name: 'Browse...'}).count(), 0);
+      const remote = form.getByRole('textbox', {name: 'HTTPS remote'});
+      await form.getByRole('textbox', {name: 'Name for the cloned project'}).fill('Notes');
+      await remote.fill('git@host:org/repo.git');
+      assert.ok(await form.getByRole('button', {name: 'Clone and create'}).isDisabled());
+      await remote.fill('https://host/org/repo.git');
+      assert.ok(await form.getByRole('button', {name: 'Clone and create'}).isEnabled());
+      await form.getByRole('button', {name: 'New', exact: true}).click();
+      await form.getByRole('button', {name: 'Create project'}).click();
+      await t.page.locator('.note.ok', {hasText: 'Project created'}).waitFor();
+      assert.deepEqual(checks, []); assert.deepEqual(writes, [{name: 'Notes'}]);
+    }},
+  {name: 'New checks roots, previews a single child and sends only its trimmed name and parent root',
+    viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+      const fake = controller(t.page, 'enrollment'), writes = [];
+      await fake.json('GET /api/fs/project-roots', [
+        {path: '/locked', can_create: false, can_import: false, problem: 'Permission denied'},
+        {path: '/work', can_create: true, can_import: false, problem: ''},
+      ]);
+      await fake.route('POST /api/projects', r => {
+        writes.push(r.request().postDataJSON());
+        return json(r, {...t.data.projects[0], name: 'Notes', directory: '/work/Notes'}, 201);
+      });
+      await t.open({view: 'projects'}); await t.openCreateForm();
+      const form = t.createForm(), submit = form.getByRole('button', {name: 'Create project'});
+      await form.getByText(/Permission denied/).waitFor();
+      assert.ok(await form.locator('option[value="/locked"]').evaluate(option => option.disabled));
+      assert.equal(await form.locator('select').inputValue(), '/work');
+      const name = form.getByRole('textbox', {name: 'Project name'});
+      await name.fill('../escape'); assert.ok(await submit.isDisabled());
+      await name.fill('  Notes  '); await form.getByText('/work/Notes', {exact: true}).waitFor();
+      assert.deepEqual(writes, []); await t.shot(`project-new-${t.vpName}.png`);
+      await submit.press('Enter'); await t.page.locator('.note.ok', {hasText: 'Project created'}).waitFor();
+      assert.deepEqual(writes, [{name: 'Notes', root: '/work'}]);
+    }},
+  {name: 'Import browses a plain root without selecting it and accepts a directly mounted checkout',
+    viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+      const fake = controller(t.page, 'enrollment'), writes = [];
+      await fake.json('GET /api/fs/project-roots', [
+        {path: '/work', can_create: true, can_import: false, problem: ''},
+        {path: '/checkout', can_create: false, can_import: true, problem: ''},
+      ]);
+      await fake.json('GET /api/fs/browse', []);
+      await fake.json('GET /api/fs/enrollment', {kind: 'checkout'});
+      await fake.route('POST /api/projects', r => { writes.push(r.request().postDataJSON()); return json(r, t.data.projects[0], 201); });
+      await fake.route('POST /api/projects/{project}/location', r => { writes.push(r.request().postDataJSON()); return json(r, {...t.data.projects[0], directory: '/checkout'}); });
+      await t.open({view: 'projects'}); await t.openCreateForm();
+      const form = t.createForm(), dlg = t.page.getByRole('dialog');
+      await form.getByRole('button', {name: 'Import', exact: true}).press('Enter');
+      await form.getByRole('textbox', {name: 'Project name'}).fill('Notes');
+      await form.getByRole('button', {name: 'Browse...'}).press('Enter');
+      await dlg.getByRole('button', {name: '/work'}).press('Enter');
+      await dlg.getByText(/Choose a subfolder/).waitFor();
+      const choose = dlg.getByRole('button', {name: 'Choose this directory'});
+      assert.ok(await choose.isDisabled()); await t.shot(`project-root-${t.vpName}.png`);
+      await dlg.getByRole('button', {name: 'Up', exact: true}).press('Enter');
+      await dlg.getByRole('button', {name: '/checkout'}).press('Enter');
+      await choose.click(); await form.getByRole('button', {name: 'Import directory'}).click();
+      await t.page.locator('.note.ok', {hasText: '/checkout'}).waitFor();
+      assert.deepEqual(writes, [{name: 'Notes'}, {directory: '/checkout'}]);
+    }},
   {name: 'Project remotes: a local checkout shows every named remote in the rail and Control Center',
     viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, reducedMotion: true, fn: async t => {
       const fake = controller(t.page, 'enrollment'), id = t.data.projectId, reads = [];
@@ -94,12 +176,12 @@ module.exports = suite('enrollment', [
       await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location'}).click();
       const panel = t.page.locator('[aria-labelledby=pl-h]');
       assert.match(await panel.innerText(), /location is unknown/i);
-      assert.doesNotMatch(await panel.innerText(), /No checkout is enrolled|No Git remotes configured/);
+      assert.doesNotMatch(await panel.innerText(), /Import a checkout to use Git and Files|No Git remotes configured/);
     }},
   ...['Projects', 'Control Center'].map(surface => ({
     name: `${surface}: plain folder confirmation uses the chosen path and permits keyboard cancel without writes`,
     viewports: ['desktop', 'mobile'], needs: ['project', 'fs'], fn: async t => {
-      const fake = controller(t.page, 'enrollment'), directory = t.data.fsRoots[0], writes = [], checks = [];
+      const fake = controller(t.page, 'enrollment'), directory = '/work/notes', writes = [], checks = [];
       const project = t.data.projects.find(p => p.id === t.data.projectId);
       await fake.route('GET /api/fs/enrollment', r => { checks.push(new URL(r.request().url()).searchParams.get('path')); return json(r, {kind: 'plain', agents_md: 'missing'}); });
       await fake.route('POST /api/projects', r => { writes.push(r.request().postDataJSON()); return json(r, {...project, name: 'Notes'}, 201); });
@@ -128,12 +210,12 @@ module.exports = suite('enrollment', [
   ].map(({kind, status, selection, flags}) => ({
     name: `Control Center: ${kind} enrollment reviews ${status} root guidance (${selection})`,
     viewports: ['desktop', 'mobile'], needs: ['project', 'fs'], fn: async t => {
-      const fake = controller(t.page, 'enrollment'), writes = [], directory = t.data.fsRoots[0];
+      const fake = controller(t.page, 'enrollment'), writes = [], directory = '/work/notes';
       const project = t.data.projects.find(p => p.id === t.data.projectId);
       await fake.route('GET /api/fs/enrollment', r => json(r, {kind, agents_md: status}));
       await fake.route('POST /api/projects/{project}/location', r => { writes.push(r.request().postDataJSON()); return json(r, {...project, directory}); });
       const {form, submit} = await openFolder(t, 'Control Center');
-      await submit.click(); const preview = form.getByRole('group', {name: kind === 'plain' ? 'Confirm Git initialization' : 'Confirm checkout enrollment'});
+      await submit.click(); const preview = form.getByRole('group', {name: kind === 'plain' ? 'Confirm Git initialization' : 'Confirm checkout import'});
       await preview.waitFor(); assert.deepEqual(writes, []);
       assert.equal(await preview.locator('code').first().innerText(), directory);
       assert.equal(await t.page.evaluate(() => document.activeElement.textContent.trim()), 'Cancel');
@@ -156,12 +238,12 @@ module.exports = suite('enrollment', [
   })),
   {name: 'Control Center: classification failure blocks changes; legacy and checkout enrollment send no initialization flag',
     needs: ['project', 'fs'], allowResourceErrors: true, fn: async t => {
-      const fake = controller(t.page, 'enrollment'), writes = [], directory = t.data.fsRoots[0];
+      const fake = controller(t.page, 'enrollment'), writes = [], directory = '/work/notes';
       let status = 403;
       await fake.route('GET /api/fs/enrollment', r => status === 200 ? json(r, {kind: 'checkout'}) : json(r, {error: 'unavailable'}, status));
       await fake.route('POST /api/projects/{project}/location', r => { writes.push(r.request().postDataJSON()); return json(r, {error: 'location refused'}, 400); });
       const {form, submit} = await openFolder(t, 'Control Center');
-      await form.getByText(/Otherwise, enrollment does not create the file/).waitFor();
+      await form.getByText(/Otherwise, import does not create the file/).waitFor();
       await submit.click(); await form.getByRole('alert').filter({hasText: 'unavailable'}).waitFor(); assert.deepEqual(writes, []);
       for (status of [404, 200]) {
         await submit.click(); await t.page.getByRole('alert').filter({hasText: 'location refused'}).waitFor();
@@ -171,7 +253,7 @@ module.exports = suite('enrollment', [
     }},
   {name: 'Projects: a location failure after project creation names the created project and retry reuses it',
     needs: ['project', 'fs'], allowResourceErrors: true, fn: async t => {
-      const fake = controller(t.page, 'enrollment'), calls = [], directory = t.data.fsRoots[0];
+      const fake = controller(t.page, 'enrollment'), calls = [], directory = '/work/notes';
       const project = t.data.projects.find(p => p.id === t.data.projectId);
       await fake.route('GET /api/fs/enrollment', r => json(r, {kind: 'plain'}));
       await fake.route('POST /api/projects', r => { calls.push('create'); return json(r, {...project, name: 'Notes'}, 201); });
@@ -182,10 +264,10 @@ module.exports = suite('enrollment', [
       });
       const {form, submit} = await openFolder(t, 'Projects');
       await submit.click(); await form.getByText(/controller did not offer to create/).waitFor();
-      await form.getByRole('button', {name: 'Initialize Git and enroll'}).click();
-      await t.page.getByRole('alert').filter({hasText: /Project Notes .*was created.*permission denied/}).waitFor();
-      await form.getByRole('button', {name: 'Enroll checkout'}).click();
-      await form.getByRole('button', {name: 'Initialize Git and enroll'}).click();
+      await form.getByRole('button', {name: 'Initialize Git and import'}).click();
+      await t.page.getByRole('alert').filter({hasText: /Project Notes was created.*permission denied.*UID and GID/}).waitFor();
+      await form.getByRole('button', {name: 'Import directory'}).click();
+      await form.getByRole('button', {name: 'Initialize Git and import'}).click();
       await t.page.locator('.note.ok', {hasText: directory}).waitFor();
       assert.deepEqual(calls, ['create', project.id, project.id]);
     }},
@@ -197,9 +279,9 @@ module.exports = suite('enrollment', [
       await fake.route('POST /api/projects/{project}/location', r => { posts.push(r.params.project); return json(r, {...t.data.projects.find(p => p.id === id), directory: '/x'}); });
       const {form} = await openFolder(t, 'Projects');
       await form.getByRole('button', {name: 'Existing project'}).click();
-      await t.combo('Project to enroll into').click(); await t.page.getByRole('option').filter({hasText: old}).first().click();
+      await t.combo('Destination project').click(); await t.page.getByRole('option').filter({hasText: old}).first().click();
       await form.locator('[data-enroll-replace-hint]').waitFor();
-      await form.getByRole('button', {name: 'Enroll checkout'}).click();
+      await form.getByRole('button', {name: 'Import directory'}).click();
       const group = form.getByRole('group', {name: 'Confirm directory replacement'}); await group.waitFor();
       assert.match(await group.locator('[data-enroll-replaces]').innerText(), /already uses \/srv\/old-checkout[\s\S]*does not delete/);
       assert.deepEqual(posts, [], 'a POST went out before the confirmation');
@@ -216,7 +298,7 @@ module.exports = suite('enrollment', [
       await submit.click(); await checking;
       const checked = t.page.waitForResponse(r => r.url().includes('/fs/enrollment?'));
       await form.getByRole('button', {name: 'Existing project'}).click(); release(); await checked;
-      const confirm = form.getByRole('button', {name: 'Initialize Git and enroll'});
+      const confirm = form.getByRole('button', {name: 'Initialize Git and import'});
       await form.getByRole('button', {name: 'New project'}).click(); assert.equal(await confirm.count(), 0);
       await submit.click(); await confirm.waitFor();
       await form.getByRole('button', {name: 'Clear the chosen directory'}).click();
@@ -228,12 +310,12 @@ module.exports = suite('enrollment', [
       const fake = controller(t.page, 'enrollment');
       await fake.route('GET /api/auth/state', r => json(r, {required: true, env_forced: false, has_users: true,
         principal: {id: 'viewer', name: 'Viewer', role: 'viewer'}, route_hints: null}));
-      const {form, submit} = await openFolder(t, surface);
+      const {form, submit} = await openFolder(t, surface, true);
       assert.ok(await submit.isDisabled()); await form.locator('[data-role-need=operator]').waitFor();
     }
   })),
   {name: 'invalid SSH remotes show a reason, set aria-invalid and keep Clone disabled; valid ones enable it', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
-    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Clone from SSH remote'}).click();
+    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Import', exact: true}).click(); await t.createForm().getByRole('button', {name: 'Clone remote'}).click();
     await t.createForm().getByRole('textbox', {name: 'Name for the cloned project'}).fill('x'); const url = t.createForm().getByRole('textbox', {name: 'SSH remote'}), go = t.createForm().getByRole('button', {name: 'Clone and create'});
     for (const [v, re] of BAD) { await url.fill(v); assert.match(await t.createForm().locator('.hint.bad-t').innerText(), re, v); assert.ok(await go.isDisabled(), 'Clone enabled for ' + v); assert.equal(await url.getAttribute('aria-invalid'), 'true'); }
     await url.fill('https://github.com/org/repo.git'); await t.shot(`after-enroll-invalid-${t.vpName}.png`);
@@ -241,17 +323,17 @@ module.exports = suite('enrollment', [
     assert.ok(t.writes.length === 0);
   }},
   {name: 'the clone form states that SSH credentials stay on the host and has no credential field', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
-    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Clone from SSH remote'}).click();
+    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Import', exact: true}).click(); await t.createForm().getByRole('button', {name: 'Clone remote'}).click();
     const note = await t.createForm().getByRole('note').innerText(); assert.match(note, /SSH credentials stay on the host/); assert.match(note, /SSH agent/); assert.match(note, /no credential field/);
     const f = await t.page.evaluate(() => [...document.querySelectorAll('input, textarea')].map(e => ({type: e.type, name: e.name, label: (e.closest('label')?.textContent || e.getAttribute('aria-label') || e.placeholder || '').trim()})));
     assert.equal(f.filter(x => x.type === 'password').length, 0, 'password input present'); assert.deepEqual(f.filter(x => /passw|token|secret|credential|private key|passphrase/i.test(x.label + x.name)), []);
   }},
   {name: 'enroll: the directory is chosen with Browse, there is no typed path field, and the button needs a project and a directory', viewports: ['desktop'], needs: ['project'], fn: async t => {
-    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Enroll existing checkout'}).click();
-    const go = t.createForm().locator('form[aria-label="Enroll existing checkout"] .btn.primary');
+    await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Import'}).click();
+    const go = t.createForm().locator('form[aria-label="Import project"] .btn.primary');
     assert.equal(await t.createForm().getByRole('textbox', {name: /directory/i}).count(), 0, 'a typed directory field exists'); assert.equal(await t.createForm().locator('output.pf-out').innerText(), 'No directory chosen');
-    assert.ok(await go.isDisabled()); await t.combo('Project to enroll into').click(); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter'); assert.ok(await go.isDisabled(), 'enabled before a directory is chosen');
-    await t.createForm().getByRole('button', {name: 'New project'}).click(); assert.equal(await t.createForm().getByRole('combobox', {name: 'Project to enroll into'}).count(), 0);
+    assert.ok(await go.isDisabled()); await t.createForm().getByRole('button', {name: 'Existing project'}).click(); await t.combo('Destination project').click(); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter'); assert.ok(await go.isDisabled(), 'enabled before a directory is chosen');
+    await t.createForm().getByRole('button', {name: 'New project'}).click(); assert.equal(await t.createForm().getByRole('combobox', {name: 'Destination project'}).count(), 0);
     assert.ok(t.writes.length === 0);
   }},
   {name: 'Control Center project location: full path shown, enroll form validates, SSH note present', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
