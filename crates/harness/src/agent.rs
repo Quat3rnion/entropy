@@ -33,6 +33,8 @@ const WORKER_COORDINATION_RULE: &str = "\n\nCoordination: `agent_message` is the
 /// calls with no workspace change in between. Three is conservative: a real
 /// worker may legitimately retry a transient failure twice.
 const REPEAT_NUDGE_AT: usize = 3;
+const INSPECTION_REDIRECT_AT: usize = 6;
+const INSPECTION_STOP_AT: usize = 8;
 /// The one-time nudge a repeated identical call receives in its tool result.
 /// It guides the worker; it never stops the run.
 const REPEAT_NUDGE: &str = "This call repeated with the same arguments and no file changed since the last one; the result will be the same. Change the code, try a different check, or stop.";
@@ -1759,6 +1761,7 @@ impl AgentLoop {
                 // top, after the current batch is fully recorded.
                 let mut denied_writes = 0usize;
                 let mut denied_write_stop: Option<String> = None;
+                let mut inspection_stop = false;
                 loop {
                     if let Some(deadline) = options.deadline.filter(|d| d.reached()) {
                         return Err(AgentError::Tool(deadline.reason.into()));
@@ -1771,6 +1774,11 @@ impl AgentLoop {
                     // acting on it here ends the loop before the next request.
                     if let Some(reason) = denied_write_stop.take() {
                         return Err(AgentError::DeniedWriteLoop(reason));
+                    }
+                    if inspection_stop {
+                        return Err(AgentError::Tool(format!(
+                            "Stopped after {INSPECTION_STOP_AT} identical inspections with unchanged output and no edits."
+                        )));
                     }
                     if let Some((sessions, id)) = session_scope {
                         if sessions
@@ -3430,6 +3438,10 @@ impl AgentLoop {
                                 // how a run waits for a shared slot or a build.
                                 // A successful workspace write resets the streak.
                                 let mut repeat_nudge = None;
+                                let mut redirect_inspection = false;
+                                if matches!(call.name.as_str(), "resource_wait" | "forge_status") {
+                                    recent.clear();
+                                }
                                 if guard_repeats
                                     && !matches!(
                                         call.name.as_str(),
@@ -3458,6 +3470,34 @@ impl AgentLoop {
                                             == REPEAT_NUDGE_AT - 1
                                         {
                                             repeat_nudge = Some(REPEAT_NUDGE);
+                                        }
+                                        // Only escalate consecutive file inspections. A build,
+                                        // status poll or alternating read is not this loop.
+                                        let inspection =
+                                            matches!(call.name.as_str(), "read" | "grep" | "glob")
+                                                || (call.name == "managed_shell"
+                                                    && call.arguments["command"]
+                                                        .as_str()
+                                                        .is_some_and(|cmd| {
+                                                            matches!(
+                                                                cmd.split_whitespace().next(),
+                                                                Some(
+                                                                    "sed"
+                                                                        | "cat"
+                                                                        | "head"
+                                                                        | "grep"
+                                                                        | "rg"
+                                                                )
+                                                            )
+                                                        }));
+                                        if inspection {
+                                            let streak = 1 + recent
+                                                .iter()
+                                                .rev()
+                                                .take_while(|prior| **prior == key)
+                                                .count();
+                                            redirect_inspection = streak >= INSPECTION_REDIRECT_AT;
+                                            inspection_stop |= streak >= INSPECTION_STOP_AT;
                                         }
                                         recent.push_back(key);
                                         // Trial 18: a managed command result
@@ -3539,7 +3579,9 @@ impl AgentLoop {
                                 // The loop-guard nudge is guidance for the model
                                 // only: the recorded transcript keeps the exact
                                 // tool output.
-                                if let Some(nudge) = repeat_nudge {
+                                if redirect_inspection {
+                                    output = "Duplicate inspection omitted. The result is unchanged. Do not repeat this call. Use the earlier result to make the next edit, run a focused check, or report the specific blocker. Continued repetition will stop this run.".into();
+                                } else if let Some(nudge) = repeat_nudge {
                                     output.push_str("\n\n");
                                     output.push_str(nudge);
                                 }

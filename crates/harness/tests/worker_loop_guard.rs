@@ -63,6 +63,36 @@ fn read_call(id: &str) -> ToolCall {
 }
 
 #[test]
+fn unchanged_shell_inspections_stop_after_a_chance_to_recover() {
+    let repo = DisposableRepo::new("loop-guard-shell");
+    repo.write("loop.txt", "stable content\n");
+    let script = Script {
+        turn: AtomicUsize::new(0),
+        nudges: Arc::new(AtomicUsize::new(0)),
+        calls: (0..10)
+            .map(|i| ToolCall {
+                id: format!("inspect-{i}"),
+                name: "managed_shell".into(),
+                arguments: json!({"command":"sed -n '1,2p' loop.txt"}),
+            })
+            .collect(),
+    };
+    let result = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(script)]),
+        ToolRegistry::builtins(),
+    )
+    .run(
+        "inspect the file",
+        ProjectPolicy::scripted(),
+        &context(&repo),
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("identical inspections"));
+}
+
+#[test]
 fn repeated_shell_inspection_survives_intervening_read_windows() {
     let repo = DisposableRepo::new("loop-guard-alternating");
     repo.write("loop.txt", "alpha\nbeta\ngamma\ndelta\n");
