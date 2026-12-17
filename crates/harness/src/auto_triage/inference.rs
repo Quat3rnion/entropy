@@ -31,7 +31,8 @@ Return exactly one JSON object with no Markdown or extra keys. Prefer a single d
 - Keep small, coherent work together: {"kind":"single","specification":{"goal":"...","approach":"...","acceptance_checks":["..."]}}
 - Split independent specialties into 2 to 8 distinct, independently verifiable children: {"kind":"split","specification":{"goal":"...","approach":"...","acceptance_checks":["..."]},"children":[{"title":"...","goal":"...","acceptance_checks":["..."],"depends_on":[]},{"title":"...","goal":"...","acceptance_checks":["..."],"depends_on":[1]}]}. Dependencies are distinct one-based positions of earlier steps only, not IDs. Do not add scope.
 - If necessary details are missing or conflicting, ask for them: {"kind":"clarification","reason":"..."}
-Use short, concrete text. Every acceptance_checks list has 1 to 8 observable checks (512 bytes each), not check results. Combine related checks to stay within the limit. Titles are at most 120 bytes, goal and approach each at most 2048 bytes, and reason at most 512 bytes. Keep the whole answer under 32 KiB. Before answering, check the keys against the selected example. Only the parent specification has an approach. Never include a child ID or a dependency on the current or a later child."#;
+Use short, concrete text. Every acceptance_checks list has 1 to 8 observable checks, not check results. Write each check as one complete, independently readable sentence. Never split a sentence across items. Summarize related requirements so the list covers the whole request, including requested tests and delivery steps.
+Maximum lengths: each check: 128 characters; each goal and approach: 512 characters; each child title: 30 characters; the clarification reason: 128 characters. Aim well below these limits. Keep the whole answer under 32 KiB. Before answering, check the keys against the selected example. Only the parent specification has an approach. Never include a child ID or a dependency on the current or a later child."#;
 
 /// Route one card to one specialist. The user message carries only the card
 /// title, body, acceptance checks, and the candidate list as data; account
@@ -957,6 +958,27 @@ mod tests {
                 let format = &body["response_format"];
                 assert_eq!(format["type"], "json_schema");
                 assert_eq!(format["json_schema"]["strict"], true);
+                let schema = &format["json_schema"]["schema"]["anyOf"];
+                let spec = &schema[0]["properties"]["specification"]["properties"];
+                let child = &schema[1]["properties"]["children"]["items"]["properties"];
+                let prompt = body["messages"][0]["content"].as_str().unwrap();
+                for (field, limit) in [
+                    (
+                        "each check",
+                        &spec["acceptance_checks"]["items"]["maxLength"],
+                    ),
+                    ("each goal and approach", &spec["goal"]["maxLength"]),
+                    ("each child title", &child["title"]["maxLength"]),
+                    (
+                        "the clarification reason",
+                        &schema[2]["properties"]["reason"]["maxLength"],
+                    ),
+                ] {
+                    assert!(
+                        prompt.contains(&format!("{field}: {limit} characters")),
+                        "{field} must match the schema limit of {limit} characters"
+                    );
+                }
                 assert_eq!(
                     format["json_schema"]["schema"]["anyOf"]
                         .as_array()
