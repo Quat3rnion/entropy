@@ -20,8 +20,8 @@
 ## Commands
 
 - After changing controller routes or authorization, run `cargo test -p harness --lib panel_role_hints_match_authorization`. If the expected role hints changed, regenerate them with `managed_shell` arguments `{"command":"ENTROPY_UPDATE_PANEL_FIXTURES=1 cargo test -p harness --lib panel_role_hints_match_authorization","allowed":["web/test/fixtures/controller-route-hints.json"]}`. Review and include the fixture diff, then rerun the check without the update variable.
-- Full Rust suite: `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test --workspace`
-- One integration test: `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test -p harness --test <name> -- --nocapture`
+- In a card worker, keep the supplied `CARGO_HOME`, `TMPDIR` and `CARGO_TARGET_DIR`. Run `cargo test --locked -p harness --lib <filter>` or `cargo test --locked -p harness --test <name>`. The sandbox supplies cached dependencies and a writable checkout target. Do not redirect builds to host paths. For a long build, set `timeout` in the `managed_shell` arguments (up to 900 seconds).
+- On the host only, use `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test --workspace` for the full Rust suite.
 - For storage changes, run the SurrealDB tests locally: `cargo test --locked -p harness --features surrealdb --lib storage --test m105_storage`. Run `cargo test --locked -p harness --features surrealdb --test m105_storage` separately to run the full integration matrix without the `storage` name filter.
 - Format check: `cargo fmt --all -- --check` (format with `cargo fmt --all`)
 - Web: from `web/`, run `npm ci --ignore-scripts`, `npm test`, `npm run build`, and `npm run test:browser`.
@@ -52,7 +52,7 @@
 
 ## Environment quirks
 
-- Keep all scratch builds, fixtures and worktrees under `/arboretum`, never `/tmp`. Set `TMPDIR=/arboretum`. Target directories are large; delete old `entropy-*-target` directories before a full suite if disk is tight.
+- On the host, keep scratch builds, fixtures and worktrees under `/arboretum`, never `/tmp`. Set `TMPDIR=/arboretum` on the host only. A sandbox has its own private temporary directory.
 - Keep `target/`, `web/node_modules/`, and generated Tauri schemas out of Git. Keep `web/dist/` tracked and refresh it when web source changes.
 - The server serves only `/api` by default. Set `ENTROPY_WEB_DIR` to `web/dist` for same-port hosting, or continue to use a separate proxy. The controller needs `ENTROPY_STATE_DIR`, `ENTROPY_LISTEN` and `ENTROPY_CAPACITY`.
 - Agent shells run with `SCHED_IDLE` and the idle I/O class, and child processes inherit both, so every fsync waits behind other host I/O. Run timing tests (m51, m73) as a transient service: `systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536 <cmd>`. A `--scope` still inherits the idle classes. Without `LimitNOFILE` a user unit gets 1024 open files, and the controller and m58 run out of SQLite handles. Start the long-running live host as user units, not from a shell: `systemd-run --user --unit=entropy-live --collect -p WorkingDirectory=$PWD -p LimitNOFILE=65536 -E ENTROPY_STATE_DIR=... -E ENTROPY_LISTEN=... -E ENTROPY_CAPACITY=... $PWD/target/release/entropy-server`, and do the same for the proxy (`entropy-live-proxy`). Restart with `systemctl --user restart entropy-live`.

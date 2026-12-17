@@ -1131,6 +1131,8 @@ pub(crate) fn reserved_env(name: &str) -> bool {
                 | "HOME"
                 | "TMPDIR"
                 | "CARGO_HOME"
+                | "CARGO_INSTALL_ROOT"
+                | "CARGO_NET_OFFLINE"
                 | "CARGO_TARGET_DIR"
                 | "RUSTUP_HOME"
                 | "RUSTUP_TOOLCHAIN"
@@ -1273,7 +1275,10 @@ impl Sandbox {
     pub(crate) fn seed_target(&self, root: &Path, name: &str) -> Result<(), String> {
         if let Some(inputs) = &self.verification_inputs {
             let seed = inputs.join("target");
-            if self.trusted_worktree(root) && seed.is_dir() {
+            if (name == "target" || self.settings.sandbox.mode == Mode::Off)
+                && self.pinned_build_tree(root)
+                && seed.is_dir()
+            {
                 // Worker commands reuse their own private build. A verifier
                 // checkout must never accept a pre-existing target instead.
                 if name == "target" && root.join(name).symlink_metadata().is_ok_and(|m| m.is_dir())
@@ -1300,7 +1305,7 @@ impl Sandbox {
         let Some(inputs) = &self.verification_inputs else {
             return Ok(());
         };
-        if !self.trusted_worktree(root) {
+        if !self.pinned_build_tree(root) {
             return Ok(());
         }
         let seed = inputs.join("web/node_modules");
@@ -1340,11 +1345,16 @@ impl Sandbox {
     // Never grant host execution to the enrolled checkout itself. Check the
     // reverse link too: a candidate can write a plausible .git file.
     pub(crate) fn trusted_worktree(&self, root: &Path) -> bool {
+        self.settings.sandbox.mode == Mode::Off && self.pinned_build_tree(root)
+    }
+
+    // A private copy of the operator's dependency inputs does not require
+    // permission to execute on the host. Keep all other pin checks intact.
+    fn pinned_build_tree(&self, root: &Path) -> bool {
         let Some(pinned) = &self.trusted_checkout else {
             return false;
         };
         if !cfg!(target_os = "linux")
-            || self.settings.sandbox.mode != Mode::Off
             || !self.settings.sandbox.workspace.is_trusted_local()
             || self.settings.network_forbidden()
             || self.settings.plan_mode
@@ -2810,12 +2820,33 @@ impl Sandbox {
             .arg("CARGO_TARGET_DIR")
             .arg(root.join(target));
         if let Some(workstation) = workstation {
+            // Offline builds use the mounted cache, but installed tools must
+            // still go to the agent's writable, persistent home.
             let cargo_home = workstation.home_mount().join(".cargo");
-            plan.env.insert(
-                "CARGO_HOME".to_string(),
-                cargo_home.to_string_lossy().into_owned(),
-            );
-            command.arg("--setenv").arg("CARGO_HOME").arg(cargo_home);
+            let key = if network {
+                "CARGO_HOME"
+            } else {
+                "CARGO_INSTALL_ROOT"
+            };
+            plan.env
+                .insert(key.into(), cargo_home.to_string_lossy().into_owned());
+            command.arg("--setenv").arg(key).arg(cargo_home);
+        }
+        if !network {
+            // Keep the mounted registry and git cache visible. The persistent
+            // home may have no index and cannot fetch one without a network.
+            plan.env.insert("CARGO_NET_OFFLINE".into(), "true".into());
+            command.args(["--setenv", "CARGO_NET_OFFLINE", "true"]);
+        }
+        if target == "target" && self.verification_inputs.is_some() && self.pinned_build_tree(root)
+        {
+            for (name, value) in [
+                ("CARGO_PROFILE_TEST_DEBUG", "0"),
+                ("CARGO_INCREMENTAL", "0"),
+            ] {
+                plan.env.insert(name.into(), value.into());
+                command.args(["--setenv", name, value]);
+            }
         }
         // The home variables above point at the sandbox's copies of the
         // controller's configured toolchain paths, never at its real home.
@@ -4827,6 +4858,27 @@ mod web_seed_tests {
             worktree,
             sandbox,
         }
+    }
+
+    #[test]
+    fn confined_worker_gets_private_dependencies_without_host_execution() {
+        let mut fixture = fixture();
+        fixture.sandbox.settings.sandbox.mode = Mode::Required;
+        fixture.inputs.write("target/debug/deps/fixture", "cached");
+        let root = &fixture.worktree;
+        assert!(!fixture.sandbox.trusted_worktree(root));
+        fixture.sandbox.seed_target(root, "target").unwrap();
+        fixture.seed().unwrap();
+        let private = root.join("target/debug/deps/fixture");
+        assert_eq!(std::fs::read_to_string(&private).unwrap(), "cached");
+        std::fs::write(&private, "worker").unwrap();
+        fixture.sandbox.seed_target(root, "target").unwrap();
+        assert_eq!(std::fs::read_to_string(&private).unwrap(), "worker");
+        assert_eq!(fixture.inputs.read("target/debug/deps/fixture"), "cached");
+        assert!(root.join("web/node_modules/pkg/index.js").is_file());
+        assert!(!fixture.sandbox.trusted_worktree(root));
+        fixture.sandbox.seed_target(root, ".verify-target").unwrap();
+        assert!(!root.join(".verify-target").exists());
     }
 
     #[test]

@@ -415,7 +415,15 @@ cargo clean -p harness -p entropy-cli -p entropy-server -p entropy-client \
 
 Copy the remaining directory to the inputs directory. Never seed from a
 worker or a candidate. Refresh it after dependency or toolchain changes.
-Workers get private copies. Each default verification uses a separate
+Workers in pinned linked worktrees get private copies, including workers
+that run in the Linux sandbox. This does not give them host access. When
+the sandbox blocks network access, Cargo uses the controller's read-only
+registry and Git caches in offline mode. Populate the caches on the host
+with `cargo fetch --locked` before using new dependencies. Keep the supplied
+`CARGO_HOME`, `CARGO_TARGET_DIR` and `TMPDIR` in worker commands. Cargo
+installs still go to the agent's persistent workstation home.
+
+Each default verification uses a separate
 `.verify-target` and runs the tests again. The web checks use the same
 pinned dependencies and run before Rust for eligible web-only changes.
 

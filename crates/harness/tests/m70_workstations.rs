@@ -32,6 +32,43 @@ fn report_overlay_not_run(test: &str) {
 }
 
 #[test]
+fn confined_workstation_can_build_from_the_read_only_registry() {
+    let f = fixture::TerminalFixture::new();
+    f.repo.write(
+        "Cargo.toml",
+        "[package]\nname='workstation-build'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nitoa='1'\n",
+    );
+    f.repo.write(
+        "src/lib.rs",
+        "#[test] fn cached() { assert_eq!(itoa::Buffer::new().format(35), \"35\"); }\n",
+    );
+    f.repo
+        .write("src/main.rs", "fn main() { println!(\"installed\"); }\n");
+    let command = r#"set -e
+echo "cargo=$CARGO_HOME tmp=$TMPDIR target=$CARGO_TARGET_DIR"
+cargo test --quiet
+cargo install --offline --quiet --path .
+test "$CARGO_NET_OFFLINE" = true
+test ! -w "$CARGO_HOME/registry"
+test ! -e "$CARGO_HOME/credentials.toml"
+test -w "$TMPDIR"
+test "$CARGO_TARGET_DIR" = "$PWD/target""#;
+    let output = f
+        .call(
+            "managed_shell",
+            serde_json::json!({
+                "command":command, "allowed":["Cargo.lock"]
+            }),
+        )
+        .unwrap();
+    assert!(output.starts_with("exit 0 "), "{output}");
+    assert!(output.contains("1 passed"), "{output}");
+    let later = f.shell("\"$HOME/.cargo/bin/workstation-build\"");
+    assert!(later.contains("installed"), "{later}");
+    assert!(f.repo.path("target/debug").is_dir());
+}
+
+#[test]
 fn workstations_are_visible_to_the_operator() {
     let f = fixture::TerminalFixture::new();
     let _ = f.shell("printf '%s\\n' \"$HOME\"");
