@@ -62,6 +62,28 @@ pub(crate) struct CandidatePatch {
     pub truncated: bool,
 }
 
+/// Only the independent verifier can use this host opt-in. A profile's
+/// commands always retain their original restrictions. The runner still
+/// checks the linked checkout and every trust exclusion for each phase.
+pub(crate) fn card_verifier(mut sandbox: Sandbox, project_mode: crate::sandbox::Mode) -> Sandbox {
+    if project_mode == crate::sandbox::Mode::Off
+        && sandbox.settings.verification_command()
+            == crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK
+        && sandbox.trusted_checkout.is_some()
+        && sandbox.holds_profile_state()
+        && sandbox.verification_inputs.as_ref().is_some_and(|inputs| {
+            inputs
+                .join("trusted-specialist-verification")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        })
+    {
+        // Profile state forces Required everywhere except a trusted link.
+        sandbox.settings.sandbox.mode = project_mode;
+    }
+    sandbox
+}
+
 fn extended_check(dir: &Path, command: &str, sandbox: &Sandbox) -> bool {
     command == crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK
         && sandbox.trusted_worktree(dir)
@@ -1312,6 +1334,22 @@ printf 'candidate revision verified\n'
         assert!(!super::extended_check(&dir, command, &sandbox));
         state.write("cargo-check-30m", "");
         assert!(super::extended_check(&dir, command, &sandbox));
+        let mut worker = sandbox.clone();
+        worker.settings.sandbox.mode = Mode::Required;
+        worker.settings.sandbox.network = crate::sandbox::Network::None;
+        assert!(!super::card_verifier(worker.clone(), Mode::Off).trusted_worktree(&dir));
+        state.write("trusted-specialist-verification", "");
+        let verifier = super::card_verifier(worker.clone(), Mode::Off);
+        assert!(super::extended_check(&dir, command, &verifier));
+        assert!(!worker.trusted_worktree(&dir));
+        assert!(!verifier.trusted_worktree(&repo.root));
+        assert!(!verifier.trusted_worktree(&other.root));
+        assert!(!super::card_verifier(worker.clone(), Mode::Required).trusted_worktree(&dir));
+        worker.settings.offline = true;
+        assert!(!super::card_verifier(worker.clone(), Mode::Off).trusted_worktree(&dir));
+        worker.settings.offline = false;
+        worker.settings.verification_command = Some("custom".into());
+        assert!(!super::card_verifier(worker, Mode::Off).trusted_worktree(&dir));
         assert!(!super::extended_check(&dir, super::WEB_CHECK, &sandbox));
         assert!(!super::extended_check(&other.root, command, &sandbox));
         sandbox.read_only = true;
@@ -1323,7 +1361,7 @@ printf 'candidate revision verified\n'
         sandbox.settings.offline = false;
         let nested = "bwrap --unshare-all --unshare-user --disable-userns --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --proc /proc /usr/bin/true";
         let mut notices = vec![];
-        let (status, _, log) = run(&dir, nested, &sandbox, &mut notices, None);
+        let (status, _, log) = run(&dir, nested, &verifier, &mut notices, None);
         super::remove_checkout(&repo, &dir).unwrap();
         assert_eq!(status, CheckOutcome::Passed, "{log}");
         assert!(notices.iter().any(|s| s.contains("unconfined")));

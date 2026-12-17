@@ -425,6 +425,15 @@ linked worktree requests a 30-minute build hold. The controller rejects the
 request if its maximum is lower. Remove the file to use the default hold.
 Worker commands and web checks keep their normal limits.
 
+Specialist workers always run in a sandbox. If your tests must start their
+own sandbox, you can let the independent verifier run the default Cargo
+suite on the host. This gives candidate code the controller user's access.
+Only for a trusted project with the checkout pin and settings above, create
+an empty `trusted-specialist-verification` file in its private verification
+inputs directory. This also applies to the web checks that precede Cargo.
+It does not change worker commands or enable custom verification commands
+on the host. Remove the file to withdraw this permission for future runs.
+
 ### Structured automatic triage
 
 For a local OpenAI-compatible provider that supports strict JSON Schema

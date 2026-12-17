@@ -2069,6 +2069,7 @@ fn run_card_inner(
     policy.local_only |= settings.local_only;
     settings.offline |= policy.offline;
     settings.local_only |= policy.local_only;
+    let project_mode = settings.sandbox.mode;
     specialist.restrict_sandbox(&mut settings);
     let mut dispatch_provider = None;
     if let Some(StartSignal::Dispatch { queue_head, .. }) = signal.filter(|_| !assembling) {
@@ -3958,6 +3959,7 @@ fn run_card_inner(
         resources: Some(verify_scope),
         ..Default::default()
     };
+    let sandbox = crate::verifier::card_verifier(sandbox, project_mode);
     if docker_handoff || base.is_some() {
         controller
             .lifecycle
