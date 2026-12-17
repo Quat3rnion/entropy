@@ -264,16 +264,12 @@ mod move_hint_tests {
 
         let mut fixture = Value::Object(fixture);
         fixture.sort_all_objects();
-        let expected = format!("{}\n", serde_json::to_string_pretty(&fixture).unwrap());
-        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../web/test/fixtures/controller-card-moves.json");
-        if std::env::var("ENTROPY_UPDATE_PANEL_FIXTURES").as_deref() == Ok("1") {
-            std::fs::write(&file, expected).unwrap();
-        } else {
-            assert!(
-                std::fs::read_to_string(&file).is_ok_and(|saved| saved == expected),
-                "panel move fixtures differ; set ENTROPY_UPDATE_PANEL_FIXTURES=1 to regenerate"
-            );
+        if std::env::var("ENTROPY_GENERATE_PANEL").as_deref() == Ok("1") {
+            crate::contract_output::write(
+                "controller-card-moves.json",
+                &format!("{}\n", serde_json::to_string_pretty(&fixture).unwrap()),
+            )
+            .unwrap();
         }
     }
 }

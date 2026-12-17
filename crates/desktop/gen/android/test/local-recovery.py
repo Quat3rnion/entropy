@@ -574,7 +574,7 @@ def main():
                         choices=["all", "variants", "startup-exit", "startup-timeout",
                                  "startup-nobundle", "cancel", "mainframe", "back", "a11y"])
     parser.add_argument("--server", default="/home/quaternion/Projects/Entropy/target/release/entropy-server")
-    parser.add_argument("--panel", default="/home/quaternion/Projects/Entropy/web/dist")
+    parser.add_argument("--panel", default="/home/quaternion/Projects/Entropy/target/entropy-web")
     args = parser.parse_args()
     if not re.fullmatch(r"emulator-\d+", SERIAL):
         print("Set ANDROID_SERIAL to a disposable emulator.", file=sys.stderr)

@@ -2,7 +2,7 @@
 # Run the prefixed-proxy battery (5.16): an isolated scratch controller behind prefixed-proxy.cjs,
 # which strips /entropy/ and 404s everything else. Never touches the live host and never deletes a
 # caller-provided path: the scratch state is a fresh mktemp child under /arboretum. Stops only its own PIDs.
-#   DIST=<panel dir to serve> (default $WEB/dist)   SKIP_BUILD=1 serves an existing DIST without building
+#   DIST=<panel dir to serve> (default $WEB/../target/entropy-web)   SKIP_BUILD=1 serves an existing DIST without building
 #   CONTROLLER_PORT=18095  PROXY_PORT=18096  ENTROPY_BIN=<controller binary>
 # Without SKIP_BUILD the panel is built first, so a missing dist is not an error. The push test needs the
 # build-time push settings; export VITE_* before building.
@@ -10,7 +10,7 @@ set -euo pipefail
 WEB="$(cd "$(dirname "$0")/../.." && pwd)"
 BIN="${ENTROPY_BIN:-$WEB/../target/release/entropy-server}"
 CPORT="${CONTROLLER_PORT:-18095}"; PPORT="${PROXY_PORT:-18096}"
-DIST="${DIST:-$WEB/dist}"
+DIST="${DIST:-$WEB/../target/entropy-web}"
 [ -x "$BIN" ] || { echo "controller binary not found: $BIN (set ENTROPY_BIN)" >&2; exit 2; }
 SCRATCH="$(mktemp -d /arboretum/entropy-prefix-XXXXXX)" || { echo "cannot create a scratch child under /arboretum" >&2; exit 2; }
 mkdir -p "$SCRATCH/state" "$SCRATCH/tmp"

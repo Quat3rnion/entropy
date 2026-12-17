@@ -1,6 +1,8 @@
-import type { components, paths } from "./generated.js";
+// Generated contract types live in the ignored dist directory; `generate`
+// rebuilds them from the controller's OpenAPI contract on every build.
+import type { components, paths } from "../dist/generated.js";
 import { readEvents } from "./sse.js";
-export type { components, paths } from "./generated.js";
+export type { components, paths } from "../dist/generated.js";
 
 type Schemas = components["schemas"];
 export type ChatEvent =

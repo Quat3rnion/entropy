@@ -40,7 +40,7 @@ function assertDisjoint(r, names = ['header', 'jobs', 'rail', 'drawer', 'foot'],
 }
 
 const fakeRun = (i, now = new Date().toISOString()) => ({id: `run-mock-${i}`, card_id: `card-mock-${i}`, attempt_id: `attempt-mock-${i}`, worker: `worker-with-a-rather-long-name-${i}`, state: 'active', terminal: null, last_heartbeat: now, failures: 0});
-const {roles} = require('../../fixtures/controller-route-hints.json');
+const {roles} = require('../../../../target/entropy-contracts/controller-route-hints.json');
 const json = (route, body, status = 200) => {
   if (new URL(route.request().url()).pathname === '/api/auth/state' && body?.principal && !body.route_hints) {
     body = {...body, route_hints: roles[body.principal.role]?.hints ?? null};

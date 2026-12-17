@@ -55,6 +55,12 @@ See [[Home]], [Home](Home#valid-references), and [Install](https://github.com/Qu
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_panel_routes_include_streams_but_not_native_launch_controls(self):
+        result = self.check("Open `/api/chat/stream` and `/api/phone/status`.")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertIn("Home.md:1: unknown API route `/api/phone/status`", result.stderr)
+
     def test_missing_files_and_other_identifiers_fail(self):
         result = self.check("""\
 See `scripts/missing.sh`, `plan_readdy`, and `turn_metre`.

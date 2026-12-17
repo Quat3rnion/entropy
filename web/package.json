@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test test/*.test.js",
+    "contracts": "node test/contracts.cjs",
+    "test": "npm run contracts && node --test test/*.test.js",
     "test:browser": "node test/browser/run.cjs"
   },
   "devDependencies": {

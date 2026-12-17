@@ -84,6 +84,23 @@ done
 [ -s "$stage/controller/web/index.html" ]
 grep -q doctype "$stage/controller/web/index.html"
 
+# Without the override the lane must stage the repository's fixed panel build
+# output, target/entropy-web, byte for byte.
+default_panel="$scratch/repo/target/entropy-web"
+mkdir -p "$default_panel"
+cp --parents scripts/release-windows.sh LICENSE THIRD_PARTY_NOTICES.md \
+  crates/desktop/icons/icon.ico packaging/windows/entropy.nsi "$scratch/repo/"
+printf '<!doctype html> default panel fixture\n' > "$default_panel/index.html"
+ENTROPY_WINDOWS_SKIP_BUILD=1 \
+  ENTROPY_WINDOWS_STAGE_DIR="$stage" \
+  CARGO_TARGET_DIR="$target" \
+  ENTROPY_RELEASE_TAG="v9.9.9" \
+  bash "$scratch/repo/scripts/release-windows.sh" "$out"
+cmp -s "$stage/controller/web/index.html" "$default_panel/index.html" || {
+  echo 'The default lane did not stage target/entropy-web.' >&2
+  exit 1
+}
+
 if command -v makensis > /dev/null 2>&1; then
   # The lane compiled the installer above; inspect it when a tool exists.
   [ -s "$out/entropy-windows-x86_64-setup.exe" ] || {

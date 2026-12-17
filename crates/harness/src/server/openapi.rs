@@ -1,5 +1,21 @@
 //! OpenAPI projection of the controller route catalogue.
 use serde_json::{json, Map, Value};
+use std::sync::OnceLock;
+
+static SERVED: OnceLock<String> = OnceLock::new();
+
+/// The canonical wire format of the contract: pretty JSON with one trailing
+/// newline. The served route and the saved artifact stay byte-identical.
+pub fn canonical_wire(document: &Value) -> String {
+    format!("{}\n", serde_json::to_string_pretty(document).unwrap())
+}
+
+/// The OpenAPI document the controller serves: generated from the route
+/// catalogue once, then cached. Replacing the saved artifact with this keeps
+/// the served bytes and the catalogue in step without a build-time include.
+pub fn served() -> &'static str {
+    SERVED.get_or_init(|| canonical_wire(&document()))
+}
 
 pub fn excluded_operations() -> impl Iterator<Item = (&'static str, &'static str)> {
     super::routes::operations()

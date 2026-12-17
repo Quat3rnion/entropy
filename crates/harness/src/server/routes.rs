@@ -730,7 +730,7 @@ mod tests {
     fn panel_role_hints_match_authorization() {
         use crate::controller::Controller;
         use serde_json::{json, Map, Value};
-        use std::{path::Path, sync::Arc};
+        use std::sync::Arc;
 
         let controller =
             Controller::open_fixture(&Controller::scratch("route-role-hints"), 1).unwrap();
@@ -811,16 +811,10 @@ mod tests {
         }
         let mut fixture = json!({"roles":fixtures});
         fixture.sort_all_objects();
-        let expected = format!("{fixture}\n");
-        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../web/test/fixtures/controller-route-hints.json");
-        if std::env::var("ENTROPY_UPDATE_PANEL_FIXTURES").as_deref() == Ok("1") {
-            std::fs::write(&file, expected).unwrap();
-        } else {
-            assert!(
-                std::fs::read_to_string(&file).is_ok_and(|saved| saved == expected),
-                "panel role fixtures differ; set ENTROPY_UPDATE_PANEL_FIXTURES=1 to regenerate"
-            );
+        if std::env::var("ENTROPY_GENERATE_PANEL").as_deref() == Ok("1") {
+            use crate::contract_output::write;
+            write("controller-route-hints.json", &format!("{fixture}\n")).unwrap();
+            write("openapi.json", crate::server::openapi::served()).unwrap();
         }
     }
 }

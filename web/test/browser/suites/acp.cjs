@@ -29,7 +29,7 @@ module.exports = suite('acp', [
   }},
   {name: 'ACP model lookup follows the agent and profile and never silently replaces a selection', viewports, needs: ['project'], allowResourceErrors: true, fn: async t => {
     const F = fake(t), {page} = t, calls = [], prompts = [];
-    const hints = require('../../fixtures/controller-route-hints.json').roles.operator.hints;
+    const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles.operator.hints;
     await F.json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
       principal: {id: 'op', name: 'Operator', role: 'operator'}, route_hints: hints});
     await F.json('GET /api/acp/agents', ['first', 'second'].map(name => ({name, command: 'example', args: [], env_names: []})));
@@ -98,7 +98,7 @@ module.exports = suite('acp', [
   {name: 'ACP registration, prompt, live transcript, resume and Stop', viewports, needs: ['project'], allowResourceErrors: true, fn: async t => {
     const F = fake(t), page = t.page, id = 'ses-acp', at = '2026-12-01T10:00:00Z';
     const rows = [], sessions = [], transcript = [], requests = [];
-    const hints = require('../../fixtures/controller-route-hints.json').roles.admin.hints;
+    const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles.admin.hints;
     await F.json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
       principal: {id: 'admin', name: 'Admin', role: 'admin'}, route_hints: hints});
     const lookups = [];

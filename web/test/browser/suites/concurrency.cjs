@@ -4,7 +4,7 @@ const {suite, assert, BASE} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'concurrency');
 const {json} = require('./_shared.cjs');
-const {roles} = require('../../fixtures/controller-route-hints.json');
+const {roles} = require('../../../../target/entropy-contracts/controller-route-hints.json');
 const H = require('./orchestrator.cjs').helpers;
 
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };

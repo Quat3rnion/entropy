@@ -2,6 +2,13 @@
 # Check GitHub workflow and dependency policy. Requires Python 3.11+ and PyYAML.
 set -eu
 if [ "$#" -eq 0 ]; then
+  generated=$(git ls-files -- web/dist web/test/fixtures/controller-{route-hints,card-moves}.json \
+    crates/harness/src/server/openapi.json clients/ts/src/generated.ts clients/ts/dist \
+    target/entropy-contracts target/entropy-web)
+  if [ -n "$generated" ]; then
+    printf 'Remove generated files from the Git index:\n%s\n' "$generated" >&2
+    exit 1
+  fi
   shopt -s nullglob
   set -- .github/workflows/*.yml .github/workflows/*.yaml
 fi

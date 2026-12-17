@@ -4,7 +4,7 @@ const {json} = require('./_shared.cjs');
 
 async function openAgents(t, role, isNew = false) {
   const fake = controller(t.page, 'agent-policy');
-  const hints = require('../../fixtures/controller-route-hints.json').roles[role].hints;
+  const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles[role].hints;
   const project = t.data.projectId;
   const definition = {
     name: 'checker', soul_md: '', system_prompt: 'Check the result.',

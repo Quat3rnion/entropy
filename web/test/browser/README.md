@@ -1,7 +1,9 @@
 # Browser test battery
 
 Playwright (`playwright-core`) tests that drive headless Chromium against the built UI.
-Run from `web/`.
+Run from `web/`. The runner uses Cargo to generate the route catalogue and
+workflow fixtures in `../target/entropy-contracts/`. The scratch script
+builds the panel in `../target/entropy-web/` unless you set `SKIP_BUILD=1`.
 
 ```
 npm run test:browser                                   # BASE_URL, default http://127.0.0.1:18091/
@@ -20,7 +22,7 @@ API and must only target a scratch controller.
 ## Shared fake controller
 
 Suites do not call `page.route` for `/api`. They register fixtures through `fake-controller.cjs` by operation: the method and
-path template of the controller's route catalogue (`crates/harness/src/server/openapi.json`).
+path template of the controller's route catalogue (`target/entropy-contracts/openapi.json`).
 
 ```
 const {controller} = require('../fake-controller.cjs');

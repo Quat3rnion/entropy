@@ -6,9 +6,9 @@
   "types": "./dist/index.d.ts",
   "files": ["dist"],
   "scripts": {
-    "build": "bun run generate --check && tsc",
+    "build": "bun run generate && tsc",
     "test": "bun test",
-    "generate": "openapi-typescript ../../crates/harness/src/server/openapi.json -o src/generated.ts"
+    "generate": "cargo run --locked -p harness --example generate_openapi && openapi-typescript ../../target/entropy-contracts/openapi.json -o dist/generated.d.ts"
   },
   "devDependencies": {
     "openapi-typescript": "7.13.0",

@@ -133,7 +133,7 @@ module.exports = suite('m722', [
   // ---------- 4. auto-run ----------
   {name: 'm722 card: explicit ACP runs use only the selected registration and advertised model, without fallback', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, fn: async t => {
     const F = fake(t.page), calls = [], models = '/api/projects/{project}/acp/models';
-    const hints = require('../../fixtures/controller-route-hints.json').roles.operator.hints;
+    const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles.operator.hints;
     await F.json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
       principal: {id: 'op', name: 'Operator', role: 'operator'}, route_hints: hints});
     await F.json('GET /api/board/meta', {project: t.data.projectId, total: 0, cards: {}});

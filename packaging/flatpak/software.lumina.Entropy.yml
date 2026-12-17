@@ -30,7 +30,7 @@ modules:
       - install -Dm644 LICENSE /app/share/licenses/Entropy/LICENSE
       - install -Dm644 THIRD_PARTY_NOTICES.md /app/share/licenses/Entropy/THIRD_PARTY_NOTICES.md
       - mkdir -p /app/lib/Entropy/controller
-      - cp -a web/dist /app/lib/Entropy/controller/web
+      - cp -a target/entropy-web /app/lib/Entropy/controller/web
       - install -Dm644 packaging/flatpak/software.lumina.Entropy.desktop /app/share/applications/software.lumina.Entropy.desktop
       - install -Dm644 packaging/flatpak/software.lumina.Entropy.metainfo.xml /app/share/metainfo/software.lumina.Entropy.metainfo.xml
       - install -Dm644 crates/desktop/icons/entropy.svg /app/share/icons/hicolor/scalable/apps/software.lumina.Entropy.svg

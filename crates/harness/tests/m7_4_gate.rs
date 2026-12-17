@@ -105,10 +105,5 @@ fn discord_and_board_operator_gate() {
          No private context appeared in any channel reply.\n",
         feature.id
     );
-    std::fs::write(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/evidence/M7.4-gate.md"),
-        evidence,
-    )
-    .unwrap();
+    println!("{evidence}");
 }

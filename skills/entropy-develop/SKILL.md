@@ -42,11 +42,10 @@ Done when the diff contains no unrelated files, permission, dependency, or secre
   - Run `cargo run -p harness --example generate_openapi`.
   - Run `cargo test -p harness --test m95_openapi`.
   - Run `npm run generate` from `clients/ts/`.
-- When a role or card transition changes, refresh the route-hint fixture.
-  - Run `ENTROPY_UPDATE_PANEL_FIXTURES=1 cargo test -p harness --lib -- hint`.
-- When web source changes, build it. Keep the tracked `web/dist/` output in sync.
+- When a role or card transition changes, run `npm --prefix web run contracts`.
+- When web source changes, run `npm --prefix web run build`. Reuse seeded dependencies in offline workstations.
 
-Done when generated files, fixtures, and shipped assets match the source change.
+Done when the checks pass and the diff contains only source inputs, not generated output.
 
 ## 5. Verify the changed surface
 

@@ -39,6 +39,8 @@ mod codex_version;
 pub mod command;
 pub mod compaction;
 pub mod concurrency;
+#[cfg(test)]
+mod contract_output;
 pub mod controller;
 mod custom_commands;
 pub mod delegation;

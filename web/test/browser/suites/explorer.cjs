@@ -1,4 +1,4 @@
-const cardMoves = require('../../fixtures/controller-card-moves.json');
+const cardMoves = require('../../../../target/entropy-contracts/controller-card-moves.json');
 // File explorer, path picker, kanban sections with drag and keyboard moves, and the dependency graph.
 // Tests named WRITE create data through the API or the UI of a SCRATCH controller (ALLOW_WRITES=1). The rest only read,
 // and mock refusals or delays in the browser with page.route, so no write reaches the controller.

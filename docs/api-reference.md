@@ -1,6 +1,6 @@
 # HTTP API reference
 
-The controller serves `/api` only. A static host serves `web/dist` and proxies
+The controller serves `/api` only. A static host serves `target/entropy-web` and proxies
 `/api` to the controller. Responses are JSON except for streams and file
 content. Write requests take a JSON body unless noted. Identifiers in request bodies come from loaded lists in the
 UI; no manually typed ID is required.

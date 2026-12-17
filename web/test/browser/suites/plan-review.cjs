@@ -345,7 +345,7 @@ module.exports = suite('plan-review', [
   }},
   {name: 'card-graph for a Viewer: the ghost graph previews read-only and generation stays disabled with the route-hint reason', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     const fake = controller(t.page, 'plan-review');
-    const hints = require('../../fixtures/controller-route-hints.json').roles.viewer.hints;
+    const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles.viewer.hints;
     await fake.route('GET /api/auth/state', r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'u-viewer', name: 'viewer', role: 'viewer'}, route_hints: hints}));
     const plan = artifact({state: 'approved', review: {action: 'approve', reviewer: 'operator', rationale: null, revision: 'a1'.padEnd(64, '0'), at: iso()},
       steps: [

@@ -7,8 +7,11 @@
 #
 #   ENTROPY_WINDOWS_SKIP_BUILD=1  test lane: no cargo or npm; the inputs
 #                                 must already exist under CARGO_TARGET_DIR
-#                                 and the web dist directory.
-#   ENTROPY_WINDOWS_WEB_DIST      web dist directory (test lane only).
+#                                 and in the panel build output directory.
+#   ENTROPY_WINDOWS_WEB_DIST      panel build directory (test lane only).
+#                                 The panel build always writes the fixed
+#                                 target/entropy-web, independent of
+#                                 CARGO_TARGET_DIR.
 #   ENTROPY_WINDOWS_STAGE_DIR     keep a copy of the staged tree there.
 set -euo pipefail
 
@@ -16,7 +19,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 output="$(realpath -m "${1:?Usage: release-windows.sh OUTPUT_DIRECTORY}")"
 cd "$root"
 target="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
-web_dist="${ENTROPY_WINDOWS_WEB_DIST:-web/dist}"
+web_dist="${ENTROPY_WINDOWS_WEB_DIST:-target/entropy-web}"
 version="${ENTROPY_RELEASE_TAG:?Set ENTROPY_RELEASE_TAG to the release tag.}"
 version="${version#v}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {

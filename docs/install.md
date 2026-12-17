@@ -11,7 +11,7 @@ PREFIX=/opt/entropy ENTROPY_STATE_DIR=/var/lib/entropy ./scripts/install.sh
 ```
 
 The script builds release binaries, installs `entropy` and `entropy-server`,
-copies `web/dist` when present, creates the state directory, and writes a
+builds and installs the panel, creates the state directory, and writes a
 systemd unit. Start with:
 
 ```sh

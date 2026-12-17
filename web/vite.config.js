@@ -28,5 +28,6 @@ const keepStyleLast = {
 export default defineConfig({
   base: './',
   plugins: [svelte(), keepStyleLast], server: {proxy}, preview: {proxy},
-  build: {cssCodeSplit: false}, experimental: {renderBuiltUrl: relativeInJs}
+  build: {outDir: '../target/entropy-web', emptyOutDir: true, cssCodeSplit: false},
+  experimental: {renderBuiltUrl: relativeInJs}
 });

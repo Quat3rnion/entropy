@@ -8,18 +8,18 @@
 - Edit user docs in `wiki/` and run `python3 scripts/check-wiki.py`. The GitHub wiki is a generated mirror; do not edit it directly after setup.
 - Research and direction: `docs/harness-gap-review.md`, `docs/kanban-workflow.md`, `docs/ui-research.md`, `docs/commands-and-extensions-research.md`, `docs/visual-direction.md`.
 - GitLab remote is `ssh://git@git.space.home:2222/Quaternion/entropy.git` (project `Quaternion/entropy`). If an issue cannot be created, say so on the kanban card instead of retrying repeatedly.
-- Commit and push every completed task before moving on. Subagents must leave their work unstaged and report it; the parent commits it after verification. Generated `web/dist` output is tracked here, so refresh it when the web build changes.
+- Commit and push every completed task before moving on. Subagents must leave their work unstaged and report it; the parent commits it after verification. Commit source inputs and lockfiles, not generated output.
 
 ## Layout
 
 - Rust workspace: `crates/harness` (library with all services), `crates/cli` (`entropy-cli`), `crates/server` (`entropy-server`).
 - `Controller::open` uses SQLite by default. For an optional SurrealDB installation or storage test, see `docs/install.md` and `docs/evidence/M105-surrealdb.txt`. Board events stay in SQLite.
 - `crates/harness/src/server.rs` is the API used by both CLI and web. `web/` is a Svelte 5 + Vite app; its browser suite is in `web/test/browser/`.
-- Tests regenerate `docs/evidence/M1.5-gate.md`, `M2.5-gate.txt` and `M7.4-gate.md` with fresh IDs; commit them after the final verification run.
+- Keep the historical reports in `docs/evidence/`. Use `cargo test ... -- --show-output` for fresh gate reports.
 
 ## Commands
 
-- After changing controller routes or authorization, run `cargo test -p harness --lib panel_role_hints_match_authorization`. If the expected role hints changed, regenerate them with `managed_shell` arguments `{"command":"ENTROPY_UPDATE_PANEL_FIXTURES=1 cargo test -p harness --lib panel_role_hints_match_authorization","allowed":["web/test/fixtures/controller-route-hints.json"]}`. Review and include the fixture diff, then rerun the check without the update variable.
+- After changing controller routes or authorization, run `cargo test --locked -p harness --test m95_openapi` and `npm --prefix web run contracts`. The latter checks role hints and card transitions and writes test inputs under `target/entropy-contracts/`. Web tests run this step automatically.
 - In a card worker, keep the supplied `CARGO_HOME`, `TMPDIR` and `CARGO_TARGET_DIR`. Run `cargo test --locked -p harness --lib <filter>` or `cargo test --locked -p harness --test <name>`. The sandbox supplies cached dependencies and a writable checkout target. Do not redirect builds to host paths. For a long build, set `timeout` in the `managed_shell` arguments (up to 900 seconds).
 - On the host only, use `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test --workspace` for the full Rust suite.
 - For storage changes, run the SurrealDB tests locally: `cargo test --locked -p harness --features surrealdb --lib storage --test m105_storage`. Run `cargo test --locked -p harness --features surrealdb --test m105_storage` separately to run the full integration matrix without the `storage` name filter.
@@ -31,7 +31,7 @@
 
 ### Verifying a web change in a card run
 
-- Build `web/dist` one time, then reuse it. Do not delete `web/dist/assets` and rebuild for each check. `npm run build` is slow and a card run has a turn limit.
+- Reuse seeded `web/node_modules/` in a card run. `npm ci` removes it before downloading replacements. Build once with `npm --prefix web run build` and reuse `target/entropy-web/` with `SKIP_BUILD=1` for the scratch suite. If Chromium is missing and `request_install` is available, request the pinned browser and wait for the operator decision.
 - To check the UI, run the browser suite (`test/browser/scratch.sh` builds, seeds and runs against one scratch controller; or `BASE_URL=... npm run test:browser` against a controller that is already running). Do not write one-off Playwright probe scripts; add or change a suite in `web/test/browser/`.
 - Keep one scratch controller for the whole check. Do not stop and start a controller between checks.
 - The `attributed_edit` tool reports what each edit changed. Do not run `git status` or `git diff` after every edit to confirm it.
@@ -47,14 +47,14 @@
 - Pin each direct npm dependency to an exact version. Resolve lockfile changes with `npm install --package-lock-only --ignore-scripts --before="$(date -u -d '7 days ago' +%FT%TZ)"`. Use `npm ci --ignore-scripts` to install. No install scripts are approved.
 - Select versions that have been public for at least seven days, including transitive versions. Check the uncommitted locks with `python3 scripts/dependency_cooldown.py --as-of "$(date -u +%FT%TZ)"`. CI uses the introducing commit's date. Keep the main-branch baseline unchanged.
 - A Rust security fix can skip the cooldown only when cargo-deny confirms it fixes the listed RustSec advisories. In `packaging/dependency-security-fixes.toml`, record the exact versions, comparison commit, advisory IDs, reason and last date before the exception expires. The expiry limits when the version can first enter a lockfile.
-- Keep build and dependency artifacts out of Git: `clients/ts/node_modules/`, `clients/ts/dist/`, `sdk/plugin-ts/node_modules/` and `tools/ci/node_modules/` are ignored. The only tracked generated client output is `clients/ts/src/generated.ts`; regenerate it with `bun run generate` from `clients/ts` and never hand-edit it. The client build enforces this with `generate --check`.
+- Keep dependencies and generated types out of Git. Edit the route catalogue and `openapi_schemas.json`, then run `npm run build` in `clients/ts/`.
 - Run `npm audit signatures` and `npm audit --audit-level=high` in the affected npm packages. Every Rust advisory exception in `packaging/deny.toml` needs an ID, a reason, and a `YYYY-MM-DD` expiry date. For a yank, use the exact crate and version as the ID and put the expiry in `packaging/dependency-yank-exceptions.toml`.
 
 ## Environment quirks
 
 - On the host, keep scratch builds, fixtures and worktrees under `/arboretum`, never `/tmp`. Set `TMPDIR=/arboretum` on the host only. A sandbox has its own private temporary directory.
-- Keep `target/`, `web/node_modules/`, and generated Tauri schemas out of Git. Keep `web/dist/` tracked and refresh it when web source changes.
-- The server serves only `/api` by default. Set `ENTROPY_WEB_DIR` to `web/dist` for same-port hosting, or continue to use a separate proxy. The controller needs `ENTROPY_STATE_DIR`, `ENTROPY_LISTEN` and `ENTROPY_CAPACITY`.
+- Keep `target/`, `web/node_modules/`, and generated Tauri schemas out of Git.
+- The server serves only `/api` by default. Set `ENTROPY_WEB_DIR` to `target/entropy-web` for same-port hosting, or use a separate proxy. The controller needs `ENTROPY_STATE_DIR`, `ENTROPY_LISTEN` and `ENTROPY_CAPACITY`.
 - Agent shells run with `SCHED_IDLE` and the idle I/O class, and child processes inherit both, so every fsync waits behind other host I/O. Run timing tests (m51, m73) as a transient service: `systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536 <cmd>`. A `--scope` still inherits the idle classes. Without `LimitNOFILE` a user unit gets 1024 open files, and the controller and m58 run out of SQLite handles. Start the long-running live host as user units, not from a shell: `systemd-run --user --unit=entropy-live --collect -p WorkingDirectory=$PWD -p LimitNOFILE=65536 -E ENTROPY_STATE_DIR=... -E ENTROPY_LISTEN=... -E ENTROPY_CAPACITY=... $PWD/target/release/entropy-server`, and do the same for the proxy (`entropy-live-proxy`). Restart with `systemctl --user restart entropy-live`.
 - Use the newest crate version that meets the dependency cooldown. Check `cargo search <crate> --limit 1` before adding a crate.
 - For tests with loopback fixtures, set `NO_PROXY=127.0.0.1,localhost` and `no_proxy=127.0.0.1,localhost` inside the transient `systemd-run` user service. Also pass `--setenv=PATH` (or `-E PATH`): the user manager's default PATH has no `~/.cargo/bin`, so m38 cannot find `rust-analyzer`.
