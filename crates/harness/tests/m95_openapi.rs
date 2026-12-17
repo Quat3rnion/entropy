@@ -4,6 +4,44 @@ use serde_json::Value;
 const SPEC: &str = include_str!("../src/server/openapi.json");
 
 #[test]
+fn openapi_matches_panel_route_inventory() {
+    use std::collections::BTreeSet;
+
+    let spec: Value = serde_json::from_str(SPEC).unwrap();
+    let mut operations = BTreeSet::new();
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        for method in item.as_object().unwrap().keys() {
+            if matches!(
+                method.as_str(),
+                "get" | "put" | "post" | "delete" | "patch" | "head" | "options" | "trace"
+            ) {
+                operations.insert((method.to_ascii_uppercase(), path.clone()));
+            }
+        }
+    }
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../web/test/fixtures/controller-route-hints.json"
+    ))
+    .unwrap();
+    for (role, data) in fixture["roles"].as_object().unwrap() {
+        let hints: BTreeSet<_> = data["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hint| {
+                (
+                    hint["method"].as_str().unwrap().to_owned(),
+                    hint["path"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        if let Some(route) = operations.symmetric_difference(&hints).next() {
+            panic!("OpenAPI and {role} panel routes differ at {route:?}. Check the router, then regenerate web/test/fixtures/controller-route-hints.json with ENTROPY_UPDATE_PANEL_FIXTURES=1 cargo test -p harness --lib panel_role_hints_match_authorization (see AGENTS.md).");
+        }
+    }
+}
+
+#[test]
 fn openapi_matches_controller_router() {
     let generated = format!(
         "{}\n",
