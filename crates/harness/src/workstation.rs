@@ -35,7 +35,7 @@ pub(crate) struct Workstation {
 
 pub(crate) struct Run {
     workstation: Workstation,
-    _activity: File,
+    _activity: WorkstationLock,
     dir: Option<PathBuf>,
     base: Tree,
     generation: String,
@@ -130,7 +130,17 @@ fn copy(source: &Path, dest: &Path) -> Result<(), String> {
     }
 }
 
-fn flock(path: &Path, mode: libc::c_int) -> io::Result<File> {
+pub(crate) struct WorkstationLock(File);
+
+impl Drop for WorkstationLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can retain the open file description until
+        // exec. Release our flock now rather than waiting for the last close.
+        let _ = self.0.unlock();
+    }
+}
+
+fn flock(path: &Path, mode: libc::c_int) -> io::Result<WorkstationLock> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -141,7 +151,7 @@ fn flock(path: &Path, mode: libc::c_int) -> io::Result<File> {
         .open(path)?;
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
-            return Ok(file);
+            return Ok(WorkstationLock(file));
         }
         let err = io::Error::last_os_error();
         if err.kind() != ErrorKind::Interrupted {
@@ -150,11 +160,11 @@ fn flock(path: &Path, mode: libc::c_int) -> io::Result<File> {
     }
 }
 
-fn lock(path: &Path) -> Result<File, String> {
+fn lock(path: &Path) -> Result<WorkstationLock, String> {
     flock(path, libc::LOCK_EX).map_err(error)
 }
 
-fn try_exclusive(path: &Path) -> Result<File, String> {
+fn try_exclusive(path: &Path) -> Result<WorkstationLock, String> {
     flock(path, libc::LOCK_EX | libc::LOCK_NB).map_err(|err| {
         if err.kind() == ErrorKind::WouldBlock {
             RESTORE_BUSY.into()
@@ -530,7 +540,7 @@ impl Workstation {
         result
     }
 
-    fn home_lock(&self) -> Result<File, String> {
+    fn home_lock(&self) -> Result<WorkstationLock, String> {
         let guard = lock(&self.dir.join("home.lock"))?;
         check_restore_pending(&self.dir)?;
         Ok(guard)
@@ -924,7 +934,7 @@ impl Run {
         self.dir.as_ref().expect("overlay available").join("work")
     }
 
-    pub(crate) fn before_command(&self) -> Result<File, String> {
+    pub(crate) fn before_command(&self) -> Result<WorkstationLock, String> {
         let guard = self.workstation.home_lock()?;
         self.workstation.inbox()?;
         self.workstation.ensure_quota(&self.upper())?;
@@ -1173,4 +1183,22 @@ fn merge(
         }
     }
     Ok(conflicts)
+}
+
+#[test]
+fn guard_releases_lock_even_when_a_spawn_inherits_the_descriptor() {
+    let dir = crate::fixture::DisposableRepo::new("workstation-lock");
+    let path = dir.path("home.lock");
+    for mode in [libc::LOCK_SH, libc::LOCK_EX] {
+        let owner = flock(&path, mode).unwrap();
+        // A duplicate shares the open file description just like a forked
+        // child's descriptor before exec, without timing a real spawn.
+        let inherited = owner.0.try_clone().unwrap();
+        assert_eq!(try_exclusive(&path).err().as_deref(), Some(RESTORE_BUSY));
+        drop(owner);
+        let next = try_exclusive(&path).unwrap();
+        drop(inherited);
+        assert_eq!(try_exclusive(&path).err().as_deref(), Some(RESTORE_BUSY));
+        drop(next);
+    }
 }
