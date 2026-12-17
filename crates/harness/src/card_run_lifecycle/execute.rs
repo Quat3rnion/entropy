@@ -1729,14 +1729,6 @@ fn run_card_inner(
     {
         return Err("The scheduled card is not owned by this profile.".into());
     }
-    let specialist = Arc::new(
-        controller
-            .profiles
-            .get(&card.project_id, &card.owner_profile)?,
-    );
-    if specialist.archived && queued.is_none() {
-        return Err("The owner profile is archived. Select another profile.".into());
-    }
     if card.recipe.is_some() {
         return Err("Use the recipe runner for this card.".into());
     }
@@ -1785,6 +1777,32 @@ fn run_card_inner(
         .board
         .child_assignment(card_id)
         .map_err(|e| e.to_string())?;
+    let card = if !comparing
+        && queued.is_none()
+        && rework.is_none()
+        && assignment.is_none()
+        && run.expected_profile.is_none()
+        && run.agent.is_none()
+        && run.acp.is_none()
+        && !matches!(
+            signal,
+            Some(StartSignal::Dispatch {
+                queue_head: Some(_),
+                ..
+            })
+        ) {
+        controller.route_specialist(card, !run.offline)?
+    } else {
+        card
+    };
+    let specialist = Arc::new(
+        controller
+            .profiles
+            .get(&card.project_id, &card.owner_profile)?,
+    );
+    if specialist.archived && queued.is_none() {
+        return Err("The owner profile is archived. Select another profile.".into());
+    }
     let ((selected, worker_profile), _agent_use) =
         controller.agents.pin_agent_use(&card.project_id, || {
             let specialist_agent = specialist

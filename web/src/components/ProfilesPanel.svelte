@@ -9,7 +9,7 @@
   import {api, enc, post, put} from '../lib/api.js';
   import {opener, revealEditor, returnFocus} from '../lib/reveal.js';
   import {ui, need, submit} from '../lib/store.svelte.js';
-  import {profileNameProblem, profilesPath} from '../lib/profiles.js';
+  import {profileAssignment, profileNameProblem, profilesPath} from '../lib/profiles.js';
   import {targetLabel} from '../lib/phaseModels.js';
   import {eventPath} from '../lib/eventMemory.js';
   import {PERMISSIONS, PERMISSION_FIELDS, rulesProblem} from '../lib/orchestrator.js';
@@ -23,6 +23,11 @@
     .map(name => ({value: name, label: name})));
   const skillName = id => choices?.skills?.find(skill => skill.id === id)?.name ?? 'Unavailable skill';
   const nameProblem = $derived(draft ? profileNameProblem(draft.name) : '');
+  let assignmentText = $state('');
+  const assignment = $derived(draft && !cloning ? profileAssignment(
+    draft.agent === choices?.orchestrator ? {...draft, agent: ''} : draft, assignmentText
+  ) : {rules: [], problem: ''});
+  const needsAgent = $derived(draft?.auto_assign && !draft.agent?.trim());
   // Rules are edited as rows (tool pattern and permission) or as JSON. A row keeps every other field of its rule unchanged, so resource
   // matchers and legacy patterns round-trip. JSON is the way to add resource matchers here.
   const jsonProblem = text => { try { const v = JSON.parse(text); return Array.isArray(v) && v.every(r => r && typeof r === 'object' && !Array.isArray(r)) ? '' : 'Enter tool rules as a JSON array of objects.'; } catch { return 'Enter valid JSON for the tool rules.'; } };
@@ -62,8 +67,10 @@
     writeError = ''; nameTouched = false;
     cloning = clone;
     editing = row?.id ?? '';
+    assignmentText = (row?.assignment_rules ?? []).join('\n');
     draft = {
       name: clone ? '' : row?.name ?? '', description: row?.description ?? '', avatar: row?.avatar ?? '',
+      auto_assign: row?.auto_assign ?? false, assignment_required: row?.assignment_required ?? false,
       agent: row?.agent ?? '', model: row?.model ?? null, planner_model: row?.planner_model ?? null, editor_model: row?.editor_model ?? null,
       memory_mode: row?.memory_mode ?? 'classic', summary_model: row?.summary_model ?? null,
       context_mode: row?.context_mode ?? 'compaction', turn_meter: row?.turn_meter ?? false,
@@ -80,9 +87,11 @@
     return true;
   }
   async function save() {
-    if (required || nameProblem || permissionProblem) return;
+    if (required || nameProblem || permissionProblem || assignment.problem) return;
     const name = draft.name.trim();
-    const body = {...$state.snapshot(draft), name, agent: draft.agent || null, permissions: {...draft.permissions, rules: cloning ? [] : currentRules()}};
+    const body = {...$state.snapshot(draft), name, agent: draft.agent || null,
+      assignment_rules: assignment.rules, assignment_required: draft.auto_assign && draft.assignment_required,
+      permissions: {...draft.permissions, rules: cloning ? [] : currentRules()}};
     if (!data?.profiles[0]?.context_mode) {
       delete body.context_mode;
       delete body.turn_meter;
@@ -133,6 +142,9 @@
                 <dt>Turn meter</dt><dd>{row.turn_meter ? 'On' : 'Off'}</dd>
               {/if}
               <dt>Agent</dt><dd>{row.agent || choices?.orchestrator || 'Project default'}</dd>
+              {#if row.id !== 'general'}
+                <dt>Auto-assign</dt><dd>{row.auto_assign ? (row.assignment_required ? 'On · Specialist required for rule matches' : 'On') : 'Off'}</dd>
+              {/if}
               <dt>Models</dt><dd>{targetLabel(row.model) || 'Default'}{row.planner_model ? ` · Planner: ${targetLabel(row.planner_model)}` : ''}{row.editor_model ? ` · Editor: ${targetLabel(row.editor_model)}` : ''}</dd>
               <dt>Tools</dt><dd>{row.id === 'general' ? 'Existing tool policy' : `${row.permissions.default} by default · ${row.permissions.rules.length} rules`}</dd>
               <dt>Skills</dt><dd>{row.id === 'general' ? 'Existing catalog access' : row.skill_ids.map(skillName).join(', ') || 'None'}</dd>
@@ -207,6 +219,23 @@
         <label class="field"><span>Description</span><textarea bind:value={draft.description} rows="2" maxlength="2000"></textarea></label>
         <label class="field"><span>Avatar (short text or emoji)</span><input bind:value={draft.avatar} maxlength="16" /></label>
         <Combo label="Default agent" bind:value={draft.agent} options={agents} clearable placeholder="Use the orchestrator" empty="No agents loaded." />
+        <fieldset class="field" disabled={ui.busy || !!required}>
+          <legend>Specialist assignment</legend>
+          <label class="check"><input type="checkbox" bind:checked={draft.auto_assign} aria-describedby={needsAgent ? 'assignment-help assignment-problem' : 'assignment-help'} /> Assign cards automatically</label>
+          <p class="hint" id="assignment-help">Select a named agent other than the orchestrator. If no rule clearly matches, the controller uses the profile description to choose a specialist.</p>
+          {#if draft.auto_assign || assignment.problem}
+            <label class="field"><span>Assignment rules</span>
+              <textarea bind:value={assignmentText} rows="4" spellcheck="false" aria-describedby={needsAgent ? 'assignment-syntax' : 'assignment-syntax assignment-problem'}
+                aria-invalid={assignment.problem && !needsAgent ? 'true' : undefined}></textarea>
+            </label>
+            <p class="hint wrap-any" id="assignment-syntax">Enter one rule per line, up to 32 rules of 120 bytes each. Whole phrases match the card title, body or spec, ignoring case. Use <code>label:foo</code> for an exact label, <code>path:web/src/</code> for a path prefix in card text or <code>project:Loom</code> for an exact project name.</p>
+            <label class="check"><input type="checkbox" bind:checked={draft.assignment_required} disabled={!draft.auto_assign} aria-describedby="assignment-hold" /> Require a specialist for matching cards</label>
+            <p class="hint" id="assignment-hold">If a rule matches and the controller cannot assign a specialist, it holds the card.</p>
+          {/if}
+          <div id="assignment-problem" role="alert">
+            {#if assignment.problem}<p class="hint bad-t" data-problem>{assignment.problem}</p>{/if}
+          </div>
+        </fieldset>
         <label class="field"><span>Memory mode</span>
           <select bind:value={draft.memory_mode}><option value="classic">Classic</option><option value="event_log">Event log</option></select>
         </label>
@@ -257,7 +286,7 @@
           {:else}<p class="hint">No stored secret references in this project.</p>{/each}
         </fieldset>
       {/if}
-      <div class="cluster"><button class="btn primary" disabled={ui.busy || !!required || !!nameProblem || !!permissionProblem}>Save profile</button>
+      <div class="cluster"><button class="btn primary" disabled={ui.busy || !!required || !!nameProblem || !!permissionProblem || !!assignment.problem}>Save profile</button>
         <button type="button" class="btn" onclick={close}>Cancel</button></div>
     </form>
   </section>

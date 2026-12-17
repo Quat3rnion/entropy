@@ -442,6 +442,88 @@ fn tools_enforce_project_permissions_skill_grants_and_secret_references() {
 }
 
 #[test]
+fn semantic_dispatch_uses_the_selected_agent_for_the_actual_card_session() {
+    use harness::agents::{AgentDefinition, AgentScope};
+    use harness::tool_permissions::{PermissionSet, ToolPermission};
+    let f = Fixture::new();
+    let repo = harness::fixture::DisposableRepo::new("specialist-choice");
+    harness::git_projects::locate(&f.controller.board, &f.project, repo.root.to_str().unwrap())
+        .unwrap();
+    for (name, description) in [
+        ("Accelerator", "GPU kernels"),
+        ("Frontend", "Interaction design"),
+    ] {
+        f.controller
+            .agents
+            .upsert(&AgentDefinition {
+                name: name.into(),
+                system_prompt: format!("PRIVATE-{name}"),
+                tool_allow: vec!["attributed_edit".into()],
+                scope: AgentScope::Project(f.project.clone()),
+                ..f.controller.agents.global().unwrap()
+            })
+            .unwrap();
+        f.controller
+            .permissions
+            .set(name, &PermissionSet::new(ToolPermission::Allow))
+            .unwrap();
+        f.profile(
+            name,
+            json!({"agent":name,"auto_assign":true,"description":description,
+            "permissions":{"default":"allow","rules":[]},
+            "model":{"provider_id":f.provider,"model":"mock-model"}}),
+        );
+    }
+    let card = f
+        .controller
+        .board
+        .create_card(
+            &f.project,
+            "Improve keyboard navigation",
+            "Fix tab order",
+            1,
+            &[],
+        )
+        .unwrap();
+    let run = f.start(&format!("/api/cards/{}/auto-run", card.id), json!({}));
+    let (routing, reply) = f.next();
+    assert!(routing.to_string().contains("Interaction design"));
+    assert!(!routing.to_string().contains("PRIVATE-"));
+    assert!(!advertised(&routing, "read"));
+    reply
+        .respond(Response::from_string(
+            json!({
+                "choices":[{"message":{"content":r#"{"choice":2}"#},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":12,"completion_tokens":7}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (worker, reply) = f.next();
+    assert!(system(&worker).contains("PRIVATE-Frontend"));
+    assert!(advertised(&worker, "attributed_edit"));
+    assert!(!advertised(&worker, "managed_shell"));
+    tool(
+        reply,
+        "fix-tab",
+        "attributed_edit",
+        json!({"path":"app.rs","after":"// changed tab order\n"}),
+    );
+    let (_, reply) = f.next();
+    say(reply, "Done.");
+    assert_eq!(run.join().unwrap().0, 200);
+    let owner = f.controller.board.card(&card.id).unwrap().owner_profile;
+    assert_ne!(owner, "general");
+    assert!(f
+        .controller
+        .sessions
+        .list(Some(&f.project))
+        .unwrap()
+        .iter()
+        .any(|s| s.profile_id == owner && s.card_id.as_deref() == Some(&card.id)));
+}
+
+#[test]
 fn card_owner_selects_the_specialist_and_schedules_use_the_same_scope() {
     let f = Fixture::new();
     let repo = harness::fixture::DisposableRepo::new("m94-card");

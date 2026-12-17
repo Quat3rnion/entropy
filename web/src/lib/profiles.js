@@ -1,5 +1,17 @@
 export const profilesPath = project => `/projects/${encodeURIComponent(project)}/profiles`;
 
+export function profileAssignment(profile, text) {
+  const rules = text.split('\n').map(line => line.trim()).filter(Boolean);
+  if (profile.auto_assign && !profile.agent?.trim()) return {rules, problem: 'Select a default agent for automatic assignment.'};
+  if (profile.auto_assign && profile.assignment_required && !rules.length) return {rules, problem: 'Enter at least one rule to require a specialist.'};
+  if (rules.some(rule => /^(label|path|project):$/i.test(rule))) return {rules, problem: 'Enter a value after the rule prefix.'};
+  if (rules.length > 32) return {rules, problem: 'Enter no more than 32 assignment rules.'};
+  const encoder = new TextEncoder();
+  const index = rules.findIndex(rule => encoder.encode(rule).length > 120);
+  if (index !== -1) return {rules, problem: `Shorten assignment rule ${index + 1} to 120 bytes or less.`};
+  return {rules, problem: ''};
+}
+
 export function profileOptions(rows) {
   return (Array.isArray(rows) ? rows : []).filter(row => !row.archived)
     .map(row => ({value: row.id, label: row.name, sub: row.description}));

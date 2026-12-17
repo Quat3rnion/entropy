@@ -83,6 +83,63 @@ lands. A dependent child waits until Entropy can verify the prerequisite
 change in the Git base for that child. Entropy does not apply the patch
 for you.
 
+## Routing cards to specialists
+
+Every card has one owner profile. New cards get the General profile. A
+specialist profile can take ownership of matching cards instead. This opt-in
+is per profile. It is off by default.
+
+To set it up, open **Control Center > Profiles** and edit the specialist:
+
+1. Select a named default agent. Do not select the orchestrator.
+2. Describe the tasks this specialist handles. The controller uses this
+   description when rules do not give one clear match.
+3. Turn on **Assign cards automatically**.
+4. Add rules for work with clear markers. Rules are optional.
+
+Enter one rule per line. You can add up to 32 rules, and each rule can be up
+to 120 bytes.
+
+- A plain rule matches a whole phrase in the card title, body, spec, or
+  acceptance checks. Entropy ignores case.
+- `label:support` requires that exact label on the card.
+- `project:Loom` requires that exact project name.
+- `path:web/src/` matches a path prefix in the card text.
+
+One matching rule is enough. Entropy joins rules with OR.
+
+To require a specialist, check **Require a specialist for matching cards**
+for that profile. A card that matches a required rule must go to that
+specialist. If the controller cannot run the specialist, it holds the card.
+
+When the controller dispatches a card, it selects an owner in this order:
+
+1. Exactly one required rule matches: the card goes to that specialist.
+2. Exactly one optional rule matches: the card goes to that specialist.
+3. Otherwise, the configured triage model reads the card and the profile
+   descriptions. It selects one specialist. If the choice is unclear, the
+   card goes to General.
+
+Routing never overrides an explicit owner selection, even for General. The
+project's automatic reviewer never receives cards through routing.
+
+For example, in the Loom project an operator configures two specialists:
+
+- Frontend has a named frontend agent and the optional rule UI.
+- Accelerator has a named kernel agent and the required rule loom kernel.
+
+Then:
+
+- A card titled "Improve the UI layout" matches one optional rule. It goes
+  to the frontend specialist.
+- A card titled "Build the Loom kernel" matches one required rule. It goes
+  to the kernel specialist and never falls back to General.
+- A card titled "Fix the UI" also matches the UI rule. But the operator set
+  its owner to General by hand. Routing leaves the card with General.
+
+Routing gives one card to one specialist. Automatic triage splits work only
+into independent specialties. Coupled steps stay on one card.
+
 ## Two plan workflows
 
 The product has two kinds of plans. They store different data.

@@ -54,6 +54,12 @@ pub struct Profile {
 pub struct ProfileConfig {
     pub name: String,
     pub description: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_assign: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assignment_rules: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub assignment_required: bool,
     pub avatar: String,
     pub agent: Option<String>,
     pub model: Option<PhaseTarget>,
@@ -73,6 +79,9 @@ impl Default for ProfileConfig {
         Self {
             name: String::new(),
             description: String::new(),
+            auto_assign: false,
+            assignment_rules: Vec::new(),
+            assignment_required: false,
             avatar: String::new(),
             agent: None,
             model: None,
@@ -572,6 +581,42 @@ impl Controller {
         }
         if config.description.len() > 2000 || config.avatar.chars().count() > 8 {
             return Err("The description or avatar is too long.".into());
+        }
+        if config.assignment_required && (!config.auto_assign || config.assignment_rules.is_empty())
+        {
+            return Err(
+                "Enable automatic assignment and add at least one rule to require a specialist."
+                    .into(),
+            );
+        }
+        if config.assignment_rules.len() > 32 {
+            return Err("Enter no more than 32 assignment rules.".into());
+        }
+        for rule in &mut config.assignment_rules {
+            *rule = rule.trim().into();
+            if rule.is_empty()
+                || rule.len() > 120
+                || rule.chars().any(char::is_control)
+                || matches!(
+                    rule.to_ascii_lowercase().as_str(),
+                    "project:" | "path:" | "label:"
+                )
+            {
+                return Err("Each assignment rule needs a value and must fit on one line of at most 120 bytes.".into());
+            }
+        }
+        if config.auto_assign {
+            let global = self.agents.global()?.name;
+            if config
+                .agent
+                .as_ref()
+                .is_none_or(|name| name == &global || name.trim().is_empty())
+            {
+                return Err(
+                    "Select a named agent other than the orchestrator for automatic assignment."
+                        .into(),
+                );
+            }
         }
         config.permissions.validate()?;
         if let Some(name) = &config.agent {

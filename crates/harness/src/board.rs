@@ -23,6 +23,7 @@ mod publication;
 mod recipe_runs;
 pub(crate) mod review;
 pub(crate) mod run_binding;
+mod specialists;
 mod spending;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

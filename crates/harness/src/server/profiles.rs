@@ -106,6 +106,9 @@ impl Api {
                     return Err("Create a specialist instead of cloning General.".into());
                 }
                 let mut config = profile.config;
+                config.auto_assign = false;
+                config.assignment_required = false;
+                config.assignment_rules.clear();
                 config.name = value["name"].as_str().unwrap_or("").into();
                 Ok((201, json!(c.save_profile(project, None, config)?)))
             }

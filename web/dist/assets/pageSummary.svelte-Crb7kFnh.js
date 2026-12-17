@@ -1,0 +1,1 @@
+import{Cc as e,fc as t,oc as n,xc as r,yc as i}from"./index-CK1Oxynd.js";var a=e(null),o=i({open:!1});function s(e,i){t(()=>{let t={view:e,read:i};return r(a,t),()=>{n(a)===t&&r(a,null)}})}function c(e){return n(a)?.view===e?n(a).read():{}}export{s as n,c as r,o as t};
