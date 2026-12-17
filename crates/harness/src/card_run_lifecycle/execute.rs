@@ -3318,6 +3318,7 @@ fn run_card_inner(
             );
             if !read_only && implementation {
                 wiring.no_change = Some(&no_change);
+                wiring.acceptance_checks = &fields.acceptance_checks;
             }
             let context = phase_context(read_only).with_wiring(wiring);
             let (loop_, policy) = match model_loop(phase.as_ref(), &context) {
@@ -3799,6 +3800,7 @@ fn run_card_inner(
             let incomplete = matches!(
                 err,
                 crate::agent::AgentError::NoEdits
+                    | crate::agent::AgentError::IncompleteHandoff
                     | crate::agent::AgentError::MissingEditor
                     | crate::agent::AgentError::DeniedWriteLoop(_)
             );

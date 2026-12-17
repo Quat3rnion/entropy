@@ -177,6 +177,13 @@ only the selected card. With auto-dispatch on, the background sweep also
 starts Ready cards. The autonomous dispatcher runs the reviewer flow for work
 admitted by automatic triage and review.
 
+When an implementation card has more than one acceptance check, the worker
+must describe the evidence for each check in order. Each line starts with
+`IMPLEMENTED 1:`, `IMPLEMENTED 2:`, and so on. If the handoff is incomplete,
+the worker continues in the same attempt. A second incomplete handoff without
+another edit blocks the attempt before verification. These statements are
+not test results and do not replace independent verification or review.
+
 Only one controller run at a time can use a shared checkout. Use separate
 card worktrees for parallel runs. Projects on different folders of the same
 Git worktree share this limit. If another card left unpublished edits in

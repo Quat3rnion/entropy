@@ -83,6 +83,88 @@ impl Fixture {
     }
 }
 
+fn partial_handoff(finish: bool) {
+    let f = Fixture::new();
+    let card =
+        f.c.board
+            .create_triage_card(&f.project, "Implement the counter and its display", "", 1)
+            .unwrap();
+    let claim = f.c.board.claim_auto_triage(&card).unwrap().unwrap();
+    let decision = Decision::parse(r#"{"kind":"single","specification":{"goal":"Implement the counter and display","approach":"Update both files","acceptance_checks":["Increment the counter","Display the counter"]}}"#).unwrap();
+    f.c.board.apply_auto_triage(&claim, &decision).unwrap();
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            let mut replies = vec![
+                ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "counter".into(),
+                    name: "attributed_edit".into(),
+                    arguments: json!({"path":"app.rs","old_string":"a + b","new_string":"a + b + 1"}),
+                }]),
+                ModelResponse::Text(
+                    "Implemented the core. **Not run / follow-up slice**: display.".into(),
+                ),
+            ];
+            if finish {
+                replies.push(ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "display".into(),
+                    name: "attributed_edit".into(),
+                    arguments: json!({"path":"display.rs","after":"fn display(n: i32) { println!(\"{n}\"); }\n"}),
+                }]));
+                replies.push(ModelResponse::Text("IMPLEMENTED 1: app.rs increments the counter.\nIMPLEMENTED 2: display.rs prints the count.".into()));
+            } else {
+                replies.push(ModelResponse::Text(
+                    "IMPLEMENTED 1: app.rs increments the counter.".into(),
+                ));
+            }
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(replies))])
+        })),
+        ..Default::default()
+    };
+    let result =
+        f.c.auto_sweep_project(&f.project, &f.settings, &policy)
+            .unwrap()
+            .remove(0);
+    assert_eq!(f.c.board.attempts(&card.id).unwrap().len(), 1);
+    if !finish {
+        assert_eq!(result.status, "blocked", "{result:?}");
+        assert!(result.error.unwrap().contains("every acceptance check"));
+        assert!(f
+            .c
+            .board
+            .autonomous_review_admission(&card.id)
+            .unwrap()
+            .is_none());
+        return;
+    }
+    assert_eq!(result.status, "review", "{result:?}");
+    let admission =
+        f.c.board
+            .autonomous_review_admission(&card.id)
+            .unwrap()
+            .unwrap();
+    assert!(
+        crate::verifier::git(
+            &f.repo.root,
+            &[
+                "show",
+                &format!("{}:display.rs", admission.candidate_revision)
+            ]
+        )
+        .is_ok(),
+        "partial candidate reached review"
+    );
+}
+
+#[test]
+fn partial_handoff_continues_the_same_attempt_before_verification() {
+    partial_handoff(true);
+}
+
+#[test]
+fn partial_handoff_without_progress_stops_before_verification() {
+    partial_handoff(false);
+}
+
 #[test]
 fn dependent_split_waits_for_intact_prerequisite_in_selected_local_base() {
     use crate::board::auto_triage::ApplyResult;

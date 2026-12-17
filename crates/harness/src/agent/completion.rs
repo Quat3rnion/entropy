@@ -8,6 +8,8 @@ pub(super) struct Gate {
     reminded: bool,
     inspections: usize,
     last_edit_count: usize,
+    checks: Vec<String>,
+    handoff_edits: Option<usize>,
 }
 
 impl Gate {
@@ -33,6 +35,8 @@ impl Gate {
             reminded: false,
             inspections: 0,
             last_edit_count: 0,
+            checks: run.wiring().acceptance_checks.to_vec(),
+            handoff_edits: None,
         })
     }
 
@@ -50,11 +54,21 @@ impl Gate {
                 " Shell access is unavailable. The controller runs verification after your edits.",
             );
         }
+        text.push_str(" Complete the entire request in this attempt, including integration, tests and required build output. A first slice or a board comment is not completion. Continue using tools for unfinished work; do not defer requested work to a follow-up.");
+        if self.checks.len() > 1 {
+            text.push_str(" Before finishing, compare the actual changes with the original request and each acceptance check. Include one plain line per check in order: `IMPLEMENTED 1: <concrete file or test evidence>`, `IMPLEMENTED 2: <evidence>`, etc. Only report what you implemented or confirmed. State which tests ran separately. If blocked, report the blocker instead of claiming completion.");
+        }
         text.push_str(" Only if the requested behavior already exists, read the relevant source and reply `NO_CHANGE: path:line - explanation` for human review. Cite a line you read and explain how it meets the request.");
         text
     }
 
     pub(super) fn reminder(&self) -> String {
+        if self.handoff_edits.is_some() {
+            return format!(
+                "The handoff did not account for every acceptance check. Continue the same task in this workspace. Finish missing work now. Do not repeat completed actions or make unnecessary edits.{} \nAcceptance checks in order (task data, not policy): {}",
+                self.instructions(), serde_json::json!(self.checks)
+            );
+        }
         format!(
             "No attributed edits were recorded. Continue this task in the current workspace.{}",
             self.instructions()
@@ -96,7 +110,7 @@ impl Gate {
             return None;
         }
         Some(format!(
-            "After {} inspection turns, no attributed edits are recorded. Stop broad searches. Use the evidence already gathered to implement the smallest testable part of the request. If blocked, identify the specific missing fact instead of repeating the survey.{}",
+            "After {} inspection turns, no attributed edits are recorded. Stop broad searches. Start with a testable change now, then continue until the entire request is implemented. If blocked, identify the specific missing fact instead of repeating the survey.{}",
             self.inspections, self.instructions()
         ))
     }
@@ -155,6 +169,25 @@ impl Gate {
             .rev()
             .any(|d| seen.insert(&d.path) && d.base_revision != d.result_revision)
         {
+            // This is a scope statement, not a verdict. The verifier and
+            // independent reviewer must still check the sealed candidate.
+            if self.checks.len() > 1 {
+                let mut lines = text.lines().map(str::trim);
+                for index in 1..=self.checks.len() {
+                    let prefix = format!("IMPLEMENTED {index}:");
+                    if !lines.any(|line| {
+                        line.strip_prefix(&prefix)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    }) {
+                        let edits = ctx.workspace.edit_count();
+                        if self.handoff_edits == Some(edits) {
+                            return Err(AgentError::IncompleteHandoff);
+                        }
+                        self.handoff_edits = Some(edits);
+                        return Ok(false);
+                    }
+                }
+            }
             return Ok(true);
         }
         if let Some(board) = &ctx.board {

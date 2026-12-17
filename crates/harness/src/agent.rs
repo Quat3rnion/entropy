@@ -93,6 +93,7 @@ impl ProjectPolicy {
 pub enum AgentError {
     MissingEditor,
     NoEdits,
+    IncompleteHandoff,
     /// The run stopped on a denied-write loop: managed command results kept
     /// reporting writes the workspace policy denied, with no attributed edit
     /// in between. The reason names the denied paths and the recovery path.
@@ -116,6 +117,7 @@ impl fmt::Display for AgentError {
         match self {
             Self::MissingEditor => f.write_str("Implementation blocked: the worker has no permitted editing tool. Check the agent, profile and project permissions."),
             Self::NoEdits => f.write_str("The worker made no attributed edits after a reminder and did not substantiate a no-change claim."),
+            Self::IncompleteHandoff => f.write_str("The worker stopped without accounting for every acceptance check after a reminder. Verification did not run."),
             Self::DeniedWriteLoop(reason) => write!(f, "denied-write loop stopped: {reason}"),
             Self::NoHostedFallback => write!(f, "hosted fallback refused on a local-only project"),
             Self::Offline(what) => write!(f, "offline project refuses outbound {what}"),
