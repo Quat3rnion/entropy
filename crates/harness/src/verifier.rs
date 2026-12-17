@@ -899,13 +899,14 @@ pub(crate) fn verify_rework(
     let mode = GitMode::Standard;
     let dir = checkout(repo, "verify-rework", predecessor, mode)?;
     let result = (|| {
-        // A file can have multiple attributed writes that all retain its
-        // original claim revision. Seal only its last recorded content.
-        let latest: std::collections::BTreeMap<_, _> = deltas
-            .iter()
-            .map(|delta| (delta.path.as_str(), delta))
-            .collect();
-        for delta in latest.values() {
+        // Each successful edit advances the claim. Validate the chain in
+        // observation order, anchored at the sealed predecessor for each file.
+        let mut paths = std::collections::BTreeMap::<&str, Vec<&Delta>>::new();
+        for delta in deltas {
+            paths.entry(&delta.path).or_default().push(delta);
+        }
+        for edits in paths.values() {
+            let delta = edits.last().unwrap();
             if std::path::Path::new(&delta.path)
                 .components()
                 .any(|part| !matches!(part, std::path::Component::Normal(name) if name != ".git"))
@@ -927,8 +928,17 @@ pub(crate) fn verify_rework(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
                 Err(error) => return Err(error.to_string()),
             };
-            if revision_of(&before) != delta.base_revision {
-                return Err("An attributed rework edit does not match its predecessor.".into());
+            let mut expected = revision_of(&before);
+            for edit in edits {
+                if edit.card_id != card_id || edit.base_revision != expected {
+                    return Err("An attributed rework edit does not match its predecessor.".into());
+                }
+                expected = revision_of(edit.after.as_bytes());
+                if edit.result_revision != expected {
+                    return Err(
+                        "An attributed rework edit does not match its recorded result.".into(),
+                    );
+                }
             }
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -1037,6 +1047,50 @@ mod tests {
         let mut sandbox = Sandbox::default();
         sandbox.settings.sandbox.mode = Mode::Off;
         sandbox
+    }
+
+    #[test]
+    fn rework_checks_the_entire_revision_chain_and_seals_only_final_bytes() {
+        let repo = crate::fixture::DisposableRepo::new("rework-chain");
+        let base = repo.head();
+        repo.write("app.rs", "predecessor\n");
+        repo.git_ok(&["commit", "-am", "predecessor"]);
+        let predecessor = repo.head();
+        let ws = repo.workspace();
+        for body in ["first\n", "second\n", "final\n"] {
+            ws.apply_command_output("card", "app.rs", "worker", body)
+                .unwrap();
+        }
+        let verify = |edits: &[super::Delta]| {
+            super::verify_rework(
+                &repo,
+                "card",
+                edits,
+                "git status --short",
+                &unconfined_sandbox(),
+                &base,
+                &predecessor,
+                None,
+            )
+        };
+        let edits = ws.deltas_for("card");
+        let (checked, _, patch) = verify(&edits).unwrap();
+        assert_eq!(checked.candidate, CheckOutcome::Passed);
+        let patch = patch.unwrap().text;
+        assert!(patch.contains("+final\n"));
+        assert!(!patch.contains("+first\n") && !patch.contains("+second\n"));
+        assert_eq!(repo.head(), predecessor);
+        for i in 0..edits.len() {
+            let mut stale = edits.clone();
+            stale[i].base_revision = crate::types::revision_of(b"unrecorded");
+            assert!(verify(&stale).is_err());
+        }
+        let mut corrupt = edits.clone();
+        corrupt[0].after = "not recorded".into();
+        assert!(verify(&corrupt).is_err());
+        let mut foreign = edits;
+        foreign[1].card_id = "other".into();
+        assert!(verify(&foreign).is_err());
     }
 
     #[test]
