@@ -8,7 +8,7 @@
   let open = $state(false);
   // Exact-approval tools keep a fixed honest line: the streamed arguments are
   // display-only, and the reviewed proposal is what the details show.
-  const summary = $derived(isAgentChange(name)
+  const summary = $derived(name === 'request_install' ? 'Install on the agent workstation' : isAgentChange(name)
     ? (name === 'agent_edit' ? 'Edit agent definition or policy' : 'Delete agent definition')
     : isExtensionChange(name)
       ? 'Propose an extension change'

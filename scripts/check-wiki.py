@@ -84,6 +84,7 @@ def catalogues():
     # tools. schemas() uses Builtin::name, including delegated board tool names.
     tools = rust_names(text(HARNESS / "tools.rs"), "pub fn name(self)")
     tools |= rust_names(text(HARNESS / "board_tools.rs"), "pub fn name(self)")
+    tools.update(re.findall(r'const NAME: &str = "(\w+)"', text(HARNESS / "sandbox_install.rs")))
     editor = text(HARNESS / "editor_chat.rs").split("const TOOLS:", 1)[1]
     tools.update(re.findall(r'"(\w+)"', editor.split("=", 1)[1].split(";", 1)[0]))
     tools.update(re.findall(r'const TOOL: &str = "(\w+)"', text(HARNESS / "goals/heartbeat.rs")))

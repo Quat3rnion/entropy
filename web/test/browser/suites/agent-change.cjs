@@ -34,6 +34,66 @@ async function pending(t, rows, {removeDecided = false} = {}) {
 }
 const bothScreens = {viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true};
 module.exports = suite('agent-change', [
+  {...bothScreens, needs: ['cards'], name: 'Card run: request_install reviews the child workstation and approves once', fn: async t => {
+    await H.agentAuth(t, 'operator', false);
+    const seed = t.data.cards.find(c => c.status !== 'archived'), card = {...seed, status: 'running'};
+    const project = t.data.projectId, agent = 'reviewer', tool = 'request_install';
+    const proposal = {kind: tool, source: 'crates.io', name: 'ripgrep', version: '14.1.1', reason: 'Search the checkout.',
+      project, agent, workstation: `specialist-${hash}`, resolved: {source: 'crates.io', name: 'ripgrep', version: '14.1.1'}};
+    const install = {...row('install-child', tool, project), agent, project, proposal, remember_options: ['once', 'project']};
+    const calls = await pending(t, [install]); await t.page.addInitScript(S.installStreams);
+    await controller(t.page, 'agent-change').route(['GET /api/cards/{card}'], r => json(r, card), {url: `**/api/cards/${card.id}`});
+    await t.open(); await t.openDrawer(card.title); await t.inspect('Execution'); await S.streamReady(t, 'card');
+    await S.send(t, 'card', 'subagent_started', {id: 'child', agent, session_id: 'ses-child', parent_session: 'ses-card'});
+    await S.send(t, 'card', 'subagent_event', {id: 'child', event: {type: 'approval', data: {
+      id: 'call', request_id: install.id, name: tool, arguments: {name: 'untrusted stream target'},
+      remember_options: install.remember_options}}});
+    const item = t.page.locator('[data-subagent="child"] [data-card-approval="install-child"]');
+    await item.locator('[data-approve]:enabled').waitFor();
+    await item.evaluate(el => el.scrollIntoView({block: 'start'}));
+    await t.shot(`card-install-${t.vpName}.png`);
+    assert.equal(await item.getByRole('combobox').count(), 0);
+    assert.doesNotMatch(await item.innerText(), /untrusted stream target/);
+    assert.ok((await item.innerText()).includes(proposal.workstation));
+    assert.ok((await item.innerText()).includes(agent));
+    assert.match(await item.innerText(), /build scripts/i);
+    assert.match(await item.innerText(), /public registry at install time/i);
+    assert.match(await item.innerText(), /does not install anything on the host or grant general network access/i);
+    assert.match(await item.innerText(), /request expires/i);
+    await item.locator('summary').press('Enter');
+    await item.getByLabel('Exact install proposal').waitFor();
+    assert.deepEqual(JSON.parse(await item.locator('pre').innerText()), proposal);
+    await H.noOverflow(t);
+    await t.page.keyboard.press('Tab');
+    await t.page.keyboard.press('Tab');
+    assert.ok(await item.locator('[data-approve]').evaluate(el => el === document.activeElement));
+    await t.shot(`card-install-exact-${t.vpName}.png`);
+    await t.page.keyboard.press('Enter');
+    await item.locator('[data-approval-disclosure] summary').press('Enter');
+    await item.getByLabel('Exact install proposal').waitFor();
+    await S.send(t, 'card', 'approval', {id: 'expired', request_id: 'gone', name: tool, arguments: proposal});
+    const expired = t.page.locator('[data-card-approval="gone"]');
+    await expired.locator('[data-not-pending]').waitFor();
+    assert.ok(await expired.locator('[data-approve]').isDisabled());
+    assert.deepEqual(calls, [['install-child', {remember: 'once', reviewed_hash: hash}]]);
+  }},
+  {...bothScreens, name: 'Control Center: request_install cannot approve an absent preview or mismatched agent', fn: async t => {
+    await H.agentAuth(t, 'operator', false);
+    const project = t.data.projectId, tool = 'request_install';
+    const proposal = {kind: tool, source: 'npm', name: 'typescript', version: '5.9.3', reason: 'Check types.',
+      project, agent: 'other', workstation: 'orchestrator', resolved: {source: 'npm', name: 'typescript', version: '5.9.3'}};
+    const rows = [undefined, proposal].map((p, i) => ({...row(`invalid-${i}`, tool, project), project, proposal: p}));
+    const calls = await pending(t, rows);
+    await H.cc(t, 'Tool permissions');
+    for (const r of rows) {
+      const item = t.page.locator(`[data-approval="${r.id}"]`);
+      await item.getByText(/Approval is unavailable/).waitFor();
+      assert.ok(await item.locator('[data-approve]').isDisabled());
+    }
+    await t.page.locator('[data-approval="invalid-1"]').getByRole('button', {name: /^Deny/}).press('Enter');
+    await t.page.locator('.note.ok', {hasText: 'Denied request_install'}).waitFor();
+    assert.deepEqual(calls, [['invalid-1', {}]]);
+  }},
   ...[false, true].map(canApprove => ({...bothScreens, name: `Control Center: ${canApprove ? 'Admin or Owner approves' : 'Operator reads'} an exact name-wide tool policy`, fn: async t => {
     const role = canApprove ? (t.vpName === 'desktop' ? 'admin' : 'owner') : 'operator';
     await H.agentAuth(t, role, false);

@@ -2177,24 +2177,7 @@ impl Sandbox {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if permit.is_some() {
-            use std::os::unix::process::CommandExt;
-            let parent = std::process::id() as libc::pid_t;
-            // This stops the group leader if the controller dies. Commands
-            // run in a PID namespace on the normal confined path.
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::setsid() < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::getppid() != parent {
-                        return Err(std::io::Error::other("controller exited"));
-                    }
-                    Ok(())
-                });
-            }
+            supervise_group(&mut command);
         }
         let (output, interrupted) = command_output(
             command.envs(secrets.iter().copied()),
@@ -3361,6 +3344,39 @@ impl Invocation {
         }
         Err(format!("bwrap cannot start: {}", diagnostic(&out.output)))
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn supervise_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id() as libc::pid_t;
+    // Stop the group leader if the controller dies before group registration.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::other("controller exited"));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn install_output(
+    command: &mut Command,
+    cancellation: Option<&crate::subagents::Cancellation>,
+    permit: &crate::resource_guard::Permit,
+) -> Result<Output, String> {
+    supervise_group(command);
+    let (output, interrupted) = command_output(command, cancellation, Some(permit), true)
+        .map_err(|e| format!("Installer failed: {e}"))?;
+    if let Some(reason) = interrupted.or_else(|| permit.stop_reason()) {
+        return Err(reason.to_owned());
+    }
+    Ok(output)
 }
 
 fn command_output(

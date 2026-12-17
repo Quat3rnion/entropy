@@ -71,6 +71,30 @@ The cost limit uses the recorded spend of the attempt. If a model has no price, 
 
 The card budget also applies to recipe cards. Subagents share the turn count and deadline of the card run. Scheduled prompts still use the saved limits. Chat has no turn, time, or cost limit; use **Stop** to end a chat turn. Subagents that a chat starts have no limit. Goals keep their own heartbeat limit. The project spending limits are a separate control and still apply to chat and card runs.
 
+## Approve a sandbox tool
+
+On Linux, an agent that has `request_install` can ask for an exact version
+of a missing tool. Check the project, workstation, source, version and reason
+before you approve. A child agent can share the parent workstation. The
+workstation in the request is the destination.
+
+Approve only a tool you trust. A public package can have dependencies.
+An installed program can read files that the agent can read when it runs.
+Approval covers one request. It does not give the agent network access or
+install software on the host. A denial or an expired request installs nothing.
+
+The agent waits for your decision without reserving a build slot for the
+install. After approval, the controller checks the request again. If the
+install succeeds, the agent receives the path in its persistent home. It
+must use that path in its sandbox commands. The project checkout and the
+host `PATH` do not change.
+
+For example, if a browser test needs Chromium, request `"source": "playwright"`,
+name `chromium-headless-shell`, and the revision in the project's pinned
+`playwright-core/browsers.json`. Use `PLAYWRIGHT_BROWSERS_PATH="$install_root"`
+with the returned install root for the browser test. An approved install is not a
+test result. Run the test again.
+
 ## Restore a workstation
 
 On a Linux controller, open **Workstations** in the project. Use **Take snapshot** to save the agent's home and overlay. Use **View snapshots** to see the snapshot IDs, dates, sizes, and scope. When sign-in is on, these actions require Admin or Owner.

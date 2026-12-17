@@ -350,6 +350,75 @@ local adapter runs without outbound access. A local-only project refuses any
 hosted fallback; an offline project refuses all hosted inference and network
 tools. Tool egress is configured independently from inference routing.
 
+## One-time sandbox installs on Linux
+
+Use `request_install` when an agent needs a tool in its persistent project
+workstation. Add an explicit project-specific Allow rule for `request_install`
+to the agent's ordered permission policy. A default Allow is not enough. The
+agent, profile and parent policies must all permit the request. Even with
+an Allow rule, a signed-in Operator, Admin or Owner must approve the exact
+proposal once. The normal approval window applies. An expired proposal
+cannot start an installation.
+
+The controller uses `/usr/bin/python3` with a clean environment. It stages
+files outside the checkout, checks the result and moves the directory into
+the workstation home without replacing an existing directory. The tool
+returns the install path. It does not update the system `PATH`. Public
+downloads are unavailable for offline and local-only projects.
+
+Public registries require Python 3.11 or later. Review the exact top-level
+package and version. Dependencies are resolved at install time, not listed
+in the approval. Do not approve a package if you do not trust its dependencies.
+
+- `npm` verifies registry integrity hashes and does not run lifecycle scripts.
+  Packages that require post-install steps or missing peer dependencies may not work.
+- `pypi` accepts compatible wheels only. It checks SHA-256 and does not
+  build source distributions. Use the returned Python library path or the
+  console scripts under `bin/`.
+- `crates.io` requires a Rust toolchain, bubblewrap, and a CLI crate with
+  a published `Cargo.lock`. Only checksummed crates.io dependencies are
+  accepted. Cargo and build scripts run without network access, with
+  read-only sources and up to 2 GiB of private build space. An install
+  that needs more space or an unsupported dependency fails.
+
+The registry helpers have local fixture tests:
+`python3 scripts/test-install-registries.py` and
+`python3 scripts/test-install-bundles.py`. To test a real Chromium download
+and browser launch in a scratch workstation, set `ENTROPY_TEST_INPUTS` to
+the trusted inputs directory and run `cargo test --locked -p harness --test
+m106_extension_skill_tools sandbox_install_browser_smoke -- --ignored`.
+
+For a local bundle, use source `catalog`. Under the controller state
+directory, put the tar archive in
+`bundles/<project>/archives/catalog/`. Create
+`bundles/<project>/catalogs/catalog.json`. For example:
+
+```json
+{
+  "catalog": "catalog",
+  "entries": {
+    "formatter": {
+      "1.0.0": {
+        "archive": "formatter.tar.gz",
+        "sha256": "<replace with the 64 lowercase hex digits from sha256sum>"
+      }
+    }
+  }
+}
+```
+
+Keep these files outside worker mounts. Only the controller administrator
+should be able to change them. The controller verifies the hash of the bytes
+it extracts. Use regular files and directories, not hard links or devices.
+The archive limit is 512 MiB. The extracted limit is 2 GiB and 100,000
+entries. The workstation quota also applies.
+
+For the pinned Linux x64 Playwright browser, select source `playwright`,
+name `chromium-headless-shell` and revision `1208`. The controller checks
+the project's trusted `web/node_modules/playwright-core/browsers.json` in
+the verification inputs below. It gets Chrome for Testing 145.0.7632.6 from
+the official source. The host must provide the browser's shared libraries.
+
 ## Optional verification inputs for trusted local projects
 
 On Linux, the controller can use a read-only compiler cache and run web

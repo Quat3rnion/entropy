@@ -57,7 +57,7 @@
   import ExtensionChangeReview from './ExtensionChangeReview.svelte';
   import ApprovalDisclosure from './ApprovalDisclosure.svelte';
   import ApprovalDetails from './ApprovalDetails.svelte';
-  import {approvalBody, isAgentChange} from '../lib/agentChangeReview.js';
+  import {approvalBody, isAgentOrInstall} from '../lib/agentChangeReview.js';
   import {isExtensionChange} from '../lib/extensionChangeReview.js';
   import {chatHistory} from '../lib/toolfmt.js';
   import AttachmentList from './AttachmentList.svelte';
@@ -869,7 +869,7 @@
     {@const d = decisions[p.requestId]}
     {@const state = ['approved', 'denied', 'expired'].includes(p.decision) ? p.decision : d?.state}
     {@const creationSignIn = p.name === 'agent_create' && !['operator', 'admin', 'owner'].includes(ui.auth.principal?.role)}
-    {@const change = isAgentChange(p.name)}
+    {@const change = isAgentOrInstall(p.name)}
     {@const extension = isExtensionChange(p.name)}
     {@const exact = change || extension}
     {@const decided = ['approved', 'denied', 'expired'].includes(state)}

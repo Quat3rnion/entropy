@@ -860,6 +860,47 @@ fn replace_dir(
 }
 
 impl Run {
+    pub(crate) fn install_scope(&self) -> (&str, &str) {
+        (&self.workstation.project, &self.workstation.agent)
+    }
+
+    /// Publish a fully staged directory as a direct child of the mounted
+    /// home. Never traverse a worker-chosen path, or replace an existing tool.
+    pub(crate) fn publish_install(
+        &self,
+        staged: &Path,
+        name: &str,
+        active: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        if !name.starts_with(".entropy-tool-") || Path::new(name).file_name() != Some(name.as_ref())
+        {
+            return Err("Invalid workstation tool directory.".into());
+        }
+        let _guard = try_exclusive(&self.workstation.dir.join("home.lock"))?;
+        let _base = try_exclusive(&self.workstation.dir.join("base.lock"))?;
+        check_restore_pending(&self.workstation.dir)?;
+        let bytes = du(staged)?;
+        let (home, mut upper) = self.workstation.sizes(&self.upper())?;
+        if self.overlay() {
+            upper = upper.max(du(&self.workstation.dir.join("upper"))?);
+        }
+        if self.workstation.dir.join("quota-blocked").exists()
+            || home.saturating_add(upper).saturating_add(bytes) > self.workstation.quota
+        {
+            return Err("The install would exceed the workstation quota.".into());
+        }
+        active()?;
+        renameat_with(
+            CWD,
+            staged,
+            CWD,
+            self.home().join(name),
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|_| "Cannot publish the tool. The destination may already exist.".to_string())
+    }
+
     pub(crate) fn overlay(&self) -> bool {
         self.dir.is_some()
     }

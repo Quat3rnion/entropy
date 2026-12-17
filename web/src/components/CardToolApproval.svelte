@@ -1,7 +1,7 @@
 <script>
   import {post} from '../lib/api.js';
   import {approvalPath} from '../lib/chatstream.js';
-  import {approvalBody, isAgentChange} from '../lib/agentChangeReview.js';
+  import {approvalBody, isAgentOrInstall} from '../lib/agentChangeReview.js';
   import {isExtensionChange} from '../lib/extensionChangeReview.js';
   import {need, submit, ui} from '../lib/store.svelte.js';
   import {bindRequest, sameRequest} from '../lib/approvalGrant.js';
@@ -22,7 +22,7 @@
       if (local?.reviewed) delete local.reviewed;
     }
   });
-  const change = $derived(isAgentChange(part.name));
+  const change = $derived(isAgentOrInstall(part.name));
   const extension = $derived(isExtensionChange(part.name));
   const exact = $derived(change || extension);
   const creation = $derived(part.name === 'agent_create');

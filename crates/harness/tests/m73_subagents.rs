@@ -409,6 +409,76 @@ fn a_parent_deny_cannot_be_bypassed_by_a_child_tool_call() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn child_install_request_pauses_for_the_parent_operator_and_resumes_on_denial() {
+    let resumed = Arc::new(AtomicBool::new(false));
+    let observed = resumed.clone();
+    let f = Fixture::new(move |body| {
+        if last(&body)["role"] == "tool" {
+            if body["model"] == "child" {
+                observed.store(
+                    last(&body)["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("denied by the operator"),
+                    Ordering::Release,
+                );
+            }
+            answer("done")
+        } else if body["model"] == "child" {
+            assert!(body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["function"]["name"] == "request_install"));
+            tool(
+                "request_install",
+                json!({"source":"npm","name":"fixture-tool","version":"1.0.0","reason":"Read fixture data"}),
+            )
+        } else {
+            tasks(&["ask for the fixture tool"])
+        }
+    });
+    let grant = serde_json::from_value(json!({
+        "default":"allow", "order":"last_match",
+        "rules":[{"tool":"request_install","project":f.project,"permission":"allow"}]
+    }))
+    .unwrap();
+    f.controller.permissions.set("reader", &grant).unwrap();
+    let owner = f
+        .controller
+        .auth
+        .setup_owner("operator", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let mut requests = 0;
+    f.chat("install fixture", &mut |raw| {
+        let (kind, data) = frame(raw);
+        if kind == "subagent_event" && data["event"]["type"] == "approval" {
+            let request = &data["event"]["data"];
+            let id = request["request_id"].as_str().unwrap();
+            let pending = f.controller.permissions.pending(Some("reader")).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].session.as_deref(), Some(f.session.as_str()));
+            let preview = pending[0].proposal.as_ref().unwrap();
+            assert_eq!(preview["workstation"], "reader");
+            assert_eq!(preview["agent"], "reader");
+            assert_eq!(request["remember_options"], json!(["once"]));
+            let path = format!("/api/permissions/approvals/{id}/deny");
+            assert_eq!(
+                f.api
+                    .handle_with_auth("POST", &path, "", Some(&owner.token))
+                    .0,
+                200
+            );
+            requests += 1;
+        }
+    });
+    assert_eq!(requests, 1);
+    assert!(resumed.load(Ordering::Acquire));
+}
+
+#[test]
 fn a_child_ask_is_a_scoped_parent_approval_and_stop_cancels_it() {
     for stop in [false, true] {
         let f = Fixture::new(|body| {

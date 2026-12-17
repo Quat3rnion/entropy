@@ -198,6 +198,7 @@ mod run_context;
 mod run_services;
 mod run_wiring;
 pub mod sandbox;
+mod sandbox_install;
 #[cfg(test)]
 mod scale611_tests;
 pub mod scheduler;

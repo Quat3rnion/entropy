@@ -850,6 +850,18 @@ pub(crate) fn display_tool_arguments(
                 .filter(|scope| matches!(*scope, "project" | "global")),
         });
     }
+    if name == crate::sandbox_install::NAME {
+        // The free-text reason stays out of the transcript: the operator
+        // reviews the redacted exact preview instead.
+        return serde_json::json!({
+            "source": arguments["source"].as_str()
+                .filter(|source| matches!(*source, "npm" | "pypi" | "crates.io" | "playwright" | "catalog")),
+            "name": arguments["name"].as_str()
+                .filter(|name| !name.trim().is_empty()),
+            "version": arguments["version"].as_str()
+                .filter(|version| !version.trim().is_empty()),
+        });
+    }
     if crate::working_context::is_tool(name) {
         return if name == "context_edit" {
             crate::working_context::display_args(arguments)
@@ -884,6 +896,7 @@ pub(crate) fn display_tool_arguments(
 enum PreparedExact {
     Agent(crate::agent_change_tool::Proposal),
     Extension(crate::extension_change_tool::Proposal),
+    Install(crate::sandbox_install::Proposal),
 }
 
 impl PreparedExact {
@@ -891,6 +904,7 @@ impl PreparedExact {
         match self {
             Self::Agent(proposal) => &proposal.preview,
             Self::Extension(proposal) => &proposal.preview,
+            Self::Install(proposal) => &proposal.preview,
         }
     }
 }
@@ -2833,6 +2847,7 @@ impl AgentLoop {
                                 let agent_change = crate::agent_change_tool::is_tool(&call.name);
                                 let extension_change =
                                     crate::extension_change_tool::is_tool(&call.name);
+                                let install = call.name == crate::sandbox_install::NAME;
                                 let create_site = context
                                     .agent_creation_message()
                                     .filter(|_| agent_create)
@@ -2856,16 +2871,47 @@ impl AgentLoop {
                                         "extension-{domain}:{attempt_id}:{phase}:{requests}:{ordinal}"
                                     )
                                 });
+                                let install_site = install.then(|| {
+                                    let phase = wiring
+                                        .phase
+                                        .map_or("", crate::model_routing::RunPhase::as_str);
+                                    format!("install:{attempt_id}:{phase}:{requests}:{ordinal}")
+                                });
                                 let approval_site = change_site
                                     .as_ref()
                                     .or(extension_site.as_ref())
+                                    .or(install_site.as_ref())
                                     .map(|site| format!("{site}:{}", uuid::Uuid::new_v4()));
                                 let exact_approval =
                                     crate::agent_change_tool::exact_approval(&call.name);
-                                let proposal = if agent_change
-                                    && !batched
-                                    && options.editor.is_none()
-                                {
+                                let proposal = if install && !batched && options.editor.is_none() {
+                                    crate::tool_call_policy::check_install_proposal(
+                                        context,
+                                        ctx,
+                                        &call.arguments,
+                                    )
+                                    .map_err(|err| err.reason())
+                                    .and_then(|_| {
+                                        #[cfg(not(target_os = "linux"))]
+                                        {
+                                            Err("Installation requires a Linux workstation.".into())
+                                        }
+                                        #[cfg(target_os = "linux")]
+                                        {
+                                            crate::sandbox_install::prepare(
+                                                &call.arguments,
+                                                context,
+                                                ctx,
+                                                wiring.interactions,
+                                                work,
+                                            )
+                                            .map(PreparedExact::Install)
+                                        }
+                                    })
+                                    .map(Some)
+                                } else if install && !batched {
+                                    Err("Install proposals require a native, permission-checked model run.".into())
+                                } else if agent_change && !batched && options.editor.is_none() {
                                     crate::tool_call_policy::check_agent_proposal(
                                         context,
                                         ctx,
@@ -2940,7 +2986,9 @@ impl AgentLoop {
                                 // Report all sibling results to the model normally.
                                 let authorization = if exact_approval && batched {
                                     Authorization::Deny(Denial::Early(
-                                        if extension_change {
+                                        if install {
+                                            crate::agent_change_tool::INSTALL_BATCH_REFUSED
+                                        } else if extension_change {
                                             crate::extension_change_tool::batch_refused(&call.name)
                                         } else {
                                             crate::chat_agent_create::BATCH_REFUSED
@@ -3022,7 +3070,8 @@ impl AgentLoop {
                                             Authorization::Deny(error)
                                                 if agent_create
                                                     || agent_change
-                                                    || extension_change =>
+                                                    || extension_change
+                                                    || install =>
                                             {
                                                 count.errors += 1;
                                                 format!("error: {}", error.reason())
@@ -3145,6 +3194,7 @@ impl AgentLoop {
                                         && !crate::working_context::is_tool(&call.name)
                                         && !agent_change
                                         && !extension_change
+                                        && !install
                                 });
                                 // A reserved key can survive a crash: Pending means an
                                 // earlier attempt may already have run the effect. Only
@@ -3240,7 +3290,8 @@ impl AgentLoop {
                                                     PreparedExact::Agent(proposal) => {
                                                         Some(proposal)
                                                     }
-                                                    PreparedExact::Extension(_) => None,
+                                                    PreparedExact::Extension(_)
+                                                    | PreparedExact::Install(_) => None,
                                                 })
                                                 .expect("authorized exact proposal");
                                             return crate::agent_change_tool::execute(
@@ -3265,7 +3316,8 @@ impl AgentLoop {
                                                     PreparedExact::Extension(proposal) => {
                                                         Some(proposal)
                                                     }
-                                                    PreparedExact::Agent(_) => None,
+                                                    PreparedExact::Agent(_)
+                                                    | PreparedExact::Install(_) => None,
                                                 })
                                                 .expect("authorized exact proposal");
                                             return crate::extension_change_tool::execute(
@@ -3279,6 +3331,33 @@ impl AgentLoop {
                                                     .as_deref()
                                                     .expect("extension call site"),
                                                 approved,
+                                            );
+                                        }
+                                        if install {
+                                            let proposal = proposal
+                                                .as_ref()
+                                                .ok()
+                                                .and_then(|v| v.as_ref())
+                                                .and_then(|p| match p {
+                                                    PreparedExact::Install(proposal) => {
+                                                        Some(proposal)
+                                                    }
+                                                    PreparedExact::Agent(_)
+                                                    | PreparedExact::Extension(_) => None,
+                                                })
+                                                .expect("authorized exact proposal");
+                                            return crate::sandbox_install::execute(
+                                                context,
+                                                ctx,
+                                                wiring
+                                                    .interactions
+                                                    .expect("proposal needs controller"),
+                                                proposal,
+                                                install_site.as_deref().expect("install call site"),
+                                                approved,
+                                                cancellation.as_ref(),
+                                                #[cfg(target_os = "linux")]
+                                                work,
                                             );
                                         }
                                         if crate::working_context::is_tool(&call.name) {

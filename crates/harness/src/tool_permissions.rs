@@ -19,7 +19,9 @@ const APPROVAL_COLUMNS: &str =
 /// this to route such asks to the Control Center instead of offering an
 /// unusable "Allow once".
 pub fn requires_approval_preview(tool: &str) -> bool {
-    crate::agent_change_tool::is_tool(tool) || crate::extension_change_tool::is_tool(tool)
+    crate::agent_change_tool::is_tool(tool)
+        || crate::extension_change_tool::is_tool(tool)
+        || tool == crate::sandbox_install::NAME
 }
 
 pub(crate) fn requires_signed_in_operator(tool: &str) -> bool {
@@ -961,6 +963,7 @@ impl PermissionStore {
             .iter()
             .chain(crate::extension_change_tool::TOOLS.iter())
             .copied()
+            .chain(std::iter::once(crate::sandbox_install::NAME))
             .collect();
         let placeholders = exact_tools
             .iter()
@@ -1896,6 +1899,268 @@ mod platform_tests {
             )
             .unwrap();
         assert_eq!(fresh.state, ApprovalState::Pending);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// An install approval binds to its exact preview: a malformed preview is
+    /// never stored, a stored one is decided once by a signed-in Operator with
+    /// the reviewed hash, and it can neither be redeemed late nor replayed. A
+    /// restart revokes an approved-but-unconsumed one.
+    #[test]
+    fn request_install_approval_is_exact_one_time_and_never_redeemed_late() {
+        let path = crate::types::scratch_root()
+            .join(format!("install-approval-{}.db", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(crate::types::scratch_root()).unwrap();
+        let valid = serde_json::json!({
+            "kind": crate::sandbox_install::NAME,
+            "source": "npm", "name": "fixture-tool", "version": "1.0.0",
+            "reason": "Check the fixture", "project": "p", "agent": "worker",
+            "workstation": "worker",
+            "resolved": {"source": "npm", "name": "fixture-tool", "version": "1.0.0"}
+        });
+        let hash = crate::types::revision_of(valid.to_string().as_bytes());
+        let scope = ApprovalScope {
+            project: Some("p"),
+            session: Some("s"),
+            profile: None,
+            card: None,
+            caller: "install-call",
+        };
+        let store = PermissionStore::open(&path).unwrap();
+        // A missing, widened, unpinned or redacted preview cannot be approved
+        // by anyone: the request is never stored.
+        let mutated = |change: fn(&mut serde_json::Map<String, Value>)| {
+            let mut preview = valid.clone();
+            change(preview.as_object_mut().unwrap());
+            preview
+        };
+        let mut malformed = vec![
+            serde_json::json!({"kind": crate::sandbox_install::NAME}),
+            mutated(|object| {
+                object.insert("kind".into(), serde_json::json!("agent_edit"));
+            }),
+            mutated(|object| {
+                object.insert("scope".into(), serde_json::json!("project"));
+            }),
+            mutated(|object| {
+                object.insert("name".into(), serde_json::json!(42));
+            }),
+            mutated(|object| {
+                object.insert("name".into(), serde_json::json!(""));
+            }),
+            mutated(|object| {
+                object.insert("source".into(), serde_json::json!("url"));
+            }),
+            mutated(|object| {
+                object.insert(
+                    "resolved".into(),
+                    serde_json::json!({"source": "npm", "name": "other-tool", "version": "1.0.0"}),
+                );
+            }),
+            mutated(|object| {
+                object.insert(
+                    "reason".into(),
+                    serde_json::json!("password=hunter2 [redacted]"),
+                );
+            }),
+            // A bundle preview resolves to staged bytes, never an empty object.
+            serde_json::json!({
+                "kind": crate::sandbox_install::NAME,
+                "source": "catalog", "name": "bundle", "version": "1.0",
+                "reason": "Check the fixture", "project": "p", "agent": "worker",
+                "workstation": "worker", "resolved": []
+            }),
+            serde_json::json!({
+                "kind": crate::sandbox_install::NAME,
+                "source": "catalog", "name": "bundle", "version": "1.0",
+                "reason": "Check the fixture", "project": "p", "agent": "worker",
+                "workstation": "worker", "resolved": {}
+            }),
+        ];
+        for preview in malformed {
+            let hash = crate::types::revision_of(preview.to_string().as_bytes());
+            assert!(store
+                .request_with_proposal(
+                    "worker",
+                    crate::sandbox_install::NAME,
+                    &hash,
+                    &scope,
+                    &[],
+                    &preview
+                )
+                .is_err());
+        }
+        assert!(store.pending(Some("worker")).unwrap().is_empty());
+        // A valid preview is stored once, bound to its hash, and only a
+        // signed-in Operator with the reviewed hash decides it, once.
+        let request = store
+            .request_with_proposal(
+                "worker",
+                crate::sandbox_install::NAME,
+                &hash,
+                &scope,
+                &[],
+                &valid,
+            )
+            .unwrap();
+        assert_eq!(request.state, ApprovalState::Pending);
+        assert_eq!(request.remember_options, [Remember::Once]);
+        assert_eq!(request.proposal.as_ref(), Some(&valid));
+        assert!(matches!(
+            store.approval_role(&request.id, true).unwrap(),
+            Some(Role::Operator)
+        ));
+        assert!(store
+            .resolve_external(
+                &request.id,
+                true,
+                Remember::Once,
+                Some(Role::Viewer),
+                Some(&hash)
+            )
+            .is_err());
+        assert!(store
+            .resolve_external(
+                &request.id,
+                true,
+                Remember::Once,
+                Some(Role::Operator),
+                None
+            )
+            .is_err());
+        assert!(store
+            .resolve_external(
+                &request.id,
+                true,
+                Remember::Session,
+                Some(Role::Operator),
+                Some(&hash)
+            )
+            .is_err());
+        store
+            .resolve_external(
+                &request.id,
+                true,
+                Remember::Once,
+                Some(Role::Operator),
+                Some(&hash),
+            )
+            .unwrap();
+        // The approval is consumed by exactly one run; a replay is denied and
+        // never installs twice.
+        assert!(matches!(
+            store
+                .take_decision(&request.id, Instant::now(), || false)
+                .unwrap(),
+            Some(ApprovalDecision::Once)
+        ));
+        assert!(matches!(
+            store
+                .take_decision(&request.id, Instant::now(), || false)
+                .unwrap(),
+            Some(ApprovalDecision::Denied)
+        ));
+        // An unanswered window closes as expired; a late approval cannot redeem
+        // it. A decision that lands first wins over expiration.
+        let fresh = store
+            .request_with_proposal(
+                "worker",
+                crate::sandbox_install::NAME,
+                &hash,
+                &scope,
+                &[],
+                &valid,
+            )
+            .unwrap();
+        assert!(store.expire_pending(&fresh.id).unwrap());
+        assert!(store
+            .resolve_external(
+                &fresh.id,
+                true,
+                Remember::Once,
+                Some(Role::Operator),
+                Some(&hash)
+            )
+            .is_err());
+        assert!(matches!(
+            store
+                .take_decision(&fresh.id, Instant::now(), || false)
+                .unwrap(),
+            Some(ApprovalDecision::Denied)
+        ));
+        let decided = store
+            .request_with_proposal(
+                "worker",
+                crate::sandbox_install::NAME,
+                &hash,
+                &scope,
+                &[],
+                &valid,
+            )
+            .unwrap();
+        store
+            .resolve_external(
+                &decided.id,
+                true,
+                Remember::Once,
+                Some(Role::Operator),
+                Some(&hash),
+            )
+            .unwrap();
+        assert!(!store.expire_pending(&decided.id).unwrap());
+        assert!(matches!(
+            store
+                .take_decision(&decided.id, Instant::now(), || false)
+                .unwrap(),
+            Some(ApprovalDecision::Once)
+        ));
+        drop(store);
+        // A crash after approval but before the run claims the decision:
+        // reopening revokes it instead of letting the next run redeem it.
+        let unconsumed;
+        {
+            let store = PermissionStore::open(&path).unwrap();
+            let pending = store
+                .request_with_proposal(
+                    "worker",
+                    crate::sandbox_install::NAME,
+                    &hash,
+                    &scope,
+                    &[],
+                    &valid,
+                )
+                .unwrap();
+            unconsumed = pending.id.clone();
+            store
+                .resolve_external(
+                    &unconsumed,
+                    true,
+                    Remember::Once,
+                    Some(Role::Operator),
+                    Some(&hash),
+                )
+                .unwrap();
+        }
+        let store = PermissionStore::open(&path).unwrap();
+        assert!(store.pending(None).unwrap().is_empty());
+        assert!(matches!(
+            store
+                .take_decision(&unconsumed, Instant::now(), || false)
+                .unwrap(),
+            Some(ApprovalDecision::Denied)
+        ));
+        // A fresh proposal still works: the cleanup did not brick the store.
+        let again = store
+            .request_with_proposal(
+                "worker",
+                crate::sandbox_install::NAME,
+                &hash,
+                &scope,
+                &[],
+                &valid,
+            )
+            .unwrap();
+        assert_eq!(again.state, ApprovalState::Pending);
         std::fs::remove_file(&path).ok();
     }
 }
