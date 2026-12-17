@@ -3350,7 +3350,9 @@ fn command_output(
     let idle = cancellation.is_none() && permit.is_none();
     #[cfg(windows)]
     let idle = idle && script.is_none();
-    if idle {
+    // Even without a permit or cancellation token, inherited pipes can
+    // outlive the command. Use the group-aware collector where available.
+    if idle && !cfg!(any(target_os = "linux", target_os = "android")) {
         return cmd.output().map(|output| (output, None));
     }
     #[cfg(unix)]
@@ -3462,11 +3464,15 @@ fn command_output(
             let mut resource_checked = std::time::Instant::now();
             let status = loop {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                if group.is_some() && terminating.is_none() && exited_unreaped(&child)? {
+                if terminating.is_none() && exited_unreaped(&child)? {
                     // Kill background descendants in this group before releasing
                     // the slot, even if they closed their inherited output pipes.
                     // The unreaped leader still owns the group ID.
-                    group.as_ref().unwrap().stop()?;
+                    if let Some(group) = &group {
+                        group.stop()?;
+                    } else {
+                        signal_command(&child, true);
+                    }
                     break child.wait()?;
                 }
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -3475,13 +3481,8 @@ fn command_output(
                         break child.wait()?;
                     }
                 }
-                // A descendant can still hold the pipes after the shell exits.
-                // Keep the child unreaped until both pipes close, so a steer can
-                // still kill its process group while there is work left.
-                if (permit.is_none() || !cfg!(any(target_os = "linux", target_os = "android")))
-                    && output.is_finished()
-                    && errors.is_finished()
-                {
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                if output.is_finished() && errors.is_finished() {
                     if let Some(status) = child.try_wait()? {
                         break status;
                     }
@@ -3635,6 +3636,24 @@ mod tests {
         AgentWorkspaceRules, HostGrant, Mode, Policy, ProjectSettings, Sandbox, WorkspaceMode,
         WorkspaceRules,
     };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unmetered_shell_exit_closes_inherited_pipes_without_late_output() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "(sleep 2; printf late; printf late >&2) & printf out; printf err >&2; exit 7",
+        ]);
+        let token = crate::subagents::Cancellation::detached();
+        for cancellation in [Some(&token), None] {
+            let (out, reason) = super::command_output(&mut cmd, cancellation, None, true).unwrap();
+            assert_eq!(reason, None);
+            assert_eq!(out.status.code(), Some(7));
+            assert_eq!(out.stdout, b"out");
+            assert_eq!(out.stderr, b"err");
+        }
+    }
 
     fn sandbox_with(workspace: WorkspaceMode, mode: Mode) -> Sandbox {
         let mut sandbox = Sandbox::default();
