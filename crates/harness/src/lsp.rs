@@ -1187,6 +1187,65 @@ fn acquire_server(
     }
 }
 
+/// One deferred server fork, sent to the cache-lifetime spawner thread.
+struct ServerSpawnJob {
+    executable: PathBuf,
+    args: Vec<String>,
+    root: PathBuf,
+    sandbox: crate::sandbox::Sandbox,
+    reply: std::sync::mpsc::Sender<
+        Result<(ServerProcess, Arc<AnalysisState>, crate::sandbox::SpawnPlan), LspError>,
+    >,
+}
+
+/// The thread that forks cached servers: created on first use, never exiting
+/// while the controller lives. `--die-with-parent` ties the confined server's
+/// life to its forking thread (PR_SET_PDEATHSIG is thread-scoped), so a
+/// server forked by a caller thread is SIGKILLed the moment that caller
+/// finishes -- even while another caller still shares the cached server.
+/// Forking here makes the server's life match the cache's: eviction, the idle
+/// reaper and process exit end it; a finished caller no longer does.
+fn server_spawner() -> std::sync::mpsc::Sender<ServerSpawnJob> {
+    static SPAWNER: OnceLock<std::sync::mpsc::Sender<ServerSpawnJob>> = OnceLock::new();
+    SPAWNER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<ServerSpawnJob>();
+            std::thread::spawn(move || {
+                for job in rx {
+                    let result =
+                        ServerProcess::spawn(&job.executable, &job.args, &job.root, &job.sandbox);
+                    let _ = job.reply.send(result);
+                }
+            });
+            tx
+        })
+        .clone()
+}
+
+/// Fork a fresh server process on the cache-lifetime spawner thread and wait
+/// for the child. The initialize handshake stays with the calling thread; only
+/// the fork moves, so the server's parent thread outlives any one caller.
+fn spawn_server_process(
+    executable: &Path,
+    args: &[String],
+    root: &Path,
+    sandbox: &crate::sandbox::Sandbox,
+) -> Result<(ServerProcess, Arc<AnalysisState>, crate::sandbox::SpawnPlan), LspError> {
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    server_spawner()
+        .send(ServerSpawnJob {
+            executable: executable.to_path_buf(),
+            args: args.to_vec(),
+            root: root.to_path_buf(),
+            sandbox: sandbox.clone(),
+            reply: reply_tx,
+        })
+        .map_err(|_| LspError::Spawn("the server spawner is gone".to_string()))?;
+    reply_rx
+        .recv()
+        .map_err(|_| LspError::Spawn("the server spawner died mid-spawn".to_string()))?
+}
+
 /// Spawn a fresh server for a claimed slot and complete its initialize
 /// handshake. The server is visible to waiters only once the handshake
 /// succeeded; on failure the caller fails the slot, so the process is dropped
@@ -1201,7 +1260,7 @@ fn spawn_and_initialize(
     root_uri: &str,
     sandbox: &crate::sandbox::Sandbox,
 ) -> Result<Arc<CachedServer>, LspError> {
-    let (process, state, plan) = ServerProcess::spawn(executable, args, root, sandbox)?;
+    let (process, state, plan) = spawn_server_process(executable, args, root, sandbox)?;
     // `plan` is the confinement the spawn itself used to build the child, so
     // it cannot drift from what the child runs under, however fast host state
     // moves afterwards.
