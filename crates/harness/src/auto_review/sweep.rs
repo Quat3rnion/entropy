@@ -6,8 +6,25 @@ use crate::board::review::automation::{Admission, Preflight, StopReason};
 use crate::board::CardStatus;
 use crate::controller::Controller;
 use crate::sessions::SessionStatus;
+use std::sync::Arc;
 
 const SESSION_GOAL: &str = "Independent candidate review";
+
+/// One recovering review per project, independent of the provider permit.
+struct BackgroundReviewGuard {
+    controller: Arc<Controller>,
+    project: String,
+}
+
+impl Drop for BackgroundReviewGuard {
+    fn drop(&mut self) {
+        self.controller
+            .recovering_reviews
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.project);
+    }
+}
 
 impl Controller {
     /// Start the project's eligible Ready cards. The server calls this on a
@@ -102,7 +119,7 @@ impl Controller {
             .claimed)
     }
 
-    pub(crate) fn sweep_auto_review(&self) -> Result<(), String> {
+    pub(crate) fn sweep_auto_review(self: &Arc<Self>) -> Result<(), String> {
         if self.on_phone() && !self.phone_runs.accepts() {
             return Ok(());
         }
@@ -145,7 +162,7 @@ impl Controller {
     }
 
     fn review_verified_attempt(
-        &self,
+        self: &Arc<Self>,
         admission: &Admission,
         input: &ReviewInput,
     ) -> Result<bool, String> {
@@ -178,7 +195,44 @@ impl Controller {
                 return Ok(false);
             }
         };
+        if prepared.reconnect_enabled() {
+            // Spawn before claiming: thread creation failure leaves the
+            // candidate eligible and cannot strand a one-shot reservation.
+            if !self
+                .recovering_reviews
+                .lock()
+                .map_err(display)?
+                .insert(admission.project_id.clone())
+            {
+                return Ok(false);
+            }
+            let guard = BackgroundReviewGuard {
+                controller: Arc::clone(self),
+                project: admission.project_id.clone(),
+            };
+            let admission = admission.clone();
+            std::thread::Builder::new()
+                .name("automatic-review".into())
+                .spawn(move || {
+                    if guard
+                        .controller
+                        .claim_and_run_review(&admission, prepared)
+                        .is_err()
+                    {
+                        eprintln!("Automatic review in project {} failed.", guard.project);
+                    }
+                })
+                .map_err(display)?;
+            return Ok(true);
+        }
+        self.claim_and_run_review(admission, prepared)
+    }
 
+    fn claim_and_run_review(
+        &self,
+        admission: &Admission,
+        prepared: PreparedReview,
+    ) -> Result<bool, String> {
         // The definition lock may fence admission records, never model I/O.
         let reservation = self.with_current_autonomous_review_worker(admission, || {
             let session = self

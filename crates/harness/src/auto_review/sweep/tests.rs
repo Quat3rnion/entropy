@@ -71,6 +71,77 @@ fn reviewer_sweep_signs_off_the_exact_verified_attempt_once() {
 }
 
 #[test]
+fn pinned_review_sweep_is_nonblocking_and_duplicate_safe() {
+    let (c, admission, reviewer, provider, _repo) = verified_card();
+    std::fs::write(
+        c.dir.join("worker-connection-recovery.json"),
+        json!({(admission.project_id.clone()): provider}).to_string(),
+    )
+    .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner = Arc::clone(&c);
+    let sweep = std::thread::spawn(move || tx.send(owner.sweep_auto_review()).unwrap());
+    let mut request = reviewer
+        .recv_timeout(Duration::from_secs(8))
+        .unwrap()
+        .expect("the pinned review should reach the provider");
+    rx.recv_timeout(Duration::from_secs(3))
+        .expect("the sweep must not wait for the pinned provider")
+        .unwrap();
+    sweep.join().unwrap();
+    let mut body = String::new();
+    request.as_reader().read_to_string(&mut body).unwrap();
+    let review_sessions = || {
+        c.sessions
+            .list(None)
+            .unwrap()
+            .iter()
+            .filter(|session| session.is_auto_review())
+            .count()
+    };
+    assert_eq!(review_sessions(), 1);
+    assert!(c
+        .recovering_reviews
+        .lock()
+        .unwrap()
+        .contains(&admission.project_id));
+
+    // The first request is still unanswered. Another sweep must not reserve or
+    // send a second review for the same project.
+    c.sweep_auto_review().unwrap();
+    assert_eq!(review_sessions(), 1);
+    assert!(reviewer.try_recv().unwrap().is_none());
+
+    request
+        .respond(Response::from_string(
+            json!({"choices":[{"message":{"role":"assistant","content":
+                r#"{"decision":"approve","rationale":"Verified.","findings":[]}"#}}],
+                "usage":{"prompt_tokens":11,"completion_tokens":7}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while c
+        .recovering_reviews
+        .lock()
+        .unwrap()
+        .contains(&admission.project_id)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "review did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        c.board.card(&admission.card_id).unwrap().status,
+        CardStatus::Done
+    );
+}
+
+#[test]
 fn reviewer_sweep_preserves_review_and_never_replays_an_uncertain_request() {
     let (c, admission, reviewer, _, _repo) = verified_card();
     std::thread::scope(|scope| {
@@ -114,7 +185,7 @@ fn reviewer_sweep_preserves_review_and_never_replays_an_uncertain_request() {
     );
 }
 
-fn verified_card() -> (Controller, Admission, Server, String, DisposableRepo) {
+fn verified_card() -> (Arc<Controller>, Admission, Server, String, DisposableRepo) {
     let repo = DisposableRepo::new("review-sweep");
     let original = repo.read("app.rs");
     let c = Controller::open_fixture(&Controller::scratch("review-sweep"), 1).unwrap();
@@ -195,7 +266,7 @@ fn verified_card() -> (Controller, Admission, Server, String, DisposableRepo) {
         .autonomous_review_admission(&card.id)
         .unwrap()
         .unwrap();
-    (c, admission, reviewer, provider, repo)
+    (Arc::new(c), admission, reviewer, provider, repo)
 }
 
 fn receipt(c: &Controller, admission: &Admission) -> Value {

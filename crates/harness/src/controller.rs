@@ -141,6 +141,7 @@ pub struct Controller {
     pub pricing: Arc<crate::pricing::Pricing>,
     pub(crate) spend_gate: std::sync::Mutex<()>,
     pub(crate) wake_slots: Arc<crate::wake::WakeSlots>,
+    pub(crate) recovering_reviews: std::sync::Mutex<BTreeSet<String>>,
     pub messaging: Arc<Messaging>,
     pub gateway: crate::messaging::gateway::Gateway,
     pub effects: Arc<EffectLedger>,
@@ -419,6 +420,7 @@ impl Controller {
             },
             spend_gate: Default::default(),
             wake_slots: Default::default(),
+            recovering_reviews: Default::default(),
             messaging: Arc::new(Messaging::open_with_transfers(dir)?),
             gateway: crate::messaging::gateway::Gateway::open(dir)?,
             effects: Arc::new(EffectLedger::open_selected(
