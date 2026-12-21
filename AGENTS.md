@@ -28,6 +28,7 @@
 - TypeScript client: from `clients/ts/`, run `npm ci --ignore-scripts`, `npm test`, and `npm run build`. The tests and build use Bun.
 - Dependency policy: run `bash scripts/check-github-workflows.sh`, `python3 scripts/test-dependency-cooldown.py`, and `cargo deny --locked --config packaging/deny.toml --features entropy-desktop/native,entropy-desktop/mobile check advisories licenses`.
 - Browser suites run only locally, never on GitHub runners.
+- GitLab runs the `merge-check` job in `.gitlab-ci.yml` for each merge request, on the Docker runners. A merge needs a passing pipeline. Version tags run the release jobs only. After a change to this file, check it with `glab api --hostname git.space.home -X POST projects/196/ci/lint`.
 
 ### Verifying a web change in a card run
 

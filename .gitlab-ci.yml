@@ -1,10 +1,68 @@
 workflow:
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
 
-stages: [package, release]
+stages: [check, package, release]
+
+# Release jobs run for version tags only. A merge-request pipeline runs
+# the merge-check job only.
+.release-only:
+  rules:
+    - if: '$CI_COMMIT_TAG'
+
+# The gate for a merge request. The controller runs the full test suite on
+# the exact commit before review. This job checks that the commit is
+# formatted, compiles and passes the panel unit tests on a clean runner.
+merge-check:
+  image: node:24-trixie
+  stage: check
+  # The job needs a container with root access. An untagged job can go to a
+  # shell runner, which has neither.
+  tags: [docker, shared]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  interruptible: true
+  timeout: 45 minutes
+  variables:
+    GIT_DEPTH: "0"
+    CARGO_BUILD_JOBS: "2"
+    CARGO_INCREMENTAL: "0"
+    CARGO_PROFILE_DEV_DEBUG: "0"
+    CARGO_PROFILE_TEST_DEBUG: "0"
+    CARGO_TARGET_DIR: "$CI_PROJECT_DIR/build-target"
+    RUSTUP_HOME: "$CI_PROJECT_DIR/.rustup"
+    CARGO_HOME: "$CI_PROJECT_DIR/.cargo-ci"
+    # Rust test fixtures use TMPDIR. Keep them out of the checkout.
+    TMPDIR: "/tmp/entropy-ci-$CI_JOB_ID"
+    PYTHONDONTWRITEBYTECODE: "1"
+  cache:
+    key:
+      files: [Cargo.lock]
+    paths:
+      - .cargo-ci/registry/index
+      - .cargo-ci/registry/cache
+      - .cargo-ci/git/db
+  before_script:
+    - mkdir -p "$TMPDIR"
+    - export PATH="$CARGO_HOME/bin:$PATH"
+    # The workflow policy check needs PyYAML.
+    - apt-get update && apt-get install -y --no-install-recommends python3-yaml
+    - curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --component rustfmt --default-toolchain 1.99.1 --no-modify-path
+  script:
+    - python3 scripts/check-wiki.py
+    - bash scripts/check-github-workflows.sh
+    - python3 scripts/test-dependency-cooldown.py
+    - cargo fmt --all -- --check
+    - cargo check --locked -p harness -p entropy-cli -p entropy-server --all-targets
+    - npm --prefix web ci --ignore-scripts
+    - npm --prefix web test
+    - npm --prefix web run build
+  after_script:
+    - rm -rf "/tmp/entropy-ci-$CI_JOB_ID"
 
 .linux-package:
+  extends: .release-only
   image: node:24-trixie
   stage: package
   variables:
@@ -75,6 +133,7 @@ android:
     paths: [out/entropy-android.apk, out/entropy-android-git-source.tar.gz]
 
 container-image:
+  extends: .release-only
   image: docker:29.9.2-cli
   stage: package
   services:
@@ -91,6 +150,7 @@ container-image:
     - docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_TAG"
 
 publish-release:
+  extends: .release-only
   image: debian:trixie-slim
   stage: release
   needs: [tarball, appimage, android, flatpak, container-image]
