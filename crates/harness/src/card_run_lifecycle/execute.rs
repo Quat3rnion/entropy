@@ -1221,7 +1221,8 @@ pub(crate) fn run_card_background(
 
 #[derive(Clone, Copy)]
 enum StartSignal<'a> {
-    Autonomous(&'a std::cell::Cell<bool>),
+    /// Set to the reserved attempt of an autonomous or rework run.
+    Autonomous(&'a std::cell::OnceCell<String>),
     Dispatch {
         attempt: &'a str,
         reserved: &'a dyn Fn(),
@@ -1338,7 +1339,7 @@ pub(super) fn run_card_autonomous(
     card_id: &str,
     run: &CardRunPolicy,
     settings: &ProjectSettings,
-    claimed: &std::cell::Cell<bool>,
+    claimed: &std::cell::OnceCell<String>,
 ) -> Result<CardRunOutcome, String> {
     run_card_stream(
         controller,
@@ -1395,11 +1396,7 @@ impl crate::controller::Controller {
         {
             return Ok(None);
         }
-        let stop = |reason| {
-            self.board
-                .stop_review_rework(admission, &snapshot, reason)
-                .map_err(err)
-        };
+        let stop = |reason| self.stop_rework(admission, &snapshot, reason);
         if self.on_phone() || self.platform.remote_worker_refusal().is_some() {
             stop("This platform cannot verify an isolated automatic rework.")?;
             return Ok(None);
@@ -1416,7 +1413,7 @@ impl crate::controller::Controller {
             .project_settings(&admission.project_id)
             .map_err(err)?;
         if !settings.auto_dispatch && !settings.auto_triage {
-            stop("Project automation is disabled. Review this candidate manually.")?;
+            stop("Project automation is disabled.")?;
             return Ok(None);
         }
         let card = self.board.card(&admission.card_id).map_err(err)?;
@@ -1434,7 +1431,7 @@ impl crate::controller::Controller {
             |plan| plan.state != PlanState::Approved,
         );
         if needs_plan {
-            stop("The card needs a new approved plan. Review it manually.")?;
+            stop("The card needs a new approved plan.")?;
             return Ok(None);
         }
         let project = self.board.project(&admission.project_id).map_err(err)?;
@@ -1467,7 +1464,7 @@ impl crate::controller::Controller {
         let checkout = match opened {
             Ok(checkout) => checkout,
             Err(_) => {
-                stop("The verified predecessor could not be opened exactly. Review it manually.")?;
+                stop("The verified predecessor could not be opened exactly.")?;
                 return Ok(None);
             }
         };
@@ -1476,16 +1473,37 @@ impl crate::controller::Controller {
             snapshot,
             checkout,
         };
-        let outcome = run_card_stream(
-            self,
-            &admission.card_id,
-            run,
-            None,
-            Some(&settings),
-            Some(&rework),
-            true,
-            None,
-        )?;
+        let claimed = std::cell::OnceCell::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_card_stream(
+                self,
+                &admission.card_id,
+                run,
+                None,
+                Some(&settings),
+                Some(&rework),
+                true,
+                Some(StartSignal::Autonomous(&claimed)),
+            )
+        }))
+        .unwrap_or_else(|payload| Err(super::dispatch::panic_evidence(payload.as_ref())));
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let Some(attempt) = claimed.get() else {
+                    return Err(error);
+                };
+                if !self.settle_failed_worker(&admission.card_id, attempt, &error)? {
+                    return Err(error);
+                }
+                let card = self.board.card(&admission.card_id).map_err(err)?;
+                return Ok(Some(CardRunOutcome {
+                    status: "worker_interrupted".into(),
+                    error: Some("The automatic rework worker stopped after reservation.".into()),
+                    ..waiting_for_model(&card)
+                }));
+            }
+        };
         Ok((!matches!(
             outcome.status.as_str(),
             "rework_not_started" | "already_running" | "waiting_on_model"
@@ -2293,6 +2311,10 @@ fn run_card_inner(
                 }
                 controller.reserve_review_rework(
                     &attempt, rework.admission, &rework.snapshot, &reviewer, settings, &binding,
+                    match signal {
+                        Some(StartSignal::Autonomous(claimed)) => Some(claimed),
+                        _ => None,
+                    },
                 )?
             } else {
                 controller.reserve_autonomous_card(
@@ -2321,10 +2343,7 @@ fn run_card_inner(
                     return cancel_queued_phase(controller, &card, queued, reason);
                 }
                 if let Some(rework) = rework {
-                    controller
-                        .board
-                        .stop_review_rework(rework.admission, &rework.snapshot, reason)
-                        .map_err(|e| e.to_string())?;
+                    controller.stop_rework(rework.admission, &rework.snapshot, reason)?;
                 }
                 Some(reason.to_string())
             }
@@ -2770,6 +2789,10 @@ fn run_card_inner(
             error,
         );
     }
+    controller
+        .board
+        .record_run_session(&worker.attempt_id, &session.id)
+        .map_err(|error| error.to_string())?;
     if autonomous_binding.is_some()
         && !controller
             .board
@@ -2858,6 +2881,12 @@ fn run_card_inner(
             return before_model_failure(controller, &card, &worker, &error);
         }
     };
+    if project_mode != crate::sandbox::Mode::Required {
+        controller
+            .board
+            .weaken_run_confinement(&worker.attempt_id)
+            .map_err(|error| error.to_string())?;
+    }
     if let Some(setup) = setup {
         setup.observed().map_err(|error| error.to_string())?;
     }
@@ -4983,7 +5012,7 @@ mod restart_tests {
                     &card.id,
                     &CardRunPolicy::default(),
                     &settings,
-                    &std::cell::Cell::new(false),
+                    &std::cell::OnceCell::new(),
                 )
             };
             finished.store(true, Ordering::Release);
@@ -5166,8 +5195,23 @@ mod restart_tests {
                 .last_heartbeat,
             reserved,
         );
-        let outcome = run_card(&controller, &card.id, &Default::default()).unwrap();
-        assert_eq!(outcome.status, "already_running");
+        // Startup closes the attempt that no worker can still hold. Only
+        // Linux and Android can prove that.
+        let recovers = cfg!(any(target_os = "linux", target_os = "android"));
+        assert_eq!(
+            controller.board.card(&card.id).unwrap().status,
+            if recovers {
+                crate::board::CardStatus::Blocked
+            } else {
+                crate::board::CardStatus::Running
+            }
+        );
+        assert_eq!(
+            controller.board.attempts(&card.id).unwrap()[0]
+                .finished_at
+                .is_some(),
+            recovers
+        );
         assert!(controller.forge.worktree_get(&card.id).unwrap().is_none());
         drop(controller);
         std::fs::remove_dir_all(dir).unwrap();

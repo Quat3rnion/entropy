@@ -10,6 +10,15 @@ A card status describes current work. A run attempt records one effort to comple
 
 If the controller stops after it records that an effect started, the effect may have happened. The controller cannot infer the result from a missing record. It reports a run that stops sending heartbeats as stalled. Do not assume that it is safe to retry. Inspect the target system and reconcile the card before you release or retry it.
 
+## Work that stopped without a result
+
+The controller does not send the request or repeat the effect. It records what it knows and names the next action.
+
+- A card run that stopped with the controller, or an automatic worker that failed, becomes **Blocked** and frees its slot. Inspect the kept edits, then select **Unblock** to start a new attempt.
+- A card stays **Running** when the controller cannot prove that the worker ended, for example for an external worker or a run whose project sandbox mode was not Required at some time during the attempt. You receive a notification. Make sure that the worker ended, then release the card.
+- An automatic triage that stopped leaves the card in **Triage**. Specify it manually.
+- A review that stopped leaves the card in **Review**. Review it yourself, or select **Retry review**. The provider can charge for both requests.
+
 Publication is a separate operation. Review approval queues publication, but successful verification is not approval. Some dispatch paths still use older recovery rules; see [Known Gaps](Known-Gaps).
 
 For the full design and its scope, see [ADR 0004](https://github.com/Quat3rnion/entropy/blob/main/docs/adr/0004-card-run-lifecycle.md) and [the recovery checklist](https://github.com/Quat3rnion/entropy/blob/main/docs/evidence/M8.2-reconcile.md).

@@ -210,6 +210,8 @@ pub struct Controller {
     pub(crate) auto_codex: bool,
     pub(crate) storage_health: crate::storage::Health,
     pub memory_catalog: crate::memory::MemoryStore,
+    /// Shared lock on the state directory for the life of this controller.
+    state_lock: std::fs::File,
 }
 
 fn event_recording() -> bool {
@@ -348,6 +350,7 @@ impl Controller {
         quiet: bool,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let (state_lock, alone) = lock_state(dir, !quiet)?;
         let phone = platform.app_private();
         let roots = if phone {
             crate::platform::private_dir(dir, "scratch", true)?;
@@ -535,6 +538,7 @@ impl Controller {
             dir: dir.to_path_buf(),
             auto_codex: !quiet && !fixture,
             storage_health: storage.health,
+            state_lock,
         };
         controller.usage.backfill(
             &controller.sessions,
@@ -554,7 +558,18 @@ impl Controller {
             } else {
                 crate::hosts::recover(&controller)?;
             }
+            // Before this function returns no sweep or request has started.
+            if alone {
+                controller.recover_stopped_work()?;
+            }
             controller.pricing.refresh_if_stale();
+        }
+        if alone {
+            controller.state_lock.unlock().map_err(|e| e.to_string())?;
+            controller
+                .state_lock
+                .lock_shared()
+                .map_err(|e| e.to_string())?;
         }
         Ok(controller)
     }
@@ -4273,6 +4288,38 @@ impl Controller {
         }
         Ok(card)
     }
+}
+
+/// Every controller holds a shared lock on its state directory. One that can
+/// take the lock exclusively proves that no other controller, in this process
+/// or another, is alive on that state, and it keeps the lock until recovery
+/// ends.
+fn lock_state(dir: &Path, recover: bool) -> Result<(std::fs::File, bool), String> {
+    let path = dir.join("controller.lock");
+    let file = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    if recover {
+        // A short retry covers a descriptor that a forking thread still holds.
+        for _ in 0..5 {
+            match file.try_lock() {
+                Ok(()) => return Ok((file, true)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
+            }
+        }
+        eprintln!(
+            "Startup recovery was skipped: another process holds {}. Stopped work stays as it is until the next start without it.",
+            path.display()
+        );
+    }
+    file.lock_shared().map_err(|e| e.to_string())?;
+    Ok((file, false))
 }
 
 /// Sessionless chat turns do not share one resource owner. Each turn

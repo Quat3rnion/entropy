@@ -608,21 +608,56 @@ struct ServerProcess {
     stdin: Arc<Mutex<ChildStdin>>,
     reader: Receiver<Value>,
     unconfined: Option<String>,
+    /// An unconfined server's session. A confined server needs none:
+    /// `--die-with-parent` ends everything inside with its launcher.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    session: Option<crate::resource_guard::process::Group>,
+    /// Set by `force_stop`: the drop has nothing left to do.
+    stopped: bool,
 }
 
 impl Drop for ServerProcess {
     fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
         let _ = framed_send(
             &self.stdin,
             &json!({"jsonrpc": "2.0", "id": 999_999, "method": "shutdown", "params": null}),
         );
         let _ = framed_send(&self.stdin, &json!({"jsonrpc": "2.0", "method": "exit"}));
+        // Before the reap below: its check processes use their own groups.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(session) = self.session.take() {
+            crate::sandbox::stop_group(session, FORCED_STOP);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
 impl ServerProcess {
+    /// Kill the server and its session without writing to it. False when
+    /// they are not confirmed gone by the deadline.
+    fn force_stop(mut self, deadline: Instant) -> bool {
+        self.stopped = true;
+        #[allow(unused_mut)]
+        let mut gone = true;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(session) = self.session.take() {
+            let limit = deadline.saturating_duration_since(Instant::now());
+            gone = crate::sandbox::stop_group(session, limit);
+        }
+        let _ = self.child.kill();
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return gone,
+                _ if Instant::now() >= deadline => return false,
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
     /// Spawn the server under the sandbox and return it together with the
     /// analysis state and the confinement plan the spawn actually used. The
     /// plan comes from the spawn itself (`Sandbox::spawn` records it while
@@ -639,6 +674,11 @@ impl ServerProcess {
             .spawn(root, &executable.to_string_lossy(), args, &[])
             .map_err(LspError::Spawn)?;
         let unconfined = plan.unconfined_reason().map(str::to_string);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let session = unconfined
+            .is_some()
+            .then(|| crate::resource_guard::process::Group::observe(child.id()).ok())
+            .flatten();
         let stdin = child
             .stdin
             .take()
@@ -658,6 +698,9 @@ impl ServerProcess {
                 stdin,
                 reader: rx,
                 unconfined,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                session,
+                stopped: false,
             },
             state,
             plan,
@@ -1035,6 +1078,58 @@ fn spawn_fingerprint(sandbox: &crate::sandbox::Sandbox, executable: &Path) -> St
         "executable": json!(executable.to_string_lossy().into_owned()),
     })
     .to_string()
+}
+
+/// The longest a settlement waits for cached servers to end.
+const FORCED_STOP: Duration = Duration::from_secs(5);
+
+/// Stop every cached server that no call is using, without the polite
+/// shutdown: a server that reads nothing would block it. A cached server
+/// outlives the run that started it and can write to that run's workspace.
+/// False when the processes are not confirmed gone within the limit.
+pub(crate) fn stop_idle_servers() -> bool {
+    let deadline = Instant::now() + FORCED_STOP;
+    let cache = server_cache();
+    let idle: Vec<_> = loop {
+        // The reaper drops servers under this lock: never wait on it unbounded.
+        let mut map = match cache.try_lock() {
+            Ok(map) => map,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        let keys: Vec<_> = map
+            .iter()
+            .filter(|(_, entry)| Arc::strong_count(entry) == 1)
+            .map(|(key, _)| key.clone())
+            .collect();
+        break keys.iter().filter_map(|key| map.remove(key)).collect();
+    };
+    let mut gone = true;
+    for entry in idle {
+        let Some(entry) = Arc::into_inner(entry) else {
+            continue;
+        };
+        let handshake = entry
+            .handshake
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Handshake::Ready(server) = handshake else {
+            continue;
+        };
+        let Some(server) = Arc::into_inner(server) else {
+            continue;
+        };
+        let process = server
+            .process
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gone &= process.force_stop(deadline);
+    }
+    gone
 }
 
 /// The slot cache, created on first use. A lazy reaper shuts down servers
@@ -1905,6 +2000,104 @@ mod tests {
             ),
             other => panic!("the confined fixture must confine the run: {other:?}"),
         }
+    }
+
+    /// A server can run its own check processes in their own groups. A stop
+    /// of an idle server must end them too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_idle_servers_ends_the_processes_they_started() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = DisposableRepo::new("lsp-stop-idle");
+        let root = repo.path("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = repo.path("server.sh");
+        std::fs::write(
+            &exe,
+            "#!/bin/bash\nset -m\n(while [ -d \"$PWD\" ]; do echo x >> log; sleep 0.02; done) </dev/null >/dev/null 2>&1 &\ncat >/dev/null\nsleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.settings.sandbox.mode = Mode::Off;
+        let key: ServerKey = (root.canonicalize().unwrap(), "rust".to_string());
+        let ServerAcquisition::Spawn(entry) =
+            acquire_server(key.clone(), &exe, &[], &root, &sandbox).unwrap()
+        else {
+            panic!("the first call must claim a fresh slot");
+        };
+        let (process, analysis, plan) = ServerProcess::spawn(&exe, &[], &root, &sandbox).unwrap();
+        entry.complete(Arc::new(CachedServer {
+            policy: spawn_fingerprint(&sandbox, &exe),
+            plan,
+            did_save: DidSave::Off,
+            process: Mutex::new(process),
+            state: analysis,
+            synced: Mutex::new(HashMap::new()),
+            last_used: AtomicU64::new(now_ms()),
+        }));
+        drop(entry);
+        let log = root.join("log");
+        let size = || std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+        while size() == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        super::stop_idle_servers();
+
+        let stopped = size();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let after = size();
+        // End the writer before the assertion if it survived.
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(after, stopped, "the server's process still writes");
+    }
+
+    /// An idle server that no longer reads its input must not hold up a stop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_does_not_wait_for_a_server_that_reads_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = DisposableRepo::new("lsp-stop-stuck");
+        let root = repo.path("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = repo.path("server.sh");
+        std::fs::write(&exe, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.settings.sandbox.mode = Mode::Off;
+        let key: ServerKey = (root.canonicalize().unwrap(), "rust".to_string());
+        let ServerAcquisition::Spawn(entry) =
+            acquire_server(key, &exe, &[], &root, &sandbox).unwrap()
+        else {
+            panic!("the first call must claim a fresh slot");
+        };
+        let (process, analysis, plan) = ServerProcess::spawn(&exe, &[], &root, &sandbox).unwrap();
+        let pid = process.child.id() as libc::pid_t;
+        let stdin = Arc::clone(&process.stdin);
+        entry.complete(Arc::new(CachedServer {
+            policy: spawn_fingerprint(&sandbox, &exe),
+            plan,
+            did_save: DidSave::Off,
+            process: Mutex::new(process),
+            state: analysis,
+            synced: Mutex::new(HashMap::new()),
+            last_used: AtomicU64::new(now_ms()),
+        }));
+        drop(entry);
+        // Fill the pipe: this write holds the input lock until the server ends.
+        std::thread::spawn(move || {
+            let _ = super::framed_send(&stdin, &serde_json::json!("x".repeat(4 << 20)));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (done, stopped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            super::stop_idle_servers();
+            let _ = done.send(());
+        });
+        let result = stopped.recv_timeout(std::time::Duration::from_secs(10));
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        result.expect("the stop must not block on the server input");
     }
 
     /// P1a: the cache identity must track the sandbox policy and the resolved

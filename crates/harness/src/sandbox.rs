@@ -1938,7 +1938,20 @@ impl Sandbox {
                 Ok((child, plan))
             }
             SpawnDecision::Unconfined { root, reason } => {
-                let child = Self::unconfined_command(&root, program, args, "target")
+                let mut command = Self::unconfined_command(&root, program, args, "target");
+                // Its own session, so that the owner of a server can end the
+                // processes that the server starts.
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                unsafe {
+                    use std::os::unix::process::CommandExt;
+                    command.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let child = command
                     .envs(secrets.iter().copied())
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -3386,6 +3399,92 @@ pub(crate) fn install_output(
     Ok(output)
 }
 
+/// Test seam: end the collection of the next command on this thread, once its
+/// output pipes are closed, with a panic (true) or an error (false).
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+thread_local! {
+    static COLLECT_FAULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Process groups that did not empty when they were stopped. Settlement must
+/// not close an attempt while one of them has a member.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static STRAGGLERS: std::sync::Mutex<Vec<crate::resource_guard::process::Group>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Stop a group within `limit`; remember it when it does not empty.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn stop_group(
+    group: crate::resource_guard::process::Group,
+    limit: std::time::Duration,
+) -> bool {
+    if group.stop_within(limit).is_ok() {
+        return true;
+    }
+    STRAGGLERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(group);
+    false
+}
+
+/// True while a process that could not be stopped is still alive.
+pub(crate) fn stragglers_alive() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut groups = STRAGGLERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        groups.retain(|group| !group.is_empty().unwrap_or(false));
+        !groups.is_empty()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    false
+}
+
+/// A spawned command. Every way out of its collection that did not reap it,
+/// an error or a panic, ends its process group and reaps it. A confined
+/// command's launcher runs with `--die-with-parent`, so its death ends the
+/// processes inside. Windows uses its Job object instead.
+#[cfg(not(windows))]
+struct Spawned {
+    child: Child,
+    collected: bool,
+}
+
+#[cfg(not(windows))]
+impl std::ops::Deref for Spawned {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+#[cfg(not(windows))]
+impl std::ops::DerefMut for Spawned {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        if self.collected {
+            return;
+        }
+        // The unreaped leader still owns the group ID. Wait for the members
+        // to end; failures are ignored because a drop must not panic.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Ok(group) = crate::resource_guard::process::Group::observe(self.child.id()) {
+            stop_group(group, std::time::Duration::from_secs(30));
+        }
+        signal_command(&self.child, true);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn command_output(
     cmd: &mut Command,
     cancellation: Option<&crate::subagents::Cancellation>,
@@ -3468,6 +3567,11 @@ fn command_output(
             crate::windows_exec::write_script(&mut child, &script.text);
         }
     }
+    #[cfg(not(windows))]
+    let mut child = Spawned {
+        child,
+        collected: false,
+    };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let group = if let Some(permit) = permit {
         let prepare = || {
@@ -3486,6 +3590,11 @@ fn command_output(
             Err(err) => {
                 signal_command(&child, true);
                 let _ = child.wait();
+                // `wait_stopped` can have reaped the child: do not signal again.
+                #[cfg(not(windows))]
+                {
+                    child.collected = true;
+                }
                 return Err(err);
             }
         }
@@ -3506,6 +3615,9 @@ fn command_output(
         let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         use std::io::Read;
         std::thread::scope(|scope| {
+            // Owned here, so that a way out ends the command before the scope
+            // waits for the pipe readers.
+            let mut child = child;
             let output = scope.spawn(move || {
                 let mut buf = Vec::new();
                 stdout.read_to_end(&mut buf).map(|_| buf)
@@ -3517,6 +3629,13 @@ fn command_output(
             let mut terminating = None;
             let mut resource_checked = std::time::Instant::now();
             let status = loop {
+                #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+                if output.is_finished() && errors.is_finished() {
+                    if let Some(panic) = COLLECT_FAULT.take() {
+                        assert!(!panic, "injected collection panic");
+                        return Err(std::io::Error::other("injected collection error"));
+                    }
+                }
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 if terminating.is_none() && exited_unreaped(&child)? {
                     // Kill background descendants in this group before releasing
@@ -3594,6 +3713,7 @@ fn command_output(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             };
+            child.collected = true;
             #[cfg(windows)]
             if let Some(job) = &mut job {
                 // Closing the last job handle ends any descendant still alive, so
@@ -3707,6 +3827,64 @@ mod tests {
             assert_eq!(out.stdout, b"out");
             assert_eq!(out.stderr, b"err");
         }
+    }
+
+    /// Live members of the process group `leader`.
+    #[cfg(target_os = "linux")]
+    fn group_members(leader: i32) -> Vec<i32> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| {
+                let pid: i32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let mut parts = stat.rsplit_once(") ")?.1.split_whitespace();
+                let live = !matches!(parts.next()?, "Z" | "X");
+                (live && parts.nth(1)?.parse() == Ok(leader)).then_some(pid)
+            })
+            .collect()
+    }
+
+    /// A shell that closes its pipes and keeps a background writer alive.
+    #[cfg(target_os = "linux")]
+    fn abandoned_writer(panic: bool) {
+        let dir = crate::types::scratch_root().join(format!("reap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo $$ > leader; (while :; do echo x >> log; sleep 0.02; done) >/dev/null 2>&1 & exec >/dev/null 2>&1; wait",
+        ])
+        .current_dir(&dir);
+        super::COLLECT_FAULT.set(Some(panic));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::command_output(&mut cmd, None, None, true)
+        }));
+        assert!(match &result {
+            Err(_) => panic,
+            Ok(result) => !panic && result.is_err(),
+        });
+        let leader = std::fs::read_to_string(dir.join("leader"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let left = group_members(leader);
+        // Clean up before the assertion, so that a failure leaves nothing.
+        unsafe { libc::kill(-leader, libc::SIGKILL) };
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(left.is_empty(), "still alive: {left:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_collection_error_leaves_no_live_process_of_the_command() {
+        abandoned_writer(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_collection_panic_leaves_no_live_process_of_the_command() {
+        abandoned_writer(true);
     }
 
     fn sandbox_with(workspace: WorkspaceMode, mode: Mode) -> Sandbox {

@@ -75,6 +75,8 @@ Kinds: `dependency`, `needs_input`, `capability`, `transient`.
 - A dependency block with an open parent waits in `todo` and auto-resumes when
   the parent completes. Without an open parent it is stored as `needs_input`.
 - Other kinds move the card to `blocked` for a human.
+- A rework that cannot start blocks its card. Unblock makes the same rework
+  eligible again. It does not count toward the two automatic reworks.
 - Unblock restores the source phase: review for review-origin work, `todo`
   while a parent is open, otherwise `ready`.
 - Same-cause block/unblock/re-block recurrence limit is 2, after which the card
@@ -201,6 +203,24 @@ Workers send heartbeats and end with one terminal handoff: complete, request
 review, or block. The controller reports a run that stops sending heartbeats as
 stalled. It does not use a stalled heartbeat to infer an effect's result or
 replay an unknown effect. Inspect the attempt before you release it.
+
+## Stopped work
+
+The controller settles work that stopped without a result. It never sends a
+model request, tool effect, or paid call again for that work.
+
+| What you see | What happened | How to continue |
+| --- | --- | --- |
+| Blocked: "The controller stopped while this attempt was running." | The controller restarted during a card run. | Inspect the kept edits, then **Unblock**. A new attempt starts. |
+| Blocked: "The automatic worker stopped while this attempt was running." | The automatic worker returned an error or panicked. | Inspect the attempt, then **Unblock**. |
+| Running, with the notification "Running card needs a release" | The controller restarted and cannot prove that the worker ended: an external worker, assembly, an older attempt, or a run that could use commands outside the sandbox. | Make sure that the worker ended, then release the card. |
+| Triage, "The controller stopped during automatic triage." | The triage request may have run. | Specify the card manually. |
+| Review, result "needs operator": "The controller stopped during the automatic review." | The review request may have run. | Review the card yourself, or select **Retry review**. |
+| Blocked, "... Unblock this card to make the rework eligible again." | A requested rework could not start. No rework was used. You receive a notification. | Correct the cause, then **Unblock**. |
+
+Recovery at start runs only when no other controller or CLI process has the
+state directory open. If one does, the controller prints one line that names
+`controller.lock`. Restart the controller after the other process exits.
 
 ## Review and completion
 

@@ -123,6 +123,18 @@ pub(crate) fn start_in(db: &Connection, attempt: &str) -> Result<(), BoardError>
         params![attempt, serde_json::to_string(&state).map_err(io)?],
     )
     .map_err(io)?;
+    db.execute(
+        "UPDATE card_run_states SET confined=COALESCE((
+             SELECT CASE WHEN p.worker_settings IS NULL THEN 1
+                         WHEN json_valid(p.worker_settings) THEN COALESCE(
+                             json_extract(p.worker_settings,'$.sandbox.mode'),'required')='required'
+                         ELSE 0 END
+             FROM attempts a JOIN cards c ON c.id=a.card_id
+             JOIN projects p ON p.id=c.project_id WHERE a.id=?1), 0)
+         WHERE attempt_id=?1",
+        [attempt],
+    )
+    .map_err(io)?;
     Ok(())
 }
 
@@ -337,6 +349,101 @@ pub(crate) fn project_dispatch_failure_in(
     if let Some(mut state) = load(db, attempt)? {
         state.projection.worker = Some(TerminalKind::Blocked);
         state.projection.session = session.map(|id| (id.into(), SessionStatus::Failed));
+        save(db, attempt, &state)?;
+    }
+    Ok(())
+}
+
+/// What recovery needs to know about an attempt. `confined` is 1 only while
+/// every command of the attempt could run only inside the sandbox; NULL on
+/// rows written before this record. Runs after the project columns exist.
+pub(crate) fn initialize_run_record(db: &Connection) -> Result<(), BoardError> {
+    for column in ["confined INTEGER", "session_id TEXT"] {
+        if let Err(error) = db.execute(
+            &format!("ALTER TABLE card_run_states ADD COLUMN {column}"),
+            [],
+        ) {
+            if !error.to_string().contains("duplicate column") {
+                return Err(io(error));
+            }
+        }
+    }
+    // Commands read the project's sandbox mode each time they run, so a
+    // change while an attempt is open weakens its record for good.
+    db.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS card_run_confinement_weakened
+         AFTER UPDATE OF worker_settings ON projects
+         WHEN CASE WHEN NEW.worker_settings IS NULL THEN 0
+                   WHEN json_valid(NEW.worker_settings) THEN COALESCE(
+                       json_extract(NEW.worker_settings,'$.sandbox.mode'),'required')!='required'
+                   ELSE 1 END
+         BEGIN
+            UPDATE card_run_states SET confined=0 WHERE attempt_id IN (
+                SELECT a.id FROM attempts a JOIN cards c ON c.id=a.card_id
+                WHERE c.project_id=NEW.id AND a.status='reserved');
+         END;",
+    )
+    .map_err(io)
+}
+
+pub(crate) fn confined_in(db: &Connection, attempt: &str) -> Result<Option<bool>, BoardError> {
+    db.query_row(
+        "SELECT confined FROM card_run_states WHERE attempt_id=?1",
+        [attempt],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(io)
+}
+
+pub(crate) fn weaken_in(db: &Connection, attempt: &str) -> Result<(), BoardError> {
+    db.execute(
+        "UPDATE card_run_states SET confined=0 WHERE attempt_id=?1",
+        [attempt],
+    )
+    .map_err(io)?;
+    Ok(())
+}
+
+pub(crate) fn record_session_in(
+    db: &Connection,
+    attempt: &str,
+    session: &str,
+) -> Result<(), BoardError> {
+    db.execute(
+        "UPDATE card_run_states SET session_id=?2 WHERE attempt_id=?1",
+        [attempt, session],
+    )
+    .map_err(io)?;
+    Ok(())
+}
+
+pub(crate) fn session_in(db: &Connection, attempt: &str) -> Result<Option<String>, BoardError> {
+    db.query_row(
+        "SELECT session_id FROM card_run_states WHERE attempt_id=?1",
+        [attempt],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(io)
+}
+
+/// True while a tracked single-agent attempt has not handed off.
+pub(crate) fn open_in(db: &Connection, attempt: &str) -> Result<bool, BoardError> {
+    Ok(load(db, attempt)?.is_some_and(|state| !matches!(state.progress, Progress::Closed(..))))
+}
+
+/// The worker ended without a result. Replace any provisional phase success.
+pub(crate) fn project_unknown_in(
+    db: &Connection,
+    attempt: &str,
+    session: Option<&str>,
+) -> Result<(), BoardError> {
+    if let Some(mut state) = load(db, attempt)? {
+        state.projection.worker = Some(TerminalKind::Blocked);
+        state.projection.session = session.map(|id| (id.into(), SessionStatus::Unknown));
         save(db, attempt, &state)?;
     }
     Ok(())

@@ -1224,3 +1224,147 @@ fn manual_review_bounds_the_pending_rework_intents() {
         admission.implementer_session = String::new();
     }
 }
+
+#[test]
+fn a_stopped_rework_blocks_the_card_until_unblock_and_is_not_counted() {
+    let mut f = Fixture::new();
+    let a = f.admission.clone();
+    let reviewer = f.session();
+    assert_eq!(
+        f.apply(f.claim(&reviewer), &reviewer, REWORK),
+        Projection::ReworkPending
+    );
+    for _ in 0..2 {
+        let snapshot = f.board.preview_review_rework(&a).unwrap().unwrap();
+        f.board
+            .stop_review_rework(&a, &snapshot, "The checkout is unavailable.")
+            .unwrap();
+        assert_eq!(f.status(), CardStatus::Blocked);
+        let block = f.board.blocks(&a.card_id).unwrap().pop().unwrap();
+        assert!(
+            block.reason.starts_with("The checkout is unavailable.")
+                && block.reason.contains("Unblock this card"),
+            "{block:?}"
+        );
+        assert!(f.board.preview_review_rework(&a).unwrap().is_none());
+        assert!(f
+            .board
+            .pending_auto_review_rework(&a.card_id)
+            .unwrap()
+            .is_none());
+        f.board.unblock_card(&a.card_id).unwrap();
+        assert_eq!(f.status(), CardStatus::Ready);
+        assert_eq!(
+            f.board
+                .pending_auto_review_rework(&a.card_id)
+                .unwrap()
+                .as_ref(),
+            Some(&a)
+        );
+    }
+    // The operator takes another path. The rework that never ran is free.
+    let snapshot = f.board.preview_review_rework(&a).unwrap().unwrap();
+    f.board
+        .stop_review_rework(&a, &snapshot, "The checkout is unavailable.")
+        .unwrap();
+    f.board.unblock_card(&a.card_id).unwrap();
+    for expected in [
+        Projection::ReworkPending,
+        Projection::ReworkPending,
+        Projection::NeedsOperator,
+    ] {
+        verified_attempt(&f.board, &f.sessions, &mut f.admission, true, true);
+        let reviewer = f.session();
+        let claim = f.claim(&reviewer);
+        assert_eq!(f.apply(claim, &reviewer, REWORK), expected);
+    }
+}
+
+#[test]
+fn a_stop_after_a_failed_rework_keeps_the_retry() {
+    let f = Fixture::new();
+    let a = &f.admission;
+    let reviewer = f.session();
+    assert_eq!(
+        f.apply(f.claim(&reviewer), &reviewer, REWORK),
+        Projection::ReworkPending
+    );
+    let snapshot = f.board.preview_review_rework(a).unwrap().unwrap();
+    let completed = f.sessions.get(&reviewer.id).unwrap().unwrap();
+    {
+        let db = f.board.lock().unwrap();
+        assert!(
+            super::super::rework::consume_in(&db, a, &snapshot, &completed, "failed-worker")
+                .unwrap()
+        );
+    }
+    let lifecycle = crate::lifecycle::Lifecycle::open(&f.dir.join("retry.db")).unwrap();
+    Dispatcher::new(f.board.clone(), 1)
+        .claim(&a.project_id, &a.card_id, "failed-worker", &lifecycle)
+        .unwrap()
+        .unwrap();
+    f.board
+        .finish_card_run(
+            "failed-worker",
+            r#"{"attempt_id":"failed-worker","error":"verification failed"}"#,
+            Some("verification failed"),
+            None,
+        )
+        .unwrap();
+    f.board.unblock_card(&a.card_id).unwrap();
+    for _ in 0..2 {
+        let snapshot = f.board.preview_review_rework(a).unwrap().unwrap();
+        f.board
+            .stop_review_rework(a, &snapshot, "The checkout is unavailable.")
+            .unwrap();
+        f.board.unblock_card(&a.card_id).unwrap();
+        assert_eq!(
+            f.board
+                .pending_auto_review_rework(&a.card_id)
+                .unwrap()
+                .as_ref(),
+            Some(a)
+        );
+    }
+}
+
+#[test]
+fn operator_text_cannot_pass_as_a_controller_rework_stop() {
+    let f = Fixture::new();
+    let a = &f.admission;
+    let reviewer = f.session();
+    let claim = f.claim(&reviewer);
+    f.board
+        .block_card(
+            &a.card_id,
+            crate::board::BlockKind::Capability,
+            "Wait. Unblock this card to make the rework eligible again.",
+        )
+        .unwrap();
+    f.board.unblock_card(&a.card_id).unwrap();
+    assert_eq!(f.apply(claim, &reviewer, APPROVE), Projection::Stale);
+}
+
+#[test]
+fn a_stop_recorded_without_its_block_stays_settled() {
+    let f = Fixture::new();
+    let a = &f.admission;
+    let reviewer = f.session();
+    assert_eq!(
+        f.apply(f.claim(&reviewer), &reviewer, REWORK),
+        Projection::ReworkPending
+    );
+    f.board
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO auto_review_rework_stopped VALUES (?1)",
+            [&a.attempt_id],
+        )
+        .unwrap();
+    f.board
+        .block_card(&a.card_id, crate::board::BlockKind::Capability, "Wait.")
+        .unwrap();
+    f.board.unblock_card(&a.card_id).unwrap();
+    assert!(f.board.preview_review_rework(a).unwrap().is_none());
+}

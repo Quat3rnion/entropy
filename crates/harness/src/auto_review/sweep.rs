@@ -36,8 +36,13 @@ impl Controller {
         }
         let policy = crate::card_run::CardRunPolicy::default();
         for project in self.board.projects().map_err(display)? {
-            // One project's error does not stop the others.
-            match self.sweep_project_work(&project.id, &policy) {
+            // One project's error does not stop the others, and a panic must
+            // not end the timer thread.
+            let swept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.sweep_project_work(&project.id, &policy)
+            }))
+            .unwrap_or_else(|_| Err("The sweep of this project panicked.".into()));
+            match swept {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(error) => self.report_project_sweep_error(&project.id, &error),

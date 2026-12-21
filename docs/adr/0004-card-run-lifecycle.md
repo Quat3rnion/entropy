@@ -23,8 +23,9 @@ includes a stop immediately after the claim and before dispatch. Do not
 repeat it or advance it on the assumption that it ran. A live caller can
 advance after it observes the result; a restart cannot infer that result.
 An interrupted model or verifier can have in-memory inputs that the
-controller cannot reconstruct. The controller reports the stalled run
-instead of attempting to reconstruct and retry it.
+controller cannot reconstruct. The controller never reconstructs
+and retries it. It closes the attempt as described in "Stopped work", or
+reports the stalled run when it cannot prove that the worker ended.
 
 The board transaction cannot also commit the worker and session stores.
 Record the worker reservation in the board first. Record the required
@@ -53,6 +54,57 @@ consuming a Resume Once grant and before recording the request can use up
 the grant without sending the request. The operator can grant it again
 (t_9225c2d6).
 
+## Stopped work
+
+An open attempt used to stay open after its worker ended. The card then
+stayed Running and held a capacity slot with no result. Now the controller
+closes such an attempt as outcome unknown: it releases the attempt, moves
+the card to Blocked, ends the worker run and resource holds, and notifies
+the operator. It runs nothing again. An unblock permits a new attempt with
+a new ID and new effect keys. The failure does not count toward block
+recurrence triage.
+
+This happens in two places:
+
+- In the autonomous dispatcher, when the worker returns an error or panics
+  after it reserved the card, and the run recorded no outcome. The return of
+  the worker function in the same process shows that the worker ended.
+  Each way out of a command ends and reaps its process group. The dispatcher
+  also stops the cached language servers that no call is using, because a
+  server outlives its run and can write to the workspace.
+- At controller start, for a tracked single-agent attempt on a Running card.
+
+The safety condition is that the old worker cannot write to the workspace.
+At controller start, all of these must be true:
+
+- The controller holds the state directory lock (`controller.lock`) alone.
+  Each controller holds a shared lock on this file while it is alive. An
+  exclusive lock therefore shows that no controller process or instance
+  that could own the attempt is alive, and recovery ends before any sweep
+  or request starts.
+- The host is Linux or Android, and the lifecycle row records that the
+  attempt was confined. Commands then run in a sandbox that ends with the
+  controller. The reservation records this from the project sandbox mode.
+  Commands read that mode each time they run, so a change to another mode
+  while the attempt is open clears the record for good. A row without the
+  record gives no proof.
+- The attempt has an open card run lifecycle row.
+
+If one condition is false, the attempt stays open and the operator receives
+one notification. The controller does not touch a card when a session of
+the attempt is Stopped by the operator, or when the card is not Running. A
+queued or parked model phase has no open attempt.
+
+The same exclusive start settles one-time claims that have no result. An
+automatic triage claim becomes a failed triage. A review claim becomes
+`needs_operator`. Neither request is sent again.
+
+The dispatcher settles only the attempt that the failed worker reserved,
+for both new work and rework. It finds an operator stop through the session
+that the lifecycle row and the run binding record. A language server stop
+does not write to the server. When a process does not end in time, the
+attempt stays open.
+
 ## Scope
 
 This change tracks single-agent card attempts, including those started by
@@ -67,6 +119,9 @@ controller dispatch. Other entry paths retain their existing rules:
 - Delegated assembly waits for committed child deliverables and then
   reserves an assembly attempt. An interrupted attempt remains subject
   to the existing stalled-attempt and operator release path.
+
+Explicit external dispatch, pinned recipes, best-of siblings, delegated
+assembly, and attempts without a lifecycle row are outside "Stopped work".
 
 Publication remains separate. Review approval starts it through the
 existing transactional enqueue. The handoff records the attempt's

@@ -76,6 +76,7 @@ pub(crate) enum Failure {
     Denied(&'static str),
     InvalidDecision(&'static str),
     Interrupted,
+    ControllerStopped,
 }
 
 impl Failure {
@@ -86,6 +87,7 @@ impl Failure {
             }
             Self::InvalidDecision(reason) => format!("Automatic triage returned an invalid result. {reason} Specify this card manually."),
             Self::Interrupted => "The automatic triage request may have run. It was not retried. Specify this card manually.".into(),
+            Self::ControllerStopped => "The controller stopped during automatic triage. The request may have run. It was not retried. Specify this card manually.".into(),
         }
     }
 }
@@ -412,6 +414,40 @@ impl Board {
         self.finish_auto_triage(claim, Err(failure))
     }
 
+    /// Fail each claim that has no result. Only call this while no thread or
+    /// process can still hold a claim. Returns the cards that need the
+    /// operator.
+    pub(crate) fn settle_orphaned_triage_claims(&self) -> Result<Vec<Card>, BoardError> {
+        let claims: Vec<(String, String)> = {
+            let conn = self.lock()?;
+            let mut stmt = conn
+                .prepare("SELECT card_id, token FROM auto_triage_claims WHERE result IS NULL")
+                .map_err(board_io)?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(board_io)?;
+            rows.collect::<Result<_, _>>().map_err(board_io)?
+        };
+        let mut cards = Vec::new();
+        for (id, token) in claims {
+            let settled = self.card(&id).and_then(|card| {
+                let claim = Claim {
+                    card,
+                    token,
+                    request_permission_taken: AtomicBool::new(true),
+                };
+                self.fail_auto_triage(&claim, Failure::ControllerStopped)?;
+                Ok(claim.card)
+            });
+            match settled {
+                Ok(card) if card.status == CardStatus::Triage => cards.push(card),
+                Ok(_) => {}
+                Err(error) => eprintln!("Could not settle automatic triage of {id}: {error}"),
+            }
+        }
+        Ok(cards)
+    }
+
     fn finish_auto_triage(
         &self,
         claim: &Claim,
@@ -442,11 +478,14 @@ impl Board {
                 .validate()
                 .map_err(|error| BoardError::PlanConflict(error.into()))?;
         }
-        let stale = invalidated
-            || !unchanged_source(&tx, source, fence)?
-            || !Self::read_project_configuration(&tx, &source.project_id)?
-                .1
-                .auto_triage_enabled();
+        // A stopped controller changes no card, so a later edit of the source
+        // cannot make this record stale.
+        let stale = !matches!(decision, Err(Failure::ControllerStopped))
+            && (invalidated
+                || !unchanged_source(&tx, source, fence)?
+                || !Self::read_project_configuration(&tx, &source.project_id)?
+                    .1
+                    .auto_triage_enabled());
         let (output, kind, detail) = if stale {
             (
                 ApplyResult::Stale,

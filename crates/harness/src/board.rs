@@ -565,6 +565,7 @@ impl Board {
         review::initialize(&conn)?;
         auto_triage::initialize(&conn)?;
         run_binding::initialize(&conn)?;
+        crate::card_run_lifecycle::initialize_run_record(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             project_locations: Mutex::new(()),
@@ -2744,6 +2745,100 @@ impl Board {
             None,
             Some(session),
         )
+    }
+
+    /// Keep the session that runs a tracked attempt. A resumed phase reuses a
+    /// session that is older than its attempt.
+    pub(crate) fn record_run_session(
+        &self,
+        attempt: &str,
+        session: &str,
+    ) -> Result<(), BoardError> {
+        crate::card_run_lifecycle::record_session_in(&*self.lock()?, attempt, session)
+    }
+
+    pub(crate) fn run_session(&self, attempt: &str) -> Result<Option<String>, BoardError> {
+        crate::card_run_lifecycle::session_in(&*self.lock()?, attempt)
+    }
+
+    /// The recorded confinement of a tracked attempt, if it has a record.
+    pub(crate) fn run_confined(&self, attempt: &str) -> Result<Option<bool>, BoardError> {
+        crate::card_run_lifecycle::confined_in(&*self.lock()?, attempt)
+    }
+
+    pub(crate) fn weaken_run_confinement(&self, attempt: &str) -> Result<(), BoardError> {
+        crate::card_run_lifecycle::weaken_in(&*self.lock()?, attempt)
+    }
+
+    /// True when the operator was already told that this attempt stays open.
+    pub(crate) fn unresolved_attempt_reported(
+        &self,
+        card: &str,
+        attempt: &str,
+    ) -> Result<bool, BoardError> {
+        self.lock()?
+            .prepare(
+                "SELECT 1 FROM events WHERE card_id=?1 AND kind='attempt.unresolved' AND detail=?2",
+            )
+            .and_then(|mut stmt| stmt.exists([card, attempt]))
+            .map_err(board_io)
+    }
+
+    /// Call only after the notification was stored.
+    pub(crate) fn record_unresolved_attempt(
+        &self,
+        card: &str,
+        attempt: &str,
+    ) -> Result<(), BoardError> {
+        Self::event(&*self.lock()?, card, "attempt.unresolved", attempt)
+    }
+
+    pub(crate) fn has_open_tracked_attempt(&self, attempt: &str) -> Result<bool, BoardError> {
+        crate::card_run_lifecycle::open_in(&*self.lock()?, attempt)
+    }
+
+    /// Close an attempt whose worker can no longer write and left no result.
+    /// The card is Blocked. The failure does not count toward recurrence
+    /// triage. Returns false when the attempt or card already moved on.
+    pub(crate) fn settle_unknown_attempt(
+        &self,
+        attempt: &Attempt,
+        session: Option<&str>,
+        reason: &str,
+        error: Option<&str>,
+    ) -> Result<bool, BoardError> {
+        let open = |board: &Self| -> Result<bool, BoardError> {
+            Ok(board.card(&attempt.card_id)?.status == CardStatus::Running
+                && board
+                    .attempts(&attempt.card_id)?
+                    .iter()
+                    .any(|a| a.id == attempt.id && a.finished_at.is_none()))
+        };
+        if !open(self)? {
+            return Ok(false);
+        }
+        crate::card_run_lifecycle::project_unknown_in(&*self.lock()?, &attempt.id, session)?;
+        let detail = serde_json::json!({
+            "attempt_id": attempt.id,
+            "instructions": [],
+            "error": reason,
+            "files_changed": "",
+            "failed_checks": [],
+            "failure_stage": "infrastructure",
+            "outcome": "unknown",
+            "worker_error": error,
+        });
+        match self.finish_card_run_in(
+            &attempt.id,
+            &detail.to_string(),
+            Some((BlockKind::Transient, reason)),
+            None,
+            None,
+        ) {
+            Ok(_) => Ok(true),
+            Err(_) if !open(self)? => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn finish_run_with_projection(

@@ -2,8 +2,12 @@
 
 use super::automation::{self, Admission};
 use super::{board_io, Board, BoardError};
+use crate::board::{BlockKind, CardStatus};
 use crate::sessions::{Session, SessionStatus};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+/// The end of the block reason on a rework that could not start.
+const STOPPED: &str = "Unblock this card to make the rework eligible again.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Snapshot {
@@ -23,6 +27,9 @@ pub(super) fn initialize(db: &Connection) -> Result<(), BoardError> {
          );
          CREATE TABLE IF NOT EXISTS auto_review_rework_stopped (
             predecessor TEXT PRIMARY KEY
+         );
+         CREATE TABLE IF NOT EXISTS auto_review_rework_stop_blocks (
+            block_seq INTEGER PRIMARY KEY, predecessor TEXT NOT NULL
          );",
     )
     .map_err(board_io)
@@ -41,14 +48,15 @@ impl Board {
         admission: &Admission,
         expected: &Snapshot,
         reason: &'static str,
-    ) -> Result<(), BoardError> {
+    ) -> Result<bool, BoardError> {
+        let mut blocked = false;
         let mut db = self.lock()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         if snapshot_in(&tx, admission)?.as_ref() == Some(expected) {
             tx.execute(
-                "INSERT INTO auto_review_rework_stopped VALUES (?1)",
+                "INSERT OR IGNORE INTO auto_review_rework_stopped VALUES (?1)",
                 [&expected.predecessor],
             )
             .map_err(board_io)?;
@@ -59,8 +67,30 @@ impl Board {
                 &serde_json::json!({"attempt_id": admission.attempt_id, "reason": reason})
                     .to_string(),
             )?;
+            // A Ready card without an admission is never dispatched. Block it
+            // so that the operator sees it and can make it eligible again.
+            if Board::card_in(&tx, &admission.card_id)?.status == CardStatus::Ready
+                && Board::active_block_source(&tx, &admission.card_id)?.is_none()
+            {
+                Board::block_with_recurrence(
+                    &tx,
+                    &admission.card_id,
+                    BlockKind::Capability,
+                    &format!("{reason} {STOPPED}"),
+                    false,
+                )?;
+                // The event identifies this block; its text does not.
+                tx.execute(
+                    "INSERT INTO auto_review_rework_stop_blocks (block_seq, predecessor)
+                     SELECT MAX(seq), ?2 FROM events WHERE card_id=?1 AND kind='card.blocked'",
+                    [&admission.card_id, &expected.predecessor],
+                )
+                .map_err(board_io)?;
+                blocked = true;
+            }
         }
-        tx.commit().map_err(board_io)
+        tx.commit().map_err(board_io)?;
+        Ok(blocked)
     }
 }
 
@@ -105,7 +135,7 @@ pub(crate) fn retry_in(db: &Connection, card: &str) -> Result<Option<Retry>, Boa
         // Require the exact lifecycle between reservations. Do not ignore
         // review edits, policy/contract changes, other attempts or moves.
         let mut stmt = db.prepare(
-            "SELECT kind,detail FROM events WHERE card_id=?1 AND seq>?2 AND (?3 IS NULL OR seq<?3)
+            "SELECT kind,detail,seq FROM events WHERE card_id=?1 AND seq>?2 AND (?3 IS NULL OR seq<?3)
              AND ((kind LIKE 'card.%' AND kind!='card.inspected') OR kind LIKE 'review.%'
                OR kind IN ('completion.contract_set','attempt.reserved','attempt.run_outcome','attempt.released'))
              ORDER BY seq"
@@ -142,8 +172,24 @@ pub(crate) fn retry_in(db: &Connection, card: &str) -> Result<Option<Retry>, Boa
                 return Ok(None);
             }
         }
-        if rows.next().map_err(board_io)?.is_some() {
-            return Ok(None);
+        // A rework that was stopped and unblocked again reserved nothing.
+        while let Some(row) = rows.next().map_err(board_io)? {
+            let kind: String = row.get(0).map_err(board_io)?;
+            let seq: i64 = row.get(2).map_err(board_io)?;
+            let stop = kind == "card.blocked"
+                && db
+                    .prepare("SELECT 1 FROM auto_review_rework_stop_blocks WHERE block_seq=?1")
+                    .and_then(|mut stmt| stmt.exists([seq]))
+                    .map_err(board_io)?;
+            if !stop {
+                return Ok(None);
+            }
+            let Some(row) = rows.next().map_err(board_io)? else {
+                return Ok(None);
+            };
+            if row.get::<_, String>(0).map_err(board_io)? != "card.unblocked" {
+                return Ok(None);
+            }
         }
         current = previous;
         first_dispatch = Some(dispatch);
@@ -155,9 +201,17 @@ pub(crate) fn retry_in(db: &Connection, card: &str) -> Result<Option<Retry>, Boa
 }
 
 pub(super) fn settled_in(db: &Connection, predecessor: &str) -> Result<bool, BoardError> {
+    // A stop holds until the operator unblocks the block that the latest stop
+    // recorded. A stop without a recorded block holds.
     db.prepare(
         "SELECT 1 FROM auto_review_rework_consumed WHERE predecessor=?1
-                  UNION ALL SELECT 1 FROM auto_review_rework_stopped WHERE predecessor=?1",
+         UNION ALL SELECT 1 FROM auto_review_rework_stopped s WHERE s.predecessor=?1
+           AND NOT EXISTS(SELECT 1 FROM auto_review_rework_stop_blocks b
+               JOIN events e ON e.seq=b.block_seq
+               JOIN events u ON u.card_id=e.card_id AND u.kind='card.unblocked'
+                    AND u.seq>b.block_seq
+               WHERE b.predecessor=s.predecessor AND b.block_seq>(SELECT MAX(n.seq) FROM events n
+                   WHERE n.card_id=e.card_id AND n.kind='auto_review.rework_needs_operator'))",
     )
     .and_then(|mut stmt| stmt.exists([predecessor]))
     .map_err(board_io)

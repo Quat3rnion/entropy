@@ -55,6 +55,10 @@ If rework fails with a transient block, correct the cause and select
 **Unblock**. When the card returns to **Ready**, automatic dispatch can start
 one new attempt from the same verified candidate with the original feedback.
 The failed-attempt limit still applies.
+If a rework cannot start, the card becomes **Blocked** with the reason, and
+you receive a notification.
+Correct the cause and select **Unblock**. A rework that did not start does
+not count toward the automatic rework limit.
 Open review comments or the automatic rework limit can require an operator
 instead. Check
 **Adversarial review records** for the result before you take further action.
