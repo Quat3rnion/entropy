@@ -1740,6 +1740,61 @@ pub fn locate(board: &Board, id: &str, directory: &str) -> Result<Project, GitPr
         .map_err(|err: BoardError| GitProjectError::Git(err.to_string()))
 }
 
+/// Enroll a checkout and store its one origin as the project's `git_url`.
+/// The controller reads the URL from the checkout; the caller cannot supply a
+/// different repository.
+pub fn locate_recording_origin(
+    board: &Board,
+    id: &str,
+    directory: &str,
+) -> Result<Project, GitProjectError> {
+    let refused = |reason: &str| GitProjectError::InvalidUrl(reason.to_string());
+    let project = board
+        .project(id)
+        .map_err(|err| GitProjectError::Git(err.to_string()))?;
+    let canonical = Path::new(directory)
+        .canonicalize()
+        .map_err(|err| GitProjectError::InvalidDirectory(err.to_string()))?;
+    let path = canonical
+        .to_str()
+        .ok_or_else(|| GitProjectError::InvalidDirectory("the path is not UTF-8".into()))?;
+    let mut candidate = project.clone();
+    candidate.directory = Some(path.to_string());
+    candidate.git_url = None;
+    let origin = enrolled_origin(&candidate)
+        .map_err(|err| refused(&err.to_string()))?
+        .ok_or_else(|| refused("The directory is not a checkout root with an origin remote."))?
+        .into_owned();
+    let (origins, effective) = legacy_checkout_origins(&candidate).map_err(refused)?;
+    if origins.iter().chain([&effective]).any(|url| *url != origin) {
+        return Err(refused(
+            "Git configuration rewrites or overrides the origin of this checkout.",
+        ));
+    }
+    crate::plugin_package::validate_git_url(&origin)
+        .map_err(|err| refused(&crate::plugin_package::error_message(err)))?;
+    // Recording the origin of the same folder must not move the target branch
+    // to the branch that happens to be checked out.
+    candidate.default_branch = project
+        .default_branch
+        .filter(|_| project.directory == candidate.directory)
+        .or_else(|| default_branch(&canonical));
+    candidate.git_url = Some(origin);
+    if crate::forge::Destination::from_project(&candidate).is_none() {
+        return Err(refused(
+            "Entropy cannot publish to this origin and branch. Use GitHub or GitLab over SSH, or HTTPS without a custom port. Connected forges do not support publication.",
+        ));
+    }
+    board
+        .set_project_location(
+            id,
+            path,
+            candidate.git_url.as_deref(),
+            candidate.default_branch.as_deref(),
+        )
+        .map_err(|err| GitProjectError::Git(err.to_string()))
+}
+
 /// Clone an SSH remote into managed scratch space and bind it to a new project.
 pub fn clone(board: &Board, name: &str, url: &str) -> Result<Project, GitProjectError> {
     validate_ssh_url(url)?;

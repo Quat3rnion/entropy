@@ -26,7 +26,8 @@ pub(crate) fn safe_part(part: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn project_remote(project: &Project) -> Result<(String, String), String> {
+/// The validated web host, repository path and explicit SSH port of the origin.
+fn project_remote(project: &Project) -> Result<(String, String, Option<u16>), String> {
     let instances = ForgeInstances::from_env().map_err(|err| err.to_string())?;
     let local;
     let origin = if let Some(url) = &project.git_url {
@@ -53,11 +54,25 @@ fn project_remote(project: &Project) -> Result<(String, String), String> {
     require_legacy_origin(&instances, origin)?;
     let (host, path, _) =
         crate::gitlab::parse_gitlab_url(origin).map_err(|_| "invalid forge remote")?;
-    let host = host.trim_start_matches("git@").to_ascii_lowercase();
-    if !host.split('.').all(safe_part) || !path.split('/').all(safe_part) {
+    let authority = host.trim_start_matches("git@");
+    // Only an ssh:// origin can name a port. A port on a web origin stays
+    // invalid because the CLI transports cannot use it.
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) if origin.trim().starts_with("ssh://") => {
+            let port = Some(port)
+                .filter(|port| port.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|port| port.parse::<u16>().ok())
+                .filter(|port| *port != 0)
+                .ok_or("invalid forge remote")?;
+            (host, Some(port))
+        }
+        _ => (authority, None),
+    };
+    let host = host.to_ascii_lowercase();
+    if host.starts_with('-') || !host.split('.').all(safe_part) || !path.split('/').all(safe_part) {
         return Err("invalid forge remote".into());
     }
-    Ok((host, path))
+    Ok((host, path, port))
 }
 
 fn require_legacy_origin(instances: &ForgeInstances, origin: &str) -> Result<(), String> {
@@ -75,7 +90,7 @@ fn require_legacy_origin(instances: &ForgeInstances, origin: &str) -> Result<(),
 
 impl Pull {
     pub(crate) fn from_project(project: &Project, input: &Value) -> Result<Self, String> {
-        let (host, path) = project_remote(project)?;
+        let (host, path, _) = project_remote(project)?;
         let kind = kind_for_host(&host);
         let base = change_prefix(kind, &host, &path);
         let number = input
@@ -85,9 +100,9 @@ impl Pull {
                 let input = input.as_str()?;
                 let (prefix, number) = input.trim_end_matches('/').rsplit_once('/')?;
                 let prefix = format!("{prefix}/");
-                if (kind == ForgeKind::GitHub && prefix.eq_ignore_ascii_case(&base))
-                    || (kind == ForgeKind::GitLab && prefix == base)
-                {
+                // GitHub and GitLab paths are unique without regard to
+                // case, so a different spelling is the same project.
+                if prefix.eq_ignore_ascii_case(&base) {
                     number.parse().ok()
                 } else {
                     None
@@ -118,7 +133,7 @@ pub struct Destination {
 
 impl Destination {
     pub(crate) fn from_project(project: &Project) -> Option<Self> {
-        let (host, path) = project_remote(project).ok()?;
+        let (host, path, ssh_port) = project_remote(project).ok()?;
         let kind = kind_for_host(&host);
         if kind == ForgeKind::GitHub && path.split('/').count() != 2 {
             return None;
@@ -142,7 +157,10 @@ impl Destination {
         Some(Self {
             host,
             kind,
-            target: Target::new(path, branch),
+            target: Target {
+                ssh_port,
+                ..Target::new(path, branch)
+            },
         })
     }
 
@@ -171,7 +189,7 @@ pub struct Item {
 
 impl Item {
     pub(crate) fn origin(project: &Project) -> Option<Self> {
-        let (host, repo) = project_remote(project).ok()?;
+        let (host, repo, _) = project_remote(project).ok()?;
         Some(Self {
             forge: kind_for_host(&host),
             host,
@@ -186,7 +204,7 @@ impl Item {
         kind: ForgeLinkKind,
         number: u64,
     ) -> Result<Self, String> {
-        let (host, repo) = project_remote(project)?;
+        let (host, repo, _) = project_remote(project)?;
         let forge = kind_for_host(&host);
         if forge != ForgeKind::GitHub || repo.split('/').count() != 2 {
             return Err("The project does not have a GitHub remote.".into());
@@ -321,13 +339,113 @@ fn change_prefix(kind: ForgeKind, host: &str, path: &str) -> String {
 }
 
 pub(crate) fn github_remote(project: &Project) -> Option<String> {
-    let (host, repo) = project_remote(project).ok()?;
+    let (host, repo, _) = project_remote(project).ok()?;
     (kind_for_host(&host) == ForgeKind::GitHub).then_some(repo)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_origin(url: &str) -> Project {
+        Project {
+            id: "project".into(),
+            name: "Test project".into(),
+            created_at: chrono::Utc::now(),
+            directory: None,
+            git_url: Some(url.into()),
+            default_branch: Some("main".into()),
+            instructions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ssh_port_stays_on_the_push_address_only() {
+        for (origin, push, port) in [
+            (
+                "ssh://git@git.space.home:2222/quaternion/Entropy.git",
+                "ssh://git@git.space.home:2222/quaternion/Entropy.git",
+                Some(2222),
+            ),
+            (
+                "ssh://git.space.home:2222/quaternion/Entropy",
+                "ssh://git@git.space.home:2222/quaternion/Entropy.git",
+                Some(2222),
+            ),
+            (
+                "ssh://git@gitlab.example/group/project.git",
+                "ssh://git@gitlab.example/group/project.git",
+                None,
+            ),
+            (
+                "git@gitlab.example:group/project.git",
+                "ssh://git@gitlab.example/group/project.git",
+                None,
+            ),
+            (
+                "https://gitlab.example/group/project.git",
+                "ssh://git@gitlab.example/group/project.git",
+                None,
+            ),
+        ] {
+            let dest = Destination::from_project(&with_origin(origin)).expect(origin);
+            assert!(!dest.host.contains(':'), "{origin}: {}", dest.host);
+            assert_eq!(dest.target.ssh_port, port, "{origin}");
+            assert_eq!(crate::forge_cli::push_repo(&dest), push, "{origin}");
+            assert_eq!(
+                dest.pull(3).url,
+                format!(
+                    "https://{}/{}/-/merge_requests/3",
+                    dest.host, dest.target.project_id
+                )
+            );
+            let stored = serde_json::to_value(&dest).unwrap();
+            assert_eq!(serde_json::from_value::<Destination>(stored).unwrap(), dest);
+        }
+        let old: Destination = serde_json::from_value(serde_json::json!({
+            "host": "gitlab.example", "kind": "GitLab",
+            "target": {"project_id": "group/project", "branch": "main"}
+        }))
+        .unwrap();
+        assert_eq!(old.target.ssh_port, None);
+    }
+
+    #[test]
+    fn unsafe_origins_have_no_destination() {
+        for origin in [
+            "ssh://git@git.space.home:0/group/project.git",
+            "ssh://git@git.space.home:65536/group/project.git",
+            "ssh://git@git.space.home:+22/group/project.git",
+            "ssh://git@git.space.home:/group/project.git",
+            "ssh://git@git.space.home:22:23/group/project.git",
+            "ssh://git@-oProxyCommand:2222/group/project.git",
+            "ssh://-oProxyCommand/group/project.git",
+            "ssh://git:secret@git.space.home:2222/group/project.git",
+            "ssh://git:2222@git.space.home/group/project.git",
+            "ssh://user@git.space.home:2222/group/project.git",
+            "https://git.space.home:8443/group/project.git",
+            "https://user:secret@git.space.home/group/project.git",
+        ] {
+            assert!(
+                Destination::from_project(&with_origin(origin)).is_none(),
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_request_url_case_does_not_change_the_project() {
+        let project = with_origin("ssh://git@git.space.home:2222/Quaternion/entropy.git");
+        let url = "https://git.space.home/quaternion/Entropy/-/merge_requests/4";
+        assert_eq!(
+            Pull::from_project(&project, &serde_json::json!(url))
+                .unwrap()
+                .pr,
+            4
+        );
+        let other = "https://git.space.home/quaternion/Entropy2/-/merge_requests/4";
+        assert!(Pull::from_project(&project, &serde_json::json!(other)).is_err());
+    }
 
     #[test]
     fn codeberg_origin_is_not_a_legacy_forge() {

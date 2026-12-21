@@ -292,6 +292,27 @@ impl Api {
                     None => false,
                     _ => return bad("create_agents_md must be a boolean"),
                 };
+                match payload.get("record_origin") {
+                    Some(Value::Bool(true)) => {
+                        if create_agents_md
+                            || payload.get("initialize_git") == Some(&Value::Bool(true))
+                        {
+                            return bad(
+                                "record_origin applies only to an existing Git checkout without other options",
+                            );
+                        }
+                        return match crate::git_projects::locate_recording_origin(
+                            &self.controller.board,
+                            project_id,
+                            directory,
+                        ) {
+                            Ok(project) => ok(json!(project)),
+                            Err(err) => bad(&err.to_string()),
+                        };
+                    }
+                    None | Some(Value::Bool(false)) => {}
+                    _ => return bad("record_origin must be a boolean"),
+                }
                 match payload.get("initialize_git") {
                     Some(Value::Bool(true)) => {
                         return match self.controller.initialize_project_folder(

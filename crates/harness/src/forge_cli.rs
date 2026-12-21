@@ -688,12 +688,13 @@ fn publish_change(dest: &Destination, number: u64) -> (ScopedToken, Change) {
     (token, change)
 }
 
-fn push_repo(dest: &Destination) -> String {
-    let scheme = match dest.kind {
-        ForgeKind::GitHub => "https://",
-        ForgeKind::GitLab => "ssh://git@",
+pub(crate) fn push_repo(dest: &Destination) -> String {
+    let (scheme, port) = match dest.kind {
+        ForgeKind::GitHub => ("https://", None),
+        ForgeKind::GitLab => ("ssh://git@", dest.target.ssh_port),
     };
-    format!("{scheme}{}/{}.git", dest.host, dest.target.project_id)
+    let port = port.map(|port| format!(":{port}")).unwrap_or_default();
+    format!("{scheme}{}{port}/{}.git", dest.host, dest.target.project_id)
 }
 
 struct Bare(std::path::PathBuf);
