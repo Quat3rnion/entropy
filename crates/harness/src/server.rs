@@ -100,6 +100,61 @@ impl Transport {
     }
 }
 
+#[cfg(test)]
+mod timer_tests;
+
+/// The boundary of one timer thread. A panic in a pass is caught, so the next
+/// pass runs at the normal interval.
+struct TimerThread {
+    name: &'static str,
+    /// The operator has the notification for this controller run.
+    reported: bool,
+}
+
+impl TimerThread {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            reported: false,
+        }
+    }
+
+    fn pass(&mut self, controller: &Controller, pass: impl FnOnce()) {
+        let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass)) else {
+            return;
+        };
+        let message = payload
+            .downcast_ref::<&'static str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("panic without a message");
+        let text = format!(
+            "The {} sweep panicked: {}",
+            self.name,
+            crate::traces::TraceStore::redact(message)
+        );
+        eprintln!("{text}");
+        // These locks protect no data: they only keep two passes apart. A
+        // poisoned one would fail every later pass.
+        controller.queue_drain.clear_poison();
+        controller.publish_gate.clear_poison();
+        controller.feed_sweep.clear_poison();
+        controller.spend_gate.clear_poison();
+        if !self.reported {
+            self.reported = controller
+                .notifications
+                .append(
+                    crate::notifications::NotificationKind::Warning,
+                    "Background sweep failed",
+                    &format!("{text}. The sweep runs again at its next interval."),
+                    None,
+                    None,
+                )
+                .is_ok();
+        }
+    }
+}
+
 pub struct Api {
     pub controller: Arc<Controller>,
     push_relay: Option<push::Relay>,
@@ -1810,11 +1865,14 @@ impl Api {
         self.controller.start_codex_refresh();
         if self.push_relay.is_some() {
             let api = Arc::downgrade(self);
+            let mut timer = TimerThread::new("push dispatch");
             std::thread::spawn(move || loop {
                 let Some(api) = api.upgrade() else { break };
-                if api.dispatch_push().is_err() {
-                    eprintln!("Push dispatch could not finish.");
-                }
+                timer.pass(&api.controller, || {
+                    if api.dispatch_push().is_err() {
+                        eprintln!("Push dispatch could not finish.");
+                    }
+                });
                 drop(api);
                 std::thread::sleep(std::time::Duration::from_secs(5));
             });
@@ -1831,106 +1889,150 @@ impl Api {
         }
         let sweeper = Arc::clone(self);
         let queue = Arc::clone(&self.controller);
+        let mut timer = TimerThread::new("queue drain");
         std::thread::spawn(move || loop {
-            if !queue.on_phone() || queue.phone_runs.accepts() {
-                if let Err(err) = queue.spawn_queued_workers() {
-                    eprintln!("queue drain failed: {err}");
+            timer.pass(&queue, || {
+                if !queue.on_phone() || queue.phone_runs.accepts() {
+                    if let Err(err) = queue.spawn_queued_workers() {
+                        eprintln!("queue drain failed: {err}");
+                    }
                 }
-            }
+            });
             std::thread::sleep(std::time::Duration::from_secs(5));
         });
         let triage = Arc::clone(&self.controller);
+        let mut timer = TimerThread::new("automatic triage");
         std::thread::spawn(move || loop {
-            if triage.sweep_auto_triage().is_err() {
-                eprintln!("Automatic triage could not process its queue.");
-            }
+            timer.pass(&triage, || {
+                if triage.sweep_auto_triage().is_err() {
+                    eprintln!("Automatic triage could not process its queue.");
+                }
+            });
             std::thread::sleep(std::time::Duration::from_secs(60));
         });
         let work = Arc::clone(&self.controller);
+        let mut timer = TimerThread::new("automatic work");
         std::thread::spawn(move || loop {
-            if work.sweep_auto_work().is_err() {
-                eprintln!("Automatic project work could not process its queue.");
-            }
+            timer.pass(&work, || {
+                if work.sweep_auto_work().is_err() {
+                    eprintln!("Automatic project work could not process its queue.");
+                }
+            });
             std::thread::sleep(std::time::Duration::from_secs(15));
         });
         let review = Arc::clone(&self.controller);
+        let mut timer = TimerThread::new("automatic review");
         std::thread::spawn(move || loop {
-            if review.sweep_auto_review().is_err() {
-                eprintln!("Automatic review could not process its queue.");
-            }
+            timer.pass(&review, || {
+                if review.sweep_auto_review().is_err() {
+                    eprintln!("Automatic review could not process its queue.");
+                }
+            });
             std::thread::sleep(std::time::Duration::from_secs(15));
         });
         let publisher = Arc::clone(&self.controller);
         if !self.controller.on_phone() {
+            let mut timer = TimerThread::new("publication");
             std::thread::spawn(move || loop {
-                if let Err(err) = publisher.sweep_publications(chrono::Utc::now()) {
-                    eprintln!("publish sweep failed: {err}");
-                }
+                timer.pass(&publisher, || {
+                    if let Err(err) = publisher.sweep_publications(chrono::Utc::now()) {
+                        eprintln!("publish sweep failed: {err}");
+                    }
+                });
                 std::thread::sleep(std::time::Duration::from_secs(5));
             });
         }
         let feed = Arc::clone(&self.controller);
+        let mut timer = TimerThread::new("forge activity");
         std::thread::spawn(move || loop {
-            if let Err(err) = feed.sweep_forge_feed(chrono::Utc::now()) {
-                eprintln!("forge activity sweep failed: {err}");
-            }
+            timer.pass(&feed, || {
+                if let Err(err) = feed.sweep_forge_feed(chrono::Utc::now()) {
+                    eprintln!("forge activity sweep failed: {err}");
+                }
+            });
             std::thread::sleep(std::time::Duration::from_secs(5));
         });
         let upkeep = self.controller.clone();
+        let mut timer = TimerThread::new("operator upkeep");
         std::thread::spawn(move || loop {
-            if let Err(err) = upkeep.sweep_user_upkeep() {
-                eprintln!("operator upkeep failed: {err}");
-            }
+            timer.pass(&upkeep, || {
+                if let Err(err) = upkeep.sweep_user_upkeep() {
+                    eprintln!("operator upkeep failed: {err}");
+                }
+            });
             std::thread::sleep(std::time::Duration::from_secs(5));
         });
         // Documentation cache jobs: recover dead workers, then run queued
         // fetch, refresh and index jobs. One job at a time, like the
         // schedule sweep.
         let docs = self.controller.clone();
+        let mut timer = TimerThread::new("documentation jobs");
         std::thread::spawn(move || loop {
-            if let Err(err) = docs.sweep_docs_jobs() {
-                eprintln!("docs job sweep failed: {err}");
-            }
+            timer.pass(&docs, || {
+                if let Err(err) = docs.sweep_docs_jobs() {
+                    eprintln!("docs job sweep failed: {err}");
+                }
+            });
             std::thread::sleep(std::time::Duration::from_secs(15));
         });
         if self.controller.event_log.enabled() {
             let event_memory = self.controller.clone();
+            let mut timer = TimerThread::new("event memory");
             std::thread::spawn(move || loop {
-                if event_memory.sweep_event_memory().is_err() {
-                    eprintln!("Event memory could not process an episode.");
-                }
+                timer.pass(&event_memory, || {
+                    if event_memory.sweep_event_memory().is_err() {
+                        eprintln!("Event memory could not process an episode.");
+                    }
+                });
                 std::thread::sleep(std::time::Duration::from_secs(2));
             });
         }
+        let mut timer = TimerThread::new("maintenance");
         std::thread::spawn(move || loop {
             let controller = &sweeper.controller;
             if controller.on_phone() && !controller.phone_runs.accepts() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 continue;
             }
-            if let Err(err) = controller.sweep_due_schedules() {
-                eprintln!("schedule sweep failed: {err}");
-            }
+            // Each stage has its own boundary: a stage that panics does not
+            // keep the stages after it from running.
+            timer.pass(controller, || {
+                if let Err(err) = controller.sweep_due_schedules() {
+                    eprintln!("schedule sweep failed: {err}");
+                }
+            });
             // Automatic card runs opted in by execution overrides.
-            if let Err(err) = controller.sweep_forge_waits(chrono::Utc::now()) {
-                eprintln!("forge wait sweep failed: {err}");
-            }
-            if let Err(err) = controller.auto_sweep() {
-                eprintln!("auto sweep failed: {err}");
-            }
+            timer.pass(controller, || {
+                if let Err(err) = controller.sweep_forge_waits(chrono::Utc::now()) {
+                    eprintln!("forge wait sweep failed: {err}");
+                }
+            });
+            timer.pass(controller, || {
+                if let Err(err) = controller.auto_sweep() {
+                    eprintln!("auto sweep failed: {err}");
+                }
+            });
             // Durable DM and channel-mention wakes become coordination turns.
-            if let Err(err) = controller.sweep_wakes() {
-                eprintln!("message wake sweep failed: {err}");
-            }
+            timer.pass(controller, || {
+                if let Err(err) = controller.sweep_wakes() {
+                    eprintln!("message wake sweep failed: {err}");
+                }
+            });
             // Keep 30 days of operational history; usage remains available
             // to the stats API until the operator explicitly prunes it.
-            let _ = controller.prune_operational_history(30);
-            if let Err(err) = controller.checkpoints.prune(chrono::Utc::now()) {
-                eprintln!("checkpoint sweep failed: {err}");
-            }
-            if let Err(err) = controller.messaging.prune_transfers(chrono::Utc::now()) {
-                eprintln!("transfer sweep failed: {err}");
-            }
+            timer.pass(controller, || {
+                let _ = controller.prune_operational_history(30);
+            });
+            timer.pass(controller, || {
+                if let Err(err) = controller.checkpoints.prune(chrono::Utc::now()) {
+                    eprintln!("checkpoint sweep failed: {err}");
+                }
+            });
+            timer.pass(controller, || {
+                if let Err(err) = controller.messaging.prune_transfers(chrono::Utc::now()) {
+                    eprintln!("transfer sweep failed: {err}");
+                }
+            });
             std::thread::sleep(std::time::Duration::from_secs(60));
         });
         for request in server.incoming_requests() {

@@ -7,6 +7,7 @@
 //! the card on done, review or blocked with the evidence recorded. Every
 //! transition is the same one a worker via the CLI would take.
 
+use super::dispatch::RunClaim;
 use super::state::{Claimed, Projection, Run, Stage};
 use super::{CheckoutGuard, CHECKOUT_BUSY};
 use crate::agent::{AgentLoop, ProjectPolicy, RunOptions};
@@ -1221,8 +1222,8 @@ pub(crate) fn run_card_background(
 
 #[derive(Clone, Copy)]
 enum StartSignal<'a> {
-    /// Set to the reserved attempt of an autonomous or rework run.
-    Autonomous(&'a std::cell::OnceCell<String>),
+    /// The claim of an autonomous or rework run, for its caller.
+    Autonomous(&'a RunClaim),
     Dispatch {
         attempt: &'a str,
         reserved: &'a dyn Fn(),
@@ -1339,7 +1340,7 @@ pub(super) fn run_card_autonomous(
     card_id: &str,
     run: &CardRunPolicy,
     settings: &ProjectSettings,
-    claimed: &std::cell::OnceCell<String>,
+    claimed: &RunClaim,
 ) -> Result<CardRunOutcome, String> {
     run_card_stream(
         controller,
@@ -1473,7 +1474,7 @@ impl crate::controller::Controller {
             snapshot,
             checkout,
         };
-        let claimed = std::cell::OnceCell::new();
+        let claimed = RunClaim::default();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_card_stream(
                 self,
@@ -1490,10 +1491,7 @@ impl crate::controller::Controller {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => {
-                let Some(attempt) = claimed.get() else {
-                    return Err(error);
-                };
-                if !self.settle_failed_worker(&admission.card_id, attempt, &error)? {
+                if !claimed.settled.get() {
                     return Err(error);
                 }
                 let card = self.board.card(&admission.card_id).map_err(err)?;
@@ -1666,6 +1664,29 @@ fn run_card_stream(
         let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
         return Ok(waiting_for_model(&card));
     }
+    let local_claim = RunClaim::default();
+    let claim = match signal {
+        Some(StartSignal::Autonomous(claim)) => claim,
+        _ => &local_claim,
+    };
+    let acp = run.acp.is_some();
+    let automatic = autonomous_settings.is_some();
+    // The one boundary for every single-agent run: the worker function has
+    // returned or unwound here, so settle the exact attempt it reserved.
+    let settle = |error: &str, panicked: bool| {
+        let Some(attempt) = claim.attempt.get().filter(|_| !claim.settled.get()) else {
+            return;
+        };
+        let confined = acp && controller.board.run_confined(attempt).ok().flatten() == Some(true);
+        let unproven = super::dispatch::unproven_stop(acp, panicked, confined);
+        match controller.settle_failed_worker(card_id, attempt, error, automatic, unproven) {
+            Ok(settled) => claim.settled.set(settled),
+            Err(failure) => eprintln!(
+                "Could not settle the attempt of card {card_id}: {}",
+                crate::traces::TraceStore::redact(&failure)
+            ),
+        }
+    };
     let execute = || {
         if !dispatched
             && autonomous_settings.is_none()
@@ -1692,14 +1713,23 @@ fn run_card_stream(
                 rework,
                 unattended,
                 signal,
+                claim,
             )
         }
     };
-    let result = if dispatched {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute))
-            .unwrap_or_else(|_| Err("The admitted card worker panicked.".into()))
-    } else {
-        execute()
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute)) {
+        Ok(result) => result,
+        Err(_) if dispatched => Err("The admitted card worker panicked.".into()),
+        Err(payload) => {
+            let error = crate::traces::TraceStore::redact(&super::dispatch::panic_evidence(
+                payload.as_ref(),
+            ));
+            settle(&error, true);
+            if !claim.settled.get() {
+                std::panic::resume_unwind(payload);
+            }
+            Err(error)
+        }
     };
     let result = match (result, signal) {
         (
@@ -1715,6 +1745,24 @@ fn run_card_stream(
             error,
         ),
         (result, _) => result,
+    };
+    // A dispatch failure that could not be recorded leaves the attempt open.
+    let result = match result {
+        Err(error) => {
+            settle(&error, false);
+            match controller.board.card(card_id) {
+                // The dispatcher has no caller for the error: report the
+                // settled run, not a second missing receipt.
+                Ok(card) if dispatched && claim.settled.get() => Ok(CardRunOutcome {
+                    status: "worker_interrupted".into(),
+                    card_state: card.status.clone(),
+                    error: Some(error),
+                    ..waiting_for_model(&card)
+                }),
+                _ => Err(error),
+            }
+        }
+        result => result,
     };
     let reconcile = super::reconcile(controller);
     let result = result.and_then(|outcome| reconcile.map(|()| outcome));
@@ -1751,6 +1799,7 @@ pub(crate) fn run_sibling(
         None,
         false,
         None,
+        &RunClaim::default(),
     )
 }
 
@@ -1765,6 +1814,7 @@ fn run_card_inner(
     rework: Option<&ReworkRun<'_>>,
     unattended: bool,
     signal: Option<StartSignal<'_>>,
+    claim: &RunClaim,
 ) -> Result<CardRunOutcome, String> {
     let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
     if matches!(signal, Some(StartSignal::Dispatch { .. })) && card.status != CardStatus::Ready {
@@ -2311,10 +2361,7 @@ fn run_card_inner(
                 }
                 controller.reserve_review_rework(
                     &attempt, rework.admission, &rework.snapshot, &reviewer, settings, &binding,
-                    match signal {
-                        Some(StartSignal::Autonomous(claimed)) => Some(claimed),
-                        _ => None,
-                    },
+                    Some(&claim.attempt),
                 )?
             } else {
                 controller.reserve_autonomous_card(
@@ -2325,10 +2372,7 @@ fn run_card_inner(
                     settings,
                     &binding,
                     continuation,
-                    match signal {
-                        Some(StartSignal::Autonomous(claimed)) => Some(claimed),
-                        _ => None,
-                    },
+                    Some(&claim.attempt),
                     split_base.as_ref(),
                 )?
             };
@@ -2365,6 +2409,7 @@ fn run_card_inner(
             &attempt,
             Some(&queued.intent),
             unattended,
+            Some(&claim.attempt),
         )? {
             return Ok(waiting_for_model(&card));
         }
@@ -2410,6 +2455,7 @@ fn run_card_inner(
                 attempt,
                 None,
                 dispatch_unattended,
+                Some(&claim.attempt),
             )
         };
         let claimed = match claimed {
@@ -2458,6 +2504,7 @@ fn run_card_inner(
                     &attempt,
                     None,
                     unattended,
+                    Some(&claim.attempt),
                 )?
             };
             if claimed {
@@ -2465,7 +2512,8 @@ fn run_card_inner(
             }
             (!claimed).then(|| "capacity full or card not eligible".to_string())
         } else {
-            let (tick, claimed) = controller.tick_for(&card.project_id, card_id, unattended)?;
+            let (tick, claimed) =
+                controller.tick_for(&card.project_id, card_id, unattended, &claim.attempt)?;
             attempt_id = claimed;
             (!tick.reserved.iter().any(|id| id == card_id)).then(|| {
                 tick.waiting
@@ -2476,6 +2524,16 @@ fn run_card_inner(
         }
     };
     if let Some(reason) = wait {
+        // The claim can commit and its records then fail. No worker started.
+        if let Some(attempt) = claim.attempt.get() {
+            claim.settled.set(controller.settle_failed_worker(
+                card_id,
+                attempt,
+                &reason,
+                autonomous_settings.is_some(),
+                None,
+            )?);
+        }
         return Ok(CardRunOutcome {
             card_id: card.id.clone(),
             status: if rework.is_some() {
@@ -4618,6 +4676,9 @@ fn assemble_children(
     Ok(outcome)
 }
 #[cfg(test)]
+#[path = "execute/settlement_tests.rs"]
+mod settlement_tests;
+#[cfg(test)]
 mod restart_tests {
     use super::*;
     use crate::controller::Controller;
@@ -5012,7 +5073,7 @@ mod restart_tests {
                     &card.id,
                     &CardRunPolicy::default(),
                     &settings,
-                    &std::cell::OnceCell::new(),
+                    &RunClaim::default(),
                 )
             };
             finished.store(true, Ordering::Release);

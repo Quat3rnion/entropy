@@ -66,12 +66,20 @@ recurrence triage.
 
 This happens in two places:
 
-- In the autonomous dispatcher, when the worker returns an error or panics
-  after it reserved the card, and the run recorded no outcome. The return of
-  the worker function in the same process shows that the worker ended.
-  Each way out of a command ends and reaps its process group. The dispatcher
-  also stops the cached language servers that no call is using, because a
-  server outlives its run and can write to the workspace.
+- At the one boundary of a single-agent card run, when the worker returns an
+  error or panics after it reserved the card, and the run recorded no
+  outcome. This covers a manual Run, both automatic run sweeps, the dispatch
+  worker, automatic rework, and a resumed queued model phase. It also covers
+  a claim that commits and then cannot be recorded. The return of the worker
+  function in the same process shows that the worker ended. Each way out of a
+  command ends and reaps its process group. The boundary also stops the
+  cached language servers that no call is using, because a server outlives
+  its run and can write to the workspace. A run that waits for a model, the
+  operator, the forge, its children or a spending grant did not fail, so it
+  is not settled. The caller of a manual run still gets the error.
+- An external (ACP) agent is a separate process. After a panic, or without
+  the Required sandbox on Linux or Android, its end is not proven. The
+  attempt stays open and the operator receives one notification.
 - At controller start, for a tracked single-agent attempt on a Running card.
 
 The safety condition is that the old worker cannot write to the workspace.
@@ -99,11 +107,15 @@ The same exclusive start settles one-time claims that have no result. An
 automatic triage claim becomes a failed triage. A review claim becomes
 `needs_operator`. Neither request is sent again.
 
-The dispatcher settles only the attempt that the failed worker reserved,
-for both new work and rework. It finds an operator stop through the session
-that the lifecycle row and the run binding record. A language server stop
+The boundary settles only the attempt that the failed run reserved. It
+finds an operator stop through the session that the lifecycle row and the
+run binding record. A language server stop
 does not write to the server. When a process does not end in time, the
 attempt stays open.
+
+The server timer threads catch a panic at the pass boundary. They write it to
+standard error, notify the operator once for each thread and controller run,
+and run the next pass at the normal interval.
 
 ## Scope
 

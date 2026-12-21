@@ -789,7 +789,7 @@ fn ready_card(c: &Controller, project: &str, title: &str) -> String {
 fn reserve(c: &Controller, project: &str, card: &str) -> String {
     let attempt = format!("attempt-{}", uuid::Uuid::new_v4());
     assert!(c
-        .reserve_agent_card(project, card, &attempt, None, false)
+        .reserve_agent_card(project, card, &attempt, None, false, None)
         .unwrap());
     attempt
 }
@@ -1329,6 +1329,43 @@ fn a_panicked_rework_worker_is_settled() {
         f.c.board.card(&card.id).unwrap().status,
         CardStatus::Blocked
     );
+}
+
+#[test]
+fn a_rework_worker_error_after_reservation_releases_the_attempt() {
+    let f = Fixture::new();
+    let (card, admission) = rework_pending(&f);
+    let c = f.c.clone();
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            // The run cannot record its own outcome, so it returns an error.
+            c.board
+                .conn_for_events()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER IF NOT EXISTS injected BEFORE INSERT ON events
+                     WHEN NEW.kind='attempt.run_outcome' AND NEW.detail NOT LIKE '%\"outcome\":\"unknown\"%'
+                     BEGIN SELECT RAISE(ABORT,'injected outcome failure'); END;",
+                )
+                .unwrap();
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![]))])
+        })),
+        ..Default::default()
+    };
+    let outcome =
+        f.c.run_autonomous_review_rework_using(&admission, &policy)
+            .unwrap()
+            .unwrap();
+    assert_eq!(outcome.status, "worker_interrupted", "{outcome:?}");
+    let attempts = f.c.board.attempts(&card.id).unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|a| a.finished_at.is_some()));
+    assert_eq!(
+        f.c.board.card(&card.id).unwrap().status,
+        CardStatus::Blocked
+    );
+    assert_eq!(notes(&f.c, &card.id, "Attempt outcome unknown"), 1);
+    assert_eq!(f.c.board.active_dispatch_slots(&f.project).unwrap(), 0);
 }
 
 #[test]

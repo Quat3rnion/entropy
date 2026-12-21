@@ -14,8 +14,9 @@ If the controller stops after it records that an effect started, the effect may 
 
 The controller does not send the request or repeat the effect. It records what it knows and names the next action.
 
-- A card run that stopped with the controller, or an automatic worker that failed, becomes **Blocked** and frees its slot. Inspect the kept edits, then select **Unblock** to start a new attempt.
+- A card run that stopped with the controller, or a card worker that failed with an error or a panic, becomes **Blocked** and frees its slot. This includes manual and automatic runs and resumed model phases. Inspect the kept edits, then select **Unblock** to start a new attempt.
 - A card stays **Running** when the controller cannot prove that the worker ended, for example for an external worker or a run whose project sandbox mode was not Required at some time during the attempt. You receive a notification. Make sure that the worker ended, then release the card.
+- A background sweep that panics runs again at its next interval. You receive one "Background sweep failed" notification for that sweep.
 - An automatic triage that stopped leaves the card in **Triage**. Specify it manually.
 - A review that stopped leaves the card in **Review**. Review it yourself, or select **Retry review**. The provider can charge for both requests.
 

@@ -212,11 +212,20 @@ model request, tool effect, or paid call again for that work.
 | What you see | What happened | How to continue |
 | --- | --- | --- |
 | Blocked: "The controller stopped while this attempt was running." | The controller restarted during a card run. | Inspect the kept edits, then **Unblock**. A new attempt starts. |
-| Blocked: "The automatic worker stopped while this attempt was running." | The automatic worker returned an error or panicked. | Inspect the attempt, then **Unblock**. |
+| Blocked: "The automatic worker stopped while this attempt was running." | The automatic worker or rework returned an error or panicked. | Inspect the attempt, then **Unblock**. |
+| Blocked: "The card run stopped while this attempt was running." | A manual Run, an automatic run of the card, a dispatch worker or a resumed model phase returned an error or panicked. | Inspect the attempt, then **Unblock**. |
+| Running, with the notification "Running card needs a release" | An external (ACP) agent run panicked, or failed without the Required sandbox. | Make sure that the agent process ended, then release the card. |
 | Running, with the notification "Running card needs a release" | The controller restarted and cannot prove that the worker ended: an external worker, assembly, an older attempt, or a run that could use commands outside the sandbox. | Make sure that the worker ended, then release the card. |
 | Triage, "The controller stopped during automatic triage." | The triage request may have run. | Specify the card manually. |
 | Review, result "needs operator": "The controller stopped during the automatic review." | The review request may have run. | Review the card yourself, or select **Retry review**. |
 | Blocked, "... Unblock this card to make the rework eligible again." | A requested rework could not start. No rework was used. You receive a notification. | Correct the cause, then **Unblock**. |
+
+A run that waits (for a model, the operator, the forge, child cards or a
+spending grant) did not fail and is not settled.
+
+A background sweep that panics does not stop. You receive the notification
+"Background sweep failed" once for that sweep, and it runs again at its next
+interval.
 
 Recovery at start runs only when no other controller or CLI process has the
 state directory open. If one does, the controller prints one line that names

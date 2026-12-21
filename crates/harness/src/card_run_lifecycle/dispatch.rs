@@ -76,6 +76,30 @@ fn settle_worker_end(
     }
 }
 
+/// The attempt that one card run reserved, and whether the run's end settled
+/// it. Every reservation of a single-agent run sets `attempt` as soon as its
+/// claim commits.
+#[derive(Default)]
+pub(super) struct RunClaim {
+    pub(super) attempt: std::cell::OnceCell<String>,
+    pub(super) settled: Cell<bool>,
+}
+
+/// Why the return of a run cannot prove that its agent process ended. An ACP
+/// agent is a separate process: an unwind does not end it, and only the
+/// sandbox ends its descendants.
+pub(super) fn unproven_stop(acp: bool, panicked: bool, confined: bool) -> Option<&'static str> {
+    if !acp {
+        None
+    } else if panicked {
+        Some("The external agent process was not ended")
+    } else if !confined || !cfg!(any(target_os = "linux", target_os = "android")) {
+        Some("The controller cannot prove that the external agent processes stopped")
+    } else {
+        None
+    }
+}
+
 pub(crate) struct AdmissionRefusal {
     pub(crate) reason: String,
     pub(crate) temporary: bool,
@@ -120,6 +144,7 @@ enum SweepStep {
 }
 
 const STOPPED_CONTROLLER: &str = "The controller stopped while this attempt was running. Its result is unknown and nothing was run again. Inspect the kept edits, then unblock the card to start a new attempt.";
+const STOPPED_RUN: &str = "The card run stopped while this attempt was running. Its result is unknown and nothing was run again. Inspect the kept edits, then unblock the card to start a new attempt.";
 const STOPPED_WORKER: &str = "The automatic worker stopped while this attempt was running. Its result is unknown and nothing was run again. Inspect the kept edits, then unblock the card to start a new attempt.";
 
 /// True when the operator holds the card back from automatic dispatch.
@@ -650,21 +675,23 @@ impl Controller {
                 taken: false,
             });
         }
-        let taken = std::cell::OnceCell::new();
+        let taken = RunClaim::default();
         // A panic must not unwind through the sweep and strand the attempt.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             super::execute::run_card_autonomous(self, &card.id, policy, settings, &taken)
         }))
         .unwrap_or_else(|payload| Err(panic_evidence(payload.as_ref())));
-        let claimed = taken.get().is_some();
+        let claimed = taken.attempt.get().is_some();
         let outcome = match result {
             Ok(outcome) => self.apply_retry_limit(&card.id, max_attempts, outcome)?,
             Err(error) => {
-                // The worker function returned, so it can write nothing more.
-                let settled = match taken.get() {
-                    Some(attempt) => self.settle_failed_worker(&card.id, attempt, &error)?,
-                    None => false,
-                };
+                // The run boundary already settled the reserved attempt.
+                let settled = taken.settled.get();
+                eprintln!(
+                    "Automatic worker for card {} failed: {}",
+                    card.id,
+                    crate::traces::TraceStore::redact(&error)
+                );
                 let reason = if claimed {
                     "The automatic worker stopped after reservation. Inspect the attempt before retrying it."
                 } else {
@@ -740,14 +767,16 @@ impl Controller {
         Ok(())
     }
 
-    /// Settle exactly the attempt that the failed worker reserved. True when
+    /// Settle exactly the attempt that the failed run reserved. True when
     /// the operator was told; false when the run already recorded its outcome
-    /// or the card moved on.
+    /// or the card moved on. `unproven` leaves the attempt open.
     pub(super) fn settle_failed_worker(
         &self,
         card_id: &str,
         attempt_id: &str,
         error: &str,
+        automatic: bool,
+        unproven: Option<&str>,
     ) -> Result<bool, String> {
         let error = crate::traces::TraceStore::redact(error);
         let Some(attempt) = self
@@ -768,13 +797,22 @@ impl Controller {
         {
             return Ok(false);
         }
+        if let Some(why) = unproven {
+            self.report_left_open(&attempt, why)?;
+            return Ok(true);
+        }
         // A cached language server outlives the worker and can write.
         let servers_stopped = crate::lsp::stop_idle_servers();
         if !servers_stopped || crate::sandbox::stragglers_alive() {
             self.report_left_open(&attempt, "Some processes of the failed worker did not stop")?;
             return Ok(true);
         }
-        self.settle_attempt(&attempt, STOPPED_WORKER, Some(&error))
+        let reason = if automatic {
+            STOPPED_WORKER
+        } else {
+            STOPPED_RUN
+        };
+        self.settle_attempt(&attempt, reason, Some(&error))
     }
 
     /// Tell the operator once that this attempt stays open. The marker follows
@@ -1423,11 +1461,19 @@ impl Controller {
         project_id: &str,
         tracked: &str,
         unattended: bool,
+        claim: &std::cell::OnceCell<String>,
     ) -> Result<(TickReport, Option<String>), String> {
         let mut claimed = None;
         let (report, _) =
             self.tick_with(project_id, Some(tracked), unattended, |card, attempt| {
-                if !self.reserve_agent_card(project_id, card, attempt, None, unattended)? {
+                if !self.reserve_agent_card(
+                    project_id,
+                    card,
+                    attempt,
+                    None,
+                    unattended,
+                    Some(claim),
+                )? {
                     return Err(AdmissionRefusal::waiting("no longer eligible"));
                 }
                 claimed = Some(attempt.to_owned());
@@ -1591,6 +1637,7 @@ impl Controller {
         attempt: &str,
         model_phase: Option<&str>,
         unattended: bool,
+        claimed: Option<&std::cell::OnceCell<String>>,
     ) -> Result<bool, String> {
         let Some(attempt) = self
             .dispatcher
@@ -1606,6 +1653,9 @@ impl Controller {
         else {
             return Ok(false);
         };
+        if let Some(claimed) = claimed {
+            let _ = claimed.set(attempt.id.clone());
+        }
         self.record_resumed_session(&attempt.id, model_phase)?;
         super::reconcile(self)?;
         self.record_reservation(card, &attempt)?;
@@ -1840,7 +1890,9 @@ mod tests {
             .reserve_card(&project, &auto.id, "attempt-generic-stale-plan")
             .unwrap());
         assert!(c.board.attempts(&auto.id).unwrap().is_empty());
-        let (_, explicit) = c.tick_for(&project, &auto.id, false).unwrap();
+        let (_, explicit) = c
+            .tick_for(&project, &auto.id, false, &Default::default())
+            .unwrap();
         assert!(explicit.is_some());
     }
 
