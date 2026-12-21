@@ -22,6 +22,8 @@ pub mod boards;
 pub mod browser;
 mod browser_proxy;
 pub mod budget;
+#[cfg(test)]
+mod card_flow_tests;
 pub mod card_run;
 mod card_run_lifecycle;
 mod chat_agent_create;
