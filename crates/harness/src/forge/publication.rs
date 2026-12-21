@@ -17,6 +17,12 @@ pub trait PublishForge: Send + Sync {
     fn base(&self, dest: &Destination) -> Result<String, ForgeError>;
     fn find(&self, dest: &Destination, branch: &str) -> Result<Option<PublishedPr>, ForgeError>;
     fn fetch_base(&self, dest: &Destination, repo: &Path) -> Result<(), ForgeError>;
+    /// Fetch the target branch into the objects of `repo` and return its tip.
+    fn fetch_target(&self, _dest: &Destination, _repo: &Path) -> Result<String, ForgeError> {
+        Err(ForgeError::Read(
+            "This publisher cannot fetch the target branch.".into(),
+        ))
+    }
     fn push(
         &self,
         dest: &Destination,

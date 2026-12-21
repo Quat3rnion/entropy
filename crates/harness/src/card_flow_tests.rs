@@ -29,6 +29,7 @@ const BEFORE: &str = "pub const VALUE: u32 = 7;\n";
 const AFTER: &str = "pub const VALUE: u32 = 8;\n";
 /// Fails on the base revision and on every tree without the edit.
 const VERIFY: &str = "grep -q 'VALUE: u32 = 8' src/lib.rs";
+const MERGED_REF: &str = "refs/entropy/merged/main";
 
 const FAKE_SSH: &str = r#"#!/usr/bin/env python3
 """Record the SSH arguments, then serve the Git command from a local bare repository."""
@@ -40,6 +41,8 @@ with (root / "ssh.log").open("a") as log:
     log.write(json.dumps(args) + "\n")
 if "-p" not in args or args[args.index("-p") + 1] != "2222":
     sys.exit(255)  # Port 22 on this host does not answer.
+if (root / "fetch-down").exists() and "git-upload-pack" in args[-1]:
+    sys.exit(255)
 program, path = shlex.split(args[-1])
 assert args[-2] == "git@git.space.home" and path == "/Quaternion/entropy.git", args
 assert program in ("git-upload-pack", "git-receive-pack"), args
@@ -310,6 +313,13 @@ fn json_lines(path: PathBuf) -> Vec<Vec<String>> {
         .collect()
 }
 
+fn event(c: &Controller, card: &str, kind: &str) -> Value {
+    let events = c.board.events(card).unwrap();
+    let found = events.iter().find(|event| event.kind == kind);
+    let found = found.unwrap_or_else(|| panic!("missing event {kind}: {}", dump(c, card)));
+    serde_json::from_str(&found.detail).unwrap()
+}
+
 /// A configured project with one new card in Triage, and its fake services.
 struct Flow {
     api: Api,
@@ -440,6 +450,26 @@ impl Flow {
     fn publication(&self) -> Value {
         let path = format!("/api/cards/{}/publish", self.card);
         request(&self.api, "GET", &path, Value::Null)
+    }
+
+    /// Create one more card and return the revision its worktree starts from.
+    fn next_card_base(&self, override_base: Option<&str>) -> String {
+        let c = &self.api.controller;
+        let project = c.board.card(&self.card).unwrap().project_id;
+        let card = c.board.create_card(&project, "Next", "", 0, &[]).unwrap();
+        if let Some(base) = override_base {
+            request(
+                &self.api,
+                "PUT",
+                &format!("/api/cards/{}/execution", card.id),
+                json!({"worktree": true, "base_branch": base, "revision": 0}),
+            );
+        }
+        let record = c.card_worktree(&card.id).unwrap();
+        git(
+            Path::new(record["path"].as_str().unwrap()),
+            &["rev-parse", "HEAD"],
+        )
     }
 
     fn remote_main(&self) -> String {
@@ -601,6 +631,7 @@ fn ship_one_card(dir: &Path) {
         );
     }
     // Pass 4 sees the green pipeline, merges and observes the merge.
+    let before_merge = json_lines(dir.join("ssh.log")).len();
     std::fs::write(dir.join("pipeline"), "success").unwrap();
     c.sweep_publications(start + Duration::seconds(30)).unwrap();
     let merged = flow.publication();
@@ -675,13 +706,197 @@ fn ship_one_card(dir: &Path) {
         .collect();
     assert_eq!(writes.len(), 2, "one open and one merge: {writes:?}");
 
-    // CURRENT BEHAVIOUR, not the wanted behaviour: nothing advances the
-    // enrolled local checkout after the merge. The next card starts from this
-    // old `main`. A fix for that must change these assertions.
-    assert_eq!(&git(&repo.root, &["rev-parse", "refs/heads/main"]), base);
-    assert_eq!(repo.read("src/lib.rs"), BEFORE);
+    // The controller ref and the clean local `main` follow the merge.
+    assert_eq!(git(&repo.root, &["rev-parse", MERGED_REF]), head);
+    assert_eq!(
+        git(&repo.root, &["rev-parse", "refs/heads/main"]),
+        head,
+        "{}",
+        dump(c, &card)
+    );
+    assert_eq!(repo.read("src/lib.rs"), AFTER);
+    assert_eq!(git(&repo.root, &["status", "--porcelain"]), "");
+    // The fetch used the enrolled SSH port; the loop above checks its options.
+    assert!(ssh[before_merge..]
+        .iter()
+        .any(|args| args.last().unwrap().starts_with("git-upload-pack")));
+    assert_eq!(
+        event(c, &card, "publish.base_updated")["tip"],
+        head.as_str()
+    );
+
+    // The next card starts from the merge commit.
+    assert_eq!(flow.next_card_base(None), head);
+    // An override base branch ignores the controller ref.
+    repo.git_ok(&["branch", "pinned", base]);
+    assert_eq!(&flow.next_card_base(Some("pinned")), base);
 
     println!("{}", dump(c, &card));
+}
+
+/// Merge the open request with `prepare` applied to the enrolled checkout first.
+/// Returns the flow and the merge commit on the remote.
+fn merge_with(dir: &Path, prepare: impl FnOnce(&Flow)) -> (Flow, String) {
+    let flow = Flow::new(dir);
+    let (_, start) = flow.open_merge_request();
+    prepare(&flow);
+    std::fs::write(dir.join("pipeline"), "success").unwrap();
+    let c = &flow.api.controller;
+    c.sweep_publications(start + Duration::seconds(10)).unwrap();
+    assert_eq!(flow.publication()["state"], "merged");
+    assert_stage(c, &flow.card, CardStatus::Done, &["publish.merged"]);
+    let head = flow.remote_main();
+    (flow, head)
+}
+
+fn keep_dirty_checkout(dir: &Path) {
+    let edit = "pub const VALUE: u32 = 100; // operator\n";
+    let (flow, head) = merge_with(dir, |flow| flow.repo.write("src/lib.rs", edit));
+    let c = &flow.api.controller;
+    assert_eq!(
+        git(&flow.repo.root, &["rev-parse", "refs/heads/main"]),
+        flow.base
+    );
+    assert_eq!(flow.repo.read("src/lib.rs"), edit);
+    assert_eq!(
+        git(&flow.repo.root, &["status", "--porcelain"]),
+        "M src/lib.rs"
+    );
+    let kept = event(c, &flow.card, "publish.base_kept");
+    assert!(
+        kept["reason"].as_str().unwrap().contains("tracked files"),
+        "{kept}"
+    );
+    assert_eq!(kept["new_cards_start_from"], MERGED_REF, "{kept}");
+    assert_eq!(flow.next_card_base(None), head);
+}
+
+fn keep_diverged_branch(dir: &Path) {
+    let mut local = String::new();
+    let (flow, head) = merge_with(dir, |flow| {
+        flow.repo.write("local.txt", "operator work\n");
+        flow.repo.git_ok(&["add", "."]);
+        flow.repo.git_ok(&["commit", "-qm", "local only"]);
+        local = flow.repo.head();
+    });
+    let c = &flow.api.controller;
+    assert_eq!(
+        git(&flow.repo.root, &["rev-parse", "refs/heads/main"]),
+        local
+    );
+    assert_eq!(git(&flow.repo.root, &["rev-parse", MERGED_REF]), head);
+    let kept = event(c, &flow.card, "publish.base_kept");
+    assert!(
+        kept["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not in the merged"),
+        "{kept}"
+    );
+    assert_eq!(kept["new_cards_start_from"], "main", "{kept}");
+    assert_eq!(flow.next_card_base(None), local);
+}
+
+fn move_branch_that_is_not_checked_out(dir: &Path) {
+    let (flow, head) = merge_with(dir, |flow| {
+        flow.repo.git_ok(&["switch", "-qc", "feature"]);
+        flow.repo.write("src/lib.rs", "// uncommitted\n");
+    });
+    assert_eq!(
+        git(&flow.repo.root, &["rev-parse", "refs/heads/main"]),
+        head
+    );
+    assert_eq!(git(&flow.repo.root, &["rev-parse", "HEAD"]), flow.base);
+    assert_eq!(
+        git(&flow.repo.root, &["symbolic-ref", "HEAD"]),
+        "refs/heads/feature"
+    );
+    assert_eq!(flow.repo.read("src/lib.rs"), "// uncommitted\n");
+    let c = &flow.api.controller;
+    assert_eq!(
+        event(c, &flow.card, "publish.base_updated")["tip"],
+        head.as_str()
+    );
+    assert_eq!(flow.next_card_base(None), head);
+}
+
+fn survive_a_failed_fetch(dir: &Path) {
+    let (flow, head) = merge_with(dir, |_| {
+        std::fs::write(dir.join("fetch-down"), "").unwrap();
+    });
+    let c = &flow.api.controller;
+    let merged = flow.publication();
+    assert_eq!(merged["merge_commit"], head.as_str(), "{merged}");
+    assert!(merged["reason"].is_null(), "{merged}");
+    assert!(!DisposableRepo::wrap(flow.repo.root.clone())
+        .git(&["rev-parse", "--verify", MERGED_REF])
+        .status
+        .success());
+    assert_eq!(
+        git(&flow.repo.root, &["rev-parse", "refs/heads/main"]),
+        flow.base
+    );
+    let failed = event(c, &flow.card, "publish.base_fetch_failed");
+    assert!(!failed["reason"].as_str().unwrap().is_empty(), "{failed}");
+    // No retry loop: a later sweep does not fetch again.
+    let calls = json_lines(dir.join("ssh.log")).len();
+    c.sweep_publications(Utc::now() + Duration::seconds(600))
+        .unwrap();
+    assert_eq!(json_lines(dir.join("ssh.log")).len(), calls);
+    assert_eq!(flow.next_card_base(None), flow.base);
+}
+
+#[test]
+fn a_dirty_enrolled_checkout_is_left_alone_after_a_merge() {
+    in_fake_forge(
+        "a_dirty_enrolled_checkout_is_left_alone_after_a_merge",
+        keep_dirty_checkout,
+    );
+}
+
+#[test]
+fn a_diverged_default_branch_is_left_alone_after_a_merge() {
+    in_fake_forge(
+        "a_diverged_default_branch_is_left_alone_after_a_merge",
+        keep_diverged_branch,
+    );
+}
+
+#[test]
+fn a_default_branch_that_is_not_checked_out_moves_after_a_merge() {
+    in_fake_forge(
+        "a_default_branch_that_is_not_checked_out_moves_after_a_merge",
+        move_branch_that_is_not_checked_out,
+    );
+}
+
+#[test]
+fn a_failed_fetch_after_a_merge_changes_nothing() {
+    in_fake_forge(
+        "a_failed_fetch_after_a_merge_changes_nothing",
+        survive_a_failed_fetch,
+    );
+}
+
+#[test]
+fn a_project_without_a_forge_keeps_the_old_card_base() {
+    let repo = DisposableRepo::new("card-flow-local");
+    let base = repo.head();
+    repo.git_ok(&["branch", "-M", "main"]);
+    let c = Controller::open_fixture(&Controller::scratch("card-flow"), 1).unwrap();
+    let project = c.board.create_project("Local").unwrap().id;
+    crate::git_projects::locate(&c.board, &project, repo.root.to_str().unwrap()).unwrap();
+    // A stray ref of the controller name must not matter without a forge.
+    repo.git_ok(&["switch", "-qc", "other"]);
+    repo.write("other.txt", "x\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-qm", "other"]);
+    repo.git_ok(&["update-ref", MERGED_REF, "HEAD"]);
+    let card = c.board.create_card(&project, "Local", "", 0, &[]).unwrap();
+    let record = c.card_worktree(&card.id).unwrap();
+    assert_eq!(record["base_branch"], "main", "{record}");
+    let path = PathBuf::from(record["path"].as_str().unwrap());
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), base);
 }
 
 /// A contract names a pipeline job that the pipeline does not have. A green

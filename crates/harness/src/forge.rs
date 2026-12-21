@@ -7,6 +7,7 @@ pub(crate) mod gitea_api;
 pub(crate) mod github_access;
 pub(crate) mod github_client;
 pub(crate) mod gitlab_access;
+pub(crate) mod merged_base;
 #[cfg(test)]
 mod outcome_tests;
 mod outcomes;

@@ -8,6 +8,8 @@ Review the recorded changes before you approve publication. Verification and app
 4. Approve only when the patch and evidence meet the card's criteria. Expected result: the controller records review approval and queues publication according to project policy.
 5. Inspect the publication result in the card. Expected result: the card records the forge outcome or a reason that publication did not complete.
 
+After a merge, the controller fetches the target branch and moves your local default branch only if this is a clean fast-forward. It never stashes, resets or switches branches. A `publish.base_updated`, `publish.base_kept` or `publish.base_fetch_failed` card event tells you what happened.
+
 Project publication policy can select a local patch, a draft pull or merge request, human approval, or auto-merge. The controller publishes an approved, verified commit; an agent cannot approve or publish its own card through board tools.
 
 Review the target on GitHub or GitLab when the policy requires an operator or maintainer action. A failed pipeline can return work to Ready. A missing or stale check does not pass.

@@ -59,6 +59,12 @@ check. For a patch-only project, an approved candidate can go directly to
 Done. For a forge-backed project, the existing publication workflow still
 checks the exact candidate and any required approvals or checks before Done.
 
+After a merge, the controller fetches the target branch into
+`refs/entropy/merged/<branch>` in the enrolled checkout. It moves the local
+default branch only as a clean fast-forward, and records what it did, or why it
+left the branch alone, in a `publish.base_*` card event. New card worktrees
+start from that ref when it contains all commits of the local default branch.
+
 ## Dependencies
 
 - `link(parent, child)` records the edge, emits `dependency_wait` and demotes a

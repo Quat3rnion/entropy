@@ -1936,20 +1936,9 @@ impl Controller {
             .as_ref()
             .and_then(|o| o.base_branch.clone())
             .filter(|branch| !branch.trim().is_empty())
-            .unwrap_or_else(|| {
-                // Prefer main, then master, then HEAD.
-                ["main", "master"]
-                    .into_iter()
-                    .find(|branch| {
-                        crate::execution::controller_git()
-                            .args(["rev-parse", "--verify", "--quiet", branch])
-                            .current_dir(&project_dir)
-                            .output()
-                            .is_ok_and(|out| out.status.success())
-                    })
-                    .unwrap_or("HEAD")
-                    .to_string()
-            });
+            // Then the merged target branch, if it holds all local commits.
+            .or_else(|| crate::forge::merged_base::card_base(&project, &project_dir))
+            .unwrap_or_else(|| Self::local_card_base(&project_dir));
         let guard = crate::execution::WorktreeGuard::create(
             &project_dir,
             &card.project_id,
@@ -1971,6 +1960,21 @@ impl Controller {
             "card_id": card_id, "path": path, "branch": branch,
             "base_branch": base, "existing": false
         }))
+    }
+
+    /// The local base of a card worktree: main, then master, then HEAD.
+    pub(crate) fn local_card_base(project_dir: &Path) -> String {
+        ["main", "master"]
+            .into_iter()
+            .find(|branch| {
+                crate::execution::controller_git()
+                    .args(["rev-parse", "--verify", "--quiet", branch])
+                    .current_dir(project_dir)
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            })
+            .unwrap_or("HEAD")
+            .to_string()
     }
 
     /// Remove a card worktree and its branch after merge or abandonment.
