@@ -111,9 +111,10 @@
       <dl class="kv small-kv">
         <dt>Card state</dt><dd><code data-autorun-state>{view.state || 'not reported'}</code></dd>
         <dt>Steps</dt><dd>{view.steps ?? 'not reported'}{#if view.tools.length}{' '}<button type="button" class="link xs" data-autorun-transcript onclick={showTranscript}>Show the tool calls in the transcript</button>{/if}</dd>
-        {#each view.checks as c (c.name)}<dt>{c.name === 'base' ? 'Base check' : 'Regression check'}</dt><dd><code class="state {c.state}" data-autorun-check={c.name}>{c.state}</code></dd>{/each}
+        {#each view.checks as c (c.name)}<dt>{c.label} check</dt><dd><code class="state {c.state}" data-autorun-check={c.name}>{c.state}</code></dd>{/each}
         <dt>Candidate</dt><dd>{#if view.revision}<code title={view.revision}>{shortId(view.revision)}</code>{:else}<span class="muted">not reported</span>{/if}</dd>
       </dl>
+      {#if view.checksHint}<p data-shared-tree-hint>{view.checksHint}</p>{/if}
     </div>
   {/if}
 </div>

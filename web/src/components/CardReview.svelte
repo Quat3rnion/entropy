@@ -4,6 +4,7 @@
   import {need, refreshBoard, refreshDetail, submit, ui} from '../lib/store.svelte.js';
   import {PUBLISH_POLICIES, localApprovalKey, localCompletion, reviewLocation, reviewThreads, secondaryCandidate} from '../lib/review.js';
   import ReviewPublication from './ReviewPublication.svelte';
+  import {candidateChecks, sharedTreeHint} from '../lib/checks.js';
   import {clock} from '../lib/format.js';
   import ConfirmButton from './ConfirmButton.svelte';
   import GitDiff from './GitDiff.svelte';
@@ -163,7 +164,8 @@
   {/if}
   {#if review.manual_rework && card.status === 'todo'}<p class="note info">Changes requested. This card stays in Todo until an operator starts the next run.</p>{/if}
   {#if review.attempt_id}
-    <p class="hint">Candidate checks: regression {review.checks?.regression ?? 'not_run'}, base {review.checks?.base ?? 'not_run'}.</p>
+    <p class="hint">Candidate checks: {candidateChecks(review.checks).map(c => `${c.label.toLowerCase()} ${c.state}`).join(', ')}.</p>
+    {#if sharedTreeHint(review.checks)}<p class="hint" data-shared-tree-hint>{sharedTreeHint(review.checks)}</p>{/if}
     {#if phone && review.checks?.candidate_revision}<a class="btn small" href={apiUrl(`${base}/patch`)} download="entropy-card.patch">Download patch</a>{/if}
     {#key review.attempt_id}
       <details class="disclosure">

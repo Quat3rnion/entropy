@@ -1,9 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkState } from '../src/lib/checks.js';
+import {candidateChecks, checkState, sharedTreeHint} from '../src/lib/checks.js';
 
 test('only a persisted boolean true is a pass', () => {
   for (const row of [undefined, {}, {passed: 'false'}]) assert.equal(checkState(row), 'not_run');
   assert.equal(checkState({passed: false}), 'failed');
   assert.equal(checkState({passed: true}), 'passed');
+});
+
+test('candidate checks list the shared tree, and an absent or unknown result is not_run', () => {
+  const states = checks => candidateChecks(checks).map(c => [c.name, c.state]);
+  assert.deepEqual(states({regression: 'passed', base: 'failed', shared_tree: 'failed'}), [['regression', 'passed'], ['base', 'failed'], ['shared_tree', 'failed']]);
+  assert.deepEqual(states({regression: 'passed', base: 'passed'})[2], ['shared_tree', 'not_run']);
+  for (const checks of [undefined, null, {}, {regression: true, base: '', shared_tree: 'green'}])
+    assert.deepEqual(states(checks).map(c => c[1]), ['not_run', 'not_run', 'not_run']);
+});
+
+test('the shared tree hint shows only when the candidate passed and the worker directory failed', () => {
+  assert.match(sharedTreeHint({regression: 'passed', shared_tree: 'failed'}), /not in the candidate.*build log.*before approval/);
+  for (const checks of [undefined, null, {}, {regression: 'passed'}, {regression: 'passed', shared_tree: 'passed'}, {regression: 'passed', shared_tree: 'not_run'},
+    {regression: 'failed', shared_tree: 'failed'}, {shared_tree: 'failed'}]) assert.equal(sharedTreeHint(checks), '');
 });

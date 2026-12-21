@@ -27,5 +27,5 @@ test('inherit and explicit off stay distinct, and a planning run shows checks as
   assert.equal(modeValue('on'), true);
   const result = autoRunView({status: 'plan_ready', card_state: 'plan_ready'});
   assert.equal(result.title, 'Plan ready');
-  assert.deepEqual(result.checks.map(check => check.state), ['not_run', 'not_run']);
+  assert.deepEqual(result.checks.map(check => check.state), ['not_run', 'not_run', 'not_run']);
 });

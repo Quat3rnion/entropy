@@ -9,14 +9,14 @@ const event = (kind, detail) => ({kind: `auto_review.${kind}`, detail: JSON.stri
 const approval = {decision: 'approve', rationale: 'The candidate passes the required checks.', findings: []};
 const finished = (result, verdict, extra = {}) => event('finished', {...claim, result, verdict, reason: 'Recorded outcome.', ...extra});
 
-async function open(t, rows, run = null) {
+async function open(t, rows, run = null, checks = {}) {
   const fake = controller(t.page, 'card-auto-review');
   const card = {...t.data.cards[0], title: 'Check the release candidate', status: 'review'};
   await fake.json('GET /api/board', {cards: [card], decisions: []});
   await fake.json('GET /api/projects/{project}/cards', [card]);
   await fake.json('GET /api/cards/{card}', card);
   const review = {attempt_id: 'attempt-2', attempts: [{id: 'attempt-1', number: 1}, {id: 'attempt-2', number: 2}],
-    history: [], comments: [], checks: {regression: 'passed', base: 'passed'}, patch: '', publish_policy: 'patch_only'};
+    history: [], comments: [], checks: {regression: 'passed', base: 'passed', ...checks}, patch: '', publish_policy: 'patch_only'};
   if (run) {
     review.checks.candidate_revision = revision;
     review.publish_policy = 'auto_merge';
@@ -247,6 +247,47 @@ module.exports = suite('card-auto-review', [
     assert.doesNotMatch(await panel.innerText(), /No matching receipt|not-a-rejection|too-early|currently running/i);
     await next.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
     await t.shot(`rework-followup-${t.vpName}.png`);
+  }},
+  {name: 'a rework that was stopped and started again shows the replacement attempt', needs: ['cards'], viewports: ['desktop','mobile'], fn: async t => {
+    const rejected = {decision: 'request_changes', rationale: 'Handle missing input.', findings: ['Add a missing-input test.']};
+    const reason = 'The worker sandbox is unavailable.';
+    const rows = [
+      finished('rework_pending', rejected),
+      event('rework_needs_operator', {attempt_id: 'attempt-2', reason}),
+      {kind: 'card.blocked', detail: JSON.stringify({kind: 'capability', source_phase: 'ready', reason: `${reason} Unblock this card to make the rework eligible again.`})},
+      {kind: 'card.unblocked', detail: 'ready'},
+    ];
+    const panel = await open(t, rows);
+    const record = panel.locator('details');
+    await record.locator('summary').press('Enter');
+    await record.getByText('Rework needs an operator', {exact: true}).waitFor();
+    await record.getByText(reason, {exact: true}).waitFor();
+    rows.push(event('rework_dispatched', {predecessor: 'attempt-2', attempt_id: 'attempt-3'}));
+    await record.getByText('Replacement attempt reserved', {exact: true}).waitFor({timeout: 12000});
+    await record.getByText('attempt-3', {exact: true}).waitFor();
+    assert.match(await record.locator('summary').innerText(), /Replacement reserved/);
+    assert.doesNotMatch(await panel.innerText(), /needs an operator|Operator needed|could not be read/);
+    assert.ok(!(await panel.innerText()).includes(reason));
+    assert.equal(await record.count(), 1);
+    await record.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await t.shot(`rework-restarted-${t.vpName}.png`);
+  }},
+  {name: 'a failed shared tree check shows beside the passed checks and changes no action', needs: ['cards'], viewports: ['desktop','phone'], fn: async t => {
+    await open(t, [], {calls: []}, {shared_tree: 'failed'});
+    const line = t.page.getByText('Candidate checks: regression passed, base passed, shared tree failed.', {exact: true});
+    await line.waitFor();
+    const hint = t.page.locator('[data-shared-tree-hint]');
+    assert.match(await hint.innerText(), /files that are not in the candidate.*build log.*before approval/);
+    assert.ok(await t.page.getByRole('button', {name: 'Run review', exact: true}).isEnabled());
+    assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await line.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await t.shot(`shared-tree-${t.vpName}.png`);
+  }},
+  {name: 'an older record without a shared tree result shows not_run and no hint', needs: ['cards'], fn: async t => {
+    await open(t, []);
+    await t.page.getByText('Candidate checks: regression passed, base passed, shared tree not_run.', {exact: true}).waitFor();
+    assert.equal(await t.page.locator('[data-shared-tree-hint]').count(), 0);
+    assert.ok(await t.page.getByRole('button', {name: 'Approve', exact: true}).isEnabled());
   }},
   {name: 'unknown reviewer reconciliation never offers completed; ordinary unknown sessions still do', needs: ['project'], fn: async t => {
     const special = {...H.SESS('ses-review-2cfd7de1-2e78-432f-aabb-419074742848', 'Unknown internal review', 'unknown'), project: t.data.projectId};

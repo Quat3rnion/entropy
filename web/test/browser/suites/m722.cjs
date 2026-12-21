@@ -178,13 +178,14 @@ module.exports = suite('m722', [
     assert.equal(calls.length, 2);
   }},
   {name: 'm722 card: Run automatically POSTs max_attempts (default 3), a review outcome is success-toned with checks, and the status badge follows card_state', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, fn: async t => {
-    const c = runnable(t); if (!c) throw new Skip('no runnable card'); const st = fakeAutoRun(t, c, {status: 'review', card_state: 'review', steps: 3, checks: {regression: 'passed', base: 'failed', candidate_revision: 'abc123def456'}, error: null, steps_summary: [{tool: 'edit_file', output_bytes: 10}]});
+    const c = runnable(t); if (!c) throw new Skip('no runnable card'); const st = fakeAutoRun(t, c, {status: 'review', card_state: 'review', steps: 3, checks: {regression: 'passed', base: 'failed', shared_tree: 'failed', candidate_revision: 'abc123def456'}, error: null, steps_summary: [{tool: 'edit_file', output_bytes: 10}]});
     await openCard(t); const d = drawer(t), a = d.locator('[data-autorun]'); await a.waitFor(); assert.equal(await a.locator('[data-autorun-attempts]').inputValue(), '3');
     for (const bad of ['0', '11']) { await a.locator('[data-autorun-attempts]').fill(bad); assert.ok(await a.locator('[data-autorun-go]').isDisabled(), bad); }
     await a.locator('[data-autorun-attempts]').fill('5'); await a.locator('[data-autorun-go]').focus(); await t.page.keyboard.press('Enter');
     const r = a.locator('[data-autorun-result]'); await r.waitFor(); assert.deepEqual(st.calls[0].body, {max_attempts: 5}); assert.match(st.calls[0].url, new RegExp(`/api/cards/${c.id}/auto-run$`));
     assert.equal(await r.getAttribute('data-autorun-result'), 'ok'); assert.equal(await r.getAttribute('role'), 'status'); assert.match(await r.innerText(), /Run landed on review/);
     assert.equal(await r.locator('[data-autorun-check="regression"]').innerText(), 'passed'); assert.equal(await r.locator('[data-autorun-check="base"]').innerText(), 'failed');
+    assert.equal(await r.locator('[data-autorun-check="shared_tree"]').innerText(), 'failed'); assert.match(await r.locator('[data-shared-tree-hint]').innerText(), /build log/);
     await t.page.waitForFunction(() => document.querySelector('[aria-label="Card inspector"] .badge[data-status]')?.dataset.status === 'review', null, {timeout: 5000});
     assert.equal(await a.locator('[data-autorun-go], [data-autorun-attempts]').count(), 0);
     await noOverflow(t); await r.scrollIntoViewIfNeeded(); await t.shot(`m722-autorun-review-${t.vpName}.png`);
@@ -200,7 +201,7 @@ module.exports = suite('m722', [
       await fake(t.page).unroute(['POST /api/cards/{card}/auto-run']); await fake(t.page).unroute(['GET /api/cards/{card}']); fakeAutoRun(t, c, o);
       await openCard(t); const a = drawer(t).locator('[data-autorun]'); await a.locator('[data-autorun-go]').click(); const r = a.locator('[data-autorun-result]'); await r.waitFor();
       assert.equal(await r.getAttribute('data-autorun-result'), tone, o.status); assert.match(await r.innerText(), re);
-      if (o.status === 'circuit_broken') { assert.equal(await r.locator('[data-autorun-check="regression"]').innerText(), 'not_run'); await r.scrollIntoViewIfNeeded(); await t.shot('m722-autorun-circuit.png'); }
+      if (o.status === 'circuit_broken') { assert.equal(await r.locator('[data-autorun-check="regression"]').innerText(), 'not_run'); assert.equal(await r.locator('[data-autorun-check="shared_tree"]').innerText(), 'not_run'); await r.scrollIntoViewIfNeeded(); await t.shot('m722-autorun-circuit.png'); }
       if (o.status === 'blocked') await t.page.waitForFunction(() => document.querySelector('[aria-label="Card inspector"] .badge[data-status]')?.dataset.status === 'blocked', null, {timeout: 5000});
     }
     await fake(t.page).unroute(['POST /api/cards/{card}/auto-run']); await fake(t.page).unroute(['GET /api/cards/{card}']); fakeAutoRun(t, c, {}, {status: 400});

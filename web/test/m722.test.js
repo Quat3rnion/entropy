@@ -78,10 +78,12 @@ test('max_attempts is a whole number from 1 to 10, default 3', () => {
 test('a run that landed on review is success-toned and lists the checks; a missing check is not_run, never passed', () => {
   const v = autoRunView({status: 'review', card_state: 'review', steps: 4, checks: {regression: 'passed', base: 'failed', candidate_revision: 'abc'}, error: null, steps_summary: [{tool: 'edit', output_bytes: 10}]});
   assert.equal(v.tone, 'ok'); assert.equal(v.role, 'status'); assert.match(v.title, /review/);
-  assert.deepEqual(v.checks, [{name: 'regression', state: 'passed'}, {name: 'base', state: 'failed'}]); assert.equal(v.revision, 'abc');
+  assert.deepEqual(v.checks.map(c => [c.name, c.state]), [['regression', 'passed'], ['base', 'failed'], ['shared_tree', 'not_run']]); assert.equal(v.checksHint, ''); assert.equal(v.revision, 'abc');
   const m = autoRunView({status: 'review', card_state: 'review', steps: 0, checks: {}, error: null});
-  assert.deepEqual(m.checks, [{name: 'regression', state: 'not_run'}, {name: 'base', state: 'not_run'}]); assert.equal(m.revision, '');
+  assert.deepEqual(m.checks.map(c => [c.name, c.state]), [['regression', 'not_run'], ['base', 'not_run'], ['shared_tree', 'not_run']]); assert.equal(m.revision, '');
   assert.equal(autoRunView({status: 'ran', card_state: 'review', checks: {}}).tone, 'ok');
+  const s = autoRunView({status: 'review', card_state: 'review', checks: {regression: 'passed', base: 'failed', shared_tree: 'failed'}});
+  assert.equal(s.tone, 'ok'); assert.equal(s.checks[2].state, 'failed'); assert.match(s.checksHint, /build log/);
 });
 test('blocked and failed are warning and error with the controller text; circuit_broken is an error that explains the breaker; already_running is info', () => {
   const b = autoRunView({status: 'blocked', card_state: 'blocked', checks: {regression: 'failed'}, error: null});

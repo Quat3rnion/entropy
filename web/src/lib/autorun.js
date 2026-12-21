@@ -1,5 +1,7 @@
 // Automatic card run (M7.22): POST /api/cards/:id/auto-run {max_attempts} -> CardRunOutcome
-// {card_id, status: review|ran|blocked|failed|already_running|circuit_broken, card_state, steps, checks{regression, base, candidate_revision}, error, steps_summary}.
+// {card_id, status: review|ran|blocked|failed|already_running|circuit_broken, card_state, steps, checks{regression, base, shared_tree, candidate_revision}, error, steps_summary}.
+import {candidateChecks, sharedTreeHint} from './checks.js';
+
 export const DEFAULT_ATTEMPTS = 3;
 export const MAX_ATTEMPTS = 10;
 
@@ -10,14 +12,10 @@ export function attemptsProblem(text) {
 }
 export const attemptsPayload = text => ({max_attempts: Number(String(text).trim())});
 
-const CHECKS = ['regression', 'base'];
-const STATE = v => (v === 'passed' || v === 'failed' ? v : 'not_run');
-
 /** A view model of the outcome. Checks the controller did not send are not_run, never passed. */
 export function autoRunView(o) {
   if (!o || typeof o !== 'object') return null;
-  const checks = CHECKS.map(name => ({name, state: STATE(o.checks?.[name])}));
-  const base = {checks, revision: String(o.checks?.candidate_revision ?? ''), error: o.error ? String(o.error) : '', state: String(o.card_state ?? ''), steps: Number.isFinite(o.steps) ? o.steps : null,
+  const base = {checks: candidateChecks(o.checks), checksHint: sharedTreeHint(o.checks), revision: String(o.checks?.candidate_revision ?? ''), error: o.error ? String(o.error) : '', state: String(o.card_state ?? ''), steps: Number.isFinite(o.steps) ? o.steps : null,
     tools: (Array.isArray(o.steps_summary) ? o.steps_summary : []).map(s => String(s?.tool ?? '')).filter(Boolean)};
   switch (o.status) {
     case 'plan_ready':

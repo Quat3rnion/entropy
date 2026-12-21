@@ -4,7 +4,7 @@
   import {isBusy, need, refreshBoard, refreshDetail, submit, ui} from '../lib/store.svelte.js';
   import {localApprovalKey, localCompletion, PUBLISH_POLICIES} from '../lib/review.js';
   import RoleNeed from './RoleNeed.svelte';
-  import {reviewProse} from './CardAutoReview.svelte';
+  import {reviewProse} from '../lib/auto-review.js';
 
   let {card, review, publicationOwns, events} = $props();
   const path = $derived(`/cards/${enc(card.id)}/review/run`);
