@@ -696,6 +696,9 @@ pub(crate) struct Sandbox {
     /// per-agent rules and grants key on this name; `None` applies only
     /// the project-level rules and no grants.
     pub agent: Option<String>,
+    /// The private temporary directory of one verification check. A host
+    /// command gets it as `TMPDIR`; a confined command has its own `/tmp`.
+    pub check_tmp: Option<PathBuf>,
 }
 
 pub(crate) struct WorkerOutput {
@@ -2166,8 +2169,12 @@ impl Sandbox {
             } else {
                 Self::unconfined_command(&root, program, args, target)
             };
-        if trusted {
+        if let Some(tmp) = &self.check_tmp {
+            command.env("TMPDIR", tmp);
+        } else if trusted {
             command.env("TMPDIR", crate::types::scratch_root());
+        }
+        if trusted {
             if let Some(inputs) = &self.verification_inputs {
                 command.env("ENTROPY_WEB_MODULES", inputs.join("web/node_modules"));
                 command

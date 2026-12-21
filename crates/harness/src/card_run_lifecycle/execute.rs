@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 mod intent;
@@ -1529,11 +1529,49 @@ fn cancel_queued_phase(
         .sessions
         .set_status(&queued.handoff.session_id, SessionStatus::Failed)
         .map_err(|err| err.to_string())?;
+    // A queued phase keeps its worktree output. This cancellation ends it.
+    let enrolled = controller
+        .board
+        .project(&card.project_id)
+        .map_err(|error| error.to_string())
+        .and_then(|project| controller.workspace_root(&project));
+    if let (Ok(Some((path, ..))), Ok(Some(enrolled))) =
+        (controller.forge.worktree_get(&card.id), enrolled)
+    {
+        drop(card_build_output(
+            controller,
+            &card.id,
+            Path::new(&path),
+            &enrolled,
+            true,
+        ));
+    }
     Ok(CardRunOutcome {
         status: "blocked".into(),
         error: Some(reason.into()),
         ..waiting_for_model(card)
     })
+}
+
+/// The build output guard of a card worktree. It is inert unless `directory`
+/// is the worktree that the controller recorded for this card. Cleanup is
+/// best-effort, so a lookup error never changes the run.
+fn card_build_output(
+    controller: &crate::controller::Controller,
+    card_id: &str,
+    directory: &Path,
+    enrolled: &Path,
+    card_worktree: bool,
+) -> crate::execution::CardBuildOutput {
+    let recorded = card_worktree
+        .then(|| controller.forge.worktree_get(card_id))
+        .and_then(|row| {
+            row.map_err(|error| eprintln!("Could not read the card worktree: {error}"))
+                .ok()
+                .flatten()
+        })
+        .map(|row| row.0);
+    crate::execution::CardBuildOutput::new(directory, recorded.as_deref(), enrolled)
 }
 
 fn editor_goal(goal: &str, focus: &BTreeSet<String>, plan: &Draft) -> (String, BTreeSet<String>) {
@@ -2020,6 +2058,7 @@ fn run_card_inner(
     let directory = workspace?
         .filter(|path| path.is_dir())
         .ok_or_else(|| "the project has no enrolled directory".to_string())?;
+    let enrolled = directory.clone();
 
     let trusted_checkout =
         crate::sandbox::trusted_checkout(&controller.dir, &card.project_id, &directory);
@@ -2545,6 +2584,14 @@ fn run_card_inner(
     } else {
         directory
     };
+    // Dropped when the attempt ends. A return that waits keeps the output.
+    let mut build_output = card_build_output(
+        controller,
+        card_id,
+        &directory,
+        &enrolled,
+        wants_worktree && !comparing,
+    );
     // The worker can commit in its worktree. Resolve HEAD before any model
     // tools run so verification never treats that commit as its own baseline.
     let base = if base.is_none()
@@ -3522,6 +3569,7 @@ fn run_card_inner(
                     .map_err(|err| err.to_string())?;
             }
             observer(ChatEvent::SessionEnded);
+            build_output.keep();
             return Ok(waiting_for_model(&card));
         }
     };
@@ -3671,6 +3719,7 @@ fn run_card_inner(
             Some(card_id),
             Some(&session.id),
         );
+        build_output.keep();
         return Ok(spending_paused(card_id, reason, instructions));
     }
     if let Some(steps) = steps.as_ref().ok().filter(|_| planning) {
@@ -3720,6 +3769,7 @@ fn run_card_inner(
             .board
             .park_for_children(&worker.attempt_id)
             .map_err(|e| e.to_string())?;
+        build_output.keep();
         return waiting_for_children(&controller.board, card_id, instructions);
     }
     let steps = match steps {
@@ -3733,6 +3783,7 @@ fn run_card_inner(
             if released {
                 controller.interactions.mark_delivered(&answers)?;
             }
+            build_output.keep();
             return Ok(CardRunOutcome {
                 card_id: card.id,
                 status: "waiting_on_forge".into(),
@@ -3779,6 +3830,7 @@ fn run_card_inner(
                 }
                 controller.interactions.mark_delivered(&answers)?;
             }
+            build_output.keep();
             return Ok(CardRunOutcome {
                 card_id: card.id,
                 status: "waiting_for_operator".into(),
@@ -4101,6 +4153,46 @@ fn spending_paused(card_id: &str, reason: String, instructions: Vec<String>) -> 
     }
 }
 
+fn outcome_name(outcome: Option<&crate::verifier::CheckOutcome>) -> &'static str {
+    match outcome {
+        Some(crate::verifier::CheckOutcome::Passed) => "passed",
+        Some(crate::verifier::CheckOutcome::Failed) => "failed",
+        _ => "not_run",
+    }
+}
+
+/// The check record that is stored, shown and sent to the reviewer.
+fn verification_checks(
+    verification: &Result<
+        (
+            crate::verifier::Verification,
+            crate::verifier::FailedExcerpts,
+            Option<crate::verifier::CandidatePatch>,
+        ),
+        String,
+    >,
+    sandbox: &crate::sandbox::Sandbox,
+) -> serde_json::Value {
+    let mut checks = json!({
+        "regression": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.candidate)),
+        "base": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.base)),
+        "shared_tree": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.shared_tree)),
+        "candidate_revision": verification.as_ref().ok().map(|(v, _, _)| v.candidate_revision.clone()).unwrap_or_default(),
+        "base_revision": verification.as_ref().ok().map(|(v, _, _)| &v.base_revision),
+        "command": sandbox.settings.verification_command(),
+        "environment": sandbox.environment.as_ref().map(|env| env.identity()),
+        "sandbox_notices": verification.as_ref().ok().map(|(v, _, _)| &v.sandbox_notices),
+    });
+    if let Ok((_, output, _)) = &verification {
+        if let Some((web, rust)) = output.web_checks {
+            checks["base_command"] = json!(crate::verifier::WEB_CHECK);
+            checks["web_candidate"] = json!(outcome_name(Some(&web)));
+            checks["rust_candidate"] = json!(outcome_name(Some(&rust)));
+        }
+    }
+    checks
+}
+
 fn verified_outcome(
     controller: &crate::controller::Controller,
     card: &Card,
@@ -4127,28 +4219,7 @@ fn verified_outcome(
             let _ = controller.board.record_sandbox_event(&card.id, notice);
         }
     }
-    let outcome_name = |outcome: Option<&crate::verifier::CheckOutcome>| match outcome {
-        Some(crate::verifier::CheckOutcome::Passed) => "passed",
-        Some(crate::verifier::CheckOutcome::Failed) => "failed",
-        _ => "not_run",
-    };
-    let mut checks = json!({
-        "regression": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.candidate)),
-        "base": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.base)),
-        "candidate_revision": verification.as_ref().ok().map(|(v, _, _)| v.candidate_revision.clone()).unwrap_or_default(),
-        "base_revision": verification.as_ref().ok().map(|(v, _, _)| &v.base_revision),
-        "command": sandbox.settings.verification_command(),
-        "environment": sandbox.environment.as_ref().map(|env| env.identity()),
-        "sandbox_notices": verification.as_ref().ok().map(|(v, _, _)| &v.sandbox_notices),
-    });
-    if let Ok((_, output, _)) = &verification {
-        if let Some((web, rust)) = output.web_checks {
-            checks["base_command"] = json!(crate::verifier::WEB_CHECK);
-            checks["web_candidate"] = json!(outcome_name(Some(&web)));
-            checks["rust_candidate"] = json!(outcome_name(Some(&rust)));
-            checks["shared_tree"] = json!("not_run");
-        }
-    }
+    let mut checks = verification_checks(&verification, sandbox);
     if controller.on_phone() {
         checks["notice"] = json!(crate::platform::PHONE_WORKSPACE_NOTICE);
     }
@@ -5160,5 +5231,80 @@ mod restart_tests {
                 "brief misses {text}: {summary}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod check_record_tests {
+    use super::*;
+    use crate::verifier::{CheckOutcome, FailedExcerpts, Verification};
+
+    fn verified(
+        web_checks: Option<(CheckOutcome, CheckOutcome)>,
+        shared_tree: CheckOutcome,
+    ) -> Result<
+        (
+            Verification,
+            FailedExcerpts,
+            Option<crate::verifier::CandidatePatch>,
+        ),
+        String,
+    > {
+        Ok((
+            Verification {
+                card_id: "card".into(),
+                base_revision: "base".into(),
+                candidate_revision: "candidate".into(),
+                regression_command: "true".into(),
+                base: CheckOutcome::Passed,
+                candidate: CheckOutcome::Passed,
+                shared_tree,
+                dirty_false_positive: false,
+                sandbox_notices: Vec::new(),
+            },
+            FailedExcerpts {
+                web_checks,
+                ..Default::default()
+            },
+            None,
+        ))
+    }
+
+    #[test]
+    fn web_only_and_failed_setup_record_a_shared_tree_that_did_not_run() {
+        let sandbox = crate::sandbox::Sandbox::default();
+        let web = Some((CheckOutcome::Passed, CheckOutcome::Passed));
+        let checks = verification_checks(&verified(web, CheckOutcome::NotRun), &sandbox);
+        assert_eq!(checks["shared_tree"], "not_run");
+        let checks = verification_checks(&Err("no checkout".into()), &sandbox);
+        assert_eq!(checks["shared_tree"], "not_run");
+        let checks = verification_checks(&verified(None, CheckOutcome::Failed), &sandbox);
+        assert_eq!(checks["shared_tree"], "failed");
+    }
+
+    #[test]
+    fn a_rework_records_a_shared_tree_that_did_not_run() {
+        let repo = crate::fixture::DisposableRepo::new("rework-checks");
+        let base = repo.head();
+        repo.write("app.rs", "predecessor\n");
+        repo.git_ok(&["commit", "-am", "predecessor"]);
+        let ws = repo.workspace();
+        ws.apply_command_output("card", "app.rs", "worker", "final\n")
+            .unwrap();
+        let mut sandbox = crate::sandbox::Sandbox::default();
+        sandbox.settings.sandbox.mode = crate::sandbox::Mode::Off;
+        let result = crate::verifier::verify_rework(
+            &repo,
+            "card",
+            &ws.deltas_for("card"),
+            "true",
+            &sandbox,
+            &base,
+            &repo.head(),
+            None,
+        );
+        let checks = verification_checks(&result, &sandbox);
+        assert_eq!(checks["regression"], "passed", "{checks}");
+        assert_eq!(checks["shared_tree"], "not_run");
     }
 }

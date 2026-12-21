@@ -95,6 +95,43 @@ fn extended_check(dir: &Path, command: &str, sandbox: &Sandbox) -> bool {
         })
 }
 
+/// The private `TMPDIR` of one check. It is removed when the check ends.
+struct CheckTmp(PathBuf);
+
+impl CheckTmp {
+    fn new() -> std::io::Result<Self> {
+        let root = crate::types::scratch_root();
+        std::fs::create_dir_all(&root)?;
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        loop {
+            // Short: a test suite creates Unix sockets below this path.
+            let id = Uuid::new_v4().simple().to_string();
+            let path = root.join(format!("vt-{}", &id[..8]));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for CheckTmp {
+    fn drop(&mut self) {
+        if let Err(error) = crate::execution::remove_private_dir(&self.0) {
+            eprintln!(
+                "Could not remove the check temporary directory {}: {error}",
+                self.0.display()
+            );
+        }
+    }
+}
+
 fn run(
     dir: &std::path::Path,
     command: &str,
@@ -124,6 +161,15 @@ fn run(
     // Keep the exact permit through result classification. A program can
     // exit 124 itself, so its status alone cannot establish a guard timeout.
     let mut scoped = sandbox.clone();
+    let tmp = match CheckTmp::new() {
+        Ok(tmp) => tmp,
+        Err(error) => {
+            let error = format!("create the check temporary directory: {error}");
+            notices.push(error.clone());
+            return (CheckOutcome::NotRun, error.clone(), error);
+        }
+    };
+    scoped.check_tmp = Some(tmp.0.clone());
     if extended_check(dir, command, sandbox) {
         scoped.resources = scoped
             .resources
@@ -1494,5 +1540,128 @@ printf 'candidate revision verified\n'
             assert!(log.contains("phase output"));
         }
         assert!(patch.is_none());
+    }
+
+    /// Run one check in a trusted linked checkout, as the controller does on
+    /// the host, and return its outcome and the `TMPDIR` that it saw.
+    #[cfg(target_os = "linux")]
+    fn trusted_check(
+        tail: &str,
+        cancel: Option<&crate::subagents::Cancellation>,
+        hold: Option<u64>,
+        marker: &Path,
+    ) -> (CheckOutcome, PathBuf) {
+        use crate::fixture::DisposableRepo;
+        let state = DisposableRepo::new("tmp-state");
+        let repo = DisposableRepo::new("tmp-project");
+        std::fs::create_dir(state.path("profile-memory")).unwrap();
+        state.write(
+            "trusted-worktrees.json",
+            &serde_json::json!({"trusted":repo.root}).to_string(),
+        );
+        let mut sandbox = unconfined_sandbox();
+        sandbox.state_dir = Some(state.root.clone());
+        sandbox.trusted_checkout =
+            crate::sandbox::trusted_checkout(&state.root, "trusted", &repo.root);
+        if let Some(hold) = hold {
+            sandbox.resources = Some(
+                crate::resource_guard::Scope::new(
+                    std::sync::Arc::new(crate::resource_guard::Store::open(&state.root).unwrap()),
+                    "fixture",
+                    None,
+                    None,
+                )
+                .explicit("build", false, Some(hold)),
+            );
+        }
+        let dir = super::checkout(&repo, "tmp-test", &repo.head(), GitMode::Standard).unwrap();
+        assert!(sandbox.trusted_worktree(&dir));
+        let command = format!("printf %s \"$TMPDIR\" > '{}'\n{tail}", marker.display());
+        let (status, _, _) = run(&dir, &command, &sandbox, &mut Vec::new(), cancel);
+        super::remove_checkout(&repo, &dir).unwrap();
+        (
+            status,
+            PathBuf::from(std::fs::read_to_string(marker).unwrap()),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_private_and_removed(tmp: &Path) {
+        assert_eq!(tmp.parent(), Some(scratch_root().as_path()), "{tmp:?}");
+        let name = tmp.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("vt-") && name.len() == 11, "{tmp:?}");
+        assert!(!tmp.exists(), "{tmp:?} was not removed");
+        assert!(scratch_root().is_dir());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_check_gets_a_private_temporary_directory_that_is_removed() {
+        let outside = scratch_dir("tmp-outside");
+        std::fs::write(outside.join("keep"), "keep").unwrap();
+        // A read-only subdirectory and a link that leaves the private directory.
+        let fill = format!(
+            "mkdir -p \"$TMPDIR/a/b\" && touch \"$TMPDIR/a/b/file\" && \
+             ln -s '{}' \"$TMPDIR/a/link\" && chmod 500 \"$TMPDIR/a/b\"",
+            outside.display()
+        );
+        let mut seen = Vec::new();
+        for (tail, expected) in [
+            (fill.clone(), CheckOutcome::Passed),
+            (format!("{fill}\nexit 1"), CheckOutcome::Failed),
+        ] {
+            let marker = outside.join("marker");
+            let (status, tmp) = trusted_check(&tail, None, None, &marker);
+            assert_eq!(status, expected);
+            assert_private_and_removed(&tmp);
+            assert!(outside.join("keep").exists());
+            seen.push(tmp);
+        }
+        assert_ne!(seen[0], seen[1]);
+        let marker = outside.join("marker");
+        let (status, tmp) =
+            trusted_check("touch \"$TMPDIR/file\"; sleep 30", None, Some(1), &marker);
+        assert_eq!(status, CheckOutcome::NotRun);
+        assert_private_and_removed(&tmp);
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_cancelled_check_removes_its_temporary_directory() {
+        let outside = scratch_dir("tmp-cancel");
+        let marker = outside.join("marker");
+        let controller = crate::controller::Controller::open_fixture(
+            &crate::controller::Controller::scratch("tmp-cancel"),
+            1,
+        )
+        .unwrap();
+        let session = controller
+            .sessions
+            .create("worker", "project", "cancel")
+            .unwrap();
+        let cancel = crate::subagents::Cancellation::new(&controller.sessions, &session.id);
+        let started = outside.join("started");
+        let (status, tmp) = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !started.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                controller
+                    .sessions
+                    .stop(&session.id, Some("project"))
+                    .unwrap();
+            });
+            trusted_check(
+                &format!("touch \"$TMPDIR/file\" '{}'; sleep 30", started.display()),
+                Some(&cancel),
+                None,
+                &marker,
+            )
+        });
+        assert_eq!(status, CheckOutcome::NotRun);
+        assert_private_and_removed(&tmp);
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 }
