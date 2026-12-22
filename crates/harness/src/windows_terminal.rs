@@ -146,7 +146,7 @@ pub fn parse_session_state(
             if !crate::terminal::env_name(name) || name.starts_with("__entropy_") {
                 continue;
             }
-            if crate::terminal::secret_name(name) || secrets.iter().any(|(key, _)| *key == name) {
+            if crate::types::secret_name(name) || secrets.iter().any(|(key, _)| *key == name) {
                 if let Some(value) = value.filter(|value| !value.is_empty()) {
                     sensitive.push(value);
                 }
@@ -163,7 +163,7 @@ pub fn parse_session_state(
             if let Some(value) = &value {
                 if value
                     .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .any(crate::terminal::secret_name)
+                    .any(crate::types::secret_name)
                 {
                     sensitive.push(value.clone());
                     continue;

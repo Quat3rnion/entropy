@@ -694,7 +694,7 @@ fn child_env() -> Vec<(String, String)> {
         "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "DISPLAY", "LC_ALL", "LC_CTYPE",
     ];
     let mut env: Vec<(String, String)> = std::env::vars()
-        .filter(|(name, _)| !name.starts_with("ENTROPY_") && !crate::terminal::secret_name(name))
+        .filter(|(name, _)| !name.starts_with("ENTROPY_") && !crate::types::secret_name(name))
         .filter(|(name, _)| KEEP.contains(&name.as_str()) || name.starts_with("LC_"))
         .collect();
     env.push(("TERM".into(), "xterm-256color".into()));

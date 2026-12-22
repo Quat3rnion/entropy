@@ -6,6 +6,7 @@
 // pieces the wiring task will connect.
 
 use crate::sandbox::{Sandbox, WorkerOutput};
+use crate::types::secret_name;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -688,21 +689,6 @@ pub(crate) fn env_name(name: &str) -> bool {
         .next()
         .is_some_and(|ch| ch == b'_' || ch.is_ascii_alphabetic())
         && bytes.all(|ch| ch == b'_' || ch.is_ascii_alphanumeric())
-}
-
-pub(crate) fn secret_name(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    [
-        "PASSWORD",
-        "PASSWD",
-        "SECRET",
-        "TOKEN",
-        "CREDENTIAL",
-        "API_KEY",
-        "PRIVATE_KEY",
-    ]
-    .iter()
-    .any(|part| name.contains(part))
 }
 
 #[cfg(target_os = "linux")]

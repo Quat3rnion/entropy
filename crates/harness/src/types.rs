@@ -153,6 +153,22 @@ fn usable_directory(root: &Path, private: bool) -> std::io::Result<()> {
     std::fs::remove_file(probe)
 }
 
+/// Whether an environment variable name says that its value is a secret.
+pub(crate) fn secret_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    [
+        "PASSWORD",
+        "PASSWD",
+        "SECRET",
+        "TOKEN",
+        "CREDENTIAL",
+        "API_KEY",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+}
+
 /// Read a file and compute its content revision.
 pub fn file_revision(root: &Path, rel: &str) -> Result<Revision, ClaimError> {
     let bytes =
