@@ -398,6 +398,19 @@ impl Board {
             .map_err(board_io)
     }
 
+    /// Release a claim after its request was admitted. Call only when the
+    /// transport proved that no byte reached the provider.
+    pub(crate) fn release_unsent_auto_triage(&self, claim: &Claim) -> Result<bool, BoardError> {
+        self.lock()?
+            .execute(
+                "DELETE FROM auto_triage_claims WHERE card_id=?1 AND project_id=?2 AND token=?3
+                 AND result IS NULL AND NOT invalidated",
+                params![claim.card.id, claim.card.project_id, claim.token],
+            )
+            .map(|changed| changed != 0)
+            .map_err(board_io)
+    }
+
     pub(crate) fn apply_auto_triage(
         &self,
         claim: &Claim,

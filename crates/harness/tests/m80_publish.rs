@@ -219,6 +219,11 @@ struct Remote {
     review: Option<String>,
     lose_open: bool,
     advance_on_merge: Option<String>,
+    /// How many of the next status reads fail.
+    status_outages: usize,
+    status_fails_after_merge: bool,
+    /// How many of the next merges fail before they send the request.
+    merge_outages: usize,
 }
 
 impl MockForge {
@@ -236,6 +241,9 @@ impl MockForge {
                 review: None,
                 lose_open: false,
                 advance_on_merge: None,
+                status_outages: 0,
+                status_fails_after_merge: false,
+                merge_outages: 0,
             }),
         }
     }
@@ -310,8 +318,12 @@ impl PublishForge for MockForge {
         })
     }
     fn status(&self, _dest: &Destination, number: u64) -> Result<ChangeStatus, ForgeError> {
-        let r = self.remote.lock().unwrap();
+        let mut r = self.remote.lock().unwrap();
         assert_eq!(number, 7);
+        if r.status_outages > 0 {
+            r.status_outages -= 1;
+            return Err(ForgeError::Read("fixture forge returned HTTP 502".into()));
+        }
         let checks = vec![Check {
             name: "fixture CI".into(),
             status: r.check,
@@ -337,6 +349,12 @@ impl PublishForge for MockForge {
         base: &str,
     ) -> Result<(), ForgeError> {
         let mut r = self.remote.lock().unwrap();
+        if r.merge_outages > 0 {
+            r.merge_outages -= 1;
+            return Err(ForgeError::Unavailable(
+                "fixture forge returned HTTP 503".into(),
+            ));
+        }
         if let Some(next) = r.advance_on_merge.take() {
             r.base = next;
         }
@@ -351,6 +369,9 @@ impl PublishForge for MockForge {
         assert_eq!(r.check, CheckState::Success);
         r.merges += 1;
         r.state = ChangeState::Merged;
+        if r.status_fails_after_merge {
+            r.status_outages = 1;
+        }
         Ok(())
     }
     fn failed_log(
@@ -424,6 +445,80 @@ fn policies_park_and_only_merge_at_the_right_gate() {
         let (_, final_card) = request(&f.api, "GET", &format!("/api/cards/{card}"), Value::Null);
         assert_eq!(final_card["status"], "done");
     }
+}
+
+#[test]
+fn a_failed_status_read_keeps_the_publication_active_after_restart() {
+    let (mut f, forge) = Fixture::mocked(ForgeKind::GitHub);
+    let (card, _) = f.approve("auto_merge", "src/lib.rs", "= 7", "= 8");
+    f.step(1);
+    forge.remote.lock().unwrap().status_outages = 2;
+    f.step(10);
+    let state = f.publication(&card);
+    assert_eq!(state["state"], "pr_open", "{state}");
+    assert!(state["reason"].as_str().unwrap().contains("502"), "{state}");
+    f.restart(forge.clone());
+    f.step(100);
+    assert_eq!(f.publication(&card)["state"], "pr_open");
+    forge.remote.lock().unwrap().check = CheckState::Success;
+    f.step(1000);
+    let state = f.publication(&card);
+    assert_eq!(state["state"], "merged", "{state}");
+    assert!(state["reason"].is_null(), "{state}");
+}
+
+#[test]
+fn a_failed_read_after_the_merge_records_the_merge_later() {
+    let (f, forge) = Fixture::mocked(ForgeKind::GitHub);
+    let (card, _) = f.approve("auto_merge", "src/lib.rs", "= 7", "= 8");
+    f.step(1);
+    {
+        let mut r = forge.remote.lock().unwrap();
+        r.check = CheckState::Success;
+        r.status_fails_after_merge = true;
+    }
+    f.step(10);
+    assert_eq!(f.publication(&card)["state"], "merging");
+    f.step(100);
+    assert_eq!(f.publication(&card)["merge_commit"], MERGED);
+    assert_eq!(forge.remote.lock().unwrap().merges, 1);
+}
+
+#[test]
+fn a_merge_that_was_not_sent_runs_again() {
+    let (mut f, forge) = Fixture::mocked(ForgeKind::GitHub);
+    let (card, _) = f.approve("auto_merge", "src/lib.rs", "= 7", "= 8");
+    f.step(1);
+    {
+        let mut r = forge.remote.lock().unwrap();
+        r.check = CheckState::Success;
+        r.merge_outages = 1;
+    }
+    f.step(10);
+    assert_eq!(f.publication(&card)["state"], "merging");
+    f.restart(forge.clone());
+    f.step(100);
+    assert_eq!(f.publication(&card)["merge_commit"], MERGED);
+    assert_eq!(forge.remote.lock().unwrap().merges, 1);
+}
+
+#[test]
+fn repeated_read_failures_end_the_publication_with_the_last_error() {
+    let (f, forge) = Fixture::mocked(ForgeKind::GitHub);
+    let (card, _) = f.approve("auto_merge", "src/lib.rs", "= 7", "= 8");
+    f.step(1);
+    forge.remote.lock().unwrap().status_outages = 1000;
+    for pass in 1..10 {
+        f.step(pass * 600);
+    }
+    assert_eq!(f.publication(&card)["state"], "pr_open");
+    for pass in 10..60 {
+        f.step(pass * 600);
+    }
+    let state = f.publication(&card);
+    assert_eq!(state["state"], "failed", "{state}");
+    assert!(state["reason"].as_str().unwrap().contains("502"), "{state}");
+    assert!(forge.remote.lock().unwrap().status_outages > 900);
 }
 
 #[test]

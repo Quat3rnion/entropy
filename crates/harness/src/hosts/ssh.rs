@@ -34,6 +34,10 @@ use windows_sys::Win32::{
 const LIMIT: usize = 32 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
+/// Package upgrades and image pulls can take a long time. The heartbeat still
+/// stops the client when the run loses its worker.
+const APT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const COMPOSE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// The largest plaintext key the controller accepts.
 const MAX_KEY_BYTES: u64 = 64 * 1024;
 /// Slack for the tag and DPAPI overhead a wrapped managed key adds.
@@ -697,6 +701,18 @@ pub(super) fn scan(host: &Host) -> Result<(String, String), String> {
     Err("Could not read one Ed25519 host key from the configured SSH address.".into())
 }
 
+fn operation_timeout(argv: &[String], mutating: bool) -> Duration {
+    if !mutating {
+        CONNECT_TIMEOUT
+    } else if argv.iter().any(|arg| arg == "apt-get") {
+        APT_TIMEOUT
+    } else if argv.len() > 1 && argv[0] == "docker" && argv[1] == "compose" {
+        COMPOSE_TIMEOUT
+    } else {
+        OPERATION_TIMEOUT
+    }
+}
+
 pub(super) fn run(
     host: &Host,
     key: &Path,
@@ -707,11 +723,7 @@ pub(super) fn run(
 ) -> Result<Output, String> {
     let remote = remote_command(argv)?;
     let port = host.port.to_string();
-    let timeout = if mutating {
-        OPERATION_TIMEOUT
-    } else {
-        CONNECT_TIMEOUT
-    };
+    let timeout = operation_timeout(argv, mutating);
     #[cfg(windows)]
     {
         let program = ssh_program("ssh")?;
@@ -877,6 +889,23 @@ mod tests {
         assert_eq!(remote_command(&argv).unwrap(), format!("LC_ALL=C {joined}"));
         let nul: Vec<String> = ["bad\0arg".into()].into_iter().collect();
         assert!(remote_command(&nul).is_err());
+    }
+
+    #[test]
+    fn upgrade_and_compose_operations_get_a_long_limit() {
+        let argv = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let apt = argv("sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y install -- a=1");
+        assert_eq!(operation_timeout(&apt, true), minutes(60));
+        for tail in ["pull -- web", "up -d --no-deps -- web"] {
+            let compose = argv(&format!("docker compose --project-directory /srv {tail}"));
+            assert_eq!(operation_timeout(&compose, true), minutes(30));
+        }
+        assert_eq!(
+            operation_timeout(&argv("docker image tag a b"), true),
+            minutes(3)
+        );
+        assert_eq!(operation_timeout(&apt, false), CONNECT_TIMEOUT);
     }
 
     #[test]

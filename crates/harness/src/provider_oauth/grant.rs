@@ -316,6 +316,9 @@ impl Transport {
             &body,
             matches!(spec.vendor, Vendor::Claude | Vendor::Codex),
         )?;
+        if status != 429 && status < 500 && refused_grant(&result) {
+            return Err(Error::Expired);
+        }
         success(status, &result)?;
         tokens(spec, &result, Some(refresh))
     }
@@ -329,7 +332,7 @@ impl Transport {
         let expires_at = result["expires_at"]
             .as_i64()
             .filter(|expiry| *expiry > now())
-            .ok_or(Error::Expired)?;
+            .ok_or(Error::Protocol)?;
         Ok(Tokens {
             access: field(&result, "token")?.into(),
             refresh: Some(grant.into()),
@@ -473,7 +476,29 @@ fn response(request: RequestBuilder) -> Result<(u16, Value), Error> {
     Ok((status, serde_json::from_slice(&bytes).unwrap_or_default()))
 }
 
+/// The codes a vendor uses to say that a refresh token is no longer valid.
+fn refused_grant(body: &Value) -> bool {
+    let code = body["error"]
+        .as_str()
+        .or_else(|| body["error"]["code"].as_str())
+        .or_else(|| body["code"].as_str());
+    matches!(
+        code,
+        Some(
+            "invalid_grant"
+                | "invalid_token"
+                | "bad_refresh_token"
+                | "refresh_token_expired"
+                | "refresh_token_reused"
+                | "refresh_token_invalidated"
+        )
+    )
+}
+
 fn success(status: u16, body: &Value) -> Result<(), Error> {
+    if status == 429 || status >= 500 {
+        return Err(Error::Network);
+    }
     match body["error"].as_str().unwrap_or("") {
         "expired_token" | "device_code_expired" => Err(Error::Expired),
         "access_denied" | "authorization_declined" => Err(Error::Denied),

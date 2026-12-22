@@ -416,6 +416,17 @@ pub(crate) fn read_error(error: CliForgeError) -> ForgeError {
     }
 }
 
+/// For a read that comes before a write in the same operation: nothing was
+/// sent, so the whole operation can run again.
+fn unsent(error: ForgeError) -> ForgeError {
+    match error {
+        ForgeError::RateLimited(delay) => {
+            ForgeError::Unavailable(format!("forge rate limited for {}s", delay.as_secs()))
+        }
+        other => other.temporary(),
+    }
+}
+
 /// A `glab`-backed Forge for one GitLab host. Auth comes from glab's own
 /// store; a locked keyring surfaces as KeyringBlocked with the fix.
 #[derive(Clone)]
@@ -942,7 +953,9 @@ fn push_publish_candidate(
     bare.link_objects(repo)?;
     let url = push_repo(dest);
     let branch = format!("refs/heads/{branch}");
-    let found = bare.git(dest.kind, &["ls-remote", "--refs", &url, &branch])?;
+    let found = bare
+        .git(dest.kind, &["ls-remote", "--refs", &url, &branch])
+        .map_err(unsent)?;
     let head = found.split_whitespace().next();
     if head == Some(candidate) {
         return Ok(());
@@ -1155,7 +1168,10 @@ impl PublishForge for GlabCli {
         base: &str,
     ) -> Result<(), ForgeError> {
         let path = Self::publish_project(dest);
-        let project = self.call(&["api", &path]).map_err(read_error)?;
+        let project = self
+            .call(&["api", &path])
+            .map_err(read_error)
+            .map_err(unsent)?;
         if project["merge_method"] != "merge"
             || !matches!(
                 project["squash_option"].as_str(),
@@ -1166,7 +1182,7 @@ impl PublishForge for GlabCli {
                 "GitLab must allow merge commits without squash.".into(),
             ));
         }
-        let mr = self.publish_mr(dest, number)?;
+        let mr = self.publish_mr(dest, number).map_err(unsent)?;
         if mr["state"] != "opened"
             || mr["sha"] != candidate
             || mr["draft"] != false
@@ -1176,7 +1192,7 @@ impl PublishForge for GlabCli {
                 "GitLab MR head, status or checks changed; merge was not sent.".into(),
             ));
         }
-        let actual = PublishForge::base(self, dest)?;
+        let actual = PublishForge::base(self, dest).map_err(unsent)?;
         if actual != base {
             return Err(ForgeError::Stale { actual });
         }
@@ -1446,7 +1462,8 @@ impl PublishForge for GhCli {
                 "api",
                 &format!("repos/{}/pulls/{number}", dest.target.project_id),
             ])
-            .map_err(read_error)?;
+            .map_err(read_error)
+            .map_err(unsent)?;
         if pr["base"]["ref"] != dest.target.branch
             || pr["head"]["sha"] != candidate
             || pr["draft"] != false
@@ -1455,7 +1472,7 @@ impl PublishForge for GhCli {
                 "PR target, head or draft state changed; merge was not sent.".into(),
             ));
         }
-        let actual = PublishForge::base(self, dest)?;
+        let actual = PublishForge::base(self, dest).map_err(unsent)?;
         if actual != base {
             return Err(ForgeError::Stale { actual });
         }

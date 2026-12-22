@@ -1147,10 +1147,13 @@ impl ProviderStore {
                     self.write_refreshed_oauth_row(id, &tokens, false, sign_in.as_deref())?;
                 Ok((tokens, sign_in))
             }
-            Err(_) => {
+            Err(OAuthError::Expired | OAuthError::Denied) => {
                 self.write_refreshed_oauth_row(id, &prior, true, sign_in.as_deref())?;
                 Err(OAuthError::Expired)
             }
+            // The vendor did not refuse the grant. Keep the tokens so that
+            // the next call can try again.
+            Err(error) => Err(error),
         }
     }
 
@@ -1511,4 +1514,181 @@ fn save_oauth_row(
 
 fn oauth_error(error: oauth::Error) -> ProviderError {
     ProviderError::Io(error.to_string())
+}
+
+#[cfg(test)]
+mod refresh_failure_tests {
+    use super::*;
+    use crate::controller::Controller;
+    use std::io::{Read, Write};
+
+    fn signed_in(ctl: &Controller, preset: &str, endpoint: &str) -> ProviderConfig {
+        crate::provider_oauth::use_mock(&ctl.providers, endpoint);
+        let provider: ProviderConfig = serde_json::from_value(serde_json::json!({
+            "id":"oauth-fixture","name":"Fixture","kind":"hosted","enabled":true,
+            "auth":{"type":"oauth","preset":preset},"protocol":"openai",
+            "endpoint":endpoint,"model":"fixture","models":[]
+        }))
+        .unwrap();
+        ctl.providers
+            .add_oauth_provider(
+                &provider,
+                &Tokens {
+                    access: "fixture-old-access".into(),
+                    refresh: Some("fixture-refresh".into()),
+                    expires_at: Some(1),
+                },
+            )
+            .unwrap();
+        provider
+    }
+
+    /// Answer one token request with each reply, then return the provider's
+    /// status after each call.
+    fn refresh_with(preset: &str, replies: Vec<(u16, serde_json::Value)>) -> Vec<(bool, bool)> {
+        let dir = Controller::scratch("oauth-refresh-replies");
+        let ctl = Controller::open_fixture(&dir, 1).unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let provider = signed_in(&ctl, preset, &format!("http://{}", server.server_addr()));
+        let calls = replies.len();
+        let worker = std::thread::spawn(move || {
+            for (status, body) in replies {
+                let Some(request) = server
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                else {
+                    return;
+                };
+                request
+                    .respond(
+                        tiny_http::Response::from_string(body.to_string()).with_status_code(status),
+                    )
+                    .unwrap();
+            }
+        });
+        let seen = (0..calls)
+            .map(|_| {
+                let refreshed = ctl.providers.oauth_credential(&provider).is_ok();
+                let present = matches!(
+                    ctl.providers.auth_status(&provider.id).unwrap(),
+                    AuthStatus::Present
+                );
+                (refreshed, present)
+            })
+            .collect();
+        worker.join().unwrap();
+        drop(ctl);
+        std::fs::remove_dir_all(dir).unwrap();
+        seen
+    }
+
+    fn good() -> (u16, serde_json::Value) {
+        (
+            200,
+            serde_json::json!({"access_token":"fixture-new-access","expires_in":3600}),
+        )
+    }
+
+    const KEPT: (bool, bool) = (false, true);
+
+    #[test]
+    fn a_server_error_or_an_unclear_refusal_keeps_the_sign_in() {
+        for first in [
+            (503, serde_json::json!({})),
+            (429, serde_json::json!({"error":"slow_down"})),
+            (403, serde_json::json!({})),
+            (400, serde_json::json!({"error":"temporarily_unavailable"})),
+        ] {
+            let status = first.0;
+            assert_eq!(
+                refresh_with("codex", vec![first, good()]),
+                [KEPT, (true, true)],
+                "HTTP {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_past_copilot_expiry_keeps_the_sign_in() {
+        let token = |expires_at: i64| {
+            (
+                200,
+                serde_json::json!({"token":"fixture-new-access","expires_at":expires_at}),
+            )
+        };
+        assert_eq!(
+            refresh_with(
+                "github_copilot",
+                vec![
+                    (503, serde_json::json!({})),
+                    token(1),
+                    token(chrono::Utc::now().timestamp() + 3600),
+                ],
+            ),
+            [KEPT, KEPT, (true, true)]
+        );
+    }
+
+    #[test]
+    fn a_refused_grant_expires_the_sign_in() {
+        for reply in [
+            (400, serde_json::json!({"error":"invalid_grant"})),
+            (
+                401,
+                serde_json::json!({"error":{"code":"refresh_token_reused"}}),
+            ),
+            (
+                400,
+                serde_json::json!({"error":{"code":"refresh_token_expired"}}),
+            ),
+        ] {
+            let body = reply.1.to_string();
+            assert_eq!(
+                refresh_with("codex", vec![reply]),
+                [(false, false)],
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreachable_sign_in_service_keeps_the_stored_tokens() {
+        let dir = Controller::scratch("oauth-refresh-offline");
+        let ctl = Controller::open_fixture(&dir, 1).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let provider = signed_in(&ctl, "codex", &endpoint);
+        let worker = std::thread::spawn(move || {
+            // The first connection closes without a reply.
+            drop(listener.accept().unwrap());
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            while !request.ends_with(b"}") {
+                let read = stream.read(&mut chunk).unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let body = r#"{"access_token":"fixture-new-access","expires_in":3600}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        assert!(ctl.providers.oauth_credential(&provider).is_err());
+        assert!(matches!(
+            ctl.providers.auth_status(&provider.id).unwrap(),
+            AuthStatus::Present
+        ));
+        let tokens = ctl
+            .providers
+            .oauth_credential(&provider)
+            .unwrap_or_else(|error| panic!("the next call must try again: {error}"));
+        assert_eq!(tokens.access, "fixture-new-access");
+        worker.join().unwrap();
+        drop(ctl);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

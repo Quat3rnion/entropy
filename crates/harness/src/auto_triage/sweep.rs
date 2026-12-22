@@ -29,7 +29,7 @@ impl Controller {
         );
     }
 
-    /// Returns true after one model request, so the pass should end.
+    /// Returns true when a request may have been sent, so the pass should end.
     fn triage_project(&self, project_id: &str) -> Result<bool, String> {
         self.board
             .settle_auto_triage_trackers(project_id)
@@ -56,19 +56,32 @@ impl Controller {
             else {
                 continue;
             };
-            let planned = match inference::plan(self, &claim) {
-                Err(PlanError::Busy) => {
-                    // The adapter has not sent a request. No other outcome
-                    // can release this durable claim for another attempt.
-                    self.board
-                        .defer_auto_triage(&claim)
-                        .map_err(|err| err.to_string())?;
+            let planned = inference::plan(self, &claim);
+            let too_large = planned == Err(PlanError::Denied(inference::INPUT_LIMIT));
+            if let Err(error) = &planned {
+                // Nothing was sent when the connection failed, or while the
+                // request permission of the claim is still unused.
+                let released = if *error == PlanError::Unavailable(inference::NOT_CONNECTED) {
+                    self.board.release_unsent_auto_triage(&claim)
+                } else if too_large {
+                    Ok(false)
+                } else {
+                    self.board.defer_auto_triage(&claim)
+                };
+                if released.map_err(|err| err.to_string())? {
+                    if *error != PlanError::Busy {
+                        self.notify_project_once(
+                            project_id,
+                            &format!("Automatic triage in this project waits: {error}"),
+                        );
+                    }
+                    // A spending limit can apply to one card only.
+                    if *error == PlanError::Denied(inference::SPENDING_LIMIT) {
+                        continue;
+                    }
                     break;
                 }
-                planned => planned,
-            };
-            // A request may have been sent: whatever fails now, this pass
-            // ends here.
+            }
             let recorded = match planned {
                 Ok(decision) => self.board.apply_auto_triage(&claim, &decision),
                 Err(error) => self.board.fail_auto_triage(
@@ -84,8 +97,11 @@ impl Controller {
             if let Err(error) = recorded {
                 self.report_triage_error(project_id, &error.to_string());
             }
-            // Do not turn a burst of new cards into an inference burst.
-            return Ok(true);
+            // Do not turn a burst of new cards into an inference burst. A card
+            // that is too large sends nothing.
+            if !too_large {
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -463,5 +479,136 @@ mod tests {
             c.sweep_auto_triage().unwrap();
             assert_eq!(mock.join().unwrap(), 1);
         });
+    }
+
+    fn triage_fixture(name: &str) -> (Controller, String, Server, String) {
+        let c = Controller::open_fixture(&Controller::scratch(name), 1).unwrap();
+        let project = c.board.create_project("Intake").unwrap().id;
+        c.board
+            .set_project_settings(
+                &project,
+                &ProjectSettings {
+                    auto_triage: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider = c
+            .providers
+            .create(
+                "Triage fixture",
+                ProviderKind::Local,
+                "fixture",
+                Some(&format!("http://{}/v1", server.server_addr())),
+                AuthSource::None,
+            )
+            .unwrap()
+            .id;
+        c.routes
+            .upsert(&ModelRoute {
+                key: "orchestrator".into(),
+                project_id: None,
+                primary: ModelTarget {
+                    provider_id: provider.clone(),
+                    model: "fixture".into(),
+                },
+                fallbacks: vec![],
+            })
+            .unwrap();
+        (c, project, server, provider)
+    }
+
+    fn sweep_with_reply(c: &Controller, server: &Server) -> usize {
+        std::thread::scope(|scope| {
+            let mock = scope.spawn(|| {
+                let Some(request) = server.recv_timeout(Duration::from_secs(3)).unwrap() else {
+                    return 0;
+                };
+                let plan = json!({"kind": "single", "specification": {
+                    "goal": "Show total", "approach": "Sum rows", "acceptance_checks": ["Zero when empty"]
+                }});
+                request
+                    .respond(Response::from_string(
+                        json!({"choices": [{"message": {"content": plan.to_string()}, "finish_reason": "stop"}]})
+                            .to_string(),
+                    ))
+                    .unwrap();
+                1
+            });
+            c.sweep_auto_triage().unwrap();
+            mock.join().unwrap()
+        })
+    }
+
+    fn triage_failures(c: &Controller, card: &str) -> usize {
+        c.board
+            .events(card)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "auto_triage.failed")
+            .count()
+    }
+
+    #[test]
+    fn paused_provider_keeps_the_card_for_a_later_pass() {
+        let (c, project, server, provider) = triage_fixture("auto-triage-paused");
+        let card = c
+            .board
+            .create_triage_card(&project, "Show total", "Show the count", 0)
+            .unwrap();
+        c.gate.set_limit(&provider, Some(0)).unwrap();
+        c.sweep_auto_triage().unwrap();
+        c.sweep_auto_triage().unwrap();
+        assert!(server.try_recv().unwrap().is_none());
+        assert_eq!(triage_failures(&c, &card.id), 0);
+        c.gate.set_limit(&provider, Some(1)).unwrap();
+        assert_eq!(sweep_with_reply(&c, &server), 1);
+        assert_eq!(c.board.card(&card.id).unwrap().status, CardStatus::Todo);
+    }
+
+    #[test]
+    fn a_blocked_card_does_not_stop_the_pass_for_the_others() {
+        let (c, project, server, _) = triage_fixture("auto-triage-blocked");
+        let create = |title: &str, body: &str, priority| {
+            c.board
+                .create_triage_card(&project, title, body, priority)
+                .unwrap()
+        };
+        let limited = create("Limited", "Show the count", 2);
+        let large = create("Large", &"x".repeat(17 * 1024), 1);
+        let good = create("Good", "Show the count", 0);
+        c.board
+            .save_card_spending(
+                &limited.id,
+                &crate::spending::CardLimit {
+                    limit_usd: Some(0.0),
+                },
+            )
+            .unwrap();
+        assert_eq!(sweep_with_reply(&c, &server), 1);
+        assert_eq!(c.board.card(&good.id).unwrap().status, CardStatus::Todo);
+        assert_eq!(triage_failures(&c, &large.id), 1);
+        assert_eq!(triage_failures(&c, &limited.id), 0);
+    }
+
+    #[test]
+    fn a_refused_connection_keeps_the_card_for_a_later_pass() {
+        use crate::chat_tools::provider_recovery_tests::{paused_listener, start_listener};
+        let (c, project, _unused, provider) = triage_fixture("auto-triage-refused");
+        let (socket, endpoint) = paused_listener();
+        let mut config = c.providers.get(&provider).unwrap().unwrap();
+        config.endpoint = Some(endpoint);
+        c.providers.upsert(&config).unwrap();
+        let card = c
+            .board
+            .create_triage_card(&project, "Show total", "Show the count", 0)
+            .unwrap();
+        c.sweep_auto_triage().unwrap();
+        assert_eq!(triage_failures(&c, &card.id), 0);
+        assert_eq!(c.usage.summary_all().unwrap().cost, Some(0.0));
+        let server = start_listener(socket);
+        assert_eq!(sweep_with_reply(&c, &server), 1);
+        assert_eq!(c.board.card(&card.id).unwrap().status, CardStatus::Todo);
     }
 }

@@ -83,7 +83,13 @@ pub(crate) struct Publication {
     deadline: DateTime<Utc>,
     previous_revision: Option<String>,
     operator_retry: bool,
+    /// Consecutive temporary failures.
+    #[serde(default)]
+    failures: u32,
 }
+
+/// About two hours of failed polls with the longest delay of five minutes.
+const MAX_TEMPORARY_FAILURES: u32 = 30;
 
 fn branch_name(card: &Card) -> String {
     let mut slug = String::new();
@@ -168,6 +174,7 @@ impl Publication {
             deadline: now + TimeDelta::hours(24),
             previous_revision: None,
             operator_retry: false,
+            failures: 0,
         }
     }
 
@@ -219,12 +226,26 @@ impl Publication {
         checks
     }
 
+    /// Keep the state and poll again later. A draft waits for the operator
+    /// and has no deadline, so it has no failure limit.
+    fn retry_later(&mut self, message: &str, now: DateTime<Utc>) {
+        self.failures = self.failures.saturating_add(1);
+        self.reason = Some(log_tail(message));
+        if self.failures >= MAX_TEMPORARY_FAILURES && self.state != State::DraftOpen {
+            self.state = State::Failed;
+            return;
+        }
+        let seconds = 5i64 << (self.failures - 1).min(6);
+        self.poll_at = now + TimeDelta::seconds(seconds.min(300));
+    }
+
     pub(crate) fn operator_action(&mut self, retry: bool) {
         if retry {
             self.state = State::Requested;
             self.poll_at = Utc::now();
             self.deadline = self.poll_at + TimeDelta::hours(24);
             self.operator_retry = true;
+            self.failures = 0;
         } else {
             self.state = State::Abandoned;
         }
@@ -273,8 +294,22 @@ impl Controller {
         if !row.state.active() || row.poll_at > now {
             return Ok(());
         }
+        let failures = row.failures;
+        let reason = row.reason.clone();
         let disposition = match self.advance_publication(&card, &mut row, now) {
-            Ok(disposition) => disposition,
+            Ok(disposition) => {
+                if failures > 0 {
+                    row.failures = 0;
+                    if row.reason == reason {
+                        row.reason = None;
+                    }
+                }
+                disposition
+            }
+            Err(ForgeError::Unavailable(message)) => {
+                row.retry_later(&message, now);
+                None
+            }
             Err(ForgeError::LostResponse) => {
                 // Stay at the persisted intent. The next poll reads the forge first.
                 row.poll_at = now + TimeDelta::seconds(5);
@@ -363,7 +398,11 @@ impl Controller {
         now: DateTime<Utc>,
     ) -> Result<Option<CardChange>, ForgeError> {
         if now >= row.deadline && row.state != State::DraftOpen {
-            return Err(ForgeError::Read("Forge wait timed out.".into()));
+            let last = match &row.reason {
+                Some(reason) if row.failures > 0 => format!(" Last error: {reason}"),
+                _ => String::new(),
+            };
+            return Err(ForgeError::Read(format!("Forge wait timed out.{last}")));
         }
         if !valid_sha(&row.base_revision)
             || !valid_sha(&row.candidate_revision)
@@ -422,7 +461,10 @@ impl Controller {
         row.poll_at = now + TimeDelta::seconds(5);
         if matches!(row.state, State::Requested | State::Pushing) {
             let experiment = approved.map_err(ForgeError::Read)?;
-            if experiment && !opened && forge.base(&dest)? != row.base_revision {
+            if experiment
+                && !opened
+                && forge.base(&dest).map_err(ForgeError::temporary)? != row.base_revision
+            {
                 return Err(ForgeError::Read(
                     "Experiment target moved. Remeasure before publishing.".into(),
                 ));
@@ -437,7 +479,7 @@ impl Controller {
         let number = row
             .number
             .ok_or_else(|| ForgeError::Read("Missing persisted PR number.".into()))?;
-        let status = forge.status(&dest, number)?;
+        let status = forge.status(&dest, number).map_err(ForgeError::temporary)?;
         if status.head_sha != row.candidate_revision {
             return Err(ForgeError::Read(format!(
                 "PR #{number} no longer points to the verified candidate."
@@ -501,7 +543,7 @@ impl Controller {
             row.state = State::DraftOpen;
             return Ok(None);
         }
-        let base = forge.base(&dest)?;
+        let base = forge.base(&dest).map_err(ForgeError::temporary)?;
         if base != row.base_revision {
             return self
                 .rebuild_publication(card, row, &dest, forge, &sandbox, &base)
@@ -512,7 +554,10 @@ impl Controller {
         } else {
             MergeIntent::WhenReady
         };
-        if let Some(review) = forge.review_gate(&dest, number, &status, intent)? {
+        let review = forge
+            .review_gate(&dest, number, &status, intent)
+            .map_err(ForgeError::temporary)?;
+        if let Some(review) = review {
             match card_change(CardContext::Publication, &review) {
                 CardChange::WaitOnReview(reason) => {
                     row.state = State::WaitingForReview;
@@ -624,7 +669,7 @@ impl Controller {
             ])
         };
         let push_key = key("publish.secondary.push");
-        if let Some(head) = git(false)? {
+        if let Some(head) = git(false).map_err(ForgeError::temporary)? {
             if &head != sha {
                 return Err(ForgeError::ReviewConflict);
             }
@@ -653,7 +698,7 @@ impl Controller {
         }
         if selection.action == Action::DraftPr {
             validate()?;
-            if git(false)?.as_deref() != Some(sha) {
+            if git(false).map_err(ForgeError::temporary)?.as_deref() != Some(sha) {
                 return Err(ForgeError::ReviewConflict);
             }
             let open_key = key("publish.secondary.open_draft");
@@ -675,7 +720,7 @@ impl Controller {
                     None => {
                         let found = self
                             .secondary_find_draft(&upstream, &row.branch, &dest.target.branch, sha)
-                            .map_err(ForgeError::Read)?
+                            .map_err(ForgeError::Unavailable)?
                             .ok_or_else(|| {
                                 ForgeError::Read(
                                     "Earlier secondary draft request is unconfirmed. No replay."
@@ -737,7 +782,9 @@ impl Controller {
                 "The verifier ref changed after approval.".into(),
             ));
         }
-        let existing = forge.find(dest, &row.branch)?;
+        let existing = forge
+            .find(dest, &row.branch)
+            .map_err(ForgeError::temporary)?;
         if let Some(pr) = existing.as_ref() {
             if row.number.is_some_and(|number| number != pr.number) {
                 return Err(ForgeError::ReviewConflict);
@@ -961,7 +1008,9 @@ impl Controller {
             ));
         }
         let repo = self.publish_repo(card)?;
-        forge.fetch_base(dest, &repo.root)?;
+        forge
+            .fetch_base(dest, &repo.root)
+            .map_err(ForgeError::temporary)?;
         let (revision, base_check) = verifier::rebuild(
             &repo,
             &card.id,
@@ -1029,10 +1078,15 @@ impl Controller {
                     .rebuild_publication(card, row, dest, forge, sandbox, &actual)
                     .map(|()| None)
             }
+            Err(error @ ForgeError::Unavailable(_)) => {
+                // Nothing was sent, so the next poll can use the same intent.
+                row.operator_retry = true;
+                return Err(error);
+            }
             Err(error) => return Err(error),
             Ok(()) => {}
         }
-        let status = forge.status(dest, number)?;
+        let status = forge.status(dest, number).map_err(ForgeError::temporary)?;
         if status.head_sha == row.candidate_revision {
             if let Some(outcome @ ForgeOutcome::Merged { .. }) = status.terminal_outcome() {
                 let disposition = card_change(CardContext::Publication, &outcome);

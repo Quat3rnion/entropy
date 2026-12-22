@@ -239,17 +239,31 @@ pub struct FailedCheck {
 pub enum ForgeError {
     Denied,
     LostResponse,
-    Stale { actual: Revision },
+    Stale {
+        actual: Revision,
+    },
     MissingReview,
     ReviewConflict,
     RateLimited(std::time::Duration),
     Read(String),
+    /// A temporary failure of a step that sent no write.
+    Unavailable(String),
+}
+
+impl ForgeError {
+    /// Classify the error of a read: a later attempt can succeed.
+    pub(crate) fn temporary(self) -> Self {
+        match self {
+            Self::Read(message) => Self::Unavailable(message),
+            other => other,
+        }
+    }
 }
 
 impl std::fmt::Display for ForgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Read(message) => f.write_str(message),
+            Self::Read(message) | Self::Unavailable(message) => f.write_str(message),
             _ => write!(f, "{self:?}"),
         }
     }

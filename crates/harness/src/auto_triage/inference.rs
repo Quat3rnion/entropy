@@ -19,6 +19,9 @@ use serde_json::json;
 
 const MAX_TITLE_BYTES: usize = 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024;
+pub(super) const INPUT_LIMIT: &str = "The card text exceeds the automatic triage input limit.";
+pub(super) const NOT_CONNECTED: &str = "Could not connect to the triage model after retries.";
+pub(super) const SPENDING_LIMIT: &str = "A spending limit prevents automatic triage.";
 // Specialist routing input bounds mirror the triage decision limits.
 const MAX_SPECIALISTS: usize = 32;
 const MAX_SPECIALIST_NAME_BYTES: usize = 120;
@@ -231,7 +234,7 @@ fn card_model_reply<T>(
         },
     };
     let request_id = spend.begin(&provider).map_err(|error| match error {
-        AgentError::SpendingPaused(_) => Denied("A spending limit prevents automatic triage."),
+        AgentError::SpendingPaused(_) => Denied(SPENDING_LIMIT),
         _ => Unavailable("The automatic triage request could not be admitted."),
     })?;
     // After admission a transport or accounting failure may have charged the
@@ -266,9 +269,7 @@ fn card_model_reply<T>(
         Ok(reply) => reply,
         Err(error @ (ModelOnlyRequestError::NotSent | ModelOnlyRequestError::RetryDenied)) => {
             return Err(match error {
-                ModelOnlyRequestError::NotSent => {
-                    Unavailable("Could not connect to the triage model after retries.")
-                }
+                ModelOnlyRequestError::NotSent => Unavailable(NOT_CONNECTED),
                 _ => {
                     Denied("The automatic triage request no longer meets the conditions for retry.")
                 }
@@ -313,9 +314,7 @@ fn triage_data(card: &Card, redact: &dyn Fn(&str) -> String) -> Result<String, P
     let title = redact(&card.title);
     let body = redact(&card.body);
     if title.len() > MAX_TITLE_BYTES || body.len() > MAX_BODY_BYTES {
-        return Err(PlanError::Denied(
-            "The card text exceeds the automatic triage input limit.",
-        ));
+        return Err(PlanError::Denied(INPUT_LIMIT));
     }
     Ok(json!({"title": title, "body": body}).to_string())
 }
@@ -332,9 +331,7 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
         return Err(Denied("This project no longer allows automatic triage."));
     }
     if card.title.len() > MAX_TITLE_BYTES || card.body.len() > MAX_BODY_BYTES {
-        return Err(Denied(
-            "The card text exceeds the automatic triage input limit.",
-        ));
+        return Err(Denied(INPUT_LIMIT));
     }
     card_model_reply(
         controller,
@@ -352,6 +349,20 @@ pub(crate) fn plan(controller: &Controller, claim: &Claim) -> Result<Decision, P
                     .unwrap_or(false)
             }),
             admit: Some(&|| {
+                // Check before the claim is used, so that a limit leaves the
+                // card for a later pass.
+                if crate::spending::assess(
+                    controller,
+                    project,
+                    Some(&card.id),
+                    None,
+                    chrono::Utc::now(),
+                )
+                .map_err(|_| Unavailable("The automatic triage request could not be admitted."))?
+                .is_some()
+                {
+                    return Err(Denied(SPENDING_LIMIT));
+                }
                 if !claim.take_request_permission()
                     || !controller
                         .board
