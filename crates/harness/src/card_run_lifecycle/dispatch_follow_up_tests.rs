@@ -968,7 +968,7 @@ fn a_durable_handoff_is_never_settled_as_unknown() {
             "{wait}"
         );
         assert!(!board
-            .settle_unknown_attempt(&attempt, None, "unknown", None)
+            .settle_unknown_attempt(&attempt, None, "unknown", None, &[])
             .unwrap());
         parked.push((card, board.events(&attempt.card_id).unwrap().len()));
     }
@@ -1453,6 +1453,10 @@ fn unconfined_stranded(host: &FakeHost) -> (Fixture, String, String) {
     sandbox_off(&f.c, &f.project);
     let card = ready_card(&f.c, &f.project, "Unconfined");
     let attempt = reserve(&f.c, &f.project, &card);
+    // As the run records it when it opens the directory.
+    f.c.board
+        .record_run_directory(&attempt, &f.repo.root)
+        .unwrap();
     (f, card, attempt)
 }
 
@@ -1513,7 +1517,7 @@ fn a_new_record_gives_no_proof_and_the_notification_says_why() {
 fn a_process_in_the_card_directory_blocks_the_proof() {
     for in_worktree in [true, false] {
         let host = FakeHost::new();
-        let (f, card, _) = unconfined_stranded(&host);
+        let (f, card, attempt) = unconfined_stranded(&host);
         let worktree = f.c.card_worktree(&card).unwrap()["path"]
             .as_str()
             .map(std::path::PathBuf::from)
@@ -1524,6 +1528,7 @@ fn a_process_in_the_card_directory_blocks_the_proof() {
         } else {
             f.repo.root.clone()
         };
+        f.c.board.record_run_directory(&attempt, &used).unwrap();
         host.work_in(&used);
         let c = host.run(SERVICE, || reopen(f.c));
         let body = left_open_body(&c, &card);
@@ -1702,8 +1707,13 @@ fn dependent_split_starts_from_the_merged_base_when_the_checkout_is_behind() {
         )
         .unwrap();
     let merged = admission.candidate_revision;
-    f.repo
-        .git_ok(&["update-ref", "refs/entropy/merged/main", &merged]);
+    let project = f.c.board.project(&f.project).unwrap();
+    let destination = crate::forge::Destination::from_project(&project).unwrap();
+    f.repo.git_ok(&[
+        "update-ref",
+        &crate::forge::merged_base::reference(&destination),
+        &merged,
+    ]);
     assert_ne!(f.repo.head(), merged, "the checkout must stay behind");
     let policy = CardRunPolicy {
         router_builder: Some(Box::new(|| {
@@ -1728,4 +1738,70 @@ fn dependent_split_starts_from_the_merged_base_when_the_checkout_is_behind() {
         .unwrap();
     assert_eq!(outcome.status, "review", "{outcome:?}");
     assert_eq!(outcome.checks["base_revision"], merged);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_moved_project_does_not_hide_a_process_where_the_attempt_ran() {
+    let host = FakeHost::new();
+    let (f, card, attempt) = unconfined_stranded(&host);
+    // The attempt ran outside the scratch root, and the project then moved
+    // to the fixture repository.
+    let ran = std::path::PathBuf::from("/nonexistent-entropy-run-directory");
+    f.c.board.record_run_directory(&attempt, &ran).unwrap();
+    host.work_in(&ran);
+    let c = host.run(SERVICE, || reopen(f.c));
+    let body = left_open_body(&c, &card);
+    assert!(
+        body.contains(&format!("Another process is working in {}", ran.display())),
+        "{body}"
+    );
+}
+
+/// An attempt with no recorded directory has no proof.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_attempt_without_a_recorded_directory_is_not_settled() {
+    let host = FakeHost::new();
+    let (f, card, attempt) = unconfined_stranded(&host);
+    f.c.board
+        .conn_for_events()
+        .unwrap()
+        .execute(
+            "UPDATE card_run_states SET run_directory=NULL WHERE attempt_id=?1",
+            [&attempt],
+        )
+        .unwrap();
+    let c = host.run(SERVICE, || reopen(f.c));
+    let body = left_open_body(&c, &card);
+    assert!(body.contains("no record of the directory"), "{body}");
+}
+
+/// The retry switch is not a project change for a pending review.
+#[test]
+fn an_auto_retry_toggle_keeps_a_pending_review_admission_ready() {
+    let f = Fixture::new();
+    let card = f.triaged("Reviewed", 1);
+    f.c.auto_sweep_project(&f.project, &f.settings, &Fixture::policy())
+        .unwrap();
+    let admission =
+        f.c.board
+            .autonomous_review_admission(&card.id)
+            .unwrap()
+            .expect("review admission");
+    let ready = || {
+        matches!(
+            f.c.board.preflight_auto_review(&admission).unwrap(),
+            crate::board::review::automation::Preflight::Ready(_)
+        )
+    };
+    assert!(ready());
+    for on in [true, false, true] {
+        let mut settings = f.c.board.project_settings(&f.project).unwrap();
+        settings.auto_retry = on;
+        f.c.board
+            .set_project_settings(&f.project, &settings)
+            .unwrap();
+        assert!(ready(), "on: {on}");
+    }
 }

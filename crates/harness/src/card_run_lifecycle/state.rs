@@ -358,7 +358,7 @@ pub(crate) fn project_dispatch_failure_in(
 /// every command of the attempt could run only inside the sandbox; NULL on
 /// rows written before this record. Runs after the project columns exist.
 pub(crate) fn initialize_run_record(db: &Connection) -> Result<(), BoardError> {
-    for column in ["confined INTEGER", "session_id TEXT"] {
+    for column in ["confined INTEGER", "session_id TEXT", "run_directory TEXT"] {
         if let Err(error) = db.execute(
             &format!("ALTER TABLE card_run_states ADD COLUMN {column}"),
             [],
@@ -422,6 +422,31 @@ pub(crate) fn record_session_in(
 pub(crate) fn session_in(db: &Connection, attempt: &str) -> Result<Option<String>, BoardError> {
     db.query_row(
         "SELECT session_id FROM card_run_states WHERE attempt_id=?1",
+        [attempt],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(io)
+}
+
+/// The directory that the worker of this attempt ran in.
+pub(crate) fn record_directory_in(
+    db: &Connection,
+    attempt: &str,
+    directory: &str,
+) -> Result<(), BoardError> {
+    db.execute(
+        "UPDATE card_run_states SET run_directory=?2 WHERE attempt_id=?1",
+        [attempt, directory],
+    )
+    .map_err(io)?;
+    Ok(())
+}
+
+pub(crate) fn directory_in(db: &Connection, attempt: &str) -> Result<Option<String>, BoardError> {
+    db.query_row(
+        "SELECT run_directory FROM card_run_states WHERE attempt_id=?1",
         [attempt],
         |row| row.get(0),
     )

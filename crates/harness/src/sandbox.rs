@@ -518,7 +518,7 @@ pub struct Policy {
     pub wsl: Option<WslOptions>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectSettings {
     pub offline: bool,
@@ -569,6 +569,21 @@ pub struct ProjectSettings {
     pub workstation: WorkstationSettings,
     #[serde(skip_serializing_if = "crate::messaging::TransferSettings::is_default")]
     pub transfers: crate::messaging::TransferSettings,
+}
+
+/// Two settings are equal when a run is admitted the same way. The automatic
+/// retry switch only unblocks cards, so it does not count: a change of it
+/// keeps triage claims, review admissions and queued phases valid.
+impl PartialEq for ProjectSettings {
+    fn eq(&self, other: &Self) -> bool {
+        let admission = |settings: &Self| {
+            let mut settings = settings.clone();
+            settings.auto_retry = false;
+            settings.auto_retry_mark = None;
+            serde_json::to_value(settings).ok()
+        };
+        admission(self) == admission(other)
+    }
 }
 
 impl Default for ProjectSettings {

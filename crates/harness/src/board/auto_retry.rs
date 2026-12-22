@@ -11,11 +11,19 @@ use crate::controller::Controller;
 use crate::notifications::NotificationKind;
 use crate::resource_guard::{HOLD_TIMEOUT, STOPPED};
 use crate::run_budget::RunMeter;
-use crate::verifier::CheckOutcome;
+use crate::sandbox::ProjectSettings;
+use crate::verifier::{CheckOutcome, LOW_DISK};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: runs after the candidate is read, before the unblock.
+    static BEFORE_UNBLOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Why a run failed, when the code knows it. Every other failure has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,13 +61,16 @@ pub(crate) fn turn_limit_class(error: &AgentError, meter: Option<&RunMeter>) -> 
 }
 
 /// Classify a check that did not pass.
+///
+/// Only the controller's own notices decide. Check output never does.
 pub(crate) fn verification_class(
     candidate: CheckOutcome,
     notices: &[String],
-    candidate_output: &str,
 ) -> Option<RetryClass> {
-    let interrupted = notices.iter().any(|n| n == HOLD_TIMEOUT || n == STOPPED);
-    if interrupted || candidate_output.contains("No space left on device") {
+    let interrupted = notices
+        .iter()
+        .any(|n| n == HOLD_TIMEOUT || n == STOPPED || n.starts_with(LOW_DISK));
+    if interrupted {
         Some(RetryClass::VerificationUnfinished)
     } else {
         (candidate == CheckOutcome::Failed).then_some(RetryClass::ChecksFailed)
@@ -73,9 +84,84 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), BoardError> {
              block_seq INTEGER PRIMARY KEY, card_id TEXT NOT NULL,
              attempt_id TEXT NOT NULL, class TEXT NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS auto_retry_blocks_card ON auto_retry_blocks(card_id);",
+         CREATE INDEX IF NOT EXISTS auto_retry_blocks_card ON auto_retry_blocks(card_id);
+         CREATE TABLE IF NOT EXISTS project_auto_retry (
+             project_id TEXT PRIMARY KEY, mark INTEGER NOT NULL
+         );",
     )
     .map_err(board_io)
+}
+
+/// An unreleased build kept the setting in `worker_settings`. Move it, one
+/// time. Runs after the columns that the triggers on `projects` name exist.
+pub(super) fn migrate(conn: &Connection) -> Result<(), BoardError> {
+    const OLD: &str = "CASE WHEN json_valid(worker_settings)
+        THEN json_type(worker_settings,'$.auto_retry') IS NOT NULL
+            OR json_type(worker_settings,'$.auto_retry_mark') IS NOT NULL
+        ELSE 0 END";
+    let found: bool = conn
+        .query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM projects WHERE {OLD})"),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(board_io)?;
+    if !found {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "BEGIN IMMEDIATE;
+         INSERT OR IGNORE INTO project_auto_retry
+         SELECT id, COALESCE(json_extract(worker_settings,'$.auto_retry_mark'),
+                             (SELECT COALESCE(MAX(seq), 0) FROM events))
+         FROM projects WHERE CASE WHEN json_valid(worker_settings)
+             THEN json_extract(worker_settings,'$.auto_retry') ELSE 0 END;
+         UPDATE projects
+         SET worker_settings=json_remove(worker_settings,'$.auto_retry','$.auto_retry_mark')
+         WHERE {OLD};
+         COMMIT;"
+    ))
+    .map_err(board_io)
+}
+
+/// Add the stored `auto_retry` switch and its mark to the settings.
+pub(super) fn read_setting_in(
+    conn: &Connection,
+    project: &str,
+    settings: &mut ProjectSettings,
+) -> Result<(), BoardError> {
+    let mark: Option<i64> = conn
+        .query_row(
+            "SELECT mark FROM project_auto_retry WHERE project_id=?1",
+            [project],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(board_io)?;
+    settings.auto_retry = mark.is_some();
+    settings.auto_retry_mark = mark;
+    Ok(())
+}
+
+/// `mark` is Some only while the setting is on.
+pub(super) fn write_setting_in(
+    conn: &Connection,
+    project: &str,
+    mark: Option<i64>,
+) -> Result<(), BoardError> {
+    match mark {
+        Some(mark) => conn.execute(
+            "INSERT INTO project_auto_retry VALUES (?1, ?2)
+             ON CONFLICT(project_id) DO UPDATE SET mark=?2",
+            params![project, mark],
+        ),
+        None => conn.execute(
+            "DELETE FROM project_auto_retry WHERE project_id=?1",
+            [project],
+        ),
+    }
+    .map_err(board_io)?;
+    Ok(())
 }
 
 /// The sequence of the newest board event.
@@ -231,6 +317,18 @@ impl Board {
         if candidate_in(&tx, card)?.as_ref() != Some(expected) {
             return Ok(None);
         }
+        // An operator stop after the block wins over the retry. An Unblock
+        // and a new block start again.
+        let stopped: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE card_id=?1 AND kind=?2 AND seq>?3)",
+                params![card, super::SESSION_STOPPED, expected.block_seq],
+                |row| row.get(0),
+            )
+            .map_err(board_io)?;
+        if stopped {
+            return Ok(None);
+        }
         let last: Option<String> = tx
             .query_row(
                 "SELECT kind FROM events WHERE card_id=?1 AND (kind='auto_retry.unblocked'
@@ -307,6 +405,10 @@ impl Controller {
             || self.attempt_was_stopped(&card.id, &candidate.attempt_id)?
         {
             return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_UNBLOCK.with_borrow_mut(Option::take) {
+            hook();
         }
         if self
             .board
@@ -442,7 +544,7 @@ mod tests {
         assert!(f
             .controller
             .board
-            .settle_unknown_attempt(&attempt, None, "Inspect the kept edits.", None)
+            .settle_unknown_attempt(&attempt, None, "Inspect the kept edits.", None, &[])
             .unwrap());
         assert!(!f.retried(&attempt));
     }
@@ -539,19 +641,163 @@ mod tests {
 
         let none: &[String] = &[];
         assert_eq!(
-            verification_class(CheckOutcome::Failed, none, "assertion failed"),
+            verification_class(CheckOutcome::Failed, none),
             Some(RetryClass::ChecksFailed)
         );
-        assert_eq!(verification_class(CheckOutcome::NotRun, none, ""), None);
-        for (notice, output) in [
-            (HOLD_TIMEOUT, ""),
-            (STOPPED, ""),
-            ("", "No space left on device"),
-        ] {
+        assert_eq!(verification_class(CheckOutcome::NotRun, none), None);
+        let low = format!("{LOW_DISK}: 1 MiB free");
+        for notice in [HOLD_TIMEOUT, STOPPED, &low] {
             assert_eq!(
-                verification_class(CheckOutcome::NotRun, &[notice.into()], output),
+                verification_class(CheckOutcome::Failed, &[notice.into()]),
                 Some(RetryClass::VerificationUnfinished)
             );
+        }
+    }
+
+    fn session(f: &Fixture, attempt: &Attempt) -> String {
+        let card = f.controller.board.card(&attempt.card_id).unwrap();
+        let session = f
+            .controller
+            .sessions
+            .create_card_profile("worker", &card)
+            .unwrap();
+        crate::card_run_lifecycle::start_in(&f.controller.board.lock().unwrap(), &attempt.id)
+            .unwrap();
+        f.controller
+            .board
+            .record_run_session(&attempt.id, &session.id)
+            .unwrap();
+        session.id
+    }
+
+    #[test]
+    fn a_stop_between_the_read_and_the_unblock_wins() {
+        let f = Fixture::new();
+        let attempt = f.running();
+        let session = session(&f, &attempt);
+        f.fail(&attempt, Some("checks_failed"));
+        let c = f.controller.clone();
+        BEFORE_UNBLOCK.set(Some(Box::new(move || {
+            c.sessions.stop(&session, None).unwrap();
+        })));
+        assert!(!f.retried(&attempt));
+        assert!(!f.retried(&attempt));
+        let events = f.controller.board.events(&attempt.card_id).unwrap();
+        assert!(events.iter().all(|e| e.kind != "auto_retry.unblocked"));
+    }
+
+    #[test]
+    fn a_stop_of_an_earlier_attempt_does_not_block_later_retries() {
+        let f = Fixture::new();
+        let first = f.running();
+        let stopped = session(&f, &first);
+        f.controller.sessions.stop(&stopped, None).unwrap();
+        f.fail(&first, Some("checks_failed"));
+        assert!(!f.retried(&first));
+        let board = &f.controller.board;
+        board.unblock_card(&first.card_id).unwrap();
+        board.mark_running(&first.card_id).unwrap();
+        let second = Attempt {
+            id: uuid::Uuid::new_v4().to_string(),
+            ..first.clone()
+        };
+        board.insert_attempt(&second).unwrap();
+        f.fail(&second, Some("checks_failed"));
+        assert!(f.retried(&second));
+    }
+
+    #[test]
+    fn the_stored_settings_keep_the_field_set_of_the_previous_release() {
+        let f = Fixture::new();
+        // Save another setting, so that the column has a value.
+        let mut settings = f.controller.board.project_settings(&f.project).unwrap();
+        settings.plan_mode = true;
+        f.controller
+            .board
+            .set_project_settings(&f.project, &settings)
+            .unwrap();
+        let stored: String = f
+            .controller
+            .board
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT worker_settings FROM projects WHERE id=?1",
+                [&f.project],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!stored.contains("auto_retry"), "{stored}");
+        assert!(
+            f.controller
+                .board
+                .project_settings(&f.project)
+                .unwrap()
+                .auto_retry
+        );
+    }
+
+    #[test]
+    fn a_value_in_the_old_place_moves_once() {
+        let f = Fixture::new();
+        f.setting(false);
+        let path = f.controller.dir.join("board.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE projects SET worker_settings=json_set(COALESCE(worker_settings,'{}'),
+                     '$.auto_retry', json('true'), '$.auto_retry_mark', 7) WHERE id=?1",
+                [&f.project],
+            )
+            .unwrap();
+        let board = Board::open(&path).unwrap();
+        let settings = board.project_settings(&f.project).unwrap();
+        assert!(settings.auto_retry);
+        assert_eq!(settings.auto_retry_mark, Some(7));
+        let stored: String = board
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT worker_settings FROM projects WHERE id=?1",
+                [&f.project],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!stored.contains("auto_retry"), "{stored}");
+    }
+
+    #[test]
+    fn a_toggle_leaves_a_triage_claim_and_a_confinement_record_valid() {
+        let f = Fixture::new();
+        f.setting(false);
+        let board = &f.controller.board;
+        let card = board
+            .create_triage_card(&f.project, "Update", "", 0)
+            .unwrap();
+        let expected = board.project_settings(&f.project).unwrap();
+        let claim = board.claim_auto_triage(&card).unwrap().unwrap();
+        for on in [true, false, true] {
+            f.setting(on);
+            let db = board.lock().unwrap();
+            let invalidated: i64 = db
+                .query_row(
+                    "SELECT COALESCE(SUM(invalidated), 0) FROM auto_triage_claims",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let epochs: i64 = db
+                .query_row(
+                    "SELECT COALESCE(SUM(epoch), 0) FROM auto_review_project_epoch",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            drop(db);
+            assert_eq!((invalidated, epochs), (0, 0), "on: {on}");
+            assert!(board
+                .auto_triage_claim_is_current(&claim, &expected)
+                .unwrap());
         }
     }
 

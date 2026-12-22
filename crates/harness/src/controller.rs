@@ -1961,6 +1961,22 @@ impl Controller {
         self.forge
             .worktree_put(card_id, &card.project_id, &path, &branch, &base)
             .map_err(|err| err.to_string())?;
+        // A manual run does not wait for the follow-up of a merge. Say which
+        // base it got.
+        if crate::forge::merged_base::following(&self.dir, &card.project_id) {
+            self.board
+                .conn_for_events()
+                .map_err(|err| err.to_string())?
+                .execute(
+                    "INSERT INTO events (at, card_id, kind, detail) VALUES (?1, ?2, 'worktree.base_during_merge', ?3)",
+                    rusqlite::params![
+                        chrono::Utc::now().to_rfc3339(),
+                        card_id,
+                        serde_json::json!({"base_branch": base}).to_string()
+                    ],
+                )
+                .map_err(|err| err.to_string())?;
+        }
         // The guard intentionally leaks (keeps the worktree alive): it is the
         // card's working directory, not a scoped run. Removal goes through
         // card_worktree_remove.

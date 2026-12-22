@@ -305,8 +305,11 @@ fn route(c: &Controller, project: &str, server: &Server, name: &str, model: &str
 }
 
 fn respond(server: &Server, message: Value) -> Value {
+    // A loaded host can take longer than a few seconds to send the request.
+    // A fixture that gives up first leaves the worker waiting for its own
+    // provider timeout.
     let mut request = server
-        .recv_timeout(Duration::from_secs(8))
+        .recv_timeout(Duration::from_secs(120))
         .unwrap()
         .expect("the configured loopback model should receive a request");
     let mut body = String::new();

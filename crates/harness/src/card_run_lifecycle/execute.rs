@@ -1739,13 +1739,21 @@ fn run_card_stream(
             Some(StartSignal::Dispatch {
                 attempt, session, ..
             }),
-        ) => dispatched_error(
-            controller,
-            card_id,
-            attempt,
-            session.get().map(String::as_str),
-            error,
-        ),
+            // A worker that can still write keeps its attempt: the boundary
+            // below reports it.
+        ) if claim
+            .attempt
+            .get()
+            .is_none_or(|claimed| controller.unproven_worker(claimed).is_none()) =>
+        {
+            dispatched_error(
+                controller,
+                card_id,
+                attempt,
+                session.get().map(String::as_str),
+                error,
+            )
+        }
         (result, _) => result,
     };
     // A dispatch failure that could not be recorded leaves the attempt open.
@@ -2587,6 +2595,12 @@ fn run_card_inner(
         }
     }
     if assembling {
+        if let Err(error) = controller
+            .board
+            .record_run_directory(&worker.attempt_id, &directory)
+        {
+            return before_model_failure(controller, &card, &worker, &error.to_string());
+        }
         let session_id = std::cell::OnceCell::new();
         return assemble_children(
             controller,
@@ -2727,6 +2741,13 @@ fn run_card_inner(
         .or_else(|| child_tree.as_ref().map(|t| &t.root))
         .unwrap_or(&repo_directory)
         .clone();
+    // Recorded before any tool can run there.
+    if let Err(error) = controller
+        .board
+        .record_run_directory(&worker.attempt_id, &directory)
+    {
+        return before_model_failure(controller, &card, &worker, &error.to_string());
+    }
     let active_plan = if planning {
         let draft = controller
             .board
@@ -4374,8 +4395,11 @@ fn verified_outcome(
             evidence.retry_class = crate::board::auto_retry::verification_class(
                 result.candidate,
                 &result.sandbox_notices,
-                &output.candidate,
             );
+            let low_disk = result
+                .sandbox_notices
+                .iter()
+                .find(|n| n.starts_with(crate::verifier::LOW_DISK));
             evidence.error = Some(
                 if result
                     .sandbox_notices
@@ -4384,10 +4408,9 @@ fn verified_outcome(
                 {
                     evidence.failure_stage = Some("infrastructure".into());
                     "Verification stopped at the resource hold time limit. Checks did not finish. Edits kept for inspection.".into()
-                } else if output.candidate.contains("No space left on device") {
+                } else if let Some(measured) = low_disk {
                     evidence.failure_stage = Some("infrastructure".into());
-                    "Verification failed. The log reports no disk space left. Edits kept for inspection."
-                    .into()
+                    format!("Verification failed. {measured}. Edits kept for inspection.")
                 } else {
                     format!(
                         "verification did not pass (regression {}); deltas kept for inspection",

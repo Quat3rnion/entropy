@@ -109,6 +109,16 @@ Entropy never retries a request or tool effect whose result is unknown. It
 also leaves provider errors, denied writes, permission errors, spending
 pauses, rework, your own blocks, cards on hold and stopped sessions for you.
 
+Entropy also leaves a card for you when its check failed and the disk was
+almost full.
+
+## A failed run that stays Running
+
+A run without the Required sandbox can leave a background process. If such a
+run fails while a process still works in its directory, the card stays
+**Running**. You receive the notification **Running card needs a release**.
+End the process, then release the card.
+
 ## Routing cards to specialists
 
 Every card has one owner profile. New cards get the General profile. A

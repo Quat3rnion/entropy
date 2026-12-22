@@ -22,8 +22,9 @@ pub(crate) use execute::{
 pub use execute::{run_card, CardRunOutcome, CardRunPolicy};
 pub(crate) use handoff::handoff_publication;
 pub(crate) use state::{
-    close_in, confined_in, initialize, initialize_run_record, open_in, project_dispatch_failure_in,
-    project_unknown_in, record_session_in, session_in, start_in, weaken_in, Exit,
+    close_in, confined_in, directory_in, initialize, initialize_run_record, open_in,
+    project_dispatch_failure_in, project_unknown_in, record_directory_in, record_session_in,
+    session_in, start_in, weaken_in, Exit,
 };
 
 pub(crate) fn reconcile(controller: &crate::controller::Controller) -> Result<(), String> {

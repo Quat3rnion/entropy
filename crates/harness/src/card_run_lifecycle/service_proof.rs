@@ -3,7 +3,7 @@
 //! proof"). This module records and answers. It never ends a process and never
 //! changes a card.
 
-use crate::board::{Attempt, Card, CardStatus};
+use crate::board::{Attempt, CardStatus};
 use crate::controller::Controller;
 use std::{
     fmt, io,
@@ -136,61 +136,36 @@ impl fmt::Display for Reason {
     }
 }
 
-/// The directories, outside the scratch root, that an open attempt can work
-/// in. Every other checkout of a run is under the scratch root.
+/// The directory that the attempt ran in, recorded when the run opened it.
+/// The project or the card worktree can point elsewhere by now. Empty when
+/// there is no record, and then there is no proof.
 pub(super) fn attempt_directories(
     controller: &Controller,
-    card: &Card,
     attempt: &Attempt,
 ) -> Result<Vec<PathBuf>, String> {
-    let err = |e: crate::board::BoardError| e.to_string();
-    let worktree = controller
-        .forge
-        .worktree_get(&card.id)?
-        .map(|row| PathBuf::from(row.0));
-    let automatic = !controller
+    let recorded = controller
         .board
-        .autonomous_run_sessions(&attempt.id)
-        .map_err(err)?
-        .is_empty();
-    // A card can keep a worktree from an earlier run while a manual run works
-    // in the enrolled directory. Only an automatic run never does that.
-    let project = if worktree.is_none() || !automatic {
-        let project = controller.board.project(&card.project_id).map_err(err)?;
-        controller.workspace_root(&project)?
-    } else {
-        None
-    };
-    Ok(worktree.into_iter().chain(project).collect())
-}
-
-fn open_attempts(
-    controller: &Controller,
-    mut visit: impl FnMut(&Card, &Attempt) -> Result<(), String>,
-) -> Result<(), String> {
-    let err = |e: crate::board::BoardError| e.to_string();
-    for project in controller.board.projects().map_err(err)? {
-        for card in controller.board.cards(&project.id).map_err(err)? {
-            for attempt in controller.board.attempts(&card.id).map_err(err)? {
-                if attempt.finished_at.is_none() {
-                    visit(&card, &attempt)?;
-                }
-            }
-        }
-    }
-    Ok(())
+        .run_directory(&attempt.id)
+        .map_err(|error| error.to_string())?;
+    Ok(recorded.into_iter().collect())
 }
 
 /// The proof for one controller start. The caller holds the state lock alone
 /// and has started no process that still runs.
 pub(crate) fn prove_at_start(controller: &Controller, host: &Host) -> Result<Proof, Reason> {
     let mut watched = Vec::new();
-    let listed = open_attempts(controller, |card, attempt| {
-        if card.status == CardStatus::Running {
-            watched.extend(attempt_directories(controller, card, attempt)?);
-        }
-        Ok(())
-    });
+    let listed = controller
+        .board
+        .open_attempts()
+        .map_err(|error| error.to_string())
+        .and_then(|open| {
+            for (card, attempt) in open {
+                if card.status == CardStatus::Running {
+                    watched.extend(attempt_directories(controller, &attempt)?);
+                }
+            }
+            Ok(())
+        });
     let needed = !watched.is_empty();
     // Last, so that a refusal names the more specific directory.
     watched.push(crate::types::scratch_root());
@@ -205,17 +180,14 @@ pub(crate) fn prove_at_start(controller: &Controller, host: &Host) -> Result<Pro
 
 /// Call after a completed recovery, with the lock still held alone.
 pub(crate) fn settle_record(controller: &Controller, host: &Host, proof: &Result<Proof, Reason>) {
-    let mut open = 0;
     // An attempt list that cannot be read counts as open.
-    if proof.is_err()
-        && open_attempts(controller, |_, _| {
-            open += 1;
-            Ok(())
-        })
-        .is_err()
-    {
-        open += 1;
-    }
+    let open = match proof {
+        Ok(_) => 0,
+        Err(_) => controller
+            .board
+            .open_attempts()
+            .map_or(1, |open| open.len()),
+    };
     if let Err(error) = reset_after_recovery(&controller.dir, host, proof.as_ref().ok(), open) {
         eprintln!("Could not reset the record of controller instances: {error}");
     }
@@ -455,6 +427,12 @@ fn group_holds_only_self(host: &Host, group: &str) -> Result<(), Reason> {
         }
     }
     Ok(())
+}
+
+/// The working directory test of the proof, for one directory, at any time.
+pub(super) fn nothing_works_in_directory(host: &Host, directory: &Path) -> Result<(), Reason> {
+    let directory = resolve(directory).map_err(|error| read_failed(directory.display(), error))?;
+    nothing_works_in(host, &[directory])
 }
 
 /// No other process has its working directory inside a watched directory.

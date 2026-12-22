@@ -95,6 +95,71 @@ fn extended_check(dir: &Path, command: &str, sandbox: &Sandbox) -> bool {
         })
 }
 
+/// The start of the notice that a check failed with little free disk space.
+/// Only [`note_low_disk`] writes it, from the controller's own measurement.
+pub(crate) const LOW_DISK: &str = "Low disk space when the check failed";
+
+/// Below this, a failed check can be the fault of a full disk.
+const MIN_FREE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the free bytes that the controller measures.
+    static FREE_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The free space for this user on the file system of `path`.
+fn free_bytes(path: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(bytes) = FREE_BYTES.get() {
+        return Some(bytes);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `path` ends with NUL and `stat` has room for the result,
+        // which is read only when the call succeeds.
+        let stat = unsafe {
+            if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+                return None;
+            }
+            stat.assume_init()
+        };
+        #[allow(clippy::unnecessary_cast)]
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Measure at the failure, before the check's files are removed.
+fn note_low_disk(dir: &Path, notices: &mut Vec<String>) {
+    if notices.iter().any(|notice| notice.starts_with(LOW_DISK)) {
+        return;
+    }
+    let scratch = free_bytes(&crate::types::scratch_root());
+    let work = free_bytes(dir);
+    if [scratch, work]
+        .into_iter()
+        .flatten()
+        .any(|bytes| bytes < MIN_FREE_BYTES)
+    {
+        let show = |bytes: Option<u64>| {
+            bytes.map_or_else(|| "unknown".into(), |b| format!("{} MiB", b >> 20))
+        };
+        notices.push(format!(
+            "{LOW_DISK}: {} free for scratch files, {} free for the check directory",
+            show(scratch),
+            show(work)
+        ));
+    }
+}
+
 /// The private `TMPDIR` of one check. It is removed when the check ends.
 struct CheckTmp(PathBuf);
 
@@ -229,6 +294,7 @@ fn run(
             if out.output.status.success() {
                 (CheckOutcome::Passed, String::new(), redacted_log(&combined))
             } else {
+                note_low_disk(dir, notices);
                 (
                     CheckOutcome::Failed,
                     output_tail(&combined),
@@ -237,6 +303,7 @@ fn run(
             }
         }
         Err(err) => {
+            note_low_disk(dir, notices);
             let excerpt = output_tail(&err);
             notices.push(excerpt.clone());
             (
@@ -1663,5 +1730,23 @@ printf 'candidate revision verified\n'
         assert_eq!(status, CheckOutcome::NotRun);
         assert_private_and_removed(&tmp);
         std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn low_disk_space_is_measured_by_the_controller_only() {
+        use super::{run, FREE_BYTES, LOW_DISK};
+        let repo = crate::fixture::DisposableRepo::new("verifier-disk");
+        let low = |notices: &[String]| notices.iter().any(|n| n.starts_with(LOW_DISK));
+        let check = |command: &str| {
+            let mut notices = Vec::new();
+            let (outcome, ..) = run(&repo.root, command, &Sandbox::default(), &mut notices, None);
+            assert_eq!(outcome, CheckOutcome::Failed, "{notices:?}");
+            notices
+        };
+        assert!(!low(&check("echo 'No space left on device'; exit 1")));
+        FREE_BYTES.set(Some(1024 * 1024));
+        let notices = check("exit 1");
+        FREE_BYTES.set(None);
+        assert!(low(&notices), "{notices:?}");
     }
 }

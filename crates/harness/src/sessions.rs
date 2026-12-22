@@ -206,6 +206,7 @@ crate::store_facade::store_facade! {
 SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     [in_memory open_in_memory;
     field child_cards: std::sync::OnceLock<Mutex<crate::delegation::ChildTranscripts>>;
+    field stop_board: std::sync::OnceLock<Arc<crate::board::Board>>;
     field event_log: Option<Arc<EventLog>>;
     field resources: Option<Arc<crate::resource_guard::Store>>;
     field event_order: Mutex<()>;]
@@ -371,6 +372,10 @@ impl SessionRegistry {
         if injection.is_some() {
             require_operator_session(id)?;
         }
+        // Record the stop on the board before the session changes. The board
+        // lock is taken and freed here, before any session lock: board
+        // transactions can take session locks, never the reverse.
+        let unrecorded = self.record_card_stop(id, project).err();
         let _order = self.event_guard();
         // The durable stop commits here. A resource release failure after it
         // is a cleanup failure: report it, never repeat the stop.
@@ -378,11 +383,56 @@ impl SessionRegistry {
         let cleanup_error = self
             .release_stopped_resources(id)
             .err()
-            .map(|error| error.to_string());
+            .map(|error| error.to_string())
+            .or(unrecorded);
         // The release above already attempted this session's cleanup; terminal
         // logging must not repeat it and wait on the database a second time.
         self.terminal(id, false);
         Ok(StopReport { cleanup_error })
+    }
+
+    /// Write a board record for each card session that this stop ends.
+    fn record_card_stop(&self, id: &str, project: Option<&str>) -> Result<(), String> {
+        let Some(board) = self.stop_board.get() else {
+            return Ok(());
+        };
+        let failed = |error: &dyn std::fmt::Display| {
+            let text = format!("could not record the stop on the board: {error}");
+            eprintln!("Session {id}: {text}");
+            text
+        };
+        // A session that the stop will refuse needs no record.
+        let Some(session) = self.get(id).map_err(|e| failed(&e))? else {
+            return Ok(());
+        };
+        if project.is_some_and(|project| project != session.project) {
+            return Ok(());
+        }
+        let rows = self.list(Some(&session.project)).map_err(|e| failed(&e))?;
+        let mut family = vec![session];
+        let mut index = 0;
+        while index < family.len() {
+            let parent = family[index].id.clone();
+            family.extend(
+                rows.iter()
+                    .filter(|child| {
+                        matches!(
+                            child.status,
+                            SessionStatus::Running | SessionStatus::Waiting
+                        ) && child.parent_id.as_deref() == Some(&parent)
+                    })
+                    .cloned(),
+            );
+            index += 1;
+        }
+        for session in family {
+            if let Some(card) = &session.card_id {
+                board
+                    .record_session_stop(card, &session.id)
+                    .map_err(|e| failed(&e))?;
+            }
+        }
+        Ok(())
     }
 
     fn release_stopped_resources(&self, id: &str) -> Result<(), SessionError> {
@@ -692,6 +742,7 @@ impl SessionRegistry {
         board: Arc<crate::board::Board>,
         usage: Arc<crate::usage::UsageLedger>,
     ) {
+        let _ = self.stop_board.set(board.clone());
         let _ = self
             .child_cards
             .set(Mutex::new(crate::delegation::ChildTranscripts {
