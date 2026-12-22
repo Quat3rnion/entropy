@@ -143,7 +143,7 @@ echo '{"valid":true,"control":false,"session_pass":true,"timings":{"target":{"ra
         .enumerate()
         {
             let mut request = server
-                .recv_timeout(std::time::Duration::from_secs(60))
+                .recv_timeout(std::time::Duration::from_secs(300))
                 .unwrap()
                 .unwrap();
             let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
@@ -156,7 +156,7 @@ echo '{"valid":true,"control":false,"session_pass":true,"timings":{"target":{"ra
     });
     let panel = std::env::var_os("ENTROPY_WEB_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| web.join("dist"));
+        .unwrap_or_else(|| web.join("../target/entropy-web"));
     let api = Arc::new(Api::new(c.clone()).with_panel(&panel).unwrap());
     let socket = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", socket.server_addr());

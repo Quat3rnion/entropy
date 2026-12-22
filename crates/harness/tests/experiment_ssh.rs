@@ -107,7 +107,7 @@ PasswordAuthentication no
 UsePAM no
 DisableForwarding yes
 PermitTTY no
-SetEnv PATH={path}:/usr/bin:/bin
+SetEnv PATH={path}:/usr/bin:/bin XDG_CONFIG_HOME={path}
 "
         ),
     )

@@ -248,6 +248,12 @@ impl Api {
             ..
         } = *call;
         match operation {
+            // The card inspector reads this on every card. A 401 ends the panel's
+            // sign-in state, so with sign-in off a request without a session gets
+            // a disabled status. With sign-in on, the route gate answers 401.
+            ProjectExperiment if method == "GET" && call.token.is_none() => ok(json!({
+                "enabled":false,"role":null,"can_enable":false,"can_edit":false,"can_approve":false
+            })),
             ProjectExperiment => {
                 let request = if method == "GET" {
                     json!({"op":"status"})

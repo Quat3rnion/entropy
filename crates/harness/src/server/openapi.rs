@@ -139,7 +139,7 @@ pub fn document() -> Value {
             operation["description"] = json!("Send the single-use link and the new password in the request body. Sign in after redemption.");
         }
         if output == "ExperimentStatus" {
-            operation["description"] = json!("Return experiment permissions for the signed-in account. Projects without access appear disabled.");
+            operation["description"] = json!("Return experiment permissions for the signed-in account. Projects without access appear disabled. With sign-in off, a request without a session gets a disabled status.");
         } else if path == "/api/projects/{project}/experiments" {
             operation["description"] = json!("Requires sign-in. The controller checks project membership and variant ownership for each operation. Supply op and the card ID for card operations. Imported evidence is for replay only.");
         }

@@ -165,6 +165,33 @@ echo '{"valid":true,"session_pass":false}' > "$2/report.json"
     fs::remove_dir_all(scratch.join(attempt)).unwrap();
 }
 
+/// The card inspector reads the status on every card. A 401 ends the panel
+/// session, so a request without a session must get a plain disabled answer
+/// while sign-in is off.
+#[test]
+fn status_with_sign_in_off_is_disabled_and_writes_stay_refused() {
+    let c = Arc::new(
+        Controller::open_fixture(&Controller::scratch("experiment-anonymous"), 1).unwrap(),
+    );
+    let project = c.board.create_project("GPU").unwrap();
+    let api = Api::new(c.clone());
+    let path = format!("/api/projects/{}/experiments", project.id);
+    let (status, body) = api.handle("GET", &path, "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"enabled":false,"role":null,"can_enable":false,"can_edit":false,"can_approve":false})
+    );
+    let enable = json!({"op":"enable","enabled":true}).to_string();
+    assert_eq!(api.handle("POST", &path, &enable).0, 401);
+    c.auth
+        .setup_owner("owner", "fixture-pass")
+        .unwrap()
+        .unwrap();
+    c.auth.set_required(true).unwrap();
+    assert_eq!(api.handle("GET", &path, "").0, 401);
+}
+
 #[test]
 fn account_links_are_owner_issued_and_single_use() {
     let api = Api::new(Arc::new(

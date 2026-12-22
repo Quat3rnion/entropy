@@ -15,7 +15,7 @@ macro_rules! operations {
 
 operations! {
     ProjectExperiment {
-        ("GET", "/api/projects/{project}/experiments", Viewer, NoBody, "200", "ExperimentStatus"; signed_in; max_body_bytes [0]),
+        ("GET", "/api/projects/{project}/experiments", Viewer, NoBody, "200", "ExperimentStatus"; max_body_bytes [0]),
         ("POST", "/api/projects/{project}/experiments", Viewer; signed_in; max_body_bytes [2_097_152]),
     }
     GetResources {

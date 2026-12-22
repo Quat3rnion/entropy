@@ -343,8 +343,21 @@ mod tests {
     /// assert release and cancel behaviour without a real queue or GPU.
     fn fake_queue(dir: &Path, name: &str, script: &str) -> PathBuf {
         let bin = dir.join(name);
-        let mut file = std::fs::File::create(&bin).expect("create fake");
-        file.write_all(script.as_bytes()).expect("write fake");
+        // A child writes the script. A write descriptor in this process can
+        // leak into a fork of another test and give ETXTBSY on execution.
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\"", "sh"])
+            .arg(&bin)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("create fake");
+        writer
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(script.as_bytes())
+            .expect("write fake");
+        assert!(writer.wait().expect("write fake").success());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
