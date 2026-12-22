@@ -349,6 +349,14 @@ state, a rejected save, and unsaved edits surviving a board poll. The `WRITE` te
 switches a project from required/none to off/host through the UI, reads the settings back to prove persistence, and checks
 the read-only row on the Projects page shows the same posture.
 
+## Automatic retry
+
+`suites/auto-retry.cjs` covers the Automatic retry control in Control Center → Project workflow and the card history labels of
+`auto_retry.unblocked` and the `publish.base_*` events. The settings routes are a stateful mock that also sends the controller-owned
+`auto_retry_mark`, so the pass writes nothing. It checks the default (off), the note while auto-dispatch is off, one PATCH that holds only
+`auto_retry`, a refused save (the control returns to the saved value), the viewer and operator gating, and an older controller without
+the field.
+
 ## Pairing code (t_d49d563f)
 
 `suites/pairing.cjs` covers the Control Center → Connect a phone section. The section reads nothing from the controller, so

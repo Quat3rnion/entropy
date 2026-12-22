@@ -35,6 +35,30 @@ const named = (id, titleOf) => { const t = titleOf?.(id); return t ? `"${t}"` : 
 const parse = text => { try { return JSON.parse(text); } catch { return undefined; } };
 const blockLabel = kind => BLOCK_KINDS.find(k => k.id === kind)?.label ?? String(kind ?? 'Blocked');
 
+// What the controller did on its own, in words. Undefined when the detail does not have the expected shape, so the
+// generic summary shows what was recorded and nothing is invented.
+const RETRY_CAUSE = {checks_failed: 'checks failed', turn_limit: 'turn limit'};
+const LOCAL_BRANCH = {fast_forwarded: 'Local branch moved to the merged commit', already_current: 'Local branch was already at the merged commit'};
+const BASE_REASON = {'publish.base_kept': 'Local branch left as it was', 'publish.base_fetch_failed': 'Merged branch could not be fetched'};
+const REASON_MAX = 240;
+const own = (map, key) => (typeof key === 'string' && Object.hasOwn(map, key) ? map[key] : undefined);
+function controllerEvent(kind, v) {
+  if (!v || typeof v !== 'object') return undefined;
+  if (kind === 'auto_retry.unblocked') {
+    const cause = own(RETRY_CAUSE, v.retry_class), count = n => Number.isInteger(n) && n > 0;
+    return cause && count(v.retry) && count(v.limit) ? `Automatic retry ${v.retry} (attempt limit ${v.limit}): ${cause}` : undefined;
+  }
+  if (kind === 'publish.base_updated') return own(LOCAL_BRANCH, v.local_branch);
+  const label = own(BASE_REASON, kind);
+  if (!label || typeof v.reason !== 'string' || !v.reason.trim()) return undefined;
+  // Redact first: a cut token would no longer match the redaction rules.
+  const reason = redactText(v.reason).replace(/\s+/g, ' ').trim();
+  return `${label}: ${reason.length > REASON_MAX ? `${reason.slice(0, REASON_MAX - 1)}…` : reason}`;
+}
+
+/** The plain label of a controller event, or undefined. The card history shows a label in full and cuts other summaries. */
+export const eventLabel = e => controllerEvent(String(e?.kind ?? ''), parse(e?.detail));
+
 // One-line summary of a card event. Known shapes get words; card ids become titles; secrets stay redacted.
 export function eventSummary(e, titleOf) {
   const raw = e?.detail;
@@ -50,6 +74,8 @@ export function eventSummary(e, titleOf) {
     const v = parse(text);
     if (Array.isArray(v)) return v.length ? redactText(v.map(x => (typeof x === 'string' ? x : JSON.stringify(x))).join(', ')) : 'none';
     if (v && typeof v === 'object') {
+      const label = eventLabel(e);
+      if (label) return label;
       if (v.reason || v.kind) return redactText([v.kind ? blockLabel(v.kind) : '', v.reason ?? ''].filter(Boolean).join(': '));
       if (v.summary) return redactText(String(v.summary));
     }

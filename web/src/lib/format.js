@@ -220,7 +220,7 @@ export function redact(value, key = '') {
 }
 
 export const PHASE_LABEL = {card: 'Card state', attempt: 'Attempts', dependency: 'Dependencies', check: 'Checks', tool: 'Tools', publish: 'Publication',
-  auto_triage: 'Triage', auto_review: 'Review', completion: 'Completion', block: 'Blocks'};
+  auto_triage: 'Triage', auto_review: 'Review', auto_retry: 'Automatic retry', completion: 'Completion', block: 'Blocks'};
 // dependency_wait is a dependency event with an underscore name; keep it in the Dependencies phase.
 const PHASE_ALIAS = {dependency_wait: 'dependency'};
 export const phaseOf = kind => { const p = String(kind ?? 'event').split('.')[0] || 'event'; return PHASE_ALIAS[p] ?? p; };

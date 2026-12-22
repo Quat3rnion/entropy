@@ -16,6 +16,7 @@ export const CC_SUBSECTIONS = [
   ['project-plan-mode', 'Plan mode', 'project', ''],
   ['auto-triage-heading', 'Automatic triage', 'project', ''],
   ['auto-dispatch-heading', 'Auto-dispatch', 'project', 'automatic dispatch'],
+  ['auto-retry-heading', 'Automatic retry', 'project', 'auto-retry blocked failed checks attempts'],
   ['worker-sandbox-heading', 'Worker sandbox', 'project', 'isolation container'],
   ['project-reviewer-heading', 'Adversarial reviewer', 'project', 'review'],
   ['repo-map-settings', 'Repository map', 'project', 'budget tokens'],

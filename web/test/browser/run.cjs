@@ -56,6 +56,7 @@ names.push('titlebar');
 names.push('resources');
 names.push('run-budget');
 names.push('auto-dispatch');
+names.push('auto-retry');
 names.push('sandbox-mode');
 names.push('settings-drafts');
 names.push('mcp-secrets');
