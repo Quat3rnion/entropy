@@ -104,6 +104,157 @@ installer. For the container, use the separate Cosign steps. Check the tag first
    authorized private rehearsal only, record that there is no build
    provenance for the release files.
 
+## Experiment worker
+
+Each Linux package contains `entropy-experiment-worker`. The Android and
+Windows packages do not contain it.
+
+| Package | Worker path | `entropy` CLI in the package |
+| --- | --- | --- |
+| Container image | `/usr/local/bin/entropy-experiment-worker` | Yes |
+| AppImage | `usr/bin/entropy-experiment-worker` in an extracted copy | No |
+| Flatpak | `/app/bin/entropy-experiment-worker` in the sandbox | No |
+| Tarball | `$PREFIX/bin/entropy-experiment-worker` | Yes |
+
+### Register a worker
+
+You can register a worker only with the CLI. An Owner sends a JSON request
+on standard input. Sign in to get the Owner session token and your project ID:
+
+```sh
+read -r -p 'Owner name: ' OWNER
+read -r -s -p 'Password: ' PASSWORD; echo
+export ENTROPY_TOKEN="$(OWNER="$OWNER" PASSWORD="$PASSWORD" \
+  jq -n '{name: env.OWNER, password: env.PASSWORD}' |
+  curl -fsS -H 'Content-Type: application/json' --data @- \
+    "$ENTROPY_URL/api/auth/login" | jq -r .token)"
+unset PASSWORD
+curl -fsS -H "Authorization: Bearer $ENTROPY_TOKEN" "$ENTROPY_URL/api/projects" |
+  jq -r '.[] | "\(.id) \(.name)"'
+```
+
+This example registers a local worker from a tarball installation. Make the
+worker secret with `openssl rand -hex 16`.
+
+```sh
+"$PREFIX/bin/entropy" experiment fleet --dir "$ENTROPY_STATE_DIR" <<JSON
+{"op":"register","project":"PROJECT_ID","worker":{"id":"local","kind":"local",
+ "binary":"$PREFIX/bin/entropy-experiment-worker","token":"WORKER_SECRET",
+ "queue":"none","unconfined_local":true,"verifiers":{"NAME":"SHA256"}}}
+JSON
+echo '{"op":"list"}' |
+  "$PREFIX/bin/entropy" experiment fleet --dir "$ENTROPY_STATE_DIR"
+```
+
+Expected: the first command shows the worker record without its secret. The
+second command shows a list that contains it.
+
+A local worker runs the verifier and the measured code as the controller
+user, outside the sandbox. That code can read the controller state.
+`"unconfined_local":true` is the Owner acknowledgement of this risk. The
+controller refuses a local worker without it. The `verifiers` field gives the
+name and SHA-256 of each verifier program that the worker can run.
+
+For the other worker kinds, send these requests to the same command. `host`
+is the ID of a confirmed SSH host profile of the project.
+
+- SSH: `{"op":"register","project":"PROJECT_ID","worker":{"id":"gpu","kind":"ssh","host":"HOST_ID","queue":"none"}}`
+- Outbound: `{"op":"register","project":"PROJECT_ID","worker":{"id":"far","kind":"outbound","queue":"none","token":"WORKER_SECRET"}}`
+
+Restart the controller after you register the first outbound worker. Then, on
+the worker host, set `ENTROPY_FLEET_TOKEN` to the worker secret and start
+`entropy-experiment-worker --transport outbound --endpoint ENDPOINT --worker-id far --queue none`.
+The endpoint is `unix:<state-dir>/experiments/fleet/inbound.sock` on the same
+host, or `tcp://HOST:PORT` after you set the fleet `inbound_tcp` setting.
+
+### Lease queue
+
+The `queue` field selects how a worker reserves the GPU. No package supplies
+a queue program.
+
+- `"none"`: the worker uses no external leases. Use this on a host without a
+  `resource-queue` program. Make sure that no other work uses the GPU.
+- `"search"`: the worker finds `resource-queue` in `PATH` or `~/.local/bin`.
+- An absolute path: the path of `resource-queue` on the worker host.
+
+Without this field, the fleet `queue_bin` setting applies. If both are
+absent, registration fails.
+
+### Scratch files and verifiers
+
+| Worker | Scratch directory |
+| --- | --- |
+| Local | `<state-dir>/experiments/scratch` |
+| SSH | `~/.local/state/entropy-fleet` of the SSH user, or the `scratch` field |
+| Outbound | The `--root` option, or `~/.local/state/entropy-fleet` |
+
+Put each verifier program in the `verifiers` directory below the scratch
+directory of the worker. If a local socket path is too long, the controller
+puts the socket in `$XDG_RUNTIME_DIR` or the temporary directory.
+
+### SSH hosts
+
+The controller copies its worker file to the SSH host. The default source
+file is `<state-dir>/experiments/fleet/bin/entropy-experiment-worker`. To use
+the packaged file, send
+`{"op":"configure","settings":{"worker_binary":"/ABSOLUTE/PATH"}}` to the
+same CLI command. The SSH host must have the same CPU architecture as that
+file and glibc 2.39 or later. It must also have `/bin/sh`, `sha256sum` and
+`install`.
+
+### Container image
+
+The image contains the CLI. Run it in the container:
+
+```sh
+docker exec -i -e ENTROPY_TOKEN entropy \
+  entropy experiment fleet --dir /var/lib/entropy <<'JSON'
+{"op":"list"}
+JSON
+```
+
+For a local worker, set `binary` to
+`/usr/local/bin/entropy-experiment-worker`. The scratch files are in the
+state volume.
+
+### AppImage
+
+The AppImage does not contain the CLI. Use `entropy` from the tarball of the
+same release. Set `--dir` to the state directory of the desktop controller,
+`${XDG_DATA_HOME:-$HOME/.local/share}/software.lumina.entropy/controller`.
+To sign in, start the AppImage from a terminal and set `ENTROPY_URL` to the
+`Bundled controller:` address that it prints, without the final `/`.
+
+The mount path of the AppImage changes at each start. Do not register it. Run
+`./"$ASSET" --appimage-extract` in a permanent directory. Register the full
+path of `squashfs-root/usr/bin/entropy-experiment-worker` as `binary`. It
+uses the libraries in that directory. Extract again after each upgrade. For
+an SSH worker, set `worker_binary` to the worker from the tarball, not to the
+file in the extracted copy.
+
+### Flatpak
+
+The Flatpak contains the worker but not the CLI. You can register a local
+worker without a new permission. Copy `entropy` from the tarball of the same
+release into the application data directory, and run it in the sandbox:
+
+```sh
+export DATA="$HOME/.var/app/software.lumina.Entropy/data"
+cp entropy "$DATA/entropy"
+echo '{"op":"list"}' | flatpak run --user --command="$DATA/entropy" \
+  software.lumina.Entropy experiment fleet \
+  --dir "$DATA/software.lumina.entropy/controller"
+```
+
+Use the same command for `register`, with
+`/app/bin/entropy-experiment-worker` as `binary`. To sign in, start the
+application from a terminal and use its `Bundled controller:` address as
+`ENTROPY_URL`. A verifier runs in the sandbox and can use only the programs
+and libraries in it. A measurement in the Flatpak is not tested. Use the
+tarball or the container image for measurements. An outbound worker in the
+sandbox keeps its default scratch files only until it stops. Set `--root` to
+a directory below `$DATA`.
+
 ## 1. Container image
 
 1. Install Docker, Cosign, and `jq`. If the registry package is private,
@@ -345,6 +496,9 @@ services.
    "$PREFIX/bin/entropy" version
    ```
 
+   The tarball contains `entropy`, `entropy-server`,
+   `entropy-experiment-worker`, the web panel and the scripts.
+
    Expected: the installer says `install complete` and the CLI prints
    `entropy 0.4.2`. Keep the extracted directory for the backup scripts.
 
@@ -393,7 +547,8 @@ services.
    dedicated prefix:
 
    ```sh
-   rm -f -- "$PREFIX/bin/entropy" "$PREFIX/bin/entropy-server" "$PREFIX/VERSION"
+   rm -f -- "$PREFIX/bin/entropy" "$PREFIX/bin/entropy-server" \
+     "$PREFIX/bin/entropy-experiment-worker" "$PREFIX/VERSION"
    rm -r -- "$PREFIX/web"
    ```
 

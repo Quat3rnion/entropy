@@ -4,7 +4,7 @@
     "active": true,
     "targets": ["appimage"],
     "icon": ["icons/128x128.png"],
-    "externalBin": ["bundle-input/entropy-server"],
+    "externalBin": ["bundle-input/entropy-server", "bundle-input/entropy-experiment-worker"],
     "resources": {
       "../../LICENSE": "LICENSE",
       "../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",

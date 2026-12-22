@@ -34,15 +34,18 @@ if [ -x "$ROOT/bin/entropy-server" ] && [ -x "$ROOT/bin/entropy" ]; then
   panel="$ROOT/web/dist"
   SERVER="$ROOT/bin/entropy-server"
   CLI="$ROOT/bin/entropy"
+  WORKER="$ROOT/bin/entropy-experiment-worker"
 else
   echo "building release binaries"
   features=()
   case "$BACKEND" in
     surreal-embedded|surreal-external) features+=(--features harness/surrealdb) ;;
   esac
-  TMPDIR="${TMPDIR:-/arboretum}" cargo build --locked --release -p entropy-server -p entropy-cli "${features[@]}"
+  TMPDIR="${TMPDIR:-/arboretum}" cargo build --locked --release -p entropy-server -p entropy-cli -p harness \
+    --bin entropy-server --bin entropy-cli --bin entropy-experiment-worker "${features[@]}"
   SERVER="${CARGO_TARGET_DIR:-target}/release/entropy-server"
   CLI="${CARGO_TARGET_DIR:-target}/release/entropy-cli"
+  WORKER="${CARGO_TARGET_DIR:-target}/release/entropy-experiment-worker"
   echo "building the web panel"
   npm --prefix web ci --ignore-scripts
   npm --prefix web run build
@@ -70,6 +73,7 @@ echo "installing to $PREFIX"
 install -d "$PREFIX/bin" "$PREFIX/web" "$STATE"
 install -m 0755 "$CLI" "$PREFIX/bin/entropy"
 install -m 0755 "$SERVER" "$PREFIX/bin/entropy-server"
+install -m 0755 "$WORKER" "$PREFIX/bin/entropy-experiment-worker"
 if [ -s "$ROOT/VERSION" ]; then
   install -m 0644 "$ROOT/VERSION" "$PREFIX/VERSION"
 elif ! git describe --always --dirty > "$PREFIX/VERSION" 2>/dev/null; then
