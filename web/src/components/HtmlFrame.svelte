@@ -10,7 +10,7 @@
   import {SANDBOX, THEME_TOKENS, buildSrcdoc, bridgeMessage, themeMessage, blockFrameNavigation, frameWatch, LOAD_GRACE} from '../lib/interactions.js';
   import {activeTheme} from '../lib/store.svelte.js';
   let {html = '', title = 'Rendered page', canSubmit = false, pending = false, onsubmit = null} = $props();
-  let frame = $state(), height = $state(160), left = $state(false);
+  let frame = $state(), height = $state(160), left = $state(false), inert = $state(false);
   blockFrameNavigation();
   const channel = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
   let watch = frameWatch(channel);
@@ -29,14 +29,19 @@
   function loaded() {
     const win = frame?.contentWindow;
     if (watch.reloaded(win)) { left = true; return; }
-    setTimeout(() => { if (win === frame?.contentWindow && watch.replaced(win)) left = true; }, LOAD_GRACE);
+    setTimeout(() => {
+      if (win !== frame?.contentWindow) return;
+      if (watch.replaced(win)) left = true;
+      else if (watch.silent(win)) { inert = true; height = Math.max(height, 480); }
+    }, LOAD_GRACE);
     sendTheme(themeMessage(channel, untrack(tokens)));
   }
-  function again() { watch = frameWatch(channel); height = 160; left = false; }
+  function again() { watch = frameWatch(channel); height = 160; left = inert = false; }
   onMount(() => {
     const on = ev => {
       if (left) return;
       watch.message(ev, frame?.contentWindow);
+      if (inert && !watch.silent(frame?.contentWindow)) inert = false;
       const m = bridgeMessage(ev, {source: frame?.contentWindow, channel, pending, canSubmit: canSubmit && !!onsubmit});
       if (!m) return;
       if (m.type === 'height') height = m.height;
@@ -53,5 +58,6 @@
     <div><button type="button" class="btn small" onclick={again}>Show the page again</button></div>
   </div>
 {:else}
+  {#if inert}<p class="note warn slim wrap-any" role="status" data-frame-static>This app shows the page but does not run its controls. {canSubmit ? 'To answer' : 'To use the page'}, open the panel in a browser: <code>{location.origin}</code></p>{/if}
   {#key doc}<iframe bind:this={frame} class="ia-frame" sandbox={SANDBOX} srcdoc={doc} {title} style="height:{height}px" referrerpolicy="no-referrer" onload={loaded} data-render-frame></iframe>{/key}
 {/if}

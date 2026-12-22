@@ -79,7 +79,7 @@
         <div class="cluster">
           <button class="btn" disabled={locked || !options.some(o => o.value === field.value)} onclick={() => write(field.value)}>{saved && field.value === current ? 'Confirm reviewer' : 'Save reviewer'}</button>
           <button class="btn" disabled={locked || current === null} onclick={() => write(null)}>Clear reviewer</button>
-          <SettingsDraftStatus {dirty} disabled={saving} discard={() => { field = track(savedChoice, project); message = error = ''; }} />
+          <SettingsDraftStatus label="reviewer" {dirty} disabled={saving} discard={() => { field = track(savedChoice, project); message = error = ''; }} />
           <RoleNeed need={role} what="changing the reviewer" />
         </div>
       {:catch e}

@@ -37,7 +37,7 @@ test('404, 401 and 409 keep the status code that views test for, without the pat
 
 test('a network failure or a timeout gets a plain sentence; the browser text goes to the detail', async () => {
   await withFetch(async () => {
-    await assert.rejects(post('/sessions/s1/inject', {}), e => {
+    await assert.rejects(api('/sessions/s1/inject'), e => {
       assert.equal(e.message, 'The controller could not be reached. Check the connection and try again.');
       assert.equal(e.status, 0); assert.equal(errorDetail(e), '/sessions/s1/inject: Failed to fetch');
       return true;
@@ -59,4 +59,18 @@ test('a reworded error keeps the detail of its cause (board move refusal)', asyn
     assert.equal(errorDetail(worded), '/cards/c9/move answered HTTP 400');
     keepDetail(worded); assert.equal(errorDetail(worded.message), '/cards/c9/move answered HTTP 400');
   }, reply(400, {error: 'nope'}));
+});
+
+test('a write without an answer has an unknown outcome, never a refusal; a read and a refusal are known', async () => {
+  const {outcomeUnknown} = await import('../src/lib/api.js');
+  const failed = async (fn, reply) => { let e; await withFetch(async () => { e = await fn().catch(x => x); }, reply); return e; };
+  const late = await failed(() => post('/schedules/s1/run', {}, 600000), async () => { throw new DOMException('signal timed out', 'TimeoutError'); });
+  assert.ok(outcomeUnknown(late) && outcomeUnknown(late.message)); assert.match(late.message, /600 seconds\. The controller can still be working on it\. Check the current state/);
+  const cut = await failed(() => post('/x', {}), async () => { throw new TypeError('Failed to fetch'); });
+  assert.ok(outcomeUnknown(cut)); assert.doesNotMatch(cut.message, /try again/i);
+  assert.ok(outcomeUnknown(await failed(() => post('/x', {}), async () => new Response('<html>', {status: 504}))), 'a proxy timeout');
+  assert.ok(!outcomeUnknown(await failed(() => post('/x', {}), async () => new Response('{"error":"The forge did not answer."}', {status: 502}))), 'an error of the controller');
+  assert.ok(!outcomeUnknown(await failed(() => post('/x', {}), async () => new Response('{"error":"no"}', {status: 409}))));
+  assert.ok(!outcomeUnknown(await failed(() => api('/x'), async () => { throw new TypeError('Failed to fetch'); })), 'a read changes nothing');
+  assert.ok(!outcomeUnknown(null) && !outcomeUnknown(''));
 });

@@ -6,7 +6,7 @@
 
   let {plugin, panel, grants} = $props();
   let frame = $state();
-  let expanded = $state(false), left = $state(false);
+  let expanded = $state(false), left = $state(false), inert = $state(false);
   blockFrameNavigation();
   const channel = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
   let watch = frameWatch(channel);
@@ -14,15 +14,20 @@
   function loaded() {
     const win = frame?.contentWindow;
     if (watch.reloaded(win)) { left = true; return; }
-    setTimeout(() => { if (win === frame?.contentWindow && watch.replaced(win)) left = true; }, LOAD_GRACE);
+    setTimeout(() => {
+      if (win !== frame?.contentWindow) return;
+      if (watch.replaced(win)) left = true;
+      else if (watch.silent(win)) { inert = true; }
+    }, LOAD_GRACE);
   }
-  function again() { watch = frameWatch(channel); left = false; }
+  function again() { watch = frameWatch(channel); left = inert = false; }
   onMount(() => {
     let pending = 0, previous = 0, remaining = 128, active = true;
     const on = async ev => {
       if (left) return;
       const source = frame?.contentWindow;
       watch.message(ev, source);
+      if (inert && !watch.silent(source)) inert = false;
       const request = panelRequest(ev, source, channel, grants);
       const reply = ev.ports?.[0];
       if (!reply || !request || request.id <= previous || pending >= 8 || remaining < 1) return;
@@ -55,6 +60,7 @@
     <div><button type="button" class="btn small" onclick={again}>Show the panel again</button></div>
   </div>
 {:else}
+{#if inert}<p class="note warn slim wrap-any" role="status" data-frame-static>This app does not run plugin panels. To use {panel.title}, open the panel in a browser: <code>{location.origin}</code></p>{/if}
 <button type="button" class="btn small" aria-controls={'panel-' + channel} aria-pressed={expanded}
   onclick={() => expanded = !expanded}>{expanded ? 'Reduce' : 'Expand'} {panel.title}</button>
 {#key doc}<iframe bind:this={frame} id={'panel-' + channel} class="ia-frame" sandbox={SANDBOX} srcdoc={doc} title={panel.title}

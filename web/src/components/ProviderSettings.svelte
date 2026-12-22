@@ -1,4 +1,6 @@
 <script>
+  import {onMount} from 'svelte';
+  import {registerDraft} from '../lib/unsaved.js';
   // Per-provider request settings (t_98795a07): everything the controller lets an operator set on a
   // provider record that is not a credential — custom headers, request timeout, retries and backoff,
   // per-model context windows, modalities and reasoning effort, local TLS verification, the
@@ -71,6 +73,7 @@
     headerProblems.some(p => p.name || p.value) || Object.values(nums).some(Boolean)
     || ctxProblems.some(Boolean) || modProblems.some(Boolean) || effProblems.some(Boolean));
   const dirty = $derived(settingsDirty(provider, draft));
+  onMount(() => registerDraft({scope: 'view', get label() { return `request settings of ${provider.name}`; }, dirty: () => !putNeed && dirty, discard: () => { draft = settingsDraft(provider); err = ''; }}));
 
   async function save() {
     if (locked || !dirty || broken) return;

@@ -31,7 +31,7 @@ async function open(t, {projects = {}, other = false} = {}) {
       Object.assign(state[p], rest);
       if (sandbox) state[p].sandbox = {...state[p].sandbox, ...sandbox};
     }
-    return json(r, {project_id: p, publish_policy: 'patch_only', enforced_by: 'controller', repo_map_budget: null, ...state[p]});
+    return json(r, {project_id: p, publish_policy: 'patch_only', enforced_by: 'controller', repo_map_budget: null, ...state[p], ...(state[p].publish_policy ? {publish_policy: state[p].publish_policy} : {})});
   });
   if (other) {
     const here = t.data.projects.find(p => p.id === A);
@@ -149,6 +149,14 @@ module.exports = suite('settings-drafts', [
     assert.equal(await reviewer.locator('[data-draft-conflict]').count(), 0);
     assert.deepEqual(p.writes, [[p.A, {auto_review_profile: 'audit'}]], 'only the explicit save writes');
   }},
+  {name: 'the publication mode keeps an edit when another operator saves a different mode', needs: ['project'], fn: async t => {
+    const p = await open(t), mode = t.page.getByLabel('Publication mode'), panel = p.region('Publication policy');
+    const [mine, theirs] = (await mode.locator('option').evaluateAll(es => es.map(e => e.value))).filter(v => v !== 'patch_only');
+    await mode.selectOption(mine); p.state[p.A].publish_policy = theirs; await polls(t, p);
+    assert.equal(await mode.inputValue(), mine, 'the edit was dropped');
+    assert.match(await panel.locator('[data-draft-conflict]').innerText(), /different value was saved/);
+    await panel.getByRole('button', {name: 'Reset'}).click(); assert.equal(await mode.inputValue(), theirs);
+  }},
   {name: 'choosing the latest saved value by hand accepts it, and a later edit is not a conflict', needs: ['project'], fn: async t => {
     const p = await open(t);
     const sandbox = p.region('Worker sandbox'), reviewer = p.region('Adversarial reviewer');
@@ -190,11 +198,16 @@ module.exports = suite('settings-drafts', [
     assert.equal(await reviewer.locator('[data-draft-conflict]').count(), 0, 'the confirmed clear is not reported as a concurrent edit');
     assert.deepEqual(p.writes, [[p.A, {auto_review_profile: null}]]);
   }},
-  {name: 'a draft never follows into another project and a save goes to the open project', needs: ['project'], allowResourceErrors: true, fn: async t => {
+  {name: 'a project change asks about drafts, a draft never follows into another project, and a save goes to the open project', needs: ['project'], allowResourceErrors: true, fn: async t => {
     const p = await open(t, {other: true, projects: {[OTHER.id]: {plan_mode: true, sandbox: {mode: 'best_effort', network: 'host', browser_allowlist: []}}}});
     await p.plan.check();
     await p.mode.selectOption('off');
-    await t.rail().locator('.proj-item', {hasText: OTHER.name}).click();
+    const asked = [], other = t.rail().locator('.proj-item', {hasText: OTHER.name});
+    t.page.once('dialog', d => { asked.push(d.message()); return d.dismiss(); });
+    await other.click(); await t.page.waitForTimeout(200);
+    assert.match(asked[0] ?? '', /plan mode.*worker sandbox/); assert.ok(await p.plan.isChecked()); assert.equal(await p.mode.inputValue(), 'off');
+    t.page.once('dialog', d => d.accept());
+    await other.click();
     await t.page.waitForFunction(id => new URL(location.href).searchParams.get('project') === id, OTHER.id);
     await t.page.waitForFunction(() => document.querySelector('[data-sandbox-mode]')?.value === 'best_effort', null, {timeout: 8000});
     assert.equal(await p.network.inputValue(), 'host');

@@ -1,9 +1,10 @@
 <script>
+  import {registerDraft} from '../lib/unsaved.js';
   // Configuration of one plugin (PUT /api/plugins/:id/config {config}). A plugin that declares manifest.settings gets a typed form: a select for `select`,
   // a masked field for `secret`, with the label, description and default from the manifest. The raw JSON stays as an advanced fallback. The controller
   // validates every save and answers a schema error with diagnostics ({key, code}); they show next to the field they name. A stored secret comes back as
   // "[configured]" and is never shown: an empty secret field keeps it.
-  import {untrack} from 'svelte';
+  import {onMount, untrack} from 'svelte';
   import {ui, submit} from '../lib/store.svelte.js';
   import {put, enc} from '../lib/api.js';
   import {configParse, settingsFields, settingsDraft, settingsPayload, settingsProblems, settingsDiagnostics, SECRET_MASK} from '../lib/catalog.js';
@@ -20,8 +21,11 @@
   const parsed = $derived(configParse(json));
   const shown = key => server.fields[key] || problems[key] || '';
   const blocked = $derived(ui.busy || !!adminNeed || (mode === 'form' ? Object.keys(problems).length > 0 : !!parsed.error));
+  // What the form showed before an edit. A change between Settings and JSON alone is not an edit.
+  let clean = {}; const mark = () => { clean = {form: JSON.stringify(draft), json}; }; mark();
+  onMount(() => registerDraft({scope: 'view', get label() { return `configuration of ${plugin.manifest.name}`; }, dirty: () => !adminNeed && (mode === 'form' ? JSON.stringify(draft) !== clean.form : json !== clean.json), discard: () => reset(plugin.config)}));
 
-  function reset(config) { draft = settingsDraft(fields, config); json = JSON.stringify(config ?? {}, null, 2); }
+  function reset(config) { draft = settingsDraft(fields, config); json = JSON.stringify(config ?? {}, null, 2); mark(); }
   async function save() {
     if (blocked) return;
     const config = mode === 'form' ? settingsPayload(fields, draft.values, draft.configured) : parsed.value;
@@ -36,7 +40,7 @@
     if (Object.keys(d.fields).length || d.other.length) { server = d; if (mode === 'json' && Object.keys(d.fields).length) server.other = [...d.other, ...Object.entries(d.fields).map(([k, m]) => `${fields.find(f => f.key === k)?.label ?? k}: ${m}`)]; }
     else err = failure?.detail?.error || ui.failure;
   }
-  const setMode = m => { mode = m; server = {fields: {}, other: []}; err = ''; saved = ''; if (m === 'json') json = JSON.stringify({...(plugin.config ?? {})}, null, 2); };
+  const setMode = m => { mode = m; server = {fields: {}, other: []}; err = ''; saved = ''; if (m === 'json') { json = JSON.stringify({...(plugin.config ?? {})}, null, 2); clean.json = json; } };
 </script>
 
 <div class="stack tight" data-plugin-settings={id}>

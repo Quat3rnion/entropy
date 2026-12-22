@@ -3,14 +3,16 @@
   // The project comes from the loaded project list and the card from that project's loaded cards; nothing is typed as an id. "Run now" EXECUTES the schedule: a card is
   // readied and dispatched, a prompt is sent to orchestrator chat. The controller answers {ok, detail}, and this panel shows that answer as it is. Agents can create
   // schedules too (the `schedule` tool); they appear in this list, but the controller records no creator, so the list cannot say who made one.
+  import {onMount} from 'svelte';
   import InfoNote from './InfoNote.svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Markdown from './Markdown.svelte';
-  import {ui, submit, need, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {ui, submit, isBusy, need, projectRows, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/schedules'));
-  import {api, post, del, enc} from '../lib/api.js';
+  import {api, post, del, enc, outcomeUnknown} from '../lib/api.js';
+  import {registerDraft} from '../lib/unsaved.js';
   import {profileOptions, profilesPath} from '../lib/profiles.js';
   import {localAndUtc, nextDaily, intervalExample} from '../lib/scheduleTime.js';
   import {intervalSeconds, kindProblem} from '../lib/settings.js';
@@ -35,8 +37,9 @@
   const name = s => { const t = targetOf(s); return t?.type === 'prompt' ? 'prompt' : (cardTitle(t?.id) ?? 'card not in the loaded list'); };
   const short = s => { const t = targetOf(s); return t?.type === 'prompt' ? 'prompt' : (cardTitle(t?.id) ?? shortId(t?.id ?? s.id)); };
 
-  async function load() {
-    const my = ++token; list = null; err = ''; if (!project) return;
+  // A quiet read keeps the rows on screen until the answer comes.
+  async function load(quiet = false) {
+    const my = ++token; if (quiet !== true) list = null; err = ''; if (!project) return;
     try { const r = await api(`/schedules?project=${enc(project)}`); if (my === token) list = r; } catch (e) { if (my === token) err = e.message; }
   }
   async function loadCards(pid) {
@@ -63,22 +66,48 @@
   // The answer is the run itself. It is kept per schedule and shown under it, ok or not; a failed run is not an error of this page.
   const waitingText = reason => `Waiting: ${redactText(reason).slice(0, 240)}, will retry`;
   const dueSummary = ({n, ok, failed, waiting}) => n ? `${n} due ${n === 1 ? 'schedule' : 'schedules'}: ${ok} ok, ${failed} failed${waiting ? `, ${waiting} waiting` : ''}.` : 'No schedule was due.';
-  const runNow = s => run(async () => { const r = await post(`/schedules/${enc(s.id)}/run`, {}); results[s.id] = {at: Date.now(), res: runResult(r), raw: r}; return r; }, r => { const reason = waitingReason(r); return reason !== null ? waitingText(reason) : (runResult(r).known ? (r.ok ? (targetOf(s)?.type === 'card' ? 'Card dispatched.' : 'Schedule ran.') : 'Schedule ran and failed. See the result under it.') : 'The controller accepted the request but returned no run result.'); }, short(s));
-  const runDue = () => run(async () => { const r = await post('/schedules/run-due', {}); dueRuns = {at: Date.now(), runs: Array.isArray(r) ? r : []}; for (const x of dueRuns.runs) results[x.schedule_id] = {at: Date.now(), res: runResult(x), raw: x}; return r; }, r => dueSummary(runsSummary(r)), 'due schedules');
+  // The answer comes when the run ends, and a model turn can take minutes. The wait is long and holds only the key of this schedule, so the rest of
+  // the panel stays usable. An answer that does not come is not a failure: the panel reads the list again and never sends the run again.
+  const LONG = 600000, DUE = 'schedules:due', runKey = id => `schedule:${id}`;
+  async function longRun(key, label, path, target, msg, onanswer, onunknown) {
+    if (isBusy(key)) return;
+    actionErr = '';
+    let failed = null;
+    await submit(async () => {
+      try { const r = await post(path, {}, LONG); onanswer(r); return r; }
+      catch (e) { failed = e; throw e; }
+    }, msg, target, {key, label});
+    if (outcomeUnknown(failed)) onunknown(); else if (failed) actionErr = failed.message;
+    await load(true);
+  }
+  // Follow the list while an outcome is not known: the controller sets the last run when the run ends.
+  const recorded = s => (s.last_at ?? '') !== results[s.id]?.since;
+  const waiting = $derived((list ?? []).some(s => results[s.id]?.unknown && !recorded(s)));
+  $effect(() => { if (!waiting) return; const t = setInterval(() => { if (!document.hidden) load(true); }, 5000); return () => clearInterval(t); });
+  const runNow = s => longRun(runKey(s.id), `Running the schedule for ${short(s)}`, `/schedules/${enc(s.id)}/run`, short(s), r => { const reason = waitingReason(r); return reason !== null ? waitingText(reason) : (runResult(r).known ? (r.ok ? (targetOf(s)?.type === 'card' ? 'Card dispatched.' : 'Schedule ran.') : 'Schedule ran and failed. See the result under it.') : 'The controller accepted the request but returned no run result.'); },
+    r => { results[s.id] = {at: Date.now(), res: runResult(r), raw: r}; }, () => { results[s.id] = {unknown: true, since: s.last_at ?? ''}; });
+  const runDue = () => { dueRuns = null; return longRun(DUE, 'Running due schedules', '/schedules/run-due', 'due schedules', r => dueSummary(runsSummary(r)),
+    r => { dueRuns = {at: Date.now(), runs: Array.isArray(r) ? r : []}; for (const x of dueRuns.runs) results[x.schedule_id] = {at: Date.now(), res: runResult(x), raw: x}; }, () => { dueRuns = {unknown: true, runs: []}; }); };
   const enable = (s, on) => run(() => post(`/schedules/${enc(s.id)}/enable`, {enabled: on}), on ? 'Schedule enabled.' : 'Schedule disabled.', short(s));
+  const scheduleDraft = {scope: 'view', label: 'new schedule',
+    dirty: () => { const blank = blankSchedule(); return showForm && (!!profile || Object.keys(blank).some(k => k !== 'project' && f[k] !== blank[k])); },
+    discard: () => { showForm = false; f = {...blankSchedule(), project}; profile = ''; }};
+  onMount(() => registerDraft(scheduleDraft));
   const remove = s => run(() => del(`/schedules/${enc(s.id)}`), 'Schedule deleted.', short(s));
 </script>
 
 <div class="stack">
   <section class="panel" aria-labelledby="sc-h">
     <header><h2 id="sc-h">Schedules {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
-      <div class="cluster"><button class="btn small" onclick={load}>Refresh</button><button class="btn small primary" aria-expanded={showForm} aria-controls="sc-form" disabled={!project || !!adminNeed} onclick={() => (showForm = !showForm)}>{showForm ? 'Close form' : 'Add schedule'}</button><RoleNeed need={adminNeed} what="Add schedule" /></div></header>
+      <div class="cluster"><button class="btn small" onclick={() => load()}>Refresh</button><button class="btn small primary" aria-expanded={showForm} aria-controls="sc-form" disabled={!project || !!adminNeed} onclick={() => (showForm = !showForm)}>{showForm ? 'Close form' : 'Add schedule'}</button><RoleNeed need={adminNeed} what="Add schedule" /></div></header>
     <div class="body">
       <p class="hint">A schedule runs a <b>card</b> (the controller readies it and dispatches it) or sends a <b>prompt</b> to orchestrator chat, <b>daily</b> at a time of day in UTC or at a fixed <b>interval</b>. Times are UTC. <b>Run now</b> really runs it and shows what the controller answered; <b>Disable</b> keeps the schedule but stops it from coming due. Agents can create schedules with their <code>schedule</code> tool, and those are listed here too. The controller does not record who created one.</p>
       <Combo label="Project" bind:value={project} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError} error={ui.projectsError && !rows.length ? ui.projectsError : ''} empty="The controller has no projects." placeholder="Search projects" />
-      <div class="cluster due-row"><ConfirmButton small danger={false} label="Run all due schedules" confirmLabel="Confirm: run every due schedule" disabled={ui.busy || !!adminNeed} onconfirm={runDue} />
+      <div class="cluster due-row"><ConfirmButton small danger={false} label="Run all due schedules" confirmLabel="Confirm: run every due schedule" disabled={ui.busy || isBusy(DUE) || !!adminNeed} onconfirm={runDue} />
         <span class="hint xs">Every project.<InfoNote topic="running due schedules" data-due-note>Runs every enabled schedule that is due now, in every project, not only the one chosen. The controller also sweeps due schedules about once a minute.</InfoNote></span></div>
-      {#if dueRuns}
+      {#if isBusy(DUE)}<p class="note info" role="status" data-due-running>Still running. The controller continues, also if you leave this page.</p>{/if}
+      {#if dueRuns?.unknown}<p class="note warn" role="status" data-due-unknown><b>Result not known.</b> The runs can still be active in the controller. Look at Last run of each schedule before you run them again.</p>
+      {:else if dueRuns}
         <div class="note {dueRuns.runs.some(r => r.ok === false) ? 'warn' : 'ok'}" role="status" data-due-result>
           {#if !dueRuns.runs.length}<p>No schedule was due.</p>
           {:else}<p>{dueSummary(runsSummary(dueRuns.runs))}</p>
@@ -104,7 +133,10 @@
                 <dt>Last run</dt><dd data-last>{#if s.last_at}<time datetime={s.last_at}>{relTime(s.last_at, ui.now)} · {localAndUtc(s.last_at)}</time>{:else}<span class="muted">never</span>{/if}</dd>
                 {#if t?.type === 'card'}<dt>Card</dt><dd><code class="faint">{shortId(t.id)}</code></dd>{/if}
               </dl>
-              {#if r}
+              {#if isBusy(runKey(s.id))}<p class="note info" role="status" data-run-active><b>Still running.</b> The controller continues, also if you leave this page. The result shows here when the run ends.</p>
+              {:else if r?.unknown}
+                <p class="note warn" role="status" data-run-unknown>{#if recorded(s)}<b>The run ended.</b> The controller recorded it as the last run. The panel did not receive its result{t?.type === 'prompt' ? '; look for it in the chat session' : ''}.{:else}<b>Result not known.</b> The run can still be active in the controller. Wait until Last run changes before you run it again.{/if}</p>
+              {:else if r}
                 {@const reason = waitingReason(r.res)}
                 <div class="note {reason !== null || !r.res.known ? 'warn' : r.res.ok ? 'ok' : 'bad'}" role="status" data-run-result data-run-ok={reason !== null ? 'waiting' : r.res.known ? String(r.res.ok) : 'unknown'}>
                   {#if reason !== null}<p>{waitingText(reason)}</p>
@@ -114,9 +146,9 @@
                 </div>
               {/if}
               <div class="cluster row-acts">
-                <ConfirmButton small danger={false} label="Run now" confirmLabel="Confirm: run it now" disabled={ui.busy || !!adminNeed} onconfirm={() => runNow(s)} />
+                <ConfirmButton small danger={false} label="Run now" confirmLabel="Confirm: run it now" disabled={ui.busy || isBusy(runKey(s.id)) || isBusy(DUE) || !!adminNeed} onconfirm={() => runNow(s)} />
                 <button class="btn small" disabled={ui.busy || !!need('POST', `/schedules/${enc(s.id)}/enable`)} onclick={() => enable(s, !s.enabled)} aria-label="{s.enabled ? 'Disable' : 'Enable'} the schedule for {short(s)}">{s.enabled ? 'Disable' : 'Enable'}</button>
-                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(s)} />
+                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || isBusy(runKey(s.id)) || !!adminNeed} onconfirm={() => remove(s)} />
               </div>
             </li>
           {/each}

@@ -1,4 +1,5 @@
 <script>
+  import {registerDraft} from '../lib/unsaved.js';
   // Agents in Control Center, in three separate places: the orchestrator (a singleton), global agents (inherited by every project) and the agents of one
   // project. A project agent with the name of a global agent overrides it in that project. The controller stores and resolves them; names are scoped.
   import InfoNote from './InfoNote.svelte';
@@ -58,8 +59,9 @@
   const projClash = $derived(ed && !ed.name && (draftProjectRows ?? []).some(x => typeof x.scope === 'object' && x.name === a.name.trim()));
   const model = d => (d.model ? agentModelLabel(providers, d.model) + (agentModelUnused(providers, d.model) ? `. ${AGENT_MODEL_UNUSED}` : '') : 'caller decides');
 
+  const orchForm = def => ({name: def.name, soul_md: def.soul_md, system_prompt: def.system_prompt, model: def.model, tools: [...(def.tool_allow ?? [])]});
   function showOrch(def) {
-    orch = def; orchErr = ''; o = {name: def.name, soul_md: def.soul_md, system_prompt: def.system_prompt, model: def.model, tools: [...(def.tool_allow ?? [])]}; oPending = [];
+    orch = def; orchErr = ''; o = orchForm(def); oPending = [];
   }
   async function loadOrch() {
     try { showOrch(await api('/agents/global')); }
@@ -78,6 +80,8 @@
   async function loadModelRoutes() { try { modelRoutes = await sharedRead('/model-routes', {account: accountKey(ui.auth)}); } catch { modelRoutes = null; } }
   const reloadAll = async () => { await Promise.all([loadGlobals(), loadProject(true)]); refreshAgents(); };
   onMount(() => { loadOrch(); loadGlobals(); refreshAgents(); loadProviders(); loadModelRoutes(); });
+  onMount(() => registerDraft({scope: 'view', label: 'orchestrator', dirty: () => !!orch && !saveOrchNeed && (JSON.stringify(o) !== JSON.stringify(orchForm(orch)) || oPending.length > 0), discard: () => showOrch(orch)}));
+  onMount(() => registerDraft({scope: 'view', get label() { return ed ? `agent ${ed.name || a.name || 'form'}` : 'phase models'; }, dirty: () => editorDirty(), discard: () => { close(); phaseProfile = null; }}));
   $effect(() => { pid; loadProject(); });
   $effect(() => { if (!pid && ui.project) pid = ui.project; });
 
@@ -87,10 +91,10 @@
     ed = {scope, project: pid, projectRows: proj, name: d?.name ?? '', initial: JSON.stringify(a)};
   };
   const close = () => { ed = null; a = blank(); policyDirty = false; };
+  const editorDirty = () => (ed ? ed.initial !== JSON.stringify(a) || aPending.length > 0 || policyDirty : !!phaseProfile && phaseDirty);
   function dismiss() {
     if (ui.busy) return false;
-    const dirty = ed ? ed.initial !== JSON.stringify(a) || aPending.length > 0 || policyDirty : phaseDirty;
-    if (dirty && !window.confirm('Discard your unsaved changes?')) return false;
+    if (editorDirty() && !window.confirm('Discard your unsaved changes?')) return false;
     close(); phaseProfile = null; return true;
   }
   const openProviders = () => { if (dismiss()) goTo('settings:providers'); };

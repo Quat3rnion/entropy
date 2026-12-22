@@ -1,4 +1,6 @@
 <script>
+  import {onMount} from 'svelte';
+  import {registerDraft} from '../lib/unsaved.js';
   import {takeFailure} from '../lib/inlineFailure.js';
   // Capabilities of one provider: the "capability:<key>" markers in its models list (PUT /api/providers/:id with the whole record).
   // A marking is a credential grant: any agent may then call the capability tool, and the call runs with THIS provider's credential.
@@ -14,6 +16,7 @@
   let keys = $state([]), err = $state(''), forId = '', forSaved = '';
   $effect(() => { const s = saved.join(','); if (provider.id !== forId || s !== forSaved) { forId = provider.id; forSaved = s; keys = [...saved]; err = ''; } });
   const dirty = $derived(!sameKeys(keys, saved));
+  onMount(() => registerDraft({scope: 'view', get label() { return `capabilities of ${provider.name}`; }, dirty: () => dirty, discard: () => { keys = [...saved]; }}));
   const effect = $derived(capabilityEffect(provider, saved, auth));
   const unsupported = $derived(CAPABILITIES.filter(c => !supported.some(s => s.key === c.key)));
   const putNeed = $derived(need('PUT', `/providers/${enc(provider.id)}`));

@@ -135,6 +135,7 @@ export const LOAD_GRACE = 1000;
  * - reloaded(win), on each load event: this window already loaded a page.
  * - replaced(win), LOAD_GRACE after a load event: the page started, but another document finished the load. Where the probe cannot run (a
  *   shell that blocks inline scripts) nothing is known, and the page stays.
+ * - silent(win), at the same time: the page reported nothing, so this app does not run the scripts of a page (the Linux desktop app).
  */
 export function frameWatch(channel) {
   let seen = null;
@@ -144,7 +145,8 @@ export function frameWatch(channel) {
       if (win && ev.source === win && ev.data?.channel === channel && ['frame-start', 'frame-loaded'].includes(ev.data.type)) reports.set(win, ev.data.type);
     },
     reloaded(win) { if (win && win === seen) return true; seen = win; return false; },
-    replaced: win => !!win && reports.get(win) === 'frame-start'
+    replaced: win => !!win && reports.get(win) === 'frame-start',
+    silent: win => !!win && !reports.has(win)
   };
 }
 /** The theme tokens a page may use, as CSS variables of the same name. */

@@ -1,4 +1,5 @@
 <script>
+  import {registerDraft} from '../lib/unsaved.js';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import InfoNote from './InfoNote.svelte';
@@ -11,7 +12,7 @@
   let {project} = $props();
   let form = $state(null), options = $state(null), loadError = $state(''), peopleError = $state(''), actionError = $state('');
   let host = $state(''), username = $state(''), pick = $state('');
-  let serial = 0;
+  let serial = 0, original = '';
   const base = $derived(`/projects/${enc(project)}/forge`);
   const restricted = $derived(need('PUT', `${base}/activity`));
   const id = person => `${person.host}:${person.username.toLowerCase()}`;
@@ -20,10 +21,12 @@
   const invalid = $derived(form && !pollIntervalValid(form.interval_seconds));
 
   onMount(() => { load(); return () => { serial++; }; });
+  onMount(() => registerDraft({scope: 'view', label: 'forge activity settings', dirty: () => !!form && !restricted && (JSON.stringify(form) !== original || !!username.trim()), discard: () => { form = JSON.parse(original); username = ''; }}));
+  function take(value) { form = value; original = JSON.stringify(form); }
   async function load() {
     const token = ++serial;
     loadError = '';
-    try { const current = await api(`${base}/activity`); if (token === serial) form = current; }
+    try { const current = await api(`${base}/activity`); if (token === serial) take(current); }
     catch (e) { if (token === serial) loadError = e.message; }
   }
   async function loadPeople() {
@@ -62,7 +65,7 @@
     const token = serial;
     const ok = await submit(async () => {
       const saved = await api(`${base}/activity`, {method: 'PUT', body: JSON.stringify(form), timeout: 60000});
-      if (token === serial) form = saved;
+      if (token === serial) take(saved);
     }, 'Forge activity settings saved.', 'Forge activity');
     if (!ok && token === serial) actionError = ui.failure;
   }

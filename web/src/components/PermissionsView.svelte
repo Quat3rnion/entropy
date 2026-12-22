@@ -2,6 +2,7 @@
   // Per-agent tool permissions (GET and PUT /api/permissions/:agent) and the approvals waiting for an operator decision.
   import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
+  import {leaveDrafts} from '../lib/unsaved.js';
   import Combo from './Combo.svelte';
   import AgentPermissionEditor from './AgentPermissionEditor.svelte';
   import ApprovalChoices from './ApprovalChoices.svelte';
@@ -46,7 +47,7 @@
   <section class="panel" aria-labelledby="tp-h">
     <header><h2 id="tp-h">Tool permissions</h2></header>
     <div class="body">
-      <Combo label="Agent" bind:value={agent} options={choices} loading={ui.agents === null && !ui.agentsError} error={ui.agentsError}
+      <Combo label="Agent" bind:value={() => agent, v => { if (v === agent || leaveDrafts('policy')) agent = v; }} options={choices} loading={ui.agents === null && !ui.agentsError} error={ui.agentsError}
         empty="No agent is defined. Define one in Agents first." placeholder="Search agents by name" hint="Permissions are kept per agent name. The list shows the orchestrator and every defined agent." />
       <AgentPermissionEditor {agent} bind:this={editor} ondirty={value => dirty = value} />
     </div>

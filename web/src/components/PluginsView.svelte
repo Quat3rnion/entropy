@@ -1,4 +1,5 @@
 <script>
+  import {registerDraft} from '../lib/unsaved.js';
   import PanelSkeleton from './PanelSkeleton.svelte';
   // Plugins: sandboxed Lua hook code with capability grants (GET/POST /api/plugins, POST /:id/enable and /disable, PUT /:id/config, DELETE /:id, GET receipts, POST /api/plugins/emit).
   // An installed plugin is only a PROPOSAL: not trusted, not running, no SDK access. The operator grants capabilities one by one in a dialog that explains each. This page never
@@ -39,6 +40,7 @@
   async function loadAll() { try { allRc = await api('/plugins/receipts?limit=20'); allRcErr = ''; } catch (e) { allRcErr = e.message; } }
   async function loadRc(id) { receipts[id] = {loading: true}; try { receipts[id] = {list: await api(`/plugins/${enc(id)}/receipts?limit=30`)}; } catch (e) { receipts[id] = {error: e.message}; } }
   onMount(() => { load(); loadAll(); });
+  onMount(() => registerDraft({scope: 'view', label: 'plugin install form', dirty: () => showForm && (!!location.trim() || JSON.stringify(f) !== JSON.stringify(blankPlugin())), discard: () => { showForm = false; location = ''; f = blankPlugin(); }}));
   const setErr = (id, m) => { rowErr[id] = m; };
   // Only enabled, trusted packages with the tools grant can contribute dispatch names.
   function registrationChanged(p) {

@@ -2,6 +2,13 @@
 // says the same thing before the request goes out. Returns the combined complaint, or '' when valid.
 export const RECLAIM_MAX_SECS = 86400;
 export const RECLAIM_MAX_LIMIT = 100;
+// The controller calls a card stalled after 10 minutes without a heartbeat. A shorter time can match a run that still works.
+export const RECLAIM_DEFAULT_SECS = 600;
+/** The runs that Reclaim marks as failed now: active, no terminal handoff, last heartbeat older than the limit. */
+export function reclaimTargets(runs, secs, now) {
+  const cutoff = now - Number(secs) * 1000;
+  return (runs ?? []).filter(r => r.state === 'active' && !r.terminal && Date.parse(r.last_heartbeat) < cutoff);
+}
 export function reclaimFormError(secs, limit) {
   const check = (name, value, max) => {
     const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
@@ -112,12 +119,13 @@ export function projectFilterOptions(projects, sessions, nameOf = () => '') {
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
-// The result of POST /api/runs/reclaim. `reclaimed` lists the cards put back to ready; `blocked` (newer controllers) lists the cards that reached
-// the failure limit and were blocked instead; `failed_runs` counts the stale runs marked failed. An older controller sends no blocked list, so nothing is said about it.
+// The result of POST /api/runs/reclaim. `reclaimed` lists the cards of failed runs that keep their status; `blocked` (newer controllers) lists the
+// cards that reached the failure limit and were blocked instead; `failed_runs` counts the stale runs marked failed. An older controller sends no blocked list, so nothing is said about it.
 export function reclaimText(r) {
   if (!r || typeof r !== 'object') return '';
   const n = Array.isArray(r.reclaimed) ? r.reclaimed.length : 0, b = Array.isArray(r.blocked) ? r.blocked.length : 0;
   const cards = k => `${k} ${k === 1 ? 'card' : 'cards'}`;
   const f = Number.isInteger(r.failed_runs) && r.failed_runs >= 0 ? `Marked ${r.failed_runs} stale ${r.failed_runs === 1 ? 'run' : 'runs'} as failed. ` : '';
-  return `${f}Reclaimed ${cards(n)}.${b ? ` Blocked ${cards(b)} at the failure limit.` : ''}`;
+  if (!n && !b) return f.trim() || 'No run was marked as failed.';
+  return `${f}${n ? `${cards(n)} ${n === 1 ? 'keeps its' : 'keep their'} status until you release ${n === 1 ? 'it' : 'them'}.` : ''}${b ? ` Blocked ${cards(b)} at the failure limit.` : ''}`.trim();
 }

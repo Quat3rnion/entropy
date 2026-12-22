@@ -16,7 +16,7 @@
   import {lightbox} from './lib/lightbox.svelte.js';
   import SignIn from './components/SignIn.svelte';
   import ErrorDetails from './components/ErrorDetails.svelte';
-  import {errorDetail} from './lib/api.js';
+  import {errorDetail, outcomeUnknown} from './lib/api.js';
   import {ui, startPolling, selectCard, focusProjects, projectLabel, loadAuth} from './lib/store.svelte.js';
   import {viewLabel, pageTitle} from './lib/nav.js';
   import {gateOf} from './lib/auth.js';
@@ -135,6 +135,20 @@
   }
 </script>
 
+{#snippet progress()}
+  {#if ui.busy}<p class="note info">Sending request...</p>
+  {:else if ui.notice}<p class="note ok"><b>Accepted.</b> {ui.notice} <button class="btn ghost small" onclick={() => (ui.notice = '')}>Dismiss</button></p>{/if}
+{/snippet}
+{#snippet failed()}
+  {@const unknown = outcomeUnknown(ui.failure)}
+  {#if ui.failure}<div class="note {unknown ? 'warn' : 'bad'} fail-banner" role="alert"><p><b>{unknown ? 'Result not known.' : 'Request failed.'}</b> {ui.failure}</p><span class="cluster"><ErrorDetails detail={errorDetail(ui.failure)} label="Request details" /><button class="btn ghost small" onclick={() => (ui.failure = '')}>Dismiss</button></span></div>{/if}
+{/snippet}
+<!-- The card sheet covers the page and makes it inert, so the sheet shows the result of an action itself. -->
+{#snippet sheetOutcome()}
+  <div class="live" aria-live="polite" role="status" onpointerenter={() => (hold = true)} onpointerleave={() => (hold = false)} onfocusin={() => (hold = true)} onfocusout={() => (hold = false)}>{@render progress()}</div>
+  {@render failed()}
+{/snippet}
+
 <svelte:window onkeydown={keydown} bind:innerWidth={viewport} />
 {#if desktop.titleBar && gate !== 'app'}
   <!-- The desktop app has no OS title bar. Before the app shell loads, a plain bar keeps the window movable. -->
@@ -160,12 +174,11 @@
     <div class="scrim rail-scrim" role="presentation" onclick={() => (ui.rail = false)}></div>{/if}
   <main id="main" class="main" tabindex="-1" inert={railSheet || cardSheet}>
     <div class="live toast" class:in-flow={ui.view === 'chat' || drawerOpen || !!ui.failure} aria-live="polite" role="status" onpointerenter={() => (hold = true)} onpointerleave={() => (hold = false)} onfocusin={() => (hold = true)} onfocusout={() => (hold = false)}>
-      {#if ui.busy}<p class="note info">Sending request...</p>
-      {:else if ui.notice}<p class="note ok"><b>Accepted.</b> {ui.notice} <button class="btn ghost small" onclick={() => (ui.notice = '')}>Dismiss</button></p>{/if}
+      {#if !cardSheet}{@render progress()}{/if}
     </div>
     <div class="stack" id="view-panel">
       {#if ui.view !== 'settings'}<h1 class="sr" id="page-title">{comparing ? 'Experiment comparison' : viewName}{ui.project ? `: ${projectLabel(ui.project)}` : ''}</h1>{/if}
-      {#if ui.failure}<div class="note bad fail-banner" role="alert"><p><b>Request failed.</b> {ui.failure}</p><span class="cluster"><ErrorDetails detail={errorDetail(ui.failure)} label="Request details" /><button class="btn ghost small" onclick={() => (ui.failure = '')}>Dismiss</button></span></div>{/if}
+      {#if !cardSheet}{@render failed()}{/if}
       {#if update.newer && !(ui.view === 'settings' && ui.cc === 'updates')}
         <div class="note info between"><span><b>Panel update available:</b> {update.release.version}{update.release.prerelease ? ' (pre-release)' : ''}</span>
           <button class="btn small" onclick={showUpdates}>View update</button></div>
@@ -201,7 +214,7 @@
           tabindex="0" onkeydown={sizeKey} onpointerdown={e => e.currentTarget.setPointerCapture(e.pointerId)}
           onpointermove={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) resizeInspector(Math.round(drawerEl.getBoundingClientRect().right - e.clientX)); }}></div>
       {/if}
-      <LazyView load={loadInspector} label="Card inspector" />
+      <LazyView load={loadInspector} label="Card inspector" outcome={cardSheet ? sheetOutcome : null} />
     </aside>
   {/if}
 </div>

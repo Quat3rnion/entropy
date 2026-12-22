@@ -1,4 +1,5 @@
 <script>
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -58,11 +59,19 @@
     catch (error) { loadError = error; }
   }
   onMount(load);
+  // Rules count by value, so a change between Rows and JSON alone is not an edit.
+  let original = '';
+  const ruleValue = () => { if (!asJson) return rows; try { return JSON.parse(rules); } catch { return rules; } };
+  const editorState = () => JSON.stringify([draft, assignmentText, ruleValue()]);
+  const profileDraft = {scope: 'view', label: 'profile', dirty: () => !!draft && editorState() !== original, discard: () => { draft = null; }};
+  onMount(() => registerDraft(profileDraft));
+  onMount(() => registerDraft({scope: 'view', label: 'general profile settings', dirty: () => !!general && !!generalRow && (general.memory_mode !== generalRow.memory_mode || general.context_mode !== generalRow.context_mode || general.turn_meter !== !!generalRow.turn_meter), discard: () => resetGeneral(generalRow)}));
 
   // 2.03: the editor opens below the list. Create, Edit and Clone move the focus to its name field; Cancel and Save give it back.
   let trigger = null, createBtn = $state();
   function close() { draft = null; returnFocus(trigger, createBtn); }
   function edit(row, clone = false, event) {
+    if (!allowDiscard(profileDraft)) return;
     trigger = opener(event); revealEditor('profile-editor');
     writeError = ''; nameTouched = false;
     cloning = clone;
@@ -78,6 +87,7 @@
       permissions: {default: row?.permissions?.default ?? 'deny', order: row?.permissions?.order ?? 'last_match'}
     };
     rows = structuredClone($state.snapshot(row?.permissions?.rules ?? [])); rules = JSON.stringify(rows, null, 2); asJson = false; jsonErr = ''; sums = [];
+    original = editorState();
   }
   async function write(action, message, target) {
     writeError = '';

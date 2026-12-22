@@ -1,7 +1,8 @@
 <script>
+  import {registerDraft} from '../lib/unsaved.js';
   // The controller evaluates and enforces the rules. The preview below only mirrors its rule so the operator can see which rule would win.
   import InfoNote from './InfoNote.svelte';
-  import {tick, untrack} from 'svelte';
+  import {onMount, tick, untrack} from 'svelte';
   import RulePicker from './RulePicker.svelte';
   import {isAgentChange} from '../lib/agentChangeReview.js';
   import {ui, submit, need, projectLabel} from '../lib/store.svelte.js';
@@ -74,6 +75,8 @@
     return () => { request++; };
   });
   $effect(() => { ondirty?.(dirty); });
+  // In the agent dialog the dialog owns the question. Here, another agent or section asks before the edited rules are lost.
+  onMount(() => embedded ? undefined : registerDraft({scope: 'policy', get label() { return `tool policy of ${agent}`; }, dirty: () => dirty && !readOnly, discard: () => { def = saved.default; rules = saved.rules.map(r => ({...r})); }}));
 
   async function save() {
     if (!agent || !saved || adminNeed || ui.busy || reloadingDraft || problem || !(dirty || firstSave)) return;

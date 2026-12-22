@@ -1,4 +1,5 @@
 <script>
+  import {registerDraft} from '../lib/unsaved.js';
   import {onMount} from 'svelte';
   import {api, enc, put, post} from '../lib/api.js';
   import {ui, need, submit, refreshBoard, refreshDetail, cardSpendingOf} from '../lib/store.svelte.js';
@@ -38,6 +39,7 @@
     finally { if (token === readToken) loaded = true; }
   }
   onMount(() => { load(); return () => { readToken++; }; });
+  onMount(() => registerDraft({get scope() { return project ? 'view' : 'card'; }, label: 'spending limits', dirty: () => !!dirty && !role, discard: () => apply(row)}));
   async function stage(once) {
     if (role || ui.busy || reviewing || (!once && (problem || !dirty))) return;
     const token = ++readToken;

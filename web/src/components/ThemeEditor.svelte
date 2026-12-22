@@ -1,4 +1,6 @@
 <script>
+  import {onMount} from 'svelte';
+  import {registerDraft} from '../lib/unsaved.js';
   // Custom theme editor (M7.35): every token, grouped, with a colour picker and the exact value; a live preview pane (a chat turn with tool
   // rows, a card, notes, buttons and the chart colours) painted with the draft tokens only, so the page keeps its own theme while editing;
   // and the contrast checks of lib/themes.js beside the tokens they involve. Below WCAG AA the save needs a confirmation; a high contrast
@@ -17,6 +19,8 @@
   const invalid = $derived(TOKENS.filter(k => !isColor(values[k])));
   const tokens = $derived(Object.fromEntries(TOKENS.map(k => [k, isColor(values[k]) ? values[k].trim() : start.tokens[k]])));
   const draft = $derived({...start, name: name.trim(), mode, contrast: aaa ? 'aaa' : 'aa', tokens});
+  const initial = JSON.stringify($state.snapshot(draft));
+  onMount(() => registerDraft({scope: 'view', label: 'custom theme', dirty: () => JSON.stringify(draft) !== initial, discard: () => oncancel?.()}));
   const checks = $derived(contrastChecks(draft));
   const failing = $derived(checks.filter(c => !c.pass));
   const byToken = $derived.by(() => {

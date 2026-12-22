@@ -2,7 +2,8 @@
   import InfoNote from './InfoNote.svelte';
   import ThemeSettings from './ThemeSettings.svelte';
   import PluginsView from './PluginsView.svelte';
-  import {onMount, tick} from 'svelte';
+  import {onMount, tick, untrack} from 'svelte';
+  import {leaveDrafts} from '../lib/unsaved.js';
   import UpdatesPanel from './UpdatesPanel.svelte';
   import AccessPanel from './AccessPanel.svelte';
   import PairingPanel from './PairingPanel.svelte';
@@ -44,6 +45,8 @@
 
   import {PUBLISH_POLICIES} from '../lib/review.js';
   import {fireworkAudio} from '../lib/fireworkAudio.js';
+  import SettingsDraftStatus from './SettingsDraftStatus.svelte';
+  import {track, rebase, accept, isDirty, conflictOf} from '../lib/settingsDraft.js';
   import SettingsActions from './SettingsActions.svelte';
   import {CC_GROUPS, sectionTopics, subsectionFor, focusSection} from '../lib/settingsSections.js';
   // Every group says whose setting it is (lib/settingsSections.js; the command palette lists the same sections).
@@ -51,8 +54,15 @@
   // Sections whose changes need the admin role while sign-in is on (lib/auth.js mirrors the controller's table).
   const ADMIN_CC = ['providers', 'agents', 'permissions', 'lsp', 'schedules'];
   // Setting names are indexed too: panels are mounted on demand, so DOM search misses them.
-  const activeGroup = $derived(GROUPS.find(g => g[3].some(([id]) => id === ui.cc)));
-  const scope = $derived(['providers', 'permissions'].includes(ui.cc) ? 'Global' : activeGroup?.[1]);
+  // The page shows `section`. The section list, the palette and links in other panels set ui.cc; when an open form has unsaved changes, the
+  // operator is asked before that form is removed, and ui.cc goes back when they stay.
+  let section = $state(ui.cc);
+  $effect.pre(() => {
+    const next = ui.cc;
+    untrack(() => { if (next !== section) { if (leaveDrafts()) section = next; else ui.cc = section; } });
+  });
+  const activeGroup = $derived(GROUPS.find(g => g[3].some(([id]) => id === section)));
+  const scope = $derived(['providers', 'permissions'].includes(section) ? 'Global' : activeGroup?.[1]);
   const access = $derived.by(() => {
     const auth = ui.auth;
     if (auth.error || auth.absent) return 'Role unavailable';
@@ -72,13 +82,14 @@
     const request = ui.ccFocus;
     if (!request) return;
     ui.ccFocus = null;
-    if (request.section === ui.cc && (document.activeElement === document.body || document.activeElement === request.opener)) {
+    if (request.section === section && (document.activeElement === document.body || document.activeElement === request.opener)) {
       focusSection(request.section, request.heading);
     }
   });
   async function chooseSection(id) {
     ui.cc = id;
     await tick();
+    if (section !== id) return; // the operator kept unsaved changes
     // A search that names one panel of the section (run budget, repository map, ...) moves focus to that panel (2.13).
     focusSection(id, query.trim() ? subsectionFor(id, terms) : undefined);
   }
@@ -103,9 +114,16 @@
   const settingsPath = $derived(`/projects/${enc(ui.project)}/settings`);
   const currentPolicy = $derived(ui.settings?.publish_policy);
   const policyNeed = $derived(need('PATCH', settingsPath));
-  let policyChoice = $state(''), policyError = $state(''), savingPolicy = $state(false), savedPolicy = $state(false);
-  function resetPolicy() { policyChoice = currentPolicy ?? ''; policyError = ''; savedPolicy = false; }
-  $effect(() => { ui.project; resetPolicy(); });
+  // The unsaved choice survives a board poll and a change that another operator saves (settingsDraft.js).
+  let policy = $state(track(undefined, '')), policyError = $state(''), savingPolicy = $state(false), savedPolicy = $state(false);
+  const policyChoice = $derived(policy.value ?? '');
+  const policyDirty = $derived(isDirty(policy, currentPolicy));
+  const policyConflict = $derived(conflictOf(policy, currentPolicy) ? `publication mode ${PUBLISH_POLICIES[currentPolicy]?.label ?? currentPolicy}` : '');
+  $effect(() => {
+    const saved = currentPolicy, project = ui.project;
+    untrack(() => { if (policy.project !== project) { policyError = ''; savedPolicy = false; } policy = rebase(policy, saved, project); });
+  });
+  function resetPolicy() { policy = track(currentPolicy, ui.project); policyError = ''; savedPolicy = false; }
   async function savePolicy() {
     if (ui.busy || policyNeed || !PUBLISH_POLICIES[policyChoice] || policyChoice === currentPolicy) return;
     const path = settingsPath, publish_policy = policyChoice;
@@ -124,7 +142,7 @@
   const lat = $derived(ui.health?.error ? 'bad' : level(ui.health?.ms, THRESHOLDS.latencyMs));
   const plain = typeof location !== 'undefined' && location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 
-  onMount(() => { refreshHealth(); refreshUsage(); loadAllSessions(); if (ui.cc !== 'notifications') countUnread(); });
+  onMount(() => { refreshHealth(); refreshUsage(); loadAllSessions(); if (section !== 'notifications') countUnread(); });
 </script>
 
 <div class="stack">
@@ -140,7 +158,7 @@
         {#each matches as [name, scope, why, items] (name)}
           <div class="group" data-group={name}><div class="gh"><span class="eyebrow">{name}</span><span class="badge plain scope-badge" data-scope-badge title={why}>{scope}</span></div>
             {#each items as [id, label] (id)}
-              <button aria-current={ui.cc === id ? 'page' : undefined} onclick={() => chooseSection(id)}>{label}{#if id === 'receipts' && ui.receipts.length}<span class="count">{ui.receipts.length}</span>{:else if id === 'notifications' && unread}<span class="count" data-unread>{unread}</span>{/if}</button>
+              <button aria-current={section === id ? 'page' : undefined} onclick={() => chooseSection(id)}>{label}{#if id === 'receipts' && ui.receipts.length}<span class="count">{ui.receipts.length}</span>{:else if id === 'notifications' && unread}<span class="count" data-unread>{unread}</span>{/if}</button>
             {/each}
           </div>
         {/each}
@@ -151,7 +169,7 @@
     {#if activeGroup}
       <div class="cc-context" data-cc-context>
         <div class="cluster">
-          <strong>{activeGroup[3].find(([id]) => id === ui.cc)?.[1]}</strong>
+          <strong>{activeGroup[3].find(([id]) => id === section)?.[1]}</strong>
           <span class="badge plain">{scope}</span>
           {#if scope === 'Project' || scope === 'Global and project'}<span class="small wrap-any">{ui.project ? projectLabel(ui.project) : 'No project selected'}</span>{/if}
           {#if scope !== 'Browser only'}<span class="small">{access}</span>{/if}
@@ -159,8 +177,8 @@
         <button class="btn small ghost" onclick={findSetting}>Find setting</button>
       </div>
     {/if}
-    {#if ADMIN_CC.includes(ui.cc) && need('PUT', '/projects/id/settings')}<p class="note info slim" role="status" data-role-banner>Signed in as <b>{ui.auth.principal?.name}</b> ({ui.auth.principal?.role}). You can read this section. Changes that need the admin role are disabled.<RoleNeed need={need('PUT', '/projects/id/settings')} what="changes in this section" /></p>{/if}
-    {#if ui.cc === 'health'}
+    {#if ADMIN_CC.includes(section) && need('PUT', '/projects/id/settings')}<p class="note info slim" role="status" data-role-banner>Signed in as <b>{ui.auth.principal?.name}</b> ({ui.auth.principal?.role}). You can read this section. Changes that need the admin role are disabled.<RoleNeed need={need('PUT', '/projects/id/settings')} what="changes in this section" /></p>{/if}
+    {#if section === 'health'}
       <section class="panel" aria-labelledby="h-h">
         <header><h2 id="h-h">Controller health</h2>
           <span class="badge" data-tone={lat}><span class="shape" aria-hidden="true"></span>{ui.health?.error ? 'unreachable' : ui.health ? ui.health.status : 'checking'}</span></header>
@@ -182,10 +200,10 @@
         </div>
       </section>
 
-    {:else if ui.cc === 'updates'}
+    {:else if section === 'updates'}
       <UpdatesPanel />
 
-    {:else if ui.cc === 'security'}
+    {:else if section === 'security'}
       <section class="panel" aria-labelledby="s1-h">
         <header><h2 id="s1-h">Connection and trust</h2>
           <span class="badge" data-tone={ui.health?.error ? 'bad' : ui.health ? 'ok' : 'unknown'}><span class="shape" aria-hidden="true"></span>{ui.health?.error ? 'controller unreachable' : ui.health ? 'controller connected' : 'checking'}</span></header>
@@ -212,20 +230,20 @@
         </div>
       </section>
 
-    {:else if ui.cc === 'auth'}
+    {:else if section === 'auth'}
       <AccessPanel />
 
-    {:else if ui.cc === 'pairing'}
+    {:else if section === 'pairing'}
       <PairingPanel />
 
-    {:else if ui.cc === 'schedules'}
+    {:else if section === 'schedules'}
       <SchedulesPanel />
 
-    {:else if ui.cc === 'profiles'}
+    {:else if section === 'profiles'}
       {#if ui.project}{#key ui.project}<ProfilesPanel project={ui.project} />{/key}
       {:else}<p class="hint">Open a project to manage its profiles.</p>{/if}
 
-    {:else if ui.cc === 'spending'}
+    {:else if section === 'spending'}
       <section class="panel" aria-labelledby="spending-h">
         <header><h2 id="spending-h">Spending limits</h2>{#if ui.project}<span class="faint small">{projectLabel(ui.project)}</span>{/if}</header>
         <div class="body">
@@ -234,32 +252,32 @@
         </div>
       </section>
 
-    {:else if ui.cc === 'notifications'}
+    {:else if section === 'notifications'}
       <NotificationsPanel onunread={n => (unread = n)} />
-    {:else if ui.cc === 'forge-activity'}
+    {:else if section === 'forge-activity'}
       {#if ui.project}{#key ui.project}<ForgeFeedSettings project={ui.project} />{/key}
       {:else}<p class="hint">Open a project to set up forge activity.</p>{/if}
 
-    {:else if ui.cc === 'runtime'}
+    {:else if section === 'runtime'}
       <RuntimePanel />
 
-    {:else if ui.cc === 'resources'}
+    {:else if section === 'resources'}
       <ResourcesPanel />
 
-    {:else if ui.cc === 'lsp'}
+    {:else if section === 'lsp'}
       <LspPanel />
 
-    {:else if ui.cc === 'plugins'}
+    {:else if section === 'plugins'}
       <PluginsView packageFirst={true} />
 
-    {:else if ui.cc === 'receipts'}
+    {:else if section === 'receipts'}
       <section class="panel" aria-labelledby="r-h">
         <header><h2 id="r-h">This tab's action log {#if ui.receipts.length}<span class="count">{ui.receipts.length}</span>{/if}</h2><span class="badge plain">browser only</span></header>
         <div class="body flush"><div style="padding: var(--s-3) var(--s-4)"><p class="hint">Actions of this browser tab, in memory only.<InfoNote topic="the action log" data-log-note>Each row is an action this browser tab sent, with the controller's answer. It lives in memory and clears on reload. It is <b>not</b> the controller's event log, not the durable receipts that plugins leave (see Plugins), and not the delivery status of a message.</InfoNote></p></div>
           <Receipts limit={50} /></div>
       </section>
 
-    {:else if ui.cc === 'location'}
+    {:else if section === 'location'}
       <section class="panel" aria-labelledby="pl-h">
         <header><h2 id="pl-h">Project location</h2>{#if ui.project}<span class="faint small">{projectLabel(ui.project)}</span>{/if}</header>
         <div class="body">
@@ -287,7 +305,7 @@
       </section>
       {#if ui.health?.platform !== 'android_local'}<SshNote />{/if}
 
-    {:else if ui.cc === 'project'}
+    {:else if section === 'project'}
       <section class="panel cc-fields" aria-labelledby="p-h">
         <header><h2 id="p-h">Publication policy</h2></header>
         <div class="body">
@@ -299,14 +317,15 @@
             {:else}
               <form class="form cc-divider" onsubmit={e => { e.preventDefault(); savePolicy(); }}>
                 <label class="field"><span>Publication mode</span>
-                  <select class="narrow" bind:value={policyChoice} disabled={ui.busy} onchange={() => { policyError = ''; savedPolicy = false; }}>
+                  <select class="narrow" value={policyChoice} disabled={ui.busy} onchange={e => { policy = accept({...policy, value: e.currentTarget.value}, currentPolicy, ui.project); policyError = ''; savedPolicy = false; }}>
                     {#each Object.entries(PUBLISH_POLICIES) as [key, policy] (key)}
                       <option value={key}>{policy.label}</option>
                     {/each}
                   </select>
                 </label>
+                <SettingsDraftStatus conflict={policyConflict} />
                 {#if policyChoice !== currentPolicy}<p class="hint">{PUBLISH_POLICIES[policyChoice]?.detail}</p>{/if}
-                <SettingsActions label="Save publication policy" dirty={policyChoice !== currentPolicy} invalid={!PUBLISH_POLICIES[policyChoice]}
+                <SettingsActions label="Save publication policy" dirty={policyDirty} invalid={!PUBLISH_POLICIES[policyChoice]}
                   saving={savingPolicy} saved={savedPolicy} error={policyError} reset={resetPolicy} />
               </form>
             {/if}
@@ -325,25 +344,25 @@
       <RepoMapSettings />
       <ProjectRunBudget />
 
-    {:else if ui.cc === 'environments'}
+    {:else if section === 'environments'}
       <EnvironmentsPanel />
-    {:else if ui.cc === 'messaging'}
+    {:else if section === 'messaging'}
       {#key JSON.stringify([ui.auth.principal?.id, ui.auth.principal?.role, ui.auth.required, need('GET', '/messaging')])}
         <MessagingPanel />
       {/key}
-    {:else if ui.cc === 'agents'}
+    {:else if section === 'agents'}
       <AgentsView />
 
-    {:else if ui.cc === 'permissions'}
+    {:else if section === 'permissions'}
       <PermissionsView />
 
-    {:else if ui.cc === 'providers'}
+    {:else if section === 'providers'}
       <ProvidersView />
 
-    {:else if ui.cc === 'naming'}
+    {:else if section === 'naming'}
       <SessionNaming />
 
-    {:else if ui.cc === 'usage'}
+    {:else if section === 'usage'}
       <section class="panel" aria-labelledby="u-h">
         <header><h2 id="u-h">Usage, all sessions</h2><span class="cluster"><button class="btn small" onclick={() => { ui.view = 'stats'; setTimeout(() => document.getElementById('stats-prices')?.scrollIntoView({block: 'start'}), 400); }} data-open-stats>Open Stats and Prices</button><a class="btn small" href={apiUrl('/usage/export')} target="_blank" rel="noopener">Open raw usage export (JSON)</a></span></header>
         <div class="body">

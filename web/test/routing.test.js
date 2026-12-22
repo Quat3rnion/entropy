@@ -20,13 +20,18 @@ test('provider and model options come from the loaded list; a saved model that i
   assert.deepEqual(modelOptions(P, 'prv-1').map(o => o.value), ['big-1']); assert.deepEqual(modelOptions(P, 'prv-1', 'old').map(o => o.value), ['big-1', 'old']); assert.match(modelOptions(P, 'prv-1', 'old')[1].sub, /not on the provider record/); assert.deepEqual(modelOptions(P, 'none'), []); assert.deepEqual(modelOptions(P, 'prv-1', 'big-1').length, 1);
 });
 test('agent keys are the orchestrator, loaded agents and keys with a route, without repeats', () => {
-  const o = keyOptions({globals: [{name: 'worker'}], projectAgents: [{name: 'worker'}, {name: 'reviewer'}], routes: [{key: 'reviewer'}, {key: 'old'}]}); assert.deepEqual(o.map(x => x.value), ['orchestrator', 'worker', 'reviewer', 'old']); assert.equal(o[1].sub, 'global agent');
+  const o = keyOptions({globals: [{name: 'worker'}], projectAgents: [{name: 'worker'}, {name: 'reviewer'}], routes: [{key: 'reviewer'}, {key: 'old'}]}); assert.deepEqual(o.map(x => x.value), ['orchestrator', 'worker', 'reviewer', 'old']); assert.equal(o[1].label, 'Card worker (default)'); assert.match(o[1].sub, /name no agent/);
+  const p = keyOptions({project: {id: 'prj-1', name: 'Alpha'}, routes: [{key: 'prj-1'}]}); assert.deepEqual(p.map(x => [x.value, x.label]), [['orchestrator', 'orchestrator'], ['worker', 'Card worker (default)'], ['prj-1', 'Project Alpha']]);
 });
 test('a route says which agent it applies to and says when no loaded agent has that name', () => {
   const ctx = {globals: [{name: 'worker'}], projectAgents: [{name: 'reviewer'}]};
   assert.equal(routeApplies({key: 'orchestrator', project_id: null}, ctx).kind, 'orchestrator'); assert.match(routeApplies({key: 'orchestrator', project_id: 'p'}, ctx).text, /this project/);
-  assert.equal(routeApplies({key: 'worker', project_id: null}, ctx).text, 'global agent worker'); assert.equal(routeApplies({key: 'reviewer', project_id: 'p'}, ctx).text, 'agent reviewer in this project'); assert.equal(routeApplies({key: 'ghost', project_id: null}, ctx).kind, 'unknown');
+  assert.equal(routeApplies({key: 'auditor', project_id: null}, {globals: [{name: 'auditor'}]}).text, 'global agent auditor'); assert.equal(routeApplies({key: 'reviewer', project_id: 'p'}, ctx).text, 'agent reviewer in this project'); assert.equal(routeApplies({key: 'ghost', project_id: null}, ctx).kind, 'unknown');
   assert.equal(routeApplies({key: 'reviewer', project_id: null}, ctx).kind, 'unknown', 'a project agent name is not a global agent');
+});
+test('the default card worker and a project key say when a card run reads them', () => {
+  assert.equal(routeApplies({key: 'worker', project_id: null}).text, 'card runs that name no agent'); assert.equal(routeApplies({key: 'worker', project_id: 'p'}).text, 'card runs that name no agent in this project');
+  assert.match(routeApplies({key: 'prj-1', project_id: null}, {projects: [{id: 'prj-1', name: 'Alpha'}]}).text, /chat and card runs of project Alpha/);
 });
 test('routes split into global and project and filter for one project', () => {
   const l = [{key: 'a', project_id: null}, {key: 'b', project_id: 'p'}, {key: 'c', project_id: 'q'}]; assert.deepEqual(splitRoutes(l).global.map(r => r.key), ['a']); assert.deepEqual(splitRoutes(l).project.map(r => r.key), ['b', 'c']); assert.deepEqual(routesFor(l, 'p').map(r => r.key), ['a', 'b']); assert.deepEqual(splitRoutes(null), {global: [], project: []});

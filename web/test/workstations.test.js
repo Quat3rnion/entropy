@@ -106,3 +106,11 @@ test('OP-15 reset parts: without the overlay only Home can be reset, and Home is
   assert.deepEqual(resetPartsFor({overlay_available: false}).map(p => [p.value, p.disabled]), [['overlay', true], ['home', false], ['all', true]]);
   assert.equal(defaultPart({overlay_available: false}), 'home'); assert.equal(defaultPart({overlay_available: true}), 'overlay'); assert.equal(defaultPart({overlay_available: null}), 'overlay');
 });
+
+test('a restore without a known result keeps its request ID until the controller gives the result', async () => {
+  const {restoreRequestId, restoreUnconfirmed, restoreAnswered} = await import('../src/lib/workstations.js');
+  const id = restoreRequestId('p', 'a', 's'); assert.notEqual(restoreRequestId('p', 'a', 's'), id, 'nothing was sent yet');
+  restoreUnconfirmed('p', 'a', 's', id);
+  assert.equal(restoreRequestId('p', 'a', 's'), id); assert.notEqual(restoreRequestId('p', 'a', 'other'), id); assert.notEqual(restoreRequestId('p', 'b', 's'), id);
+  restoreAnswered('p', 'a', 's'); assert.notEqual(restoreRequestId('p', 'a', 's'), id);
+});

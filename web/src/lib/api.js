@@ -39,8 +39,15 @@ export function errorDetail(error) {
   return '';
 }
 
-function failure(message, {path, status = 0, body = {}, technical, name}) {
+// A write that got no answer from the controller can still be in progress or complete there. Such an error has err.unknown = true and this
+// sentence in its message, so no view reports it as a refusal and nothing sends the write again.
+const UNKNOWN_OUTCOME = 'The controller can still be working on it. Check the current state before you do it again.';
+/** True when the outcome of a request is not known: an api() error, or the message text that a view kept. */
+export const outcomeUnknown = error => (typeof error === 'string' ? error.includes(UNKNOWN_OUTCOME) : error?.unknown === true);
+
+function failure(message, {path, status = 0, body = {}, technical, name, unknown = false}) {
   const err = new Error(message);
+  err.unknown = unknown;
   if (name) err.name = name;
   err.status = status; err.path = path; err.detail = body; err.technical = technical;
   remember(message, technical);
@@ -81,7 +88,7 @@ export function apiPathOf(url) {
 }
 
 export async function api(path, options = {}) {
-  const timeout = options.timeout ?? 12000;
+  const timeout = options.timeout ?? 12000, write = (options.method ?? 'GET') !== 'GET';
   let res;
   try {
     res = await fetch(API + path, {
@@ -93,13 +100,19 @@ export async function api(path, options = {}) {
     // A caller that aborts its own request gets the AbortError back unchanged.
     if (e?.name === 'AbortError' && options.signal?.aborted) throw e;
     const timedOut = e?.name === 'TimeoutError';
-    throw failure(timedOut ? `The controller did not answer within ${Math.round(timeout / 1000)} seconds.` : 'The controller could not be reached. Check the connection and try again.',
-      {path, technical: `${path}: ${e?.message || e}`, name: timedOut ? 'TimeoutError' : undefined});
+    const late = `The controller did not answer within ${Math.round(timeout / 1000)} seconds.`;
+    const message = write ? `${timedOut ? late : 'The connection to the controller ended without an answer.'} ${UNKNOWN_OUTCOME}`
+      : timedOut ? late : 'The controller could not be reached. Check the connection and try again.';
+    throw failure(message, {path, technical: `${path}: ${e?.message || e}`, name: timedOut ? 'TimeoutError' : undefined, unknown: write});
   }
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     noteStatus(path, res.status);
-    throw failure(httpMessage(res.status, body, res.statusText), {path, status: res.status, body, technical: `${path} answered HTTP ${res.status}`});
+    const technical = `${path} answered HTTP ${res.status}`;
+    // A proxy gave up on the controller. An error of the controller itself has a reason in its body.
+    if (write && [502, 504, 524].includes(res.status) && !body?.error && !body?.message)
+      throw failure(`A proxy answered before the controller did. ${UNKNOWN_OUTCOME}`, {path, status: res.status, body, technical, unknown: true});
+    throw failure(httpMessage(res.status, body, res.statusText), {path, status: res.status, body, technical});
   }
   return res.json();
 }

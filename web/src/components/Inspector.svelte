@@ -47,6 +47,8 @@
   import {shortId, relTime, clock, redactText, runPresence, stallOf} from '../lib/format.js';
   import {runForAttempt, quickLabel, autoRunOffered} from '../lib/boardText.js';
 
+  // outcome: the result of the last action, given only while this inspector covers the page (App.svelte).
+  let {outcome = null} = $props();
   // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
   const QUICK = {draft: ['ready'], ready: ['pause'], running: ['review', 'pause'], paused: ['resume']};
   const NEEDS_WORKFLOW = new Set(['draft', 'triage', 'todo', 'blocked', 'review', 'done', 'canceled']);
@@ -157,6 +159,7 @@
         </div>
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
     </div>
+    {#if outcome}<div class="sheet-outcome" data-sheet-outcome>{@render outcome()}</div>{/if}
     {#if d?.errors?.length}<div class="note bad cluster between" role="alert" data-detail-errors><p>Some card details could not be read: {d.errors.join(' | ')}</p>
       <button type="button" class="btn small" disabled={retrying} onclick={retryDetail}>{retrying ? 'Retrying...' : 'Retry'}</button></div>{/if}
     {#if card}
@@ -326,6 +329,8 @@
 <style>
   .sticky-head { position: sticky; top: 0; z-index: var(--z-sticky); background: var(--bg); padding: var(--s-2) 0 var(--s-3); display: grid; gap: var(--gap-in); border-bottom: 1px solid var(--line); max-height: 40dvh; overflow: auto; }
   #insp-title { font-size: var(--fs-lg); line-height: 1.25; overflow-wrap: anywhere; }
+  .sheet-outcome { position: sticky; top: var(--head-size); z-index: var(--z-sticky); background: var(--bg); display: grid; gap: var(--gap-in); max-height: 30dvh; overflow: auto; overflow-wrap: anywhere; }
+  .sheet-outcome:not(:has(:global(.note))) { position: absolute; }
   .inspector { gap: var(--gap-in); }
   .inspector :global(:is(button,input,summary,select,textarea,[tabindex],details)) { scroll-margin-top: calc(var(--head-size) + var(--s-2)); }
   .inspector :global(.seg[role=tablist] > button) { justify-content: center; padding-inline: var(--s-1); flex: 1; }

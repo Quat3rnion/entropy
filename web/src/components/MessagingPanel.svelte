@@ -1,4 +1,5 @@
 <script>
+  import {registerDraft} from '../lib/unsaved.js';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -16,6 +17,7 @@
   let drafts = $state({}), pair = $state(null), actionError = $state(null);
   // A pairing command, unsaved user drafts and the test recipient belong to one account and its access.
   function forget() { pair = null; drafts = {}; recipient = ''; actionError = null; }
+  onMount(() => registerDraft({scope: 'view', label: 'messaging user settings', dirty: () => Object.keys(drafts).length > 0, discard: () => { drafts = {}; }}));
   // SettingsView remounts the whole panel when the account or its access changes.
   let accessGeneration = 0;
   const restriction = $derived(need('GET', '/messaging'));

@@ -13,7 +13,7 @@
   import {acpContinuation} from '../lib/acp.js';
   import Tabs from './Tabs.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {ui, need, submit, togglePin, toggleArchive, refreshAgents, refreshStalled, cards, projectLabel, openProject} from '../lib/store.svelte.js';
+  import {ui, need, submit, togglePin, toggleArchive, selectCard, refreshAgents, refreshStalled, cards, projectLabel, openProject} from '../lib/store.svelte.js';
   import UsageRing from './UsageRing.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import {meterSpendingPath} from '../lib/spending.js';
@@ -48,7 +48,7 @@
   import ToolGroup from './ToolGroup.svelte';
   import {api, post, enc, apiUrl} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionLabel, sessionRows, splitInjections, redactText, liveSession, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
-  import {sessionSearchPath, searchProblem, searchCursor, SESSION_SEARCH_PAGE, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
+  import {sessionSearchPath, searchProblem, searchCursor, SESSION_SEARCH_PAGE, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions, isReviewerSession, reclaimText, reclaimFormError, reclaimTargets, RECLAIM_DEFAULT_SECS, RECLAIM_MAX_SECS, RECLAIM_MAX_LIMIT} from '../lib/sessions.js';
   import {stopReceiptMessage} from '../lib/stopReceipt.js';
   import StalledMark from './StalledMark.svelte';
 
@@ -62,9 +62,11 @@
   let traceDetail = $state({}), traceDetailErr = $state({}), myTrace = $state(undefined), myTraceErr = $state(''), traceLookupTok = 0;
   let goal = $state(''), agent = $state(''), showNew = $state(false);
   let found = $state(null), foundErr = $state(''), rcErr = $state({id: '', msg: ''});
-  let runs = $state(null), runsErr = $state(''), runSel = $state(''), runScope = $state('project'), hbNote = $state('operator heartbeat'), reclaimSecs = $state(60), reclaimLimit = $state(2), reclaimed = $state(null);
+  let runs = $state(null), runsErr = $state(''), runSel = $state(''), runScope = $state('project'), hbNote = $state('operator heartbeat'), reclaimSecs = $state(RECLAIM_DEFAULT_SECS), reclaimLimit = $state(2), reclaimed = $state(null), reclaimNote = $state('');
   let b = $state({recipients: [], body: ''}), receipts = $state(null);
   const sel = $derived((list ?? []).find(s => s.id === ui.session) ?? (found ?? []).find(s => s.id === ui.session));
+  // The list poll replaces the session objects. Child panels get these values, so a poll does not restart them or clear typed text.
+  const selId = $derived(sel?.id ?? ''), selProject = $derived(sel?.project ?? '');
   const live = liveSession;
   const reviewerSession = $derived(isReviewerSession(ui.session));
   const reconcileOutcomes = $derived(reviewerSession ? RECONCILE_OUTCOMES.filter(o => o !== 'completed') : RECONCILE_OUTCOMES);
@@ -120,6 +122,14 @@
   // The controller refuses a threshold that is not a whole number from 1 to its bound; the form says so
   // before the request goes out instead of sending 0, a fraction or an overflowing value.
   const reclaimErr = $derived(reclaimFormError(reclaimSecs, reclaimLimit));
+  // The controller applies Reclaim to every project. The form follows the scope of the list above it: it shows each run that it will mark, and
+  // it stays off while the controller would also mark runs that this scope does not show.
+  const stale = $derived(reclaimErr ? [] : reclaimTargets(runs, reclaimSecs, ui.now));
+  const staleHere = $derived(stale.filter(r => shownRuns.some(x => x.id === r.id)));
+  const staleElsewhere = $derived(stale.length - staleHere.length);
+  const reclaimNeed = $derived(need('POST', '/runs/reclaim'));
+  const canReclaim = $derived(!ui.busy && !reclaimNeed && !reclaimErr && staleHere.length > 0 && !staleElsewhere);
+  const openRunCard = id => { ui.view = 'board'; if (ui.view === 'board') selectCard(id, 'overview'); };
   const cardTitle = id => ui.board?.cards.find(c => c.id === id)?.title ?? shortId(id);
   const shownRuns = $derived((runs ?? []).filter(r => runScope === 'all' || !ui.project || cardIds.has(r.card_id)));
   // The selected run is resolved inside the shown list: after a project switch a run of another project
@@ -256,7 +266,16 @@
   }, 'Session created.');
   const heartbeat = () => submit(async () => { await post(`/runs/${enc(run.id)}/heartbeat`, {note: hbNote}); await loadRuns(); }, 'Heartbeat recorded.');
   const terminal = kind => submit(async () => { await post(`/runs/${enc(run.id)}/terminal`, {kind}); await loadRuns(); }, `Run marked ${kind}.`);
-  const reclaim = () => { if (reclaimErr) return; return submit(async () => { reclaimed = await post('/runs/reclaim', {timeout_secs: Number(reclaimSecs), failure_limit: Number(reclaimLimit)}); await Promise.all([loadRuns(), loadList()]); }, 'Reclaim finished.'); };
+  async function reclaim() {
+    if (!canReclaim) return;
+    const agreed = new Set(staleHere.map(r => r.id));
+    reclaimed = null; reclaimNote = '';
+    await loadRuns();
+    if (runsErr) { reclaimNote = 'The runs could not be read again, so nothing was marked. Try again.'; return; }
+    if (reclaimTargets(runs, reclaimSecs, Date.now()).some(r => !agreed.has(r.id))) { reclaimNote = 'More runs match now, so nothing was marked. Check the list, then select Reclaim again.'; return; }
+    await submit(async () => { reclaimed = await post('/runs/reclaim', {timeout_secs: Number(reclaimSecs), failure_limit: Number(reclaimLimit)}); }, 'Reclaim finished.');
+    await Promise.all([loadRuns(), loadList()]);
+  }
   // The same sender name the Conversations view uses: the signed-in principal, or operator without auth.
   const sender = $derived(ui.auth?.principal?.name || 'operator');
   const broadcast = () => submit(async () => {
@@ -476,7 +495,7 @@
           <div class="toolbar sd-tabs"><Tabs tabs={sTabs} bind:value={() => sTab, value => { if (value !== sTab && leaveDrafts('session')) sTab = value; }} label="Session detail" idPrefix="sdt" /></div>
           <div id="sdt-panel" role="tabpanel" aria-labelledby="sdt-{sTab}" tabindex="-1" class="stack">
           {#if sTab === 'conversations'}
-            {#key sel.id}<ConversationsView project={sel.project || ui.project} session={sel.id} />{/key}
+            {#key sel.id}<ConversationsView project={selProject || ui.project} session={selId} />{/key}
           {:else}
           <section class="panel" aria-labelledby="tr-h">
             <header><h2 id="tr-h">Transcript</h2>
@@ -518,11 +537,11 @@
           </div>
 
           {#if continuation === 'ready' && !trErr && !parentOf && !reviewerSession && sel.project}
-            {#key sel.id}<AcpPrompt project={sel.project} session={sel} onstart={openAcp} />{/key}
+            {#key sel.id}<AcpPrompt project={selProject} session={sel} onstart={openAcp} />{/key}
           {/if}
           {#if sel.project}
             <div class="panel"><div class="body">
-              {#key sel.id}<TransferredFiles project={sel.project} session={sel.id} />{/key}
+              {#key sel.id}<TransferredFiles project={selProject} session={selId} />{/key}
             </div></div>
           {/if}
 
@@ -561,8 +580,8 @@
           {#if !reviewerSession && !transcript?.some(t => t.role === 'acp_session' || t.role === 'acp_starting')}<section class="panel" aria-labelledby="ct-h">
             <header><h2 id="ct-h">Steer or queue a message</h2></header>
             <div class="body">
-              {#if live(sel)}{#key sel.id}<RunGuidance session={sel.id} showStop={false} />{/key}
-              {:else}{#if pendingQueue(inj).length}<PendingQueue session={sel.id} />{/if}<p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
+              {#if live(sel)}{#key sel.id}<RunGuidance session={selId} showStop={false} />{/key}
+              {:else}{#if pendingQueue(inj).length}<PendingQueue session={selId} />{/if}<p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
               <InfoNote topic="steer, queue and stop">Steer interrupts the current turn. Queue starts a new turn after the current turn ends. Stop ends the session.</InfoNote>
             </div>
           </section>{/if}
@@ -661,11 +680,26 @@
     <section class="panel" aria-labelledby="rc-h">
       <header><h2 id="rc-h">Reclaim stale runs</h2></header>
       <div class="body">
-        <form class="inline-form" onsubmit={e => { e.preventDefault(); reclaim(); }}>
+        <p class="hint">A run reports before each tool call. A long build or model answer can be silent for several minutes and still work.</p>
+        <form class="inline-form" onsubmit={e => e.preventDefault()}>
           <label class="field"><span>Stale after (seconds)</span><input type="number" min="1" max={RECLAIM_MAX_SECS} bind:value={reclaimSecs}></label>
           <label class="field"><span>Failure limit</span><input type="number" min="1" max={RECLAIM_MAX_LIMIT} bind:value={reclaimLimit}></label>
-          <ConfirmButton label="Reclaim" confirmLabel="Confirm reclaim" disabled={ui.busy || !!reclaimErr} onconfirm={reclaim} /></form>
+          <ConfirmButton label="Reclaim" confirmLabel="Confirm reclaim" disabled={!canReclaim} onconfirm={reclaim} /><RoleNeed need={reclaimNeed} what="reclaiming runs" /></form>
         {#if reclaimErr}<p class="note bad" role="alert" data-reclaim-error>{reclaimErr}</p>{/if}
+        {#if !reclaimErr && Number(reclaimSecs) < RECLAIM_DEFAULT_SECS}<p class="hint warn-t" data-reclaim-short>Less than 10 minutes can match runs that still work.</p>{/if}
+        {#if !reclaimErr && runs}
+          {#if staleHere.length}
+            <div class="note warn stack tight" data-reclaim-affected>
+              <p><b>{staleHere.length} {staleHere.length === 1 ? 'run matches' : 'runs match'} now.</b> Reclaim marks each one as failed and stops its guarded commands. Its card keeps its status until you release it, or is blocked at the failure limit.</p>
+              <ul class="plain stack tight">
+                {#each staleHere as r (r.id)}<li class="small wrap-any" data-reclaim-run={r.id}>{#if cardIds.has(r.card_id)}<button type="button" class="link" onclick={() => openRunCard(r.card_id)}>{cardTitle(r.card_id)}</button>{:else}{cardTitle(r.card_id)} <span class="faint">(not in this project)</span>{/if}
+                  <span class="faint">last report {relTime(r.last_heartbeat, ui.now)}, {r.failures} {r.failures === 1 ? 'failure' : 'failures'}.{' '}</span>{#if r.failures + 1 >= Number(reclaimLimit)}<b>Its card will be blocked.</b>{/if}</li>{/each}
+              </ul>
+            </div>
+          {:else}<p class="hint" role="status" data-reclaim-none>{runScope === 'all' ? 'No run' : 'No run of this project'} was silent for this time.</p>{/if}
+          {#if staleElsewhere}<p class="note warn" data-reclaim-elsewhere>{staleElsewhere} {staleElsewhere === 1 ? 'run' : 'runs'} outside this list also {staleElsewhere === 1 ? 'matches' : 'match'}, and the controller applies Reclaim to every project. So Reclaim is off here. Open a stalled card to release only that card, or choose All runs to see every run first.</p>{/if}
+        {/if}
+        {#if reclaimNote}<p class="note warn" role="status" data-reclaim-note>{reclaimNote}</p>{/if}
         {#if reclaimed}<p class="note {reclaimed.blocked?.length ? 'warn' : 'ok'}" role="status" data-reclaimed>{reclaimText(reclaimed)}</p>{/if}
       </div>
     </section>

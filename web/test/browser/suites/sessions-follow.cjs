@@ -39,6 +39,14 @@ const badge = t => t.page.locator('[data-detail-status]');
 const quiet = ms => new Promise(r => setTimeout(r, ms));
 
 module.exports = suite('sessions-follow', [
+  {name: 'a typed message and a guidance text stay when the session list polls', ...spec, fn: async t => {
+    const st = fakeSessions(t, [{id: 'ses-typed', goal: 'Typed goal', status: 'running', entries: [entry(0)]}]);
+    await openRow(t, 'Typed goal');
+    await t.page.getByRole('tab', {name: /^Conversations/}).click(); await t.page.locator('[data-new-message]').click();
+    const body = t.page.locator('[data-compose-body]'); await body.fill('Keep this text');
+    st.set('ses-typed', {updated_at: iso(9)}); await t.page.waitForResponse(/\/api\/sessions(\?|$)/); await t.page.waitForResponse(/\/api\/sessions(\?|$)/); await t.page.waitForTimeout(300);
+    assert.equal(await body.count(), 1, 'the poll closed the message form'); assert.equal(await body.inputValue(), 'Keep this text');
+  }},
   {...spec, viewports: ['desktop', 'mobile'], name: 'sessions-follow: a finished session is read once and stays quiet; Refresh reads it again', fn: async t => {
     const st = fakeSessions(t, [{id: 'ses-sf-done', goal: 'Finished audit', status: 'completed', entries: [entry(1), entry(2), entry(3)]}]);
     await openRow(t, 'Finished audit');

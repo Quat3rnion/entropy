@@ -1,5 +1,6 @@
 <script>
-  import {untrack} from 'svelte';
+  import {registerDraft} from '../lib/unsaved.js';
+  import {onMount, untrack} from 'svelte';
   import Combo from './Combo.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import {api, enc, put} from '../lib/api.js';
@@ -23,6 +24,7 @@
   let row = $state(), rows = $state([]), choice = $state(DEFAULT_ENVIRONMENT);
   let readError = $state(''), missing = $state(false), writeError = $state(''), loading = $state(true);
   let read = 0;
+  onMount(() => registerDraft({get scope() { return cardId !== null ? 'card' : 'view'; }, label: 'environment selection', dirty: () => !!row && !role && choice !== (row.environment_id ?? DEFAULT_ENVIRONMENT), discard: () => { choice = row.environment_id ?? DEFAULT_ENVIRONMENT; }}));
   const options = $derived(environmentOptions(cardId !== null ? rows : projectRows ?? [], cardId !== null ? 'Project default' : 'Bubblewrap (default)'));
 
   async function load(endpoint, projectId, isCard, background = false) {

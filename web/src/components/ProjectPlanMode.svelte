@@ -40,7 +40,7 @@
         <label class="check"><input type="checkbox" checked={field.value} disabled={ui.busy || !!role} onchange={e => { field = accept({...field, value: e.currentTarget.checked}, current, ui.project); error = ''; }}> Require a plan before changes</label>
         <SettingsDraftStatus {conflict} />
         <div class="cluster"><button class="btn" disabled={ui.busy || !!role || !dirty}>Save plan mode</button>
-          <SettingsDraftStatus {dirty} disabled={ui.busy} discard={() => { field = track(current, ui.project); error = ''; }} />
+          <SettingsDraftStatus label="plan mode" {dirty} disabled={ui.busy} discard={() => { field = track(current, ui.project); error = ''; }} />
           <RoleNeed need={role} what="changing project plan mode" /></div>
       </form>
     {/if}

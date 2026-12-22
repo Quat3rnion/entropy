@@ -62,7 +62,7 @@
         <SettingsDraftStatus {conflict} />
         <div class="cluster">
           <button class="btn" disabled={disabled || !dirty}>{saving ? 'Saving…' : 'Save automatic retry'}</button>
-          <SettingsDraftStatus {dirty} disabled={saving} discard={() => { field = track(current, project); message = error = ''; }} />
+          <SettingsDraftStatus label="automatic retry" {dirty} disabled={saving} discard={() => { field = track(current, project); message = error = ''; }} />
           <RoleNeed need={role} what="changing automatic retry" />
         </div>
       </form>

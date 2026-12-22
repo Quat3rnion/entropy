@@ -6,17 +6,19 @@
   import RoleNeed from './RoleNeed.svelte';
   import Tabs from './Tabs.svelte';
   import ViewIcon from './ViewIcon.svelte';
-  import {api, post} from '../lib/api.js';
+  import {api, post, outcomeUnknown} from '../lib/api.js';
   import {ui, submit, need} from '../lib/store.svelte.js';
   import {shortId, redactText} from '../lib/format.js';
-  import {mapWorkstationSnapshots, newRestoreRequestId, workstationPath, fmtBytes, pctText,
+  import {mapWorkstationSnapshots, restoreRequestId, restoreAnswered, restoreUnconfirmed, workstationPath, fmtBytes, pctText,
     resetPartsFor, defaultPart, resetPart, exitText, exitTone} from '../lib/workstations.js';
 
   // The parent keys this inspector by project and agent, not by the response object.
   let {w, project, revision, load} = $props();
   let section = $state('overview'), choice = $state(''), message = $state(''), failure = $state('');
   let snapshots = $state(null), snapshotError = $state(''), snapshotRevision = $state(0);
-  let confirm = $state(null);
+  let confirm = $state(null), running = $state(''), unknown = $state('');
+  // The controller stops each archive program after 30 seconds. Wait longer than the controller does.
+  const WRITE_TIMEOUT = 120000;
   let active = true;
   onDestroy(() => { active = false; });
   const tabs = $derived([
@@ -39,7 +41,7 @@
     const action = confirm;
     confirm = null;
     if (action.op === 'reset') perform('reset', 'Reset', {part:action.part.value}, `${action.part.label} of ${w.agent} reset.`, `${action.part.label} of the workstation of ${w.agent} reset.`);
-    else perform('snapshots/restore', 'Restore', {id:action.id, request_id:newRestoreRequestId()}, `Snapshot restored: ${action.id}`, `Snapshot of the workstation of ${w.agent} restored.`);
+    else perform('snapshots/restore', 'Restore', {id:action.id, request_id:restoreRequestId(project, w.agent, action.id)}, `Snapshot restored: ${action.id}`, `Snapshot of the workstation of ${w.agent} restored.`);
   }
 
   $effect(() => {
@@ -57,11 +59,31 @@
 
   function perform(op, label, body, success, receipt) {
     const url = path(op);
-    message = ''; failure = '';
+    const agent = w.agent, restore = op === 'snapshots/restore';
+    message = failure = unknown = '';
     return submit(async () => {
       let response;
-      try { response = await post(url, body); }
-      catch (e) { failure = `${label} failed: ${e.message}`; throw e; }
+      running = label;
+      try {
+        response = await post(url, body, WRITE_TIMEOUT);
+        if (restore) restoreAnswered(project, agent, body.id);
+      } catch (e) {
+        if (outcomeUnknown(e)) {
+          if (restore) restoreUnconfirmed(project, agent, body.id, body.request_id);
+          unknown = `The result of ${label} is not known. ${e.message}${restore ? ' If you restore this snapshot again, the panel sends the same request, and the controller does not run it twice.' : ''}`;
+          // Show what the controller has now. This sends no write.
+          if (active && project === ui.project) { snapshotRevision++; await load(); }
+          throw e;
+        }
+        // "In use" can be this same restore, so an unconfirmed request keeps its ID.
+        const recorded = restore && e.status === 409 && /already recorded/.test(e.message);
+        if (restore && (recorded || e.status !== 409)) restoreAnswered(project, agent, body.id);
+        if (recorded) {
+          message = RECORDED; snapshotRevision++; await load();
+          return {recorded: true};
+        }
+        failure = `${label} failed: ${e.message}`; throw e;
+      } finally { running = ''; }
       if (project !== ui.project) return;
       if (!active) {
         if (op !== 'snapshot') await load();
@@ -74,8 +96,9 @@
         message = success;
         await load();
       }
-    }, receipt, w.agent);
+    }, r => (r?.recorded ? RECORDED : receipt), w.agent);
   }
+  const RECORDED = 'The controller already has a record of this restore request. It did not run it again. Check the files of the workstation.';
 </script>
 
 <section class="stack" data-inspector={w.agent} aria-labelledby="ws-agent">
@@ -102,6 +125,8 @@
   <div class="sections">
     <Tabs {tabs} bind:value={section} label="Workstation sections" idPrefix="ws" />
   </div>
+  {#if running}<p class="note info slim" role="status" data-ws-running>{running} is in progress. A large home can take a minute. The controller continues if you leave this page.</p>{/if}
+  {#if unknown}<p class="note warn slim" role="status" data-ws-unknown>{unknown}</p>{/if}
   {#if failure}<p class="note bad slim" role="alert" data-row-error>{failure}</p>{/if}
   {#if message}<p class="note ok slim" role="status" data-ws-snapshot={message.startsWith('Snapshot taken:') || undefined} data-ws-done>{message}</p>{/if}
   <div class="stack" role="tabpanel" id="ws-panel" aria-labelledby="ws-{section}" tabindex="0">

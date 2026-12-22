@@ -15,6 +15,8 @@
   const path = $derived(`/projects/${enc(project)}/acp/prompt`);
   const need = $derived(blockOf(ui.auth, 'POST', path, {signedIn: true}));
   const options = $derived((agents ?? []).map(a => ({value: a.name, label: a.name, sub: a.command})));
+  // A poll replaces the session object; the model list must not start again for the same session.
+  const sessionId = $derived(session?.id);
   const selected = $derived(session?.agent ?? (!registryError && options.some(o => o.value === agent) ? agent : ''));
   const ready = $derived(project && selected && !need && !ui.busy && !blocked && prompt.trim());
   onMount(async () => {
@@ -62,7 +64,7 @@
         <Combo label="Profile" bind:value={profile} clearable options={profileOptions(profiles)} loading={!profiles && !profileError}
           error={profileError} placeholder="General (default)" empty="No active profiles." disabled={ui.busy} />
       {/if}
-      <AcpModelPicker {project} agent={selected} {profile} sessionId={session?.id}
+      <AcpModelPicker {project} agent={selected} {profile} {sessionId}
         disabled={ui.busy || !!need} bind:modelId bind:blocked />
       <label class="field"><span>{session ? 'Follow-up prompt' : 'Prompt'}</span>
         <textarea rows={session ? 3 : 5} required bind:value={prompt} disabled={ui.busy || !!need}></textarea>

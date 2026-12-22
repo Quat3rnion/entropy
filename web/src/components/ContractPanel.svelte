@@ -4,11 +4,12 @@
   import InfoNote from './InfoNote.svelte';
   import StatusMark from './StatusMark.svelte';
   import {contractFrom, contractRows, relTime} from '../lib/format.js';
-  import {checkState} from '../lib/checks.js';
+  import {checkState, uncountedChecks, RECORDED_CHECKS} from '../lib/checks.js';
   import {ui} from '../lib/store.svelte.js';
   let {events, checks, compact = false} = $props();
   const contract = $derived(events ? contractFrom(events) : null);
   const rows = $derived(contractRows(contract?.checks ?? [], checks ?? [], checkState));
+  const uncounted = $derived(uncountedChecks(contract?.checks));
   const notRun = $derived(rows.required.filter(r => r.state === 'not_run').length);
   const notPassed = $derived(rows.required.filter(r => r.state !== 'passed').length);
 </script>
@@ -35,6 +36,8 @@
     {/if}
     <p class="hint">Missing checks are <code class="state not_run">not_run</code>.<InfoNote topic="missing checks">A missing check is <code class="state not_run">not_run</code>, never passed. The controller refuses completion until every required check has a recorded pass.</InfoNote></p>
   {/if}
+  <p class="hint" data-recorded-checks>Entropy records {#each RECORDED_CHECKS as name, i (name)}{i ? ' and ' : ''}<code>{name}</code>{/each} for a verified candidate. A published pull request adds the names of the forge checks that passed. Other names stay <code class="state not_run">not_run</code> and block completion.</p>
+  {#if uncounted.length}<p class="note warn slim wrap-any" data-uncounted-checks>Entropy does not record {#each uncounted as name, i (name)}{i ? ', ' : ''}<code>{name}</code>{/each}. The card cannot complete until a forge check with that name passes. If the forge does not run it, remove it from the contract.</p>{/if}
   {#if checks && contract && rows.extra.length}
     <h4>Other recorded checks (not in the contract)</h4>
     <ul class="plain">{#each rows.extra as r (r.name)}<li class="ev"><span class="grow">{r.name}</span><code class="state {r.state}">{r.state}</code></li>{/each}</ul>

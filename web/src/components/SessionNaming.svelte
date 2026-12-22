@@ -1,4 +1,5 @@
 <script>
+  import {registerDraft} from '../lib/unsaved.js';
   import {takeFailure} from '../lib/inlineFailure.js';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
@@ -35,6 +36,9 @@
     } catch (e) { providerError = e.message; }
   }
   onMount(() => { load(); loadProviders(); });
+  onMount(() => registerDraft({scope: 'view', label: 'session naming', dirty: () => saved !== undefined && !admin && (enabled !== !!saved || enabled && (provider !== saved?.provider_id || model !== saved?.model)),
+    discard: () => { enabled = !!saved; provider = saved?.provider_id ?? ''; model = saved?.model ?? ''; }}));
+  onMount(() => registerDraft({scope: 'view', label: 'project naming preference', dirty: () => typeof current === 'boolean' && allow !== current, discard: () => { allow = current === true; }}));
 
   async function saveModel() {
     if (locked || !changed) return;

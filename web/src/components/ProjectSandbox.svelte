@@ -80,7 +80,7 @@
         <SettingsDraftStatus {conflict} />
         <div class="cluster">
           <button class="btn" disabled={disabled || unchanged}>{saving ? 'Saving…' : 'Save sandbox settings'}</button>
-          <SettingsDraftStatus dirty={!unchanged} disabled={saving} {discard} />
+          <SettingsDraftStatus label="worker sandbox" dirty={!unchanged} disabled={saving} {discard} />
           <RoleNeed need={role} what="changing the worker sandbox" />
         </div>
       </form>

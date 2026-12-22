@@ -1,4 +1,6 @@
 <script>
+  import {onMount} from 'svelte';
+  import {registerDraft} from '../lib/unsaved.js';
   // Edit the configuration of one skill or MCP server record (PUT /api/extensions/:id/config {config}). It changes the configuration only: trust, the trust note and the
   // enabled state stay as they are, and the result says so. A configuration that holds a secret-shaped value is never put in the box.
   import {ui, submit} from '../lib/store.svelte.js';
@@ -13,6 +15,7 @@
   const hint = $derived(parsed.error ?? configProblem(rec.kind, parsed.value));
   const dirty = $derived(!parsed.error && !sameJson(parsed.value, rec.config));
   const reset = () => { const d = d0(); text = d.text; hidden = d.hidden; err = ''; };
+  onMount(() => registerDraft({scope: 'view', get label() { return `configuration of ${rec.name}`; }, dirty: () => !!text.trim() && (dirty || !!parsed.error), discard: reset}));
   async function save() {
     if (parsed.error || ui.busy) return; err = ''; done = null; const before = {trusted: rec.trusted, status: rec.status, note: rec.note ?? ''};
     const ok = await submit(async () => { const r = await put(`/extensions/${enc(rec.id)}/config`, {config: parsed.value}); done = {same: before.trusted === r.trusted && before.status === r.status && before.note === (r.note ?? '')}; await onsaved?.(r); return r; }, r => `Configuration of ${r.name} saved. Trust and enabled state were not changed.`, rec.name);

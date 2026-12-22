@@ -7,7 +7,7 @@ import {RECIPE_TEMPLATE} from '../src/lib/recipes.js';
 
 test('AI-1: every Control Center target names a page that SettingsView renders', () => {
   const src = readFileSync(new URL('../src/components/SettingsView.svelte', import.meta.url), 'utf8');
-  const pages = new Set([...src.matchAll(/ui\.cc === '([a-z-]+)'/g)].map(m => m[1]));
+  const pages = new Set([...src.matchAll(/section === '([a-z-]+)'/g)].map(m => m[1]));
   for (const [key, t] of Object.entries(VIEW_TARGETS)) if (t.cc) assert.ok(pages.has(t.cc), `${key} points to missing page ${t.cc}`);
   assert.equal(VIEW_TARGETS['settings:access'].cc, 'auth');
 });

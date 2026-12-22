@@ -54,7 +54,7 @@
         <SettingsDraftStatus {conflict} />
         <div class="cluster">
           <button class="btn" disabled={disabled || !dirty}>{saving ? 'Saving…' : 'Save automatic triage'}</button>
-          <SettingsDraftStatus {dirty} disabled={saving} discard={() => { field = track(saved, project); message = error = ''; }} />
+          <SettingsDraftStatus label="automatic triage" {dirty} disabled={saving} discard={() => { field = track(saved, project); message = error = ''; }} />
           <RoleNeed need={role} what="changing automatic triage" />
         </div>
       </form>

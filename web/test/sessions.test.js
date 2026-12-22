@@ -57,13 +57,23 @@ test('m724 withStatus replaces one row and keeps null lists', () => {
   assert.equal(withStatus(null, 'a', 'failed'), null);
 });
 
-test('OP-5 reclaim text names reclaimed and blocked cards; an older controller sends no blocked list', async () => {
+test('OP-5 reclaim text says that a card keeps its status and names blocked cards; an older controller sends no blocked list', async () => {
   const {reclaimText} = await import('../src/lib/sessions.js');
-  assert.equal(reclaimText({reclaimed: []}), 'Reclaimed 0 cards.');
-  assert.equal(reclaimText({reclaimed: ['a']}), 'Reclaimed 1 card.');
-  assert.equal(reclaimText({reclaimed: ['a'], blocked: ['b', 'c']}), 'Reclaimed 1 card. Blocked 2 cards at the failure limit.');
-  assert.equal(reclaimText({reclaimed: [], blocked: ['b']}), 'Reclaimed 0 cards. Blocked 1 card at the failure limit.');
-  assert.equal(reclaimText({failed_runs: 2, reclaimed: ['a'], blocked: ['b']}), 'Marked 2 stale runs as failed. Reclaimed 1 card. Blocked 1 card at the failure limit.');
-  assert.equal(reclaimText({failed_runs: 1, reclaimed: []}), 'Marked 1 stale run as failed. Reclaimed 0 cards.');
+  assert.equal(reclaimText({reclaimed: []}), 'No run was marked as failed.');
+  assert.equal(reclaimText({reclaimed: ['a']}), '1 card keeps its status until you release it.');
+  assert.equal(reclaimText({reclaimed: ['a'], blocked: ['b', 'c']}), '1 card keeps its status until you release it. Blocked 2 cards at the failure limit.');
+  assert.equal(reclaimText({reclaimed: [], blocked: ['b']}), 'Blocked 1 card at the failure limit.');
+  assert.equal(reclaimText({failed_runs: 2, reclaimed: ['a'], blocked: ['b']}), 'Marked 2 stale runs as failed. 1 card keeps its status until you release it. Blocked 1 card at the failure limit.');
+  assert.equal(reclaimText({failed_runs: 1, reclaimed: []}), 'Marked 1 stale run as failed.');
   assert.equal(reclaimText(null), '');
+});
+
+test('reclaim targets are open runs that were silent for the whole limit; the default agrees with the stalled rule', async () => {
+  const {reclaimTargets, RECLAIM_DEFAULT_SECS} = await import('../src/lib/sessions.js');
+  assert.equal(RECLAIM_DEFAULT_SECS, 600);
+  const now = Date.parse('2026-12-22T12:00:00Z'), run = (id, at, over = {}) => ({id, state: 'active', terminal: null, last_heartbeat: at, ...over});
+  const runs = [run('build', '2026-12-22T11:55:00Z'), run('silent', '2026-12-22T11:40:00Z'), run('ended', '2026-12-22T11:00:00Z', {state: 'terminated', terminal: 'review'}), run('unreadable', '')];
+  assert.deepEqual(reclaimTargets(runs, RECLAIM_DEFAULT_SECS, now).map(r => r.id), ['silent']);
+  assert.deepEqual(reclaimTargets(runs, '60', now).map(r => r.id), ['build', 'silent']);
+  assert.deepEqual(reclaimTargets(null, 600, now), []);
 });

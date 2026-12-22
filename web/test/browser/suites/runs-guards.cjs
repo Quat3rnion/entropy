@@ -9,9 +9,10 @@ const {json} = require('./_shared.cjs');
 const RUN = (id, card) => ({id, card_id: card, attempt_id: `attempt-${id}`, worker: 'w1', state: 'active', terminal: null, failures: 0, last_heartbeat: new Date().toISOString()});
 
 module.exports = suite('runs-guards', [
-  {name: 'runs guards: the reclaim form refuses invalid thresholds and sends nothing until they are valid', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'runs guards: the reclaim form refuses invalid thresholds and sends nothing until they are valid', viewports: ['desktop'], needs: ['project', 'cards'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const posts = [];
-    await fake(t.page).route(['GET /api/runs'], r => json(r, []));
+    const silent = {...RUN('run-guards-silent', t.data.cards[0]?.id ?? 'card-guards-project'), last_heartbeat: new Date(Date.now() - 20 * 60000).toISOString()};
+    await fake(t.page).route(['GET /api/runs'], r => json(r, [silent]));
     await fake(t.page).route(['POST /api/runs/reclaim'], r => { posts.push(JSON.parse(r.request().postData() || 'null')); return json(r, {reclaimed: [], blocked: [], failed_runs: 0}); });
     await t.open({view: 'sessions'}); await t.page.locator('#st-runs').click();
     const rc = t.page.locator('section[aria-labelledby=rc-h]'); await rc.waitFor();
@@ -28,7 +29,7 @@ module.exports = suite('runs-guards', [
     await t.shot('reclaim-validation.png');
     await secs.fill('60'); await lim.fill('2');
     await rc.locator('[data-reclaim-error]').waitFor({state: 'hidden'});
-    assert.ok(!(await reclaim.isDisabled()), 'a valid threshold pair enables the two-step confirm');
+    assert.ok(!(await reclaim.isDisabled()), 'a valid threshold pair with a matching run enables the two-step confirm');
     await reclaim.click();
     await rc.getByRole('button', {name: 'Confirm reclaim', exact: true}).click();
     await rc.locator('[data-reclaimed]').waitFor();

@@ -1,4 +1,5 @@
 <script>
+  import {registerDraft} from '../lib/unsaved.js';
   // Resource guard (t_07e2ebac): FIFO slots for builds, the GPU and custom resources. GET /api/resources is the source of truth; every write returns
   // the same snapshot, which replaces the shown one. Admin and Owner change capacities, settings and custom resources and cancel tickets; other roles
   // read. Names and tickets come from the snapshot, never from typed IDs.
@@ -32,6 +33,8 @@
   const dirty = $derived(draft && snap?.settings ? settingsChanged(draft, snap.settings) : false);
   const names = $derived((snap?.resources ?? []).map(r => r.name));
   const addProblem = $derived(newName.trim() ? nameProblem(newName, names) || capacityProblem(newCap) : '');
+  onMount(() => registerDraft({scope: 'view', label: 'resource settings', dirty: () => !!snap && (dirty || !!newName.trim() || snap.resources.some(r => r.name in caps && caps[r.name] !== String(r.capacity))),
+    discard: () => { draft = settingsDraft(snap.settings); newName = ''; for (const r of snap.resources) caps[r.name] = String(r.capacity); }}));
 
   function take(data, {keepDraft = false} = {}) {
     const s = snapshotOf(data);

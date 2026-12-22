@@ -1,4 +1,5 @@
 <script>
+  import {registerDraft} from '../lib/unsaved.js';
   // Language servers on the controller host (GET /api/lsp, PUT /api/lsp/:language). The controller resolves each server on its own PATH and never
   // installs one: an install command is shown for the operator to run on the host. Languages come from the loaded list; the PUT path is the row's.
   import InfoNote from './InfoNote.svelte';
@@ -39,6 +40,7 @@
   const toggle = r => save(r, {enabled: !r.enabled}, `${r.language}: ${r.enabled ? 'disabled' : 'enabled'}.`);
   const saveCommand = r => { const c = String(drafts[r.language] ?? '').trim(); return save(r, {command: c}, c ? `${r.language}: the controller now uses ${c}.` : `${r.language}: override cleared; the default ${r.command} is used.`); };
   const changed = r => String(drafts[r.language] ?? '').trim() !== r.override;
+  onMount(() => registerDraft({scope: 'view', label: 'language server commands', dirty: () => rows.some(changed), discard: () => { for (const r of rows) drafts[r.language] = r.override; }}));
 </script>
 
 <div class="stack" data-lsp>

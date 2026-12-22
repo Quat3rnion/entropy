@@ -21,3 +21,9 @@ test('the shared tree hint shows only when the candidate passed and the worker d
   for (const checks of [undefined, null, {}, {regression: 'passed'}, {regression: 'passed', shared_tree: 'passed'}, {regression: 'passed', shared_tree: 'not_run'},
     {regression: 'failed', shared_tree: 'failed'}, {shared_tree: 'failed'}]) assert.equal(sharedTreeHint(checks), '');
 });
+
+test('the contract knows the recorded checks and the names that it does not', async () => {
+  const {RECORDED_CHECKS, uncountedChecks} = await import('../src/lib/checks.js');
+  assert.deepEqual(RECORDED_CHECKS, ['regression', 'base']);
+  assert.deepEqual(uncountedChecks(['regression', 'unit-tests', 'base', 'shared_tree']), ['unit-tests', 'shared_tree']); assert.deepEqual(uncountedChecks(undefined), []);
+});

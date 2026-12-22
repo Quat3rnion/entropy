@@ -1,4 +1,6 @@
 <script>
+  import {onMount} from 'svelte';
+  import {registerDraft} from '../lib/unsaved.js';
   // Concurrency cap of one provider: GET /api/concurrency (read once by ProvidersView) and PUT /api/concurrency/:provider_id {max}.
   // The provider id comes from the loaded provider record; nothing here is typed by hand.
   import InfoNote from './InfoNote.svelte';
@@ -18,6 +20,7 @@
   $effect(() => { const k = provider.id + '|' + capText(row); if (k !== forKey) { forKey = k; value = capText(row); err = ''; } });
   const problem = $derived(capProblem(value));
   const dirty = $derived(value.trim() !== capText(row));
+  onMount(() => registerDraft({scope: 'view', get label() { return `cap of ${provider.name}`; }, dirty: () => caps !== null && dirty, discard: () => { value = capText(row); }}));
   async function write(body, msg) {
     if (roleNeed || ui.busy) return;
     err = '';

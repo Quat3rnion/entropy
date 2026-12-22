@@ -1,5 +1,6 @@
 <script>
-  import {untrack} from 'svelte';
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
+  import {onMount, untrack} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import EnvironmentSelection from './EnvironmentSelection.svelte';
@@ -20,6 +21,9 @@
   let rows = $state(null), refs = $state([]), edit = $state(null), form = $state(environmentForm());
   let error = $state(''), refError = $state(''), missing = $state(false), writeError = $state('');
   let read = 0, touched = $state(false);
+  let original = '';
+  const environmentDraft = {scope: 'view', label: 'environment', dirty: () => edit !== null && JSON.stringify(form) !== original, discard: () => { edit = null; writeError = ''; }};
+  onMount(() => registerDraft(environmentDraft));
   // CC-15: show the image size in decimal units, as Docker does (1 MB = 1,000,000 bytes).
   const UNITS = ['byte', 'kilobyte', 'megabyte', 'gigabyte', 'terabyte'];
   function imageSize(n) {
@@ -47,8 +51,9 @@
   });
 
   function open(row) {
+    if (!allowDiscard(environmentDraft)) return;
     edit = row?.id ?? '';
-    form = environmentForm(row);
+    form = environmentForm(row); original = JSON.stringify(form);
     writeError = ''; touched = false;
     setTimeout(() => document.getElementById('env-form-h')?.focus(), 0);
   }

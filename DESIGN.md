@@ -562,7 +562,11 @@ column narrows. Screen readers hear the time and the role of each line.
 inspector and the Inbox dialog. Like approvals, it stays visible in Zen. A ```` ```openui-lang ```` fence in an answer is drawn in place by
 `OpenUI.svelte` (`lib/openui.js` parses it); a block that does not parse shows its source and the error. Agent HTML runs only in
 `HtmlFrame.svelte`: `sandbox="allow-scripts"` and nothing else, a CSP meta first in `srcdoc`, the theme tokens as CSS variables, and a
-`postMessage` bridge checked against the frame's window and a per-frame channel. A secret value lives only in its password field until Save.
+`postMessage` bridge checked against the frame's window and a per-frame channel. **Frame policy:** the panel document has
+`frame-src 'none'` (`FRAME_POLICY`; the controller sends it as a header, and `blockFrameNavigation()` adds it for other panel servers). A
+`srcdoc` frame still loads, but it cannot open another address. A frame that starts to navigate is removed, with "Show the page again". The
+same rules apply to `PluginFrame.svelte`. The Linux desktop app blocks inline scripts in every frame. There the page shows without its
+controls and says to open the panel in a browser. Do not relax the script policy of that app for the panel. A secret value lives only in its password field until Save.
 
 **Chat images (M7.32).** Every image in a chat, transcript or tool row is a `ChatImage.svelte` (`.cimg`, `data-chat-img`): a skeleton of
 the expected box while it loads, the natural size kept once known (no layout shift), and a bordered "Image unavailable" box with the reason
@@ -702,8 +706,16 @@ rules and the graph adapter live in `lib/planReview.js`.
 - **Errors are visible.**
   - A failed read is a `.note.bad` with `role="alert"` that contains the
     controller message (`api()` throws `path: error (status)`).
+  - A write that got no answer (a timeout, a lost connection, a proxy error) is not a failure. `api()` sets `err.unknown`, and
+    `outcomeUnknown()` also reads the message text. Show "Result not known" as a warning, read the state again, and never send the write
+    again. Give a long operation a timeout above the limit of the controller, a scoped `submit` key, and a "Still running" line.
   - A 404 from an older controller is a status note.
   - A partial result keeps what loaded (`readAll`).
+- **Unsaved edits.** Each form with a dirty state calls `registerDraft()` (`lib/unsaved.js`) with a label, `dirty()` and `discard()`.
+  `SettingsActions` and `SettingsDraftStatus` do it for their panel. A view, project or Control Center section change then asks once
+  before it removes the form. Use `allowDiscard()` for a row change inside one panel.
+- **Results on a phone.** While the card sheet covers the page, `App.svelte` gives its result region to the inspector (`outcome`), so
+  the operator sees and hears each result. Do not put a second message system in a tab.
 - **Prerequisites are actionable.** When a view needs data from another
   surface to work (a token, an enrolled directory, a provider, an installed
   server), it says what is missing and renders an actionable link to that

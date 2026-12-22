@@ -1,4 +1,5 @@
 <script>
+  import {allowDiscard, registerDraft} from '../lib/unsaved.js';
   // Providers in Control Center. A key typed here is sent once to the controller, which encrypts it (AES-256-GCM) and never returns it; this page
   // then shows only that a credential is present. An environment variable NAME or a credential file PATH can be stored instead.
   import InfoNote from './InfoNote.svelte';
@@ -54,15 +55,19 @@
     try { presets = await api('/providers/presets'); } catch (e) { presetErr = e.message; }
   }
   onMount(() => { load(); loadCaps(); });
+  // The provider form owns one draft: another provider, the add list or another section asks before it is lost.
+  let opened = '';
+  const formDraft = {scope: 'view', label: 'provider form', dirty: () => shown && JSON.stringify(f) !== opened, discard: reset};
+  onMount(() => registerDraft(formDraft));
   $effect(() => { if (shown || picking) loadPresets(); });
   // Add provider: the picker first, then the setup that the chosen entry needs. Only one setup panel is open at a time.
-  function openPicker() { if (picking) { closePicker(); return; } reset(); signOpen = false; picking = true; }
+  function openPicker() { if (picking) { closePicker(); return; } if (!allowDiscard(formDraft)) return; reset(); signOpen = false; picking = true; }
   function closePicker() { picking = false; addBtn?.focus(); }
   function pickEntry(e) {
     picking = false;
-    if (e === 'custom') { reset(); signOpen = false; shown = true; trigger = addBtn; revealEditor('pv-form'); return; }
+    if (e === 'custom') { reset(); opened = JSON.stringify(f); signOpen = false; shown = true; trigger = addBtn; revealEditor('pv-form'); return; }
     if (e.setup === 'signin') { reset(); signer?.begin(e.id); return; }
-    signOpen = false; editing = ''; f = blank(); shown = true; choose(e.id); trigger = addBtn; revealEditor('pv-form');
+    signOpen = false; editing = ''; f = blank(); shown = true; choose(e.id); opened = JSON.stringify(f); trigger = addBtn; revealEditor('pv-form');
   }
   const signing_ = p => ['oauth', 'antigravity'].includes(p.auth?.type);
   const signOut = p => submit(async () => {
@@ -93,16 +98,20 @@
     const d = presetDefaults(p, f); f.name = d.name; f.kind = d.kind; f.endpoint = d.endpoint; f.auth = d.auth; f.protocol = presetProtocol(p);
   }
   function useKey(p) {
+    if (!allowDiscard(formDraft)) return;
     signOpen = false; editing = ''; shown = true; presetId = p.id;
     f = {...blank(), name: p.name, endpoint: p.id === 'google_vertex' ? 'https://aiplatform.googleapis.com' : p.base_url,
       protocol: presetProtocol(p)};
+    opened = JSON.stringify(f);
     trigger = opener(); revealEditor('pv-form');
   }
   function edit(p, event) {
+    if (!allowDiscard(formDraft)) return;
     trigger = opener(event); revealEditor('pv-form');
     picking = false; signOpen = false; editing = p.id; shown = true; presetId = '';
     manualModel = false;
     f = {name: p.name, kind: p.kind, protocol: protocolOf(p), model: p.model, endpoint: p.endpoint ?? '', auth: ['inline', 'antigravity', 'oauth'].includes(p.auth?.type) ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
+    opened = JSON.stringify(f);
   }
   function reset() { editing = ''; f = blank(); presetId = ''; shown = false; }
   function cancel() { reset(); returnFocus(trigger, addBtn); }
@@ -217,7 +226,7 @@
                 <button class="btn small" disabled={ui.busy || !!putNeed} onclick={() => toggle(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} provider {p.name}">{p.enabled ? 'Disable' : 'Enable'}</button>
                 <button class="btn small" disabled={refreshes[p.id]?.loading || !!refreshNeed} onclick={() => refreshModels(p)} aria-label="Refresh the models of {p.name}" title="Asks the endpoint which models it offers; this retries discovery without creating another provider">{refreshes[p.id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
                 <RoleNeed need={putNeed || testNeed || refreshNeed} what="changing, testing and refreshing this provider" />
-                {#if signing_(p)}<button class="btn small" disabled={ui.busy || !!signNeed} onclick={() => { picking = false; shown = false; signer?.again(p); }} aria-label="Sign in to {p.name} again">Sign in again</button>
+                {#if signing_(p)}<button class="btn small" disabled={ui.busy || !!signNeed} onclick={() => { if (!allowDiscard(formDraft)) return; picking = false; shown = false; signer?.again(p); }} aria-label="Sign in to {p.name} again">Sign in again</button>
                   {#if a?.status?.status !== 'signed_out'}<ConfirmButton small label="Sign out" confirmLabel="Confirm sign out" disabled={ui.busy || !!signNeed} onconfirm={() => signOut(p)} />{/if}{/if}
               </div>
               <div class="cluster provider-danger" data-provider-danger>

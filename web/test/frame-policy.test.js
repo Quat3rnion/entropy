@@ -41,3 +41,9 @@ test('a link in a rendered page does not navigate; an in-page link scrolls', () 
   assert.equal(click('javascript:next()'), false);
   assert.equal(click(null), false);
 });
+
+test('a page that reports nothing runs in an app that blocks its scripts', () => {
+  const watch = frameWatch('c'), win = {};
+  assert.equal(watch.silent(win), true); assert.equal(watch.silent(null), false);
+  watch.message({source: win, data: {type: 'frame-start', channel: 'c'}}, win); assert.equal(watch.silent(win), false);
+});

@@ -30,6 +30,15 @@ export function newRestoreRequestId() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+// A restore without a known result keeps its request ID here. The same restore then sends the same ID, and the controller does not run it twice.
+const unconfirmed = new Map();
+const restoreKey = (project, agent, snapshot) => JSON.stringify([project, agent, snapshot]);
+export const restoreRequestId = (project, agent, snapshot) => unconfirmed.get(restoreKey(project, agent, snapshot)) ?? newRestoreRequestId();
+/** Record that the result of a restore is not known. */
+export const restoreUnconfirmed = (project, agent, snapshot, id) => { unconfirmed.set(restoreKey(project, agent, snapshot), id); };
+/** The controller gave the result of a restore: the next one is a new request. */
+export const restoreAnswered = (project, agent, snapshot) => { unconfirmed.delete(restoreKey(project, agent, snapshot)); };
+
 /** Bytes as people read them: 0 B, 512 B, 1.5 KiB, 12.0 MiB, 2.00 GiB. Unknown is "unknown". */
 export function fmtBytes(n) {
   if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return 'unknown';

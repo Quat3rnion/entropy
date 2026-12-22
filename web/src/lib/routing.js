@@ -1,6 +1,6 @@
 // Pure helpers for model routes (M7.12). No network, no DOM.
 // A route (GET/POST /api/model-routes) binds a key to a primary target and ordered fallbacks: {key, project_id, primary:{provider_id, model}, fallbacks:[...]}.
-// The key is an agent name, or "orchestrator" for chat. project_id is null for a global route. The controller takes the first usable target; if none is usable the call is an error.
+// The key is an agent name, "worker" for card runs that name no agent, a card or project ID, or "orchestrator" for chat. project_id is null for a global route. The controller takes the first usable target; if none is usable the call is an error.
 // Nothing here invents an id: provider ids come from GET /api/providers, models from the provider record, keys from the loaded agents.
 
 export const ROUTE_ORCHESTRATOR = 'orchestrator';
@@ -32,22 +32,30 @@ export function modelOptions(providers, providerId, saved = '') {
   return out;
 }
 
-// Agent keys offered for a route: the orchestrator, the global agents and the agents of the chosen project, then keys that already have a route.
-export function keyOptions({globals = [], projectAgents = [], routes = []} = {}) {
+// The key of card runs that name no agent. The controller reserves this name, so no agent can have it (execute.rs, agents.rs).
+export const ROUTE_WORKER = 'worker';
+// Keys offered for a route: chat, the default card worker, the global agents and the agents of the chosen project, the project itself, then keys
+// that already have a route. project is {id, name} or null.
+export function keyOptions({globals = [], projectAgents = [], routes = [], project = null} = {}) {
   const seen = new Set(), out = [];
-  const add = (value, sub) => { if (!value || seen.has(value)) return; seen.add(value); out.push({value, label: value, sub}); };
-  add(ROUTE_ORCHESTRATOR, 'chat and the orchestrator');
+  const add = (value, sub, label = value) => { if (!value || seen.has(value)) return; seen.add(value); out.push({value, label, sub}); };
+  add(ROUTE_ORCHESTRATOR, 'Chat. Card runs do not read it.');
+  add(ROUTE_WORKER, 'Card runs that name no agent', 'Card worker (default)');
   for (const g of globals) add(g.name, 'global agent');
   for (const a of projectAgents) add(a.name, 'project agent');
+  if (project?.id) add(project.id, 'Chat and card runs of this project, when no earlier route applies', `Project ${project.name || project.id}`);
   for (const r of routes) add(r.key, 'has a route');
   return out;
 }
 
 // Which agent a route applies to, from the loaded agent lists. Never guessed: a key that is not a loaded agent is said so.
-export function routeApplies(route, {globals = [], projectAgents = [], orchestrator = ROUTE_ORCHESTRATOR} = {}) {
+export function routeApplies(route, {globals = [], projectAgents = [], orchestrator = ROUTE_ORCHESTRATOR, projects = []} = {}) {
   const key = route?.key, pid = route?.project_id ?? null;
   if (key === ROUTE_ORCHESTRATOR || key === orchestrator) return {kind: 'orchestrator', text: pid ? 'orchestrator (chat) in this project' : 'orchestrator (chat) in every project'};
   const inProject = pid && (projectAgents ?? []).some(a => a.name === key), inGlobal = (globals ?? []).some(a => a.name === key);
+  if (key === ROUTE_WORKER) return {kind: 'agent', text: `card runs that name no agent${pid ? ' in this project' : ''}`};
+  const owner = (projects ?? []).find(p => p.id === key);
+  if (owner) return {kind: 'agent', text: `chat and card runs of project ${owner.name || owner.id}, when no earlier route applies`};
   if (pid) return inProject || inGlobal ? {kind: 'agent', text: `agent ${key} in this project`} : {kind: 'unknown', text: `no loaded agent is named ${key}`};
   return inGlobal ? {kind: 'agent', text: `global agent ${key}`} : {kind: 'unknown', text: `no loaded global agent is named ${key}`};
 }
