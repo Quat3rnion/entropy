@@ -1316,7 +1316,7 @@ mod review_tests {
             .unwrap();
         assert_eq!(held.state, "held");
         controller
-            .reclaim_stale(chrono::Duration::seconds(-60), 3)
+            .reclaim_stale(chrono::Duration::seconds(-60), 3, None)
             .unwrap();
         let after = controller.resources.snapshot().unwrap();
         assert!(

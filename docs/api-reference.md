@@ -485,7 +485,7 @@ Android's TLS configuration is unchanged.
 | GET | `/api/transfers/:id/content` | Download a transferred file by `transfer_id`. Viewer. |
 | GET | `/api/transfers/stats` | Controller store totals: `{blobs, bytes, references}`. Viewer. |
 | GET | `/api/runs`, `/api/runs/:id` | Worker runs. The list holds every open run and the 200 newest closed runs, newest first. Add `?finished=N` for another number of closed runs, or `?attempt=` to get the newest run of one attempt. |
-| POST | `/api/runs/:id/heartbeat`, `/api/runs/:id/terminal`, `/api/runs/reclaim` | Run lifecycle. |
+| POST | `/api/runs/:id/heartbeat`, `/api/runs/:id/terminal`, `/api/runs/reclaim` | Run lifecycle. Reclaim marks each active run without a report for `timeout_secs` (default 600) as failed. `project_id` limits it to one project. |
 | GET | `/api/effects/:key` | Effect ledger. |
 
 The message list returns rows with `id`, `project`, `sender`, `recipients`,

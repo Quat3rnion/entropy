@@ -4320,16 +4320,24 @@ impl Controller {
     }
 
     /// Mark expired runs stale. At the failure limit, block their cards instead
-    /// of allowing a retry.
+    /// of allowing a retry. With a project, only the runs of its cards change.
     pub fn reclaim_stale(
         &self,
         timeout: chrono::Duration,
         failure_limit: u32,
+        project_id: Option<&str>,
     ) -> Result<ReclaimResult, String> {
-        let stale = self
+        let mut stale = self
             .lifecycle
             .stale_runs(timeout)
             .map_err(|e| e.to_string())?;
+        if let Some(project) = project_id {
+            stale.retain(|run| {
+                self.board
+                    .card(&run.card_id)
+                    .is_ok_and(|card| card.project_id == project)
+            });
+        }
         let mut result = ReclaimResult::default();
         for run in stale {
             let failed = self

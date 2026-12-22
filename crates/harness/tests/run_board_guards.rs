@@ -92,6 +92,44 @@ fn reclaim_refuses_invalid_thresholds_before_touching_any_run() {
 }
 
 #[test]
+fn reclaim_changes_only_the_runs_of_the_chosen_project() {
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("guards-scope"), 2).unwrap());
+    let (project, card, run) = running_card(&controller, "chosen");
+    let (_other_project, other_card, other_run) = running_card(&controller, "other");
+    let age = |minutes: i64| {
+        let at = (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+        controller
+            .lifecycle
+            .conn_for_test()
+            .execute("UPDATE worker_runs SET last_heartbeat = ?1", [at])
+            .unwrap();
+    };
+    let api = Api::new(controller.clone());
+    let reclaim = |body: Value| api.handle("POST", "/api/runs/reclaim", &body.to_string());
+
+    // A run that was silent for five minutes can still do a long build.
+    age(5);
+    let (status, body) = reclaim(json!({}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed(&body)["failed_runs"], 0);
+
+    age(20);
+    assert_eq!(reclaim(json!({"project_id": ""})).0, 400);
+    assert_eq!(reclaim(json!({"project_id": 7})).0, 400);
+    let (status, body) = reclaim(json!({"project_id": project}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed(&body)["reclaimed"], json!([card]));
+    let state = |id: &str| controller.run_state(id).unwrap().unwrap();
+    assert_eq!(json!(state(&run)), "stale");
+    assert_eq!(json!(state(&other_run)), "active");
+
+    let (status, body) = reclaim(json!({}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed(&body)["reclaimed"], json!([other_card]));
+}
+
+#[test]
 fn terminal_refuses_unknown_outcomes_without_completing_the_run() {
     let controller =
         Arc::new(Controller::open_fixture(&Controller::scratch("guards-terminal"), 1).unwrap());

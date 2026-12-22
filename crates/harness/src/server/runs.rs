@@ -116,11 +116,12 @@ impl Api {
                     Ok(payload) => payload,
                     Err(err) => return bad(&err),
                 };
-                // A zero or negative threshold would reclaim live workers across
-                // every project, so the bounds are checked before any run moves.
+                // A zero or negative threshold would reclaim live workers, so the
+                // bounds are checked before any run moves. A worker reports before
+                // each tool call, and one call can be silent for minutes.
                 let seconds = match bounded_int_field(&payload, "timeout_secs", 86_400) {
                     Ok(Some(value)) => value,
-                    Ok(None) => 60,
+                    Ok(None) => 600,
                     Err(err) => return bad(&err),
                 };
                 let limit = match bounded_int_field(&payload, "failure_limit", 100) {
@@ -128,10 +129,16 @@ impl Api {
                     Ok(None) => 2,
                     Err(err) => return bad(&err),
                 };
-                match self
-                    .controller
-                    .reclaim_stale(chrono::Duration::seconds(seconds), limit)
-                {
+                let project = match payload.get("project_id") {
+                    None => None,
+                    Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+                    Some(_) => return bad("project_id must be the ID of a project"),
+                };
+                match self.controller.reclaim_stale(
+                    chrono::Duration::seconds(seconds),
+                    limit,
+                    project,
+                ) {
                     Ok(result) => ok(json!(result)),
                     Err(err) => bad(&err),
                 }
