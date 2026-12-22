@@ -944,7 +944,9 @@ impl Runtime<'_> {
         match result {
             Ok(observed) => {
                 let passed = observed.exit_status == 0;
-                let output = clip(&format!("{}\n{}", observed.stdout, observed.stderr), 8192);
+                let mut output = clip(&format!("{}\n{}", observed.stdout, observed.stderr), 8192);
+                // Names the quarantine; appended so that no cut removes it.
+                output.push_str(&observed.terminal_footer);
                 self.set(id, json!({"state":if passed {"passed"} else {"failed"}, "exit_code":observed.exit_status,
                     "output":output,"unconfined":observed.unconfined}))?;
                 if passed {

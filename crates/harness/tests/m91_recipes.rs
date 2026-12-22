@@ -506,6 +506,35 @@ approval = true
     assert_eq!(run["checks"]["check:missing"]["state"], "not_run");
 }
 
+#[test]
+fn a_recipe_check_result_names_the_quarantine() {
+    let f = Fixture::new();
+    let _requests = f.provider();
+    f.allow_shell();
+    f.write(
+        "example",
+        &RECIPE.replace(
+            "[parameters.item]",
+            r#"
+tools = ["managed_shell"]
+[checks]
+report = "printf made > leftover.txt"
+[parameters.item]"#,
+        ),
+    );
+    let (status, run) = f.call(
+        "POST",
+        &f.recipes("/example/run"),
+        json!({"parameters":{"item":"test"}}),
+    );
+    assert_eq!(status, 201, "{run}");
+    let output = run["outcome"]["checks"]["check:report"]["output"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{run}"));
+    assert!(output.contains("command-quarantine"), "{run}");
+    assert!(output.contains("leftover.txt"), "{run}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_recipe_check_approval_is_decided_in_the_card_transcript() {

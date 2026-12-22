@@ -11,11 +11,15 @@ use crate::types::{scratch_root, ClaimError, FileClaim, Revision};
 use crate::workspace::Workspace;
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+mod snapshot;
+
+/// The most paths the quarantine notice names.
+const NOTICE_PATHS: usize = 50;
 
 /// Whether metadata describes a regular file with no hardlink aliases.
 /// The link count is a Unix-only check; Windows std cannot report it.
@@ -484,6 +488,7 @@ pub struct ManagedProcess<'a> {
     pub worktree_base: Option<String>,
     secret_env: HashMap<String, String>,
     sandbox: Sandbox,
+    budget: snapshot::Budget,
     cancellation: Option<&'a crate::subagents::Cancellation>,
     #[cfg(target_os = "linux")]
     terminal: Option<(
@@ -507,6 +512,7 @@ impl<'a> ManagedProcess<'a> {
             worktree_base: None,
             secret_env: HashMap::new(),
             sandbox: Sandbox::default(),
+            budget: snapshot::Budget::default(),
             cancellation: None,
             #[cfg(target_os = "linux")]
             terminal: None,
@@ -586,95 +592,17 @@ impl<'a> ManagedProcess<'a> {
         self
     }
 
-    fn snapshot(root: &Path) -> Result<HashMap<String, Vec<u8>>, ClaimError> {
-        let mut out = HashMap::new();
-        let mut directories = vec![root.to_path_buf()];
-        while let Some(dir) = directories.pop() {
-            for entry in std::fs::read_dir(dir).map_err(|e| ClaimError::Io(e.to_string()))? {
-                let entry = entry.map_err(|e| ClaimError::Io(e.to_string()))?;
-                let name = entry.file_name();
-                if name == ".git" || name == "target" {
-                    continue;
-                }
-                let file_type = entry
-                    .file_type()
-                    .map_err(|e| ClaimError::Io(e.to_string()))?;
-                let path = entry.path();
-                if file_type.is_dir() {
-                    directories.push(path);
-                } else if file_type.is_file() && !name.to_string_lossy().ends_with(".db") {
-                    let bytes = std::fs::read(&path)
-                        .map_err(|e| ClaimError::Io(format!("snapshot {}: {e}", path.display())))?;
-                    let relative = path.strip_prefix(root).expect("snapshot path under root");
-                    out.insert(relative.to_string_lossy().into_owned(), bytes);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn changes(before: &HashMap<String, Vec<u8>>, after: &HashMap<String, Vec<u8>>) -> Vec<String> {
-        let mut changed: Vec<String> = after
-            .iter()
-            .filter(|(path, bytes)| before.get(*path) != Some(*bytes))
-            .map(|(path, _)| path.clone())
-            .chain(
-                before
-                    .keys()
-                    .filter(|path| !after.contains_key(*path))
-                    .cloned(),
-            )
-            .collect();
-        changed.sort();
-        changed
-    }
-
-    fn rewind_existing(root: &Path, path: &str, original: &[u8]) -> Result<(), ClaimError> {
-        let file = root.join(path);
-        let canonical_root = root
-            .canonicalize()
-            .map_err(|err| ClaimError::Io(err.to_string()))?;
-        if file.canonicalize().ok() != Some(canonical_root.join(path))
-            || !file.metadata().is_ok_and(|meta| regular_unaliased(&meta))
-        {
-            return Err(ClaimError::Io(format!(
-                "cannot restore {path}: unsafe file"
-            )));
-        }
-        std::fs::write(file, original).map_err(|e| ClaimError::Io(format!("restore {path}: {e}")))
-    }
-
-    fn restore_removed(root: &Path, path: &str, original: &[u8]) -> Result<(), ClaimError> {
-        let root = root
-            .canonicalize()
-            .map_err(|e| ClaimError::Io(format!("resolve workspace: {e}")))?;
-        let file = root.join(path);
-        let parent = file.parent().expect("snapshot path has a parent");
-        if parent.canonicalize().ok().as_deref() != Some(parent) {
-            return Err(ClaimError::Io(format!(
-                "cannot restore {path}: parent changed"
-            )));
-        }
-        // Refuse to follow a symlink or replace a new entry at this path.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(file)
-            .and_then(|mut file| file.write_all(original))
-            .map_err(|e| ClaimError::Io(format!("restore {path}: {e}")))
-    }
-
     fn writable_files(
         &self,
         root: &Path,
-        before: &HashMap<String, Vec<u8>>,
+        before: &snapshot::Snapshot,
     ) -> Result<Vec<PathBuf>, ClaimError> {
         let root = root
             .canonicalize()
             .map_err(|e| ClaimError::Io(format!("resolve workspace: {e}")))?;
         let mut files = Vec::new();
         for path in &self.allowed {
-            if !before.contains_key(path) {
+            if !before.contains_key(path.as_str()) {
                 return Err(ClaimError::Io(format!(
                     "bubblewrap: {path} is not a regular workspace file in the snapshot"
                 )));
@@ -706,9 +634,76 @@ impl<'a> ManagedProcess<'a> {
         Ok(files)
     }
 
+    /// Settle one changed path: apply it when it is allowed, else rewind it.
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile(
+        &self,
+        actual_root: &Path,
+        path: &str,
+        before: Option<&snapshot::FileState>,
+        after: Option<&snapshot::FileState>,
+        quarantine: &mut snapshot::Quarantine,
+        applied: &mut Vec<String>,
+        denied: &mut Vec<String>,
+    ) -> Result<(), AttributionError> {
+        let shared = self.isolation != Isolation::IsolatedWorktree;
+        let root = &self.ws.root;
+        let claimed = after.is_some() && self.allowed.iter().any(|allowed| allowed == path);
+        // Move the current content away before the rewind, so that a change
+        // made after the second snapshot is kept too.
+        let held = match before {
+            Some(original) if shared => {
+                let held = quarantine.take(root, path, true)?;
+                quarantine.restore(root, path, original)?;
+                held
+            }
+            _ => None,
+        };
+        let source = held.clone().unwrap_or_else(|| actual_root.join(path));
+        let content = if claimed
+            && std::fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_file())
+        {
+            Some(std::fs::read(&source).map_err(|e| ClaimError::Io(format!("read {path}: {e}")))?)
+        } else {
+            None
+        };
+        // Only the content that the second snapshot saw can be applied.
+        let content = content.filter(|bytes| {
+            after.is_some_and(|state| state.matches(bytes))
+                && !self.secret_env.values().any(|value| {
+                    path.contains(value)
+                        || bytes
+                            .windows(value.len())
+                            .any(|chunk| chunk == value.as_bytes())
+                })
+        });
+        match content {
+            Some(bytes) => {
+                let content = String::from_utf8(bytes)
+                    .map_err(|e| ClaimError::Io(format!("read {path}: {e}")))?;
+                self.ws
+                    .apply_command_output(self.card_id, path, self.owner, &content)?;
+                if let Some(held) = held {
+                    quarantine.discard(path, &held);
+                }
+                applied.push(path.to_owned());
+            }
+            None => {
+                denied.push(path.to_owned());
+                // In an isolated worktree the child's changes are dropped with
+                // the guard; the shared tree is never rewritten.
+                if shared && before.is_none() {
+                    quarantine.take(root, path, false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Run the command, keeping only allowed changes and recording them as
-    /// attributed deltas. Disallowed changes are restored to their exact
-    /// pre-command bytes, so an unclaimed human edit is never discarded.
+    /// attributed deltas. In a shared tree, disallowed changes are restored
+    /// to their exact pre-command bytes. Another writer can have made such a
+    /// change, so the replaced content is first moved to a private quarantine.
     pub fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutcome, AttributionError> {
         self.run_with_network_notice(program, args)
             .map(|(outcome, _)| outcome)
@@ -759,7 +754,13 @@ impl<'a> ManagedProcess<'a> {
         sandbox
             .seed_web_modules(actual_root)
             .map_err(ClaimError::Io)?;
-        let before = Self::snapshot(actual_root)?;
+        // An isolated worktree is never rewound, so it needs no originals.
+        let state = self.sandbox.state_dir.as_deref();
+        let before = if self.isolation == Isolation::IsolatedWorktree {
+            Arc::new(snapshot::take(actual_root, None, None)?)
+        } else {
+            snapshot::before(actual_root, state, self.budget)?
+        };
         let writable_files = if self.isolation == Isolation::Bubblewrap {
             Some(self.writable_files(actual_root, &before)?)
         } else {
@@ -788,7 +789,7 @@ impl<'a> ManagedProcess<'a> {
         // held the slot before the guard stopped it.
         let hold_started = std::time::Instant::now();
         #[cfg(target_os = "linux")]
-        let (child, terminal_footer) =
+        let (child, mut terminal_footer) =
             if let Some((terminal, command, timeout, workstation)) = self.terminal {
                 terminal.run(
                     &sandbox,
@@ -805,22 +806,23 @@ impl<'a> ManagedProcess<'a> {
             }
             .map_err(ClaimError::Io)?;
         #[cfg(windows)]
-        let (child, terminal_footer) = if let Some((terminal, command, timeout)) = self.terminal {
-            terminal.run(
-                &sandbox,
-                actual_root,
-                command,
-                timeout,
-                &secrets,
-                writable_files.as_deref(),
-                self.cancellation,
-            )
-        } else {
-            execute()
-        }
-        .map_err(ClaimError::Io)?;
+        let (child, mut terminal_footer) =
+            if let Some((terminal, command, timeout)) = self.terminal {
+                terminal.run(
+                    &sandbox,
+                    actual_root,
+                    command,
+                    timeout,
+                    &secrets,
+                    writable_files.as_deref(),
+                    self.cancellation,
+                )
+            } else {
+                execute()
+            }
+            .map_err(ClaimError::Io)?;
         #[cfg(not(any(target_os = "linux", windows)))]
-        let (child, terminal_footer) = execute().map_err(ClaimError::Io)?;
+        let (child, mut terminal_footer) = execute().map_err(ClaimError::Io)?;
         // Authoritative resource expiry: the permit decides, never the exit
         // status. A command can exit 124 on its own and the `timeout` wrapper
         // also exits 124, so neither number can establish a guard stop.
@@ -833,52 +835,67 @@ impl<'a> ManagedProcess<'a> {
         let exit_status = child.output.status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&child.output.stdout);
         let stderr = String::from_utf8_lossy(&child.output.stderr);
-        let after = Self::snapshot(actual_root)?;
-        let changed = Self::changes(&before, &after);
+        let after = snapshot::take(actual_root, None, Some(&before))?;
 
         let mut applied = Vec::new();
         let mut denied = Vec::new();
-        for path in changed {
-            if let Some(bytes) = after.get(&path).filter(|bytes| {
-                self.allowed.contains(&path)
-                    && !self.secret_env.values().any(|value| {
-                        path.contains(value)
-                            || bytes
-                                .windows(value.len())
-                                .any(|chunk| chunk == value.as_bytes())
-                    })
-            }) {
-                let content = std::str::from_utf8(bytes)
-                    .map_err(|e| ClaimError::Io(format!("read {path}: {e}")))?;
-                // Rewind the shared file to its claimed base before recording,
-                // so the delta is validated against the version the worker
-                // actually started from.
-                if self.isolation != Isolation::IsolatedWorktree {
-                    if let Some(original) = before.get(&path) {
-                        Self::rewind_existing(&self.ws.root, &path, original)?;
-                    }
-                }
-                self.ws
-                    .apply_command_output(self.card_id, &path, self.owner, content)?;
-                applied.push(path);
-            } else {
-                denied.push(path.clone());
-                // In an isolated worktree the child's changes are dropped with
-                // the guard; never overwrite the shared tree from a snapshot
-                // that does not contain the maintainer's edit.
-                if self.isolation != Isolation::IsolatedWorktree {
-                    if let Some(original) = before.get(&path) {
-                        if after.contains_key(&path) {
-                            Self::rewind_existing(&self.ws.root, &path, original)?;
-                        } else {
-                            Self::restore_removed(&self.ws.root, &path, original)?;
-                        }
-                    } else {
-                        std::fs::remove_file(self.ws.root.join(&path))
-                            .map_err(|e| ClaimError::Io(format!("remove {path}: {e}")))?;
-                    }
-                }
+        let mut failures = Vec::new();
+        let mut quarantine = snapshot::Quarantine::new(state);
+        for path in snapshot::changes(&before, &after) {
+            if let Err(error) = self.reconcile(
+                actual_root,
+                &path,
+                before.get(&path),
+                after.get(&path),
+                &mut quarantine,
+                &mut applied,
+                &mut denied,
+            ) {
+                failures.push(error);
             }
+        }
+        applied.sort();
+        denied.sort();
+        quarantine.kept.sort();
+        let kept = (!quarantine.kept.is_empty()).then(|| {
+            let mut names = quarantine
+                .kept
+                .iter()
+                .take(NOTICE_PATHS)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if quarantine.kept.len() > NOTICE_PATHS {
+                names.push_str(&format!(
+                    " and {} more",
+                    quarantine.kept.len() - NOTICE_PATHS
+                ));
+            }
+            self.redact_output(&format!(
+                "Entropy kept the replaced content of these paths in {} (removed after 30 days): \
+                 {names}",
+                quarantine.dir().display()
+            ))
+        });
+        if quarantine.kept.is_empty() {
+            quarantine.remove_empty();
+        }
+        if failures.len() == 1 && kept.is_none() {
+            return Err(failures.remove(0));
+        }
+        if !failures.is_empty() {
+            let mut message = failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            if let Some(kept) = &kept {
+                message = format!("{message}. {kept}");
+            }
+            return Err(ClaimError::Io(message).into());
+        }
+        if let Some(kept) = &kept {
+            terminal_footer.push_str(&format!("\n[{kept}]"));
         }
 
         let revision = crate::types::file_revision(
@@ -888,6 +905,9 @@ impl<'a> ManagedProcess<'a> {
         .unwrap_or_default();
         drop(guard);
         if let Some(reason) = child.interrupted {
+            if let Some(kept) = &kept {
+                eprintln!("{kept}");
+            }
             return Err(ClaimError::Io(reason.into()).into());
         }
         let outcome = ProcessOutcome {
@@ -1098,5 +1118,30 @@ mod hold_expiry_tests {
             outcome.resource_hold_expired.is_some(),
             "an expired hold must be reported authoritatively from the permit"
         );
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests;
+
+#[cfg(test)]
+mod budget_tests {
+    use super::ManagedProcess;
+    use crate::fixture::DisposableRepo;
+    use crate::workspace::Workspace;
+
+    #[test]
+    fn a_workspace_over_the_budget_is_refused_before_the_command_runs() {
+        let repo = DisposableRepo::new("snapshot-budget");
+        let ws = Workspace::new(repo.root.clone());
+        for (bytes, entries) in [(1, 1000), (1 << 30, 1)] {
+            let mut process = ManagedProcess::new(&ws, "card", "owner");
+            process.budget = super::snapshot::Budget { bytes, entries };
+            let error = process
+                .run("sh", &["-c", "printf ran > ran"])
+                .expect_err("over budget");
+            assert!(error.to_string().contains("too large"), "{error}");
+            assert!(!repo.path("ran").exists());
+        }
     }
 }

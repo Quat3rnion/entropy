@@ -371,9 +371,12 @@ fn classify(dir: &Path, prefix: &str, access: &WorkspaceAccess) -> Result<Level,
         let entry = entry.map_err(|err| err.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|err| format!("inspect {}: {err}", path.display()))?;
         // Git metadata is controller-owned; it stays visible so the worker
         // can still commit its deltas.
-        if name == ".git" {
+        if name == ".git" && !kind.is_symlink() {
             level.entries.push(Entry {
                 path,
                 write: false,
@@ -383,9 +386,18 @@ fn classify(dir: &Path, prefix: &str, access: &WorkspaceAccess) -> Result<Level,
             continue;
         }
         let relative = format!("{prefix}{name}");
-        let kind = entry
-            .file_type()
-            .map_err(|err| format!("inspect {}: {err}", path.display()))?;
+        // Never mount through a link: the host resolves it, so the mount
+        // would expose its target. A link in a visible directory resolves
+        // inside the sandbox, where only the admitted paths exist.
+        if kind.is_symlink() {
+            if access.can_read(&relative) {
+                level.readable = true;
+            } else {
+                level.denied = true;
+                level.dirty = true;
+            }
+            continue;
+        }
         if kind.is_dir() {
             let child = classify(&path, &format!("{relative}/"), access)?;
             if !child.readable {
@@ -1474,7 +1486,21 @@ impl Sandbox {
             .chain(std::env::var_os("ENTROPY_STATE_DIR").map(PathBuf::from))
             .map(|path| path.canonicalize().unwrap_or(path))
             .collect::<Vec<_>>();
-        check_mount(&protected, &root)?;
+        check_mount(&protected, &root, &root)?;
+        // A checkout below the state directory must not borrow the Git
+        // directory of a different checkout there.
+        let git = root.join(".git");
+        if let Some((common, metadata)) = linked_git_metadata(&root, &git) {
+            if protected.iter().any(|state| common.starts_with(state))
+                && !std::fs::read_to_string(metadata.join("gitdir"))
+                    .is_ok_and(|back| Path::new(back.trim()) == git)
+            {
+                return Err(format!(
+                    "sandbox mount overlaps controller state: {}",
+                    common.display()
+                ));
+            }
+        }
         Ok((root, protected))
     }
 
@@ -1564,6 +1590,7 @@ impl Sandbox {
                     }
                 }
             }
+            check_narrowing(root, &narrowing, check_mount)?;
             policy.narrowing = Some(narrowing);
         }
         let grants = workspace_grants(&self.settings, self.agent.as_deref());
@@ -1717,7 +1744,7 @@ impl Sandbox {
                     "target",
                     &[],
                     None,
-                    &|path| check_mount(&protected, path),
+                    &|path| check_mount(&protected, &root, path),
                 )?;
                 return Ok(SpawnDecision::Confined(invocation, plan));
             }
@@ -1733,7 +1760,7 @@ impl Sandbox {
                     secrets,
                     self.read_only.then_some(&[]),
                     "target",
-                    &|path| check_mount(&protected, path),
+                    &|path| check_mount(&protected, &root, path),
                 )?;
                 return Ok(SpawnDecision::Confined(worker, plan));
             }
@@ -1798,7 +1825,8 @@ impl Sandbox {
         }
         match crate::wsl::probe(wsl.distro.as_deref()) {
             Ok(()) => {
-                let policy = self.worker_policy(root, &|path| check_mount(protected, path))?;
+                let policy =
+                    self.worker_policy(root, &|path| check_mount(protected, root, path))?;
                 let network = self.wsl_network();
                 let env = WslEnv::gather();
                 let forwarded = env.projected();
@@ -2003,14 +2031,20 @@ impl Sandbox {
             .into_iter()
             .map(|arg| arg.as_ref().to_owned())
             .collect::<Vec<_>>();
-        self.run(
+        let out = self.run(
             root,
             program,
             &args,
             &[],
             self.read_only.then_some(&[]),
             "target",
-        )
+        )?;
+        // A read-only invocation is an inspection: its caller parses the
+        // output, so a cut stream is a failure.
+        if self.read_only && (truncated(&out.output.stdout) || truncated(&out.output.stderr)) {
+            return Err(format!("the output of {program} is too large to inspect"));
+        }
+        Ok(out)
     }
 
     pub fn run<S: AsRef<OsStr>>(
@@ -2065,7 +2099,7 @@ impl Sandbox {
             if self.holds_profile_state() {
                 settings.sandbox.network = Network::None;
             }
-            let policy = self.worker_policy(&root, &|path| check_mount(&protected, path))?;
+            let policy = self.worker_policy(&root, &|path| check_mount(&protected, &root, path))?;
             return environment.run(
                 &root,
                 program,
@@ -2096,7 +2130,7 @@ impl Sandbox {
                 wsl,
             );
         }
-        let check_mount = |path: &Path| check_mount(&protected, path);
+        let check_mount = |path: &Path| check_mount(&protected, &root, path);
 
         let trusted = writable_files.is_none() && self.trusted_worktree(&root);
         let mode = if trusted { Mode::Off } else { self.mode() };
@@ -2310,7 +2344,8 @@ impl Sandbox {
         }
         let argv = match crate::wsl::probe(wsl.distro.as_deref()) {
             Ok(()) => {
-                let policy = self.worker_policy(root, &|path| check_mount(protected, path))?;
+                let policy =
+                    self.worker_policy(root, &|path| check_mount(protected, root, path))?;
                 let network = self.wsl_network();
                 let env = WslEnv::gather();
                 let forwarded = env.projected();
@@ -2501,7 +2536,7 @@ impl Sandbox {
             "target",
             &fds,
             workstation,
-            &|path| check_mount(&protected, path),
+            &|path| check_mount(&protected, &root, path),
         )?;
         invocation.output(cancellation, self.resource_permit.as_deref())
     }
@@ -3258,11 +3293,65 @@ impl Sandbox {
     }
 }
 
-fn check_mount(protected: &[PathBuf], path: &Path) -> Result<(), String> {
-    if protected
-        .iter()
-        .any(|state| state.starts_with(path) || path.starts_with(state))
-    {
+/// Check every path that a narrowed workspace mounts, just before the mount.
+/// The walk saw real files and directories only; a path that now resolves
+/// elsewhere changed after the walk.
+fn check_narrowing(
+    root: &Path,
+    narrowing: &NarrowedPaths,
+    check_mount: &impl Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    for op in &narrowing.ops {
+        let (NarrowOp::Mask(path) | NarrowOp::Bind { path, .. }) = op;
+        if path.canonicalize().ok().as_ref() != Some(path) {
+            return Err(format!(
+                "managed workspace path changed or is a symbolic link: {}",
+                path.display()
+            ));
+        }
+        check_mount(path)?;
+    }
+    // The build directory gets a writable mount of its own.
+    for name in ["target", ".verify-target"] {
+        if root
+            .join(name)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(format!(
+                "managed workspace cannot mount {name}: it is a symbolic link"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Directories below the state directory that hold project checkouts.
+const CHECKOUT_AREAS: [&str; 2] = ["scratch", "projects"];
+
+/// Whether `relative`, below a state directory, is inside one checkout.
+fn in_checkout_area(relative: &Path) -> bool {
+    let mut parts = relative.components();
+    matches!(parts.next(), Some(std::path::Component::Normal(area))
+        if CHECKOUT_AREAS.iter().any(|name| area == *name))
+        && matches!(parts.next(), Some(std::path::Component::Normal(_)))
+}
+
+/// Refuse a mount that would expose controller state. `path` and `root` are
+/// canonical. Below the state directory, a run can mount only its own
+/// checkout and the Git directory that this checkout is linked to.
+fn check_mount(protected: &[PathBuf], root: &Path, path: &Path) -> Result<(), String> {
+    let own = || {
+        path.starts_with(root)
+            || linked_git_metadata(root, &root.join(".git"))
+                .is_some_and(|(common, _)| common == path)
+    };
+    if protected.iter().any(|state| {
+        state.starts_with(path)
+            || path
+                .strip_prefix(state)
+                .is_ok_and(|relative| !(in_checkout_area(relative) && own()))
+    }) {
         Err(format!(
             "sandbox mount overlaps controller state: {}",
             path.display()
@@ -3531,7 +3620,7 @@ fn command_output(
     let idle = idle && script.is_none();
     // Even without a permit or cancellation token, inherited pipes can
     // outlive the command. Use the group-aware collector where available.
-    if idle && !cfg!(any(target_os = "linux", target_os = "android")) {
+    if idle && cfg!(windows) {
         return cmd.output().map(|output| (output, None));
     }
     #[cfg(unix)]
@@ -3639,19 +3728,12 @@ fn command_output(
         let mut reason = None;
         let mut timed_out = false;
         let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-        use std::io::Read;
         std::thread::scope(|scope| {
             // Owned here, so that a way out ends the command before the scope
             // waits for the pipe readers.
             let mut child = child;
-            let output = scope.spawn(move || {
-                let mut buf = Vec::new();
-                stdout.read_to_end(&mut buf).map(|_| buf)
-            });
-            let errors = scope.spawn(move || {
-                let mut buf = Vec::new();
-                stderr.read_to_end(&mut buf).map(|_| buf)
-            });
+            let output = scope.spawn(move || bounded(&mut stdout));
+            let errors = scope.spawn(move || bounded(&mut stderr));
             let mut terminating = None;
             let mut resource_checked = std::time::Instant::now();
             let status = loop {
@@ -3760,6 +3842,71 @@ fn command_output(
             ))
         })
     }
+}
+
+/// What one output stream keeps from its start and from its end.
+#[cfg(not(windows))]
+const STREAM_HALF: usize = 4 * 1024 * 1024;
+
+/// The start of the marker of a cut stream. The first byte after the newline
+/// is not valid UTF-8, so a strict parser cannot accept a cut stream.
+const TRUNCATED: &[u8] = b"\n\xff[output truncated: ";
+
+fn truncated(stream: &[u8]) -> bool {
+    stream
+        .windows(TRUNCATED.len())
+        .any(|window| window == TRUNCATED)
+}
+
+/// Read a stream to its end, keeping a bounded head and tail. The rest is
+/// drained, so the writer does not block.
+#[cfg(not(windows))]
+fn bounded(reader: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    Read::take(&mut *reader, STREAM_HALF as u64).read_to_end(&mut head)?;
+    let mut tail = std::collections::VecDeque::new();
+    let mut omitted = 0;
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        tail.extend(&chunk[..read]);
+        if tail.len() > STREAM_HALF {
+            let excess = tail.len() - STREAM_HALF;
+            tail.drain(..excess);
+            omitted += excess;
+        }
+    }
+    let mut tail = Vec::from(tail);
+    if omitted == 0 {
+        head.append(&mut tail);
+        return Ok(head);
+    }
+    // Cut at line ends where possible, so that no line appears in part and
+    // the redaction of a secret sees the whole value.
+    if let Some(end) = head.iter().rposition(|byte| *byte == b'\n') {
+        if head.len() - end <= chunk.len() {
+            omitted += head.len() - end - 1;
+            head.truncate(end + 1);
+        }
+    }
+    if let Some(start) = tail
+        .iter()
+        .take(chunk.len())
+        .position(|byte| *byte == b'\n')
+    {
+        omitted += start + 1;
+        tail.drain(..=start);
+    }
+    head.extend_from_slice(TRUNCATED);
+    head.extend_from_slice(format!("{omitted} bytes omitted]\n").as_bytes());
+    head.append(&mut tail);
+    Ok(head)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -4753,7 +4900,10 @@ mod tests {
                     continue;
                 }
                 if access.can_read(&relative) {
-                    allowed.push((path, access.can_write(&relative), false));
+                    // A link is never bound.
+                    if !kind.is_symlink() {
+                        allowed.push((path, access.can_write(&relative), false));
+                    }
                 } else {
                     denied = true;
                 }
@@ -4805,7 +4955,9 @@ mod tests {
                     continue;
                 }
                 let relative = format!("{prefix}{name}");
-                if !access.can_read(&relative) || access.can_write(&relative) {
+                if !access.can_read(&relative)
+                    || (!kind.is_symlink() && access.can_write(&relative))
+                {
                     return false;
                 }
             }
@@ -5236,3 +5388,12 @@ mod web_seed_tests {
         std::fs::remove_dir_all(&real).unwrap();
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod output_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod narrow_link_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod state_area_tests;
