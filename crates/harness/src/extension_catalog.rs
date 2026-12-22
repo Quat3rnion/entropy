@@ -71,6 +71,8 @@ pub struct ExtensionTest {
     pub detail: String,
 }
 
+const AGENT_CHANGED: &str = "Changed by an agent. Review it and trust it again.";
+
 pub struct ExtensionManager {
     db: std::sync::Mutex<Connection>,
 }
@@ -213,16 +215,41 @@ impl ExtensionManager {
         })
     }
 
-    /// Replace an extension's configuration after validation. Used by the
-    /// skill_manage tool; it never changes trust or enabled status.
+    /// Replace an extension's configuration after validation. For operator
+    /// and controller changes; it never changes trust or enabled status.
     pub fn set_config(&self, id: &str, config: Value) -> Result<ExtensionRecord, String> {
+        self.update(id, |record| replace_config(record, config))
+    }
+
+    /// Replace the configuration with content from an agent. An approved
+    /// extension loses its approval in the same transaction.
+    pub(crate) fn propose_config(
+        &self,
+        id: &str,
+        config: Value,
+    ) -> Result<ExtensionRecord, String> {
         self.update(id, |record| {
-            not_hub(record)?;
-            if config.get("hub").is_some() {
-                return Err("Use Skills Hub to change a pinned skill.".into());
+            replace_config(record, config)?;
+            if record.trusted || record.installed_at.is_some() {
+                record.trusted = false;
+                record.installed_at = None;
+                record.status = ExtensionStatus::Available;
+                record.note = AGENT_CHANGED.into();
             }
-            record.config = config;
-            check_config(record).map_err(|error| error.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Delete a proposal that no operator approved.
+    pub(crate) fn remove_proposal(&self, id: &str) -> Result<(), String> {
+        self.remove_checked(id, |record| {
+            not_hub(record)?;
+            if record.trusted || record.installed_at.is_some() || record.note == AGENT_CHANGED {
+                return Err(
+                    "An operator approved this skill. Use skill_remove to propose its removal."
+                        .into(),
+                );
+            }
             Ok(())
         })
     }
@@ -368,6 +395,15 @@ fn not_hub(record: &ExtensionRecord) -> Result<(), String> {
         return Err("Use Skills Hub to change a pinned skill.".into());
     }
     Ok(())
+}
+
+fn replace_config(record: &mut ExtensionRecord, config: Value) -> Result<(), String> {
+    not_hub(record)?;
+    if config.get("hub").is_some() {
+        return Err("Use Skills Hub to change a pinned skill.".into());
+    }
+    record.config = config;
+    check_config(record).map_err(|error| error.to_string())
 }
 
 fn check_config(record: &ExtensionRecord) -> Result<(), &'static str> {

@@ -1,7 +1,7 @@
 //! Operator-managed specialist configuration and controller-owned memory stores.
 
 use crate::controller::Controller;
-use crate::memory_graph::{MemoryFilter, MemoryGraphStore};
+use crate::memory_graph::{MemoryFilter, MemoryGraphStore, MemoryScope, MemoryStatus};
 use crate::model_routing::PhaseTarget;
 use crate::tool_permissions::{PermissionSet, ToolPermission};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -770,14 +770,21 @@ impl Controller {
             return Ok(String::new());
         }
         let store = self.profile_memory(profile)?;
+        // The shared store holds every project. A specialist store belongs to
+        // one profile. A prompt has no session entries from either.
+        let private = profile.specialist();
+        let eligible = |scope: &MemoryScope| match scope {
+            MemoryScope::Global => true,
+            MemoryScope::Project { id } => *id == profile.project_id,
+            MemoryScope::Agent { .. } => private,
+            MemoryScope::Session { .. } => false,
+        };
+        let filter = MemoryFilter {
+            limit: 5,
+            ..Default::default()
+        };
         let hits = store
-            .recall(
-                text,
-                &MemoryFilter {
-                    limit: 5,
-                    ..Default::default()
-                },
-            )
+            .recall_where(text, &filter, eligible)
             .map_err(db_error)?;
         let mut text = String::new();
         if !hits.is_empty() {
@@ -786,7 +793,9 @@ impl Controller {
         for hit in hits {
             text.push_str(&format!("- {}: {}\n", hit.entry.title, hit.entry.body));
             if let Ok(chain) = store.chain(&hit.entry.id, None, 1, 3) {
-                for linked in chain.entries.iter().skip(1) {
+                for linked in chain.entries.iter().skip(1).filter(|linked| {
+                    linked.status == MemoryStatus::Active && eligible(&linked.scope)
+                }) {
                     text.push_str(&format!("  -> {}: {}\n", linked.title, linked.body));
                 }
             }
@@ -1074,6 +1083,86 @@ mod sandbox_restriction_tests {
             profile(id).restrict_sandbox(&mut saved);
             assert_eq!(saved.sandbox.mode, Mode::Required, "{id}");
             assert_eq!(saved.sandbox.network, Network::None, "{id}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod recall_scope_tests {
+    use super::*;
+    use crate::memory_graph::{LinkKind, MemoryEntry, MemoryKind, MemoryLink};
+
+    fn add(store: &MemoryGraphStore, scope: MemoryScope, body: &str) -> String {
+        let now = chrono::Utc::now();
+        store
+            .upsert(&MemoryEntry {
+                id: String::new(),
+                title: body.into(),
+                body: body.into(),
+                kind: MemoryKind::Fact,
+                scope,
+                tags: vec![],
+                source: "test".into(),
+                evidence: vec![],
+                salience: 0.5,
+                confidence: 0.5,
+                status: MemoryStatus::Active,
+                superseded_by: None,
+                pinned: false,
+                access_count: 0,
+                created_at: now,
+                updated_at: now,
+                last_accessed: None,
+            })
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn a_prompt_recalls_only_project_and_global_memory() {
+        let dir = Controller::scratch("recall-scope");
+        let c = Controller::open_fixture(&dir, 1).unwrap();
+        let a = c.board.create_project("A").unwrap().id;
+        let b = c.board.create_project("B").unwrap().id;
+        let project = |id: &str| MemoryScope::Project { id: id.into() };
+        let own = add(&c.memory, project(&b), "deploy note own");
+        add(&c.memory, MemoryScope::Global, "deploy note global");
+        let foreign = [
+            add(&c.memory, project(&a), "deploy note foreign"),
+            add(
+                &c.memory,
+                MemoryScope::Session {
+                    id: "card-9".into(),
+                },
+                "deploy note session",
+            ),
+            add(
+                &c.memory,
+                MemoryScope::Agent {
+                    id: "builder".into(),
+                },
+                "deploy note agent",
+            ),
+            add(&c.memory, project(&a), "linked secret"),
+        ];
+        for to in &foreign {
+            c.memory
+                .link(&MemoryLink {
+                    from: own.clone(),
+                    to: to.clone(),
+                    kind: LinkKind::RelatesTo,
+                    weight: 0.9,
+                    note: String::new(),
+                    created_at: chrono::Utc::now(),
+                })
+                .unwrap();
+        }
+        let general = c.profiles.get(&b, &general_id()).unwrap();
+        let context = c.profile_context(&general, "deploy").unwrap();
+        assert!(context.contains("deploy note own"), "{context}");
+        assert!(context.contains("deploy note global"), "{context}");
+        for leak in ["foreign", "session", "agent", "linked secret"] {
+            assert!(!context.contains(leak), "{leak}: {context}");
         }
     }
 }

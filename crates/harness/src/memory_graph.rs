@@ -292,6 +292,16 @@ impl MemoryGraphStore {
         query: &str,
         filter: &MemoryFilter,
     ) -> Result<Vec<RecallHit>, MemoryError> {
+        self.recall_where(query, filter, |_| true)
+    }
+
+    /// Recall from several scopes with one ranking and one limit.
+    pub(crate) fn recall_where(
+        &self,
+        query: &str,
+        filter: &MemoryFilter,
+        eligible: impl Fn(&MemoryScope) -> bool,
+    ) -> Result<Vec<RecallHit>, MemoryError> {
         let tokens: Vec<String> = query
             .to_ascii_lowercase()
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -325,7 +335,7 @@ impl MemoryGraphStore {
         let mut hits: Vec<RecallHit> = self
             .list(&filter)?
             .into_iter()
-            .filter(|entry| matches_query(entry))
+            .filter(|entry| eligible(&entry.scope) && matches_query(entry))
             .map(|entry| {
                 let haystack = format!(
                     "{} {} {}",

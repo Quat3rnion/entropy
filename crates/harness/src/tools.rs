@@ -562,6 +562,9 @@ impl Builtin {
                 | Self::ForgeWait
                 | Self::Runbook
                 | Self::ProviderTest
+                | Self::ProviderSearch
+                | Self::ProviderImageGenerate
+                | Self::ProviderImageEdit
                 | Self::DocsAdd
                 | Self::DocsRefresh
         )
@@ -2405,6 +2408,17 @@ fn validate_render_html(html: &str) -> Result<(), ToolError> {
             "render HTML must not load external scripts or stylesheets".into(),
         ));
     }
+    // Refuse the attribute anywhere: tag splitting differs between parsers.
+    // A character reference in the value can spell the same word.
+    let refresh = regex_lite::Regex::new(
+        r#"(?i)http-equiv[\t\r\n\x0C ]*=[\t\r\n\x0C ]*["']?[\t\r\n\x0C ]*(?:refresh|[^"'\t\r\n\x0C >]*&)"#,
+    )
+    .expect("render refresh regex");
+    if refresh.is_match(html) {
+        return Err(ToolError::BadArguments(
+            "render HTML must not use a meta refresh".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -2695,22 +2709,14 @@ fn call_dream(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> 
         .memory
         .as_ref()
         .ok_or_else(|| ToolError::Workspace("no memory store".to_string()))?;
+    // A sweep without a scope reads and rewrites every memory in the store.
+    let target = args["scope"].as_str().unwrap_or("memory");
+    if target == "project" && ctx.services.project.is_none() {
+        return Err(ToolError::Workspace("no project scope".to_string()));
+    }
     let options = crate::dream::DreamOptions {
-        scope: match args["scope"].as_str().unwrap_or("memory") {
-            "user" => Some(MemoryScope::Global),
-            "project" => ctx
-                .services
-                .project
-                .as_ref()
-                .map(|id| MemoryScope::Project { id: id.clone() }),
-            "agent" => ctx
-                .services
-                .agent
-                .as_ref()
-                .map(|id| MemoryScope::Agent { id: id.clone() }),
-            _ => None,
-        },
-        limit: args["limit"].as_u64().unwrap_or(20) as usize,
+        scope: Some(knowledge_scope(ctx, target)?),
+        limit: args["limit"].as_u64().unwrap_or(20).min(100) as usize,
         min_score: args["min_score"].as_f64().unwrap_or(0.75),
         min_recall: args["min_recall"].as_u64().unwrap_or(2),
         max_age_days: args["max_age_days"].as_i64().unwrap_or(30),
@@ -2800,6 +2806,16 @@ fn call_skill_manage(args: &Value, ctx: &ToolContext) -> Result<ToolResult, Tool
     let name = string_arg(args, "name")?;
     let scope = skill_scope(ctx, args["scope"].as_str())?;
     let source = format!("agent:{}/session:{}", ctx.owner, ctx.card_id);
+    let own = match &ctx.services.project {
+        Some(id) => ExtensionScope::Project(id.clone()),
+        None => ExtensionScope::User,
+    };
+    // A user-scope proposal stays inactive until an operator trusts it.
+    if scope != own && !(action == "create" && scope == ExtensionScope::User) {
+        return Err(ToolError::Denied(
+            "skill_manage can change only the skills of the current project.".into(),
+        ));
+    }
     match action {
         "create" => {
             let content = string_arg(args, "content")?;
@@ -2836,17 +2852,19 @@ fn call_skill_manage(args: &Value, ctx: &ToolContext) -> Result<ToolResult, Tool
             let mut config = record.config.clone();
             config["instructions"] = json!(updated);
             let saved = manager
-                .set_config(&record.id, config)
+                .propose_config(&record.id, config)
                 .map_err(ToolError::Workspace)?;
             Ok(ToolResult {
-                output: json!({"id": saved.id, "name": saved.name, "patched": true}).to_string(),
+                output: json!({"id": saved.id, "name": saved.name, "patched": true, "trusted": saved.trusted}).to_string(),
                 log_handle: None,
                 revision: None,
             })
         }
         "delete" => {
             let record = find_skill(manager, name, &scope)?;
-            manager.remove(&record.id).map_err(ToolError::Workspace)?;
+            manager
+                .remove_proposal(&record.id)
+                .map_err(ToolError::Workspace)?;
             Ok(ToolResult {
                 output: json!({"name": name, "deleted": true}).to_string(),
                 log_handle: None,
@@ -2872,11 +2890,13 @@ fn call_skill_manage(args: &Value, ctx: &ToolContext) -> Result<ToolResult, Tool
                 return Err(ToolError::BadArguments(format!("no file '{path}'")));
             }
             config["files"] = json!(files);
-            manager
-                .set_config(&record.id, config)
+            let saved = manager
+                .propose_config(&record.id, config)
                 .map_err(ToolError::Workspace)?;
             Ok(ToolResult {
-                output: json!({"name": name, "file": path, "action": action}).to_string(),
+                output:
+                    json!({"name": name, "file": path, "action": action, "trusted": saved.trusted})
+                        .to_string(),
                 log_handle: None,
                 revision: None,
             })
@@ -4770,7 +4790,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!([]),
         ),
         "skill_manage" => (
-            "Propose skill changes in the project catalog: create writes content as instructions; patch replaces one old_string; delete removes the skill; write_file and remove_file manage one relative file inside it. An operator must trust and enable a proposal before any agent can use it.",
+            "Propose skill changes in the project catalog: create writes content as instructions; patch replaces one old_string; delete removes a skill that no operator approved; write_file and remove_file manage one relative file inside it. You can change only skills of this project. An operator must trust and enable a new or changed skill before any agent can use it.",
             json!({
                 "action": {"type": "string", "enum": ["create", "patch", "delete", "write_file", "remove_file"]},
                 "name": {"type": "string"},
@@ -5078,6 +5098,21 @@ fn resource_hold_guidance(held_seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_html_refuses_a_meta_refresh() {
+        for html in [
+            r#"<meta http-equiv="refresh" content="0;url=x">"#,
+            r#"<META HTTP-EQUIV='Refresh' CONTENT=0>"#,
+            "<meta content=0 http-equiv\n=\n refresh>",
+            r#"<meta/http-equiv="&#114;efresh" content=0>"#,
+            r#"<meta a=< http-equiv=refresh content=0>"#,
+        ] {
+            assert!(validate_render_html(html).is_err(), "{html}");
+        }
+        assert!(validate_render_html(r#"<meta http-equiv="content-type" content="a">"#).is_ok());
+        assert!(validate_render_html("<meta charset=\"utf-8\"><p>refresh</p>").is_ok());
+    }
 
     #[test]
     fn resource_hold_guidance_reports_the_guard_stop_and_recovery_not_a_blind_retry() {
