@@ -293,6 +293,11 @@ impl Controller {
                 None
             }
         };
+        // Saving a merge promotes dependent cards. Hold their automatic start
+        // until the follow-up below ends, on every way out.
+        let _following =
+            (row.state == State::Merged && row.dest.is_some() && row.merge_commit.is_some())
+                .then(|| crate::forge::merged_base::follow_guard(&self.dir, &card.project_id));
         self.board
             .save_publication(id, &row, disposition)
             .map_err(|e| e.to_string())?;

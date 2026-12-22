@@ -413,3 +413,146 @@ fn an_external_agent_run_is_settled_only_with_proof_that_it_ended() {
     let proven = cfg!(any(target_os = "linux", target_os = "android"));
     assert_eq!(unproven_stop(true, false, true).is_none(), proven);
 }
+
+/// A real process that works in `directory`, ended on drop.
+#[cfg(target_os = "linux")]
+struct Worker(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Worker {
+    fn in_directory(directory: &std::path::Path) -> Self {
+        Self(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .current_dir(directory)
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Fixture {
+    fn sandbox_off(&self) {
+        let mut settings = self.c.board.project_settings(&self.project).unwrap();
+        settings.sandbox.mode = crate::sandbox::Mode::Off;
+        self.c
+            .board
+            .set_project_settings(&self.project, &settings)
+            .unwrap();
+    }
+
+    fn assert_left_open(&self, card: &str, why: &str) {
+        assert_eq!(self.open(card).len(), 1, "the worker can still write");
+        assert_eq!(self.c.board.card(card).unwrap().status, CardStatus::Running);
+        let notes: Vec<_> = self
+            .c
+            .notifications
+            .list(false)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.title == "Running card needs a release")
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].body.contains(why), "{}", notes[0].body);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unconfined_run_with_a_live_process_stays_open() {
+    for fail in [Fail::Error, Fail::Panic] {
+        let f = fixture("settle-unconfined");
+        f.sandbox_off();
+        let card = f.card();
+        let worker = Worker::in_directory(&f._repo.root);
+        let policy = scripted(&f.c, move |c| inject(c, fail));
+        assert_returns_error(fail, || run_card(&f.c, &card, &policy));
+        let directory = f._repo.root.canonicalize().unwrap();
+        f.assert_left_open(
+            &card,
+            &format!(
+                "Another process is working in {} (process {})",
+                directory.display(),
+                worker.0.id()
+            ),
+        );
+        drop(worker);
+        f.c.release_card(&card).unwrap();
+        assert!(f.open(&card).is_empty());
+        assert_eq!(f.c.board.attempts(&card).unwrap().len(), 1);
+        assert_eq!(f.notes(&card, "Attempt outcome unknown"), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unconfined_dispatched_panic_with_a_live_process_stays_open() {
+    let f = fixture("settle-unconfined-dispatch");
+    f.sandbox_off();
+    let card = f.card();
+    let _worker = Worker::in_directory(&f._repo.root);
+    arm(&f.c, Fail::Panic);
+    f.c.tick(&f.project).unwrap();
+    f.assert_left_open(&card, "Another process is working in");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unconfined_run_without_a_process_is_settled() {
+    let f = fixture("settle-unconfined-clean");
+    f.sandbox_off();
+    let card = f.card();
+    let policy = scripted(&f.c, |c| inject(c, Fail::Error));
+    assert_returns_error(Fail::Error, || run_card(&f.c, &card, &policy));
+    f.assert_settled(&card, 1, MANUAL);
+}
+
+#[test]
+fn a_stop_while_settlement_waits_keeps_the_attempt() {
+    let f = fixture("settle-stop-late");
+    let card = f.card();
+    let c = f.c.clone();
+    let id = card.clone();
+    crate::card_run_lifecycle::dispatch::AFTER_SERVERS_STOPPED.set(Some(Box::new(move || {
+        for session in c.sessions.card_sessions(&id).unwrap() {
+            c.sessions.stop(&session, None).unwrap();
+        }
+    })));
+    let policy = scripted(&f.c, |c| inject(c, Fail::Error));
+    assert_returns_error(Fail::Error, || run_card(&f.c, &card, &policy));
+    assert_eq!(f.open(&card).len(), 1, "the operator stopped this attempt");
+    assert_eq!(f.notes(&card, "Attempt outcome unknown"), 0);
+}
+
+#[test]
+fn the_legacy_sweep_checks_a_lowered_attempt_limit_first() {
+    let f = fixture("legacy-limit");
+    let card = f.card();
+    f.put(&card, json!({"auto_run": true, "auto_max_attempts": 2}));
+    for n in 0..2 {
+        f.c.board
+            .conn_for_events()
+            .unwrap()
+            .execute(
+                "INSERT INTO events (at, card_id, kind, detail) VALUES (?1, ?2, 'attempt.run_outcome', ?3)",
+                rusqlite::params![
+                    chrono::Utc::now().to_rfc3339(),
+                    card,
+                    json!({"attempt_id": format!("old-{n}"), "instructions": [], "error": "failed", "files_changed": "", "failed_checks": []}).to_string()
+                ],
+            )
+            .unwrap();
+    }
+    assert_eq!(consecutive_failures(&f.c.board, &card).unwrap(), 2);
+    f.c.auto_sweep().unwrap();
+    assert!(f.c.board.attempts(&card).unwrap().is_empty());
+    assert_eq!(f.c.board.card(&card).unwrap().status, CardStatus::Ready);
+}

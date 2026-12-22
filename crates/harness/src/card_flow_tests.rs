@@ -29,7 +29,13 @@ const BEFORE: &str = "pub const VALUE: u32 = 7;\n";
 const AFTER: &str = "pub const VALUE: u32 = 8;\n";
 /// Fails on the base revision and on every tree without the edit.
 const VERIFY: &str = "grep -q 'VALUE: u32 = 8' src/lib.rs";
-const MERGED_REF: &str = "refs/entropy/merged/main";
+/// The controller-owned ref of the fixture's destination.
+fn merged_ref() -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest("gitlab\ngit.space.home\nQuaternion/entropy");
+    let digest: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("refs/entropy/merged/{digest}/main")
+}
 
 const FAKE_SSH: &str = r#"#!/usr/bin/env python3
 """Record the SSH arguments, then serve the Git command from a local bare repository."""
@@ -707,7 +713,7 @@ fn ship_one_card(dir: &Path) {
     assert_eq!(writes.len(), 2, "one open and one merge: {writes:?}");
 
     // The controller ref and the clean local `main` follow the merge.
-    assert_eq!(git(&repo.root, &["rev-parse", MERGED_REF]), head);
+    assert_eq!(git(&repo.root, &["rev-parse", &merged_ref()]), head);
     assert_eq!(
         git(&repo.root, &["rev-parse", "refs/heads/main"]),
         head,
@@ -767,7 +773,7 @@ fn keep_dirty_checkout(dir: &Path) {
         kept["reason"].as_str().unwrap().contains("tracked files"),
         "{kept}"
     );
-    assert_eq!(kept["new_cards_start_from"], MERGED_REF, "{kept}");
+    assert_eq!(kept["new_cards_start_from"], merged_ref(), "{kept}");
     assert_eq!(flow.next_card_base(None), head);
 }
 
@@ -784,7 +790,7 @@ fn keep_diverged_branch(dir: &Path) {
         git(&flow.repo.root, &["rev-parse", "refs/heads/main"]),
         local
     );
-    assert_eq!(git(&flow.repo.root, &["rev-parse", MERGED_REF]), head);
+    assert_eq!(git(&flow.repo.root, &["rev-parse", &merged_ref()]), head);
     let kept = event(c, &flow.card, "publish.base_kept");
     assert!(
         kept["reason"]
@@ -829,7 +835,7 @@ fn survive_a_failed_fetch(dir: &Path) {
     assert_eq!(merged["merge_commit"], head.as_str(), "{merged}");
     assert!(merged["reason"].is_null(), "{merged}");
     assert!(!DisposableRepo::wrap(flow.repo.root.clone())
-        .git(&["rev-parse", "--verify", MERGED_REF])
+        .git(&["rev-parse", "--verify", &merged_ref()])
         .status
         .success());
     assert_eq!(
@@ -891,12 +897,108 @@ fn a_project_without_a_forge_keeps_the_old_card_base() {
     repo.write("other.txt", "x\n");
     repo.git_ok(&["add", "."]);
     repo.git_ok(&["commit", "-qm", "other"]);
-    repo.git_ok(&["update-ref", MERGED_REF, "HEAD"]);
+    repo.git_ok(&["update-ref", &merged_ref(), "HEAD"]);
     let card = c.board.create_card(&project, "Local", "", 0, &[]).unwrap();
     let record = c.card_worktree(&card.id).unwrap();
     assert_eq!(record["base_branch"], "main", "{record}");
     let path = PathBuf::from(record["path"].as_str().unwrap());
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), base);
+}
+
+/// The project moves to another checkout between the fetch and the follow-up.
+fn move_project_during_the_fetch(dir: &Path) {
+    let other = dir.join("other");
+    let (flow, _) = merge_with(dir, |flow| {
+        flow.repo
+            .git_ok(&["clone", "-q", ".", other.to_str().unwrap()]);
+        git(&other, &["remote", "set-url", "origin", ORIGIN]);
+        let c = flow.api.controller.clone();
+        let project = c.board.card(&flow.card).unwrap().project_id;
+        let other = other.clone();
+        crate::forge::merged_base::hooks::AFTER_FETCH.set(Some(Box::new(move || {
+            crate::git_projects::locate(&c.board, &project, other.to_str().unwrap()).unwrap();
+        })));
+    });
+    assert_eq!(git(&other, &["rev-parse", "refs/heads/main"]), flow.base);
+    assert_eq!(git(&other, &["for-each-ref", "refs/entropy/merged"]), "");
+    assert_eq!(
+        git(&flow.repo.root, &["rev-parse", "refs/heads/main"]),
+        flow.base
+    );
+    assert_eq!(
+        git(&flow.repo.root, &["for-each-ref", "refs/entropy/merged"]),
+        ""
+    );
+    let failed = event(
+        &flow.api.controller,
+        &flow.card,
+        "publish.base_fetch_failed",
+    );
+    assert!(
+        failed["reason"].as_str().unwrap().contains("changed"),
+        "{failed}"
+    );
+}
+
+#[test]
+fn a_project_that_moves_during_the_follow_up_is_left_alone() {
+    in_fake_forge(
+        "a_project_that_moves_during_the_follow_up_is_left_alone",
+        move_project_during_the_fetch,
+    );
+}
+
+/// A sweep that runs while the fetch is in flight does not start a dependent.
+fn sweep_during_the_fetch(dir: &Path) {
+    let next = Arc::new(Mutex::new(String::new()));
+    let seen = Arc::new(Mutex::new(None));
+    let (flow, head) = merge_with(dir, |flow| {
+        let c = flow.api.controller.clone();
+        let project = c.board.card(&flow.card).unwrap().project_id;
+        let card = c
+            .board
+            .create_card(&project, "Next", "", 0, &[])
+            .unwrap()
+            .id;
+        request(
+            &flow.api,
+            "PUT",
+            &format!("/api/cards/{card}/execution"),
+            json!({"worktree": true, "revision": 0}),
+        );
+        c.board.ready(&card).unwrap();
+        c.board.link(&flow.card, &card).unwrap();
+        *next.lock().unwrap() = card.clone();
+        let seen = seen.clone();
+        crate::forge::merged_base::hooks::BEFORE_FETCH.set(Some(Box::new(move || {
+            c.sweep_auto_work().unwrap();
+            *seen.lock().unwrap() = Some((
+                c.board.card(&card).unwrap().status,
+                c.board.attempts(&card).unwrap().len(),
+                c.forge.worktree_get(&card).unwrap().map(|row| row.2),
+            ));
+        })));
+    });
+    let seen = seen.lock().unwrap().clone().unwrap();
+    assert_eq!(seen, (CardStatus::Ready, 0, None));
+    let c = &flow.api.controller;
+    let card = next.lock().unwrap().clone();
+    c.sweep_auto_work().unwrap();
+    let path = c.forge.worktree_get(&card).unwrap().unwrap().0;
+    assert_eq!(
+        git(Path::new(&path), &["merge-base", "HEAD", &head]),
+        head,
+        "{}",
+        dump(c, &card)
+    );
+}
+
+#[test]
+fn a_dependent_card_waits_for_the_post_merge_fetch() {
+    in_fake_forge(
+        "a_dependent_card_waits_for_the_post_merge_fetch",
+        sweep_during_the_fetch,
+    );
 }
 
 /// A contract names a pipeline job that the pipeline does not have. A green

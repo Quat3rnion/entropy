@@ -83,6 +83,22 @@ This happens in two places:
 - At controller start, for a tracked single-agent attempt on a Running card.
 
 The safety condition is that the old worker cannot write to the workspace.
+
+In the running controller, the return of the worker is enough only for a
+confined attempt. A command of a run without confinement can leave a
+background process. Such an attempt is settled only when, at that moment, no
+registered process group of a worker is alive and, on Linux, no other process
+has its working directory inside the directory that the attempt ran in. The
+lifecycle row records that directory when the run opens it. Without the
+record, without a readable answer, or on another platform, the attempt stays
+open and the operator receives one notification.
+
+The operator's stop of a card session is a board event,
+`card.session_stopped`. The session registry writes it before it changes the
+session, and it takes the board lock only before its own locks. The
+settlement transaction reads the event, so a stop that arrives while the
+settlement waits for processes keeps the attempt open.
+
 At controller start, all of these must be true:
 
 - The controller holds the state directory lock (`controller.lock`) alone.
@@ -160,10 +176,10 @@ alone and before recovery starts a Git command. All of these must be true:
 3. The control group and its child groups contain only the controller.
 4. No other process has its working directory inside a watched directory.
    The watched directories are the scratch root and, for each open attempt
-   of a Running card, its recorded card worktree and the project's enrolled
-   directory. An automatic run with a recorded worktree does not add the
-   enrolled directory. A process of another user is not visible to this
-   test.
+   of a Running card, the directory that the lifecycle row records for it.
+   The current project directory does not count: the project can move while
+   an attempt is open. An attempt without a record is not settled. A process
+   of another user is not visible to this test.
 
 The automatic child, split-base, rework and verification checkouts are all
 under the scratch root.

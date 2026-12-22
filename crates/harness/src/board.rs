@@ -403,6 +403,9 @@ impl fmt::Display for BoardError {
 
 impl std::error::Error for BoardError {}
 
+/// The card event of an operator's stop of a card session.
+pub(crate) const SESSION_STOPPED: &str = "card.session_stopped";
+
 /// A board backed by one SQLite database. Every lifecycle change writes its
 /// card row and an event in the same transaction, so event order is durable.
 #[derive(Debug)]
@@ -564,10 +567,17 @@ impl Board {
             }
         }
         review::initialize(&conn)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS attempts_card ON attempts(card_id);
+             CREATE INDEX IF NOT EXISTS attempts_open ON attempts(card_id)
+                 WHERE status='reserved';",
+        )
+        .map_err(board_io)?;
         auto_retry::initialize(&conn)?;
         auto_triage::initialize(&conn)?;
         run_binding::initialize(&conn)?;
         crate::card_run_lifecycle::initialize_run_record(&conn)?;
+        auto_retry::migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             project_locations: Mutex::new(()),
@@ -791,10 +801,12 @@ impl Board {
                 rusqlite::Error::QueryReturnedNoRows => BoardError::NotFound(id.into()),
                 _ => BoardError::Io(err.to_string()),
             })?;
-        settings
+        let mut settings: crate::sandbox::ProjectSettings = settings
             .map(|json| serde_json::from_str(&json).map_err(|err| BoardError::Io(err.to_string())))
             .transpose()
-            .map(Option::unwrap_or_default)
+            .map(Option::unwrap_or_default)?;
+        auto_retry::read_setting_in(&conn, id, &mut settings)?;
+        Ok(settings)
     }
 
     pub fn set_project_settings(
@@ -824,8 +836,9 @@ impl Board {
             .ok_or_else(|| BoardError::NotFound(id.into()))?;
         let paths = serde_json::from_str(paths.as_deref().unwrap_or("[]"))
             .map_err(|err| BoardError::Corrupt(err.to_string()))?;
-        let settings = serde_json::from_str(settings.as_deref().unwrap_or("{}"))
+        let mut settings = serde_json::from_str(settings.as_deref().unwrap_or("{}"))
             .map_err(|err| BoardError::Corrupt(err.to_string()))?;
+        auto_retry::read_setting_in(conn, id, &mut settings)?;
         let formatters = serde_json::from_str(formatters.as_deref().unwrap_or("{}"))
             .map_err(|err| BoardError::Corrupt(err.to_string()))?;
         Ok((paths, settings, formatters))
@@ -875,6 +888,23 @@ impl Board {
             .map_err(board_io)?;
         let (mut paths, mut settings, mut formatters) = Self::read_project_configuration(&tx, id)?;
         let previous = (settings.auto_retry, settings.auto_retry_mark);
+        let columns = |paths: &Vec<String>,
+                       settings: &crate::sandbox::ProjectSettings,
+                       formatters: &crate::formatters::Settings|
+         -> Result<[String; 3], BoardError> {
+            let encode = |err: serde_json::Error| BoardError::Io(err.to_string());
+            // `auto_retry` has its own table: the previous release refuses
+            // unknown fields here.
+            let mut stored = settings.clone();
+            stored.auto_retry = false;
+            stored.auto_retry_mark = None;
+            Ok([
+                serde_json::to_string(paths).map_err(encode)?,
+                serde_json::to_string(&stored).map_err(encode)?,
+                serde_json::to_string(formatters).map_err(encode)?,
+            ])
+        };
+        let before = columns(&paths, &settings, &formatters)?;
         update(&mut paths, &mut settings, &mut formatters)?;
         // The controller owns the mark: it moves each time the setting turns
         // on, so only later blocks are retried.
@@ -893,17 +923,17 @@ impl Board {
         }
         crate::browser_proxy::validate_allowlist(&settings.sandbox.browser_allowlist)
             .map_err(BoardError::Io)?;
-        let paths_json =
-            serde_json::to_string(&paths).map_err(|err| BoardError::Io(err.to_string()))?;
-        let settings_json =
-            serde_json::to_string(&settings).map_err(|err| BoardError::Io(err.to_string()))?;
-        let formatter_json =
-            serde_json::to_string(&formatters).map_err(|err| BoardError::Io(err.to_string()))?;
-        tx.execute(
-            "UPDATE projects SET instructions = ?1, worker_settings = ?2, formatter_settings = ?3 WHERE id = ?4",
-            params![paths_json, settings_json, formatter_json, id],
-        )
-        .map_err(board_io)?;
+        let after = columns(&paths, &settings, &formatters)?;
+        // A change of `auto_retry` alone is not a project change: it must not
+        // fire the triggers on these columns.
+        if before != after || previous.0 == settings.auto_retry {
+            tx.execute(
+                "UPDATE projects SET instructions = ?1, worker_settings = ?2, formatter_settings = ?3 WHERE id = ?4",
+                params![after[0], after[1], after[2], id],
+            )
+            .map_err(board_io)?;
+        }
+        auto_retry::write_setting_in(&tx, id, settings.auto_retry_mark)?;
         if let Some(mode) = policy {
             crate::publish::set_project_mode(&tx, id, mode)
                 .map_err(|err| BoardError::Io(err.to_string()))?;
@@ -1000,6 +1030,7 @@ impl Board {
         }
         conn.execute("DELETE FROM events WHERE card_id = ?1", params![id])
             .map_err(|e| BoardError::Io(e.to_string()))?;
+        auto_retry::write_setting_in(&conn, id, None)?;
         conn.execute("DELETE FROM projects WHERE id = ?1", params![id])
             .map_err(|e| BoardError::Io(e.to_string()))?;
         Ok(())
@@ -2758,7 +2789,7 @@ impl Board {
         candidate: Option<review::Candidate<'_>>,
         result: Option<&crate::delegation::Deliverable>,
     ) -> Result<CardStatus, BoardError> {
-        self.finish_run_with_projection(attempt_id, detail, failure, candidate, result, None)
+        self.finish_run_with_projection(attempt_id, detail, failure, candidate, result, None, None)
     }
 
     pub(crate) fn finish_dispatch_failure(
@@ -2775,6 +2806,7 @@ impl Board {
             None,
             None,
             Some(session),
+            None,
         )
     }
 
@@ -2790,6 +2822,58 @@ impl Board {
 
     pub(crate) fn run_session(&self, attempt: &str) -> Result<Option<String>, BoardError> {
         crate::card_run_lifecycle::session_in(&*self.lock()?, attempt)
+    }
+
+    pub(crate) fn record_run_directory(
+        &self,
+        attempt: &str,
+        directory: &std::path::Path,
+    ) -> Result<(), BoardError> {
+        // A path that is not UTF-8 stays unrecorded: no proof for it.
+        let Some(directory) = directory.to_str() else {
+            return Ok(());
+        };
+        crate::card_run_lifecycle::record_directory_in(&*self.lock()?, attempt, directory)
+    }
+
+    pub(crate) fn run_directory(&self, attempt: &str) -> Result<Option<PathBuf>, BoardError> {
+        Ok(crate::card_run_lifecycle::directory_in(&*self.lock()?, attempt)?.map(PathBuf::from))
+    }
+
+    /// Every open attempt and its card, in one query on the open-attempt index.
+    pub(crate) fn open_attempts(&self) -> Result<Vec<(Card, Attempt)>, BoardError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.payload, a.payload FROM attempts a JOIN cards c ON c.id=a.card_id
+                 WHERE a.status='reserved' AND json_extract(a.payload,'$.finished_at') IS NULL",
+            )
+            .map_err(board_io)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(board_io)?;
+        rows.map(|row| {
+            let (card, attempt) = row.map_err(board_io)?;
+            let corrupt = |e: serde_json::Error| BoardError::Corrupt(e.to_string());
+            Ok((
+                serde_json::from_str(&card).map_err(corrupt)?,
+                serde_json::from_str(&attempt).map_err(corrupt)?,
+            ))
+        })
+        .collect()
+    }
+
+    /// The operator stopped a session of this card. Automation reads this in
+    /// its own board transaction.
+    pub(crate) fn record_session_stop(&self, card: &str, session: &str) -> Result<(), BoardError> {
+        Self::event(
+            &*self.lock()?,
+            card,
+            SESSION_STOPPED,
+            &serde_json::json!({ "session_id": session }).to_string(),
+        )
     }
 
     /// The recorded confinement of a tracked attempt, if it has a record.
@@ -2829,7 +2913,8 @@ impl Board {
     }
 
     /// Close an attempt whose worker can no longer write and left no result.
-    /// The card is Blocked. The failure does not count toward recurrence
+    /// An operator stop of one of `sessions`, the sessions of the attempt,
+    /// keeps it open. The card is Blocked. The failure does not count toward recurrence
     /// triage. Returns false when the attempt or card already moved on.
     pub(crate) fn settle_unknown_attempt(
         &self,
@@ -2837,6 +2922,7 @@ impl Board {
         session: Option<&str>,
         reason: &str,
         error: Option<&str>,
+        sessions: &[String],
     ) -> Result<bool, BoardError> {
         let open = |board: &Self| -> Result<bool, BoardError> {
             Ok(board.card(&attempt.card_id)?.status == CardStatus::Running
@@ -2848,7 +2934,6 @@ impl Board {
         if !open(self)? {
             return Ok(false);
         }
-        crate::card_run_lifecycle::project_unknown_in(&*self.lock()?, &attempt.id, session)?;
         let detail = serde_json::json!({
             "attempt_id": attempt.id,
             "instructions": [],
@@ -2859,14 +2944,17 @@ impl Board {
             "outcome": "unknown",
             "worker_error": error,
         });
-        match self.finish_card_run_in(
+        match self.finish_run_with_projection(
             &attempt.id,
             &detail.to_string(),
             Some((BlockKind::Transient, reason)),
             None,
             None,
+            None,
+            Some((session, sessions)),
         ) {
-            Ok(_) => Ok(true),
+            // A settled card is never Running.
+            Ok(status) => Ok(status != CardStatus::Running),
             Err(_) if !open(self)? => Ok(false),
             Err(error) => Err(error),
         }
@@ -2880,11 +2968,31 @@ impl Board {
         candidate: Option<review::Candidate<'_>>,
         result: Option<&crate::delegation::Deliverable>,
         dispatch_failure: Option<Option<&str>>,
+        unknown: Option<(Option<&str>, &[String])>,
     ) -> Result<CardStatus, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
+        if let Some((session, sessions)) = unknown {
+            let stopped: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events e, attempts a
+                     WHERE a.id=?1 AND e.card_id=a.card_id AND e.kind=?2
+                       AND json_extract(e.detail,'$.session_id') IN (SELECT value FROM json_each(?3)))",
+                    params![
+                        attempt_id,
+                        SESSION_STOPPED,
+                        serde_json::json!(sessions).to_string()
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(board_io)?;
+            if stopped {
+                return Ok(CardStatus::Running);
+            }
+            crate::card_run_lifecycle::project_unknown_in(&tx, attempt_id, session)?;
+        }
         if let Some((_, reason)) = failure {
             if let Some(status) = best_of::finish_in(
                 &tx,

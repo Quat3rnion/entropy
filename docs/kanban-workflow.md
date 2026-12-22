@@ -60,10 +60,29 @@ Done. For a forge-backed project, the existing publication workflow still
 checks the exact candidate and any required approvals or checks before Done.
 
 After a merge, the controller fetches the target branch into
-`refs/entropy/merged/<branch>` in the enrolled checkout. It moves the local
-default branch only as a clean fast-forward, and records what it did, or why it
-left the branch alone, in a `publish.base_*` card event. New card worktrees
-start from that ref when it contains all commits of the local default branch.
+`refs/entropy/merged/<digest>/<branch>` in the enrolled checkout. The digest
+names the forge, host and repository, so a project with a new remote does not
+use old history. The controller moves the local default branch only as a clean
+fast-forward, and records what it did, or why it left the branch alone, in a
+`publish.base_*` card event. New card worktrees start from that ref when it
+contains all commits of the local default branch.
+
+The controller leaves the branch alone when:
+
+- the project directory or remote changed after the merge,
+- the ref or the branch is a symbolic ref,
+- tracked files changed, or a filtered file looks changed (no filter runs),
+- an untracked or ignored file is where the merge adds a file,
+- a Git operation is in progress, or another worktree has the branch, or
+- Git is older than 2.46.
+
+It holds Git's ref locks during the update. In the enrolled checkout it locks
+HEAD and the branch, then updates the files with `git read-tree`. A branch that
+is not checked out moves only while the HEAD of each worktree is locked.
+
+While this follow-up runs, automatic dispatch of the project waits. A manual
+Run does not wait. If it creates a worktree then, the card records the event
+`worktree.base_during_merge` with its base.
 
 ## Dependencies
 
@@ -149,13 +168,15 @@ applies to blocks that the controller records after the setting was last
 turned on.
 
 The run that fails records the cause in its outcome (`retry_class`), only
-where the code knows it. Block reason text never decides.
+where the code knows it. Block reason text and check output never decide. For
+a full disk, the controller measures the free space of the scratch root and of
+the check directory when a check fails.
 
 | `retry_class` | Cause | Retried |
 | --- | --- | --- |
 | `checks_failed` | Verification ran to the end and the candidate failed its check. | Yes |
 | `turn_limit` | The worker reached the project model turn limit. A card turn limit does not count. | Yes |
-| `verification_unfinished` | The resource hold time limit, a full disk or the resource guard stopped the check. | No. The controller cannot yet check the kept edits again without a model request. |
+| `verification_unfinished` | The resource hold time limit or the resource guard stopped the check, or the check failed with less than 256 MiB free. | No. The controller cannot yet check the kept edits again without a model request. |
 
 The work sweep unblocks the card when the card is Blocked by the block of its
 latest attempt, the wait has passed, and the consecutive failed runs are
@@ -174,7 +195,12 @@ card to Triage.
 The controller never retries a provider error, an unknown outcome, a
 denied-write loop, a permission or workspace error, a spending pause, a forge
 wait, a rework, an operator block, a card on hold, or an attempt with a
-session that the operator stopped. An operator can always unblock a card.
+session that the operator stopped. A stop of any session of the card after the
+block also prevents the retry of that block. A later block is not affected.
+An operator can always unblock a card.
+
+Each automatic start reads the current attempt limit. A card that already has
+that many consecutive failed runs stays Ready.
 
 ## Run budget
 
@@ -256,6 +282,7 @@ model request, tool effect, or paid call again for that work.
 | Blocked: "The automatic worker stopped while this attempt was running." | The automatic worker or rework returned an error or panicked. | Inspect the attempt, then **Unblock**. |
 | Blocked: "The card run stopped while this attempt was running." | A manual Run, an automatic run of the card, a dispatch worker or a resumed model phase returned an error or panicked. | Inspect the attempt, then **Unblock**. |
 | Running, with the notification "Running card needs a release" | An external (ACP) agent run panicked, or failed without the Required sandbox. | Make sure that the agent process ended, then release the card. |
+| Running, with the notification "Running card needs a release" | A run without the Required sandbox failed, and a process still works in its directory, or the controller cannot tell. The notification gives the reason. | End the process, then release the card. |
 | Running, with the notification "Running card needs a release" | The controller restarted and cannot prove that the worker ended: an external worker, an older attempt, or a run that could use commands outside the sandbox without the service proof. The notification gives the reason. | Make sure that the worker ended, then release the card. |
 | Triage, "The controller stopped during automatic triage." | The triage request may have run. | Specify the card manually. |
 | Review, result "needs operator": "The controller stopped during the automatic review." | The review request may have run. | Review the card yourself, or select **Retry review**. |

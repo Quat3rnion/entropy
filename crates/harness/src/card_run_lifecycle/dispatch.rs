@@ -19,6 +19,13 @@ use std::{cell::Cell, collections::HashMap};
 #[path = "dispatch_follow_up_tests.rs"]
 mod dispatch_follow_up_tests;
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: runs while settlement waits for processes to stop.
+    pub(super) static AFTER_SERVERS_STOPPED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Default)]
 pub(crate) struct AutoSweepProjectReport {
     pub(crate) claimed: bool,
@@ -393,6 +400,9 @@ impl Controller {
         for project in self.board.projects().map_err(|e| e.to_string())? {
             let cards = self.board.cards(&project.id).map_err(|e| e.to_string())?;
             for card in cards.iter().filter(|card| card.status == CardStatus::Ready) {
+                if crate::forge::merged_base::following(&self.dir, &project.id) {
+                    break;
+                }
                 if card.recipe.is_some() {
                     if self
                         .board
@@ -440,6 +450,10 @@ impl Controller {
                     .map(|override_| override_.auto_max_attempts)
                     .filter(|bound| *bound > 0)
                     .unwrap_or(3);
+                // The operator can lower the limit after the failures.
+                if consecutive_failures(&self.board, &card.id)? >= max_attempts {
+                    continue;
+                }
                 let outcome =
                     super::execute::run_card_background(self, &card.id, &Default::default())?;
                 outcomes.push(self.apply_retry_limit(&card.id, max_attempts, outcome)?);
@@ -620,7 +634,9 @@ impl Controller {
             .map(|override_| override_.auto_max_attempts)
             .filter(|bound| *bound > 0)
             .unwrap_or(3);
-        if consecutive_failures(&self.board, &card.id)? >= max_attempts {
+        if consecutive_failures(&self.board, &card.id)? >= max_attempts
+            || crate::forge::merged_base::following(&self.dir, project_id)
+        {
             return Ok(SweepStep::Skip);
         }
         if self.board.active_dispatch_slots(project_id).map_err(err)? >= self.dispatcher.capacity {
@@ -803,8 +819,16 @@ impl Controller {
         }
         // A cached language server outlives the worker and can write.
         let servers_stopped = crate::lsp::stop_idle_servers();
+        #[cfg(test)]
+        if let Some(hook) = AFTER_SERVERS_STOPPED.with_borrow_mut(Option::take) {
+            hook();
+        }
         if !servers_stopped || crate::sandbox::stragglers_alive() {
             self.report_left_open(&attempt, "Some processes of the failed worker did not stop")?;
+            return Ok(true);
+        }
+        if let Some(why) = self.unproven_worker(&attempt.id) {
+            self.report_left_open(&attempt, &why)?;
             return Ok(true);
         }
         let reason = if automatic {
@@ -813,6 +837,30 @@ impl Controller {
             STOPPED_RUN
         };
         self.settle_attempt(&attempt, reason, Some(&error))
+    }
+
+    /// Why the ended worker of this attempt can still write, if it can. A
+    /// command outside the sandbox can outlive its worker, so such an attempt
+    /// needs the evidence of the service proof: no other process works in the
+    /// directory that the attempt ran in.
+    pub(super) fn unproven_worker(&self, attempt_id: &str) -> Option<String> {
+        if matches!(self.board.run_confined(attempt_id), Ok(Some(true))) {
+            return None;
+        }
+        if !cfg!(target_os = "linux") {
+            return Some(
+                "This platform cannot prove that commands outside the sandbox stopped".into(),
+            );
+        }
+        let Ok(Some(directory)) = self.board.run_directory(attempt_id) else {
+            return Some("The controller has no record of the directory of this run, so it cannot prove that its commands stopped".into());
+        };
+        super::service_proof::nothing_works_in_directory(
+            &super::service_proof::Host::current(),
+            &directory,
+        )
+        .err()
+        .map(|reason| reason.to_string().trim_end_matches('.').to_owned())
     }
 
     /// Tell the operator once that this attempt stays open. The marker follows
@@ -882,11 +930,17 @@ impl Controller {
         error: Option<&str>,
     ) -> Result<bool, String> {
         use crate::sessions::SessionStatus;
+        // Read the sessions as late as possible: the operator can stop one
+        // while the caller waits. The board transaction checks the record.
         let sessions = self.attempt_sessions(attempt)?;
+        if sessions.iter().any(|s| s.status == SessionStatus::Stopped) {
+            return Ok(false);
+        }
         let session = sessions.iter().find(|s| s.parent_id.is_none());
+        let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
         if !self
             .board
-            .settle_unknown_attempt(attempt, session.map(|s| s.id.as_str()), reason, error)
+            .settle_unknown_attempt(attempt, session.map(|s| s.id.as_str()), reason, error, &ids)
             .map_err(|e| e.to_string())?
         {
             return Ok(false);
@@ -1038,7 +1092,7 @@ impl Controller {
                 confined == Some(true) && cfg!(any(target_os = "linux", target_os = "android"));
             let proven = || -> Result<bool, String> {
                 let Ok(proof) = proof else { return Ok(false) };
-                let used = super::service_proof::attempt_directories(self, card, &attempt)?;
+                let used = super::service_proof::attempt_directories(self, &attempt)?;
                 Ok(!used.is_empty() && used.iter().all(|directory| proof.covers(directory)))
             };
             if ends_with_controller || proven()? {
@@ -1052,6 +1106,15 @@ impl Controller {
             };
             let why = match proof {
                 Err(reason) => format!("{reason} {why}"),
+                Ok(_)
+                    if self
+                        .board
+                        .run_directory(&attempt.id)
+                        .map_err(err)?
+                        .is_none() =>
+                {
+                    format!("The controller has no record of the directory of this run. {why}")
+                }
                 Ok(_) => why.to_owned(),
             };
             self.report_left_open(&attempt, &why)?;
@@ -1070,6 +1133,23 @@ impl Controller {
             .iter()
             .any(|id| id == parent)
         {
+            let project = self
+                .board
+                .card(parent)
+                .map_err(|e| e.to_string())?
+                .project_id;
+            let limit = self
+                .overrides
+                .get(parent)
+                .map_err(|e| e.to_string())?
+                .map(|override_| override_.auto_max_attempts)
+                .filter(|bound| *bound > 0)
+                .unwrap_or(3);
+            if consecutive_failures(&self.board, parent)? >= limit
+                || crate::forge::merged_base::following(&self.dir, &project)
+            {
+                return Ok(None);
+            }
             return crate::card_run::run_card(self, parent, &Default::default()).map(Some);
         }
         Ok(None)
@@ -1541,6 +1621,15 @@ impl Controller {
                 decision => decision,
             };
             match decision {
+                // Cards that a merge just made Ready wait for the new base.
+                Decision::Reserved { card_id, .. }
+                    if crate::forge::merged_base::following(&self.dir, project_id) =>
+                {
+                    record(
+                        card_id,
+                        AdmissionRefusal::waiting("the project is being updated after a merge"),
+                    );
+                }
                 Decision::Reserved {
                     card_id,
                     attempt_id,

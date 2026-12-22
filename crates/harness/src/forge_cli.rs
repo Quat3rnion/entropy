@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 /// How long one CLI call may run. The CLIs answer in seconds when healthy;
 /// a locked keyring blocks forever, so this is also the hang detector.
-fn call_timeout() -> Duration {
+pub(crate) fn call_timeout() -> Duration {
     std::env::var("ENTROPY_FORGE_CALL_TIMEOUT_MS")
         .ok()
         .and_then(|value| value.parse().ok())
