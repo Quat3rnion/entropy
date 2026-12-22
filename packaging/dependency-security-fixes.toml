@@ -46,3 +46,16 @@ advisories = [
   "RUSTSEC-2026-0668",
   "RUSTSEC-2026-0669",
 ]
+
+[[fixes]]
+crate = "wasmtime"
+previous = "51.0.1"
+version = "51.0.2"
+reference = "4dcf15c9e0aa541f8aa029a293cd1a4ab2f50c4b"
+reason = "Upgrade the Wasmtime engine and its coordinated release crates before the cooldown to fix vulnerabilities in plugin execution."
+expiry = "2026-12-25"
+advisories = [
+  "RUSTSEC-2026-0691",
+  "RUSTSEC-2026-0692",
+  "RUSTSEC-2026-0693",
+]
