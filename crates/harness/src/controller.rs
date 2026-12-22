@@ -1948,13 +1948,16 @@ impl Controller {
             // Then the merged target branch, if it holds all local commits.
             .or_else(|| crate::forge::merged_base::card_base(&project, &project_dir))
             .unwrap_or_else(|| Self::local_card_base(&project_dir));
-        let guard = crate::execution::WorktreeGuard::create(
-            &project_dir,
-            &card.project_id,
-            card_id,
-            Some(&base),
-        )
-        .map_err(|err| err.to_string())?;
+        let guard = match Self::reuse_card_branch(&project_dir, &card.project_id, card_id)? {
+            Some(guard) => guard,
+            None => crate::execution::WorktreeGuard::create(
+                &project_dir,
+                &card.project_id,
+                card_id,
+                Some(&base),
+            )
+            .map_err(|err| err.to_string())?,
+        };
         let path = guard.root.to_string_lossy().to_string();
         // The branch name follows the guard's convention.
         let branch = format!("entropy/{card_id}");
@@ -2002,42 +2005,153 @@ impl Controller {
             .to_string()
     }
 
-    /// Remove a card worktree and its branch after merge or abandonment.
+    /// Check out the branch that an earlier worktree of this card left, so its
+    /// commits are not lost. None when the card has no branch yet.
+    fn reuse_card_branch(
+        project_dir: &Path,
+        project_id: &str,
+        card_id: &str,
+    ) -> Result<Option<crate::execution::WorktreeGuard>, String> {
+        let reference = format!("refs/heads/entropy/{card_id}");
+        let exists = crate::execution::controller_git()
+            .args(["show-ref", "--verify", "--quiet", &reference])
+            .current_dir(project_dir)
+            .status()
+            .map_err(|err| err.to_string())?;
+        if !exists.success() {
+            return Ok(None);
+        }
+        if let Some(path) = Self::branch_worktree(project_dir, card_id)? {
+            if Path::new(&path).exists() {
+                return Err(format!(
+                    "the card branch entropy/{card_id} is already checked out at {path}"
+                ));
+            }
+            Self::worktree_git(project_dir, &["worktree", "remove", "--", &path])?;
+        }
+        let root = crate::types::scratch_root().join(format!(
+            "wt-{project_id}-{card_id}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let guard =
+            crate::execution::WorktreeGuard::detached_at(project_dir, root.clone(), &reference)?;
+        // The files already match the branch. Only attach HEAD to it.
+        Self::worktree_git(&root, &["symbolic-ref", "HEAD", &reference])?;
+        Ok(Some(guard))
+    }
+
+    /// The worktrees that Git records for a project: path and branch reference.
+    fn git_worktrees(project_dir: &Path) -> Result<Vec<(String, String)>, String> {
+        let list = Self::worktree_git(project_dir, &["worktree", "list", "--porcelain"])?;
+        Ok(list
+            .split("\n\n")
+            .filter_map(|entry| {
+                let field = |name| entry.lines().find_map(|line| line.strip_prefix(name));
+                Some((
+                    field("worktree ")?.to_string(),
+                    field("branch ").unwrap_or_default().to_string(),
+                ))
+            })
+            .collect())
+    }
+
+    fn branch_worktree(project_dir: &Path, card_id: &str) -> Result<Option<String>, String> {
+        let wanted = format!("refs/heads/entropy/{card_id}");
+        Ok(Self::git_worktrees(project_dir)?
+            .into_iter()
+            .find_map(|(path, branch)| (branch == wanted).then_some(path)))
+    }
+
+    /// Run a Git command and return its output, or the reason of Git.
+    fn worktree_git(directory: &Path, args: &[&str]) -> Result<String, String> {
+        let out = crate::execution::controller_git()
+            .args(args)
+            .current_dir(directory)
+            .output()
+            .map_err(|err| err.to_string())?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        Err(format!(
+            "git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+
+    /// Refuse to delete a worktree that holds work which is on no branch.
+    fn check_worktree_saved(root: &Path) -> Result<(), String> {
+        if !root.join(".git").exists() {
+            return Err("the worktree has no Git data, so its files are not checked; pass force to delete it".into());
+        }
+        let dirty = Self::worktree_git(root, &["status", "--porcelain"])?
+            .lines()
+            .count();
+        if dirty > 0 {
+            return Err(format!(
+                "the worktree has {dirty} uncommitted file(s); commit or stash them, or pass force"
+            ));
+        }
+        let unsaved = Self::worktree_git(
+            root,
+            &[
+                "rev-list",
+                "--max-count=1",
+                "HEAD",
+                "--not",
+                "--glob=refs/*",
+            ],
+        )?;
+        if !unsaved.trim().is_empty() {
+            return Err(
+                "the worktree has commits that are on no branch; create a branch for them, or pass force"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Remove the worktree of a card. The card branch and its commits stay, and
+    /// the next worktree of the card uses that branch again.
     /// Refuses when the worktree has uncommitted changes.
     pub fn card_worktree_remove(&self, card_id: &str, force: bool) -> Result<(), String> {
-        let Some((path, _branch, _base, _)) = self.forge.worktree_get(card_id)? else {
-            return Err(format!("card {card_id} has no worktree"));
+        let card = self.board.card(card_id).map_err(|err| err.to_string())?;
+        let project = self
+            .board
+            .project(&card.project_id)
+            .map_err(|err| err.to_string())?;
+        let project_dir = self
+            .workspace_root(&project)?
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| "the project has no enrolled directory".to_string())?;
+        let path = match self.forge.worktree_get(card_id)? {
+            Some((path, ..)) => path,
+            // Git can still list a worktree whose directory and record are gone.
+            None => Self::branch_worktree(&project_dir, card_id)?
+                .filter(|path| !Path::new(path).exists())
+                .ok_or_else(|| format!("card {card_id} has no worktree"))?,
         };
         let root = std::path::PathBuf::from(&path);
         if root.is_dir() && !force {
-            let dirty = crate::gitlab::worktree_status(&root)
-                .map(|status| status.dirty_files)
-                .unwrap_or(0);
-            if dirty > 0 {
-                return Err(format!(
-                    "the worktree has {dirty} uncommitted file(s); commit or stash them, or pass force"
-                ));
+            Self::check_worktree_saved(&root)?;
+        }
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.extend(["--", &path]);
+        if let Err(err) = Self::worktree_git(&project_dir, &args) {
+            // Without a Git record only the directory is left to delete. The
+            // directory name is unique, also when the path has a link in it.
+            if Self::git_worktrees(&project_dir)?
+                .iter()
+                .any(|(listed, _)| Path::new(listed).file_name() == root.file_name())
+            {
+                return Err(err);
             }
         }
-        if let Some(parent) = std::path::Path::new(&path).parent() {
-            let mut removal = crate::execution::controller_git();
-            removal.args(["worktree", "remove"]);
-            if force {
-                removal.arg("--force");
-            }
-            removal.arg(&path).current_dir(parent);
-            let _ = removal.output();
-            // The worktree carries its own branch entropy/<card>; delete it
-            // too, or re-provisioning the same card fails with "branch
-            // already exists".
-            if let Some((_, branch, _, _)) = self.forge.worktree_get(card_id)? {
-                let _ = crate::execution::controller_git()
-                    .args(["branch", "-D", &branch])
-                    .current_dir(parent)
-                    .output();
-            }
-        }
-        let _ = std::fs::remove_dir_all(&path);
+        crate::execution::remove_private_dir(&root)
+            .map_err(|err| format!("could not delete the worktree directory: {err}"))?;
         self.forge
             .worktree_delete(card_id)
             .map_err(|err| err.to_string())

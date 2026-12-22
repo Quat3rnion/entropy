@@ -7,7 +7,8 @@
 const {suite, assert, BASE} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'm731');
-const {json, emptyCardRead} = require('./_shared.cjs');
+const {json, emptyCardRead, light} = require('./_shared.cjs');
+const http = require('node:http');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen, noOverflow} = H;
 
@@ -190,6 +191,55 @@ module.exports = suite('m731', [
     await ev(t, 'interaction', {id: 'intr-r3', kind: 'render', payload: st.rows.get('intr-r3').payload});
     const r3 = card(t, 'intr-r3'); await r3.locator('[data-ia-display]').waitFor(); assert.equal(await r3.locator('[data-ia-decline]').count(), 0);
     const f3 = await (await r3.locator('iframe').elementHandle()).contentFrame(); await f3.waitForSelector('p'); assert.equal(await f3.evaluate(() => window.entropy.canSubmit), false);
+  }},
+  {name: 'm731 frame policy: an html page cannot reach another address by script, refresh, link, form or window; a page that navigates is removed', viewports: ['desktop', 'mobile'], needs: ['project'], allowErrors: true, noWaitRows: true, fn: async t => {
+    // Another origin. It must get no request at all.
+    const hits = [], server = http.createServer((req, res) => { hits.push(req.url); res.setHeader('Content-Type', 'text/html'); res.end('<h1>Other site</h1>'); });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const away = `http://127.0.0.1:${server.address().port}`, own = [];
+    t.page.on('request', r => { if (r.url().includes('/api/health?from-frame')) own.push(r.url()); });
+    // This page takes the click before the bridge does, so the browser follows the link.
+    const raw = "<script>addEventListener('click', e => e.stopImmediatePropagation(), true)</script>";
+    const leaves = {
+      script: `<script>location = '${away}/script'</script>`,
+      refresh: `<meta http-equiv="refresh" content="0;url=${away}/refresh">`,
+      own: `<script>location = '${BASE}api/health?from-frame'</script>`,
+      link: `${raw}<a id="go" href="${away}/link">Continue</a>`
+    };
+    const stays = {
+      plain: `<a id="go" href="${away}/plain">Continue</a>`,
+      form: `<form action="${away}/form" method="post"><input name="a" value="b"><button id="go">Send</button></form>`,
+      get: `<form action="${away}/get"><input name="a" value="b"><button id="go">Send</button></form>`,
+      popup: `<button id="go" onclick="window.open('${away}/popup')">Open</button>`,
+      top: `${raw}<a id="go" target="_top" href="${away}/top">Continue</a>`,
+      blank: `${raw}<a id="go" target="_blank" href="${away}/blank">Continue</a>`,
+      anchor: '<a id="go" href="#end">End</a><div style="height:300px"></div><p id="end">End</p>'
+    };
+    try {
+      const st = await open(t, {}); await ask(t, 'pages');
+      for (const [name, html] of Object.entries({...leaves, ...stays})) {
+        const id = `intr-${name}`; st.add({id, kind: 'render', payload: {title: `Page ${name}`, html, await: 'later'}});
+        await ev(t, 'interaction', {id, kind: 'render', payload: st.rows.get(id).payload});
+        const c = card(t, id); await c.waitFor();
+        const go = c.frameLocator('iframe').locator('#go');
+        if (html.includes('id="go"')) { await go.waitFor(); await go.click(); }
+        if (leaves[name]) {
+          const note = c.locator('[data-frame-left]'); await note.waitFor({timeout: 8000}).catch(() => assert.fail(`${name}: the page was not removed; requests to the other origin: ${hits.join(' ') || 'none'}`)); assert.equal(await c.locator('iframe').count(), 0, `${name}: the frame stays`);
+          assert.equal(await c.locator('[data-ia-decline]').isEnabled(), true, `${name}: the request cannot be declined`);
+          if (name === 'link') {
+            await note.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`frame-removed-${t.vpName}.png`);
+            await note.getByRole('button', {name: 'Show the page again'}).press('Enter'); await go.waitFor(); assert.equal(await note.count(), 0);
+          }
+        } else {
+          await t.page.waitForTimeout(400); assert.equal(await c.locator('[data-frame-left]').count(), 0, `${name}: the page was removed`); assert.ok(await go.isVisible(), `${name}: the page is gone`);
+        }
+      }
+      await t.page.waitForTimeout(1500);
+      for (const name of Object.keys(stays)) assert.ok(await card(t, `intr-${name}`).locator('iframe').isVisible(), `${name}: the page was removed later`);
+      assert.deepEqual(hits, [], 'another origin got a request'); assert.deepEqual(own, [], 'a page opened an address of the controller');
+      assert.equal(t.ctx.pages().length, 1); assert.ok(t.page.url().startsWith(BASE)); assert.deepEqual(st.posts, []);
+      await light(t); await card(t, 'intr-script').locator('[data-frame-left]').scrollIntoViewIfNeeded(); await t.shot(`frame-removed-light-${t.vpName}.png`);
+    } finally { server.close(); }
   }},
   {name: 'm731 render 5.07: a theme change restyles a pending html page in place; typed answers survive and are sent; theme messages from another window or channel are ignored', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const TYPED = 'unsent-answer-5o7';

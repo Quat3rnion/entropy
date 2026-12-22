@@ -248,6 +248,10 @@ module.exports = suite('git', [
     if (await w.locator('[data-worktree-provision]').count()) await w.locator('[data-worktree-provision]').click(); await w.locator('[data-worktree-path]').waitFor({timeout: 30000}); const wpath = await w.locator('[data-worktree-path]').innerText(); assert.ok(fs.existsSync(wpath), wpath); await t.shot('git-real-worktree.png');
     fs.writeFileSync(path.join(wpath, 'dirty.txt'), 'x'); await w.getByRole('button', {name: 'Remove worktree'}).click(); await w.getByRole('button', {name: 'Confirm remove'}).click(); await w.locator('[data-worktree-remove-error]').waitFor(); assert.match(await w.locator('[data-worktree-remove-error]').innerText(), /1 uncommitted file/); assert.ok(fs.existsSync(wpath));
     fs.unlinkSync(path.join(wpath, 'dirty.txt')); await w.getByRole('button', {name: 'Remove worktree'}).click(); await w.getByRole('button', {name: 'Confirm remove'}).click(); await w.locator('[data-no-worktree]').waitFor(); assert.ok(!fs.existsSync(wpath), 'the worktree directory is still there');
+    // The branch stays, and the card can get a worktree again.
+    await t.page.waitForTimeout(6000); assert.equal(await w.locator('[data-worktree]').count(), 0, 'the removed worktree came back');
+    await w.locator('[data-worktree-provision]').click(); await w.locator('[data-worktree-path]').waitFor({timeout: 30000}); const again = await w.locator('[data-worktree-path]').innerText(); assert.notEqual(again, wpath); assert.ok(fs.existsSync(again));
+    await w.getByRole('button', {name: 'Remove worktree'}).click(); await w.getByRole('button', {name: 'Confirm remove'}).click(); await w.locator('[data-no-worktree]').waitFor(); assert.ok(!fs.existsSync(again));
     assert.equal((await call('GET', `/git/overview?project=${P(t)}&limit=1`)).body.status.dirty_files, 0, 'the scratch checkout is left dirty');
   }}
 ]);

@@ -1,15 +1,19 @@
 <script>
   // A page an agent rendered (M7.31), in an isolated frame: sandbox="allow-scripts" only (no same origin, so the page cannot read this app,
   // its cookies or storage; no forms, popups or top navigation) and a strict CSP as the first element of the document (no network, no
-  // frames). A theme change restyles the loaded page by message, never by a reload (5.07). The page reports its height and may call window.entropy.submit(data, summary); messages count only from this frame's window,
+  // frames). The panel's own policy stops the page from opening another address, and a page that navigates is removed.
+  // A theme change restyles the loaded page by message, never by a reload (5.07). The page reports its height and may call
+  // window.entropy.submit(data, summary); messages count only from this frame's window,
   // with this frame's channel, and a submit only while onsubmit is set (the row is pending and answerable). The theme tokens are passed in
   // as CSS variables so the page can match the panel.
   import {onMount, untrack} from 'svelte';
-  import {SANDBOX, THEME_TOKENS, buildSrcdoc, bridgeMessage, themeMessage} from '../lib/interactions.js';
+  import {SANDBOX, THEME_TOKENS, buildSrcdoc, bridgeMessage, themeMessage, blockFrameNavigation, frameWatch, LOAD_GRACE} from '../lib/interactions.js';
   import {activeTheme} from '../lib/store.svelte.js';
   let {html = '', title = 'Rendered page', canSubmit = false, pending = false, onsubmit = null} = $props();
-  let frame = $state(), height = $state(160);
+  let frame = $state(), height = $state(160), left = $state(false);
+  blockFrameNavigation();
   const channel = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
+  let watch = frameWatch(channel);
   function tokens() {
     const cs = getComputedStyle(document.documentElement), out = {};
     const theme = activeTheme().tokens; // colours from the active theme itself, so a switch never reads the previous values
@@ -22,8 +26,17 @@
   const doc = $derived(buildSrcdoc(html, {channel, canSubmit, tokens: untrack(tokens)}));
   const sendTheme = msg => { try { frame?.contentWindow?.postMessage(msg, '*'); } catch { /* the frame is gone */ } };
   $effect(() => { sendTheme(themeMessage(channel, tokens())); });
+  function loaded() {
+    const win = frame?.contentWindow;
+    if (watch.reloaded(win)) { left = true; return; }
+    setTimeout(() => { if (win === frame?.contentWindow && watch.replaced(win)) left = true; }, LOAD_GRACE);
+    sendTheme(themeMessage(channel, untrack(tokens)));
+  }
+  function again() { watch = frameWatch(channel); height = 160; left = false; }
   onMount(() => {
     const on = ev => {
+      if (left) return;
+      watch.message(ev, frame?.contentWindow);
       const m = bridgeMessage(ev, {source: frame?.contentWindow, channel, pending, canSubmit: canSubmit && !!onsubmit});
       if (!m) return;
       if (m.type === 'height') height = m.height;
@@ -34,4 +47,11 @@
   });
 </script>
 
-<iframe bind:this={frame} class="ia-frame" sandbox={SANDBOX} srcdoc={doc} {title} style="height:{height}px" referrerpolicy="no-referrer" onload={() => sendTheme(themeMessage(channel, untrack(tokens)))} data-render-frame></iframe>
+{#if left}
+  <div class="note warn stack tight" role="status" data-frame-left>
+    <p><b>Page removed.</b> The page tried to open another address. A page from an agent cannot do this.</p>
+    <div><button type="button" class="btn small" onclick={again}>Show the page again</button></div>
+  </div>
+{:else}
+  {#key doc}<iframe bind:this={frame} class="ia-frame" sandbox={SANDBOX} srcdoc={doc} {title} style="height:{height}px" referrerpolicy="no-referrer" onload={loaded} data-render-frame></iframe>{/key}
+{/if}

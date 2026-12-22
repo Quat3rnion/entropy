@@ -127,17 +127,41 @@ export function modelInfo(turn) {
   return {state: 'unknown', label: 'unknown', text: 'The controller did not report which model answered.'};
 }
 
-// ---- agent model select (M7.22) ----
-// An agent definition stores a model NAME only (field model, empty = the caller decides). The choices are the models of the loaded providers: the record
-// model and the discovered models, one option per name, with the providers that offer it. A saved name no provider lists stays choosable and is marked.
-export function agentModelOptions(providers, saved = '') {
-  const by = new Map();
-  for (const p of Array.isArray(providers) ? providers : []) {
-    const names = [p.model, ...(Array.isArray(p.models) ? p.models : [])].filter(m => typeof m === 'string' && m && !m.startsWith('capability:'));
-    for (const m of new Set(names)) { if (!by.has(m)) by.set(m, []); by.get(m).push(`${p.name || p.id}${p.enabled ? '' : ' (disabled)'}`); }
+// ---- agent model select ----
+// A card run uses the model of an agent only as "route:<key>" or "<provider-id>/<model>" (the first slash ends the provider ID, so a model name can
+// contain more). Older panels saved the bare model name, which card runs do not use. Empty: card runs use the route of the agent, then of the project.
+export const AGENT_MODEL_UNUSED = 'Not used by card runs. Choose again.';
+const agentDirect = (providers, value) => {
+  const i = value.indexOf('/'), p = i > 0 ? (providers ?? []).find(x => x.id === value.slice(0, i)) : null;
+  return p ? {provider: p, model: value.slice(i + 1)} : null;
+};
+/** True for a saved value that no card run can resolve. Without a loaded provider list a value with a slash is not judged. */
+export function agentModelUnused(providers, value) {
+  if (!value || value.startsWith('route:')) return false;
+  return !value.includes('/') || (Array.isArray(providers) && !agentDirect(providers, value));
+}
+/** The provider and model name of a saved value, or the value itself. */
+export function agentModelLabel(providers, value) {
+  if (value?.startsWith('route:')) return `Route ${value.slice(6)}`;
+  const d = agentDirect(Array.isArray(providers) ? providers : [], value ?? '');
+  return d ? `${d.provider.name || d.provider.id} / ${d.model}` : value ?? '';
+}
+// project is '' for a global agent, which can use global routes only.
+export function agentModelOptions(providers, routes, saved = '', project = '') {
+  const list = Array.isArray(providers) ? providers : [], known = Array.isArray(routes) ? routes : [], out = [];
+  if (!list.length && !saved) return out;
+  for (const r of routesFor(known, project)) out.push({value: `route:${r.key}`, label: `Route ${r.key}`,
+    sub: `${r.project_id ? 'project route' : 'global route'} | ${targetText(r.primary, list)}${r.fallbacks?.length ? ` +${r.fallbacks.length} ${r.fallbacks.length === 1 ? 'fallback' : 'fallbacks'}` : ''}`, keywords: `route ${r.key} ${r.primary?.model ?? ''}`});
+  for (const p of list) {
+    if (!p.enabled || p.id.includes('/')) continue;
+    for (const m of new Set([p.model, ...(Array.isArray(p.models) ? p.models : [])])) {
+      const value = `${p.id}/${m}`;
+      // The controller refuses a value that is also the key of a route.
+      if (chatModelUsable(p, m) && !known.some(r => r.key === value)) out.push({value, label: `${p.name || p.id} / ${m}`, sub: `direct provider | ${protocolLabel(protocolOf(p))}`, keywords: `${p.name} ${m}`});
+    }
   }
-  const out = [...by].map(([m, ps]) => ({value: m, label: m, sub: `offered by ${ps.join(', ')}`, keywords: ps.join(' ')}));
-  if (saved && !by.has(saved)) out.push({value: saved, label: saved, sub: 'saved on this agent; no loaded provider lists it'});
+  if (saved && !out.some(o => o.value === saved)) out.push({value: saved, label: agentModelLabel(list, saved),
+    sub: agentModelUnused(providers, saved) ? AGENT_MODEL_UNUSED : saved.startsWith('route:') ? 'saved; this agent cannot use the route, or it was deleted' : 'saved; the provider is disabled or does not list this model'});
   return out;
 }
 

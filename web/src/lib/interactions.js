@@ -110,6 +110,43 @@ export function answeredView(payload, answer) {
 /** The iframe sandbox: scripts only. No same origin, top navigation, forms or popups. */
 export const SANDBOX = 'allow-scripts';
 export const CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; form-action 'none'";
+/**
+ * A sandbox and a CSP inside the page do not stop a frame from opening another address: only the policy of the panel document does. The
+ * controller sends it as a header. This adds it for each other server of the panel too, before the first frame loads. srcdoc still loads.
+ */
+export const FRAME_POLICY = "frame-src 'none'";
+export function blockFrameNavigation(doc = document) {
+  if (doc.querySelector('meta[data-frame-policy]')) return;
+  const meta = doc.createElement('meta');
+  meta.httpEquiv = 'Content-Security-Policy'; meta.content = FRAME_POLICY; meta.dataset.framePolicy = '';
+  doc.head.append(meta);
+}
+/** A script for a framed page: it reports to the panel that the page started, and that this same page finished its load. */
+export const loadProbe = channel => `(function () {
+  function say(type) { try { parent.postMessage({type: type, channel: ${JSON.stringify(str(channel))}}, '*'); } catch (e) { /* the panel is gone */ } }
+  addEventListener('load', function () { say('frame-loaded'); });
+  say('frame-start');
+})();`;
+/** How long the report of a finished load can come after the load event of the frame. */
+export const LOAD_GRACE = 1000;
+/**
+ * Finds a frame that navigated away from the page the panel gave it. `win` is the frame's window; a frame that moved in the document has a new
+ * window and loads its own page again.
+ * - reloaded(win), on each load event: this window already loaded a page.
+ * - replaced(win), LOAD_GRACE after a load event: the page started, but another document finished the load. Where the probe cannot run (a
+ *   shell that blocks inline scripts) nothing is known, and the page stays.
+ */
+export function frameWatch(channel) {
+  let seen = null;
+  const reports = new WeakMap();
+  return {
+    message(ev, win) {
+      if (win && ev.source === win && ev.data?.channel === channel && ['frame-start', 'frame-loaded'].includes(ev.data.type)) reports.set(win, ev.data.type);
+    },
+    reloaded(win) { if (win && win === seen) return true; seen = win; return false; },
+    replaced: win => !!win && reports.get(win) === 'frame-start'
+  };
+}
 /** The theme tokens a page may use, as CSS variables of the same name. */
 export const THEME_TOKENS = ['--bg', '--surface', '--surface-2', '--line', '--line-soft', '--line-strong', '--text', '--text-2', '--muted', '--accent', '--accent-text', '--accent-soft', '--focus',
   '--ok', '--warn', '--bad', '--info', '--ok-bg', '--warn-bg', '--crit-bg', '--info-bg', '--chart-1', '--chart-2', '--chart-3', '--chart-4', '--chart-5', '--chart-6',
@@ -152,11 +189,22 @@ export function bridgeScript(channel, canSubmit) {
     if (typeof d.css !== 'string' || d.css.length > ${MAX_THEME_CSS} || !/^:root \\{ [^<>{}]*\\}$/.test(d.css)) return;
     var s = document.getElementById(${JSON.stringify(THEME_STYLE_ID)}); if (s) s.textContent = d.css;
   });
+  // The panel stops every navigation of this frame and then removes the page. So a link does not navigate: an in-page link scrolls, and
+  // another link does nothing. The answers that the operator typed stay.
+  addEventListener('click', function (e) {
+    var a = e.target && e.target.closest && e.target.closest('a[href]'), h = a ? a.getAttribute('href').trim() : '';
+    if (!a || /^javascript:/i.test(h)) return;
+    e.preventDefault();
+    if (h.charAt(0) !== '#') return;
+    var id = h.slice(1); try { id = decodeURIComponent(id); } catch (x) { /* use it as written */ }
+    var t = document.getElementById(id); if (t) t.scrollIntoView();
+  });
   addEventListener('load', size);
   addEventListener('DOMContentLoaded', size);
   if (typeof ResizeObserver === 'function') new ResizeObserver(size).observe(document.documentElement);
   setTimeout(size, 50);
-})();`;
+})();
+${loadProbe(channel)}`;
 }
 /**
  * The srcdoc of a sandboxed page: the CSP meta first, then the theme tokens and a base style, the bridge, and the agent's HTML. A CSP meta

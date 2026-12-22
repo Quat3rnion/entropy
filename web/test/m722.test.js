@@ -11,18 +11,17 @@ const P = [
 ];
 
 // ---- agent model select ----
-test('agent model options come from every provider record and its discovered models, one option per model name, never a capability marker', () => {
-  const o = agentModelOptions(P);
-  assert.deepEqual(o.map(x => x.value), ['big-1', 'small-2', 'off-1']);
-  assert.match(o.find(x => x.value === 'small-2').sub, /Main.*Other/);
-  assert.match(o.find(x => x.value === 'off-1').sub, /disabled/);
-  assert.ok(!o.some(x => x.value.startsWith('capability:')));
+test('agent model options name the provider and the model of each enabled provider, never a capability marker', () => {
+  const o = agentModelOptions(P, []);
+  assert.deepEqual(o.map(x => x.value), ['prv-1/big-1', 'prv-1/small-2', 'prv-2/small-2']);
+  assert.deepEqual(o.map(x => x.label), ['Main / big-1', 'Main / small-2', 'Other / small-2']);
 });
-test('a saved agent model that no provider lists stays choosable and is marked; empty input gives an empty list', () => {
-  const o = agentModelOptions(P, 'gone-9');
-  assert.equal(o.at(-1).value, 'gone-9'); assert.match(o.at(-1).sub, /no loaded provider lists it/);
-  assert.deepEqual(agentModelOptions(null), []); assert.deepEqual(agentModelOptions([], ''), []);
-  assert.equal(agentModelOptions([], 'x').length, 1);
+test('a saved agent model that is not an option stays choosable and is marked; empty input gives an empty list', () => {
+  const o = agentModelOptions(P, [], 'gone-9');
+  assert.equal(o.at(-1).value, 'gone-9'); assert.equal(o.at(-1).sub, 'Not used by card runs. Choose again.');
+  assert.match(agentModelOptions(P, [], 'prv-3/off-1').at(-1).sub, /disabled/);
+  assert.deepEqual(agentModelOptions(null, null), []); assert.deepEqual(agentModelOptions([], [], ''), []);
+  assert.equal(agentModelOptions([], [], 'x').length, 1);
 });
 
 // ---- chat route switcher ----

@@ -7,6 +7,11 @@ use std::{
 };
 use tiny_http::{Method, Request, Response};
 
+/// The panel shows agent and plugin pages only in `srcdoc` frames, which this
+/// policy does not affect. It stops such a frame from opening any address, and
+/// other sites from showing the panel in a frame.
+const FRAME_POLICY: &str = "frame-src 'none'; frame-ancestors 'none'";
+
 pub(super) struct Panel(PathBuf);
 
 impl Panel {
@@ -81,18 +86,16 @@ impl Panel {
             return;
         };
         let (media, cache) = metadata(name);
-        let response = Response::new(
-            200.into(),
-            vec![
-                http_header("Content-Type", media),
-                http_header("Cache-Control", cache),
-                http_header("X-Content-Type-Options", "nosniff"),
-                http_header("Vary", "Accept"),
-            ],
-            file,
-            usize::try_from(size).ok(),
-            None,
-        );
+        let mut headers = vec![
+            http_header("Content-Type", media),
+            http_header("Cache-Control", cache),
+            http_header("X-Content-Type-Options", "nosniff"),
+            http_header("Vary", "Accept"),
+        ];
+        if media.starts_with("text/html") {
+            headers.push(http_header("Content-Security-Policy", FRAME_POLICY));
+        }
+        let response = Response::new(200.into(), headers, file, usize::try_from(size).ok(), None);
         let _ = request.respond(response);
     }
 }

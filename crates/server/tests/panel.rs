@@ -128,6 +128,20 @@ fn opt_in_serves_the_panel_without_shadowing_the_api() {
 }
 
 #[test]
+fn panel_documents_refuse_frame_navigation_and_embedding() {
+    let panel = Fixture::start("frame-policy", true, false);
+    for path in ["/", "/board/card-1", "/index.html"] {
+        let response = panel.get(path);
+        assert!(
+            response.contains("Content-Security-Policy: frame-src 'none'; frame-ancestors 'none'"),
+            "{path}: {response}"
+        );
+    }
+    let asset = panel.get("/assets/index-Abc12345.js");
+    assert!(!asset.contains("Content-Security-Policy"), "{asset}");
+}
+
+#[test]
 fn api_only_remains_the_default() {
     let api = Fixture::start("api-only", false, false);
     assert!(api.get("/").starts_with("HTTP/1.1 404 "));

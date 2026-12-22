@@ -3,7 +3,7 @@
 const {suite, assert, Skip} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'm722');
-const {json} = require('./_shared.cjs');
+const {json, light} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
 const P1 = {id: 'prv-m1', name: 'Main', kind: 'hosted', model: 'big-1', models: ['big-1', 'small-2', 'capability:vision'], endpoint: 'https://m.example/v1', protocol: 'openai', auth: {type: 'env', var: 'M'}, enabled: true};
@@ -68,15 +68,35 @@ const drawer = t => t.page.getByRole('complementary', {name: 'Card inspector'});
 
 module.exports = suite('m722', [
   // ---------- 1. agent model select ----------
-  {name: 'm722 agents: the orchestrator and agent model fields are searchable selects of provider models, never text inputs; saving sends the chosen name', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await H.agentAuth(t, 'admin'); provs(t, [P1, P2]); const st = H.fakeAgents(t); await H.cc(t, 'Agents');
+  {name: 'm722 agents: the orchestrator and agent model fields are searchable selects of provider models, never text inputs; saving sends the provider ID and the model', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await H.agentAuth(t, 'admin'); provs(t, [P1, P2]); fakeRoutes(t, []); const st = H.fakeAgents(t); await H.cc(t, 'Agents');
     const c = t.combo('Orchestrator model'); await c.waitFor(); assert.equal(await t.page.getByRole('textbox', {name: /^Model/}).count(), 0, 'a typed model field remains');
-    await H.openCombo(t, 'Orchestrator model'); assert.deepEqual(await options(t), ['big-1', 'small-2', 'tiny-3'], 'options are the provider models without capability markers');
-    await t.page.locator('ul[role=listbox]').getByRole('option', {name: /small-2/}).click(); assert.equal(await c.inputValue(), 'small-2');
+    await H.openCombo(t, 'Orchestrator model'); assert.deepEqual(await options(t), ['Main / big-1', 'Main / small-2', 'Spare / tiny-3'], 'options are the provider models without capability markers');
+    await t.page.locator('ul[role=listbox]').getByRole('option', {name: /small-2/}).click(); assert.equal(await c.inputValue(), 'Main / small-2');
     await t.page.getByRole('button', {name: 'Save orchestrator'}).click(); await t.page.waitForTimeout(300);
-    assert.equal(st.calls.at(-1).m, 'PUT'); assert.equal(st.calls.at(-1).body.model, 'small-2');
+    assert.equal(st.calls.at(-1).m, 'PUT'); assert.equal(st.calls.at(-1).body.model, 'prv-m1/small-2');
     await t.page.getByRole('button', {name: 'Add global agent'}).click(); const ac = t.combo('Agent model'); await ac.waitFor(); assert.equal(await ac.isDisabled(), false);
     await noOverflow(t); await ac.scrollIntoViewIfNeeded(); await t.shot(`m722-agent-model-${t.vpName}.png`);
+  }},
+  {name: 'm722 agents: an old bare model is marked; a route and a model name with a slash are saved so that card runs resolve them', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const HF = {...P1, id: 'prv-hf', name: 'Model hub', model: 'anthropic/claude-x', models: ['anthropic/claude-x', 'openai/gpt-y']};
+    await H.agentAuth(t, 'admin'); provs(t, [HF, P2]); fakeRoutes(t, [{key: 'review', project_id: null, primary: {provider_id: P2.id, model: 'tiny-3'}, fallbacks: []}]);
+    const agent = {name: 'reviewer', soul_md: '', system_prompt: 'Review.', model: 'anthropic/claude-x', tool_allow: [], scope: 'global'};
+    const st = H.fakeAgents(t, {globals: [agent]}); await H.cc(t, 'Agents');
+    const card = t.page.locator('[data-agent=reviewer][data-scope=global]').first(); await card.waitFor();
+    await t.page.waitForFunction(() => /Not used by card runs/.test(document.querySelector('[data-agent=reviewer]')?.textContent));
+    const edit = t.page.getByRole('button', {name: 'Edit global agent reviewer'}); await edit.click();
+    const dialog = t.page.getByRole('dialog'), field = dialog.getByRole('combobox', {name: 'Agent model'}), warn = dialog.locator('[data-agent-model-unused]');
+    await warn.waitFor(); assert.equal(await warn.innerText(), 'Not used by card runs. Choose again.'); assert.equal(await field.inputValue(), 'anthropic/claude-x');
+    await warn.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`agent-model-old-value-${t.vpName}.png`);
+    await H.openCombo(t, 'Agent model'); assert.deepEqual(await options(t), ['Route review', 'Model hub / anthropic/claude-x', 'Model hub / openai/gpt-y', 'Spare / tiny-3', 'anthropic/claude-x']);
+    await t.shot(`agent-model-list-${t.vpName}.png`);
+    await t.page.getByRole('option', {name: /^Model hub \/ openai\/gpt-y/}).click(); assert.equal(await warn.count(), 0); assert.equal(await field.inputValue(), 'Model hub / openai/gpt-y');
+    await field.scrollIntoViewIfNeeded(); await t.shot(`agent-model-chosen-${t.vpName}.png`);
+    await dialog.getByRole('button', {name: 'Save changes'}).click(); await dialog.waitFor({state: 'detached'}); assert.equal(st.calls.at(-1).body.model, 'prv-hf/openai/gpt-y');
+    await card.getByText(/model Model hub \/ openai\/gpt-y/).waitFor();
+    await edit.click(); await H.pick(t, 'Agent model', /^Route review/); await dialog.getByRole('button', {name: 'Save changes'}).click(); await dialog.waitFor({state: 'detached'}); assert.equal(st.calls.at(-1).body.model, 'route:review');
+    await light(t); await edit.click(); await field.waitFor(); await field.scrollIntoViewIfNeeded(); await t.shot(`agent-model-chosen-light-${t.vpName}.png`);
   }},
   {name: 'm722 agents: with no providers the model select is disabled and says "no providers configured" with a link to Providers; a failed read is an alert with Retry', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     provs(t, []); H.fakeAgents(t); await H.cc(t, 'Agents');

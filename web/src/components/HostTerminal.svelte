@@ -5,11 +5,21 @@
   import '@xterm/xterm/css/xterm.css';
   import {api, post} from '../lib/api.js';
   import {inputChunks, outputBytes} from '../lib/checkout.js';
+  import {registerDraft} from '../lib/unsaved.js';
 
   let {project, directory} = $props();
   let host, closeButton = $state(), active, terminal, observer, timer;
-  let state = $state('Closed'), error = $state(''), size = $state('');
+  let state = $state('Closed'), error = $state(''), notice = $state(''), size = $state('');
   const connected = $derived(state === 'Connected');
+  const reconnecting = $derived(state === 'Reconnecting');
+  const live = $derived(connected || reconnecting);
+  const LOST_OUTPUT = 'The connection is back. Some output can be missing.';
+  const BUSY = 'The program does not read its input now. Your input waits and is sent in order.';
+  const UNKNOWN_INPUT = 'The connection failed while your input was sent. The host may have received it. It was not sent again, and later input was discarded. Check the screen before you type.';
+  // The controller does not have this session any more, or refuses this caller. Each other failure can be temporary.
+  const gone = e => [401, 403, 404].includes(e.status);
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const backoff = failures => Math.min(500 * 2 ** failures, 10000);
   const busy = $derived(state === 'Opening' || state === 'Closing');
   const dimensions = () => ({cols: terminal.cols, rows: terminal.rows});
 
@@ -25,31 +35,62 @@
   async function close(reason = '') {
     const previous = active;
     active = null; dispose();
-    error = reason;
+    error = reason; notice = '';
     state = 'Closing';
     if (previous?.session) {
       try { await release(previous); }
-      catch (e) { error = `${reason} Could not confirm that the shell closed: ${e.message}`.trim(); }
+      catch (e) { error = `${reason} Could not confirm that the shell closed: ${e.message} The controller closes a shell after 30 minutes without requests.`.trim(); }
     }
     state = 'Closed';
   }
-  onDestroy(() => { close(); });
+  // Leaving this view ends the shell, so the panel asks first, as it does for unsaved text.
+  const unregister = registerDraft({label: 'the open terminal (its shell and the command in it will stop)', dirty: () => !!active?.session, discard: () => {}});
+  onDestroy(() => { unregister(); close(); });
+  function beforeUnload(event) { if (active?.session) { event.preventDefault(); event.returnValue = true; } }
 
+  // Keep the last screen. There is no session to close.
+  function end(run, reason) {
+    if (active !== run) return;
+    clearTimeout(timer);
+    active = null; error = reason; state = 'Exited';
+    terminal.options.disableStdin = true;
+  }
+  function reconnect(run) {
+    if (active !== run) return;
+    state = 'Reconnecting';
+    terminal.options.disableStdin = true;
+  }
+
+  let polling, failures = 0, lostOutput = false;
   async function poll(run) {
+    clearTimeout(timer);
+    if (polling === run) return;
+    polling = run;
+    let delay = 120;
     try {
       const {output, exited} = await post('/terminal/poll', run, 35000);
       if (active !== run) return;
-      if (output) terminal.write(outputBytes(output));
-      if (exited) {
-        active = null;
-        terminal.options.disableStdin = true;
-        state = 'Exited';
-      } else timer = setTimeout(() => poll(run), output ? 10 : 120);
-    } catch (e) { if (active === run) close(`Terminal disconnected: ${e.message}`); }
+      if (output) { terminal.write(outputBytes(output)); delay = 10; }
+      if (exited) { end(run, ''); return; }
+      failures = 0;
+      if (state === 'Reconnecting') {
+        state = 'Connected'; terminal.options.disableStdin = false;
+        if (lostOutput) notice = `${notice} ${LOST_OUTPUT}`.trim();
+        lostOutput = false;
+      }
+    } catch (e) {
+      if (active !== run) return;
+      if (gone(e)) { end(run, `The controller ended this terminal session: ${e.message}`); return; }
+      // The controller removes output from its buffer when it answers, so a lost answer is lost output.
+      if (e.status !== 429) lostOutput = true;
+      reconnect(run);
+      delay = backoff(failures++);
+    } finally { if (polling === run) polling = null; }
+    timer = setTimeout(() => poll(run), delay);
   }
   async function open() {
     if (active || busy) return;
-    dispose(); error = ''; state = 'Opening';
+    dispose(); error = ''; notice = ''; state = 'Opening';
     const run = active = {project};
     try {
       const access = await post('/fs/access', run);
@@ -71,12 +112,34 @@
       run.session = response.session;
       if (active !== run) { await release(run); return; }
       state = 'Connected'; terminal.options.disableStdin = false;
-      let queue = Promise.resolve();
-      // Preserve order across keystrokes, paste chunks and resize events. Do not replay failed input.
+      failures = 0; lostOutput = false;
+      let queue = Promise.resolve(), batch = 0;
+      // Preserve order across keystrokes, paste chunks and resize events. A 429 means that nothing was accepted, so the same request is sent
+      // again. After any other failure the host may have the input: it is not sent again, and the input behind it is dropped, because a
+      // command with a missing part can do something else. A resize can always be sent again.
       function send(action, payload) {
-        queue = queue.then(() => {
-          if (active === run) return post(`/terminal/${action}`, {...run, ...payload});
-        }).catch(e => { if (active === run) close(`Terminal ${action} failed: ${e.message}`); });
+        const mine = batch, input = action === 'input';
+        queue = queue.then(async () => {
+          for (let tries = 0; active === run && (!input || mine === batch); tries++) {
+            try {
+              await post(`/terminal/${action}`, {...run, ...payload});
+              if (input && notice === BUSY) notice = '';
+              return;
+            } catch (e) {
+              if (active !== run) return;
+              if (gone(e)) { end(run, `The controller ended this terminal session: ${e.message}`); return; }
+              const refused = e.status >= 400 && e.status < 500 && e.status !== 408;
+              if (e.status === 429) { if (input) notice = BUSY; }
+              else if (input) {
+                batch++;
+                if (refused) error = `The controller refused the input: ${e.message}`;
+                else { notice = UNKNOWN_INPUT; reconnect(run); }
+                return;
+              } else if (refused) return;
+              await wait(backoff(tries));
+            }
+          }
+        });
       }
       terminal.onData(text => { for (const data of inputChunks(text)) send('input', {data}); });
       terminal.onBinary(bytes => send('input', {data: btoa(bytes)}));
@@ -108,27 +171,31 @@
   }
 </script>
 
-<svelte:window onpagehide={() => close()} />
+<svelte:window onbeforeunload={beforeUnload} onpagehide={() => close()} ononline={() => { if (reconnecting) poll(active); }} />
 <section class="panel" aria-labelledby="terminal-h">
   <header>
-    <h2 id="terminal-h">Terminal <span class="badge plain" role="status" data-tone={connected ? 'ok' : undefined}>{state}</span></h2>
+    <h2 id="terminal-h">Terminal <span class="badge" class:plain={!reconnecting} role="status" data-tone={connected ? 'ok' : reconnecting ? 'warn' : undefined}>{state}</span></h2>
     <div class="cluster">
-      {#if connected || state === 'Exited'}
+      {#if live || state === 'Exited'}
         <span class="small muted num">{size}</span>
         {#if connected}<button class="btn small" onclick={paste}>Paste</button>{/if}
-        <button class="btn small" onclick={() => { terminal.clear(); terminal.focus(); }}>Clear</button>
+        {#if reconnecting}<button class="btn small primary" onclick={() => poll(active)}>Try now</button>{/if}
+        <button class="btn small" onclick={() => { notice = ''; terminal.clear(); terminal.focus(); }}>Clear</button>
         <button class="btn small" bind:this={closeButton} onclick={() => close()}>Close terminal</button>
       {/if}
-      {#if !connected}<button class="btn small primary" disabled={busy} onclick={open}>{state === 'Exited' ? 'Reopen terminal' : 'Open terminal'}</button>{/if}
+      {#if !live}<button class="btn small primary" disabled={busy} onclick={open}>{state === 'Exited' ? 'Reopen terminal' : 'Open terminal'}</button>{/if}
     </div>
   </header>
   <div class="body">
     <p class="small muted">Starting directory <code>{directory}</code></p>
-    {#if !connected}
+    {#if reconnecting}
+      <p class="note warn" role="status" data-terminal-reconnecting><b>Connection lost.</b> The shell and its command continue on the host. The panel tries again. You cannot type until the connection is back.</p>
+    {:else if !connected}
       <p class="note warn"><b>Host shell.</b> Commands run as the controller user, outside the sandbox. They can change files outside this project. Output is not redacted. Leaving this page or changing projects closes the shell.</p>
     {:else}
       <p class="hint">Host shell · Output is not redacted. Press Shift+Tab to return to the controls.</p>
     {/if}
+    {#if notice}<p class="note warn" role="status" data-terminal-notice>{notice}</p>{/if}
     {#if error}<p class="note bad" role="alert">{error}</p>{/if}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="terminal-frame" hidden={state === 'Closed' || state === 'Closing'} onkeydown={event => event.stopPropagation()}>

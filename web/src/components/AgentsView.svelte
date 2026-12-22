@@ -32,6 +32,7 @@
   import {api, post, put, del, enc} from '../lib/api.js';
   import {sharedRead, accountKey} from '../lib/sharedRead.js';
   import {projectOptions} from '../lib/format.js';
+  import {agentModelLabel, agentModelUnused, AGENT_MODEL_UNUSED} from '../lib/routing.js';
   import {agentGroups, agentPayload, agentToForm, agentProblem, promptProblem, toolsOf} from '../lib/orchestrator.js';
 
   let orch = $state(null), orchErr = $state(''), o = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: []});
@@ -55,7 +56,7 @@
   const nameClash = $derived(ed && !ed.name && globalNames.has(a.name.trim()));
   const draftProjectRows = $derived(ed?.project === pid ? proj : ed?.projectRows);
   const projClash = $derived(ed && !ed.name && (draftProjectRows ?? []).some(x => typeof x.scope === 'object' && x.name === a.name.trim()));
-  const model = d => d.model || 'caller decides';
+  const model = d => (d.model ? agentModelLabel(providers, d.model) + (agentModelUnused(providers, d.model) ? `. ${AGENT_MODEL_UNUSED}` : '') : 'caller decides');
 
   function showOrch(def) {
     orch = def; orchErr = ''; o = {name: def.name, soul_md: def.soul_md, system_prompt: def.system_prompt, model: def.model, tools: [...(def.tool_allow ?? [])]}; oPending = [];
@@ -70,15 +71,18 @@
     try { const r = await api(`/projects/${enc(id)}/agents`); if (id === pid) proj = r; } catch (e) { if (id === pid) projErr = e.message; }
   }
   // Providers feed the model selects (M7.22). Read once on mount; Retry reads again.
-  let providers = $state(null), provErr = $state('');
+  let providers = $state(null), provErr = $state(''), modelRoutes = $state(null);
   // 3.09: Model routes below reads the same list when the section opens; sharedRead sends one request for both. Retry reads again.
   async function loadProviders(fresh = false) { provErr = ''; providers = null; try { providers = await sharedRead('/providers', {account: accountKey(ui.auth), fresh}); } catch (e) { provErr = e.message; } }
+  // Without the routes the select still offers the provider models; the Model routes section below shows the read error.
+  async function loadModelRoutes() { try { modelRoutes = await sharedRead('/model-routes', {account: accountKey(ui.auth)}); } catch { modelRoutes = null; } }
   const reloadAll = async () => { await Promise.all([loadGlobals(), loadProject(true)]); refreshAgents(); };
-  onMount(() => { loadOrch(); loadGlobals(); refreshAgents(); loadProviders(); });
+  onMount(() => { loadOrch(); loadGlobals(); refreshAgents(); loadProviders(); loadModelRoutes(); });
   $effect(() => { pid; loadProject(); });
   $effect(() => { if (!pid && ui.project) pid = ui.project; });
 
   const open = (scope, d) => {
+    loadModelRoutes(); // a route can be new since this page opened
     phaseProfile = null; saveError = ''; policyDirty = false; aPending = []; a = d ? agentToForm(d) : blank();
     ed = {scope, project: pid, projectRows: proj, name: d?.name ?? '', initial: JSON.stringify(a)};
   };
@@ -170,7 +174,7 @@
       {:else if !orch}<p class="hint">Loading...</p>
       {:else}
         <form class="form" onsubmit={e => { e.preventDefault(); saveOrch(); }} aria-label="Orchestrator">
-          <div class="split"><label class="field"><span>Name</span><input bind:value={o.name}></label><AgentModelField label="Orchestrator model" bind:value={o.model} {providers} error={provErr} onretry={() => loadProviders(true)} /></div>
+          <div class="split"><label class="field"><span>Name</span><input bind:value={o.name}></label><AgentModelField label="Orchestrator model" bind:value={o.model} {providers} routes={modelRoutes} error={provErr} onretry={() => loadProviders(true)} /></div>
           <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={o.soul_md}></textarea></label>
           <label class="field"><span>System prompt</span><textarea rows="4" bind:value={o.system_prompt}></textarea></label>
           <RulePicker label="Tool allowlist" multiple bind:values={o.tools} bind:pending={oPending} mode="exact" placeholder="Search tools, or type a name" />
@@ -262,7 +266,7 @@
             </fieldset>
             <fieldset class="form" disabled={ui.busy || viewOnly}>
               <legend>Model</legend>
-              <AgentModelField label="Agent model" bind:value={a.model} {providers} error={provErr} onretry={() => loadProviders(true)} onproviders={openProviders} />
+              <AgentModelField label="Agent model" bind:value={a.model} {providers} routes={modelRoutes} project={ed.scope === 'project' ? ed.project : ''} error={provErr} onretry={() => loadProviders(true)} onproviders={openProviders} />
             </fieldset>
             <fieldset class="form" disabled={ui.busy || viewOnly}>
               <legend>Tool permissions</legend>

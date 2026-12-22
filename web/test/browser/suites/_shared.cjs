@@ -75,4 +75,12 @@ async function explanation(scope, label, text) {
   await note.waitFor({state: 'hidden'});
 }
 
-module.exports = {assertListPlaced, rects, assertDisjoint, fakeRun, json, projectStats, explanation, NO_SPEND, emptyCardRead};
+// Switch to the light theme through the palette, for a second screenshot of the same view.
+async function light(t) {
+  await t.page.evaluate(() => document.activeElement?.blur?.());
+  await t.page.keyboard.press('Control+k'); await t.page.locator('.palette').waitFor();
+  await t.page.keyboard.type('Use light theme'); await t.page.keyboard.press('Enter');
+  await t.page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+}
+
+module.exports = {light, assertListPlaced, rects, assertDisjoint, fakeRun, json, projectStats, explanation, NO_SPEND, emptyCardRead};

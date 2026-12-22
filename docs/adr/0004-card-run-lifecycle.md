@@ -69,6 +69,11 @@ the operator. It runs nothing again. An unblock permits a new attempt with
 a new ID and new effect keys. The failure does not count toward block
 recurrence triage.
 
+When a card leaves Running while its worker runs, the controller closes the
+attempt as an operator stop, after it proves that the worker cannot write. If
+it cannot prove this, the attempt stays open and the operator receives one
+notification.
+
 This happens in two places:
 
 - At the one boundary of a single-agent card run, when the worker returns an

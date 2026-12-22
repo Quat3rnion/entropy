@@ -101,6 +101,23 @@ module.exports = suite('coherence', [
     assert.equal(await doc.getByLabel('First').inputValue(), 'keep me');
     await noOverflow(t);
   }},
+  {name: 'plugins: frame policy: a panel cannot open another address, and a panel that tries is removed', viewports: ['mobile', 'desktop'], needs: ['project'], allowErrors: true, noWaitRows: true, fn: async t => {
+    const hits = [], server = require('node:http').createServer((req, res) => { hits.push(req.url); res.end('other site'); });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const p = PL('panel-test', {enabled: true, trusted: true, status: 'enabled', granted: ['ui:panels']});
+      Object.assign(p, {revision: 'rev-1', runtime: 'ts-wasm', panels: [{id: 'form', kind: 'view', title: 'Settings', html: `<a href="http://127.0.0.1:${server.address().port}/panel">Continue</a>`}, {id: 'auto', kind: 'view', title: 'Auto', html: `<script>location = 'http://127.0.0.1:${server.address().port}/auto'</script>`}]});
+      fakePlugins(t, {plugins: [p]});
+      await open(t, 'plugins'); await t.page.locator('[data-plugin-panel=form]').getByRole('button', {name: 'Open panel'}).click();
+      const frame = t.page.locator('[data-plugin-frame]'), left = t.page.locator('[data-frame-left]');
+      await frame.contentFrame().getByText('Continue').click();
+      await left.waitFor({timeout: 8000}); assert.equal(await frame.count(), 0); await left.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`plugin-panel-removed-${t.vpName}.png`);
+      await left.getByRole('button', {name: 'Show the panel again'}).press('Enter'); await frame.contentFrame().getByText('Continue').waitFor();
+      const auto = t.page.locator('[data-plugin-panel=auto]'); await auto.getByRole('button', {name: 'Open panel'}).click(); await auto.locator('[data-frame-left]').waitFor({timeout: 8000}); assert.equal(await auto.locator('iframe').count(), 0);
+      await t.page.waitForTimeout(1500); assert.equal(await frame.count(), 1, 'a panel that stays was removed');
+      assert.deepEqual(hits, [], 'another origin got a request');
+    } finally { server.close(); }
+  }},
   // ================= plugins =================
   {name: 'plugins: a proposal, an enabled and a disabled plugin show manifest, scope, status and granted capabilities; a proposal has no granted capabilities and says so; docs/plugin-api.md is named', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakePlugins(t, {plugins: [PL('alpha-plugin', {status: 'proposed'}), PL('beta-plugin', {status: 'enabled', enabled: true, trusted: true, granted: ['hooks:observe', 'storage'], scope: {type: 'project', id: P(t)}}), PL('gamma-plugin', {status: 'disabled', trusted: true, granted: ['storage']})]});

@@ -130,6 +130,7 @@ module.exports = suite('checkout', [
     await button(t, 'Reopen terminal').waitFor();
     await button(t, 'Reopen terminal').click(); await connected();
     const close = page.waitForResponse(r => r.url().endsWith('/terminal/close') && r.ok());
+    page.once('dialog', d => { assert.match(d.message(), /open terminal/); return d.accept(); });
     await t.go('files'); await close;
   }}
 ]);
