@@ -14,6 +14,10 @@ Start the controller HTTP service. Without a command the service reads
 ENTROPY_STATE_DIR (default /var/lib/entropy), ENTROPY_LISTEN (default
 127.0.0.1:8080) and ENTROPY_CAPACITY (default 2).
 
+While sign-in is off, the service listens only on a loopback address. To
+listen on another address, set ENTROPY_REQUIRE_AUTH=1 to turn sign-in on, or
+ENTROPY_ALLOW_OPEN_LISTEN=1 to run open.
+
 Commands:
   store-configure MODE [URL NS DB SYNC]   configure the storage backend
   surreal-credentials USER < private-file store the SurrealDB password
@@ -162,6 +166,9 @@ fn run(
     #[cfg(target_os = "linux")]
     controller.start_experiment_listener()?;
     let pricing = controller.pricing.clone();
+    let mut api = Api::new(Arc::new(controller)).with_listen_name(addr);
+    // Before the listener is advertised or announced as ready.
+    api.check_listen(address)?;
     // Advertise the controller where the server starts listening. An mDNS
     // failure is a warning, never a stop: the controller serves on without
     // discovery.
@@ -196,7 +203,6 @@ fn run(
             std::process::exit(0);
         });
     }
-    let mut api = Api::new(Arc::new(controller));
     if let Some(web) = std::env::var_os("ENTROPY_WEB_DIR") {
         api = api
             .with_panel(&PathBuf::from(web))

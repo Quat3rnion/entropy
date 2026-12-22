@@ -15,6 +15,9 @@ Sign-in is off by default. An owner turns it on from the panel
 `/api/auth/session` needs a session, and the role of the session must be high
 enough. See [Authentication](#authentication) for the role table.
 
+The controller also checks where a request comes from. See
+[Request rules](#request-rules).
+
 ## Projects, cards and board
 
 | Method | Path | Purpose |
@@ -100,8 +103,8 @@ does not discard the edit. The tool reports its failure or a missing program.
 | POST | `/api/projects/clone` | Clone a repository. |
 | POST | `/api/projects/:id/location` | Set the project directory. Send `directory`; set `initialize_git: true` only after the operator confirms Git initialization in a plain folder. |
 
-Use an Admin or Owner session for the editor and terminal. When sign-in is
-off, connect directly to the controller on loopback. Send a matching Host
+When sign-in is on, use an Admin or Owner session for the editor and terminal.
+When sign-in is off, a session does not give access to them. Connect directly to the controller on loopback. Send a matching Host
 and Origin with each request and retain the cookie from `/api/fs/access`.
 Do not proxy this unauthenticated connection. The shell runs outside the
 worker sandbox as the controller account. File edits require an existing
@@ -600,11 +603,11 @@ Response rules:
 | POST | `/api/auth/setup` | Public, only while no user exists. Body `{name, password}`. Creates the first owner, signs it in and returns `{token, principal, created_at}`. A second call returns 409. |
 | POST | `/api/auth/login` | Body `{name, password}`. Returns `{token, principal, created_at}`. A wrong name or password returns 401 `{"error": "invalid credentials"}`. |
 | POST | `/api/auth/logout` | Revokes the session and clears the cookie. |
-| PUT | `/api/auth/settings` | Owner. Body `{required}`. Returns `{required}`. Returns 409 when you turn sign-in on and no owner exists, and when you turn it off while `ENTROPY_REQUIRE_AUTH` is set. |
-| GET | `/api/auth/users` | Owner. Returns `[{id, name, role}]`. It never returns password data. |
-| DELETE | `/api/auth/users/:name` | Owner. Removes one user. Removal of the last owner returns 409. |
+| PUT | `/api/auth/settings` | Owner. Body `{required}`. Returns `{required}`. To turn sign-in off, an Owner session is necessary if an owner exists. Returns 409 when you turn sign-in on and no owner exists. Returns 409 when you turn it off while `ENTROPY_REQUIRE_AUTH` is set, while hosts are enrolled, or on a network listener without `ENTROPY_ALLOW_OPEN_LISTEN=1`. |
+| GET | `/api/auth/users` | Signed-in Owner, even when sign-in is optional. Returns `[{id, name, role}]`. It never returns password data. |
+| DELETE | `/api/auth/users/:name` | Signed-in Owner, even when sign-in is optional. Removes one user. Removal of the last owner returns 409. |
 | PATCH | `/api/auth/users/:name/role` | Signed-in Owner, even when sign-in is optional. Body `{role}`. Returns `{id, name, role}`. The password does not change. A lower role ends the user's sessions. A promotion or the same role keeps them. Returns 404 if the user does not exist and 409 if the user is the last Owner and the new role is lower. |
-| POST | `/api/auth/password` | Owner. Body `{name, password, role}`. Creates a user or changes the password and role of a user. Changes end the user's sessions. The last Owner cannot change to a lower role. |
+| POST | `/api/auth/password` | Signed-in Owner after the first owner exists, even when sign-in is optional. Body `{name, password, role}`. Creates a user or changes the password and role of a user. Changes end the user's sessions. The last Owner cannot change to a lower role. |
 | GET | `/api/auth/session?token=` | Public. Returns the principal for the token, or 401. |
 | POST | `/api/auth/revoke` | Body `{token}`. Revokes that token and returns `{revoked: true}`. |
 | GET | `/api/health` | Public health check. |
@@ -650,3 +653,34 @@ A request without a session returns 401 `{"error": "sign in required"}`. A
 role that is too low returns 403, for example
 `{"error": "the admin role is required", "required": "admin", "role": "operator"}`.
 When sign-in is off, routes that explicitly require sign-in still check roles.
+
+### Request rules
+
+These rules apply to each `/api` request, including streams and file uploads.
+A refused request returns 403, or 415 for the content type.
+
+While sign-in is off:
+
+- The request must come from the controller host.
+- `Host` must be a loopback address (`127.0.0.0/8` or `[::1]`) or `localhost`,
+  with any port.
+- A browser request must be same-origin. The controller reads
+  `Sec-Fetch-Site`. If the browser does not send it, `Origin` must name the
+  same host and port as `Host`. The provider sign-in callback is the only
+  exception.
+- A write with a body must send `Content-Type: application/json`.
+  `POST /api/messages` also accepts `multipart/form-data`. For a write without
+  a body, or for an upload, the same-origin rule protects the request.
+
+With `ENTROPY_ALLOW_OPEN_LISTEN=1`, the controller also accepts clients on
+other hosts, and a `Host` that is an IP address or the host name in
+`ENTROPY_LISTEN`. It refuses other names.
+
+While sign-in is on, `Host` can be any name. A request that changes state
+without an `Authorization: Bearer` header must be same-origin. A reverse proxy
+must pass `Host` or send `X-Forwarded-Host`, if the browser does not send
+`Sec-Fetch-Site`.
+
+The service does not start on a non-loopback address while sign-in is off. Set
+`ENTROPY_REQUIRE_AUTH=1`, or set `ENTROPY_ALLOW_OPEN_LISTEN=1` to let every
+client that reaches the address control the controller.

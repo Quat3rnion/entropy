@@ -34,12 +34,10 @@ fn put_body(auth: Value, extra: Value) -> String {
     body.to_string()
 }
 
-fn stored_blob(list: &Value) -> Value {
-    list[0]
-        .get("auth")
-        .and_then(|auth| auth.get("secret"))
-        .cloned()
-        .expect("no stored blob in the record")
+/// The ciphertext a client could hold from before. The API no longer returns it.
+fn stored_blob(controller: &Controller) -> Value {
+    let record = controller.providers.list().unwrap().remove(0);
+    serde_json::to_value(record.auth).unwrap()["secret"].clone()
 }
 
 #[test]
@@ -74,8 +72,7 @@ fn inline_key_replacement_keeps_identity_and_fails_closed() {
             fallbacks: vec![],
         })
         .unwrap();
-    let (_, listing) = api.handle("GET", "/api/providers", "");
-    let blob_one = stored_blob(&parsed(&listing));
+    let blob_one = stored_blob(&controller);
 
     // A settings PUT that reads the record back keeps protocol and models.
     let (status, body) = api.handle(
@@ -139,12 +136,11 @@ fn inline_key_replacement_keeps_identity_and_fails_closed() {
     );
 
     // The unchanged current blob is still accepted (toggle and settings flows).
-    let (_, listing) = api.handle("GET", "/api/providers", "");
     let (status, _) = api.handle(
         "PUT",
         &format!("/api/providers/{id}"),
         &put_body(
-            json!({"type": "inline", "secret": stored_blob(&parsed(&listing))}),
+            json!({"type": "inline", "secret": stored_blob(&controller)}),
             json!({"protocol": "anthropic", "models": ["m-1"]}),
         ),
     );
@@ -206,12 +202,11 @@ fn inline_key_replacement_keeps_identity_and_fails_closed() {
         Some("key-two"),
         "a refused replace changed the stored credential"
     );
-    let (_, listing) = api.handle("GET", "/api/providers", "");
     let (status, _) = api.handle(
         "PUT",
         &format!("/api/providers/{id}"),
         &put_body(
-            json!({"type": "inline", "secret": stored_blob(&parsed(&listing))}),
+            json!({"type": "inline", "secret": stored_blob(&controller)}),
             json!({"enabled": false}),
         ),
     );

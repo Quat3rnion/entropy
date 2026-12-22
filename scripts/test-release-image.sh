@@ -33,7 +33,7 @@ cleanup() {
 trap cleanup EXIT
 "$runtime" volume create "$volume" >/dev/null
 "$runtime" run -d --name "$name" -p 127.0.0.1::8080 -v "$volume:/var/lib/entropy" \
-  -v "$pricing_mount" -e ENTROPY_REQUIRE_AUTH=0 -e "$pricing_env" "$image" >/dev/null
+  -v "$pricing_mount" -e ENTROPY_REQUIRE_AUTH=0 -e ENTROPY_ALLOW_OPEN_LISTEN=1 -e "$pricing_env" "$image" >/dev/null
 wait_for_health() {
   container="$1"
   url="http://$("$runtime" port "$container" 8080/tcp | head -1)"
@@ -99,7 +99,7 @@ if [ "${ENTROPY_SMOKE_BIND_PROJECT:-0}" = "1" ]; then
       -v "$bind_volume:/var/lib/entropy" \
       -v "$pricing_mount" \
       -v "$bind_project:/projects" \
-      -e ENTROPY_REQUIRE_AUTH=0 -e ENTROPY_FS_ROOTS=/projects -e "$pricing_env" \
+      -e ENTROPY_REQUIRE_AUTH=0 -e ENTROPY_ALLOW_OPEN_LISTEN=1 -e ENTROPY_FS_ROOTS=/projects -e "$pricing_env" \
       "$image" >/dev/null
   else
     # Docker without user-namespace remapping: run as the host owner so the
@@ -109,7 +109,7 @@ if [ "${ENTROPY_SMOKE_BIND_PROJECT:-0}" = "1" ]; then
       -v "$bind_state:/var/lib/entropy" \
       -v "$pricing_mount" \
       -v "$bind_project:/projects" \
-      -e ENTROPY_REQUIRE_AUTH=0 -e ENTROPY_FS_ROOTS=/projects -e "$pricing_env" \
+      -e ENTROPY_REQUIRE_AUTH=0 -e ENTROPY_ALLOW_OPEN_LISTEN=1 -e ENTROPY_FS_ROOTS=/projects -e "$pricing_env" \
       "$image" >/dev/null
   fi
   wait_for_health "$bind_name"

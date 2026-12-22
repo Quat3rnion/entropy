@@ -726,6 +726,25 @@ mod tests {
             .iter()
             .any(|r| r.method == "PUT" && r.path == "/api/messaging/{platform}"));
     }
+    /// A literal path wins over a template, so it must not ask for less.
+    #[test]
+    fn literal_paths_do_not_lower_the_role_of_their_template() {
+        for literal in operations().filter(|r| !r.path.contains('{')) {
+            let parts: Vec<_> = literal.path[1..].split('/').collect();
+            for template in
+                operations().filter(|r| r.path.contains('{') && r.matches(literal.method, &parts))
+            {
+                assert!(
+                    literal.required_role() >= template.required_role(),
+                    "{} {} asks for less than {}",
+                    literal.method,
+                    literal.path,
+                    template.path
+                );
+            }
+        }
+    }
+
     #[test]
     fn panel_role_hints_match_authorization() {
         use crate::controller::Controller;

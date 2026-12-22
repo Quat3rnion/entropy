@@ -24,6 +24,7 @@ fn registration_requires_a_session_even_without_panel_auth_and_defaults_disabled
         .unwrap()
         .post(url)
         .bearer_auth(s.token)
+        .header("Content-Type", "application/json")
         .body("{}")
         .timeout(std::time::Duration::from_secs(5))
         .send()

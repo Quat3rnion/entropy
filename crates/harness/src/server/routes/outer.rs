@@ -618,11 +618,9 @@ group! {
         ("POST", "/api/providers", Admin),
     }
     PutProvidersId {
-        ("PUT", "/api/providers/oauth", Operator),
         ("PUT", "/api/providers/{id}", Admin),
     }
     DeleteProvidersId {
-        ("DELETE", "/api/providers/oauth", Operator),
         ("DELETE", "/api/providers/{id}", Admin),
     }
     GetProvidersIdAuth {
@@ -634,11 +632,9 @@ group! {
         ("GET", "/api/providers/{id}/models", Viewer),
     }
     PostProvidersIdModelsRefresh {
-        ("POST", "/api/providers/oauth/models/refresh", Operator),
         ("POST", "/api/providers/{id}/models/refresh", Admin),
     }
     PostProvidersIdTest {
-        ("POST", "/api/providers/oauth/test", Operator),
         ("POST", "/api/providers/{id}/test", Admin),
     }
     GetProvidersIdSecret {
@@ -961,7 +957,6 @@ group! {
         ("PUT", "/api/permissions/{agent}", Admin),
     }
     PostPermissionsAgentRequest {
-        ("POST", "/api/permissions/approvals/request", Operator),
         ("POST", "/api/permissions/{agent}/request", Admin),
     }
     PostPermissionsApprovalsIdApprove {
@@ -1458,10 +1453,10 @@ group! {
         ("PUT", "/api/auth/settings", Owner),
     }
     GetAuthUsers {
-        ("GET", "/api/auth/users", Owner),
+        ("GET", "/api/auth/users", Owner; signed_in),
     }
     DeleteAuthUsersName {
-        ("DELETE", "/api/auth/users/{name}", Owner),
+        ("DELETE", "/api/auth/users/{name}", Owner; signed_in),
     }
     PatchAuthUsersNameRole {
         ("PATCH", "/api/auth/users/{name}/role", Owner, Json("UserRoleUpdate"), "200", "Principal"; signed_in; max_body_bytes [1024]),

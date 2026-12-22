@@ -416,6 +416,7 @@ fn streaming_http_does_not_block_the_answer_request() {
         .unwrap();
     let response = client
         .post(format!("{address}/api/chat/stream"))
+        .header("Content-Type", "application/json")
         .body(
             json!({"project_id":project,"session_id":session,"input":"Tell me a color"})
                 .to_string(),
@@ -443,12 +444,14 @@ fn streaming_http_does_not_block_the_answer_request() {
     let url = format!("{address}/api/interactions/{id}/answer");
     let answer = client
         .post(&url)
+        .header("Content-Type", "application/json")
         .body(json!({"answer":{"answers":[["Blue"]]}}).to_string())
         .send()
         .unwrap();
     assert_eq!(answer.status().as_u16(), 200);
     let duplicate = client
         .post(url)
+        .header("Content-Type", "application/json")
         .body(json!({"answer":{"answers":[["Blue"]]}}).to_string())
         .send()
         .unwrap();

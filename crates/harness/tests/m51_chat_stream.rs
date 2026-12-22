@@ -545,6 +545,7 @@ fn the_served_stream_arrives_incrementally_and_does_not_block_other_requests() {
     let started = std::time::Instant::now();
     let mut response = client
         .post(format!("http://{addr}/api/chat/stream"))
+        .header("Content-Type", "application/json")
         .body(serde_json::json!({"project_id": project.id, "input": "hi"}).to_string())
         .send()
         .unwrap();

@@ -26,6 +26,7 @@ mod extensions;
 mod forge;
 mod fs;
 mod git;
+mod guard;
 mod hosts;
 mod interactions;
 mod knowledge;
@@ -170,6 +171,9 @@ pub struct Api {
     /// Proof issuance only accepts a Host/Origin that names this exact
     /// loopback address, port included.
     listen_address: std::sync::OnceLock<std::net::SocketAddr>,
+    /// `ENTROPY_ALLOW_OPEN_LISTEN`, and the host name of the listen address.
+    open_listen: bool,
+    listen_name: std::sync::OnceLock<String>,
     terminals: terminals::Sessions,
     editor_requests: crate::editor_chat::Requests,
     provider_sign_ins: Arc<crate::provider_oauth::Attempts>,
@@ -200,6 +204,8 @@ impl Api {
             phone_token: None,
             interactive_token: format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
             listen_address: std::sync::OnceLock::new(),
+            open_listen: Self::allow_open_listen(),
+            listen_name: std::sync::OnceLock::new(),
             terminals: Default::default(),
             editor_requests: Default::default(),
             provider_sign_ins: Default::default(),
@@ -696,24 +702,21 @@ impl Api {
         }
     }
 
-    /// One half of the interactive guard: a signed-in admin always passes;
-    /// the launch proof passes only while sign-in is off and the request
-    /// arrived over a direct loopback transport.
+    /// One half of the interactive guard. With sign-in on, only a signed-in
+    /// admin passes. With sign-in off, only the launch proof over a direct
+    /// loopback transport passes; a session does not replace it.
     fn passes_interactive_guard(
         &self,
         token: Option<&str>,
         proof: Option<&str>,
         transport: Option<Transport>,
     ) -> bool {
-        if let Some(token) = token {
-            if let Ok(Some(principal)) = self.controller.auth.session(token) {
-                if principal.role >= crate::auth::Role::Admin {
-                    return true;
-                }
-            }
+        if self.auth_required() {
+            return token
+                .and_then(|token| self.controller.auth.session(token).ok().flatten())
+                .is_some_and(|principal| principal.role >= crate::auth::Role::Admin);
         }
-        !self.auth_required()
-            && transport.is_some_and(Transport::direct_loopback)
+        transport.is_some_and(Transport::direct_loopback)
             && proof.is_some_and(|proof| {
                 proof.len() == self.interactive_token.len()
                     && proof
@@ -1487,7 +1490,15 @@ impl Api {
                 json!({"error":"native launch credential required"}).to_string(),
             ));
         }
-        if !entry.is_some_and(|route| route.requires_sign_in) && !self.auth_required() {
+        // Once an owner exists, only an owner sets passwords, with sign-in on
+        // or off. The first owner comes from the setup route.
+        let signed_in = entry.is_some_and(|route| {
+            route.requires_sign_in
+                || (route.method == "POST"
+                    && route.path == "/api/auth/password"
+                    && self.controller.auth.has_owner().unwrap_or(true))
+        });
+        if !signed_in && !self.auth_required() {
             let area = entry.and_then(|route| route.path.split('/').nth(2));
             if matches!(area, Some("hosts" | "runbooks" | "export"))
                 && entry
@@ -1636,6 +1647,25 @@ impl Api {
                         409,
                         json!({"error":"Sign-in stays on while hosts are enrolled."}).to_string(),
                     );
+                }
+                if !required && auth.has_owner().unwrap_or(true) {
+                    match me.as_ref().map(|me| me.role) {
+                        Some(crate::auth::Role::Owner) => {}
+                        Some(_) => {
+                            return (
+                                403,
+                                json!({"error":"the owner role is required"}).to_string(),
+                            );
+                        }
+                        None => return (401, json!({"error":"sign in required"}).to_string()),
+                    }
+                }
+                let refusal = (!required)
+                    .then(|| self.listen_address.get())
+                    .flatten()
+                    .and_then(|address| self.open_listen_refusal(*address));
+                if let Some(error) = refusal {
+                    return (409, json!({ "error": error }).to_string());
                 }
                 match auth.set_required(required) {
                     Ok(()) => ok(json!({"required": self.auth_required()})),
@@ -1933,6 +1963,9 @@ impl Api {
 
     /// Serve on a socket that has already been bound, including an OS-assigned port.
     pub fn serve_bound(self: &Arc<Self>, server: tiny_http::Server) -> Result<(), String> {
+        if let Some(address) = server.server_addr().to_ip() {
+            self.check_listen(address)?;
+        }
         self.controller.start_codex_refresh();
         if self.push_relay.is_some() {
             let api = Arc::downgrade(self);
@@ -2139,6 +2172,15 @@ impl Api {
                 })
             {
                 let _ = request.respond(Response::empty(403));
+                return;
+            }
+        }
+        let route = path.split('?').next().unwrap_or(&path);
+        // Every API lane passes here. Panel files are read-only and public.
+        if self.panel.is_none() || route.trim_matches('/').split('/').next() == Some("api") {
+            if let Some((status, error)) = self.request_refusal(&request, &method, route) {
+                let text = json!({ "error": error }).to_string();
+                let _ = request.respond(json_response(status, text));
                 return;
             }
         }
@@ -2855,6 +2897,14 @@ fn parse_auth_source(
 
 fn provider_view(provider: &crate::provider_config::ProviderConfig) -> Value {
     let mut value = json!(provider);
+    // The ciphertext stays on the controller. A client hands this marker back
+    // to keep the stored key.
+    if matches!(
+        provider.auth,
+        crate::provider_config::AuthSource::Inline { .. }
+    ) {
+        value["auth"] = json!({"type":"inline","secret":{"stored":true}});
+    }
     if matches!(
         provider.auth,
         crate::provider_config::AuthSource::Antigravity { .. }

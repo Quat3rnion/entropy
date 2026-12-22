@@ -160,25 +160,31 @@ impl Api {
                     }
                 }
                 let requested_auth = payload["auth"]["type"].as_str().unwrap_or("").to_string();
+                // A read record names a stored key without its ciphertext.
+                if requested_auth == "inline"
+                    && payload["auth"]["value"].is_null()
+                    && (payload["auth"]["secret"].is_null()
+                        || payload["auth"]["secret"] == json!({"stored":true}))
+                {
+                    if let Some(stored @ crate::provider_config::AuthSource::Inline { .. }) =
+                        existing.as_ref().map(|p| &p.auth)
+                    {
+                        payload["auth"] = json!(stored);
+                    }
+                }
                 // In-place inline key replacement (t_7b4ebcbb, review
                 // t_d6939ebe): a plaintext `value` is encrypted here and written
                 // as an auth-only UPDATE, so the record keeps its id, its
                 // model-route references, its protocol, its model settings, its
                 // enabled state and its metadata. A replace that also changes a
-                // setting is refused, a stale blob cannot restore a rotated key,
-                // and the replacement keeps the Admin authority of the {id}
-                // route. An OAuth provider keeps its controller-owned sign-in.
+                // setting is refused and a stale blob cannot restore a rotated
+                // key. An OAuth provider keeps its controller-owned sign-in.
                 let replacing_key = requested_auth == "inline"
                     && payload["auth"]["value"].is_string()
                     && !existing
                         .as_ref()
                         .is_some_and(|p| p.auth.oauth_preset().is_some());
                 if replacing_key {
-                    // The literal OAuth alias must not grant its lower role
-                    // to credential writes. Reuse the normal provider policy.
-                    if let Err(response) = self.authorize("PUT", "/api/providers/{id}", token) {
-                        return response;
-                    }
                     let stored = match &existing {
                         Some(stored) => stored,
                         None => return not_found(id),
