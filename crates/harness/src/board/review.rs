@@ -638,6 +638,8 @@ impl Board {
         secondary: Option<crate::forge_upstreams::publication::Approved>,
     ) -> Result<Card, BoardError> {
         let note = check_text(note, false)?;
+        // Git for an experiment card runs before the lock.
+        let git = crate::experiments::review_git(self, id).map_err(BoardError::ReviewConflict)?;
         let mut db = self.lock()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -686,6 +688,7 @@ impl Board {
             &snapshot,
             destination,
             secondary,
+            git.as_ref(),
         )?;
         tx.commit().map_err(board_io)?;
         Ok(card)
@@ -703,6 +706,7 @@ fn route_approved(
     snapshot: &Snapshot,
     destination: Option<crate::forge::Destination>,
     secondary: Option<crate::forge_upstreams::publication::Approved>,
+    git: Option<&crate::experiments::GitFacts>,
 ) -> Result<(), BoardError> {
     let binding = crate::experiments::publication_binding(
         db,
@@ -710,6 +714,8 @@ fn route_approved(
         &card.id,
         &snapshot.revision,
         &snapshot.checks,
+        git,
+        true,
     )
     .map_err(BoardError::ReviewConflict)?;
     if binding.is_some() && secondary.is_some() {

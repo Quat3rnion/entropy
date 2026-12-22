@@ -1578,7 +1578,7 @@ impl Api {
                 let Ok(issue) = serde_json::from_str::<Issue>(body) else {
                     return bad("Expected a name, role and reset flag.");
                 };
-                match auth.issue_link(
+                match self.controller.issue_account_link(
                     token.unwrap_or_default(),
                     &issue.name,
                     issue.role,
@@ -1595,11 +1595,23 @@ impl Api {
                 else {
                     return bad("Expected a link and a new password.");
                 };
-                match auth.redeem_link(link, password) {
+                match self.controller.redeem_account_link(link, password) {
                     Ok(()) => ok(json!({"redeemed":true})),
                     Err(_) => bad("This link or password is not valid."),
                 }
             }
+            GetAuthLinks => match auth.pending_links(token.unwrap_or_default()) {
+                Ok(links) => ok(json!(links)),
+                Err(error) => bad(&error),
+            },
+            DeleteAuthLink => match self
+                .controller
+                .revoke_account_link(token.unwrap_or_default(), parts[3])
+            {
+                Ok(true) => ok(json!({"revoked":true})),
+                Ok(false) => not_found("Link not found."),
+                Err(error) => bad(&error),
+            },
             PostAuthLogout => {
                 if let Some(token) = token {
                     if auth.revoke(token).is_err() {

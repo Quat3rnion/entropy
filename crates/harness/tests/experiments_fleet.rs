@@ -137,19 +137,111 @@ fn setup(
         .expect("configure queue");
     let (verifier, digest) = fake_verifier(&dir, verifier_name, exit_code, valid);
     // The worker binds verifiers under its own root.
-    let root = harness::experiments::fleet::transport::scratch_root().expect("scratch root");
+    let root = harness::experiments::fleet::transport::controller_scratch(&dir);
     let verifiers = root.join("verifiers");
     std::fs::create_dir_all(&verifiers).expect("verifiers dir");
     std::fs::copy(&verifier, verifiers.join(verifier_name)).expect("install verifier");
     let spec = json!({
         "id": worker_name,
         "kind": "local",
+        "unconfined_local": true,
         "token": "e2e-token-0123456789abcdef",
         "binary": env!("CARGO_BIN_EXE_entropy-experiment-worker"),
         "verifiers": {verifier_name: digest},
     });
     fleet::register_worker(&c, &spec).expect("register worker");
     (c, verifiers.join(verifier_name).display().to_string())
+}
+
+#[test]
+fn a_local_worker_and_its_children_get_a_cleared_environment() {
+    let worker = format!("environment-{}", std::process::id());
+    let verifier = format!("environment-verifier-{}", std::process::id());
+    let attempt = format!("environment-attempt-{}", std::process::id());
+    let (c, file) = setup(&worker, &verifier, 0, true);
+    let seen = c.dir.join("queue-environment");
+    write_exec(
+        &c.dir.join("fake-queue"),
+        &format!(
+            r#"#!/bin/sh
+env >> {}
+case "$1" in
+  acquire|wait) echo '{{"status":"granted","ticket":{{"id":"t","state":"granted"}}}}' ;;
+esac
+exit 0
+"#,
+            seen.display()
+        ),
+    );
+    fleet::dispatch(&c, &job_json(&worker, &verifier, &attempt), &mut || Ok(())).unwrap();
+    std::fs::remove_file(file).unwrap();
+    let seen = std::fs::read_to_string(seen).unwrap();
+    assert!(!seen.contains("ENTROPY_FLEET_TOKEN"), "{seen}");
+    assert!(!seen.contains("CARGO_MANIFEST_DIR"), "{seen}");
+}
+
+/// A controller with one local worker and no fleet queue.
+fn without_fleet_queue(name: &str, queue: Option<&str>) -> (Controller, Result<Value, String>) {
+    let dir = Controller::scratch(&format!("fleet-queue-{name}"));
+    let c = Controller::open_fixture(&dir, 1).expect("controller");
+    let (verifier, digest) = fake_verifier(&dir, "queue-verifier", 0, true);
+    let verifiers = fleet::transport::controller_scratch(&dir).join("verifiers");
+    std::fs::create_dir_all(&verifiers).unwrap();
+    std::fs::copy(&verifier, verifiers.join("queue-verifier")).unwrap();
+    let mut spec = json!({"id":name,"kind":"local","unconfined_local":true,
+        "token":"e2e-token-0123456789abcdef",
+        "binary":env!("CARGO_BIN_EXE_entropy-experiment-worker"),
+        "verifiers":{"queue-verifier":digest}});
+    if let Some(queue) = queue {
+        spec["queue"] = json!(queue);
+    }
+    let registered = fleet::register_worker(&c, &spec);
+    (c, registered)
+}
+
+#[test]
+fn a_registration_without_a_queue_choice_is_refused() {
+    let (_, registered) = without_fleet_queue("unchosen", None);
+    let error = registered.unwrap_err();
+    assert!(error.contains("\"queue\":\"none\""), "{error}");
+    assert!(error.contains("resource-queue"), "{error}");
+    let (_, relative) = without_fleet_queue("relative", Some("bin/queue"));
+    assert!(relative.is_err());
+}
+
+#[test]
+fn a_worker_without_a_queue_measures_with_no_lease() {
+    let (c, registered) = without_fleet_queue("unleased", Some("none"));
+    assert_eq!(registered.unwrap()["queue"], "none");
+    assert_eq!(fleet::list_workers(&c).unwrap()[0]["queue"], "none");
+    let job = job_json("unleased", "queue-verifier", "unleased-attempt");
+    let evidence = fleet::dispatch(&c, &job, &mut || Ok(())).expect("measures");
+    assert_eq!(evidence["state"], "completed", "{evidence}");
+    assert_eq!(evidence["leases"], json!([]));
+}
+
+#[test]
+fn a_configured_queue_program_must_work() {
+    let (c, registered) = without_fleet_queue("broken", Some("search"));
+    assert_eq!(registered.unwrap()["queue"], "search");
+    let dir = Controller::scratch("broken-queue");
+    std::fs::create_dir_all(&dir).unwrap();
+    let queue = dir.join("queue");
+    write_exec(&queue, "#!/bin/sh\nexit 2\n");
+    let spec = json!({"id":"broken","kind":"local","unconfined_local":true,
+        "token":"e2e-token-0123456789abcdef",
+        "binary":env!("CARGO_BIN_EXE_entropy-experiment-worker"),
+        "queue":queue,"verifiers":{"queue-verifier":"a".repeat(64)}});
+    assert_eq!(
+        fleet::register_worker(&c, &spec).unwrap()["queue"],
+        queue.display().to_string()
+    );
+    let job = job_json("broken", "queue-verifier", "broken-attempt");
+    let result = fleet::dispatch(&c, &job, &mut || Ok(()));
+    assert!(
+        !matches!(&result, Ok(evidence) if evidence["state"] == "completed"),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -161,12 +253,15 @@ fn expired_approval_never_reaches_a_worker() {
     let mut job = job_json(&worker, &verifier, &attempt);
     job["contract"]["deadline"] = json!(chrono::Utc::now().timestamp() - 1);
     let result = fleet::dispatch(&c, &job, &mut || Ok(()));
+    let root = Path::new(&file)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
     std::fs::remove_file(file).unwrap();
     assert!(result.is_err(), "expired approval launched a verifier");
-    assert!(!fleet::transport::scratch_root()
-        .unwrap()
-        .join(attempt)
-        .exists());
+    assert!(!root.join(attempt).exists());
 }
 
 #[test]
@@ -249,10 +344,6 @@ fn a_completed_measurement_returns_complete_replayable_evidence() {
     // A second dispatch of the same finalized attempt never reruns it.
     let again = fleet::dispatch(&c, &job, &mut || Ok(())).expect("idempotent");
     assert_eq!(again["replayed"], json!(true));
-
-    let root = harness::experiments::fleet::transport::scratch_root().expect("scratch");
-    let _ = std::fs::remove_dir_all(root.join(&attempt));
-    let _ = std::fs::remove_file(root.join("verifiers").join(&verifier));
 }
 
 #[test]
@@ -284,10 +375,6 @@ fn a_failed_measurement_still_transfers_its_evidence() {
 
     let replayed = fleet::recover(&c, &job, &mut || Ok(())).expect("replay");
     assert_eq!(replayed["state"], json!("failed"));
-
-    let root = harness::experiments::fleet::transport::scratch_root().expect("scratch");
-    let _ = std::fs::remove_dir_all(root.join(&attempt));
-    let _ = std::fs::remove_file(root.join("verifiers").join(&verifier));
 }
 
 #[test]
@@ -302,6 +389,7 @@ fn an_unregistered_verifier_is_refused_before_any_effect() {
     let spec = json!({
         "id": worker,
         "kind": "local",
+        "unconfined_local": true,
         "token": "e2e-token-0123456789abcdef",
         "binary": env!("CARGO_BIN_EXE_entropy-experiment-worker"),
         "verifiers": {"known": "a".repeat(64)},

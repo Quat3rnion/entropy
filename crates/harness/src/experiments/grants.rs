@@ -896,7 +896,7 @@ mod tests {
         c.experiment_fleet(
             token,
             json!({"op":"register","project":project,"worker":{
-                "id":worker,"kind":"ssh","host":host_id}}),
+                "id":worker,"kind":"ssh","queue":"none","host":host_id}}),
         )
         .unwrap();
     }
@@ -1697,7 +1697,7 @@ mod tests {
         c.experiment_fleet(
             &owner.token,
             json!({"op":"register","project":project,"worker":{
-                "id":"w-out","kind":"outbound","token":"t".repeat(32)}}),
+                "id":"w-out","kind":"outbound","queue":"none","token":"t".repeat(32)}}),
         )
         .unwrap();
         assert!(
@@ -1715,7 +1715,7 @@ mod tests {
         c.experiment_fleet(
             &owner.token,
             json!({"op":"register","project":project,"worker":{
-                "id":"w-loc","kind":"local","token":"t".repeat(32),
+                "id":"w-loc","kind":"local","queue":"none","unconfined_local":true,"token":"t".repeat(32),
                 "binary":"/bin/true"}}),
         )
         .unwrap();

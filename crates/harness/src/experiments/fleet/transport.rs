@@ -48,17 +48,34 @@ pub fn bash_remote(script: &str) -> String {
     format!("/bin/sh -c {}", shquote(script))
 }
 
-/// The scratch root for fleet work on any machine. Fail closed: the plan
-/// keeps all scratch under /arboretum, and a host without it is refused
-/// instead of falling back to a temporary directory.
+/// The directory below the user's home for fleet work on a worker host.
+pub const HOME_SCRATCH: &str = ".local/state/entropy-fleet";
+
+/// The default scratch directory of a worker process.
 pub fn scratch_root() -> Result<PathBuf, String> {
-    let root = Path::new("/arboretum").join("entropy-fleet");
-    if !Path::new("/arboretum").is_dir() {
-        return Err(
-            "/arboretum does not exist; fleet work is refused without a scratch root".into(),
-        );
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(HOME_SCRATCH))
+        .ok_or_else(|| "Fleet work needs HOME or an explicit scratch directory.".into())
+}
+
+/// The controller's own scratch directory, inside its state directory. A
+/// local worker finds its verifiers below it.
+pub fn controller_scratch(state_dir: &Path) -> PathBuf {
+    state_dir.join("experiments").join("scratch")
+}
+
+/// An SSH client with no controller environment.
+pub fn ssh_command(args: &[String]) -> Command {
+    let mut command = Command::new(&args[0]);
+    command.args(&args[1..]).env_clear();
+    for name in ["PATH", "HOME"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
     }
-    Ok(root)
+    command
 }
 
 /// A resolved pinned SSH profile from the existing host store. Fleet never
@@ -262,9 +279,12 @@ pub fn worker_launch_command(
         "ssh".into(),
         "--attempt".into(),
         shquote(attempt),
-        "--root".into(),
-        shquote(root),
     ];
+    // Empty: the worker uses its own default below the remote home.
+    if !root.is_empty() {
+        parts.push("--root".into());
+        parts.push(shquote(root));
+    }
     if let Some(queue) = queue_bin {
         parts.push("--queue".into());
         parts.push(shquote(&queue.display().to_string()));
@@ -291,7 +311,8 @@ pub fn deploy_worker(
     }
     let tmp = format!("{remote_path}.tmp");
     let script = format!(
-        "umask 077; install -d -m 700 {} && cat > {} && got=$(sha256sum {} | cut -c1-64) && [ \"$got\" = \"{}\" ] && chmod 700 {} && mv -f {} {} || {{ rm -f {}; exit 71; }}",
+        "umask 077; install -d -m 700 {} && [ -O {} ] && cat > {} && got=$(sha256sum {} | cut -c1-64) && [ \"$got\" = \"{}\" ] && chmod 700 {} && mv -f {} {} || {{ rm -f {}; exit 71; }}",
+        shquote(&remote_parent(remote_path)),
         shquote(&remote_parent(remote_path)),
         shquote(&tmp),
         shquote(&tmp),
@@ -302,8 +323,7 @@ pub fn deploy_worker(
         shquote(&tmp),
     );
     let args = ssh_launch_args(profile, settings, known_hosts, &bash_remote(&script));
-    let mut child = Command::new(&args[0])
-        .args(&args[1..])
+    let mut child = ssh_command(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -351,14 +371,14 @@ pub fn remote_has_digest(
     digest: &str,
 ) -> bool {
     let script = format!(
-        "[ -f {} ] && [ $(sha256sum {} | cut -c1-64) = \"{}\" ]",
+        "[ -O {} ] && [ -f {} ] && [ $(sha256sum {} | cut -c1-64) = \"{}\" ]",
+        shquote(&remote_parent(remote_path)),
         shquote(remote_path),
         shquote(remote_path),
         digest
     );
     let args = ssh_launch_args(profile, settings, known_hosts, &bash_remote(&script));
-    Command::new(&args[0])
-        .args(&args[1..])
+    ssh_command(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -478,8 +498,7 @@ impl SshSession {
         remote_command: &str,
     ) -> Result<Self, String> {
         let args = ssh_launch_args(profile, settings, known_hosts, remote_command);
-        let mut child = Command::new(&args[0])
-            .args(&args[1..])
+        let mut child = ssh_command(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -543,13 +562,28 @@ pub struct SealedSession<S: Read + Write> {
     keys: protocol::SessionKeys,
     seq_out: u64,
     seq_in: u64,
+    /// A frame that was read to prove the peer, for the next `recv`.
+    pending: Option<Msg>,
 }
 
 impl<S: Read + Write> SealedSession<S> {
+    /// Read the first frame from `reader`, a second handle of the stream. Only
+    /// a peer with the token for this session's nonces can seal it.
+    pub fn prove(&mut self, reader: &mut impl Read) -> Result<(), String> {
+        let frame = read_frame(reader)?.ok_or("The worker closed before its first frame.")?;
+        let plain = self.keys.open(protocol::DIR_WORKER, self.seq_in, &frame)?;
+        self.seq_in += 1;
+        let line =
+            String::from_utf8(plain).map_err(|_| "sealed fleet frame is not UTF-8".to_string())?;
+        self.pending = Some(protocol::decode(&line)?);
+        Ok(())
+    }
+
     pub fn new(stream: S, keys: protocol::SessionKeys) -> Self {
         Self {
             stream,
             keys,
+            pending: None,
             seq_out: 0,
             seq_in: 0,
         }
@@ -565,6 +599,9 @@ impl<S: Read + Write> SealedSession<S> {
     }
 
     pub fn recv(&mut self) -> Result<Option<Msg>, String> {
+        if let Some(msg) = self.pending.take() {
+            return Ok(Some(msg));
+        }
         match read_frame(&mut self.stream)? {
             Some(frame) => {
                 let plain = self.keys.open(protocol::DIR_WORKER, self.seq_in, &frame)?;
@@ -682,10 +719,19 @@ impl Inbound {
     /// Bind the configured endpoints under the fleet root.
     pub fn bind(root: &Path, settings: &Settings) -> Result<Self, String> {
         let unix_path = root.join("inbound.sock");
-        std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("{}: {e}", path.display()))
+        };
+        // The directory closes the socket before the socket has its own mode.
+        crate::experiments::private::dir_all(root)
+            .map_err(|e| format!("{}: {e}", root.display()))?;
+        mode(root, 0o700)?;
         let _ = std::fs::remove_file(&unix_path);
         let listener = std::os::unix::net::UnixListener::bind(&unix_path)
             .map_err(|e| format!("cannot bind {}: {e}", unix_path.display()))?;
+        mode(&unix_path, 0o600)?;
         let tcp = match &settings.inbound_tcp {
             Some(address) => {
                 let listener = std::net::TcpListener::bind(address)
@@ -694,6 +740,12 @@ impl Inbound {
             }
             None => None,
         };
+        // With two listeners, `accept` polls both.
+        if let Some(tcp) = &tcp {
+            tcp.set_nonblocking(true)
+                .and_then(|()| listener.set_nonblocking(true))
+                .map_err(|e| format!("cannot poll the listeners: {e}"))?;
+        }
         Ok(Self {
             listener,
             tcp,
@@ -720,6 +772,9 @@ impl Inbound {
             if let Some(tcp) = &self.tcp {
                 match tcp.accept() {
                     Ok((stream, addr)) => {
+                        stream
+                            .set_nonblocking(false)
+                            .map_err(|e| format!("inbound TCP accept failed: {e}"))?;
                         return Ok((InboundStream::Tcp(stream), format!("tcp:{addr}")));
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {}
@@ -727,7 +782,12 @@ impl Inbound {
                 }
             }
             match self.listener.accept() {
-                Ok((stream, _)) => return Ok((InboundStream::Unix(stream), self.endpoint())),
+                Ok((stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .map_err(|e| format!("inbound accept failed: {e}"))?;
+                    return Ok((InboundStream::Unix(stream), self.endpoint()));
+                }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {}
                 Err(err) => return Err(format!("inbound accept failed: {err}")),
             }
@@ -762,6 +822,15 @@ impl Write for InboundStream {
         match self {
             Self::Unix(s) => s.flush(),
             Self::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+impl InboundStream {
+    pub fn set_write_timeout(&self, duration: Duration) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_write_timeout(Some(duration)),
+            Self::Tcp(s) => s.set_write_timeout(Some(duration)),
         }
     }
 }
@@ -929,12 +998,9 @@ mod tests {
     }
 
     #[test]
-    fn scratch_root_fails_closed_without_arboretum() {
-        // This host has /arboretum; the function must still refuse a missing
-        // base, which the check below proves by testing the rule directly.
-        let root = scratch_root().expect("/arboretum exists on this host");
-        assert!(root.starts_with("/arboretum/"));
-        assert!(!Path::new("/arboretum-definitely-missing").is_dir());
+    fn the_worker_scratch_directory_is_below_home() {
+        let home = std::env::var_os("HOME").expect("HOME");
+        assert!(scratch_root().unwrap().starts_with(home));
     }
 
     #[test]

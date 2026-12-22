@@ -576,17 +576,20 @@ enum Outcome {
 /// The scratch file carrying the guest resolver. It lives outside the
 /// workspace so the approved file set stays exactly the approved file set, and
 /// it is removed once the run is over.
-fn write_resolv_conf(internet: bool) -> Result<Option<PathBuf>, String> {
+fn write_resolv_conf(internet: bool, dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
     if !internet {
         return Ok(None);
     }
-    let root = crate::types::scratch_root();
-    std::fs::create_dir_all(&root).map_err(|err| format!("cannot create {root:?}: {err}"))?;
-    let path = root.join(format!(
+    let dir = dir.ok_or("The workspace has no parent directory.")?;
+    let path = dir.join(format!(
         "entropy-shell-resolv-{}.conf",
         uuid::Uuid::new_v4()
     ));
-    std::fs::write(&path, format!("nameserver {GUEST_GATEWAY}\n"))
+    crate::experiments::private::create(&path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(format!("nameserver {GUEST_GATEWAY}\n").as_bytes())
+        })
         .map_err(|err| format!("cannot write {:?}: {err}", path))?;
     Ok(Some(path))
 }
@@ -619,7 +622,7 @@ pub(super) fn execute(
     } else {
         Vec::new()
     };
-    let resolv_conf = write_resolv_conf(internet)?;
+    let resolv_conf = write_resolv_conf(internet, workspace.parent())?;
     let mut command = if internet {
         let mut launcher = Command::new(pasta_program());
         // pasta execs the wrapper, the wrapper installs the host and LAN
@@ -709,6 +712,18 @@ pub(super) fn execute(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_resolver_file_is_private_and_beside_the_workspace() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::types::scratch_root().join(format!("resolv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_resolv_conf(true, Some(&dir)).unwrap().unwrap();
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_file(path).unwrap();
+    }
     use std::sync::Mutex;
 
     // Run environment overrides in a disposable process. Other harness tests

@@ -240,6 +240,123 @@ impl Msg {
     }
 }
 
+/// One safe path component: no separator, no control character, not `.` or
+/// `..`, and short.
+pub(super) fn component(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 200
+        && text != "."
+        && text != ".."
+        && !text.contains(['/', '\\'])
+        && !text.chars().any(char::is_control)
+}
+
+fn digest(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Check every field that can name a file, on both sides of the transport.
+pub(super) fn validate(msg: &Msg) -> Result<(), String> {
+    let refuse = |what: &str| Err(format!("fleet frame invalid: unsafe {what}"));
+    let id = |text: &str| super::safe_id(text);
+    let files = |all: &[ArtifactRef]| {
+        for file in all {
+            if !component(&file.name) {
+                return refuse("artifact name");
+            }
+            if !digest(&file.sha256) {
+                return refuse("artifact digest");
+            }
+        }
+        Ok(())
+    };
+    match msg {
+        Msg::BundleFile {
+            attempt,
+            name,
+            sha256,
+            chunk,
+            chunks,
+            ..
+        }
+        | Msg::Artifact {
+            attempt,
+            name,
+            sha256,
+            chunk,
+            chunks,
+            ..
+        } => {
+            if !id(attempt) {
+                return refuse("attempt id");
+            }
+            if !component(name) {
+                return refuse("artifact name");
+            }
+            if !digest(sha256) {
+                return refuse("artifact digest");
+            }
+            if chunk >= chunks {
+                return refuse("chunk number");
+            }
+            Ok(())
+        }
+        Msg::Done {
+            attempt,
+            artifacts,
+            leases,
+            ..
+        } => {
+            if !id(attempt) {
+                return refuse("attempt id");
+            }
+            if leases
+                .iter()
+                .any(|l| !component(&l.resource) || !component(&l.ticket))
+            {
+                return refuse("lease");
+            }
+            files(artifacts)
+        }
+        Msg::Reconcile { state } => {
+            if !state.attempt.is_empty() && !id(&state.attempt) {
+                return refuse("attempt id");
+            }
+            files(&state.artifacts)
+        }
+        Msg::Lease {
+            attempt,
+            resource,
+            ticket,
+        }
+        | Msg::LeaseReleased {
+            attempt,
+            resource,
+            ticket,
+        } => {
+            if !id(attempt) || !component(resource) || !component(ticket) {
+                return refuse("lease");
+            }
+            Ok(())
+        }
+        Msg::Hello { worker, .. } if !id(worker) => refuse("worker id"),
+        Msg::BundleDone { attempt, .. }
+        | Msg::Run { attempt, .. }
+        | Msg::Cancel { attempt, .. }
+        | Msg::BundleVerified { attempt, .. }
+        | Msg::VerifierBound { attempt, .. }
+        | Msg::Start { attempt, .. }
+        | Msg::End { attempt, .. }
+        | Msg::Beat { attempt, .. }
+        | Msg::LogTail { attempt, .. }
+            if !id(attempt) =>
+        {
+            refuse("attempt id")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Encode one message as a single newline-terminated JSON line.
 pub fn encode(msg: &Msg) -> Result<String, String> {
     let mut line = serde_json::to_string(msg).map_err(|e| format!("encode fleet message: {e}"))?;
@@ -294,7 +411,7 @@ pub fn decode(line: &str) -> Result<Msg, String> {
         .ok_or("fleet frame without a type")?
         .to_string();
     match serde_json::from_value::<Msg>(value) {
-        Ok(msg) => Ok(msg),
+        Ok(msg) => validate(&msg).map(|()| msg),
         Err(_err) if !KNOWN_TYPES.contains(&kind.as_str()) => Ok(Msg::Unknown { kind }),
         Err(err) => Err(format!("fleet frame invalid: {err}")),
     }
@@ -460,6 +577,32 @@ pub fn secrets_equal(left: &str, right: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn worker_strings_that_could_be_paths_are_refused() {
+        let good = "a".repeat(64);
+        let frame = |attempt: &str, name: &str, sha256: &str| {
+            decode(
+                &json!({"type":"artifact","attempt":attempt,"name":name,"sha256":sha256,
+                    "bytes":1,"chunk":0,"chunks":1,"data":""})
+                .to_string(),
+            )
+        };
+        assert!(frame("a1", "report.json", &good).is_ok());
+        for sha256 in ["../../x", "/etc/passwd", &"A".repeat(64), "abc"] {
+            assert!(frame("a1", "x", sha256).is_err(), "{sha256}");
+        }
+        for name in ["", ".", "..", "../x", "a/b", "a\\b", "/x", "a\nb"] {
+            assert!(frame("a1", name, &good).is_err(), "{name:?}");
+        }
+        for attempt in ["", "..", "a/b"] {
+            assert!(frame(attempt, "x", &good).is_err(), "{attempt:?}");
+        }
+        let done = json!({"type":"done","attempt":"a1","outcome":"completed","exit_code":0,
+            "gpu_seconds":1,"start_epoch":null,"end_epoch":null,"error":null,"leases":[],
+            "artifacts":[{"name":"../x","sha256":good,"bytes":1}]});
+        assert!(decode(&done.to_string()).is_err());
+    }
 
     #[test]
     fn encodes_each_message_as_one_terminated_line() {

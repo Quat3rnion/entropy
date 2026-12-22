@@ -1,11 +1,7 @@
 //! Manual integration check against a disposable, loopback-only SSH daemon.
 #![cfg(target_os = "linux")]
 
-use harness::{
-    controller::Controller,
-    experiments::fleet::{artifacts, transport},
-    server::Api,
-};
+use harness::{controller::Controller, experiments::fleet::artifacts, server::Api};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -152,20 +148,38 @@ SetEnv PATH={path}:/usr/bin:/bin XDG_CONFIG_HOME={path}
         json!({"fingerprint":scanned["candidate_fingerprint"]}),
     );
     let name = format!("loopback-{}", uuid::Uuid::new_v4());
-    let scratch = transport::scratch_root().unwrap();
+    // The worker host is this machine: keep its directory inside the fixture.
+    let scratch = dir.join("remote");
     fs::create_dir_all(scratch.join("verifiers")).unwrap();
     let script = scratch.join("verifiers").join(&name);
     let source =
         "#!/bin/sh\nset -eu\necho '{\"valid\":true,\"session_pass\":false}' > \"$2/report.json\"\n";
     write_script(&script, source);
     let worker = env!("CARGO_BIN_EXE_entropy-experiment-worker");
+    // Outside the PATH of the remote session: only the fleet setting names it.
+    let queue = dir.join("fleet").join("lease-queue");
+    let asked = dir.join("lease-queue-was-asked");
+    fs::create_dir_all(queue.parent().unwrap()).unwrap();
+    write_script(
+        &queue,
+        &format!(
+            r#"#!/bin/sh
+: > {}
+case "$1" in
+acquire|wait) echo '{{"status":"granted","ticket":{{"id":"fleet","state":"granted"}}}}';;
+esac
+exit 0
+"#,
+            asked.display()
+        ),
+    );
     c.experiment_fleet(
         &session.token,
-        json!({"op":"configure","settings":{"worker_binary":worker}}),
+        json!({"op":"configure","settings":{"worker_binary":worker,"queue_bin":queue}}),
     )
     .unwrap();
     c.experiment_fleet(&session.token,json!({"op":"register","project":project.id,"worker":{
-        "id":name,"kind":"ssh","host":id,"verifiers":{(name.clone()):artifacts::sha256_hex(source.as_bytes())}
+        "id":name,"kind":"ssh","host":id,"scratch":scratch,"verifiers":{(name.clone()):artifacts::sha256_hex(source.as_bytes())}
     }})).unwrap();
     let run = |body| post(&format!("/api/projects/{}/experiments", project.id), body);
     run(json!({"op":"enable","enabled":true}));
@@ -183,6 +197,7 @@ SetEnv PATH={path}:/usr/bin:/bin XDG_CONFIG_HOME={path}
     );
     assert_eq!(result["valid"], true);
     assert_eq!(result["worker_kind"], "ssh");
+    assert!(asked.exists(), "the fleet queue was not used");
     fs::remove_file(script).unwrap();
     fs::remove_dir_all(scratch.join(result["attempt_id"].as_str().unwrap())).unwrap();
     drop(_server);

@@ -135,6 +135,15 @@ pub fn document() -> Value {
         if path == "/api/auth/links" {
             operation["description"] = json!("A signed-in Owner can issue a single-use account link. Send name, role and reset. Treat the returned link as a secret.");
         }
+        if path == "/api/auth/links/{id}" {
+            operation["description"] =
+                json!("A signed-in Owner can revoke one pending account link.");
+        }
+        if output == "AccountLinkList" {
+            operation["description"] = json!(
+                "Pending account links for a signed-in Owner: metadata only, never the link."
+            );
+        }
         if path == "/api/auth/redeem" {
             operation["description"] = json!("Send the single-use link and the new password in the request body. Sign in after redemption.");
         }

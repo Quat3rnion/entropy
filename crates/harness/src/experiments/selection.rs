@@ -6,7 +6,6 @@
 //! an attempt, writes a checkout, or changes an experiment: the parent
 //! pipeline owns advance approval, policy checks and persistence.
 use super::*;
-use std::process::Stdio;
 
 /// Largest baseline file the in-memory conflict check reads.
 #[cfg(not(target_os = "linux"))]
@@ -292,7 +291,11 @@ fn full_oid(value: &str) -> bool {
 
 /// Read-only Git in the enrolled checkout: argument vectors, no shell, no
 /// network and no inherited Git environment.
+const GIT_LIMIT: u64 = 16 * 1024 * 1024;
+
 fn git(directory: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    #[cfg(test)]
+    super::hooks::on_git();
     let mut command = crate::execution::controller_git();
     command
         .env_clear()
@@ -309,10 +312,14 @@ fn git(directory: &str, args: &[&str]) -> Result<std::process::Output, String> {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .current_dir(directory)
-        .stdin(Stdio::null())
-        .args(args)
-        .output()
-        .map_err(|error| format!("Git could not start: {error}"))
+        .args(args);
+    let output =
+        super::process::bounded_output(command, GIT_LIMIT, crate::forge_cli::call_timeout())
+            .map_err(|error| format!("Git did not run: {error}"))?;
+    if output.stdout.len() as u64 > GIT_LIMIT {
+        return Err("Git output exceeds the limit.".into());
+    }
+    Ok(output)
 }
 
 fn git_failure(output: &std::process::Output) -> String {

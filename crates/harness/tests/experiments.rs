@@ -99,7 +99,7 @@ esac
     .unwrap();
     fs::set_permissions(&queue, fs::Permissions::from_mode(0o700)).unwrap();
     let name = format!("fixture-{}", uuid::Uuid::new_v4());
-    let scratch = transport::scratch_root().unwrap();
+    let scratch = transport::controller_scratch(&dir);
     let script = scratch.join("verifiers").join(&name);
     fs::create_dir_all(script.parent().unwrap()).unwrap();
     let source = r#"#!/bin/sh
@@ -115,7 +115,7 @@ echo '{"valid":true,"session_pass":false}' > "$2/report.json"
     )
     .unwrap();
     c.experiment_fleet(&owner.token,json!({"op":"register","project":p.id,
-        "worker":{"id":name,"kind":"local","token":"local-fixture-token-1234567","binary":env!("CARGO_BIN_EXE_entropy-experiment-worker"),
+        "worker":{"id":name,"kind":"local","unconfined_local":true,"token":"local-fixture-token-1234567","binary":env!("CARGO_BIN_EXE_entropy-experiment-worker"),
         "verifiers":{(name.clone()):artifacts::sha256_hex(source.as_bytes())}}})).unwrap();
     let send = |body| call(&owner.token, body);
     send(json!({"op":"enable","enabled":true}));
@@ -377,7 +377,7 @@ fn opt_in_and_variant_boundaries_survive_restart() {
         .0,
         200
     );
-    let variant = json!({"op":"variant","card":card.id,"name":"rowzero","patch":"first"});
+    let variant = json!({"op":"variant","card":card.id,"name":"rowzero","patch":"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+first\n"});
     let (status, response) = call(&editor.token, variant.clone());
     assert_eq!(status, 200);
     let revision = serde_json::from_str::<Value>(&response).unwrap()["revision"].clone();
@@ -385,7 +385,7 @@ fn opt_in_and_variant_boundaries_survive_restart() {
     assert_eq!(
         call(
             &editor.token,
-            json!({"op":"variant","card":card.id,"name":"rowzero","parent":revision,"patch":"next"})
+            json!({"op":"variant","card":card.id,"name":"rowzero","parent":revision,"patch":"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+next\n"})
         )
         .0,
         200
@@ -396,11 +396,11 @@ fn opt_in_and_variant_boundaries_survive_restart() {
     let snapshot = serde_json::from_str::<Value>(&saved.1).unwrap();
     assert_eq!(
         snapshot["experiment"]["variants"]["rowzero"]["snapshots"][0]["patch"],
-        "first"
+        "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+first\n"
     );
     assert_eq!(
         snapshot["experiment"]["variants"]["rowzero"]["snapshots"][1]["patch"],
-        "next"
+        "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+next\n"
     );
     assert_eq!(saved, call(&editor.token, inspect.clone()));
     drop(api);
@@ -416,4 +416,250 @@ fn opt_in_and_variant_boundaries_survive_restart() {
             .0,
         200
     );
+}
+
+struct Lab {
+    c: Arc<Controller>,
+    api: Api,
+    project: String,
+    card: String,
+    owner: String,
+}
+
+impl Lab {
+    fn new(name: &str) -> Self {
+        let c = Arc::new(Controller::open_fixture(&Controller::scratch(name), 1).unwrap());
+        let project = c.board.create_project("GPU").unwrap().id;
+        let card = c
+            .board
+            .create_card(&project, "Kernel", "", 0, &[])
+            .unwrap()
+            .id;
+        let owner = c
+            .auth
+            .setup_owner("owner", "fixture-pass")
+            .unwrap()
+            .unwrap()
+            .token;
+        c.auth.set_required(true).unwrap();
+        Self {
+            api: Api::new(c.clone()),
+            c,
+            project,
+            card,
+            owner,
+        }
+    }
+
+    fn post(&self, token: &str, request: Value) -> (u16, String) {
+        self.api.handle_with_auth(
+            "POST",
+            &format!("/api/projects/{}/experiments", self.project),
+            &request.to_string(),
+            Some(token),
+        )
+    }
+
+    fn ok(&self, request: Value) -> Value {
+        let (status, body) = self.post(&self.owner, request);
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    fn member(&self, name: &str, role: Role, grant: Option<&str>) -> String {
+        self.c
+            .auth
+            .set_password(name, role, "fixture-pass")
+            .unwrap();
+        let session = self
+            .c
+            .auth
+            .authenticate(name, "fixture-pass")
+            .unwrap()
+            .unwrap();
+        if let Some(grant) = grant {
+            self.ok(json!({"op":"grant","principal":session.principal.id,"role":grant}));
+        }
+        session.token
+    }
+
+    fn start(name: &str) -> Self {
+        let lab = Self::new(name);
+        lab.ok(json!({"op":"enable","enabled":true}));
+        lab.ok(json!({"op":"create","card":lab.card,"hypothesis":"Faster"}));
+        lab
+    }
+}
+
+fn patch(body: &str) -> String {
+    format!("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+{body}\n")
+}
+
+#[test]
+fn the_record_cannot_grow_without_limit() {
+    let lab = Lab::start("experiment-caps");
+    let viewer = lab.member("viewer", Role::Operator, Some("viewer"));
+    let comment = |text: String| json!({"op":"comment","card":lab.card,"text":text});
+    assert_eq!(lab.post(&viewer, comment("hi".into())).0, 403);
+    assert_eq!(lab.post(&lab.owner, comment("c".repeat(4097))).0, 400);
+    for _ in 0..200 {
+        lab.ok(comment("ok".into()));
+    }
+    assert_eq!(lab.post(&lab.owner, comment("one more".into())).0, 400);
+    let variant = |name: &str, parent: Value, patch: String| {
+        lab.post(
+            &lab.owner,
+            json!({"op":"variant","card":lab.card,"name":name,"parent":parent,"patch":patch}),
+        )
+    };
+    assert_eq!(
+        variant("big", Value::Null, patch(&"b".repeat(256 * 1024))).0,
+        400
+    );
+    let mut parent = Value::Null;
+    for n in 0..32 {
+        let (status, body) = variant("deep", parent, patch(&n.to_string()));
+        assert_eq!(status, 200, "{body}");
+        parent = serde_json::from_str::<Value>(&body).unwrap()["revision"].clone();
+    }
+    assert_eq!(variant("deep", parent, patch("last")).0, 400);
+    for n in 1..16 {
+        assert_eq!(variant(&format!("v{n}"), Value::Null, patch("y")).0, 200);
+    }
+    assert_eq!(variant("v16", Value::Null, patch("y")).0, 400);
+}
+
+#[test]
+fn a_variant_cannot_carry_a_path_outside_the_patch_parser() {
+    let lab = Lab::start("experiment-scope");
+    for hidden in [
+        "diff --git a/y b/y\nnew file mode 100644\n",
+        "diff --git a/y b/y\nnew file mode 100644\nGIT binary patch\nliteral 1\nAc$\n",
+    ] {
+        let (status, body) = lab.post(
+            &lab.owner,
+            json!({"op":"variant","card":lab.card,"name":"one","patch":format!("{}{hidden}", patch("b"))}),
+        );
+        assert_eq!(status, 400, "{body}");
+    }
+}
+
+#[test]
+fn a_caller_without_a_grant_cannot_tell_whether_experiments_are_on() {
+    let lab = Lab::new("experiment-hidden");
+    let outsider = lab.member("outsider", Role::Admin, None);
+    let ask = || lab.post(&outsider, json!({"op":"inspect","card":lab.card}));
+    let off = ask();
+    lab.ok(json!({"op":"enable","enabled":true}));
+    assert_eq!(ask(), off);
+    assert_eq!(off.0, 403);
+}
+
+#[test]
+fn a_project_owner_can_detach_a_hypothesis() {
+    let lab = Lab::start("experiment-detach");
+    let member = lab.member("member", Role::Operator, Some("contributor"));
+    let detach = json!({"op":"detach","card":lab.card});
+    assert_eq!(lab.post(&member, detach.clone()).0, 403);
+    lab.ok(detach);
+    let (status, body) = lab.post(&lab.owner, json!({"op":"inspect","card":lab.card}));
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Missing hypothesis"), "{body}");
+}
+
+#[test]
+fn account_links_can_be_listed_and_revoked() {
+    let lab = Lab::new("experiment-links");
+    let call = |method: &str, path: &str, body: &str, token: &str| {
+        lab.api.handle_with_auth(method, path, body, Some(token))
+    };
+    let issue = json!({"name":"member","role":"operator","reset":false}).to_string();
+    let (status, body) = call("POST", "/api/auth/links", &issue, &lab.owner);
+    assert_eq!(status, 200, "{body}");
+    let link = serde_json::from_str::<Value>(&body).unwrap()["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let secret = link.split_once('.').unwrap().1;
+    let admin = lab.member("admin", Role::Admin, None);
+    assert_eq!(call("GET", "/api/auth/links", "", &admin).0, 403);
+    let (status, body) = call("GET", "/api/auth/links", "", &lab.owner);
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains(secret) && !body.contains("hash"), "{body}");
+    let listed = serde_json::from_str::<Value>(&body).unwrap();
+    assert_eq!(listed[0]["name"], "member");
+    assert_eq!(listed[0]["kind"], "invite");
+    let path = format!("/api/auth/links/{}", listed[0]["id"].as_str().unwrap());
+    assert_eq!(call("DELETE", &path, "", &admin).0, 403);
+    assert_eq!(call("DELETE", &path, "", &lab.owner).0, 200);
+    assert_eq!(call("DELETE", &path, "", &lab.owner).0, 404);
+    let redeem = json!({"link":link,"password":"fixture-password"}).to_string();
+    assert_ne!(lab.api.handle("POST", "/api/auth/redeem", &redeem).0, 200);
+    let journal = rusqlite::Connection::open(lab.c.dir.join("journal.db")).unwrap();
+    let tools: Vec<String> = journal
+        .prepare("SELECT tool FROM intents WHERE card_id='account-links' ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(tools, ["auth.link.issue", "auth.link.revoke"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_local_worker_needs_the_owner_acknowledgement() {
+    let lab = Lab::start("experiment-local");
+    let spec = |acknowledged: bool| {
+        let mut worker = json!({"id":"w1","kind":"local","queue":"none","token":"local-fixture-token-1234567",
+            "binary":env!("CARGO_BIN_EXE_entropy-experiment-worker"),
+            "verifiers":{"loom":"a".repeat(64)}});
+        if acknowledged {
+            worker["unconfined_local"] = json!(true);
+        }
+        json!({"op":"register","project":lab.project,"worker":worker})
+    };
+    let error = lab.c.experiment_fleet(&lab.owner, spec(false)).unwrap_err();
+    assert!(error.contains("outside the sandbox"), "{error}");
+    let view = lab.c.experiment_fleet(&lab.owner, spec(true)).unwrap();
+    assert_eq!(view["unconfined_local"], true);
+    let listed = lab
+        .c
+        .experiment_fleet(&lab.owner, json!({"op":"list"}))
+        .unwrap();
+    assert_eq!(listed[0]["unconfined_local"], true);
+    let detail: String = lab
+        .c
+        .board
+        .conn_for_events()
+        .unwrap()
+        .query_row(
+            "SELECT detail FROM experiment_audit WHERE action='register'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(detail.contains("\"unconfined_local\":true"), "{detail}");
+    // A record from before the acknowledgement does not start.
+    let path = lab.c.dir.join("experiments/fleet/workers.json");
+    let mut workers: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    workers["w1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unconfined_local");
+    std::fs::write(&path, workers.to_string()).unwrap();
+    let contract = json!({"baseline":"b".repeat(40),"worker":"w1","workload":"w","verifier":"loom",
+        "edit_paths":["x"],"model":"fixture","tools":["measure"],"gpu_seconds":10,
+        "max_gpu_seconds":60,"max_attempts":4,
+        "deadline":chrono::Utc::now().timestamp()+600,"model_budget_micros":1});
+    lab.ok(json!({"op":"approve","card":lab.card,"contract":contract}));
+    let saved = lab.ok(json!({"op":"variant","card":lab.card,"name":"one","patch":patch("b")}));
+    let (status, body) = lab.post(
+        &lab.owner,
+        json!({"op":"run","card":lab.card,"variant":"one","revision":saved["revision"],"key":"k"}),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("register it again"), "{body}");
+    let inspect = lab.ok(json!({"op":"inspect","card":lab.card}));
+    assert_eq!(inspect["attempts"], json!([]));
 }

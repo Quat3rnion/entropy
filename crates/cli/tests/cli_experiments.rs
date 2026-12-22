@@ -115,7 +115,7 @@ fn import_and_replay_extracted_proof() {
 #[test]
 fn fleet_enrollment_is_local_owner_only_and_redacts_credentials() {
     let (dir, owner, project, _) = seeded();
-    let config = serde_json::json!({"op":"register","project":project,"worker":{"kind":"outbound","id":"frame","token":"fixture-secret-never-print","verifiers":{"loom":"a".repeat(64)}}});
+    let config = serde_json::json!({"op":"register","project":project,"worker":{"kind":"outbound","queue":"none","id":"frame","token":"fixture-secret-never-print","verifiers":{"loom":"a".repeat(64)}}});
     let args = ["experiment", "fleet", &dir_arg(&dir)];
     let call = |body: &str, token: &str| run(&args, body, Some(token));
     assert!(!call(&config.to_string(), "not-a-session").status.success());

@@ -94,7 +94,19 @@ pub const TOKEN_ENV: &str = "ENTROPY_FLEET_TOKEN";
 /// Parse worker argv: typed flags only, no shell. The shared secret is
 /// read from the environment, never from argv.
 pub fn options_from_argv(argv: &[String]) -> Result<Options, String> {
-    options_from_argv_with_env(argv, |key| std::env::var(key).ok())
+    let options = options_from_argv_with_env(argv, |key| std::env::var(key).ok());
+    // No child of the worker sees the secret. The worker calls this before it
+    // starts a thread.
+    std::env::remove_var(TOKEN_ENV);
+    options
+}
+
+fn default_root(env: &impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    env("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(transport::HOME_SCRATCH))
+        .ok_or_else(|| "Fleet work needs HOME or --root.".into())
 }
 
 /// The same parsing with an injectable environment lookup, so tests never
@@ -160,7 +172,10 @@ fn options_from_argv_with_env(
                 worker_id: None,
                 token: None,
                 attempt: Some(attempt),
-                root: root.unwrap_or(transport::scratch_root()?),
+                root: match root {
+                    Some(root) => root,
+                    None => default_root(&env)?,
+                },
                 queue_bin,
                 heartbeat_seconds: heartbeat,
                 proof_marker,
@@ -189,7 +204,10 @@ fn options_from_argv_with_env(
                 worker_id: Some(worker_id.to_string()),
                 token: Some(token),
                 attempt: None,
-                root: root.unwrap_or(transport::scratch_root()?),
+                root: match root {
+                    Some(root) => root,
+                    None => default_root(&env)?,
+                },
                 queue_bin,
                 heartbeat_seconds: heartbeat,
                 proof_marker,
@@ -288,6 +306,7 @@ pub fn run(options: Options) -> i32 {
 }
 
 fn run_inner(options: &Options) -> Result<i32, String> {
+    crate::experiments::private::owned_dir(&options.root)?;
     // 1. Connect and authenticate.
     let (mut reader, writer) = match options.transport {
         TransportMode::Ssh => (
@@ -790,7 +809,7 @@ fn execute(
     {
         return Err("Run differs from its bound job.".into());
     }
-    // OUT_DIR: fresh and empty, under /arboretum like every scratch.
+    // OUT_DIR: fresh and empty.
     let out_dir = job_dir.join("out");
     std::fs::create_dir(&out_dir).map_err(|e| format!("Cannot create fresh evidence: {e}"))?;
     #[cfg(unix)]
@@ -846,10 +865,20 @@ fn execute(
     };
     state.save(&options.root)?;
 
-    // The real local leases: exclusive GPU, then the quiet build ticket.
-    let queue = QueueLease::locate(options.queue_bin.as_deref())
-        .map_err(|e| e.to_string())?
-        .with_holder(&format!("entropy-fleet-{attempt}"));
+    // The leases of the chosen queue: exclusive GPU, then the quiet build
+    // ticket. `none` takes no lease; no choice is an error.
+    let choice = options
+        .queue_bin
+        .as_deref()
+        .ok_or("No lease queue was chosen: start the worker with --queue <program|search|none>.")?;
+    let queue = match choice.to_str() {
+        Some("none") => None,
+        other => Some(
+            QueueLease::locate((other != Some("search")).then_some(choice))
+                .map_err(|e| e.to_string())?
+                .with_holder(&format!("entropy-fleet-{attempt}")),
+        ),
+    };
     let flags = Arc::new(RunFlags::default());
     let stop = {
         let flags = Arc::clone(&flags);
@@ -870,6 +899,9 @@ fn execute(
     ];
     let mut held: Vec<lease::Ticket> = vec![];
     for (resource, label, wait_cap) in leases_to_take {
+        let Some(queue) = &queue else {
+            break;
+        };
         match queue.acquire(
             resource,
             true,
@@ -901,7 +933,7 @@ fn execute(
                         message: format!("the {label} lease failed: {err}"),
                     },
                 );
-                release_held(&queue, writer, &mut held, attempt);
+                release_held(Some(queue), writer, &mut held, attempt);
                 return Ok(EXIT_INTERNAL);
             }
         }
@@ -909,7 +941,7 @@ fn execute(
 
     // START inside the lease, immediately before dispatch.
     if stop() {
-        release_held(&queue, writer, &mut held, attempt);
+        release_held(queue.as_ref(), writer, &mut held, attempt);
         return Err("Approval expired or job cancelled during lease wait.".into());
     }
     let start = epoch();
@@ -1042,7 +1074,8 @@ fn execute(
     let log_path_for_capture = log_path.clone();
     let capture = std::thread::spawn(move || {
         let log = std::sync::Arc::new(std::sync::Mutex::new(
-            std::fs::File::create(&log_path_for_capture).map_err(|e| e.to_string())?,
+            crate::experiments::private::create(&log_path_for_capture)
+                .map_err(|e| e.to_string())?,
         ));
         use std::io::Write;
         let mut tails: Vec<std::thread::JoinHandle<()>> = vec![];
@@ -1123,7 +1156,7 @@ fn execute(
                     message: format!("verifier wait failed: {err}"),
                 },
             );
-            release_held(&queue, writer, &mut held, attempt);
+            release_held(queue.as_ref(), writer, &mut held, attempt);
             return Ok(EXIT_INTERNAL);
         }
     };
@@ -1141,13 +1174,15 @@ fn execute(
             ticket: t.ticket.clone(),
         })
         .collect();
-    release_held(&queue, writer, &mut held, attempt);
+    release_held(queue.as_ref(), writer, &mut held, attempt);
 
     // Classify the outcome from what actually happened: the measurement's
     // truth is recorded even when the handoff cannot be delivered.
     let report_path = out_dir.join("report.json");
     let mut report_ok = false;
-    if report_path.is_file() {
+    if report_path.is_file()
+        && std::fs::metadata(&report_path).is_ok_and(|m| m.len() <= super::REPORT_MAX)
+    {
         let bytes = std::fs::read(&report_path).map_err(|e| e.to_string())?;
         report_ok = serde_json::from_slice::<serde_json::Value>(&bytes).is_ok();
     }
@@ -1241,7 +1276,9 @@ fn artifact_plan(out_dir: &Path, log_path: &Path) -> Result<Vec<(PathBuf, Artifa
             .strip_prefix(out_dir)
             .map_err(|e| e.to_string())?
             .to_string_lossy()
-            .replace('\\', "/");
+            // A name is one component: a nested file keeps its path in it.
+            .replace(['\\', '/'], "__")
+            .replace(char::is_control, "_");
         if name == "report.json" {
             continue; // already first
         }
@@ -1278,13 +1315,15 @@ fn status_signal(_status: &std::process::ExitStatus) -> i32 {
 }
 
 fn release_held(
-    queue: &QueueLease,
+    queue: Option<&QueueLease>,
     writer: &Arc<Mutex<FrameWriter>>,
     held: &mut Vec<lease::Ticket>,
     attempt: &str,
 ) {
     while let Some(ticket) = held.pop() {
-        let _ = queue.release(&ticket);
+        if let Some(queue) = queue {
+            let _ = queue.release(&ticket);
+        }
         let _ = send(
             writer,
             &Msg::LeaseReleased {
@@ -1353,6 +1392,15 @@ fn registry_sha256(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_root_needs_no_default() {
+        let argv: Vec<String> = ["--transport", "ssh", "--attempt", "a1", "--root", "/x"]
+            .map(String::from)
+            .into();
+        let options = options_from_argv_with_env(&argv, |_| None).unwrap();
+        assert_eq!(options.root, PathBuf::from("/x"));
+    }
 
     #[test]
     fn argv_parsing_is_typed_and_fail_closed() {

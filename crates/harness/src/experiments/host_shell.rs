@@ -26,7 +26,7 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -193,6 +193,32 @@ fn spawn_reader(
     })
 }
 
+const MODEL_OUTPUT: usize = 32 * 1024;
+
+/// What a command result shows a model: redacted and bounded. It redacts
+/// first, so that the cut cannot leave a part of a secret.
+pub(in crate::experiments) fn model_output(mut result: Value) -> Value {
+    for (key, flag) in [
+        ("output", "truncated"),
+        ("stdout", "stdout_truncated"),
+        ("stderr", "stderr_truncated"),
+    ] {
+        let Some(text) = result[key].as_str() else {
+            continue;
+        };
+        let text = crate::traces::TraceStore::redact(text);
+        let mut end = text.len().min(MODEL_OUTPUT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        result[key] = json!(&text[..end]);
+        if end < text.len() {
+            result[flag] = json!(true);
+        }
+    }
+    result
+}
+
 fn decode_tail(value: &Value) -> Result<(String, bool), String> {
     let text = value.as_str().ok_or(NO_RESULT)?;
     if text.is_empty() {
@@ -212,7 +238,7 @@ fn decode_tail(value: &Value) -> Result<(String, bool), String> {
 /// raw output. Unknown slugs are refused generically.
 fn reason(error: &Value, code: &Value) -> String {
     match error.as_str().unwrap_or("") {
-        "no-scratch-root" => "The restricted host has no /arboretum scratch root.".to_string(),
+        "no-scratch-root" => "The restricted host has no private scratch directory.".to_string(),
         "root-account" => "The restricted account is root.".to_string(),
         "tools-unavailable" => "The restricted host is missing a required tool.".to_string(),
         "bwrap-unavailable" => {
@@ -262,8 +288,7 @@ fn parse_handoff(line: &str, worker: &str, account: &str, grant_id: &str) -> Res
 /// escaped; nothing here is caller shell text except the command itself.
 fn remote_script(run: &str, budget: i64, caps: &BTreeMap<String, u64>, command: &str) -> String {
     let q = transport::shquote;
-    let base = format!("/arboretum/entropy-host-shell/{run}");
-    let work = format!("{base}/work");
+
     let mut props = String::new();
     if let Some(mb) = caps.get("memory_mb") {
         props.push_str(&format!(" -p MemoryMax={mb}M"));
@@ -291,8 +316,8 @@ bwrap --unshare-all --unshare-user --disable-userns --new-session \
 --dev /dev --proc /proc --dir /tmp --dir {} --chdir {} \
 --clearenv --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv TMPDIR /tmp \
 /bin/sh -c {}",
-        q(&work),
-        q(&work),
+        "\"$BASE/work\"",
+        "\"$BASE/work\"",
         q(command)
     );
     // The scope shell: run the payload, record its exit code, and keep one
@@ -301,14 +326,14 @@ bwrap --unshare-all --unshare-user --disable-userns --new-session \
         "umask 077; cd {} 2>/dev/null || {{ printf '70\\n' > {}; exit 0; }}; \
 ( sleep {}; systemctl --user kill -s KILL {}.scope >/dev/null 2>&1 ) & SELF=$!; \
 {} > {} 2> {}; printf '%s\\n' \"$?\" > {}; kill $SELF 2>/dev/null; exit 0",
-        q(&work),
-        q(&format!("{base}/rc")),
+        "\"$BASE/work\"",
+        "\"$BASE/rc\"",
         budget.saturating_add(30),
         q(&format!("entropy-hostshell-{run}")),
         payload,
-        q(&format!("{base}/out")),
-        q(&format!("{base}/err")),
-        q(&format!("{base}/rc")),
+        "\"$BASE/out\"",
+        "\"$BASE/err\"",
+        "\"$BASE/rc\"",
     );
     let mut script = String::new();
     script.push_str("PATH=/usr/bin:/bin; export PATH\n");
@@ -320,7 +345,8 @@ bwrap --unshare-all --unshare-user --disable-userns --new-session \
     script.push_str("trap '' HUP\n");
     script.push_str("exec 3<&0\n");
     script.push_str(&format!("RUN={}\n", q(run)));
-    script.push_str("BASE=/arboretum/entropy-host-shell/$RUN\n");
+    script.push_str(": \"${ENTROPY_SCRATCH:=$HOME/.local/state/entropy-fleet}\"\n");
+    script.push_str("BASE=$ENTROPY_SCRATCH/host-shell/$RUN\nexport BASE\n");
     script.push_str("OUT=$BASE/out\nERR=$BASE/err\nRC=$BASE/rc\n");
     script.push_str("HB=$BASE/hb\nDISC=$BASE/disconnected\nLF=$BASE/launch-failed\n");
     script.push_str("UNIT=entropy-hostshell-$RUN\n");
@@ -330,11 +356,12 @@ bwrap --unshare-all --unshare-user --disable-userns --new-session \
 kill -9 \"$LPID\" 2>/dev/null; }\n",
     );
     script.push_str(
-        "[ -d /arboretum ] || { rm -rf \"$BASE\" 2>/dev/null; \
+        "mkdir -p \"$ENTROPY_SCRATCH\" && [ -O \"$ENTROPY_SCRATCH\" ] && \
+[ -z \"$(find \"$ENTROPY_SCRATCH\" -maxdepth 0 -perm /022)\" ] || { \
 printf '{\"ok\":0,\"error\":\"no-scratch-root\"}\\n'; exit 64; }\n",
     );
     script.push_str(
-        "for t in bwrap prlimit systemctl systemd-run base64 tail wc tr date sleep cat rm id; do \
+        "for t in find bwrap prlimit systemctl systemd-run base64 tail wc tr date sleep cat rm id; do \
 command -v \"$t\" >/dev/null 2>&1 || { rm -rf \"$BASE\" 2>/dev/null; \
 printf '{\"ok\":0,\"error\":\"tools-unavailable\"}\\n'; exit 66; }; done\n",
     );
@@ -463,13 +490,19 @@ pub(super) fn execute(
         return Err("The grant account does not match the pinned SSH profile.".into());
     }
     let run = uuid::Uuid::new_v4().to_string();
-    let script = remote_script(&run, approval.budget_sec, &approval.caps, &command);
+    let scratch = record.scratch.as_ref().map_or_else(
+        || format!("\"$HOME\"/{}", transport::HOME_SCRATCH),
+        |path| transport::shquote(&path.display().to_string()),
+    );
+    let script = format!(
+        "ENTROPY_SCRATCH={scratch}\n{}",
+        remote_script(&run, approval.budget_sec, &approval.caps, &command)
+    );
     let known_hosts = root.join("known_hosts");
     transport::write_known_hosts(&known_hosts, &profile)?;
     let remote = transport::bash_remote(&script);
     let args = transport::ssh_launch_args(&profile, &settings, &known_hosts, &remote);
-    let mut child = Command::new(&args[0])
-        .args(&args[1..])
+    let mut child = transport::ssh_command(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -530,6 +563,7 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use std::io::BufRead;
     use std::path::PathBuf;
+    use std::process::Command;
 
     // ------------------------------------------------------------- fixtures
 
@@ -925,7 +959,7 @@ mod tests {
         let script = remote_script("run-1", 120, &caps, "echo 'x'; rm -rf /");
         for required in [
             // Fail closed: scratch root, nonroot, tools, a working bwrap.
-            "[ -d /arboretum ]",
+            r#"[ -O "$ENTROPY_SCRATCH" ]"#,
             "id -u",
             "command -v",
             "bwrap-unavailable",
@@ -935,7 +969,7 @@ mod tests {
             "--clearenv",
             "--setenv PATH /usr/bin:/bin",
             "--size 268435456 --tmpfs /",
-            r#"--chdir '"'"'/arboretum/entropy-host-shell/run-1/work'"'"'"#,
+            r#"--chdir "$BASE/work""#,
             // Caps: one transient user scope, hard limits, fsize for disk.
             "systemd-run --user --quiet --scope --collect",
             "-p MemoryMax=1024M",
@@ -985,6 +1019,31 @@ mod tests {
     }
 
     #[test]
+    fn command_output_for_a_model_is_redacted_and_bounded() {
+        let secret = "sk-test-abcdefghijklmnop1234567890";
+        let f = ssh_fixture("hostshell-redact", "lab", r#"cat "$here/canned-handoff""#);
+        let stdout = STANDARD.encode(format!("API_KEY={secret}\n{}", "z ".repeat(30 * 1024)));
+        let stderr = STANDARD.encode(format!("token: {secret}"));
+        let mut handoff = ok_handoff();
+        handoff["stdout"] = json!(stdout);
+        handoff["stderr"] = json!(stderr);
+        std::fs::write(&f.canned, format!("{handoff}\n")).unwrap();
+        let grant = grant("lab", future(), json!({}));
+        let result = model_output(run(&f, &grant, "env", &mut || false).unwrap());
+        assert!(!result.to_string().contains(secret), "{result}");
+        assert!(result["stdout"].as_str().unwrap().len() <= 32 * 1024);
+        assert_eq!(result["stdout_truncated"], json!(true));
+        assert_eq!(result["stderr_truncated"], json!(false));
+        assert_eq!(result["code"], json!(0));
+    }
+
+    #[test]
+    fn the_remote_script_has_no_fixed_scratch_directory() {
+        let script = remote_script("run-9", 60, &BTreeMap::new(), "true");
+        assert!(!script.contains("/arboretum"), "{script}");
+    }
+
+    #[test]
     fn handoff_parsing_bounds_the_result() {
         // A stream past the display cap is truncated and flagged.
         let big = "z".repeat(MAX_TAIL + 1024);
@@ -1023,8 +1082,14 @@ mod tests {
     /// keeps it, without pings: the run must finish inside the budget. The
     /// failure-path cleanup is stripped so a run without a handoff keeps
     /// its durable state for debugging.
-    fn run_remote_script(script: &str, base: &str) -> Value {
-        let script = script.replace("rm -rf \"$BASE\" 2>/dev/null; ", "");
+    fn run_remote_script(script: &str, run: &str) -> Value {
+        let scratch = crate::types::scratch_root().join("host-shell-e2e");
+        let base = scratch.join("host-shell").join(run).display().to_string();
+        let script = format!(
+            "ENTROPY_SCRATCH='{}'\n{}",
+            scratch.display(),
+            script.replace("rm -rf \"$BASE\" 2>/dev/null; ", "")
+        );
         let mut child = Command::new("/bin/sh")
             .arg("-c")
             .arg(&script)
@@ -1050,7 +1115,7 @@ mod tests {
             panic!("the remote script produced no handoff: {status}\n{script}");
         }
         // The handoff is in hand; the run's scratch state goes with it.
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
         serde_json::from_str(line.trim_end()).expect("one JSON handoff line")
     }
 
@@ -1077,7 +1142,7 @@ mod tests {
             .map(|(key, value)| (key.to_string(), value))
             .collect();
         let script = remote_script("e2e-ok", 60, &caps, "echo isolated-ok");
-        let handoff = run_remote_script(&script, "/arboretum/entropy-host-shell/e2e-ok");
+        let handoff = run_remote_script(&script, "e2e-ok");
         assert_eq!(handoff["ok"], json!(1), "{handoff}");
         assert_eq!(handoff["stdout"], json!(STANDARD.encode("isolated-ok\n")));
         assert_eq!(handoff["stderr"], json!(""));
@@ -1098,7 +1163,7 @@ mod tests {
             &BTreeMap::new(),
             "setsid sleep 45.555 & wait",
         );
-        let handoff = run_remote_script(&script, "/arboretum/entropy-host-shell/e2e-budget");
+        let handoff = run_remote_script(&script, "e2e-budget");
         assert_eq!(handoff["ok"], json!(0), "{handoff}");
         assert_eq!(handoff["error"], json!("time-budget-exceeded"));
         std::thread::sleep(Duration::from_millis(300));

@@ -1445,6 +1445,12 @@ group! {
     PostAuthRedeem {
         ("POST", "/api/auth/redeem", Public; max_body_bytes [8192]),
     }
+    GetAuthLinks {
+        ("GET", "/api/auth/links", Owner, NoBody, "200", "AccountLinkList"; signed_in),
+    }
+    DeleteAuthLink {
+        ("DELETE", "/api/auth/links/{id}", Owner; signed_in),
+    }
     PostAuthLogout {
         ("POST", "/api/auth/logout", Viewer),
     }

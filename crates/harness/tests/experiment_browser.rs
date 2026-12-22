@@ -101,8 +101,7 @@ esac
     fs::set_permissions(&queue, fs::Permissions::from_mode(0o700)).unwrap();
     let worker = format!("fixture-{}", uuid::Uuid::new_v4());
     let verifier = Verifier(
-        transport::scratch_root()
-            .unwrap()
+        transport::controller_scratch(&root)
             .join("verifiers")
             .join(&worker),
     );
@@ -118,7 +117,7 @@ echo '{"valid":true,"control":false,"session_pass":true,"timings":{"target":{"ra
     )
     .unwrap();
     c.experiment_fleet(&owner.token,json!({"op":"register","project":p.id,"worker":{
-        "id":worker,"kind":"local","binary":env!("CARGO_BIN_EXE_entropy-experiment-worker"),
+        "id":worker,"kind":"local","unconfined_local":true,"binary":env!("CARGO_BIN_EXE_entropy-experiment-worker"),
         "token":"local-fixture-token-1234567","verifiers":{(worker.clone()):artifacts::sha256_hex(source.as_bytes())}}})).unwrap();
     let deadline = chrono::Utc::now().timestamp() + 300;
     call(

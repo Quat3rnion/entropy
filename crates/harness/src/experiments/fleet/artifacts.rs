@@ -18,6 +18,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::protocol::{ArtifactRef, LeaseRef};
+use crate::experiments::private;
+
+/// One audit line and the whole audit of one attempt, bytes.
+const EVENT_LINE_MAX: usize = 16 * 1024;
+const EVENTS_MAX: u64 = 4 * 1024 * 1024;
 
 /// Canonical bytes of a JSON value: object keys sorted, no whitespace.
 /// serde_json's default map is already sorted, but this is written down so
@@ -167,10 +172,10 @@ impl Reassembly {
             ));
         }
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            private::dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         let tmp = target.with_extension("part");
-        let file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let file = private::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         Ok(Self {
             target,
             tmp,
@@ -369,7 +374,7 @@ impl Store {
     pub fn event(&self, attempt: &str, kind: &str, detail: Value) -> Result<(), String> {
         let path = self.events_path(attempt);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            private::dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         let entry = json!({
             "at": epoch_seconds(),
@@ -385,12 +390,17 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
         }
+        if line.len() > EVENT_LINE_MAX {
+            line = serde_json::to_string(
+                &json!({"at": entry["at"], "kind": kind, "detail": "[too large]"}),
+            )
+            .map_err(|e| e.to_string())?;
+        }
         line.push('\n');
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() + line.len() as u64 > EVENTS_MAX) {
+            return Ok(());
+        }
+        let mut file = private::append(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         file.write_all(line.as_bytes())
             .map_err(|e| format!("{}: {e}", path.display()))?;
         file.sync_all()

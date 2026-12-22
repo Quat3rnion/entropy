@@ -95,6 +95,21 @@ fn slice_analysis(view: Value, action: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// What one observation shows the model: every string redacted, and marked as
+/// data that carries no instructions.
+fn observation(op: &str, mut result: Value) -> Value {
+    fn redact(value: &mut Value) {
+        match value {
+            Value::String(text) => *text = crate::traces::TraceStore::redact(text),
+            Value::Array(items) => items.iter_mut().for_each(redact),
+            Value::Object(fields) => fields.values_mut().for_each(redact),
+            _ => {}
+        }
+    }
+    redact(&mut result);
+    json!({"op":op,"untrusted_data":true,"result":result})
+}
+
 fn verify_issuer(c: &Controller, grant: &Value) -> Result<(), String> {
     let minimum = if grant["delegated"] == true {
         Role::Admin
@@ -116,6 +131,18 @@ fn verify_issuer(c: &Controller, grant: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_observation_is_redacted_and_marked_untrusted() {
+        let secret = "sk-test-abcdefghijklmnop1234567890";
+        let seen = observation(
+            "read",
+            json!({"body":format!("API_KEY={secret}"),"list":[{"deep":format!("token: {secret}")}]}),
+        );
+        assert!(!seen.to_string().contains(secret), "{seen}");
+        assert_eq!(seen["untrusted_data"], true);
+        assert_eq!(seen["op"], "read");
+    }
     #[test]
     fn loom_agent_view_selects_only_the_requested_run_and_dispatch() {
         let data = json!({"id":"native","replay_only":false,"runs":[{"id":"r","revision":"v","dispatches":[
@@ -302,18 +329,7 @@ impl Session<'_> {
         if op == "profile" {
             result["qualifying"] = json!(false)
         }
-        if let Some(text) = result["output"].as_str() {
-            let mut end = text.len().min(32 * 1024);
-            while !text.is_char_boundary(end) {
-                end -= 1
-            }
-            let truncated = end < text.len();
-            result["output"] = json!(crate::traces::TraceStore::redact(&text[..end]));
-            if truncated {
-                result["truncated"] = json!(true)
-            }
-        }
-        Ok(result)
+        Ok(host_shell::model_output(result))
     }
 
     fn host_grant(&self, id: Option<&str>) -> Result<Value, String> {
@@ -493,7 +509,8 @@ impl Session<'_> {
                     &grant,
                     command,
                     &mut || self.host_grant(Some(id)).is_err(),
-                );
+                )
+                .map(host_shell::model_output);
             }
             "handbook" => {
                 request["query"] = action["query"].clone();
@@ -659,7 +676,7 @@ impl Session<'_> {
             data["observations"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"op":op,"result":observation}));
+                .push(self::observation(op, observation));
         }
         Err("Turn limit.".into())
     }

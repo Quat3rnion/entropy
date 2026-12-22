@@ -179,6 +179,11 @@ pub(super) fn reserve(
     {
         return Err("Reconcile the disconnected agent before measuring.".into());
     }
+    let root = c.dir.join("experiments/fleet");
+    if let Some(record) = fleet::registry::load(&root)?.get(&contract.worker) {
+        fleet::acknowledged(record)?;
+        fleet::registry::queue_choice(record, &fleet::registry::load_settings(&root)?)?;
+    }
     if exp.worker_pin.as_deref() != Some(worker_pin(c, conn, project, contract)?.as_str()) {
         return Err("Worker registration changed. A new approval is required.".into());
     }
@@ -192,31 +197,9 @@ pub(super) fn reserve(
         return Err("Stale revision.".into());
     }
     let key = field(req, "key")?;
-    // The verifier also checks the applied diff. Reject non-unified or
-    // out-of-scope headers before allocating any remote resources.
-    let mut paths = 0;
-    for line in snapshot.patch.lines() {
-        if line.starts_with("--- ") || line.starts_with("+++ ") {
-            let path = line
-                .strip_prefix("--- a/")
-                .or_else(|| line.strip_prefix("+++ b/"))
-                .ok_or("Unsupported patch path.")?;
-            if !contract.edit_paths.iter().any(|p| p == path) {
-                return Err(DENIED.into());
-            }
-            paths += 1;
-        }
-        if line.starts_with("rename ")
-            || line.starts_with("copy ")
-            || line.starts_with("new mode ")
-            || line.starts_with("old mode ")
-        {
-            return Err(DENIED.into());
-        }
-    }
-    if paths < 2 {
-        return Err("Expected a unified patch.".into());
-    }
+    // The verifier also checks the applied diff. Reject what the publication
+    // parser would reject before allocating any remote resources.
+    agents::workspace::check_patch(&snapshot.patch, Some(&contract.edit_paths))?;
     let (count, spent): (i64, i64) = conn
         .query_row(
             "SELECT COUNT(*),coalesce(sum(charge),0) FROM experiment_attempts WHERE card=?1",
@@ -421,7 +404,7 @@ mod tests {
 
     fn enroll(c: &Controller, token: &str, project: &str, id: &str, digest: &str) {
         c.experiment_fleet(token,json!({"op":"register","project":project,"worker":{
-            "id":id,"kind":"outbound","token":"fixture-credential-private","verifiers":{"loom":digest.repeat(64)}
+            "id":id,"kind":"outbound","queue":"none","token":"fixture-credential-private","verifiers":{"loom":digest.repeat(64)}
         }})).unwrap();
     }
 
@@ -836,7 +819,7 @@ mod tests {
         c.experiment_fleet(
             &owner.token,
             json!({"op":"register","project":project.id,"worker":{
-                "id":"localframe","kind":"local","token":"fixture-credential-private",
+                "id":"localframe","kind":"local","queue":"none","unconfined_local":true,"token":"fixture-credential-private",
                 "binary":local.display().to_string(),"verifiers":{"loom":"a".repeat(64)}
             }}),
         )

@@ -27,7 +27,9 @@ pub mod transport;
 pub mod worker;
 
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,7 @@ use serde_json::{json, Value};
 
 use crate::controller::Controller;
 use crate::effect::{effect_key, EffectBegin};
+use crate::experiments::private;
 
 use artifacts::{AttemptState, Reassembly, Store};
 use protocol::{ArtifactRef, Msg, Outcome};
@@ -62,6 +65,153 @@ const GREETING_WINDOW: Duration = Duration::from_secs(15);
 /// How long a refetch may stay silent before the controller treats the
 /// worker as gone.
 const REFETCH_WINDOW: Duration = Duration::from_secs(60);
+
+/// Most artifacts one attempt can transfer, and its largest report.
+const MAX_ARTIFACTS: usize = 256;
+pub(super) const REPORT_MAX: u64 = 1024 * 1024;
+/// Limits on worker-supplied text in the logs.
+const LOG_LINE_MAX: usize = 1024;
+const LOG_MAX: u64 = 1024 * 1024;
+/// Frames of one run that only add to the audit. Later ones are dropped.
+const CHATTER_MAX: u32 = 64;
+/// Connections that have not proved a token, per listener, and the time for
+/// each proof step.
+const UNAUTHENTICATED_MAX: usize = 8;
+const PROOF_WINDOW: Duration = Duration::from_secs(10);
+
+/// Worker text for a log or a record: no control characters, bounded.
+fn clean(text: &str, max: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut end = out.len().min(max);
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.truncate(end);
+    out
+}
+
+/// Receives the artifacts of one attempt within the configured limits. A blob
+/// is named by its checked digest and stays inside the blobs directory.
+struct Receiver<'a> {
+    store: &'a Store,
+    attempt: &'a str,
+    file_max: u64,
+    total_max: u64,
+    total: u64,
+    open: Option<(ArtifactRef, Reassembly)>,
+    received: Vec<ArtifactRef>,
+}
+
+impl<'a> Receiver<'a> {
+    fn new(store: &'a Store, attempt: &'a str) -> Result<Self, String> {
+        let settings = registry::load_settings(store.root())?;
+        Ok(Self {
+            store,
+            attempt,
+            file_max: settings.file_max_bytes,
+            total_max: settings.artifact_max_bytes,
+            total: 0,
+            open: None,
+            received: vec![],
+        })
+    }
+
+    fn start(&mut self, file: &ArtifactRef, chunks: u32) -> Result<Reassembly, String> {
+        let name = &file.name;
+        if let Some((open, _)) = &self.open {
+            return Err(format!(
+                "artifact {} was still open when {name} started",
+                open.name
+            ));
+        }
+        if self.received.iter().any(|r| r.name == *name) {
+            return Err(format!("artifact {name} was already transferred"));
+        }
+        if self.received.len() >= MAX_ARTIFACTS {
+            return Err("The attempt has too many artifacts.".into());
+        }
+        if file.bytes > self.file_max {
+            return Err(format!("artifact {name} exceeds the file limit"));
+        }
+        if name == "report.json" && file.bytes > REPORT_MAX {
+            return Err("report.json exceeds 1 MiB".into());
+        }
+        if u64::from(chunks) > file.bytes.div_ceil(1024).max(1) {
+            return Err(format!("artifact {name} declares too many chunks"));
+        }
+        self.total = self.total.saturating_add(file.bytes);
+        if self.total > self.total_max {
+            return Err("The artifacts exceed the attempt limit.".into());
+        }
+        let blobs = self.store.blobs_dir(self.attempt);
+        private::dir_all(&blobs).map_err(|e| e.to_string())?;
+        let blobs = blobs.canonicalize().map_err(|e| e.to_string())?;
+        let root = self
+            .store
+            .root()
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        if !blobs.starts_with(&root) {
+            return Err("The blobs directory leaves the fleet store.".into());
+        }
+        Reassembly::create(
+            blobs.join(&file.sha256),
+            name,
+            &file.sha256,
+            file.bytes,
+            chunks,
+        )
+    }
+
+    /// One chunk. Returns the reference when the file is complete.
+    fn push(
+        &mut self,
+        file: ArtifactRef,
+        chunk: u32,
+        chunks: u32,
+        data: &str,
+    ) -> Result<Option<ArtifactRef>, String> {
+        use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+        // Checked again here: the digest becomes a file name.
+        protocol::validate(&Msg::Artifact {
+            attempt: self.attempt.into(),
+            name: file.name.clone(),
+            sha256: file.sha256.clone(),
+            bytes: file.bytes,
+            chunk,
+            chunks,
+            data: String::new(),
+        })?;
+        let payload = STANDARD_NO_PAD
+            .decode(data)
+            .map_err(|e| format!("artifact chunk not base64: {e}"))?;
+        if chunk == 0 {
+            let reassembly = self.start(&file, chunks)?;
+            self.open = Some((file.clone(), reassembly));
+        }
+        let (open, reassembly) = self
+            .open
+            .as_mut()
+            .ok_or("artifact chunk without an open file")?;
+        if *open != file {
+            return Err(format!(
+                "artifact chunk for {} while {} is open",
+                file.name, open.name
+            ));
+        }
+        reassembly.push(chunk, &payload)?;
+        if chunk + 1 != chunks {
+            return Ok(None);
+        }
+        let (file, reassembly) = self.open.take().expect("open artifact");
+        reassembly.finish()?;
+        self.received.push(file.clone());
+        Ok(Some(file))
+    }
+}
 
 /// One validated job: the parent's immutable reservation plus its exact
 /// input. Everything the fleet interprets is a string except `gpu_seconds`;
@@ -224,6 +374,9 @@ pub fn dispatch(
         ));
     }
 
+    acknowledged(record)?;
+    let queue = registry::queue_choice(record, &settings)?;
+
     // Persist intent before effects: the immutable job record first, then
     // the effect ledger behind one stable key per attempt id.
     let job_digest = store.save_job(&job.raw)?;
@@ -311,13 +464,34 @@ pub fn dispatch(
     let bundle = stage_bundle(&store, &job, &verifier_digest)?;
 
     let drive = match record.kind {
-        registry::WorkerKind::Local => spawn_local(record, &settings, &job)?,
-        registry::WorkerKind::Ssh => spawn_ssh(c, record, &settings, &job)?,
+        registry::WorkerKind::Local => spawn_local(&c.dir, record, &settings, &job, &queue)?,
+        registry::WorkerKind::Ssh => spawn_ssh(c, record, &settings, &job, &queue)?,
         registry::WorkerKind::Outbound => await_outbound(record, &settings)?,
     };
-    drive_attempt(
-        c, &store, &settings, &job, &bundle, drive, heartbeat, &mut state,
-    )
+    let result = drive_attempt(
+        c,
+        &store,
+        &settings,
+        &job,
+        &bundle,
+        drive,
+        heartbeat,
+        &mut state,
+        queue != "none",
+    );
+    if let Err(reason) = &result {
+        if !state.is_terminal() {
+            if state.started {
+                state.phase = "unknown".into();
+            }
+            state
+                .error
+                .get_or_insert_with(|| clean(reason, LOG_LINE_MAX));
+            state.updated_at = now_epoch();
+            store.save_attempt(&state)?;
+        }
+    }
+    result
 }
 
 /// Recover one attempt after a disconnect, by the same stable id.
@@ -571,6 +745,8 @@ fn drive_attempt(
     mut drive: Drive,
     heartbeat: &mut dyn FnMut() -> Result<(), String>,
     state: &mut AttemptState,
+    // The registration requires the GPU and the quiet build lease.
+    leased: bool,
 ) -> Result<Value, String> {
     // The worker greets first: it reports what it durably remembers before
     // any bundle traffic, so a restarted worker is never handed a bundle
@@ -682,8 +858,8 @@ fn drive_attempt(
         _ => None,
     };
 
-    let mut reassembly: Option<(String, Reassembly)> = None;
-    let mut received: Vec<ArtifactRef> = vec![];
+    let mut receiver = Receiver::new(store, &job.id)?;
+    let mut chatter = 0u32;
     let stale = Duration::from_secs(settings.heartbeat_seconds.max(15) * 4);
     let mut last_frame = Instant::now();
     let mut last_heartbeat = Instant::now() - Duration::from_secs(10);
@@ -753,6 +929,19 @@ fn drive_attempt(
             }
             DriveEvent::Frame(msg) => {
                 last_frame = Instant::now();
+                if matches!(
+                    msg,
+                    Msg::Hello { .. }
+                        | Msg::Caps { .. }
+                        | Msg::Lease { .. }
+                        | Msg::LeaseReleased { .. }
+                        | Msg::Ready { .. }
+                        | Msg::Ack { .. }
+                        | Msg::Unknown { .. }
+                ) {
+                    chatter = chatter.saturating_add(1);
+                }
+                let drop_chatter = chatter > CHATTER_MAX;
                 if _watchdog.is_some() {
                     if let Ok(mut guard) = watchdog_last.lock() {
                         *guard = Instant::now();
@@ -760,7 +949,10 @@ fn drive_attempt(
                 }
                 match msg {
                     Msg::Hello { worker, .. } => {
-                        store.event(&job.id, "worker-hello", json!({"worker": worker}))?;
+                        if !drop_chatter {
+                            let worker = clean(&worker, 128);
+                            store.event(&job.id, "worker-hello", json!({"worker": worker}))?;
+                        }
                     }
                     Msg::Reconcile { state: remembered } => {
                         if remembered.attempt != job.id {
@@ -808,20 +1000,33 @@ fn drive_attempt(
                             job.id
                         ));
                     }
+                    Msg::Caps { .. }
+                    | Msg::Lease { .. }
+                    | Msg::LeaseReleased { .. }
+                    | Msg::Ready { .. }
+                    | Msg::Ack { .. }
+                    | Msg::Unknown { .. }
+                        if drop_chatter => {}
                     Msg::Caps { info } => {
+                        let info: BTreeMap<String, String> = info
+                            .iter()
+                            .take(32)
+                            .map(|(k, v)| (clean(k, 128), clean(v, 256)))
+                            .collect();
                         log_lines(store, &job.id, caps_lines(&info))?;
                         store.event(&job.id, "caps", json!({"info": info}))?;
                     }
                     Msg::BundleVerified { digest, .. } => {
                         store.event(&job.id, "bundle-verified", json!({"digest": digest}))?;
                         state.phase = "bundle".into();
-                        state.bundle_digest = Some(digest);
+                        state.bundle_digest = Some(clean(&digest, 128));
                         state.updated_at = now_epoch();
                         store.save_attempt(state)?;
                     }
                     Msg::VerifierBound {
                         verifier, digest, ..
                     } => {
+                        let (verifier, digest) = (clean(&verifier, 128), clean(&digest, 128));
                         log_lines(
                             store,
                             &job.id,
@@ -837,7 +1042,9 @@ fn drive_attempt(
                         resource, ticket, ..
                     } => {
                         log_lines(store, &job.id, vec![format!("LEASE {resource} {ticket}")])?;
-                        state.leases.push(protocol::LeaseRef { resource, ticket });
+                        if state.leases.len() < 8 {
+                            state.leases.push(protocol::LeaseRef { resource, ticket });
+                        }
                         state.updated_at = now_epoch();
                         store.save_attempt(state)?;
                         store.event(&job.id, "lease", json!({"leases": state.leases}))?;
@@ -857,6 +1064,12 @@ fn drive_attempt(
                         )?;
                     }
                     Msg::Start { epoch, .. } => {
+                        let holds = |name: &str| state.leases.iter().any(|l| l.resource == name);
+                        if leased && !(holds("gpu") && holds("build-quiet")) {
+                            return Err("The worker started without the leases that its \
+                                        registration requires."
+                                .into());
+                        }
                         log_lines(store, &job.id, vec![format!("START {epoch}")])?;
                         state.start_epoch = Some(epoch);
                         state.updated_at = now_epoch();
@@ -890,7 +1103,6 @@ fn drive_attempt(
                         chunk,
                         chunks,
                         data,
-                        ..
                     } => {
                         if attempt != job.id {
                             return Err(format!(
@@ -898,44 +1110,13 @@ fn drive_attempt(
                                 job.id
                             ));
                         }
-                        use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
-                        let payload = STANDARD_NO_PAD
-                            .decode(&data)
-                            .map_err(|e| format!("artifact chunk not base64: {e}"))?;
-                        if chunk == 0 {
-                            if let Some((open, _)) = &reassembly {
-                                return Err(format!(
-                                    "artifact {open} was still open when {name} started"
-                                ));
-                            }
-                            if received.iter().any(|r| r.name == name) {
-                                return Err(format!("artifact {name} was already transferred"));
-                            }
-                            let target = store.blobs_dir(&job.id).join(&sha256);
-                            let _ = std::fs::remove_file(&target);
-                            reassembly = Some((
-                                name.clone(),
-                                Reassembly::create(target, &name, &sha256, bytes, chunks)
-                                    .map_err(|e| e.to_string())?,
-                            ));
-                        }
-                        let (open, re) = reassembly
-                            .as_mut()
-                            .ok_or("artifact chunk without an open file")?;
-                        if *open != name {
-                            return Err(format!("artifact chunk for {name} while {open} is open"));
-                        }
-                        re.push(chunk, &payload)?;
-                        if chunk + 1 == chunks {
-                            let (name, re) = reassembly.take().expect("open artifact");
-                            re.finish()?;
-                            let reference = ArtifactRef {
-                                name,
-                                sha256,
-                                bytes,
-                            };
+                        let file = ArtifactRef {
+                            name,
+                            sha256,
+                            bytes,
+                        };
+                        if let Some(reference) = receiver.push(file, chunk, chunks, &data)? {
                             store.event(&job.id, "artifact", json!({"file": reference}))?;
-                            received.push(reference);
                         }
                     }
                     Msg::Done {
@@ -967,7 +1148,7 @@ fn drive_attempt(
                             end_epoch,
                             error,
                             artifacts,
-                            received,
+                            receiver.received,
                         );
                     }
                     Msg::Fault { message, .. } => {
@@ -1025,6 +1206,7 @@ fn faulted(
     state: &mut AttemptState,
     message: String,
 ) -> Result<Value, String> {
+    let message = clean(&message, 4096);
     store.event(&job.id, "fault", json!({"message": message}))?;
     log_lines(store, &job.id, vec![format!("ERROR {message}")])?;
     state.phase = "terminal".into();
@@ -1079,6 +1261,7 @@ fn finalize(
             job.gpu_seconds
         ));
     }
+    let error = error.map(|e| clean(&e, 4096));
     // The report is evidence for every outcome: a failed measurement
     // still carries what the verifier observed. A completed
     // measurement without a readable report is incomplete.
@@ -1221,12 +1404,14 @@ fn log_lines(store: &Store, job_id: &str, lines: Vec<String>) -> Result<(), Stri
     }
     let path = store.attempt_dir(job_id).join("worker.log");
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
+    let mut file = private::append(&path).map_err(|e| e.to_string())?;
+    let mut size = file.metadata().map_err(|e| e.to_string())?.len();
     for line in lines {
+        let line = clean(&line, LOG_LINE_MAX - 1);
+        size += line.len() as u64 + 1;
+        if size > LOG_MAX {
+            break;
+        }
         writeln!(file, "{line}").map_err(|e| e.to_string())?;
     }
     file.sync_all().map_err(|e| e.to_string())
@@ -1289,13 +1474,43 @@ fn handshake(
     Ok((session, read_half, keys))
 }
 
+/// A local record from before the acknowledgement does not start.
+pub(super) fn acknowledged(record: &WorkerRecord) -> Result<(), String> {
+    if record.kind == registry::WorkerKind::Local && !record.unconfined_local {
+        return Err(format!(
+            "Worker {} runs outside the sandbox as the controller user. The Owner must register \
+             it again with unconfined_local before it can start.",
+            record.id
+        ));
+    }
+    Ok(())
+}
+
+/// A Unix socket path has at most 107 bytes. A long state directory puts the
+/// socket in the user's runtime directory instead.
+fn socket_path(scratch: &std::path::Path, name: &str) -> Result<PathBuf, String> {
+    let direct = scratch.join(name);
+    if direct.as_os_str().len() <= 100 {
+        return Ok(direct);
+    }
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    // SAFETY: geteuid has no preconditions.
+    let dir = base.join(format!("entropy-fleet-{}", unsafe { libc::geteuid() }));
+    private::owned_dir(&dir)?;
+    Ok(dir.join(name))
+}
+
 /// Spawn a local worker as a child of the controller on a private socket.
 fn spawn_local(
+    state_dir: &std::path::Path,
     record: &WorkerRecord,
     settings: &registry::Settings,
     job: &Job,
+    queue: &str,
 ) -> Result<Drive, String> {
-    let scratch = transport::scratch_root()?;
+    let scratch = transport::controller_scratch(state_dir);
     let binary = record
         .binary
         .as_ref()
@@ -1308,12 +1523,10 @@ fn spawn_local(
         .as_deref()
         .ok_or("A local worker record has no token.")?
         .to_string();
-    // Unix socket paths are capped at SUN_LEN, and a job id can be long:
-    // the private socket lives under the short scratch root, named by a
-    // stable digest of the attempt id.
-    std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+    // The private socket is named by a stable digest of the attempt id.
+    private::owned_dir(&scratch)?;
     let short = artifacts::sha256_hex(job.id.as_bytes());
-    let sock = scratch.join(format!("local-{}.sock", &short[..16]));
+    let sock = socket_path(&scratch, &format!("local-{}.sock", &short[..16]))?;
     let _ = std::fs::remove_file(&sock);
     let listener = std::os::unix::net::UnixListener::bind(&sock)
         .map_err(|e| format!("cannot bind {}: {e}", sock.display()))?;
@@ -1328,11 +1541,17 @@ fn spawn_local(
         .arg(&record.id)
         .arg("--root")
         .arg(&scratch);
+    // Nothing of the controller's environment reaches the worker. It needs
+    // PATH and HOME to find the resource-queue CLI and its store.
+    command.env_clear();
+    for name in ["PATH", "HOME", "XDG_CONFIG_HOME", "RESOURCE_QUEUE_DIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     // The secret never rides in argv: `ps` must not leak it.
     command.env(worker::TOKEN_ENV, &token);
-    if let Some(queue) = &settings.queue_bin {
-        command.arg("--queue").arg(queue);
-    }
+    command.arg("--queue").arg(queue);
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt as _;
@@ -1396,6 +1615,7 @@ fn spawn_ssh(
     record: &WorkerRecord,
     settings: &registry::Settings,
     job: &Job,
+    queue: &str,
 ) -> Result<Drive, String> {
     let root = fleet_root(c);
     let host_id = record
@@ -1416,8 +1636,18 @@ fn spawn_ssh(
         ));
     }
     let digest = registry::sha256_file(&binary)?;
-    let scratch = transport::scratch_root()?;
-    let remote_bin = format!("{}/workers/{digest}", scratch.display());
+    // Without a configured directory the path is relative to the remote home.
+    let configured = record
+        .scratch
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let directory = if configured.is_empty() {
+        transport::HOME_SCRATCH
+    } else {
+        &configured
+    };
+    let remote_bin = format!("{directory}/workers/{digest}");
     if !transport::remote_has_digest(&profile, settings, &known_hosts, &remote_bin, &digest) {
         transport::deploy_worker(
             &profile,
@@ -1428,8 +1658,13 @@ fn spawn_ssh(
             &remote_bin,
         )?;
     }
-    let command =
-        transport::worker_launch_command(&remote_bin, &job.id, &scratch.to_string_lossy(), None);
+    // A path here names a program on the worker host.
+    let command = transport::worker_launch_command(
+        &remote_bin,
+        &job.id,
+        &configured,
+        Some(std::path::Path::new(queue)),
+    );
     let session = transport::SshSession::spawn(&profile, settings, &known_hosts, &command)?;
     Ok(Drive::Ssh(session))
 }
@@ -1462,24 +1697,31 @@ fn mark_inbound_running() {
 fn await_outbound(record: &WorkerRecord, settings: &registry::Settings) -> Result<Drive, String> {
     if !inbound_running() {
         return Err(
-            "The fleet inbound listener is not running; start fleet::serve_inbound first.".into(),
+            "The controller has no inbound worker listener. See its notification. No job was sent."
+                .into(),
         );
     }
     let (sender, receiver) = mpsc::channel();
     parked()
         .lock()
-        .map_err(|_| "The parked dispatch registry is poisoned.".to_string())?
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(record.id.clone(), sender);
     let session = receiver
         .recv_timeout(Duration::from_secs(settings.connect_timeout_seconds))
         .map_err(|_| {
-            parked().lock().map(|mut map| map.remove(&record.id)).ok();
+            parked()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&record.id);
             format!(
                 "Outbound worker {} did not connect within {} seconds; no effect occurred.",
                 record.id, settings.connect_timeout_seconds
             )
         })?;
-    parked().lock().map(|mut map| map.remove(&record.id)).ok();
+    parked()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&record.id);
     Ok(Drive::Sealed(session))
 }
 
@@ -1493,46 +1735,158 @@ pub fn serve_inbound(c: &Controller) -> Result<std::thread::JoinHandle<()>, Stri
     mark_inbound_running();
     let dir = c.dir.clone();
     let effects = c.effects.clone();
+    let notifications = c.notifications.clone();
     Ok(std::thread::spawn(move || {
         let store = Store::open(&dir);
-        loop {
-            let (stream, _label) = match inbound.accept() {
-                Ok(pair) => pair,
-                Err(err) => {
-                    eprintln!("entropy fleet inbound: {err}");
-                    std::thread::sleep(Duration::from_secs(1));
-                    continue;
+        // Each listener has its own slots, so one cannot use up the other's.
+        let unix = std::sync::Arc::new(AtomicUsize::new(0));
+        let tcp = std::sync::Arc::new(AtomicUsize::new(0));
+        serve(
+            &notifications,
+            || loop {
+                match inbound.accept() {
+                    Ok((stream, label)) => {
+                        let counter = if label.starts_with("tcp:") {
+                            &tcp
+                        } else {
+                            &unix
+                        };
+                        let slot = Slot::take(counter);
+                        // A full listener closes the connection.
+                        if let Some(slot) = slot {
+                            return Some(Ok((stream, slot)));
+                        }
+                    }
+                    Err(err) => return Some(Err(err)),
                 }
-            };
-            if let Err(err) = handle_connection(&store, &effects, stream) {
-                eprintln!("entropy fleet inbound: {err}");
-            }
-        }
+            },
+            |(stream, slot)| handle_connection(&store, &effects, stream, slot),
+        );
     }))
+}
+
+/// One place for a connection that has not proved a token yet.
+struct Slot(std::sync::Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(counter: &std::sync::Arc<AtomicUsize>) -> Option<Self> {
+        let slot = Self(counter.clone());
+        (counter.fetch_add(1, Ordering::SeqCst) < UNAUTHENTICATED_MAX).then_some(slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The accept loop of the listener, one thread for each connection. A
+/// connection that fails or panics is reported and the loop goes on. The
+/// operator gets one notification for this controller run.
+fn serve<T: Send>(
+    notifications: &crate::notifications::NotificationStore,
+    mut accept: impl FnMut() -> Option<Result<T, String>>,
+    handle: impl Fn(T) -> Result<(), String> + Sync,
+) {
+    let notified = AtomicBool::new(false);
+    let report = |failure: String| {
+        let text = crate::traces::TraceStore::redact(&format!(
+            "An experiment worker connection failed: {}",
+            clean(&failure, LOG_LINE_MAX)
+        ));
+        eprintln!("entropy fleet inbound: {text}");
+        if !notified.swap(true, Ordering::SeqCst)
+            && notifications
+                .append(
+                    crate::notifications::NotificationKind::Warning,
+                    "Experiment worker connection failed",
+                    &text,
+                    None,
+                    None,
+                )
+                .is_err()
+        {
+            notified.store(false, Ordering::SeqCst);
+        }
+    };
+    let panicked = |panic: Box<dyn std::any::Any + Send>| {
+        format!(
+            "panic: {}",
+            panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no message")
+        )
+    };
+    let (report, panicked, handle) = (&report, &panicked, &handle);
+    std::thread::scope(|scope| loop {
+        match catch_unwind(AssertUnwindSafe(&mut accept)) {
+            Ok(None) => break,
+            Ok(Some(Ok(connection))) => {
+                scope.spawn(
+                    move || match catch_unwind(AssertUnwindSafe(|| handle(connection))) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => report(err),
+                        Err(panic) => report(panicked(panic)),
+                    },
+                );
+            }
+            Ok(Some(Err(err))) => {
+                report(err);
+                // Do not spin on a listener that keeps failing.
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Err(panic) => report(panicked(panic)),
+        }
+    });
+}
+
+/// Reads until a fixed time, so that a slow peer cannot hold a connection.
+struct Until<R>(R, Instant);
+
+impl<R: std::io::Read> std::io::Read for Until<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() >= self.1 {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.0.read(buffer)
+    }
 }
 
 fn handle_connection(
     store: &Store,
     effects: &std::sync::Arc<crate::effect::EffectLedger>,
-    stream: InboundStream,
+    mut stream: InboundStream,
+    slot: Slot,
 ) -> Result<(), String> {
-    // Find out who is calling before authenticating. The raw line stays
-    // with the caller: the peek reader owns it, and the handshake takes it
-    // from here instead of reading the stream a second time.
-    let mut peek = std::io::BufReader::new(stream.dup()?);
+    use std::io::Read as _;
+    stream
+        .set_read_timeout(PROOF_WINDOW)
+        .and_then(|()| stream.set_write_timeout(PROOF_WINDOW))
+        .map_err(|e| format!("cannot limit the connection: {e}"))?;
+    // Find out who is calling before authenticating.
+    let mut greeting = Until(stream.dup()?, Instant::now() + PROOF_WINDOW).take(4096);
     let hello_line =
-        transport::read_line(&mut peek)?.ok_or("The worker closed during the handshake.")?;
+        transport::read_line(&mut greeting)?.ok_or("The worker closed during the handshake.")?;
     let hello: Msg = protocol::decode(&hello_line)?;
     let worker = match &hello {
         Msg::Hello { worker, .. } => worker.clone(),
-        other => return Err(format!("The handshake began with {other:?}.")),
+        _ => return Err("The handshake did not begin with a greeting.".into()),
     };
     let root = store.root().to_path_buf();
     let workers = registry::load(&root)?;
     let Some(record) = workers.get(&worker) else {
         return Err(format!("Unregistered worker {worker}."));
     };
-    let (session, read_half, keys) = handshake(stream, hello_line, record)?;
+    let (mut session, read_half, _keys) = handshake(stream, hello_line, record)?;
+    // A greeting can be a replay. Only the first sealed frame proves that the
+    // peer holds the token for this connection.
+    let _ = session.set_read_timeout(PROOF_WINDOW);
+    session.prove(&mut Until(read_half, Instant::now() + PROOF_WINDOW).take(64 * 1024))?;
+    let _ = session.set_read_timeout(RECV_POLL);
+    drop(slot);
     // A parked dispatch gets its session; everyone else reconciles. A
     // dispatch may still be parking when an eager worker connects, so
     // give the parked registry a fair window before the worker is
@@ -1542,7 +1896,7 @@ fn handle_connection(
     let maybe_parked = loop {
         let found = parked()
             .lock()
-            .map_err(|_| "The parked dispatch registry is poisoned.".to_string())?
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&worker);
         if found.is_some() {
             break found;
@@ -1556,16 +1910,14 @@ fn handle_connection(
         let _ = sender.send(session);
         return Ok(());
     }
-    // The reconciling session speaks the controller's own framing: worker
-    // frames open under the worker direction, controller frames seal under
-    // the controller direction. The handshake's writer half is dropped;
-    // the duplicated half keeps the connection alive and is fully duplex.
-    // A reconciling worker can be slow; bound the wait instead of hanging
-    // the single listener forever.
-    let mut bounded = read_half;
-    let _ = bounded.set_read_timeout(Duration::from_secs(30));
-    let mut reconciler = transport::SealedSession::new(bounded, keys);
-    reconcile_connection(store, effects, &worker, &mut reconciler)
+    // A reconciling worker can be slow; bound the wait. One reconciliation
+    // at a time writes the attempt records.
+    static RECONCILING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = RECONCILING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = session.set_read_timeout(Duration::from_secs(30));
+    reconcile_connection(store, effects, &worker, &mut session)
 }
 
 /// Record a restarted worker's reconciliation: re-transfer its durable
@@ -1733,8 +2085,7 @@ fn refetch_and_finalize(
     state: &mut AttemptState,
     chan: &mut dyn Channel,
 ) -> Result<(), String> {
-    let mut received: Vec<ArtifactRef> = vec![];
-    let mut reassembly: Option<(String, Reassembly)> = None;
+    let mut receiver = Receiver::new(store, attempt)?;
     let done = loop {
         match chan.recv()? {
             Some(Msg::Artifact {
@@ -1746,40 +2097,12 @@ fn refetch_and_finalize(
                 data,
                 ..
             }) => {
-                use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
-                let payload = STANDARD_NO_PAD
-                    .decode(&data)
-                    .map_err(|e| format!("artifact chunk not base64: {e}"))?;
-                if chunk == 0 {
-                    if let Some((open, _)) = &reassembly {
-                        return Err(format!(
-                            "artifact {open} was still open when {name} started"
-                        ));
-                    }
-                    let target = store.blobs_dir(attempt).join(&sha256);
-                    let _ = std::fs::remove_file(&target);
-                    reassembly = Some((
-                        name.clone(),
-                        Reassembly::create(target, &name, &sha256, bytes, chunks)
-                            .map_err(|e| e.to_string())?,
-                    ));
-                }
-                let (open, re) = reassembly
-                    .as_mut()
-                    .ok_or("artifact chunk without an open file")?;
-                if *open != name {
-                    return Err(format!("artifact chunk for {name} while {open} is open"));
-                }
-                re.push(chunk, &payload)?;
-                if chunk + 1 == chunks {
-                    let (name, re) = reassembly.take().expect("open artifact");
-                    re.finish()?;
-                    received.push(ArtifactRef {
-                        name,
-                        sha256,
-                        bytes,
-                    });
-                }
+                let file = ArtifactRef {
+                    name,
+                    sha256,
+                    bytes,
+                };
+                receiver.push(file, chunk, chunks, &data)?;
             }
             Some(Msg::Done {
                 attempt: done_attempt,
@@ -1813,6 +2136,8 @@ fn refetch_and_finalize(
     else {
         return Ok(());
     };
+    let received = receiver.received;
+    let error = error.map(|e| clean(&e, 4096));
     if gpu_seconds > state.gpu_seconds_budget {
         return Err("The reconciled runtime exceeds the reservation.".into());
     }
@@ -2037,6 +2362,13 @@ pub fn register_worker(c: &Controller, spec: &Value) -> Result<Value, String> {
     let root = fleet_root(c);
     let mut workers = registry::load(&root)?;
     let record = registry::parse_record(spec)?;
+    let queue = registry::queue_choice(&record, &registry::load_settings(&root)?)?;
+    if record.kind == registry::WorkerKind::Local
+        && queue.starts_with('/')
+        && !std::path::Path::new(&queue).is_file()
+    {
+        return Err(format!("The queue program {queue} is not a file."));
+    }
     if record.kind == registry::WorkerKind::Ssh {
         // The profile must exist and be confirmed before registration.
         let host = record.host.as_deref().expect("An SSH record has a host.");
@@ -2122,6 +2454,318 @@ pub fn fleet_info(c: &Controller) -> Result<Value, String> {
             Value::Null
         },
         "inbound_tcp": settings.inbound_tcp,
-        "worker_launch": "entropy-experiment-worker --transport outbound --endpoint <endpoint> --worker-id <id> --token <registered token> --root /arboretum/entropy-fleet",
+        "worker_launch": "entropy-experiment-worker --transport outbound --endpoint <endpoint> --worker-id <id>",
+        "worker_token": "Set ENTROPY_FLEET_TOKEN to the registered token in the worker's environment.",
     }))
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+
+    #[test]
+    fn the_listener_survives_a_failing_connection_and_tells_the_operator_once() {
+        let c = Controller::open_fixture(&Controller::scratch("fleet-serve"), 1).unwrap();
+        let mut queue = vec![
+            Err("accept token=sk-test-abcdefghijklmnop1234567890".to_string()),
+            Ok(1),
+            Ok(2),
+            Ok(3),
+        ]
+        .into_iter();
+        let handled = std::sync::Mutex::new(vec![]);
+        serve(
+            &c.notifications,
+            || queue.next(),
+            |connection| {
+                handled.lock().unwrap().push(connection);
+                match connection {
+                    1 => panic!("bad frame"),
+                    2 => Err("refused".into()),
+                    _ => Ok(()),
+                }
+            },
+        );
+        let mut handled = handled.into_inner().unwrap();
+        handled.sort();
+        assert_eq!(handled, [1, 2, 3]);
+        let notes = c.notifications.list(false).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(!notes[0].body.contains("sk-test-"), "{}", notes[0].body);
+    }
+
+    #[test]
+    fn a_listener_that_cannot_bind_does_not_stop_the_controller() {
+        // A Unix socket path has at most 107 bytes.
+        let c = Controller::open_fixture(&Controller::scratch(&"long".repeat(30)), 1).unwrap();
+        let project = c.board.create_project("GPU").unwrap();
+        let owner = c
+            .auth
+            .setup_owner("owner", "fixture-pass")
+            .unwrap()
+            .unwrap();
+        c.experiment_fleet(
+            &owner.token,
+            json!({"op":"register","project":project.id,"worker":{"id":"w1","kind":"outbound","queue":"none",
+                "token":"fixture-credential-private","verifiers":{"loom":"a".repeat(64)}}}),
+        )
+        .unwrap();
+        c.start_experiment_listener().unwrap();
+        let notes = c.notifications.list(false).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].body.contains("outbound"), "{}", notes[0].body);
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+    use std::io::{BufRead, Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    struct Frames(std::vec::IntoIter<Msg>);
+    impl Channel for Frames {
+        fn recv(&mut self) -> Result<Option<Msg>, String> {
+            Ok(self.0.next())
+        }
+    }
+
+    fn state(attempt: &str) -> AttemptState {
+        serde_json::from_value(json!({
+            "attempt":attempt,"job_digest":"d","worker":"w1","kind":"outbound","effect_key":"k",
+            "phase":"unknown","started":true,"created_at":1,"updated_at":1,"last_beat":null,
+            "last_beat_seq":null,"bundle_digest":null,"verifier":null,"verifier_digest":null,
+            "gpu_seconds_budget":10,"gpu_seconds_used":null,"start_epoch":null,"end_epoch":null,
+            "outcome":null,"exit_code":null,"error":null,"cancel_requested":null,"leases":[],
+            "artifacts":[],"manifest_ref":null,"reconciled":false
+        }))
+        .unwrap()
+    }
+
+    fn artifact(name: &str, sha256: &str, data: &[u8]) -> Msg {
+        Msg::Artifact {
+            attempt: "a1".into(),
+            name: name.into(),
+            sha256: sha256.into(),
+            bytes: data.len() as u64,
+            chunk: 0,
+            chunks: 1,
+            data: STANDARD_NO_PAD.encode(data),
+        }
+    }
+
+    fn refetch(c: &Controller, frames: Vec<Msg>) -> Result<(), String> {
+        let store = Store::open(&c.dir);
+        std::fs::create_dir_all(store.attempt_dir("a1")).unwrap();
+        refetch_and_finalize(
+            &store,
+            &c.effects,
+            "w1",
+            "a1",
+            &mut state("a1"),
+            &mut Frames(frames.into_iter()),
+        )
+    }
+
+    #[test]
+    fn a_worker_digest_cannot_reach_a_file_outside_the_blobs() {
+        let c = Controller::open_fixture(&Controller::scratch("fleet-digest"), 1).unwrap();
+        let victim = c.dir.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        // blobs is <dir>/experiments/fleet/attempts/a1/blobs.
+        for digest in [
+            "../../../../../victim".to_string(),
+            victim.display().to_string(),
+        ] {
+            let error = refetch(&c, vec![artifact("x", &digest, b"z")]).unwrap_err();
+            assert!(error.contains("digest"), "{error}");
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "keep",
+                "{digest}"
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_limits_are_enforced() {
+        let c = Controller::open_fixture(&Controller::scratch("fleet-limits"), 1).unwrap();
+        let root = c.dir.join("experiments/fleet");
+        let settings = registry::Settings {
+            file_max_bytes: 2 * 1024 * 1024,
+            artifact_max_bytes: 3 * 1024 * 1024,
+            ..Default::default()
+        };
+        registry::save_settings(&root, &settings).unwrap();
+        let one = |name: &str, size: usize| {
+            let data = vec![7u8; size];
+            artifact(name, &artifacts::sha256_hex(&data), &data)
+        };
+        let refused = |frames: Vec<Msg>, why: &str| {
+            let error = refetch(&c, frames).unwrap_err();
+            assert!(error.contains(why), "{why}: {error}");
+        };
+        refused(vec![one("big", 2 * 1024 * 1024 + 1)], "file limit");
+        refused(
+            vec![one("a", 2 * 1024 * 1024), one("b", 1024 * 1024 + 1)],
+            "attempt limit",
+        );
+        refused(vec![one("report.json", 1024 * 1024 + 1)], "report.json");
+        refused(
+            (0..257).map(|n| one(&format!("f{n}"), 1)).collect(),
+            "too many",
+        );
+        let mut chunked = one("c", 1);
+        if let Msg::Artifact { chunks, .. } = &mut chunked {
+            *chunks = 1000;
+        }
+        refused(vec![chunked], "chunks");
+    }
+
+    #[test]
+    fn worker_text_in_the_log_is_clean_and_bounded() {
+        let c = Controller::open_fixture(&Controller::scratch("fleet-log"), 1).unwrap();
+        let store = Store::open(&c.dir);
+        std::fs::create_dir_all(store.attempt_dir("a1")).unwrap();
+        for _ in 0..3000 {
+            log_lines(
+                &store,
+                "a1",
+                vec![format!("CAP x=a\nSTART 1\u{1b}{}", "y".repeat(5000))],
+            )
+            .unwrap();
+        }
+        let log = std::fs::read_to_string(store.attempt_dir("a1").join("worker.log")).unwrap();
+        assert!(log.len() <= 1024 * 1024, "{}", log.len());
+        assert!(log
+            .lines()
+            .all(|l| l.starts_with("CAP ") && l.len() <= 1024));
+        assert!(!log.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn fleet_files_and_directories_are_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let c = Controller::open_fixture(&Controller::scratch("fleet-modes"), 1).unwrap();
+        let store = Store::open(&c.dir);
+        let blob = store.blobs_dir("a1").join(artifacts::sha256_hex(b"z"));
+        let mut re =
+            Reassembly::create(blob.clone(), "x", &artifacts::sha256_hex(b"z"), 1, 1).unwrap();
+        re.push(0, b"z").unwrap();
+        re.finish().unwrap();
+        log_lines(&store, "a1", vec!["START 1".into()]).unwrap();
+        store.event("a1", "start", json!({})).unwrap();
+        store.append_log_tail("a1", "tail", 1024).unwrap();
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for file in [
+            blob.clone(),
+            store.attempt_dir("a1").join("worker.log"),
+            store.events_path("a1"),
+            store.log_tail_path("a1"),
+        ] {
+            assert_eq!(mode(&file), 0o600, "{}", file.display());
+        }
+        assert_eq!(mode(&store.blobs_dir("a1")), 0o700);
+        assert_eq!(mode(&store.attempt_dir("a1")), 0o700);
+    }
+
+    #[test]
+    fn the_owner_help_names_no_fixed_directory_and_no_token_flag() {
+        let c = Controller::open_fixture(&Controller::scratch("fleet-help"), 1).unwrap();
+        let info = fleet_info(&c).unwrap().to_string();
+        assert!(!info.contains("--token"), "{info}");
+        assert!(!info.contains("/arboretum/entropy-fleet"), "{info}");
+        assert!(!transport::scratch_root().unwrap().starts_with("/arboretum"));
+    }
+
+    fn listener(name: &str, id: &str, tcp: Option<u16>) -> Controller {
+        let c = Controller::open_fixture(&Controller::scratch(name), 1).unwrap();
+        let settings = registry::Settings {
+            inbound_tcp: tcp.map(|port| format!("127.0.0.1:{port}")),
+            ..Default::default()
+        };
+        registry::save_settings(&fleet_root(&c), &settings).unwrap();
+        let record = registry::parse_record(&json!({"id":id,"kind":"outbound",
+            "token":"fixture-credential-private"}))
+        .unwrap();
+        let workers = BTreeMap::from([(id.to_string(), record)]);
+        registry::save(&fleet_root(&c), &workers).unwrap();
+        serve_inbound(&c).unwrap();
+        c
+    }
+
+    fn hello(stream: &mut UnixStream, id: &str) -> Option<String> {
+        let nonce = protocol::session_nonce();
+        transport::write_line(
+            stream,
+            &Msg::Hello {
+                protocol: protocol::PROTOCOL,
+                worker: id.into(),
+                proof: protocol::auth_proof("fixture-credential-private", id, &nonce),
+                nonce,
+            },
+        )
+        .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream).read_line(&mut line).ok()?;
+        (!line.is_empty()).then_some(line)
+    }
+
+    #[test]
+    fn a_silent_connection_blocks_nobody_and_is_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        // A short directory: the socket path has at most 107 bytes.
+        let c = listener("sil", "silent-w", Some(port));
+        let path = fleet_root(&c).join("inbound.sock");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(fleet_root(&c))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let mut silent = UnixStream::connect(&path).unwrap();
+        let start = Instant::now();
+        let mut worker = UnixStream::connect(&path).unwrap();
+        assert!(
+            hello(&mut worker, "silent-w").is_some(),
+            "the listener is blocked"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        silent
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        assert_eq!(silent.read(&mut [0u8; 1]).unwrap(), 0, "not closed");
+        assert!(start.elapsed() < Duration::from_secs(25));
+        silent.write_all(b"x").ok();
+    }
+
+    #[test]
+    fn a_hello_alone_does_not_take_a_parked_dispatch() {
+        let c = listener("rep", "replay-w", None);
+        let (sender, receiver) = mpsc::channel();
+        parked().lock().unwrap().insert("replay-w".into(), sender);
+        let mut replayed = UnixStream::connect(fleet_root(&c).join("inbound.sock")).unwrap();
+        assert!(hello(&mut replayed, "replay-w").is_some());
+        assert!(
+            receiver.recv_timeout(Duration::from_secs(2)).is_err(),
+            "a replayed greeting took the dispatch"
+        );
+        parked().lock().unwrap().remove("replay-w");
+    }
 }

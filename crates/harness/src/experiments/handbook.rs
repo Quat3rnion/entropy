@@ -278,7 +278,10 @@ impl Controller {
     pub(crate) fn sweep_handbooks(&self) -> Result<(), String> {
         let due = {
             let conn = self.docs.lock()?;
-            initialize(&conn)?;
+            // No handbook was ever set up: write nothing and start nothing.
+            if !conn.table_exists(None, "amd_heads").map_err(db)? {
+                return Ok(());
+            }
             let mut stmt=conn.prepare("UPDATE amd_heads SET due=unixepoch()+86400 WHERE policy IS NOT NULL AND due<=unixepoch() RETURNING project").map_err(db)?;
             let projects = stmt
                 .query_map([], |r| r.get::<_, String>(0))
@@ -367,6 +370,24 @@ pub(crate) fn agent_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sweep_without_a_handbook_writes_nothing_and_starts_nothing() {
+        let c = Controller::open_fixture(&Controller::scratch("handbook-idle"), 1).unwrap();
+        c.board.create_project("Plain").unwrap();
+        c.sweep_handbooks().unwrap();
+        let tables: i64 = c
+            .docs
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'amd\\_%' ESCAPE '\\'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+    }
 
     #[test]
     fn a_bad_update_cannot_change_an_active_run_or_its_references() {

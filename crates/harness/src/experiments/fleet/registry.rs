@@ -64,6 +64,19 @@ pub struct WorkerRecord {
     /// Advertised GPU device, for the machine profile in evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<String>,
+    /// The Owner accepts that a local worker runs the verifier and the code
+    /// it measures as the controller user, outside any sandbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfined_local: bool,
+    /// The lease queue of this worker: `none`, `search`, or the absolute
+    /// path of a `resource-queue` program on the worker host. Default: the
+    /// fleet `queue_bin` setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<String>,
+    /// Scratch directory on an SSH host. Default: below the remote user's
+    /// home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<PathBuf>,
     /// Other advertised capabilities (SDK, driver, queue).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub caps: BTreeMap<String, String>,
@@ -116,8 +129,36 @@ pub fn parse_record(spec: &Value) -> Result<WorkerRecord, String> {
             return Err("Capabilities must be at most 64 short entries.".into());
         }
     }
+    if let Some(queue) = &record.queue {
+        let path = queue.starts_with('/') && !queue.chars().any(char::is_control);
+        if queue != "none" && queue != "search" && !path {
+            return Err("queue is \"none\", \"search\" or an absolute path.".into());
+        }
+    }
+    if record.unconfined_local && record.kind != WorkerKind::Local {
+        return Err("Only a local worker takes unconfined_local.".into());
+    }
+    if let Some(scratch) = &record.scratch {
+        if record.kind != WorkerKind::Ssh
+            || !scratch.is_absolute()
+            || scratch
+                .to_str()
+                .is_none_or(|s| s.chars().any(char::is_control))
+        {
+            return Err("Only an SSH worker takes a scratch path, and it is absolute.".into());
+        }
+    }
     match record.kind {
         WorkerKind::Local => {
+            if !record.unconfined_local {
+                return Err(
+                    "A local worker runs the verifier and the code that it measures as the \
+                    controller user, outside the sandbox, where they can read the controller's \
+                    state. Set unconfined_local to true to accept this, or use an SSH or \
+                    outbound worker under another account."
+                        .into(),
+                );
+            }
             if record.host.is_some() {
                 return Err("A local worker references no SSH profile.".into());
             }
@@ -346,22 +387,19 @@ pub fn save_settings(root: &Path, settings: &Settings) -> Result<(), String> {
 /// Write a file atomically: temp, fsync, rename; 0600 on Unix.
 pub fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        crate::experiments::private::dir_all(parent)
+            .map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     let tmp = path.with_extension("tmp");
+    // A leftover file would keep its old mode.
+    let _ = std::fs::remove_file(&tmp);
     {
         use std::io::Write;
-        let mut file =
-            std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let mut file = crate::experiments::private::create(&tmp)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
         file.write_all(bytes)
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
         file.sync_all()
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
     }
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -396,6 +434,28 @@ pub fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// The queue that a worker uses. Its own choice goes before the fleet
+/// setting. A worker with no choice does not run.
+pub fn queue_choice(record: &WorkerRecord, settings: &Settings) -> Result<String, String> {
+    record
+        .queue
+        .clone()
+        .or_else(|| {
+            settings
+                .queue_bin
+                .as_ref()
+                .map(|path| path.display().to_string())
+        })
+        .ok_or_else(|| {
+            format!(
+                "Choose the lease queue of worker {}. Set \"queue\" to the absolute path of a \
+                 resource-queue program (or \"search\" to find it on PATH and in ~/.local/bin), \
+                 or set \"queue\":\"none\" to measure without external leases.",
+                record.id
+            )
+        })
+}
+
 /// The registration view returned to the owner. Tokens and key material are
 /// never returned: the view carries only what a management surface may show.
 pub fn registration_view(root: &Path, record: &WorkerRecord) -> Value {
@@ -409,6 +469,15 @@ pub fn registration_view(root: &Path, record: &WorkerRecord) -> Value {
         "token_registered": record.token.is_some(),
         "verifiers": record.verifiers,
     });
+    if record.kind == WorkerKind::Local {
+        view["unconfined_local"] = json!(record.unconfined_local);
+    }
+    if let Some(scratch) = &record.scratch {
+        view["scratch"] = json!(scratch);
+    }
+    view["queue"] = json!(load_settings(root)
+        .ok()
+        .and_then(|settings| queue_choice(record, &settings).ok()));
     if let (Some(host), Some(obj)) = (&record.host, view.as_object_mut()) {
         obj.insert("host".into(), json!(host));
     }
@@ -490,11 +559,13 @@ mod tests {
         std::fs::write(&binary, b"bin").unwrap();
         let record = parse_record(&json!({
             "id": "here", "kind": "local", "token": "t".repeat(32),
+            "unconfined_local": true,
             "binary": binary.display().to_string()
         }))
         .expect("valid local");
         assert_eq!(record.kind, WorkerKind::Local);
         let mut spec = json!({
+            "unconfined_local": true,
             "id": "here", "kind": "local", "token": "t".repeat(32),
             "binary": "/nonexistent/worker"
         });

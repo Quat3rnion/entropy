@@ -120,10 +120,12 @@
             {#each exp.comments as message}
               <div><p class="hint">{message.actor} · {clock(message.at)}</p><p class="pre-wrap">{redactText(message.text)}</p></div>
             {:else}<p class="hint">No comments yet.</p>{/each}
-            <form class="form" onsubmit={async e => { e.preventDefault(); if (comment.trim() && await send('comment',{text:comment})) comment = ''; }}>
-              <label class="field"><span>Experiment comment</span><textarea rows="2" bind:value={comment} disabled={!!busy}></textarea></label>
-              <div><button class="btn small" disabled={!!busy || !!disconnected || !comment.trim()}>Add comment</button></div>
-            </form>
+            {#if status.can_edit}
+              <form class="form" onsubmit={async e => { e.preventDefault(); if (comment.trim() && await send('comment',{text:comment})) comment = ''; }}>
+                <label class="field"><span>Experiment comment</span><textarea rows="2" maxlength="4096" bind:value={comment} disabled={!!busy}></textarea></label>
+                <div><button class="btn small" disabled={!!busy || !!disconnected || !comment.trim()}>Add comment</button></div>
+              </form>
+            {/if}
           </div>
         </details>
       {:else if status.can_edit}

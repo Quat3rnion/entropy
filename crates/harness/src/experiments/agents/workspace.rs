@@ -20,7 +20,6 @@ use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use uuid::Uuid;
 
 /// One file may not exceed this size, read or written.
@@ -174,8 +173,11 @@ impl Workspace {
             edit_paths.push(path.to_string());
         }
 
-        let root = Controller::scratch("agent-workspace");
-        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        // The private copy lives in the controller state.
+        let scratch = c.dir.join("experiments/scratch");
+        crate::experiments::private::owned_dir(&scratch)?;
+        let root = scratch.join(format!("agent-workspace-{}", uuid::Uuid::new_v4()));
+        crate::experiments::private::dir_all(&root).map_err(|e| e.to_string())?;
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
         let mut workspace = Workspace {
@@ -289,6 +291,8 @@ impl Drop for Workspace {
 /// a filter or a credential helper. The environment cannot carry controller
 /// variables into Git.
 fn git_bounded(directory: &str, args: &[&str], limit: u64) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    crate::experiments::hooks::on_git();
     let mut command = crate::execution::controller_git();
     command
         .args(args)
@@ -305,34 +309,22 @@ fn git_bounded(directory: &str, args: &[&str], limit: u64) -> Result<Vec<u8>> {
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_LITERAL_PATHSPECS", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("Git could not start: {e}"))?;
-    let mut bytes = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .expect("piped stdout")
-        .take(limit + 1)
-        .read_to_end(&mut bytes);
-    if read.is_err() || bytes.len() as u64 > limit {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(db)?;
-    read.map_err(db)?;
-    if bytes.len() as u64 > limit {
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let output = crate::experiments::process::bounded_output(
+        command,
+        limit,
+        crate::forge_cli::call_timeout(),
+    )
+    .map_err(|e| format!("Git did not run: {e}"))?;
+    if output.stdout.len() as u64 > limit {
         return Err("Baseline content exceeds the file limit.".into());
     }
-    if !status.success() {
+    if !output.status.success() {
         return Err(
             "Git baseline read failed. Ensure all approved objects are present locally.".into(),
         );
     }
-    Ok(bytes)
+    Ok(output.stdout)
 }
 
 /// Resolve one edit path at the baseline and read its bare blob by object id.
@@ -742,6 +734,36 @@ pub(in crate::experiments) fn verify_tree(
     }
     if !files.is_empty() {
         return Err("Candidate omitted a tested file.".into());
+    }
+    Ok(())
+}
+
+/// A patch that only changes existing files, in the form that publication
+/// verifies. Without approved paths (before the contract) each path of the
+/// patch counts as approved.
+pub(in crate::experiments) fn check_patch(patch: &str, approved: Option<&[String]>) -> Result<()> {
+    let named: Vec<String> = patch
+        .lines()
+        .filter_map(|line| line.strip_prefix("--- a/").map(str::to_owned))
+        .collect();
+    let files = parse_patch(patch, approved.unwrap_or(&named))?;
+    if files.is_empty() {
+        return Err("Expected a unified patch.".into());
+    }
+    // A section header alone can create a file, so each one must belong to a
+    // parsed file and cannot add or delete.
+    for line in patch.lines() {
+        if let Some(paths) = line.strip_prefix("diff --git ") {
+            if !files
+                .iter()
+                .any(|file| paths == format!("a/{0} b/{0}", file.path))
+            {
+                return Err("Unsupported patch section.".into());
+            }
+        }
+        if line.starts_with("new file mode ") || line.starts_with("deleted file mode ") {
+            return Err("A patch cannot create or delete a file.".into());
+        }
     }
     Ok(())
 }
@@ -1592,6 +1614,13 @@ mod tests {
             "--- a/fresh.rs\n+++ b/fresh.rs\n@@ -0,0 +1 @@\n+fresh content\n",
         );
         let ws = Workspace::open(&controller, &project.id, &contract, patch).unwrap();
+        // A product install has no fixed scratch directory: the copy lives in
+        // the controller state.
+        assert!(
+            ws.root().starts_with(&controller.dir),
+            "{}",
+            ws.root().display()
+        );
         // The initial variant patch was applied safely.
         assert_eq!(
             ws.read("app.rs").unwrap(),

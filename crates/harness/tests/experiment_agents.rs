@@ -44,7 +44,7 @@ fn fixture() -> (
     c.experiment_fleet(
         &owner.token,
         json!({"op":"register","project":p.id,"worker":{
-        "id":"fixture","kind":"local","binary":env!("CARGO_BIN_EXE_entropy-experiment-worker"),
+        "id":"fixture","kind":"local","queue":"none","unconfined_local":true,"binary":env!("CARGO_BIN_EXE_entropy-experiment-worker"),
         "token":"local-fixture-token-1234567","verifiers":{"loom":"b".repeat(64)}}}),
     )
     .unwrap();

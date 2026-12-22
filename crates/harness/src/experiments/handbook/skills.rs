@@ -645,8 +645,17 @@ fn probe_program(sdk_bin: &Path, program: &str) -> Result<Option<String>, String
     Ok(None)
 }
 
+const HELP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 fn run_help(exe: &Path, mode: &str) -> Option<String> {
-    let output = Command::new(exe).arg(mode).output().ok()?;
+    run_help_within(exe, mode, HELP_TIMEOUT)
+}
+
+fn run_help_within(exe: &Path, mode: &str, limit: std::time::Duration) -> Option<String> {
+    let mut command = Command::new(exe);
+    command.arg(mode).env_clear().env("PATH", "/usr/bin:/bin");
+    let output =
+        crate::experiments::process::bounded_output(command, 4 * 1024 * 1024, limit).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -776,6 +785,56 @@ fn strip_bracketed(text: &str, open: char, close: char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_help_program_gets_no_controller_environment() {
+        let dir = crate::types::scratch_root().join(format!("help-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("loom-run");
+        assert!(Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s\\n' '#!/bin/sh' 'env' > \"$1\" && chmod 700 \"$1\"",
+                "sh"
+            ])
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success());
+        let seen = run_help(&exe, "--help").unwrap();
+        assert!(!seen.contains("CARGO_MANIFEST_DIR"), "{seen}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_help_program_is_stopped_at_the_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::types::scratch_root().join(format!("help-hang-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("loom-run");
+        // A child writes the program, so no write descriptor of this process
+        // can make the execution fail with ETXTBSY.
+        assert!(Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s\\n' '#!/bin/sh' 'echo $$ > \"$0.pid\"' 'exec sleep 20' > \"$1\"",
+                "sh"
+            ])
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            run_help_within(&exe, "--help", std::time::Duration::from_secs(2)),
+            None
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(15));
+        let pid = std::fs::read_to_string(dir.join("loom-run.pid")).unwrap();
+        assert!(!Path::new("/proc").join(pid.trim()).exists(), "not killed");
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);

@@ -12,6 +12,7 @@
 //! - `quota` optional decimal byte cap; absent means unconfigured (no cap).
 //!   On Linux the real filesystem capacity is always checked as well.
 
+use crate::experiments::private;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -566,11 +567,16 @@ fn unique_tmp(path: &Path) -> PathBuf {
     path.with_file_name(format!(".tmp-{}-{nanos}-{seq}", std::process::id()))
 }
 
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    private::create(path)?.write_all(bytes)
+}
+
 fn store_blob(root: &Path, hash: &str, bytes: &[u8]) -> Result<(), String> {
     let path = blob_path(root, hash);
-    fs::create_dir_all(path.parent().ok_or("blob path has no parent")?).map_err(io_error)?;
+    private::dir_all(path.parent().ok_or("blob path has no parent")?).map_err(io_error)?;
     let tmp = unique_tmp(&path);
-    if let Err(err) = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, &path)) {
+    if let Err(err) = write_private(&tmp, bytes).and_then(|_| fs::rename(&tmp, &path)) {
         let _ = fs::remove_file(&tmp);
         return Err(io_error(err));
     }
@@ -579,10 +585,10 @@ fn store_blob(root: &Path, hash: &str, bytes: &[u8]) -> Result<(), String> {
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(io_error)?;
+        private::dir_all(parent).map_err(io_error)?;
     }
     let tmp = unique_tmp(path);
-    if let Err(err) = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, path)) {
+    if let Err(err) = write_private(&tmp, bytes).and_then(|_| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(io_error(err));
     }

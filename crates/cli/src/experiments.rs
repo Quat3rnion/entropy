@@ -202,7 +202,7 @@ fn issue_link(dir: &Path, name: &str, role: &str, reset: bool) -> Result<(), Str
     let token = token()?;
     let role = parse_role(role)?;
     let controller = open(dir)?;
-    let link = controller.auth.issue_link(&token, name, role, reset)?;
+    let link = controller.issue_account_link(&token, name, role, reset)?;
     println!("{link}");
     Ok(())
 }
@@ -211,7 +211,7 @@ fn issue_link(dir: &Path, name: &str, role: &str, reset: bool) -> Result<(), Str
 fn redeem_link(dir: &Path) -> Result<(), String> {
     let (link, password) = read_link_and_password()?;
     let controller = open(dir)?;
-    controller.auth.redeem_link(&link, &password)
+    controller.redeem_account_link(&link, &password)
 }
 
 /// Open for an experiment run: quiet, so inspection never mutates live state.

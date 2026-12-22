@@ -27,6 +27,30 @@ To check historical results, use `entropy-cli experiment import --dir <state-dir
 
 Replay checks the stored files and recomputes the results without executing the imported job. Archived results remain available for replay. An imported result cannot authorize publication.
 
+To remove a hypothesis from a card, the project owner uses `{"op":"detach","card":"<card>"}`. A card with a winner or a run in progress cannot be detached. When a project turns experiments off, its records stay, but they do not block the approval or publication of a card. They apply again when the project turns experiments on.
+
+The controller limits each record: 4 KiB for a hypothesis, comment or summary, 200 comments, 16 variants, 32 revisions for each variant, 256 KiB for a patch and 4 MiB for the whole record. A patch can change only files that exist. To add a comment, you need the Operator role and a contributor or owner grant.
+
+### Worker trust
+
+The verifier is a program that you install and register by its SHA-256. It builds and runs the code of a variant. Treat that code as not trusted. The verifier is the only boundary around it: Entropy does not put the verifier in a sandbox.
+
+- A local worker runs on the controller host, as the controller user. The verifier and the code that it measures can read the controller's state, which includes secrets. The controller Owner must accept this at registration with `"unconfined_local": true`. A local worker that was registered without this value does not start until the Owner registers it again. Put its verifiers in `<state-dir>/experiments/scratch/verifiers`.
+- An SSH worker runs as the SSH user of the pinned host. The code can read what that user can read. Use an account that has no access to the controller. Its default directory is `.local/state/entropy-fleet` in the home of that user. Set `"scratch"` in the worker record to use a different absolute path.
+- An outbound worker runs as the user who starts it. Start it under an account that has no access to the controller. Give it the registered token in its environment, not as an argument. The worker help of the fleet command names the variable.
+
+The controller does not pass its environment to a worker, a help program or an SSH client.
+
+#### Lease queue
+
+A measurement needs a GPU that nothing else uses, and a host where no build runs. A `resource-queue` program can give these as two exclusive leases. Each worker needs a choice, or its registration is refused. Set `"queue"` in the worker record:
+
+- an absolute path: the program on the worker host. It must work, or the attempt fails.
+- `"search"`: find `resource-queue` on PATH or in `~/.local/bin` of the worker user.
+- `"none"`: measure without external leases. The controller still runs only one measurement at a time on one registered worker. It does not stop other programs, or a second worker record for the same machine, from using the GPU.
+
+Without `"queue"`, the worker uses the queue program of the fleet settings. For an SSH worker, that value is a path on the worker host. The fleet command accepts it only if the file also exists on the controller, so use `"queue"` for a path that exists only on the worker host. Start an outbound worker with `--queue` and the same choice. `entropy-cli experiment fleet` shows the choice with `{"op":"list"}`.
+
 ### Offline AMD handbook
 
 Use `experiment request` with `{"op":"handbook","target":"gfx1151","query":"LDS"}` to search without network access. Each result gives the source, revision and type of information. Add `"snapshot":"<snapshot>"` to search the version in an attempt's contract. Agents use `handbook_search` in projects that have experiments enabled.

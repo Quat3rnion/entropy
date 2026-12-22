@@ -15,6 +15,26 @@ use std::{
 };
 
 mod agents;
+/// Test seams around experiment Git calls, for this thread only.
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::cell::RefCell;
+    type Each = RefCell<Option<Box<dyn Fn()>>>;
+    type Once = RefCell<Option<Box<dyn FnOnce()>>>;
+    thread_local! {
+        /// Runs before every Git command of an experiment operation.
+        pub(crate) static ON_GIT: Each = const { RefCell::new(None) };
+        /// Runs once, after the Git work and before the board transaction.
+        pub(crate) static AFTER_GIT: Once = const { RefCell::new(None) };
+    }
+    pub(super) fn on_git() {
+        ON_GIT.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
+    }
+}
 mod analysis;
 #[cfg(target_os = "linux")]
 mod bridges;
@@ -31,6 +51,8 @@ pub mod handbook;
 mod host_shell;
 #[cfg(target_os = "linux")]
 mod hosted;
+mod private;
+pub(crate) mod process;
 #[cfg(target_os = "linux")]
 mod review;
 mod runs;
@@ -123,6 +145,23 @@ fn audit(
     Ok(())
 }
 
+/// Limits on the experiment record: one JSON value that each change rewrites.
+/// The patch limit is the agent's own.
+const TEXT_MAX: usize = 4 * 1024;
+pub(crate) const PATCH_MAX: usize = 256 * 1024;
+const COMMENTS_MAX: usize = 200;
+const VARIANTS_MAX: usize = 16;
+const SNAPSHOTS_MAX: usize = 32;
+const RECORD_MAX: usize = 4 * 1024 * 1024;
+
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    let text = field(value, key)?;
+    if text.len() > TEXT_MAX {
+        return Err(format!("The {key} is longer than 4 KiB."));
+    }
+    Ok(text)
+}
+
 const DENIED: &str = "Forbidden: insufficient experiment access.";
 
 fn authorize(
@@ -141,7 +180,19 @@ fn authorize(
         .map_err(db)?
         .unwrap_or(false);
     if operation != "enable" && !enabled {
-        return Err("Experiments are disabled.".into());
+        let known = actor.role == Role::Owner
+            || conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM experiment_members WHERE project=?1 AND principal=?2)",
+                    params![project, actor.id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(db)?;
+        return Err(if known {
+            "Experiments are disabled.".into()
+        } else {
+            DENIED.into()
+        });
     }
     if actor.role == Role::Owner {
         return Ok(());
@@ -155,9 +206,10 @@ fn authorize(
         .optional()
         .map_err(db)?;
     let allowed = match operation {
-        "inspect" | "comment" | "replay" | "artifact" | "handbook" | "check_command"
-        | "analysis" | "preview" => grant.is_some(),
+        "inspect" | "replay" | "artifact" | "handbook" | "check_command" | "analysis"
+        | "preview" => grant.is_some(),
         "create"
+        | "comment"
         | "variant"
         | "run"
         | "cancel"
@@ -178,6 +230,22 @@ fn authorize(
     }
 }
 
+/// False also for a board that never had an experiment.
+pub(crate) fn project_enabled(conn: &Connection, project: &str) -> Result<bool, String> {
+    if !conn.table_exists(None, "experiment_projects").map_err(db)? {
+        return Ok(false);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT enabled FROM experiment_projects WHERE project=?1",
+            [project],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db)?
+        .unwrap_or(false))
+}
+
 fn read(conn: &Connection, project: &str, card: &str) -> Result<Option<Experiment>, String> {
     let raw: Option<String> = conn
         .query_row(
@@ -193,6 +261,9 @@ fn read(conn: &Connection, project: &str, card: &str) -> Result<Option<Experimen
 
 fn save(conn: &Connection, card: &str, experiment: &Experiment) -> Result<(), String> {
     let payload = serde_json::to_string(experiment).map_err(db)?;
+    if payload.len() > RECORD_MAX {
+        return Err("The experiment record is full (4 MiB).".into());
+    }
     conn.execute(
         "INSERT INTO experiments(card,payload) VALUES (?1,?2)
         ON CONFLICT(card) DO UPDATE SET payload=excluded.payload",
@@ -259,22 +330,74 @@ impl Controller {
             "configure" => fleet::configure(self, &request["settings"]),
             _ => unreachable!(),
         }?;
-        audit(&tx, "fleet", &actor, op, json!({"worker":target}))?;
+        let mut detail = json!({"worker":target});
+        if request["worker"]["unconfined_local"] == true {
+            detail["unconfined_local"] = json!(true);
+        }
+        audit(&tx, "fleet", &actor, op, detail)?;
         tx.commit().map_err(db)?;
         Ok(result)
     }
 
-    /// Outbound support is off until the host operator enrolls a worker.
+    /// Outbound support is off until the host operator enrolls a worker. A
+    /// listener that cannot start is reported; the controller starts anyway.
     #[cfg(target_os = "linux")]
     pub fn start_experiment_listener(&self) -> Result<(), String> {
-        let workers = fleet::registry::load(&self.dir.join("experiments/fleet"))?;
-        if workers
-            .values()
-            .any(|w| w.kind == fleet::registry::WorkerKind::Outbound)
-        {
-            fleet::serve_inbound(self)?;
+        let started =
+            fleet::registry::load(&self.dir.join("experiments/fleet")).and_then(|workers| {
+                if workers
+                    .values()
+                    .any(|w| w.kind == fleet::registry::WorkerKind::Outbound)
+                {
+                    fleet::serve_inbound(self)?;
+                }
+                Ok(())
+            });
+        if let Err(err) = started {
+            let text = crate::traces::TraceStore::redact(&format!(
+                "The experiment worker listener did not start, so outbound workers cannot run. \
+                 Correct the fault and restart the controller. {err}"
+            ));
+            eprintln!("{text}");
+            if let Err(err) = self.notifications.append(
+                crate::notifications::NotificationKind::Warning,
+                "Experiment workers unavailable",
+                &text,
+                None,
+                None,
+            ) {
+                eprintln!("Could not record the notification: {err}");
+            }
         }
         Ok(())
+    }
+
+    /// Git for the operations that depend on it. Call without the board lock.
+    #[cfg(target_os = "linux")]
+    fn operation_git(
+        &self,
+        project: &str,
+        actor: &Principal,
+        op: &str,
+        request: &Value,
+    ) -> Result<Option<GitFacts>, String> {
+        if !matches!(op, "approve" | "preview" | "finish" | "refresh") {
+            return Ok(None);
+        }
+        let read = {
+            let conn = self.board.conn_for_events().map_err(db)?;
+            schema(&conn)?;
+            authorize(&conn, project, actor, op)?;
+            let card = field(request, "card")?;
+            let candidate = if op == "preview" {
+                crate::board::review::experiment_candidate(&conn, card).map_err(db)?
+            } else {
+                None
+            };
+            let revision = candidate.as_ref().map(|(revision, _)| revision.as_str());
+            seen(&conn, project, card, revision)?
+        };
+        Ok(read.map(|seen| read_git(seen, op == "refresh")))
     }
 
     fn artifact_root(&self) -> PathBuf {
@@ -333,6 +456,8 @@ impl Controller {
             false
         };
         self.board.project(project).map_err(db)?;
+        #[cfg(target_os = "linux")]
+        let git = self.operation_git(project, &actor, op, &request)?;
         let mut conn = self.board.conn_for_events().map_err(db)?;
         if op == "status" {
             let owner = actor.role == Role::Owner;
@@ -506,12 +631,47 @@ impl Controller {
         }
         let card = field(&request, "card")?;
         let existing = read(&tx, project, card)?;
+        if op == "detach" {
+            let exp = existing.ok_or("Missing hypothesis.")?;
+            if exp
+                .decision
+                .as_ref()
+                .is_some_and(|d| d["outcome"] == "winner")
+            {
+                return Err("An experiment with a winner cannot be detached.".into());
+            }
+            let busy: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM experiment_attempts WHERE card=?1 AND result IS NULL
+                        UNION ALL SELECT 1 FROM experiment_agents WHERE card=?1
+                        AND state IN ('running','unknown'))",
+                    [card],
+                    |r| r.get(0),
+                )
+                .map_err(db)?;
+            if busy {
+                return Err("Reconcile outstanding work before detaching.".into());
+            }
+            tx.execute(
+                "UPDATE experiment_agents SET state='cancelled',cancel=1
+                    WHERE card=?1 AND state='approved'",
+                [card],
+            )
+            .map_err(db)?;
+            tx.execute("DELETE FROM experiments WHERE card=?1", [card])
+                .map_err(db)?;
+            // The audit keeps what was removed. Runs stay in their own table.
+            let detail = json!({"hypothesis":exp.hypothesis});
+            audit(&tx, card, &actor, op, detail)?;
+            tx.commit().map_err(db)?;
+            return Ok(json!({"card":card,"detached":true}));
+        }
         let mut exp = if op == "create" {
             if existing.is_some() {
                 return Err("Card already has a hypothesis.".into());
             }
             Experiment {
-                hypothesis: field(&request, "hypothesis")?.into(),
+                hypothesis: text(&request, "hypothesis")?.into(),
                 ..Default::default()
             }
         } else {
@@ -603,19 +763,34 @@ impl Controller {
                             "Cannot refresh a running, closed or publication-bound card.".into(),
                         );
                     }
-                    let mut detail = scope.refresh(self, &tx, project, &mut exp, &attempts)?;
+                    let git = current(git.as_ref(), &tx, project, card, None)?;
+                    let mut detail = scope.refresh(self, &tx, project, &mut exp, &attempts, git)?;
                     // The previous decision remains in audit history only. Never
                     // transfer its qualification to a new baseline.
                     detail["previous_decision"] = json!(exp.decision.take());
                     detail
                 } else {
-                    let mut preview = scope.preview(&self.dir, &tx, project, &exp, &attempts)?;
+                    let candidate = if op == "preview" {
+                        crate::board::review::experiment_candidate(&tx, card).map_err(db)?
+                    } else {
+                        None
+                    };
+                    let revision = candidate.as_ref().map(|(revision, _)| revision.as_str());
+                    let git = current(git.as_ref(), &tx, project, card, revision)?;
+                    let mut preview =
+                        scope.preview(&self.dir, &tx, project, &exp, &attempts, Some(&git.head))?;
                     if op == "preview" {
                         if exp.decision.is_some() && preview["eligible"] == true {
-                            if let Some((revision, checks)) =
-                                crate::board::review::experiment_candidate(&tx, card).map_err(db)?
-                            {
-                                match publication_binding(&tx, project, card, &revision, &checks) {
+                            if let Some((revision, checks)) = candidate {
+                                match publication_binding(
+                                    &tx,
+                                    project,
+                                    card,
+                                    &revision,
+                                    &checks,
+                                    Some(git),
+                                    true,
+                                ) {
                                     Ok(Some(_)) => {
                                         preview["verified_candidate"] = json!(revision);
                                         preview["policy"]["checks"] = json!({"regression":checks["regression"],"base":checks["base"]});
@@ -734,19 +909,39 @@ impl Controller {
                     );
                 }
                 let decision = json!({"outcome":"no_improvement","speedup":"failed","actor":actor.id,
-                    "summary":field(&request,"summary")?,"attempts":current.iter().map(|r|&r["id"]).collect::<Vec<_>>()});
+                    "summary":text(&request,"summary")?,"attempts":current.iter().map(|r|&r["id"]).collect::<Vec<_>>()});
                 exp.decision = Some(decision.clone());
                 decision
             }
             "comment" => {
-                let entry =
-                    json!({"actor":actor.id,"text":field(&request,"text")?,"at":Utc::now()});
+                if exp.comments.len() >= COMMENTS_MAX {
+                    return Err("This experiment has the most comments it can hold.".into());
+                }
+                let entry = json!({"actor":actor.id,"text":text(&request,"text")?,"at":Utc::now()});
                 exp.comments.push(entry.clone());
                 entry
             }
             "variant" => {
                 let name = field(&request, "name")?;
                 let patch = field(&request, "patch")?;
+                if patch.len() > PATCH_MAX {
+                    return Err("The patch is larger than 256 KiB.".into());
+                }
+                let approved = match &exp.contract {
+                    Some(contract) => Some(contract.edit_paths.as_slice()),
+                    None => None,
+                };
+                agents::workspace::check_patch(patch, approved)?;
+                if !exp.variants.contains_key(name) && exp.variants.len() >= VARIANTS_MAX {
+                    return Err("This experiment has the most variants it can hold.".into());
+                }
+                if exp
+                    .variants
+                    .get(name)
+                    .is_some_and(|v| v.snapshots.len() >= SNAPSHOTS_MAX)
+                {
+                    return Err("This variant has the most revisions it can hold.".into());
+                }
                 let v = exp.variants.entry(name.into()).or_insert_with(|| Variant {
                     author: actor.id.clone(),
                     snapshots: vec![],
@@ -785,7 +980,8 @@ impl Controller {
                 let contract = runs::approve(&tx, card, &request["contract"])?;
                 exp.worker_pin = Some(runs::worker_pin(self, &tx, project, &contract)?);
                 let scope = review::Scope::load(&tx, project)?;
-                exp.refresh_branch = scope.approved_branch(&request)?;
+                let git = current(git.as_ref(), &tx, project, card, None)?;
+                exp.refresh_branch = scope.approved_branch(&request, &git.head)?;
                 exp.policy_pin = Some(scope.pin);
                 let mut detail = serde_json::to_value(&contract).map_err(db)?;
                 detail["refresh_branch"] = json!(exp.refresh_branch);
@@ -811,14 +1007,175 @@ impl Controller {
     }
 }
 
+/// The answer when the board no longer holds what Git was asked about.
+pub(crate) const CHANGED: &str = "The experiment or its project changed while Git ran. Try again.";
+
+/// Everything in the board that an experiment Git result depends on.
+#[derive(PartialEq)]
+struct Seen {
+    /// Project settings, directory, remote, target branch and destination.
+    scope: String,
+    directory: Option<String>,
+    branch: Option<String>,
+    /// Variants and their revisions, contract and decision.
+    experiment: String,
+    attempts: Vec<Value>,
+    candidate: Option<String>,
+}
+
+/// Git results for one experiment. They are read without the board lock, and
+/// count only while the board still holds what [`Seen`] records. The target
+/// head lives in Git only: the board lock never stopped it from moving.
+pub(crate) struct GitFacts {
+    seen: Seen,
+    head: Result<String, String>,
+    /// Whether the candidate is exactly the winner's patch on the baseline.
+    tree: Result<(), String>,
+    refreshed: Result<Value, String>,
+}
+
+#[cfg(target_os = "linux")]
+fn seen(
+    conn: &Connection,
+    project: &str,
+    card: &str,
+    candidate: Option<&str>,
+) -> Result<Option<Seen>, String> {
+    if !conn.table_exists(None, "experiments").map_err(db)? {
+        return Ok(None);
+    }
+    let Some(exp) = read(conn, project, card)? else {
+        return Ok(None);
+    };
+    let scope = review::Scope::load(conn, project)?;
+    Ok(Some(Seen {
+        scope: scope.pin,
+        directory: scope.directory,
+        branch: scope.branch,
+        experiment: serde_json::to_string(&exp).map_err(db)?,
+        attempts: runs::list(conn, card)?,
+        candidate: candidate.map(str::to_owned),
+    }))
+}
+
+/// Call without the board lock.
+#[cfg(target_os = "linux")]
+fn read_git(seen: Seen, refresh: bool) -> GitFacts {
+    let exp = serde_json::from_str::<Experiment>(&seen.experiment).map_err(db);
+    let directory = seen.directory.as_deref().ok_or("No enrolled repository.");
+    let refreshed = if refresh {
+        exp.as_ref().map_err(Clone::clone).and_then(|exp| {
+            let branch = exp
+                .refresh_branch
+                .as_deref()
+                .ok_or("Baseline refresh was not approved.")?;
+            selection::refresh(directory?, exp, &seen.attempts, branch)
+        })
+    } else {
+        Err(CHANGED.into())
+    };
+    // Read the head after a refresh, so that a move during it shows.
+    let head = directory.map_err(String::from).and_then(|directory| {
+        let branch = seen.branch.as_deref().ok_or("No named target branch.")?;
+        selection::head(directory, branch)
+    });
+    let tree = exp.and_then(|exp| {
+        let candidate = seen.candidate.as_deref().ok_or("No verified candidate.")?;
+        let ranking = selection::rank(&exp, &seen.attempts)?;
+        let patch = &exp
+            .variants
+            .get(field(&ranking["winner"], "variant")?)
+            .and_then(|variant| variant.snapshots.last())
+            .ok_or("Missing tested patch.")?
+            .patch;
+        let contract = exp.contract.as_ref().ok_or("Missing approval.")?;
+        agents::workspace::verify_tree(
+            directory?,
+            &contract.baseline,
+            candidate,
+            patch,
+            &contract.edit_paths,
+        )
+    });
+    #[cfg(test)]
+    if let Some(hook) = hooks::AFTER_GIT.with(std::cell::RefCell::take) {
+        hook();
+    }
+    GitFacts {
+        seen,
+        head,
+        tree,
+        refreshed,
+    }
+}
+
+/// Call inside the lock: refuse Git results about an older board.
+#[cfg(target_os = "linux")]
+fn current<'a>(
+    git: Option<&'a GitFacts>,
+    conn: &Connection,
+    project: &str,
+    card: &str,
+    candidate: Option<&str>,
+) -> Result<&'a GitFacts, String> {
+    let git = git.ok_or(CHANGED)?;
+    if seen(conn, project, card, candidate)?.as_ref() != Some(&git.seen) {
+        return Err(CHANGED.into());
+    }
+    Ok(git)
+}
+
+/// The Git work of a publication check. A card without an experiment runs no
+/// Git command. Call without the board lock.
+pub(crate) fn publication_git(
+    board: &crate::board::Board,
+    project: &str,
+    card: &str,
+    candidate: &str,
+) -> Result<Option<GitFacts>, String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (board, project, card, candidate);
+        Ok(None)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let read = {
+            let conn = board.conn_for_events().map_err(db)?;
+            seen(&conn, project, card, Some(candidate))?
+        };
+        Ok(read.map(|seen| read_git(seen, false)))
+    }
+}
+
+/// [`publication_git`] for the card that an operator is about to approve.
+pub(crate) fn review_git(
+    board: &crate::board::Board,
+    card: &str,
+) -> Result<Option<GitFacts>, String> {
+    let project = board.card(card).map_err(db)?.project_id;
+    let candidate = {
+        let conn = board.conn_for_events().map_err(db)?;
+        crate::board::review::experiment_candidate(&conn, card).map_err(db)?
+    };
+    match candidate {
+        Some((revision, _)) => publication_git(board, &project, card, &revision),
+        None => Ok(None),
+    }
+}
+
 /// Ordinary cards need no experiment schema or controller state. For a
 /// research card, verify the original decision again in the review transaction.
+/// `git` comes from [`publication_git`]. `target` says whether the local target
+/// branch must still be at the tested baseline.
 pub(crate) fn publication_binding(
     conn: &Connection,
     project: &str,
     card: &str,
     candidate: &str,
     checks: &Value,
+    git: Option<&GitFacts>,
+    target: bool,
 ) -> Result<Option<String>, String> {
     if !conn.table_exists(None, "experiments").map_err(db)? {
         return Ok(None);
@@ -828,27 +1185,24 @@ pub(crate) fn publication_binding(
     };
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (exp, candidate, checks);
+        let _ = (exp, candidate, checks, git, target);
         Err("Experiment publication requires a Linux controller.".into())
     }
     #[cfg(target_os = "linux")]
     {
-        let enabled: bool = conn
-            .query_row(
-                "SELECT enabled FROM experiment_projects WHERE project=?1",
-                [project],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db)?
-            .unwrap_or(false);
+        // Records stay when a project turns experiments off; they apply again
+        // when it turns them on.
+        if !project_enabled(conn, project)? {
+            return Ok(None);
+        }
         let decision = exp
             .decision
             .as_ref()
             .ok_or("Finish the experiment before publication.")?;
-        if !enabled || decision["outcome"] != "winner" {
+        if decision["outcome"] != "winner" {
             return Err("No eligible experiment winner.".into());
         }
+        let git = current(git, conn, project, card, Some(candidate))?;
         let dir = conn
             .path()
             .and_then(|path| Path::new(path).parent())
@@ -859,6 +1213,7 @@ pub(crate) fn publication_binding(
             project,
             &exp,
             &runs::list(conn, card)?,
+            target.then_some(&git.head),
         )?;
         if preview["eligible"] != true
             || preview["pin"] != decision["preview"]
@@ -874,17 +1229,7 @@ pub(crate) fn publication_binding(
         {
             return Err("Verify the winning commit with the current project checks.".into());
         }
-        let enrolled = crate::board::Board::project_in(conn, project).map_err(db)?;
-        agents::workspace::verify_tree(
-            enrolled
-                .directory
-                .as_deref()
-                .ok_or("No enrolled directory.")?,
-            &contract.baseline,
-            candidate,
-            field(&preview, "patch")?,
-            &contract.edit_paths,
-        )?;
+        git.tree.clone()?;
         Ok(Some(field(&preview, "pin")?.into()))
     }
 }

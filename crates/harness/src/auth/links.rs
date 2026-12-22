@@ -15,6 +15,7 @@
 //! removed account or ride past a privilege change.
 
 use super::{storage_error, token_hash, AuthStore, Role, USER_EXISTS, USER_GONE};
+use crate::controller::Controller;
 use argon2::{password_hash::PasswordHasher, Argon2};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
@@ -44,7 +45,8 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<(), String> {
              target_name TEXT NOT NULL,
              role TEXT NOT NULL CHECK (role IN ('viewer', 'operator', 'admin', 'owner')),
              expires_at TEXT NOT NULL,
-             bound_hash TEXT
+             bound_hash TEXT,
+             id TEXT NOT NULL
          );
          CREATE TRIGGER IF NOT EXISTS auth_links_invites_die_on_account_create
          AFTER INSERT ON auth_principals
@@ -61,6 +63,16 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<(), String> {
          END;",
     )
     .map_err(storage_error)
+}
+
+/// What an owner can see of a pending link: never its secret or hash.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PendingLink {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub role: String,
+    pub expires_at: String,
 }
 
 /// One issued link as stored. `bound_hash` holds the target's password hash at
@@ -190,9 +202,14 @@ impl AuthStore {
             ("invite", role.key().to_string(), None)
         };
         tx.execute(
+            "DELETE FROM auth_links WHERE expires_at <= ?1",
+            [Utc::now().to_rfc3339()],
+        )
+        .map_err(storage_error)?;
+        tx.execute(
             "INSERT INTO auth_links
-                 (token_hash, kind, target_name, role, expires_at, bound_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (token_hash, kind, target_name, role, expires_at, bound_hash, id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 token_hash(&secret).as_slice(),
                 kind,
@@ -200,6 +217,7 @@ impl AuthStore {
                 stored_role,
                 expires_at.to_rfc3339(),
                 bound_hash,
+                Uuid::new_v4().to_string(),
             ],
         )
         .map_err(storage_error)?;
@@ -207,6 +225,47 @@ impl AuthStore {
         // The link string carries the same expiry the row records; only the
         // row is authoritative when the link is redeemed.
         Ok(format!("{}.{}", expires_at.timestamp(), secret))
+    }
+
+    /// The links that can still be redeemed. Owner only.
+    pub fn pending_links(&self, owner_token: &str) -> Result<Vec<PendingLink>, String> {
+        let conn = self.conn();
+        require_owner_session(&conn, owner_token)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, target_name, role, expires_at FROM auth_links
+                 WHERE expires_at > ?1 ORDER BY expires_at, id",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map([Utc::now().to_rfc3339()], |row| {
+                Ok(PendingLink {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    name: row.get(2)?,
+                    role: row.get(3)?,
+                    expires_at: row.get(4)?,
+                })
+            })
+            .map_err(storage_error)?;
+        rows.collect::<Result<_, _>>().map_err(storage_error)
+    }
+
+    /// Delete one pending link. Owner only. Returns its kind and target name.
+    pub fn revoke_link(
+        &self,
+        owner_token: &str,
+        id: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let conn = self.conn();
+        require_owner_session(&conn, owner_token)?;
+        conn.query_row(
+            "DELETE FROM auth_links WHERE id = ?1 RETURNING kind, target_name",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(storage_error)
     }
 
     /// Redeem a link with the password the invitee or recovering user chose.
@@ -220,7 +279,8 @@ impl AuthStore {
     /// replaces the password only while the account still carries the
     /// password hash and the role bound at issuance, never changes its role,
     /// and revokes every session of that account.
-    pub fn redeem_link(&self, link: &str, password: &str) -> Result<(), String> {
+    /// Returns the kind of the link and the name of the account.
+    pub fn redeem_link(&self, link: &str, password: &str) -> Result<(String, String), String> {
         if password.trim().is_empty() {
             return Err(BLANK_PASSWORD.into());
         }
@@ -298,7 +358,7 @@ impl AuthStore {
                          RETURNING id",
                         params![
                             Uuid::new_v4().to_string(),
-                            row.target_name,
+                            &row.target_name,
                             role.key(),
                             hash
                         ],
@@ -335,7 +395,74 @@ impl AuthStore {
             _ => return Err("The stored link has an unknown kind.".into()),
         }
         tx.commit().map_err(storage_error)?;
+        Ok((row.kind, row.target_name))
+    }
+}
+
+/// Account links change who can sign in, so each change goes into the
+/// controller's journal. The auth store has no audit of its own. The entry
+/// holds no secret.
+impl Controller {
+    fn journal_link(&self, action: &str, detail: serde_json::Value) {
+        let written = self
+            .journal
+            .begin_intent(
+                "account-links",
+                "account-links",
+                action,
+                &detail.to_string(),
+                "",
+            )
+            .and_then(|intent| self.journal.finish_intent(&intent.id, 0, "", ""));
+        if let Err(error) = written {
+            eprintln!("Could not record an account link change: {error}");
+        }
+    }
+
+    fn link_actor(&self, token: &str) -> String {
+        self.auth
+            .session(token)
+            .ok()
+            .flatten()
+            .map(|principal| principal.name)
+            .unwrap_or_default()
+    }
+
+    pub fn issue_account_link(
+        &self,
+        owner_token: &str,
+        name: &str,
+        role: Role,
+        reset: bool,
+    ) -> Result<String, String> {
+        let link = self.auth.issue_link(owner_token, name, role, reset)?;
+        self.journal_link(
+            "auth.link.issue",
+            serde_json::json!({"actor":self.link_actor(owner_token),"name":name,
+                "role":role.key(),"reset":reset}),
+        );
+        Ok(link)
+    }
+
+    pub fn redeem_account_link(&self, link: &str, password: &str) -> Result<(), String> {
+        let (kind, name) = self.auth.redeem_link(link, password)?;
+        self.journal_link(
+            "auth.link.redeem",
+            serde_json::json!({"name":name,"kind":kind}),
+        );
         Ok(())
+    }
+
+    /// False when no pending link has this id.
+    pub fn revoke_account_link(&self, owner_token: &str, id: &str) -> Result<bool, String> {
+        let Some((kind, name)) = self.auth.revoke_link(owner_token, id)? else {
+            return Ok(false);
+        };
+        self.journal_link(
+            "auth.link.revoke",
+            serde_json::json!({"actor":self.link_actor(owner_token),"name":name,"kind":kind}),
+        );
+        Ok(true)
     }
 }
 
@@ -391,6 +518,30 @@ mod tests {
         assert_eq!(session.principal.name, "alice");
         assert_eq!(session.principal.role, Role::Operator);
         assert!(store.authenticate("alice", "wrong").unwrap().is_none());
+    }
+
+    #[test]
+    fn issuing_a_link_deletes_the_expired_ones() {
+        let store = store();
+        let root = owner_session(&store);
+        store
+            .issue_link(&root.token, "old", Role::Viewer, false)
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE auth_links SET expires_at='2000-01-01T00:00:00+00:00'",
+                [],
+            )
+            .unwrap();
+        store
+            .issue_link(&root.token, "new", Role::Viewer, false)
+            .unwrap();
+        let rows: i64 = store
+            .conn()
+            .query_row("SELECT count(*) FROM auth_links", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]

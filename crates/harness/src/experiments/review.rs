@@ -4,8 +4,8 @@ use super::*;
 use crate::{board::Board, policy::Policy};
 
 pub(super) struct Scope {
-    directory: Option<String>,
-    branch: Option<String>,
+    pub(super) directory: Option<String>,
+    pub(super) branch: Option<String>,
     destination: Value,
     policy: Value,
     pub(super) pin: String,
@@ -49,7 +49,11 @@ impl Scope {
         })
     }
 
-    pub(super) fn approved_branch(&self, request: &Value) -> Result<Option<String>, String> {
+    pub(super) fn approved_branch(
+        &self,
+        request: &Value,
+        head: &Result<String, String>,
+    ) -> Result<Option<String>, String> {
         if request["refresh_branch"].is_null() {
             return Ok(None);
         }
@@ -57,15 +61,8 @@ impl Scope {
         if Some(branch) != self.branch.as_deref() {
             return Err("Refresh requires the project target branch.".into());
         }
-        self.head()?;
+        head.clone()?;
         Ok(Some(branch.into()))
-    }
-
-    fn head(&self) -> Result<String, String> {
-        selection::head(
-            self.directory.as_deref().ok_or("No enrolled repository.")?,
-            self.branch.as_deref().ok_or("No named target branch.")?,
-        )
     }
 
     fn check(
@@ -93,6 +90,7 @@ impl Scope {
         project: &str,
         exp: &mut Experiment,
         attempts: &[Value],
+        git: &GitFacts,
     ) -> Result<Value, String> {
         self.check(&c.dir, conn, project, exp)?;
         if attempts.iter().any(|a| a["result"].is_null()) {
@@ -105,17 +103,12 @@ impl Scope {
         if Some(branch) != self.branch.as_deref() {
             return Err("Refresh target changed.".into());
         }
-        let result = selection::refresh(
-            self.directory.as_deref().ok_or("No enrolled repository.")?,
-            exp,
-            attempts,
-            branch,
-        )?;
+        let result = git.refreshed.clone()?;
         let new_base = field(&result, "baseline")?;
         if result["previous"] == new_base {
             return Err("The approved baseline has not advanced.".into());
         }
-        if self.head()? != new_base {
+        if git.head.clone()? != new_base {
             return Err("Target moved during refresh.".into());
         }
         // Only the baseline changes. Charges and reservations stay on this card.
@@ -131,6 +124,9 @@ impl Scope {
         project: &str,
         exp: &Experiment,
         attempts: &[Value],
+        // `None` after the merge request is open: the local branch then moves
+        // with other merges and says nothing about the sealed candidate.
+        head: Option<&Result<String, String>>,
     ) -> Result<Value, String> {
         let ranking = selection::rank(exp, attempts)?;
         let winner = &ranking["winner"];
@@ -163,8 +159,10 @@ impl Scope {
             {
                 return Err("Reconcile active measurements first.".into());
             }
-            if winner["baseline"] != self.head()? {
-                return Err("Target moved. Remeasure all contenders.".into());
+            if let Some(head) = head {
+                if winner["baseline"] != head.clone()? {
+                    return Err("Target moved. Remeasure all contenders.".into());
+                }
             }
             Ok(())
         });
@@ -191,11 +189,12 @@ mod tests {
         let p = c.board.create_project("Loom").unwrap();
         let conn = c.board.conn_for_events().unwrap();
         let original = Scope::load(&conn, &p.id).unwrap();
+        let head = Err("No enrolled repository.".to_string());
         assert_eq!(original.destination["kind"], "patch_only");
         assert_eq!(original.policy["checks"], "not_run");
-        assert_eq!(original.approved_branch(&json!({})).unwrap(), None);
+        assert_eq!(original.approved_branch(&json!({}), &head).unwrap(), None);
         assert!(original
-            .approved_branch(&json!({"refresh_branch":"main"}))
+            .approved_branch(&json!({"refresh_branch":"main"}), &head)
             .is_err());
         assert_eq!(original.pin, Scope::load(&conn, &p.id).unwrap().pin);
         conn.execute(
