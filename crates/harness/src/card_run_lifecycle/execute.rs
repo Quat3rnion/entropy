@@ -338,6 +338,8 @@ struct RunEvidence {
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     block_kind: Option<crate::board::BlockKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_class: Option<crate::board::auto_retry::RetryClass>,
     files_changed: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     focus_paths: Vec<String>,
@@ -3936,6 +3938,8 @@ fn run_card_inner(
         Err(err) => {
             let _handoff = begin(Stage::Handoff)?;
             evidence.error = Some(bounded(&err.to_string()));
+            evidence.retry_class =
+                crate::board::auto_retry::turn_limit_class(&err, run_meter.as_ref());
             let incomplete = matches!(
                 err,
                 crate::agent::AgentError::NoEdits
@@ -4362,6 +4366,11 @@ fn verified_outcome(
         {
             // A test can print arbitrary text. Preserve its failure even
             // when the log suggests an infrastructure problem.
+            evidence.retry_class = crate::board::auto_retry::verification_class(
+                result.candidate,
+                &result.sandbox_notices,
+                &output.candidate,
+            );
             evidence.error = Some(
                 if result
                     .sandbox_notices

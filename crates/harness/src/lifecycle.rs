@@ -199,9 +199,12 @@ impl Lifecycle {
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, LifecycleError> {
-        self.conn
+        // A transaction rolls back when a panic drops it, so a poisoned
+        // connection stays usable.
+        Ok(self
+            .conn
             .lock()
-            .map_err(|e| LifecycleError::Io(format!("lock: {e}")))
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     fn row(row: &rusqlite::Row<'_>) -> Result<WorkerRun, rusqlite::Error> {
@@ -574,10 +577,48 @@ impl Lifecycle {
 
     /// Test helper for rewriting heartbeat timestamps without waiting.
     pub fn conn_for_test(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().expect("lifecycle lock")
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn should_block(&self, id: &str, limit: u32) -> Result<bool, LifecycleError> {
         Ok(self.get(id)?.is_some_and(|run| run.failures >= limit))
+    }
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    fn poison(run: impl FnOnce() + Send) {
+        std::thread::scope(|scope| assert!(scope.spawn(run).join().is_err()));
+    }
+
+    #[test]
+    fn a_panic_under_the_store_lock_leaves_the_store_usable() {
+        let lifecycle = Lifecycle::open_in_memory().unwrap();
+
+        lifecycle
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE poison_probe(x)")
+            .unwrap();
+        poison(|| {
+            let mut conn = lifecycle.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO poison_probe VALUES (1)", [])
+                .unwrap();
+            panic!("injected panic");
+        });
+        let run = lifecycle.start("card", "attempt", "worker").unwrap();
+        assert!(lifecycle.get(&run.id).unwrap().is_some());
+        assert!(lifecycle.conn_for_test().is_autocommit());
+        let rows: i64 = lifecycle
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM poison_probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 }

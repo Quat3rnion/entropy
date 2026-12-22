@@ -87,6 +87,28 @@ lands. A dependent child waits until Entropy can verify the prerequisite
 change in the Git base for that child. Entropy does not apply the patch
 for you.
 
+## Automatic retry of blocked cards
+
+A project can retry some failed cards without you. The setting is
+`auto_retry` in the project settings API. It is off by default, and it works
+only while **Auto-dispatch** is on. It applies to failures that occur after
+you turn it on.
+
+Entropy retries a card only when a check ran to the end and failed, or when
+the worker reached the project model turn limit. It waits 2 minutes after the
+first failure and 10 minutes after the second. Later waits are 30 minutes.
+The new attempt receives the error and the check output of the earlier ones.
+
+The attempt limit of the card (3 by default) stops the series. With the
+default limit, a card gets at most two automatic retries. You get one
+notification, **Automatic retry**, when a series starts. If all attempts
+fail, you get the **Circuit breaker** notification and the card stays
+**Blocked**.
+
+Entropy never retries a request or tool effect whose result is unknown. It
+also leaves provider errors, denied writes, permission errors, spending
+pauses, rework, your own blocks, cards on hold and stopped sessions for you.
+
 ## Routing cards to specialists
 
 Every card has one owner profile. New cards get the General profile. A

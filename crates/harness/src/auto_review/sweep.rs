@@ -95,6 +95,10 @@ impl Controller {
         if !reviewed && !settings.auto_dispatch {
             return Ok(false);
         }
+        // Before dispatch, so that this pass can start a retried card.
+        if settings.auto_retry && settings.auto_dispatch {
+            self.sweep_auto_retry(project_id, chrono::Utc::now())?;
+        }
         // A pending rejection reserves its verified predecessor. Do not let
         // newly planned work take this project's only slot first.
         if settings.auto_review_profile.is_some() {

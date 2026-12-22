@@ -110,15 +110,21 @@ impl ConcurrencyGate {
         })
     }
 
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        // A poisoned SQLite connection stays usable.
+        Ok(self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     pub fn open_in_memory() -> Result<Self, String> {
         Self::open(Path::new(":memory:"))
     }
 
     /// Set (or clear with None) the limit for one provider.
     pub fn set_limit(&self, provider_id: &str, max: Option<u64>) -> Result<(), String> {
-        self.conn
-            .lock()
-            .map_err(|e| e.to_string())?
+        self.lock()?
             .execute(
                 "INSERT INTO provider_concurrency (provider_id, max) VALUES (?1, ?2)
                  ON CONFLICT(provider_id) DO UPDATE SET max=excluded.max",
@@ -134,7 +140,7 @@ impl ConcurrencyGate {
     }
 
     pub fn limit_for(&self, provider_id: &str) -> Result<Option<u64>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.lock()?;
         conn.query_row(
             "SELECT max FROM provider_concurrency WHERE provider_id = ?1",
             params![provider_id],
@@ -146,7 +152,7 @@ impl ConcurrencyGate {
     }
 
     pub fn limits(&self) -> Result<Vec<ConcurrencyLimit>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.lock()?;
         let mut stmt = conn
             .prepare("SELECT provider_id, max FROM provider_concurrency ORDER BY provider_id")
             .map_err(|e| e.to_string())?;
@@ -349,5 +355,39 @@ impl std::ops::Deref for SharedGate {
     type Target = ConcurrencyGate;
     fn deref(&self) -> &ConcurrencyGate {
         &self.0
+    }
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    fn poison(run: impl FnOnce() + Send) {
+        std::thread::scope(|scope| assert!(scope.spawn(run).join().is_err()));
+    }
+
+    #[test]
+    fn a_panic_under_the_store_lock_leaves_the_store_usable() {
+        let gate = ConcurrencyGate::open_in_memory().unwrap();
+
+        gate.lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE poison_probe(x)")
+            .unwrap();
+        poison(|| {
+            let mut conn = gate.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO poison_probe VALUES (1)", [])
+                .unwrap();
+            panic!("injected panic");
+        });
+        gate.set_limit("provider", Some(3)).unwrap();
+        assert_eq!(gate.limit_for("provider").unwrap(), Some(3));
+        let rows: i64 = gate
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM poison_probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 }

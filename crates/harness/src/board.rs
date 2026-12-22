@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock, Weak};
 use uuid::Uuid;
 
 pub(crate) mod agent_writes;
+pub(crate) mod auto_retry;
 pub(crate) mod auto_triage;
 pub(crate) mod best_of;
 mod build_logs;
@@ -563,6 +564,7 @@ impl Board {
             }
         }
         review::initialize(&conn)?;
+        auto_retry::initialize(&conn)?;
         auto_triage::initialize(&conn)?;
         run_binding::initialize(&conn)?;
         crate::card_run_lifecycle::initialize_run_record(&conn)?;
@@ -678,10 +680,12 @@ impl Board {
                 "This thread already holds the board lock. End the transaction and drop the conn_for_events() guard before calling another board method.".into(),
             ));
         }
+        // A panic drops its transaction, which rolls back. The connection
+        // holds no half-written state, so a poisoned lock stays usable.
         let guard = self
             .conn
             .lock()
-            .map_err(|e| BoardError::Io(format!("lock: {e}")))?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         HELD_BOARDS.with(|held| held.borrow_mut().push(ptr));
         Ok(BoardConnection { board: self, guard })
     }
@@ -859,7 +863,15 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let (mut paths, mut settings, mut formatters) = Self::read_project_configuration(&tx, id)?;
+        let previous = (settings.auto_retry, settings.auto_retry_mark);
         update(&mut paths, &mut settings, &mut formatters)?;
+        // The controller owns the mark: it moves each time the setting turns
+        // on, so only later blocks are retried.
+        settings.auto_retry_mark = match (settings.auto_retry, previous) {
+            (false, _) => None,
+            (true, (true, mark @ Some(_))) => mark,
+            (true, _) => Some(auto_retry::last_event_in(&tx)?),
+        };
         if paths
             .iter()
             .any(|path| !crate::instructions::valid_pattern(path))
@@ -1012,9 +1024,11 @@ impl Board {
     pub(crate) fn lock_project_locations(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, ()>, BoardError> {
-        self.project_locations
+        // The lock guards no value.
+        Ok(self
+            .project_locations
             .lock()
-            .map_err(|_| BoardError::Io("Cannot lock project locations.".into()))
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     fn event_static(
@@ -1823,19 +1837,25 @@ impl Board {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
-        let mut card = Self::card_in(&tx, id)?;
-        publication::require_idle(&tx, id)?;
-        Self::reject_spending_unblock(&tx, id)?;
-        Self::reject_queued_model(&tx, id)?;
-        let source = Self::active_block_source(&tx, id)?;
+        let card = Self::unblock_card_in(&tx, id)?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
+    }
+
+    /// The operator's unblock and its preconditions.
+    fn unblock_card_in(conn: &Connection, id: &str) -> Result<Card, BoardError> {
+        let mut card = Self::card_in(conn, id)?;
+        publication::require_idle(conn, id)?;
+        Self::reject_spending_unblock(conn, id)?;
+        Self::reject_queued_model(conn, id)?;
+        let source = Self::active_block_source(conn, id)?;
         if !card.status.can_unblock(source.is_some()) {
             return Err(BoardError::InvalidTransition {
                 from: card.status,
                 to: CardStatus::Ready,
             });
         }
-        Self::unblock_in(&tx, &mut card, source.as_deref(), "card.unblocked")?;
-        tx.commit().map_err(board_io)?;
+        Self::unblock_in(conn, &mut card, source.as_deref(), "card.unblocked")?;
         Ok(card)
     }
 
@@ -2917,14 +2937,19 @@ impl Board {
             if !stopped {
                 // Worker inaction and unavailable verification are not
                 // repeated test failures. Keep the card actionable in Blocked.
-                let triage_repeats =
-                    !serde_json::from_str::<serde_json::Value>(detail).is_ok_and(|v| {
+                // The attempt limit ends a series that is retried.
+                let retry = auto_retry::retryable_in(&tx, &card.project_id, attempt_id, detail)?;
+                let triage_repeats = retry.is_none()
+                    && !serde_json::from_str::<serde_json::Value>(detail).is_ok_and(|v| {
                         matches!(
                             v["failure_stage"].as_str(),
                             Some("implementation" | "infrastructure" | "verification_setup")
                         )
                     });
                 card = Self::block_with_recurrence(&tx, &card.id, kind, reason, triage_repeats)?;
+                if let Some(class) = retry.filter(|_| card.status == CardStatus::Blocked) {
+                    auto_retry::record_in(&tx, &card.id, attempt_id, class)?;
+                }
             }
         } else {
             if let Some(result) = result {
@@ -3214,4 +3239,45 @@ impl Board {
 
 fn board_io(error: rusqlite::Error) -> BoardError {
     BoardError::Io(error.to_string())
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    fn poison(run: impl FnOnce() + Send) {
+        std::thread::scope(|scope| assert!(scope.spawn(run).join().is_err()));
+    }
+
+    #[test]
+    fn a_panic_under_the_store_lock_leaves_the_store_usable() {
+        let board = Board::open_in_memory().unwrap();
+
+        board
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE poison_probe(x)")
+            .unwrap();
+        poison(|| {
+            let mut conn = board.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO poison_probe VALUES (1)", [])
+                .unwrap();
+            panic!("injected panic");
+        });
+        assert!(board.projects().unwrap().is_empty());
+        board.create_project("after").unwrap();
+        assert_eq!(board.projects().unwrap().len(), 1);
+        poison(|| {
+            let _location = board.lock_project_locations().unwrap();
+            panic!("injected panic");
+        });
+        drop(board.lock_project_locations().unwrap());
+        let rows: i64 = board
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM poison_probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
 }

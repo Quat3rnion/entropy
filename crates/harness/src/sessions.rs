@@ -702,9 +702,10 @@ impl SessionRegistry {
 
     pub(crate) fn sync_child_cards(&self, parent: &str) -> Result<(), SessionError> {
         if let Some(cards) = self.child_cards.get() {
+            // The value holds only shared stores, with no state of its own.
             cards
                 .lock()
-                .map_err(|err| SessionError::Io(err.to_string()))?
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .sync(self, parent)
                 .map_err(SessionError::Io)?;
         }
@@ -1001,9 +1002,20 @@ impl SqliteSessionRegistry {
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, SessionError> {
-        self.conn
+        // A transaction rolls back when a panic drops it, so a poisoned
+        // connection stays usable.
+        Ok(self
+            .conn
             .lock()
-            .map_err(|e| SessionError::Io(format!("lock: {e}")))
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// The map holds weak tokens and each change is one call, so a panic
+    /// cannot leave it half-updated.
+    fn cancel_tokens(&self) -> std::sync::MutexGuard<'_, HashMap<String, Weak<SessionSignals>>> {
+        self.cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn parse_session(row: &rusqlite::Row<'_>) -> Result<Session, rusqlite::Error> {
@@ -1389,10 +1401,7 @@ impl SqliteSessionRegistry {
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
         if changed != 0 {
-            self.cancels
-                .lock()
-                .map_err(|e| SessionError::Io(e.to_string()))?
-                .remove(id);
+            self.cancel_tokens().remove(id);
         }
         Ok(())
     }
@@ -1441,7 +1450,8 @@ impl SqliteSessionRegistry {
             .map_err(Self::injection_error)?;
         }
         tx.commit().map_err(Self::injection_error)?;
-        if let Ok(cancels) = self.cancels.lock() {
+        {
+            let cancels = self.cancel_tokens();
             for id in changed {
                 if let Some(token) = cancels.get(&id).and_then(Weak::upgrade) {
                     token.stopped.store(true, Ordering::Release);
@@ -1457,7 +1467,7 @@ impl SqliteSessionRegistry {
         self.lock()
             .ok()
             .and_then(|conn| {
-                let mut cancels = self.cancels.lock().ok()?;
+                let mut cancels = self.cancel_tokens();
                 cancels.retain(|_, token| token.strong_count() > 0);
                 if let Some(token) = cancels.get(id).and_then(Weak::upgrade) {
                     return Some(token);
@@ -1971,11 +1981,10 @@ impl SqliteSessionRegistry {
         .map_err(|e| SessionError::Io(format!("inject: {e}")))?;
         tx.commit().map_err(Self::injection_error)?;
         if kind == InjectionKind::Steer {
-            if let Ok(cancels) = self.cancels.lock() {
-                if let Some(token) = cancels.get(session_id).and_then(Weak::upgrade) {
-                    token.steering.store(true, Ordering::Release);
-                    token.generation.fetch_add(1, Ordering::Release);
-                }
+            let cancels = self.cancel_tokens();
+            if let Some(token) = cancels.get(session_id).and_then(Weak::upgrade) {
+                token.steering.store(true, Ordering::Release);
+                token.generation.fetch_add(1, Ordering::Release);
             }
         }
         Ok(injection)
@@ -2077,10 +2086,9 @@ impl SqliteSessionRegistry {
     }
 
     fn signal_steer(&self, id: &str, value: bool) {
-        if let Ok(cancels) = self.cancels.lock() {
-            if let Some(token) = cancels.get(id).and_then(Weak::upgrade) {
-                token.steering.store(value, Ordering::Release);
-            }
+        let cancels = self.cancel_tokens();
+        if let Some(token) = cancels.get(id).and_then(Weak::upgrade) {
+            token.steering.store(value, Ordering::Release);
         }
     }
 
@@ -2298,5 +2306,51 @@ impl SqliteSessionRegistry {
         .map_err(|e| SessionError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| SessionError::Io(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    fn poison(run: impl FnOnce() + Send) {
+        std::thread::scope(|scope| assert!(scope.spawn(run).join().is_err()));
+    }
+
+    #[test]
+    fn a_panic_under_the_store_lock_leaves_the_store_usable() {
+        let registry = SqliteSessionRegistry::open_in_memory().unwrap();
+
+        registry
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE poison_probe(x)")
+            .unwrap();
+        poison(|| {
+            let mut conn = registry.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO poison_probe VALUES (1)", [])
+                .unwrap();
+            panic!("injected panic");
+        });
+        poison(|| {
+            let _cancels = registry.cancel_tokens();
+            panic!("injected panic");
+        });
+        let (session, _) = registry
+            .create_session("agent", "project", "goal", "general", NewSession::Chat)
+            .unwrap();
+        assert!(registry.get(&session.id).unwrap().is_some());
+        let first = registry.cancellation("absent");
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &registry.cancellation("absent")
+        ));
+        let rows: i64 = registry
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM poison_probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 }

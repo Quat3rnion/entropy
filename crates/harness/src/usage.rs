@@ -394,7 +394,12 @@ impl SqliteUsageLedger {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        self.conn.lock().map_err(ledger_error)
+        // A transaction rolls back when a panic drops it, so a poisoned
+        // connection stays usable.
+        Ok(self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     fn record_with_details(
@@ -1028,4 +1033,42 @@ fn unsigned(row: &Row<'_>, col: usize) -> rusqlite::Result<u64> {
 
 fn ledger_error(err: impl std::fmt::Display) -> String {
     format!("usage ledger: {err}")
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    fn poison(run: impl FnOnce() + Send) {
+        std::thread::scope(|scope| assert!(scope.spawn(run).join().is_err()));
+    }
+
+    #[test]
+    fn a_panic_under_the_store_lock_leaves_the_store_usable() {
+        let ledger = SqliteUsageLedger::open_in_memory().unwrap();
+
+        ledger
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE poison_probe(x)")
+            .unwrap();
+        poison(|| {
+            let mut conn = ledger.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO poison_probe VALUES (1)", [])
+                .unwrap();
+            panic!("injected panic");
+        });
+        let after = ledger.lock().unwrap();
+        after
+            .execute("DELETE FROM usage_records WHERE id='absent'", [])
+            .unwrap();
+        drop(after);
+        let rows: i64 = ledger
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM poison_probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
 }

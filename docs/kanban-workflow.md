@@ -141,6 +141,41 @@ that keep auto-dispatch off. With auto-dispatch on, the new sweep also starts
 those cards; the attempt claim is atomic, so a card never starts twice. The
 override sweep stays in place and keeps working.
 
+## Automatic retry
+
+`ProjectSettings.auto_retry` is off by default. Change it with `PATCH
+/api/projects/{id}/settings`. It works only while `auto_dispatch` is on. It
+applies to blocks that the controller records after the setting was last
+turned on.
+
+The run that fails records the cause in its outcome (`retry_class`), only
+where the code knows it. Block reason text never decides.
+
+| `retry_class` | Cause | Retried |
+| --- | --- | --- |
+| `checks_failed` | Verification ran to the end and the candidate failed its check. | Yes |
+| `turn_limit` | The worker reached the project model turn limit. A card turn limit does not count. | Yes |
+| `verification_unfinished` | The resource hold time limit, a full disk or the resource guard stopped the check. | No. The controller cannot yet check the kept edits again without a model request. |
+
+The work sweep unblocks the card when the card is Blocked by the block of its
+latest attempt, the wait has passed, and the consecutive failed runs are
+below the attempt limit of the card (`auto_max_attempts`, 3 by default). The
+wait is 2 minutes after the first failure, 10 minutes after the second and 30
+minutes after each later one. The retry is the same operation as
+**Unblock**, and writes the event `auto_retry.unblocked`. It sends no model
+request. Auto-dispatch then starts a new attempt, which receives the error,
+the changed files and bounded check output of the earlier attempts.
+
+The first retry of a series sends one notification, "Automatic retry". At the
+attempt limit, the circuit breaker blocks the card and sends its
+notification. While the retry applies, a repeated failure does not move the
+card to Triage.
+
+The controller never retries a provider error, an unknown outcome, a
+denied-write loop, a permission or workspace error, a spending pause, a forge
+wait, a rework, an operator block, a card on hold, or an attempt with a
+session that the operator stopped. An operator can always unblock a card.
+
 ## Run budget
 
 Each project saves a run budget for card runs in `ProjectSettings`:

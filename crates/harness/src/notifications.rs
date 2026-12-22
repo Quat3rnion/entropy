@@ -205,7 +205,11 @@ impl SqliteNotificationStore {
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
-        self.conn.lock().map_err(|e| format!("lock: {e}"))
+        // A poisoned SQLite connection stays usable.
+        Ok(self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     fn append(
@@ -347,5 +351,54 @@ impl SqliteNotificationStore {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    fn poison(run: impl FnOnce() + Send) {
+        std::thread::scope(|scope| assert!(scope.spawn(run).join().is_err()));
+    }
+
+    #[test]
+    fn a_panic_under_the_store_lock_leaves_the_store_usable() {
+        let store = SqliteNotificationStore::open_in_memory().unwrap();
+
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE poison_probe(x)")
+            .unwrap();
+        poison(|| {
+            let mut conn = store.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO poison_probe VALUES (1)", [])
+                .unwrap();
+            panic!("injected panic");
+        });
+        store
+            .append(NotificationKind::Warning, "after", "body", None, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .read(&NotificationQuery {
+                    unread_only: false,
+                    since: None,
+                    newest_first: false,
+                    limit: None,
+                    before: None,
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        let rows: i64 = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM poison_probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 }

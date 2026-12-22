@@ -528,6 +528,15 @@ pub struct ProjectSettings {
     /// The background sweep starts every Ready card while capacity allows.
     /// On by default, also for projects saved before this setting existed.
     pub auto_dispatch: bool,
+    /// Retry a card automatically when the code knows its run failed for a
+    /// cause that another attempt can correct. Off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_retry: bool,
+    /// Controller-owned: the board event sequence at which `auto_retry` was
+    /// last turned on. Earlier blocks are not retried.
+    #[doc(hidden)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_retry_mark: Option<i64>,
     /// New untitled operator chats get a title from the configured naming
     /// model. Opt-out: on by default, also for projects saved before this
     /// setting existed.
@@ -570,6 +579,8 @@ impl Default for ProjectSettings {
             plan_mode: false,
             auto_triage: true,
             auto_dispatch: true,
+            auto_retry: false,
+            auto_retry_mark: None,
             session_naming_enabled: true,
             unlimited_run_budget: false,
             max_turns: Self::DEFAULT_MAX_TURNS,

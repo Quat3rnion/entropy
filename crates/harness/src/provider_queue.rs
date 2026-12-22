@@ -51,6 +51,14 @@ impl ProviderQueue {
         })
     }
 
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        // A poisoned SQLite connection stays usable.
+        Ok(self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     pub fn open_in_memory() -> Result<Self, String> {
         Self::open(Path::new(":memory:"))
     }
@@ -76,7 +84,7 @@ impl ProviderQueue {
         };
         if kind == "schedule" {
             // One row per firing: a repeated sweep keeps the first place.
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let conn = self.lock()?;
             let existing = conn
                 .query_row(
                     "SELECT id, provider_id, kind, target_id, project_id, enqueued_at
@@ -111,9 +119,7 @@ impl ProviderQueue {
 
     /// Whether any row of this kind already waits for the target.
     pub(crate) fn has_target(&self, kind: &str, target_id: &str) -> Result<bool, String> {
-        self.conn
-            .lock()
-            .map_err(|e| e.to_string())?
+        self.lock()?
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM provider_queue WHERE kind=?1 AND target_id=?2)",
                 [kind, target_id],
@@ -123,7 +129,7 @@ impl ProviderQueue {
     }
 
     pub(crate) fn is_first(&self, item: &QueuedItem) -> Result<bool, String> {
-        self.conn.lock().map_err(|e| e.to_string())?.query_row(
+        self.lock()?.query_row(
             "SELECT id = (SELECT id FROM provider_queue WHERE provider_id=?1 ORDER BY enqueued_at, id LIMIT 1)
              FROM provider_queue WHERE id=?2",
             params![item.provider_id, item.id], |row| row.get::<_, bool>(0),
@@ -132,9 +138,7 @@ impl ProviderQueue {
     }
 
     pub(crate) fn contains(&self, id: &str) -> Result<bool, String> {
-        self.conn
-            .lock()
-            .map_err(|e| e.to_string())?
+        self.lock()?
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM provider_queue WHERE id=?1)",
                 [id],
@@ -144,9 +148,7 @@ impl ProviderQueue {
     }
 
     pub(crate) fn head(&self, provider_id: &str) -> Result<Option<QueuedItem>, String> {
-        self.conn
-            .lock()
-            .map_err(|e| e.to_string())?
+        self.lock()?
             .query_row(
                 "SELECT id, provider_id, kind, target_id, project_id, enqueued_at
              FROM provider_queue WHERE provider_id=?1 ORDER BY enqueued_at, id LIMIT 1",
@@ -165,10 +167,7 @@ impl ProviderQueue {
         provider: &str,
     ) -> Result<Option<crate::concurrency::OwnedPermit>, crate::concurrency::GateError> {
         use crate::concurrency::GateError;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|error| GateError::Persist(error.to_string()))?;
+        let conn = self.lock().map_err(GateError::Persist)?;
         let queued: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM provider_queue WHERE provider_id=?1)",
@@ -203,9 +202,7 @@ impl ProviderQueue {
     }
 
     fn insert(&self, item: &QueuedItem) -> Result<(), String> {
-        self.conn
-            .lock()
-            .map_err(|e| e.to_string())?
+        self.lock()?
             .execute(
                 "INSERT INTO provider_queue (id, provider_id, kind, target_id, project_id, enqueued_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO NOTHING",
@@ -224,7 +221,7 @@ impl ProviderQueue {
 
     /// Pop the oldest item for a provider, FIFO. None when the queue is empty.
     pub fn dequeue(&self, provider_id: &str) -> Result<Option<QueuedItem>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.lock()?;
         conn.query_row(
             "DELETE FROM provider_queue WHERE id = (
                  SELECT id FROM provider_queue WHERE provider_id = ?1
@@ -240,7 +237,7 @@ impl ProviderQueue {
 
     /// Peek without popping: the queue depth per provider, for the UI.
     pub fn depth(&self, provider_id: &str) -> Result<u64, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.lock()?;
         conn.query_row(
             "SELECT COUNT(*) FROM provider_queue WHERE provider_id = ?1",
             params![provider_id],
@@ -252,7 +249,7 @@ impl ProviderQueue {
 
     /// Depth for every provider that has queued work.
     pub fn depths(&self) -> Result<Vec<(String, u64)>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.lock()?;
         let mut stmt = conn
             .prepare("SELECT provider_id, COUNT(*) FROM provider_queue GROUP BY provider_id ORDER BY provider_id")
             .map_err(|e| e.to_string())?;
@@ -267,7 +264,7 @@ impl ProviderQueue {
 
     /// Every queued item for a provider, oldest first (the drain order).
     pub fn items(&self, provider_id: &str) -> Result<Vec<QueuedItem>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, provider_id, kind, target_id, project_id, enqueued_at
@@ -284,9 +281,7 @@ impl ProviderQueue {
     /// Drop every queued row of one kind for a target that no longer exists
     /// or must not run, such as a deleted schedule or an archived card.
     pub fn remove_target(&self, kind: &str, target_id: &str) -> Result<usize, String> {
-        self.conn
-            .lock()
-            .map_err(|e| e.to_string())?
+        self.lock()?
             .execute(
                 "DELETE FROM provider_queue WHERE kind = ?1 AND target_id = ?2",
                 params![kind, target_id],
@@ -297,9 +292,7 @@ impl ProviderQueue {
     /// Remove one row and return it, so the caller owns it. None when it is
     /// already gone.
     pub(crate) fn take(&self, id: &str) -> Result<Option<QueuedItem>, String> {
-        self.conn
-            .lock()
-            .map_err(|e| e.to_string())?
+        self.lock()?
             .query_row(
                 "DELETE FROM provider_queue WHERE id = ?1
                  RETURNING id, provider_id, kind, target_id, project_id, enqueued_at",
@@ -312,7 +305,7 @@ impl ProviderQueue {
 
     /// Remove a queued item by id (operator cancellation).
     pub fn remove(&self, id: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.lock()?;
         let changed = conn
             .execute("DELETE FROM provider_queue WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -341,4 +334,41 @@ pub fn item_view(item: &QueuedItem) -> serde_json::Value {
         "project_id": item.project_id,
         "enqueued_at": item.enqueued_at,
     })
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    fn poison(run: impl FnOnce() + Send) {
+        std::thread::scope(|scope| assert!(scope.spawn(run).join().is_err()));
+    }
+
+    #[test]
+    fn a_panic_under_the_store_lock_leaves_the_store_usable() {
+        let queue = ProviderQueue::open_in_memory().unwrap();
+
+        queue
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE poison_probe(x)")
+            .unwrap();
+        poison(|| {
+            let mut conn = queue.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO poison_probe VALUES (1)", [])
+                .unwrap();
+            panic!("injected panic");
+        });
+        queue
+            .enqueue("provider", "card", "card", "project")
+            .unwrap();
+        assert_eq!(queue.depth("provider").unwrap(), 1);
+        let rows: i64 = queue
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM poison_probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
 }
