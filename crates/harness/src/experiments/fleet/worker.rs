@@ -892,6 +892,23 @@ fn execute(
         ),
     };
     let flags = Arc::new(RunFlags::default());
+    // The control channel is watched from before the first lease wait: a
+    // cancel stops a wait or the job, and a lost controller is a disconnect.
+    {
+        let flags = Arc::clone(&flags);
+        std::thread::spawn(move || loop {
+            match reader.recv() {
+                Ok(Some(Msg::Cancel { .. })) => {
+                    flags.canceled.store(true, Ordering::SeqCst);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    flags.disconnected.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+    }
     let stop = {
         let flags = Arc::clone(&flags);
         move || {
@@ -924,19 +941,26 @@ fn execute(
             |_position, _eta, _reason| {},
         ) {
             Ok(ticket) => {
-                send(
-                    writer,
-                    &Msg::Lease {
-                        attempt: attempt.into(),
-                        resource: label.into(),
-                        ticket: ticket.ticket.clone(),
-                    },
-                )?;
+                // Held before the report, so that a failed send releases it.
+                let id = ticket.ticket.clone();
                 held.push(lease::Ticket {
                     resource: label.into(),
                     ticket: ticket.ticket,
                 });
+                let sent = send(
+                    writer,
+                    &Msg::Lease {
+                        attempt: attempt.into(),
+                        resource: label.into(),
+                        ticket: id,
+                    },
+                );
+                if sent.is_err() {
+                    flags.disconnected.store(true, Ordering::SeqCst);
+                    break;
+                }
             }
+            Err(_) if stop() => break,
             Err(err) => {
                 let _ = send(
                     writer,
@@ -954,7 +978,40 @@ fn execute(
     // START inside the lease, immediately before dispatch.
     if stop() {
         release_held(queue.as_ref(), writer, &mut held, attempt);
-        return Err("Approval expired or job cancelled during lease wait.".into());
+        let canceled = flags.canceled.load(Ordering::SeqCst);
+        if !canceled && !flags.disconnected.load(Ordering::SeqCst) {
+            let _ = send(
+                writer,
+                &Msg::Fault {
+                    attempt: Some(attempt.into()),
+                    message: "the approval expired during the lease wait".into(),
+                },
+            );
+            return Ok(EXIT_INTERNAL);
+        }
+        // Nothing ran. Record that first, for a controller that is gone.
+        let error = "canceled before the start".to_string();
+        state.phase = "terminal".into();
+        state.outcome = Some(Outcome::Canceled.as_str().into());
+        state.gpu_seconds = Some(0);
+        state.error = Some(error.clone());
+        state.updated_at = epoch();
+        state.save(&options.root)?;
+        let _ = send(
+            writer,
+            &Msg::Done {
+                attempt: attempt.into(),
+                outcome: Outcome::Canceled,
+                exit_code: None,
+                gpu_seconds: 0,
+                start_epoch: None,
+                end_epoch: None,
+                error: Some(error),
+                artifacts: vec![],
+                leases: vec![],
+            },
+        );
+        return Ok(EXIT_CANCELED);
     }
     let start = epoch();
     state.start_epoch = Some(start);
@@ -1018,28 +1075,6 @@ fn execute(
         .spawn()
         .map_err(|e| format!("verifier spawn failed: {e}"))?;
     flags.job_running.store(true, Ordering::SeqCst);
-
-    // The control channel stays watched for the whole run: a cancel aborts
-    // the job through the enforcer, and a lost controller is a disconnect.
-    {
-        let flags = Arc::clone(&flags);
-        std::thread::spawn(move || loop {
-            match reader.recv() {
-                Ok(Some(Msg::Cancel { .. })) => {
-                    flags.canceled.store(true, Ordering::SeqCst);
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    flags.disconnected.store(true, Ordering::SeqCst);
-                    return;
-                }
-                Err(_) => {
-                    flags.disconnected.store(true, Ordering::SeqCst);
-                    return;
-                }
-            }
-        });
-    }
 
     // Watchdog: enforce the budget and escalate cancel, timeout, disconnect.
     {

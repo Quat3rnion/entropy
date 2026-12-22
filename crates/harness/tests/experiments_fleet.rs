@@ -974,3 +974,148 @@ fn a_local_worker_gets_its_token_on_a_pipe() {
     assert!(!read("argv").contains("e2e-token"), "{}", read("argv"));
     assert_eq!(read("stdin").trim(), "e2e-token-0123456789abcdef");
 }
+
+/// A queue that never grants. It logs each call and ends the ticket after
+/// about one minute, so a worker that ignores the controller still exits.
+fn busy_queue(path: &Path, log: &Path) {
+    write_exec(
+        path,
+        &format!(
+            r#"#!/bin/sh
+echo "$@" >> {log}
+case "$1" in
+  acquire) echo '{{"status":"waiting","ticket":{{"id":"busy-ticket"}}}}'; exit 75 ;;
+  wait)
+    sleep 0.2
+    [ "$(grep -c '^wait' {log})" -lt 300 ] || exit 1
+    echo '{{"status":"waiting","ticket":{{"id":"busy-ticket"}}}}'; exit 75 ;;
+esac
+exit 0
+"#,
+            log = log.display()
+        ),
+    );
+}
+
+fn queued(log: &Path) -> bool {
+    std::fs::read_to_string(log).is_ok_and(|calls| calls.lines().any(|c| c.starts_with("wait")))
+}
+
+#[test]
+fn a_cancel_during_the_lease_wait_ends_the_attempt_without_gpu_time() {
+    let worker = format!("lease-cancel-{}", std::process::id());
+    let verifier = format!("lease-cancel-verifier-{}", std::process::id());
+    let attempt = format!("lease-cancel-attempt-{}", std::process::id());
+    let (c, _) = setup(&worker, &verifier, 0, true);
+    let log = c.dir.join("queue-calls");
+    busy_queue(&c.dir.join("fake-queue"), &log);
+    let job = job_json(&worker, &verifier, &attempt);
+    let evidence = fleet::dispatch(&c, &job, &mut || {
+        if queued(&log) {
+            Err("The attempt was cancelled.".into())
+        } else {
+            Ok(())
+        }
+    })
+    .expect("a cancel during the lease wait has a terminal handoff");
+    assert_eq!(evidence["state"], "canceled", "{evidence}");
+    assert_eq!(evidence["gpu_seconds"], 0, "{evidence}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("cancel --ticket busy-ticket"), "{calls}");
+}
+
+#[test]
+fn an_approval_that_expires_during_the_lease_wait_ends_without_gpu_time() {
+    let worker = format!("lease-expiry-{}", std::process::id());
+    let verifier = format!("lease-expiry-verifier-{}", std::process::id());
+    let attempt = format!("lease-expiry-attempt-{}", std::process::id());
+    let (c, _) = setup(&worker, &verifier, 0, true);
+    let log = c.dir.join("queue-calls");
+    busy_queue(&c.dir.join("fake-queue"), &log);
+    let mut job = job_json(&worker, &verifier, &attempt);
+    // The 10 second job stops fitting after about 10 seconds of waiting.
+    job["contract"]["deadline"] = json!(chrono::Utc::now().timestamp() + 20);
+    let evidence = fleet::dispatch(&c, &job, &mut || Ok(()))
+        .expect("an expiry during the lease wait has a terminal handoff");
+    assert_eq!(evidence["state"], "failed", "{evidence}");
+    assert_eq!(evidence["gpu_seconds"], 0, "{evidence}");
+    assert_eq!(
+        evidence["error"], "the approval expired during the lease wait",
+        "{evidence}"
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("cancel --ticket busy-ticket"), "{calls}");
+}
+
+#[test]
+fn a_disconnect_during_the_lease_wait_releases_the_queue_place() {
+    let pid = std::process::id();
+    let base = Controller::scratch("fleet-lw");
+    private_dir(&base.join("worker").join("verifiers"));
+    let worker_root = base.join("worker");
+    let count_file = base.join("verifier-runs");
+    let proxy_path = base.join("proxy.sock");
+    let log = base.join("queue-calls");
+    let queue = base.join("queue");
+    busy_queue(&queue, &log);
+    let c = Controller::open_fixture(&Controller::scratch("fleelw"), 1).expect("controller");
+    let dir = c.dir.clone();
+    let worker = format!("lw-out-{pid}");
+    let token = "lw-token-0123456789abcdef";
+    let verifier = fat_verifier(&worker_root, &count_file);
+    let digest = harness::experiments::fleet::artifacts::sha256_hex(
+        &std::fs::read(worker_root.join("verifiers").join(&verifier)).expect("read verifier"),
+    );
+    fleet::register_worker(
+        &c,
+        &json!({"id": worker, "kind": "outbound", "token": token, "queue": queue,
+            "verifiers": {verifier.clone(): digest}}),
+    )
+    .expect("register worker");
+    let _inbound = fleet::serve_inbound(&c).expect("inbound listener");
+    let listener_path = dir.join("experiments").join("fleet").join("inbound.sock");
+    let attempt = format!("lw-attempt-{pid}");
+    let job = job_json(&worker, &verifier, &attempt);
+    let gate = dir
+        .join("experiments/fleet/attempts")
+        .join(&attempt)
+        .join("bundle/JOB.json");
+    let mut proxy = start_proxy(&proxy_path, &listener_path, &gate);
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_entropy-experiment-worker"))
+        .args(["--transport", "outbound", "--worker-id", &worker])
+        .arg("--endpoint")
+        .arg(format!("unix:{}", proxy_path.display()))
+        .arg("--root")
+        .arg(&worker_root)
+        .arg("--queue")
+        .arg(&queue)
+        .env(harness::experiments::fleet::worker::TOKEN_ENV, token)
+        .spawn()
+        .expect("spawn worker");
+    let watcher = {
+        let log = log.clone();
+        std::thread::spawn(move || {
+            for _ in 0..6000 {
+                if queued(&log) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            proxy.kill();
+        })
+    };
+    let dispatched = fleet::dispatch(&c, &job, &mut || Ok(()));
+    watcher.join().unwrap();
+    assert!(dispatched.is_err(), "{dispatched:?}");
+    child.wait().expect("wait worker");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("cancel --ticket busy-ticket"), "{calls}");
+    assert!(!count_file.exists(), "the verifier ran");
+    let proof: Value = serde_json::from_str(
+        &std::fs::read_to_string(worker_root.join(&attempt).join("state.json")).expect("state"),
+    )
+    .expect("state json");
+    assert_eq!(proof["phase"], "terminal", "{proof}");
+    assert_eq!(proof["outcome"], "canceled", "{proof}");
+    assert_eq!(proof["gpu_seconds"], 0, "{proof}");
+}

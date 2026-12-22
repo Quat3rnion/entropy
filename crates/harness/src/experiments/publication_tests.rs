@@ -103,6 +103,10 @@ impl Experiment {
     }
 
     fn measure_and_finish(&self) {
+        self.measure_with_guard(1.0);
+    }
+
+    fn measure_with_guard(&self, guard_ratio: f64) {
         let c = &self.flow.api.controller;
         let card = &self.flow.card;
         let view = self.call(json!({"op":"inspect","card":card})).unwrap();
@@ -115,11 +119,11 @@ impl Experiment {
             let job = json!({"id":id,"project":self.project,"card":card,"variant":"one",
                 "revision":revision,"patch":PATCH,"contract":contract,"key":id,"actor":"owner",
                 "policy_pin":exp["policy_pin"]});
-            let guard = json!({"1x37":{"ratio":1.0,"passed":true}});
+            let guard = json!({"1x37":{"ratio":guard_ratio,"passed":true}});
             let result = json!({"state":"completed","valid":true,"session_pass":true,"control":false,
                 "replayed":false,"reconciled":false,"cancelled":false,"attempt_id":id,"job_id":id,
                 "variant":"one","revision":revision,"guards":guard,
-                "timings":{"1x2304":{"ratio":0.8,"passed":true,"ranges_separated":true},"1x37":{"ratio":1.0}}});
+                "timings":{"1x2304":{"ratio":0.8,"passed":true,"ranges_separated":true},"1x37":{"ratio":guard_ratio}}});
             board_sql(
                 c,
                 "INSERT INTO experiment_attempts(id,card,effect_key,worker,actor,job,state,heartbeat,charge,result)
@@ -455,4 +459,18 @@ forge_test!(
 forge_test!(
     refresh_runs_git_without_the_board_lock,
     refresh_runs_git_without_the_lock
+);
+
+/// 1.02 - 1.0 does not survive a JSON round trip with the same bits.
+fn inexact_guard_regression(dir: &Path) {
+    let mut experiment = Experiment::finished(dir);
+    experiment.measure_with_guard(1.02);
+    let (status, body) = experiment.approve_review();
+    assert_eq!(status, 200, "{body}");
+    let state = experiment.pass();
+    assert_eq!(state["state"], "pr_open", "{state}");
+}
+forge_test!(
+    a_winner_with_an_inexact_guard_regression_stays_publishable,
+    inexact_guard_regression
 );

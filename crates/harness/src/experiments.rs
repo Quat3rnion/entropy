@@ -1255,10 +1255,9 @@ pub(crate) fn publication_binding(
             &runs::list(conn, card)?,
             target.then_some(&git.head),
         )?;
-        if preview["eligible"] != true
-            || preview["pin"] != decision["preview"]
-            || preview["winner"] != decision["winner"]
-        {
+        // The pin covers the winner. Do not compare the stored floats: their
+        // JSON round trip can change the last digit.
+        if preview["eligible"] != true || preview["pin"] != decision["preview"] {
             return Err("Experiment winner or target changed. Publication blocked.".into());
         }
         let contract = exp.contract.as_ref().ok_or("Missing approval.")?;
