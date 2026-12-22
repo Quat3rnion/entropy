@@ -96,19 +96,7 @@ impl Board {
             if let Some(child) = dependent {
                 return Err(conflict(&format!("Card {child} depends on this closed card. Remove the dependency before reopening it.")));
             }
-            // Keep the old handoff as history, not as proof for a new run.
-            let handoff: Option<String> = tx.query_row(
-                "SELECT json_object('summary',summary,'metadata_json',metadata_json,'created_at',created_at) FROM card_handoffs WHERE card_id=?1",
-                [id], |r| r.get(0)
-            ).optional().map_err(board_io)?;
-            Self::event(
-                &tx,
-                id,
-                "card.reopened",
-                handoff.as_deref().unwrap_or(from.as_str()),
-            )?;
-            tx.execute("DELETE FROM card_handoffs WHERE card_id=?1", [id])
-                .map_err(board_io)?;
+            Self::retire_handoff(&tx, id, Some(from))?;
         }
         if to == Ready {
             Self::release_hold_in(&tx, id)?;

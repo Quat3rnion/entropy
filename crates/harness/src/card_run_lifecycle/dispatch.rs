@@ -783,9 +783,11 @@ impl Controller {
         Ok(())
     }
 
-    /// Settle exactly the attempt that the failed run reserved. True when
-    /// the operator was told; false when the run already recorded its outcome
-    /// or the card moved on. `unproven` leaves the attempt open.
+    /// Settle exactly the attempt that the failed run reserved. True when the
+    /// attempt is closed or the operator was told; false when the run already
+    /// recorded its outcome. A card that left Running (pause, cancel, block)
+    /// closes its attempt as an operator stop. `unproven` leaves the attempt
+    /// open.
     pub(super) fn settle_failed_worker(
         &self,
         card_id: &str,
@@ -804,12 +806,15 @@ impl Controller {
         else {
             return Ok(false);
         };
+        let running = || -> Result<bool, String> {
+            let card = self.board.card(card_id).map_err(|e| e.to_string())?;
+            Ok(card.status == CardStatus::Running)
+        };
         if !self
             .board
             .has_open_tracked_attempt(&attempt.id)
             .map_err(|e| e.to_string())?
-            || self.board.card(card_id).map_err(|e| e.to_string())?.status != CardStatus::Running
-            || self.stopped_by_operator(&attempt)?
+            || (running()? && self.stopped_by_operator(&attempt)?)
         {
             return Ok(false);
         }
@@ -831,12 +836,26 @@ impl Controller {
             self.report_left_open(&attempt, &why)?;
             return Ok(true);
         }
-        let reason = if automatic {
-            STOPPED_WORKER
-        } else {
-            STOPPED_RUN
-        };
-        self.settle_attempt(&attempt, reason, Some(&error))
+        if running()? {
+            let reason = if automatic {
+                STOPPED_WORKER
+            } else {
+                STOPPED_RUN
+            };
+            if self.settle_attempt(&attempt, reason, Some(&error))? {
+                return Ok(true);
+            }
+            // The operator can move the card while the settlement waits.
+            if running()? {
+                return Ok(false);
+            }
+        }
+        let session = self
+            .board
+            .run_session(&attempt.id)
+            .map_err(|e| e.to_string())?;
+        super::execute::dispatched_error(self, card_id, &attempt.id, session.as_deref(), error)?;
+        Ok(true)
     }
 
     /// Why the ended worker of this attempt can still write, if it can. A
@@ -875,13 +894,27 @@ impl Controller {
             return Ok(());
         }
         let card = self.board.card(&attempt.card_id).map_err(err)?;
+        let (heading, message) = if card.status == CardStatus::Running {
+            (
+                "Running card needs a release",
+                format!(
+                    "\"{}\" is still Running. {why}, so the attempt stays open. Inspect it, then release the card.",
+                    card.title
+                ),
+            )
+        } else {
+            (
+                "Stopped card keeps an open attempt",
+                format!(
+                    "\"{}\" stopped. {why}, so the attempt stays open and the card cannot run again. Inspect it.",
+                    card.title
+                ),
+            )
+        };
         self.notifications.append(
             NotificationKind::Warning,
-            "Running card needs a release",
-            &format!(
-                "\"{}\" is still Running. {why}, so the attempt stays open. Inspect it, then release the card.",
-                card.title
-            ),
+            heading,
+            &message,
             Some(&card.id),
             None,
         )?;

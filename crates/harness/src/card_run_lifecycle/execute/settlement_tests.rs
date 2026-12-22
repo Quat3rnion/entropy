@@ -556,3 +556,173 @@ fn the_legacy_sweep_checks_a_lowered_attempt_limit_first() {
     assert!(f.c.board.attempts(&card).unwrap().is_empty());
     assert_eq!(f.c.board.card(&card).unwrap().status, CardStatus::Ready);
 }
+
+fn operator(c: &Arc<Controller>, card: &str, action: &str) {
+    let (status, text) = crate::server::Api::new(c.clone()).handle(
+        "POST",
+        &format!("/api/cards/{card}/{action}"),
+        "",
+    );
+    assert_eq!(status, 200, "{text}");
+}
+
+/// A run during which the operator pauses the card.
+fn paused_run(c: &Arc<Controller>, card: &str) -> CardRunPolicy {
+    let (c, card) = (c.clone(), card.to_owned());
+    CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            operator(&c, &card, "pause");
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                ModelResponse::Text("Done.".into()),
+            ]))])
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_paused_manual_run_frees_the_card_for_the_next_run() {
+    let f = fixture("settle-paused-manual");
+    let card = f.card();
+    let _ = run_card(&f.c, &card, &paused_run(&f.c, &card));
+    assert!(f.open(&card).is_empty(), "the attempt is still open");
+    assert_eq!(f.c.board.card(&card).unwrap().status, CardStatus::Paused);
+    assert_eq!(f.c.board.active_dispatch_slots(&f.project).unwrap(), 0);
+    operator(&f.c, &card, "resume");
+    let outcome = run_card(&f.c, &card, &scripted(&f.c, |_| {})).unwrap();
+    assert_eq!(
+        f.c.board.attempts(&card).unwrap().len(),
+        2,
+        "a new attempt is reserved: {outcome:?}"
+    );
+    assert!(f.open(&card).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_paused_unconfined_run_with_a_live_process_stays_open() {
+    let f = fixture("settle-paused-live");
+    f.sandbox_off();
+    let card = f.card();
+    let _worker = Worker::in_directory(&f._repo.root);
+    let _ = run_card(&f.c, &card, &paused_run(&f.c, &card));
+    assert_eq!(f.open(&card).len(), 1, "a process can still write");
+    assert_eq!(f.notes(&card, "Stopped card keeps an open attempt"), 1);
+}
+
+#[test]
+fn a_paused_autonomous_run_frees_the_card_for_the_next_run() {
+    use crate::agents::{AgentDefinition, AgentScope};
+    use crate::model_routing::{ModelRoute, ModelTarget};
+    use tiny_http::{Response, Server};
+
+    let repo = DisposableRepo::new("settle-paused-auto");
+    let c =
+        Arc::new(Controller::open_fixture(&Controller::scratch("settle-paused-auto"), 1).unwrap());
+    let project = c.board.create_project("Settlement").unwrap().id;
+    crate::git_projects::locate(&c.board, &project, repo.root.to_str().unwrap()).unwrap();
+    let reviewer = AgentDefinition {
+        name: "independent-reviewer".into(),
+        soul_md: String::new(),
+        system_prompt: "Review the candidate.".into(),
+        model: String::new(),
+        planner_model: None,
+        editor_model: None,
+        tool_allow: vec![],
+        scope: AgentScope::Project(project.clone()),
+    };
+    c.agents.upsert(&reviewer).unwrap();
+    let profile = c
+        .save_profile(
+            &project,
+            None,
+            crate::profiles::ProfileConfig {
+                name: "Reviewer".into(),
+                agent: Some(reviewer.name),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let settings = ProjectSettings {
+        auto_triage: true,
+        auto_review_binding: Some(c.auto_review_identity(&project, &profile.id).unwrap().2),
+        auto_review_profile: Some(profile.id),
+        local_only: true,
+        verification_command: Some("true".into()),
+        ..Default::default()
+    };
+    c.board.set_project_settings(&project, &settings).unwrap();
+    let card = c
+        .board
+        .create_triage_card(&project, "Fix total", "Sum the rows.", 0)
+        .unwrap()
+        .id;
+    let triage = c
+        .board
+        .claim_auto_triage(&c.board.card(&card).unwrap())
+        .unwrap()
+        .unwrap();
+    let decision = crate::auto_triage::decision::Decision::parse(
+        r#"{"kind":"single","specification":{"goal":"Fix total","approach":"Sum rows","acceptance_checks":["Total is correct"]}}"#,
+    )
+    .unwrap();
+    c.board.apply_auto_triage(&triage, &decision).unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let provider = c
+        .providers
+        .create(
+            "local",
+            crate::provider_config::ProviderKind::Local,
+            "fixture",
+            Some(&format!("http://{}", server.server_addr())),
+            crate::provider_config::AuthSource::None,
+        )
+        .unwrap();
+    c.routes
+        .upsert(&ModelRoute {
+            key: card.clone(),
+            project_id: Some(project.clone()),
+            primary: ModelTarget {
+                provider_id: provider.id,
+                model: "fixture".into(),
+            },
+            fallbacks: vec![],
+        })
+        .unwrap();
+    let (pauser, paused) = (c.clone(), card.clone());
+    std::thread::spawn(move || {
+        for (index, mut request) in server.incoming_requests().enumerate() {
+            std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+            if index == 0 {
+                operator(&pauser, &paused, "pause");
+            }
+            let _ = request.respond(Response::from_string(
+                r#"{"choices":[{"message":{"content":"Done."}}]}"#,
+            ));
+        }
+    });
+    let run = || {
+        run_card_autonomous(
+            &c,
+            &card,
+            &CardRunPolicy::default(),
+            &settings,
+            &RunClaim::default(),
+        )
+    };
+    let open = || {
+        let attempts = c.board.attempts(&card).unwrap();
+        attempts.iter().filter(|a| a.finished_at.is_none()).count()
+    };
+    let _ = run();
+    assert_eq!(open(), 0, "the attempt is still open");
+    assert_eq!(c.board.card(&card).unwrap().status, CardStatus::Paused);
+    operator(&c, &card, "resume");
+    let outcome = run();
+    assert_eq!(
+        c.board.attempts(&card).unwrap().len(),
+        2,
+        "a new attempt is reserved: {outcome:?}"
+    );
+    assert_eq!(open(), 0);
+}

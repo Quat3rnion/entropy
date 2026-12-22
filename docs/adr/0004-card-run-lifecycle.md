@@ -33,6 +33,11 @@ terminal status before closing the attempt. Apply those records after the
 commit. Startup and sweeps reconcile a lagging projection without running
 an adapter, moving the lifecycle backward, or overriding an operator stop.
 
+When a card leaves Running while its worker runs, the controller closes the
+attempt as an operator stop, after it proves that the worker cannot write. If
+it cannot prove this, the attempt stays open and the operator receives one
+notification.
+
 Keep worker heartbeats and the terminal handoff. Keep the existing board
 block, queue, grant, and unblock paths. A resumed queued model phase has a
 new attempt. The old attempt and its effect keys are not reused. Attempts

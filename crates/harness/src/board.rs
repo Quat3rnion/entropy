@@ -506,6 +506,8 @@ impl Board {
                  at TEXT NOT NULL, card_id TEXT NOT NULL,
                  kind TEXT NOT NULL, detail TEXT NOT NULL
               );
+              -- Per-card event reads must not scan the whole log.
+              CREATE INDEX IF NOT EXISTS events_card ON events(card_id, seq);
               CREATE TABLE IF NOT EXISTS card_specs (
                   card_id TEXT PRIMARY KEY, goal TEXT NOT NULL,
                   approach TEXT NOT NULL, acceptance TEXT NOT NULL
@@ -2116,6 +2118,8 @@ impl Board {
             })?,
         };
         Self::check_completion_contract(conn, id, &passed)?;
+        // A card that an older version requeued can still hold a handoff.
+        Self::retire_handoff(conn, id, None)?;
         conn.execute(
             "INSERT INTO card_handoffs (card_id, summary, metadata_json, created_at)
              VALUES (?1, ?2, ?3, ?4)",
@@ -2128,6 +2132,29 @@ impl Board {
         Self::move_card(conn, card, CardStatus::Done, "card.done", "done")?;
         Self::close_open_attempts(conn, card)?;
         Self::release_children(conn, &card.id)
+    }
+
+    /// Keep the old handoff as history, not as proof for a new run. `from`
+    /// records the reopen of a card that has no handoff.
+    fn retire_handoff(
+        conn: &Connection,
+        card_id: &str,
+        from: Option<CardStatus>,
+    ) -> Result<(), BoardError> {
+        let handoff: Option<String> = conn
+            .query_row(
+                "SELECT json_object('summary',summary,'metadata_json',metadata_json,'created_at',created_at) FROM card_handoffs WHERE card_id=?1",
+                [card_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(board_io)?;
+        if let Some(detail) = handoff.as_deref().or(from.map(CardStatus::as_str)) {
+            Self::event(conn, card_id, "card.reopened", detail)?;
+            conn.execute("DELETE FROM card_handoffs WHERE card_id=?1", [card_id])
+                .map_err(board_io)?;
+        }
+        Ok(())
     }
 
     /// Completion is a terminal handoff for any run that still holds the card
@@ -3398,5 +3425,39 @@ mod poison_tests {
             .query_row("SELECT COUNT(*) FROM poison_probe", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+}
+
+#[cfg(test)]
+mod event_index_tests {
+    use super::*;
+
+    #[test]
+    fn per_card_event_reads_use_the_card_index() {
+        let dir = crate::controller::Controller::scratch("events-card-index");
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = Board::open(&dir.join("board.db")).unwrap();
+        let conn = board.lock().unwrap();
+        for query in [
+            // The dispatch hold, read for every card of the board.
+            "SELECT kind FROM events WHERE card_id = ?1
+             AND kind IN ('dispatch.hold', 'dispatch.hold_cleared') ORDER BY seq DESC LIMIT 1",
+            "SELECT detail FROM events WHERE card_id=?1 AND kind='attempt.run_outcome'
+             ORDER BY seq DESC LIMIT 1",
+            "SELECT kind, detail FROM events WHERE card_id=?1 ORDER BY seq",
+            "SELECT MAX(seq) FROM events WHERE card_id=?1 AND kind='attempt.reserved'",
+        ] {
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                .unwrap()
+                .query_map(["card"], |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                plan.iter().any(|step| step.contains("events_card")),
+                "{query}: {plan:?}"
+            );
+        }
     }
 }

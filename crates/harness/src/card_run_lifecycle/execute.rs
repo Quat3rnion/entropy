@@ -1274,7 +1274,7 @@ pub(super) fn run_dispatched_card(
     )
 }
 
-fn dispatched_error(
+pub(super) fn dispatched_error(
     controller: &crate::controller::Controller,
     card_id: &str,
     attempt: &str,

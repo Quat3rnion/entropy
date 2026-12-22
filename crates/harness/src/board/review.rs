@@ -360,6 +360,9 @@ impl Board {
         tx.execute("DELETE FROM review_manual_queue WHERE card_id=?1", [id])
             .map_err(board_io)?;
         Self::event(&tx, id, "forge.feed_rework", quoted)?;
+        if card.status == CardStatus::Done {
+            Self::retire_handoff(&tx, id, Some(card.status))?;
+        }
         Self::move_card(
             &tx,
             &mut card,
@@ -955,4 +958,88 @@ fn diff_path(path: &str) -> Option<String> {
     path.strip_prefix("a/")
         .or_else(|| path.strip_prefix("b/"))
         .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod reopened_handoff_tests {
+    use super::*;
+    use crate::forge::ForgeKind;
+    use crate::forge_feed::{Activity, EventKind, Item};
+    use crate::forge_store::ForgeLinkKind;
+
+    fn card(name: &str) -> (Board, String) {
+        let dir = crate::controller::Controller::scratch(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = Board::open(&dir.join("board.db")).unwrap();
+        let project = board.create_project("demo").unwrap().id;
+        let card = board.create_card(&project, "work", "", 0, &[]).unwrap().id;
+        board.ready(&card).unwrap();
+        (board, card)
+    }
+
+    fn finish(board: &Board, card: &str, summary: &str) {
+        board
+            .transition(card, CardStatus::Running, "card.dispatched")
+            .unwrap();
+        board.complete(card, summary, "{}", true).unwrap();
+    }
+
+    fn reopened(board: &Board, card: &str) -> Vec<String> {
+        board
+            .events(card)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "card.reopened")
+            .map(|event| event.detail)
+            .collect()
+    }
+
+    #[test]
+    fn a_done_card_that_forge_feedback_requeues_can_complete_again() {
+        let (board, card) = card("forge-rework-done");
+        finish(&board, &card, "first handoff");
+        let url = "https://github.com/example/repo/pull/1";
+        let feedback = Activity {
+            id: "changes".into(),
+            item: Item {
+                forge: ForgeKind::GitHub,
+                host: "github.com".into(),
+                repo: "example/repo".into(),
+                kind: ForgeLinkKind::MergeRequest,
+                number: 1,
+            },
+            item_url: url.into(),
+            kind: EventKind::ChangesRequested,
+            label: "Changes requested".into(),
+            author: None,
+            url: url.into(),
+            text: "Please revise.".into(),
+            at: chrono::Utc::now(),
+            not_on_allowlist: false,
+            read: false,
+        };
+        assert!(board
+            .forge_rework(&card, &feedback, "> Please revise.")
+            .unwrap());
+        let history = reopened(&board, &card);
+        assert_eq!(history.len(), 1, "{history:?}");
+        assert!(history[0].contains("first handoff"), "{history:?}");
+        finish(&board, &card, "second handoff");
+        assert_eq!(board.card(&card).unwrap().status, CardStatus::Done);
+    }
+
+    #[test]
+    fn a_stale_handoff_of_a_requeued_card_does_not_stop_its_completion() {
+        let (board, card) = card("stale-handoff");
+        board
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO card_handoffs VALUES (?1, 'old handoff', '{}', '2026-01-01T00:00:00Z')",
+                [&card],
+            )
+            .unwrap();
+        finish(&board, &card, "new handoff");
+        assert!(reopened(&board, &card)[0].contains("old handoff"));
+    }
 }
