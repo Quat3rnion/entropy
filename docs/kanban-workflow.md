@@ -73,12 +73,16 @@ The controller leaves the branch alone when:
 - the ref or the branch is a symbolic ref,
 - tracked files changed, or a filtered file looks changed (no filter runs),
 - an untracked or ignored file is where the merge adds a file,
-- a Git operation is in progress, or another worktree has the branch, or
+- a Git operation is in progress, or another worktree has the branch,
+- a card run uses the enrolled checkout, or
 - Git is older than 2.46.
 
 It holds Git's ref locks during the update. In the enrolled checkout it locks
 HEAD and the branch, then updates the files with `git read-tree`. A branch that
 is not checked out moves only while the HEAD of each worktree is locked.
+If the controller stops between the file update and the ref update, the new
+files stay staged on the old branch. No commit is lost. Run `git status`, then
+`git reset --hard` to return to the old branch tip.
 
 While this follow-up runs, automatic dispatch of the project waits. A manual
 Run does not wait. If it creates a worktree then, the card records the event

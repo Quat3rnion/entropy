@@ -19,17 +19,17 @@ An experiment tests one hypothesis on an existing card. Each contributor edits a
 
 Experiments are off by default. For the local CLI, set `ENTROPY_TOKEN` to your session token. Keep the token out of command arguments, chat and project files.
 
-1. As an Owner, run `entropy-cli experiment enable --dir <state-dir> --project <project>`.
-2. Run `entropy-cli experiment request --dir <state-dir> --project <project>` with one JSON object on standard input. For example: `{"op":"create","card":"<card>","hypothesis":"Remove single-row address calculations"}`.
-3. Run `entropy-cli experiment inspect --dir <state-dir> --project <project> --card <card>`. Check the hypothesis and the variant revisions. A missing measurement is not a pass.
+1. As an Owner, run `entropy experiment enable --dir <state-dir> --project <project>`.
+2. Run `entropy experiment request --dir <state-dir> --project <project>` with one JSON object on standard input. For example: `{"op":"create","card":"<card>","hypothesis":"Remove single-row address calculations"}`.
+3. Run `entropy experiment inspect --dir <state-dir> --project <project> --card <card>`. Check the hypothesis and the variant revisions. A missing measurement is not a pass.
 
-To check historical results, use `entropy-cli experiment import --dir <state-dir> --project <project> --card <card> --bundle <proof-dir>`. Supply the extracted directory that contains `SHA256SUMS`, not an archive file. Use the returned proof ID with `entropy-cli experiment replay --dir <state-dir> --project <project> --card <card> --id <proof-id>`.
+To check historical results, use `entropy experiment import --dir <state-dir> --project <project> --card <card> --bundle <proof-dir>`. Supply the extracted directory that contains `SHA256SUMS`, not an archive file. Use the returned proof ID with `entropy experiment replay --dir <state-dir> --project <project> --card <card> --id <proof-id>`.
 
 Replay checks the stored files and recomputes the results without executing the imported job. Archived results remain available for replay. An imported result cannot authorize publication.
 
 To remove a hypothesis from a card, the project owner uses `{"op":"detach","card":"<card>"}`. A card with a winner or a run in progress cannot be detached. When a project turns experiments off, its records stay, but they do not block the approval or publication of a card. They apply again when the project turns experiments on.
 
-The controller limits each record: 4 KiB for a hypothesis, comment or summary, 200 comments, 16 variants, 32 revisions for each variant, 256 KiB for a patch and 4 MiB for the whole record. A patch can change only files that exist. A variant name has at most 64 letters, digits, dots, underscores or hyphens. Comments and variants stop at 3 MiB, so that the owner can still approve and finish. To add a comment, you need the Operator role and a contributor or owner grant.
+The controller limits each record: 4 KiB for a hypothesis, comment or summary, 200 comments, 16 variants, 32 revisions for each variant, 256 KiB for a patch and 4 MiB for the whole record. A patch can change only files that exist. A variant name has at most 64 letters, digits, dots, underscores or hyphens. Comments and variants stop at 3 MiB, so that the owner can still approve and finish. To add a comment, you need the Operator role and a contributor or owner grant. The controller Owner needs no grant.
 
 ### Close an attempt that has no result
 
@@ -58,13 +58,13 @@ A measurement needs a GPU that nothing else uses, and a host where no build runs
 - `"search"`: find `resource-queue` on PATH or in `~/.local/bin` of the worker user.
 - `"none"`: measure without external leases. The controller still runs only one measurement at a time on one registered worker. It does not stop other programs, or a second worker record for the same machine, from using the GPU.
 
-Without `"queue"`, the worker uses the queue program of the fleet settings. For an SSH worker, that value is a path on the worker host. The fleet command accepts it only if the file also exists on the controller, so use `"queue"` for a path that exists only on the worker host. Start an outbound worker with `--queue` and the same choice. `entropy-cli experiment fleet` shows the choice with `{"op":"list"}`.
+Without `"queue"`, the worker uses the queue program of the fleet settings. For an SSH worker, that value is a path on the worker host. The fleet command accepts it only if the file also exists on the controller, so use `"queue"` for a path that exists only on the worker host. Start an outbound worker with `--queue` and the same choice. `entropy experiment fleet` shows the choice with `{"op":"list"}`.
 
 ### Offline AMD handbook
 
 Use `experiment request` with `{"op":"handbook","target":"gfx1151","query":"LDS"}` to search without network access. Each result gives the source, revision and type of information. Add `"snapshot":"<snapshot>"` to search the version in an attempt's contract. Agents use `handbook_search` in projects that have experiments enabled.
 
-The controller owner can run `entropy-cli experiment handbook --dir <state-dir> --project <project>` with one JSON object on standard input. Use `{"op":"setup","kit":"/path/to/.opencode/skills","sdk_bin":"/path/to/.venv/bin"}` to import the Loom skills. Select a trusted SDK directory. Entropy reads the CLI help from that directory. It does not run scripts from the skills kit.
+The controller owner can run `entropy experiment handbook --dir <state-dir> --project <project>` with one JSON object on standard input. Use `{"op":"setup","kit":"/path/to/.opencode/skills","sdk_bin":"/path/to/.venv/bin"}` to import the Loom skills. Select a trusted SDK directory. Entropy reads the CLI help from that directory. It does not run scripts from the skills kit.
 
 Use `experiment request` with `{"op":"check_command","argv":["loom-compile","--help"]}` to check CLI compatibility. This check does not authorize execution. Use the owner command with `{"op":"history"}` to list snapshots or `{"op":"rollback","snapshot":"<snapshot>"}` to restore a version and stop automatic updates.
 
