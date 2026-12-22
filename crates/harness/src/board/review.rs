@@ -206,6 +206,17 @@ fn current_snapshot(db: &Connection, card: &str) -> Result<Option<Snapshot>, Boa
     snapshot_for_attempt(db, current_attempt(db, card)?.as_deref())
 }
 
+/// Only the current review attempt can supply a commit for the winner preview.
+pub(crate) fn experiment_candidate(
+    db: &Connection,
+    card: &str,
+) -> Result<Option<(String, Value)>, BoardError> {
+    if Board::card_in(db, card)?.status != CardStatus::Review {
+        return Ok(None);
+    }
+    Ok(current_snapshot(db, card)?.map(|snapshot| (snapshot.revision, snapshot.checks)))
+}
+
 fn snapshot_for_attempt(
     db: &Connection,
     attempt: Option<&str>,
@@ -693,6 +704,19 @@ fn route_approved(
     destination: Option<crate::forge::Destination>,
     secondary: Option<crate::forge_upstreams::publication::Approved>,
 ) -> Result<(), BoardError> {
+    let binding = crate::experiments::publication_binding(
+        db,
+        &card.project_id,
+        &card.id,
+        &snapshot.revision,
+        &snapshot.checks,
+    )
+    .map_err(BoardError::ReviewConflict)?;
+    if binding.is_some() && secondary.is_some() {
+        return Err(BoardError::ReviewConflict(
+            "The experiment did not approve a secondary destination.".into(),
+        ));
+    }
     if policy == Policy::PatchOnly || crate::delegation::is_delegated(card) {
         let passed: Vec<_> = ["regression", "base"]
             .into_iter()
@@ -711,6 +735,9 @@ fn route_approved(
             destination,
             |pending| {
                 pending.secondary = secondary;
+                if let Some(pin) = binding.as_ref() {
+                    pending.checks["experiment_preview"] = json!(pin);
+                }
                 publication::enqueue(db, card, pending)
             },
         )?;

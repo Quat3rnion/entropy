@@ -1,0 +1,2127 @@
+//! Native experiment dispatch for plan 4.3: pinned Entropy SSH hosts and
+//! authenticated outbound workers.
+//!
+//! `dispatch` runs one approved measurement attempt to a terminal handoff;
+//! `recover` reconciles the same stable attempt id after a disconnect. The
+//! parent owns the SQLite reservation and the approval — this module owns
+//! the transports, the leases, the durable artifact store and the honest
+//! outcome rules:
+//!
+//! - Intent is persisted before any effect, behind one stable effect key.
+//! - A dispatch whose outcome is unknown is never replayed; it blocks, the
+//!   reservation is retained, and a person is escalated to.
+//! - Only a terminal handoff finalizes an attempt; a lost transport does
+//!   not. Reconciliation by stable attempt id may re-transfer the durable
+//!   artifacts so evidence stays complete.
+//! - Artifacts transfer in full, sealed by digest; log tails are display
+//!   only and bounded. The manifest plus blobs replay from files without a
+//!   database.
+//! - Cancellation is audited: the worker kills its process group, releases
+//!   the leases and hands off before it exits.
+
+pub mod artifacts;
+pub mod lease;
+pub mod protocol;
+pub mod registry;
+pub mod transport;
+pub mod worker;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use rusqlite::params;
+use serde_json::{json, Value};
+
+use crate::controller::Controller;
+use crate::effect::{effect_key, EffectBegin};
+
+use artifacts::{AttemptState, Reassembly, Store};
+use protocol::{ArtifactRef, Msg, Outcome};
+use registry::WorkerRecord;
+use transport::{InboundStream, SetReadTimeout as _};
+
+/// Largest accepted GPU budget, seconds (seven days, like the rig).
+pub const MAX_GPU_SECONDS: u64 = 604_800;
+/// Margin added to the overall deadline after the budget and lease caps.
+const DEADLINE_MARGIN: u64 = 300;
+/// Cancellation grace before the controller treats a silent worker as lost.
+const CANCEL_GRACE: Duration = Duration::from_secs(30);
+/// How often the controller polls a recovering attempt for a reconnection.
+const RECOVER_POLL: Duration = Duration::from_millis(250);
+/// Fastest cadence for the parent heartbeat probe during a drive.
+const HEARTBEAT_PERIOD: Duration = Duration::from_millis(500);
+/// Read timeout that lets the driver poll its own deadlines.
+const RECV_POLL: Duration = Duration::from_secs(1);
+/// How long the controller waits for a worker's greeting before assuming
+/// the worker does not send one. A current worker greets immediately after
+/// the handshake; the window only bounds the wait for a silent peer.
+const GREETING_WINDOW: Duration = Duration::from_secs(15);
+/// How long a refetch may stay silent before the controller treats the
+/// worker as gone.
+const REFETCH_WINDOW: Duration = Duration::from_secs(60);
+
+/// One validated job: the parent's immutable reservation plus its exact
+/// input. Everything the fleet interprets is a string except `gpu_seconds`;
+/// unknown extra fields are kept and bound into the job digest.
+pub struct Job {
+    pub id: String,
+    pub project: String,
+    pub card: String,
+    pub variant: String,
+    pub revision: String,
+    pub patch: String,
+    pub worker: String,
+    pub workload: String,
+    pub baseline: String,
+    pub verifier: String,
+    pub gpu_seconds: u64,
+    /// The complete job value, canonicalized into the digest.
+    pub raw: Value,
+    pub digest: String,
+}
+
+fn safe_text(text: &str, max: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= max
+        && !text.contains('\0')
+        && text.bytes().all(|b| b >= 0x20 && b != 0x7f)
+}
+
+fn field(value: &Value, key: &str, max: usize) -> Result<String, String> {
+    let text = value[key]
+        .as_str()
+        .filter(|s| safe_text(s, max))
+        .ok_or_else(|| format!("Missing or invalid {key}."))?;
+    Ok(text.to_string())
+}
+
+fn safe_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 128
+        // "." and ".." are legal filenames but path traversal once joined:
+        // refuse them everywhere an id becomes a path component.
+        && text != "."
+        && text != ".."
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+impl Job {
+    /// Parse and validate one job. Fail closed on anything malformed.
+    pub fn parse(job: &Value) -> Result<Self, String> {
+        let id = field(job, "id", 128)?;
+        if !safe_id(&id) {
+            return Err("Job id must be a safe identifier.".into());
+        }
+        let project = field(job, "project", 128)?;
+        let card = field(job, "card", 128)?;
+        let variant = field(job, "variant", 128)?;
+        let revision = field(job, "revision", 128)?;
+        let patch = job["patch"]
+            .as_str()
+            .filter(|s| !s.contains('\0') && s.len() <= 4 * 1024 * 1024)
+            .ok_or("Missing or invalid patch.")?
+            .to_string();
+        let contract = &job["contract"];
+        if !contract.is_object() {
+            return Err("Missing contract.".into());
+        }
+        let worker = field(contract, "worker", 128)?;
+        if !safe_id(&worker) {
+            return Err("Contract worker must be a registered worker id.".into());
+        }
+        let workload = field(contract, "workload", 128)?;
+        let baseline = field(contract, "baseline", 256)?;
+        let verifier = field(contract, "verifier", 128)?;
+        let gpu_seconds = contract["gpu_seconds"]
+            .as_u64()
+            .filter(|s| (1..=MAX_GPU_SECONDS).contains(s))
+            .ok_or("Contract gpu_seconds must be 1 to 604800.")?;
+        let digest = {
+            let bytes = artifacts::canonical(job).map_err(|e| e.to_string())?;
+            artifacts::sha256_hex(&bytes)
+        };
+        Ok(Self {
+            id,
+            project,
+            card,
+            variant,
+            revision,
+            patch,
+            worker,
+            workload,
+            baseline,
+            verifier,
+            gpu_seconds,
+            raw: job.clone(),
+            digest,
+        })
+    }
+}
+
+fn fleet_root(c: &Controller) -> PathBuf {
+    c.dir.join("experiments").join("fleet")
+}
+
+fn key_of(job_id: &str) -> String {
+    effect_key(&["entropy-fleet-dispatch-v1", job_id])
+}
+
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn approved_deadline(job: &Job) -> Result<u64, String> {
+    let deadline = job.raw["contract"]["deadline"]
+        .as_u64()
+        .ok_or("Missing approval deadline.")?;
+    if now_epoch().saturating_add(job.gpu_seconds) > deadline {
+        return Err("The approved window cannot fit this measurement.".into());
+    }
+    Ok(deadline)
+}
+
+/// True when the worker is reached over a network: every registered kind
+/// except a local child process. An unregistered worker counts as needing
+/// the network, because dispatch would refuse it anyway.
+pub(super) fn needs_network(c: &Controller, worker: &str) -> bool {
+    registry::load(&fleet_root(c))
+        .ok()
+        .and_then(|workers| {
+            workers
+                .get(worker)
+                .map(|record| record.kind != registry::WorkerKind::Local)
+        })
+        .unwrap_or(true)
+}
+
+/// Dispatch one approved measurement attempt to a terminal handoff.
+pub fn dispatch(
+    c: &Controller,
+    job: &Value,
+    heartbeat: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Value, String> {
+    let job = Job::parse(job)?;
+    approved_deadline(&job)?;
+    let store = Store::open(&c.dir);
+    let root = fleet_root(c);
+    let settings = registry::load_settings(&root)?;
+    let workers = registry::load(&root)?;
+    let record = workers
+        .get(&job.worker)
+        .ok_or_else(|| format!("Worker {} is not registered.", job.worker))?;
+    if !record.verifiers.contains_key(&job.verifier) {
+        return Err(format!(
+            "Worker {} does not advertise verifier {}.",
+            record.id, job.verifier
+        ));
+    }
+
+    // Persist intent before effects: the immutable job record first, then
+    // the effect ledger behind one stable key per attempt id.
+    let job_digest = store.save_job(&job.raw)?;
+    if job_digest != job.digest {
+        return Err("The job digest does not match its canonical form.".into());
+    }
+    let key = key_of(&job.id);
+    let begin = c
+        .effects
+        .begin(&key, &job.id)
+        .map_err(|e| format!("effect ledger: {e}"))?;
+    let existing = store.load_attempt(&job.id).map_err(|e| e.to_string())?;
+    match &begin {
+        EffectBegin::Inserted(_) => {}
+        EffectBegin::Existing(_) => match &existing {
+            Some(state) if state.is_terminal() => {
+                // A finalized attempt is never run again.
+                return evidence_from_record(&store, state);
+            }
+            Some(state) if !state.started => {
+                // Known not-started: dispatching the same attempt again is
+                // safe and creates no second effect.
+            }
+            _ => {
+                return Err(format!(
+                    "Attempt {} already has an effect whose outcome is unknown; recover it with the same job. The reservation is retained and it is never replayed.",
+                    job.id
+                ))
+            }
+        },
+    }
+    let verifier_digest = record
+        .verifiers
+        .get(&job.verifier)
+        .cloned()
+        .ok_or("The verifier is not registered for this worker.")?;
+    let mut state = AttemptState {
+        attempt: job.id.clone(),
+        job_digest: job.digest.clone(),
+        worker: record.id.clone(),
+        kind: format!("{:?}", record.kind).to_lowercase(),
+        effect_key: key,
+        phase: "dispatched".into(),
+        started: false,
+        created_at: now_epoch(),
+        updated_at: now_epoch(),
+        last_beat: None,
+        last_beat_seq: None,
+        bundle_digest: None,
+        verifier: Some(job.verifier.clone()),
+        verifier_digest: Some(verifier_digest.clone()),
+        gpu_seconds_budget: job.gpu_seconds,
+        gpu_seconds_used: None,
+        start_epoch: None,
+        end_epoch: None,
+        outcome: None,
+        exit_code: None,
+        error: None,
+        cancel_requested: None,
+        leases: vec![],
+        artifacts: vec![],
+        manifest_ref: None,
+        reconciled: false,
+    };
+    // Persist the unstarted intent before the liveness probe: a probe that
+    // fails (cancelled, stale, or a refused network policy) must still leave
+    // a known-unstarted record behind, so recovery can reconcile the attempt
+    // instead of finding nothing to recover.
+    store.save_attempt(&state)?;
+    store.event(
+        &job.id,
+        "dispatch-intent",
+        json!({
+            "worker": record.id, "kind": state.kind, "gpu_seconds": job.gpu_seconds,
+            "revision": job.revision,
+        }),
+    )?;
+    // The parent's liveness and cancellation probe, before any effect.
+    heartbeat()?;
+
+    // Serialize comparisons per GPU: one live dispatch per worker.
+    let _lock = lock_worker(&root, &record.id)?;
+
+    // Stage the bundle durably: the exact job with its verifier binding.
+    let bundle = stage_bundle(&store, &job, &verifier_digest)?;
+
+    let drive = match record.kind {
+        registry::WorkerKind::Local => spawn_local(record, &settings, &job)?,
+        registry::WorkerKind::Ssh => spawn_ssh(c, record, &settings, &job)?,
+        registry::WorkerKind::Outbound => await_outbound(record, &settings)?,
+    };
+    drive_attempt(
+        c, &store, &settings, &job, &bundle, drive, heartbeat, &mut state,
+    )
+}
+
+/// Recover one attempt after a disconnect, by the same stable id.
+pub fn recover(
+    c: &Controller,
+    job: &Value,
+    heartbeat: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Value, String> {
+    let job = Job::parse(job)?;
+    let store = Store::open(&c.dir);
+    let root = fleet_root(c);
+    let settings = registry::load_settings(&root)?;
+    let (stored, stored_digest) = store
+        .load_job(&job.id)?
+        .ok_or_else(|| format!("No attempt is recorded for job {}.", job.id))?;
+    if stored_digest != job.digest
+        || artifacts::canonical(&stored).map_err(|e| e.to_string())?
+            != artifacts::canonical(&job.raw).map_err(|e| e.to_string())?
+    {
+        return Err("The offered job does not match the stored reservation.".into());
+    }
+    let state = store
+        .load_attempt(&job.id)?
+        .ok_or_else(|| format!("No attempt state is recorded for job {}.", job.id))?;
+    if state.is_terminal() {
+        return evidence_from_record(&store, &state);
+    }
+    if !state.started {
+        // The effect never ran: redispatching the same attempt is safe —
+        // but only while the authorization that admitted this measurement
+        // is still live. A cancelled or expired agent task withdraws it;
+        // then the attempt is reconciled without executing anything.
+        heartbeat()?;
+        if !authorization_live(c, &job)? {
+            return closed_unstarted(c, &store, &job, state);
+        }
+        store.event(&job.id, "recover-redispatch", json!({"phase": state.phase}))?;
+        return dispatch(c, &job.raw, heartbeat);
+    }
+    // Started but not handed off: wait briefly for the worker to reconnect
+    // and reconcile itself. The inbound listener records a reconnection
+    // even when no dispatch is parked.
+    let probe = settings.reconcile_probe_seconds;
+    let deadline = Instant::now() + Duration::from_secs(probe);
+    let mut last_beat = Instant::now() - Duration::from_secs(10);
+    loop {
+        if last_beat.elapsed() >= Duration::from_secs(5) {
+            heartbeat()?;
+            last_beat = Instant::now();
+        }
+        if let Some(fresh) = store.load_attempt(&job.id)? {
+            if fresh.is_terminal() {
+                return evidence_from_record(&store, &fresh);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Attempt {} outcome is unknown and the worker did not reconcile within {probe}s. The reservation is retained; escalate to a person. Never replay it.",
+                job.id
+            ));
+        }
+        std::thread::sleep(RECOVER_POLL);
+    }
+}
+
+/// The admission behind one measurement: an agent-task measurement may run
+/// only while its task is live — running, uncancelled and inside its
+/// deadline. Recovery must never redispatch a measurement whose
+/// authorization has been withdrawn.
+fn authorization_live(c: &Controller, job: &Job) -> Result<bool, String> {
+    let Some(task) = job.raw["contract"]["agent_task"].as_str() else {
+        return Ok(true);
+    };
+    let conn = c
+        .board
+        .conn_for_events()
+        .map_err(|e| format!("board: {e}"))?;
+    let live: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM experiment_agents WHERE id=?1 AND card=?2
+             AND state='running' AND cancel=0 AND json_extract(spec,'$.limits.deadline')>?3)",
+            params![task, job.card, Utc::now().timestamp()],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("board: {e}"))?;
+    Ok(live)
+}
+
+/// Close a known-unstarted attempt without executing it: the measurement's
+/// authorization is gone, so the attempt ends cancelled with zero GPU
+/// seconds. The effect is reconciled, never replayed, and the reservation
+/// is released.
+fn closed_unstarted(
+    c: &Controller,
+    store: &Store,
+    job: &Job,
+    mut state: AttemptState,
+) -> Result<Value, String> {
+    store.event(
+        &job.id,
+        "recover-cancel-unstarted",
+        json!({"phase": state.phase}),
+    )?;
+    state.phase = "terminal".into();
+    state.outcome = Some(Outcome::Canceled.as_str().into());
+    state.gpu_seconds_used = Some(0);
+    state.error = Some("The authorizing agent task is no longer live.".into());
+    state.updated_at = now_epoch();
+    let evidence = build_evidence(job, &state, &[], None, false, true);
+    store.save_manifest(&job.id, &evidence)?;
+    state.manifest_ref = Some(store.manifest_path(&job.id).display().to_string());
+    store.save_attempt(&state)?;
+    // The effect never ran: record the reconciliation instead of a
+    // completion, so the attempt is never replayed.
+    let _ = c.effects.reconcile(
+        &key_of(&job.id),
+        &state.manifest_ref.clone().unwrap_or_default(),
+    );
+    Ok(evidence)
+}
+
+// ---------------------------------------------------------------- staging
+
+/// The staged bundle: file names with their digests and sizes, and the
+/// digest both sides must agree on.
+pub struct Bundle {
+    files: Vec<(String, String, u64)>,
+    digest: String,
+}
+
+fn stage_bundle(store: &Store, job: &Job, verifier_digest: &str) -> Result<Bundle, String> {
+    let dir = store.attempt_dir(&job.id).join("bundle");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // The delivered job carries the registered verifier digest in its
+    // contract, so the verifier can check its own binding. The stored job
+    // record stays the parent's immutable bytes.
+    let mut delivered = job.raw.clone();
+    delivered["contract"]["verifier_digest"] = json!(verifier_digest);
+    let job_bytes = artifacts::canonical(&delivered).map_err(|e| e.to_string())?;
+    let job_path = dir.join("JOB.json");
+    registry::write_owner_only(&job_path, &job_bytes)?;
+    let mut files = BTreeMap::new();
+    let bytes = std::fs::read(&job_path).map_err(|e| e.to_string())?;
+    files.insert(
+        "JOB.json".to_string(),
+        ArtifactRef {
+            name: "JOB.json".to_string(),
+            sha256: artifacts::sha256_hex(&bytes),
+            bytes: bytes.len() as u64,
+        },
+    );
+    let digest = artifacts::bundle_digest(&files);
+    Ok(Bundle {
+        files: files
+            .into_iter()
+            .map(|(name, reference)| (name, reference.sha256, reference.bytes))
+            .collect(),
+        digest,
+    })
+}
+
+/// One non-blocking per-worker lock: comparisons serialize per GPU.
+fn lock_worker(root: &std::path::Path, worker: &str) -> Result<Option<std::fs::File>, String> {
+    let dir = root.join("locks");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{worker}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
+        if !held {
+            return Err(format!(
+                "Worker {worker} already has a live dispatch; comparisons serialize per GPU."
+            ));
+        }
+    }
+    Ok(Some(file))
+}
+
+// ---------------------------------------------------------------- sessions
+
+/// A controller-driven worker session, whatever transport carries it.
+enum Drive {
+    Ssh(transport::SshSession),
+    Sealed(transport::SealedSession<InboundStream>),
+    /// A local worker runs as a child of the controller, reaped in the
+    /// background when it exits after its handoff.
+    Local {
+        session: transport::SealedSession<InboundStream>,
+    },
+}
+
+/// What one driver poll produced.
+enum DriveEvent {
+    Frame(Msg),
+    /// The read timed out: run the deadline and staleness checks, poll again.
+    Tick,
+    /// End of stream.
+    Eof,
+}
+
+impl Drive {
+    fn send(&mut self, msg: &Msg) -> Result<(), String> {
+        match self {
+            Self::Ssh(session) => session.send(msg),
+            Self::Sealed(session) => session.send(msg),
+            Self::Local { session, .. } => session.send(msg),
+        }
+    }
+
+    fn recv_event(&mut self) -> Result<DriveEvent, String> {
+        let result = match self {
+            Self::Ssh(session) => session.recv(),
+            Self::Sealed(session) => session.recv(),
+            Self::Local { session, .. } => session.recv(),
+        };
+        match result {
+            Ok(Some(msg)) => Ok(DriveEvent::Frame(msg)),
+            Ok(None) => Ok(DriveEvent::Eof),
+            Err(err) => {
+                let lower = err.to_lowercase();
+                if lower.contains("timed out")
+                    || lower.contains("would block")
+                    || lower.contains("resource temporarily unavailable")
+                    || lower.contains("interrupted")
+                {
+                    Ok(DriveEvent::Tick)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- driving
+
+#[allow(clippy::too_many_arguments)]
+fn drive_attempt(
+    c: &Controller,
+    store: &Store,
+    settings: &registry::Settings,
+    job: &Job,
+    bundle: &Bundle,
+    mut drive: Drive,
+    heartbeat: &mut dyn FnMut() -> Result<(), String>,
+    state: &mut AttemptState,
+) -> Result<Value, String> {
+    // The worker greets first: it reports what it durably remembers before
+    // any bundle traffic, so a restarted worker is never handed a bundle
+    // that crosses a reconciliation, and a finished attempt is never run
+    // twice.
+    match probe_greeting(&store, &c.effects, job, &mut drive, state)? {
+        Greeting::Proceed => {}
+        Greeting::Replayed(evidence) => return Ok(evidence),
+    }
+
+    // Deliver the bundle, chunk by chunk, then its digest.
+    for (name, sha256, bytes) in &bundle.files {
+        let path = store.attempt_dir(&job.id).join("bundle").join(name);
+        let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let chunks = artifacts::chunk_payloads(&data, settings.chunk_bytes);
+        for (index, chunk) in chunks.iter().enumerate() {
+            drive.send(&Msg::BundleFile {
+                attempt: job.id.clone(),
+                name: name.clone(),
+                sha256: sha256.clone(),
+                bytes: *bytes,
+                chunk: index as u32,
+                chunks: chunks.len() as u32,
+                data: chunk.clone(),
+            })?;
+        }
+    }
+    drive.send(&Msg::BundleDone {
+        attempt: job.id.clone(),
+        digest: bundle.digest.clone(),
+    })?;
+    store.event(
+        &job.id,
+        "bundle-sent",
+        json!({"files": bundle.files.len(), "digest": bundle.digest}),
+    )?;
+
+    // Run: the effect is real from this point on.
+    let overall_deadline = approved_deadline(job)?.min(
+        now_epoch()
+            + settings.gpu_wait_seconds
+            + settings.quiet_wait_seconds
+            + job.gpu_seconds
+            + DEADLINE_MARGIN,
+    );
+    heartbeat()?;
+    // Once the send starts, delivery can be ambiguous. A crash between
+    // sending and persisting must never make this job dispatchable again.
+    state.started = true;
+    state.phase = "running".into();
+    state.updated_at = now_epoch();
+    store.save_attempt(state)?;
+    drive.send(&Msg::Run {
+        attempt: job.id.clone(),
+        verifier: job.verifier.clone(),
+        digest: state
+            .verifier_digest
+            .clone()
+            .ok_or("The verifier digest is missing.")?,
+        workload: job.workload.clone(),
+        baseline: job.baseline.clone(),
+        gpu_seconds: job.gpu_seconds,
+        deadline: overall_deadline,
+    })?;
+    store.event(
+        &job.id,
+        "run-sent",
+        json!({"gpu_seconds": job.gpu_seconds, "deadline": overall_deadline}),
+    )?;
+
+    // For SSH sessions nothing polls the driver, so a watchdog enforces the
+    // deadline and the heartbeat-staleness window from outside: it kills the
+    // client, which surfaces as end of stream. Sealed sessions poll
+    // themselves with a read timeout.
+    let watchdog_last = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+    let _watchdog = match &drive {
+        Drive::Ssh(session) => {
+            let pid = session.pid() as i32;
+            let stale = Duration::from_secs(settings.heartbeat_seconds.max(15) * 4);
+            let last = std::sync::Arc::clone(&watchdog_last);
+            let thread = std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let quiet = last.lock().map(|t| t.elapsed()).unwrap_or_default();
+                    if quiet > stale || now_epoch() >= overall_deadline {
+                        #[cfg(unix)]
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                        #[cfg(not(unix))]
+                        let _ = pid;
+                    }
+                    // When the session ends, the child exits; reap it and
+                    // stand down so the watchdog never outlives its run.
+                    #[cfg(unix)]
+                    {
+                        let status =
+                            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+                        if status != 0 {
+                            return;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    return;
+                }
+            });
+            Some(thread)
+        }
+        _ => None,
+    };
+
+    let mut reassembly: Option<(String, Reassembly)> = None;
+    let mut received: Vec<ArtifactRef> = vec![];
+    let stale = Duration::from_secs(settings.heartbeat_seconds.max(15) * 4);
+    let mut last_frame = Instant::now();
+    let mut last_heartbeat = Instant::now() - Duration::from_secs(10);
+    let mut last_beat_write = Instant::now() - Duration::from_secs(10);
+    let mut cancel_at: Option<Instant> = None;
+
+    loop {
+        // Cancellation, once requested, escalates to a hard stop.
+        if let Some(at) = cancel_at {
+            if at.elapsed() > CANCEL_GRACE {
+                break;
+            }
+        }
+        if now_epoch() >= overall_deadline && cancel_at.is_none() {
+            cancel_at = Some(request_cancel(
+                store,
+                job,
+                state,
+                &mut drive,
+                "The overall deadline expired.",
+            )?);
+        }
+        if last_frame.elapsed() > stale && cancel_at.is_none() {
+            cancel_at = Some(request_cancel(
+                store,
+                job,
+                state,
+                &mut drive,
+                "The worker stopped beating.",
+            )?);
+        }
+        if last_heartbeat.elapsed() >= HEARTBEAT_PERIOD {
+            // The parent heartbeat doubles as the cancellation probe: an
+            // error means cancelled or stale, and the attempt must stop.
+            if heartbeat().is_err() && cancel_at.is_none() {
+                cancel_at = Some(request_cancel(
+                    store,
+                    job,
+                    state,
+                    &mut drive,
+                    "Cancelled or stale attempt.",
+                )?);
+            }
+            last_heartbeat = Instant::now();
+        }
+        match drive.recv_event()? {
+            DriveEvent::Tick => continue,
+            DriveEvent::Eof => {
+                if cancel_at.is_some() {
+                    break;
+                }
+                if state.started {
+                    state.phase = "unknown".into();
+                    state.error = Some("the transport closed without a terminal handoff".into());
+                    state.updated_at = now_epoch();
+                    store.save_attempt(state)?;
+                    store.event(&job.id, "transport-lost", json!({}))?;
+                    return Err(format!(
+                        "Attempt {} lost its transport without a terminal handoff; the outcome is unknown and is never replayed. Recover it with the same job. The reservation is retained.",
+                        job.id
+                    ));
+                }
+                return Err(format!(
+                    "The worker closed before the run; attempt {} has no effect and may be dispatched again.",
+                    job.id
+                ));
+            }
+            DriveEvent::Frame(msg) => {
+                last_frame = Instant::now();
+                if _watchdog.is_some() {
+                    if let Ok(mut guard) = watchdog_last.lock() {
+                        *guard = Instant::now();
+                    }
+                }
+                match msg {
+                    Msg::Hello { worker, .. } => {
+                        store.event(&job.id, "worker-hello", json!({"worker": worker}))?;
+                    }
+                    Msg::Reconcile { state: remembered } => {
+                        if remembered.attempt != job.id {
+                            drive.send(&Msg::Ack {
+                                note: "done".into(),
+                            })?;
+                            store.event(
+                                &job.id,
+                                "reconcile-other-attempt",
+                                json!({"attempt": remembered.attempt}),
+                            )?;
+                            continue;
+                        }
+                        if !state.started {
+                            // A redispatched attempt: the worker's memory is
+                            // pre-run, so let it proceed fresh over the new
+                            // bundle. Nothing was executed, so nothing is lost.
+                            drive.send(&Msg::Ack {
+                                note: "fresh".into(),
+                            })?;
+                            store.event(
+                                &job.id,
+                                "reconcile-fresh",
+                                json!({"phase": remembered.phase}),
+                            )?;
+                            continue;
+                        }
+                        // A reconciliation during a live drive means the
+                        // worker restarted mid-run: escalate honestly.
+                        drive.send(&Msg::Ack {
+                            note: "escalate".into(),
+                        })?;
+                        state.phase = "unknown".into();
+                        state.reconciled = true;
+                        state.error = Some("the worker restarted mid-run".into());
+                        state.updated_at = now_epoch();
+                        store.save_attempt(state)?;
+                        store.event(
+                            &job.id,
+                            "reconcile-midrun",
+                            json!({"phase": remembered.phase}),
+                        )?;
+                        return Err(format!(
+                            "Attempt {} restarted on the worker while its outcome was unknown; escalate. Recover it with the same job.",
+                            job.id
+                        ));
+                    }
+                    Msg::Caps { info } => {
+                        log_lines(store, &job.id, caps_lines(&info))?;
+                        store.event(&job.id, "caps", json!({"info": info}))?;
+                    }
+                    Msg::BundleVerified { digest, .. } => {
+                        store.event(&job.id, "bundle-verified", json!({"digest": digest}))?;
+                        state.phase = "bundle".into();
+                        state.bundle_digest = Some(digest);
+                        state.updated_at = now_epoch();
+                        store.save_attempt(state)?;
+                    }
+                    Msg::VerifierBound {
+                        verifier, digest, ..
+                    } => {
+                        log_lines(
+                            store,
+                            &job.id,
+                            vec![format!("DIAG digest verified {digest} for {verifier}")],
+                        )?;
+                        store.event(
+                            &job.id,
+                            "verifier-bound",
+                            json!({"verifier": verifier, "digest": digest}),
+                        )?;
+                    }
+                    Msg::Lease {
+                        resource, ticket, ..
+                    } => {
+                        log_lines(store, &job.id, vec![format!("LEASE {resource} {ticket}")])?;
+                        state.leases.push(protocol::LeaseRef { resource, ticket });
+                        state.updated_at = now_epoch();
+                        store.save_attempt(state)?;
+                        store.event(&job.id, "lease", json!({"leases": state.leases}))?;
+                    }
+                    Msg::LeaseReleased {
+                        resource, ticket, ..
+                    } => {
+                        log_lines(
+                            store,
+                            &job.id,
+                            vec![format!("LEASE-RELEASED {resource} {ticket}")],
+                        )?;
+                        store.event(
+                            &job.id,
+                            "lease-released",
+                            json!({"resource": resource, "ticket": ticket}),
+                        )?;
+                    }
+                    Msg::Start { epoch, .. } => {
+                        log_lines(store, &job.id, vec![format!("START {epoch}")])?;
+                        state.start_epoch = Some(epoch);
+                        state.updated_at = now_epoch();
+                        store.save_attempt(state)?;
+                        store.event(&job.id, "start", json!({"epoch": epoch}))?;
+                    }
+                    Msg::End { epoch, .. } => {
+                        log_lines(store, &job.id, vec![format!("END {epoch}")])?;
+                        state.end_epoch = Some(epoch);
+                        state.updated_at = now_epoch();
+                        store.save_attempt(state)?;
+                        store.event(&job.id, "end", json!({"epoch": epoch}))?;
+                    }
+                    Msg::Beat { seq, at, .. } => {
+                        if last_beat_write.elapsed() >= Duration::from_secs(5) {
+                            state.last_beat = Some(at);
+                            state.last_beat_seq = Some(seq);
+                            state.updated_at = now_epoch();
+                            store.save_attempt(state)?;
+                            last_beat_write = Instant::now();
+                        }
+                    }
+                    Msg::LogTail { data, .. } => {
+                        store.append_log_tail(&job.id, &data, settings.log_tail_bytes)?;
+                    }
+                    Msg::Artifact {
+                        attempt,
+                        name,
+                        sha256,
+                        bytes,
+                        chunk,
+                        chunks,
+                        data,
+                        ..
+                    } => {
+                        if attempt != job.id {
+                            return Err(format!(
+                                "The worker transferred an artifact for {attempt}, not {}.",
+                                job.id
+                            ));
+                        }
+                        use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+                        let payload = STANDARD_NO_PAD
+                            .decode(&data)
+                            .map_err(|e| format!("artifact chunk not base64: {e}"))?;
+                        if chunk == 0 {
+                            if let Some((open, _)) = &reassembly {
+                                return Err(format!(
+                                    "artifact {open} was still open when {name} started"
+                                ));
+                            }
+                            if received.iter().any(|r| r.name == name) {
+                                return Err(format!("artifact {name} was already transferred"));
+                            }
+                            let target = store.blobs_dir(&job.id).join(&sha256);
+                            let _ = std::fs::remove_file(&target);
+                            reassembly = Some((
+                                name.clone(),
+                                Reassembly::create(target, &name, &sha256, bytes, chunks)
+                                    .map_err(|e| e.to_string())?,
+                            ));
+                        }
+                        let (open, re) = reassembly
+                            .as_mut()
+                            .ok_or("artifact chunk without an open file")?;
+                        if *open != name {
+                            return Err(format!("artifact chunk for {name} while {open} is open"));
+                        }
+                        re.push(chunk, &payload)?;
+                        if chunk + 1 == chunks {
+                            let (name, re) = reassembly.take().expect("open artifact");
+                            re.finish()?;
+                            let reference = ArtifactRef {
+                                name,
+                                sha256,
+                                bytes,
+                            };
+                            store.event(&job.id, "artifact", json!({"file": reference}))?;
+                            received.push(reference);
+                        }
+                    }
+                    Msg::Done {
+                        attempt,
+                        outcome,
+                        exit_code,
+                        gpu_seconds,
+                        start_epoch,
+                        end_epoch,
+                        error,
+                        artifacts,
+                        ..
+                    } => {
+                        if attempt != job.id {
+                            return Err(format!(
+                                "The terminal handoff names {attempt}, not {}",
+                                job.id
+                            ));
+                        }
+                        return finalize(
+                            c,
+                            store,
+                            job,
+                            state,
+                            outcome,
+                            exit_code,
+                            gpu_seconds,
+                            start_epoch,
+                            end_epoch,
+                            error,
+                            artifacts,
+                            received,
+                        );
+                    }
+                    Msg::Fault { message, .. } => {
+                        return faulted(c, store, job, state, message);
+                    }
+                    Msg::Cancel { .. }
+                    | Msg::Run { .. }
+                    | Msg::BundleFile { .. }
+                    | Msg::BundleDone { .. } => {
+                        return Err("The worker sent a controller frame.".into())
+                    }
+                    Msg::Ready { .. } | Msg::Ack { .. } | Msg::Unknown { .. } => {
+                        store.event(&job.id, "ignored-frame", json!({"kind": "ack or unknown"}))?;
+                    }
+                }
+            }
+        }
+    }
+    // Cancellation grace expired, or the transport ended after a cancel.
+    state.phase = "unknown".into();
+    state.error = Some("cancellation received no terminal handoff".into());
+    state.updated_at = now_epoch();
+    store.save_attempt(state)?;
+    store.event(&job.id, "cancel-no-handoff", json!({}))?;
+    Err(format!(
+        "Attempt {} cancellation received no terminal handoff; the outcome is unknown and the reservation is retained. Recover it with the same job.",
+        job.id
+    ))
+}
+
+fn request_cancel(
+    store: &Store,
+    job: &Job,
+    state: &mut AttemptState,
+    drive: &mut Drive,
+    reason: &str,
+) -> Result<Instant, String> {
+    state.cancel_requested = Some(reason.into());
+    state.updated_at = now_epoch();
+    store.save_attempt(state)?;
+    store.event(&job.id, "cancel", json!({"reason": reason}))?;
+    let _ = drive.send(&Msg::Cancel {
+        attempt: job.id.clone(),
+        reason: reason.into(),
+    });
+    Ok(Instant::now())
+}
+
+/// A worker fault is a pre-run failure: no measurement ran, so the attempt
+/// ends failed with zero GPU seconds and the effect is completed.
+fn faulted(
+    c: &Controller,
+    store: &Store,
+    job: &Job,
+    state: &mut AttemptState,
+    message: String,
+) -> Result<Value, String> {
+    store.event(&job.id, "fault", json!({"message": message}))?;
+    log_lines(store, &job.id, vec![format!("ERROR {message}")])?;
+    state.phase = "terminal".into();
+    state.outcome = Some("failed".into());
+    state.error = Some(message);
+    state.gpu_seconds_used = Some(0);
+    state.updated_at = now_epoch();
+    let evidence = build_evidence(job, state, &[], None, false, false);
+    store.save_manifest(&job.id, &evidence)?;
+    state.manifest_ref = Some(store.manifest_path(&job.id).display().to_string());
+    store.save_attempt(state)?;
+    let _ = c.effects.complete(
+        &key_of(&job.id),
+        &state.manifest_ref.clone().unwrap_or_default(),
+    );
+    Ok(evidence)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize(
+    c: &Controller,
+    store: &Store,
+    job: &Job,
+    state: &mut AttemptState,
+    outcome: Outcome,
+    exit_code: Option<i32>,
+    gpu_seconds: u64,
+    start_epoch: Option<u64>,
+    end_epoch: Option<u64>,
+    error: Option<String>,
+    artifacts: Vec<ArtifactRef>,
+    received: Vec<ArtifactRef>,
+) -> Result<Value, String> {
+    // The handoff list must match what actually arrived, file for file.
+    if artifacts.len() != received.len() {
+        return Err(format!(
+            "The terminal handoff lists {} artifacts but {} arrived.",
+            artifacts.len(),
+            received.len()
+        ));
+    }
+    for (expected, actual) in artifacts.iter().zip(&received) {
+        if expected != actual {
+            return Err(format!(
+                "The terminal handoff does not match the transferred artifacts."
+            ));
+        }
+    }
+    if gpu_seconds > job.gpu_seconds {
+        return Err(format!(
+            "The worker charged {gpu_seconds} GPU seconds over the {} second reservation.",
+            job.gpu_seconds
+        ));
+    }
+    // The report is evidence for every outcome: a failed measurement
+    // still carries what the verifier observed. A completed
+    // measurement without a readable report is incomplete.
+    let mut report = None;
+    if let Some(sha256) = received
+        .iter()
+        .find(|r| r.name == "report.json")
+        .map(|r| &r.sha256)
+    {
+        let bytes = store.load_blob(&job.id, sha256)?;
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) => report = Some(value),
+            Err(err) => {
+                if outcome == Outcome::Completed {
+                    return Err(format!("report.json is not valid JSON: {err}"));
+                }
+                // A failed measurement keeps its other evidence even
+                // when the report itself is unreadable.
+                store.event(
+                    &job.id,
+                    "report-unreadable",
+                    json!({"error": err.to_string()}),
+                )?;
+            }
+        }
+    }
+    if outcome == Outcome::Completed && report.is_none() {
+        return Err("A completed measurement has no report.json.".into());
+    }
+    log_lines(
+        store,
+        &job.id,
+        vec![format!("JOB-EXIT {}", exit_code.unwrap_or(-1))],
+    )?;
+    if let Some(error) = &error {
+        log_lines(store, &job.id, vec![format!("ERROR {error}")])?;
+    }
+    state.phase = "terminal".into();
+    state.outcome = Some(outcome.as_str().into());
+    state.exit_code = exit_code;
+    state.gpu_seconds_used = Some(gpu_seconds);
+    if start_epoch.is_some() {
+        state.start_epoch = start_epoch;
+    }
+    if end_epoch.is_some() {
+        state.end_epoch = end_epoch;
+    }
+    state.error = error;
+    state.artifacts = received.clone();
+    state.updated_at = now_epoch();
+    let evidence = build_evidence(job, state, &received, report, false, false);
+    store.save_manifest(&job.id, &evidence)?;
+    state.manifest_ref = Some(store.manifest_path(&job.id).display().to_string());
+    store.save_attempt(state)?;
+    store.event(
+        &job.id,
+        "terminal-handoff",
+        json!({"outcome": state.outcome, "gpu_seconds": gpu_seconds}),
+    )?;
+    let _ = c.effects.complete(
+        &key_of(&job.id),
+        &state.manifest_ref.clone().unwrap_or_default(),
+    );
+    Ok(evidence)
+}
+
+/// Assemble the evidence object. Verifier report fields come first; fleet
+/// fields always win, so `gpu_seconds` is the measured runtime and
+/// `cancelled` reflects the handoff outcome.
+fn build_evidence(
+    job: &Job,
+    state: &AttemptState,
+    artifacts: &[ArtifactRef],
+    report: Option<Value>,
+    replayed: bool,
+    reconciled: bool,
+) -> Value {
+    let mut evidence = match report {
+        Some(Value::Object(map)) => Value::Object(map),
+        _ => json!({}),
+    };
+    let cancelled = state.outcome.as_deref() == Some("canceled");
+    let object = evidence.as_object_mut().expect("object");
+    object.insert("attempt_id".into(), json!(state.attempt));
+    object.insert("job_id".into(), json!(job.id));
+    object.insert("job_digest".into(), json!(state.job_digest));
+    object.insert("project".into(), json!(job.project));
+    object.insert("card".into(), json!(job.card));
+    object.insert("variant".into(), json!(job.variant));
+    object.insert("revision".into(), json!(job.revision));
+    object.insert("worker".into(), json!(state.worker));
+    object.insert("worker_kind".into(), json!(state.kind));
+    object.insert(
+        "state".into(),
+        json!(state.outcome.clone().unwrap_or_else(|| "unknown".into())),
+    );
+    object.insert("cancelled".into(), json!(cancelled));
+    object.insert(
+        "gpu_seconds".into(),
+        json!(state.gpu_seconds_used.unwrap_or(0)),
+    );
+    object.insert("gpu_seconds_budget".into(), json!(state.gpu_seconds_budget));
+    object.insert("start_epoch".into(), json!(state.start_epoch));
+    object.insert("end_epoch".into(), json!(state.end_epoch));
+    object.insert("exit_code".into(), json!(state.exit_code));
+    object.insert("error".into(), json!(state.error));
+    object.insert("artifacts".into(), json!(artifacts));
+    object.insert("leases".into(), json!(state.leases));
+    object.insert("replayed".into(), json!(replayed));
+    object.insert("reconciled".into(), json!(reconciled));
+    object.insert("recorded_at".into(), json!(Utc::now().to_rfc3339()));
+    evidence
+}
+
+/// Rebuild the recorded evidence of a finalized attempt, for replays and
+/// recovery after the worker is long gone.
+fn evidence_from_record(store: &Store, state: &AttemptState) -> Result<Value, String> {
+    let manifest = store.load_manifest(&state.attempt)?.ok_or_else(|| {
+        format!(
+            "Attempt {} is recorded but its manifest is missing; the evidence cannot be replayed.",
+            state.attempt
+        )
+    })?;
+    let mut evidence = manifest;
+    if let Some(object) = evidence.as_object_mut() {
+        object.insert("replayed".into(), json!(true));
+    }
+    Ok(evidence)
+}
+
+fn caps_lines(info: &BTreeMap<String, String>) -> Vec<String> {
+    info.iter()
+        .map(|(key, value)| format!("CAP {key}={value}"))
+        .collect()
+}
+
+fn log_lines(store: &Store, job_id: &str, lines: Vec<String>) -> Result<(), String> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let path = store.attempt_dir(job_id).join("worker.log");
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    for line in lines {
+        writeln!(file, "{line}").map_err(|e| e.to_string())?;
+    }
+    file.sync_all().map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------- transports
+
+/// Authenticate one connecting worker and derive its session keys. The
+/// token never travels: the worker proves possession with a SHA-256 proof.
+/// Complete the sealed handshake. `hello_line` is the worker's first
+/// plaintext frame, already read by the caller: the listener identifies
+/// the worker before authenticating, so its peek reader owns the line and
+/// the raw stream cannot hand it over twice.
+fn handshake(
+    mut stream: InboundStream,
+    hello_line: String,
+    record: &WorkerRecord,
+) -> Result<
+    (
+        transport::SealedSession<InboundStream>,
+        InboundStream,
+        protocol::SessionKeys,
+    ),
+    String,
+> {
+    let token = record
+        .token
+        .as_deref()
+        .ok_or("The registered worker has no token.")?;
+    let hello: Msg = protocol::decode(&hello_line)?;
+    let (worker, nonce, proof) = match hello {
+        Msg::Hello {
+            worker,
+            nonce,
+            proof,
+            ..
+        } => (worker, nonce, proof),
+        other => return Err(format!("The handshake began with {other:?}.")),
+    };
+    if worker != record.id {
+        return Err(format!(
+            "The worker announced {worker}, expected {}.",
+            record.id
+        ));
+    }
+    if !protocol::proof_matches(token, &worker, &nonce, &proof) {
+        return Err(format!("Worker {worker} failed authentication."));
+    }
+    let server_nonce = protocol::session_nonce();
+    transport::write_line(
+        &mut stream,
+        &Msg::Ready {
+            nonce: server_nonce.clone(),
+        },
+    )?;
+    let keys = protocol::SessionKeys::derive(token, nonce.as_bytes(), server_nonce.as_bytes());
+    let read_half = stream.dup()?;
+    let mut session = transport::SealedSession::new(stream, keys.clone());
+    let _ = session.set_read_timeout(RECV_POLL);
+    Ok((session, read_half, keys))
+}
+
+/// Spawn a local worker as a child of the controller on a private socket.
+fn spawn_local(
+    record: &WorkerRecord,
+    settings: &registry::Settings,
+    job: &Job,
+) -> Result<Drive, String> {
+    let scratch = transport::scratch_root()?;
+    let binary = record
+        .binary
+        .as_ref()
+        .ok_or("A local worker record has no binary.")?;
+    if !binary.is_file() {
+        return Err(format!("Worker binary {} is missing.", binary.display()));
+    }
+    let token = record
+        .token
+        .as_deref()
+        .ok_or("A local worker record has no token.")?
+        .to_string();
+    // Unix socket paths are capped at SUN_LEN, and a job id can be long:
+    // the private socket lives under the short scratch root, named by a
+    // stable digest of the attempt id.
+    std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+    let short = artifacts::sha256_hex(job.id.as_bytes());
+    let sock = scratch.join(format!("local-{}.sock", &short[..16]));
+    let _ = std::fs::remove_file(&sock);
+    let listener = std::os::unix::net::UnixListener::bind(&sock)
+        .map_err(|e| format!("cannot bind {}: {e}", sock.display()))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg("--transport")
+        .arg("outbound")
+        .arg("--endpoint")
+        .arg(format!("unix:{}", sock.display()))
+        .arg("--worker-id")
+        .arg(&record.id)
+        .arg("--root")
+        .arg(&scratch);
+    // The secret never rides in argv: `ps` must not leak it.
+    command.env(worker::TOKEN_ENV, &token);
+    if let Some(queue) = &settings.queue_bin {
+        command.arg("--queue").arg(queue);
+    }
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt as _;
+        command.pre_exec(|| {
+            // Die with the controller, no matter how it dies.
+            libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_long,
+                0,
+                0,
+                0,
+            );
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("could not spawn the local worker: {e}"))?;
+    // Accept within the connect window.
+    let deadline = Instant::now() + Duration::from_secs(settings.connect_timeout_seconds);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break InboundStream::Unix(stream),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = std::fs::remove_file(&sock);
+                    return Err(format!(
+                        "Local worker {} did not connect within {} seconds; no effect occurred.",
+                        record.id, settings.connect_timeout_seconds
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("inbound accept failed: {err}"));
+            }
+        }
+    };
+    let _ = std::fs::remove_file(&sock);
+    // The local worker speaks the outbound protocol: it announces itself
+    // before the sealed session starts.
+    let mut line_reader = std::io::BufReader::new(stream.dup()?);
+    let hello_line = transport::read_line(&mut line_reader)?
+        .ok_or("The local worker closed during the handshake.")?;
+    let (session, _read_half, _keys) = handshake(stream, hello_line, record)?;
+    // Reap the child in the background: it exits right after its handoff,
+    // and a long-lived controller must not accumulate zombies.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(Drive::Local { session })
+}
+
+/// Launch one pinned SSH host worker: resolved profile, deployed binary,
+/// fixed invocation.
+fn spawn_ssh(
+    c: &Controller,
+    record: &WorkerRecord,
+    settings: &registry::Settings,
+    job: &Job,
+) -> Result<Drive, String> {
+    let root = fleet_root(c);
+    let host_id = record
+        .host
+        .as_deref()
+        .ok_or("An SSH worker record has no host profile.")?;
+    let profile = transport::resolve_ssh_profile(&c.dir, host_id)?;
+    let known_hosts = root.join("known_hosts");
+    transport::write_known_hosts(&known_hosts, &profile)?;
+    let binary = settings
+        .worker_binary
+        .clone()
+        .unwrap_or_else(|| root.join("bin").join("entropy-experiment-worker"));
+    if !binary.is_file() {
+        return Err(format!(
+            "The worker binary {} does not exist on the controller.",
+            binary.display()
+        ));
+    }
+    let digest = registry::sha256_file(&binary)?;
+    let scratch = transport::scratch_root()?;
+    let remote_bin = format!("{}/workers/{digest}", scratch.display());
+    if !transport::remote_has_digest(&profile, settings, &known_hosts, &remote_bin, &digest) {
+        transport::deploy_worker(
+            &profile,
+            settings,
+            &known_hosts,
+            &binary,
+            &digest,
+            &remote_bin,
+        )?;
+    }
+    let command =
+        transport::worker_launch_command(&remote_bin, &job.id, &scratch.to_string_lossy(), None);
+    let session = transport::SshSession::spawn(&profile, settings, &known_hosts, &command)?;
+    Ok(Drive::Ssh(session))
+}
+
+// ---------------------------------------------------------------- outbound
+
+fn parked() -> &'static std::sync::Mutex<
+    BTreeMap<String, mpsc::Sender<transport::SealedSession<InboundStream>>>,
+> {
+    static PARKED: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<String, mpsc::Sender<transport::SealedSession<InboundStream>>>>,
+    > = std::sync::OnceLock::new();
+    PARKED.get_or_init(Default::default)
+}
+
+/// Set once the outbound listener is serving. One shared flag: marking
+/// and checking must be the same variable, or dispatch would refuse to
+/// park while the listener is already running.
+static INBOUND_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn inbound_running() -> bool {
+    INBOUND_RUNNING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn mark_inbound_running() {
+    INBOUND_RUNNING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Wait for an outbound worker to connect and take the handed-over session.
+fn await_outbound(record: &WorkerRecord, settings: &registry::Settings) -> Result<Drive, String> {
+    if !inbound_running() {
+        return Err(
+            "The fleet inbound listener is not running; start fleet::serve_inbound first.".into(),
+        );
+    }
+    let (sender, receiver) = mpsc::channel();
+    parked()
+        .lock()
+        .map_err(|_| "The parked dispatch registry is poisoned.".to_string())?
+        .insert(record.id.clone(), sender);
+    let session = receiver
+        .recv_timeout(Duration::from_secs(settings.connect_timeout_seconds))
+        .map_err(|_| {
+            parked().lock().map(|mut map| map.remove(&record.id)).ok();
+            format!(
+                "Outbound worker {} did not connect within {} seconds; no effect occurred.",
+                record.id, settings.connect_timeout_seconds
+            )
+        })?;
+    parked().lock().map(|mut map| map.remove(&record.id)).ok();
+    Ok(Drive::Sealed(session))
+}
+
+/// Run the outbound listener: authenticate connecting workers, hand parked
+/// dispatches their session, and reconcile restarted workers durably. The
+/// parent starts this once at controller boot.
+pub fn serve_inbound(c: &Controller) -> Result<std::thread::JoinHandle<()>, String> {
+    let root = fleet_root(c);
+    let settings = registry::load_settings(&root)?;
+    let inbound = transport::Inbound::bind(&root, &settings)?;
+    mark_inbound_running();
+    let dir = c.dir.clone();
+    let effects = c.effects.clone();
+    Ok(std::thread::spawn(move || {
+        let store = Store::open(&dir);
+        loop {
+            let (stream, _label) = match inbound.accept() {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("entropy fleet inbound: {err}");
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            };
+            if let Err(err) = handle_connection(&store, &effects, stream) {
+                eprintln!("entropy fleet inbound: {err}");
+            }
+        }
+    }))
+}
+
+fn handle_connection(
+    store: &Store,
+    effects: &std::sync::Arc<crate::effect::EffectLedger>,
+    stream: InboundStream,
+) -> Result<(), String> {
+    // Find out who is calling before authenticating. The raw line stays
+    // with the caller: the peek reader owns it, and the handshake takes it
+    // from here instead of reading the stream a second time.
+    let mut peek = std::io::BufReader::new(stream.dup()?);
+    let hello_line =
+        transport::read_line(&mut peek)?.ok_or("The worker closed during the handshake.")?;
+    let hello: Msg = protocol::decode(&hello_line)?;
+    let worker = match &hello {
+        Msg::Hello { worker, .. } => worker.clone(),
+        other => return Err(format!("The handshake began with {other:?}.")),
+    };
+    let root = store.root().to_path_buf();
+    let workers = registry::load(&root)?;
+    let Some(record) = workers.get(&worker) else {
+        return Err(format!("Unregistered worker {worker}."));
+    };
+    let (session, read_half, keys) = handshake(stream, hello_line, record)?;
+    // A parked dispatch gets its session; everyone else reconciles. A
+    // dispatch may still be parking when an eager worker connects, so
+    // give the parked registry a fair window before the worker is
+    // misread as a reconciling one: an early connection is never consumed
+    // by the reconcile path while its dispatch is about to park.
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let maybe_parked = loop {
+        let found = parked()
+            .lock()
+            .map_err(|_| "The parked dispatch registry is poisoned.".to_string())?
+            .remove(&worker);
+        if found.is_some() {
+            break found;
+        }
+        if Instant::now() >= wait_deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if let Some(sender) = maybe_parked {
+        let _ = sender.send(session);
+        return Ok(());
+    }
+    // The reconciling session speaks the controller's own framing: worker
+    // frames open under the worker direction, controller frames seal under
+    // the controller direction. The handshake's writer half is dropped;
+    // the duplicated half keeps the connection alive and is fully duplex.
+    // A reconciling worker can be slow; bound the wait instead of hanging
+    // the single listener forever.
+    let mut bounded = read_half;
+    let _ = bounded.set_read_timeout(Duration::from_secs(30));
+    let mut reconciler = transport::SealedSession::new(bounded, keys);
+    reconcile_connection(store, effects, &worker, &mut reconciler)
+}
+
+/// Record a restarted worker's reconciliation: re-transfer its durable
+/// artifacts and finalize the attempt it remembers.
+fn reconcile_connection(
+    store: &Store,
+    effects: &std::sync::Arc<crate::effect::EffectLedger>,
+    worker: &str,
+    session: &mut transport::SealedSession<InboundStream>,
+) -> Result<(), String> {
+    let remembered = loop {
+        match session.recv()? {
+            Some(Msg::Reconcile { state }) => break state,
+            Some(_) => {
+                session.send(&Msg::Ack {
+                    note: "escalate".into(),
+                })?;
+                return Ok(());
+            }
+            None => return Ok(()),
+        }
+    };
+    // An unsafe id ("." or ".." among them) must never reach a path join:
+    // refuse it before the store touches the filesystem. No event can be
+    // keyed by the untrusted id itself, so the refusal is the response.
+    if !safe_id(&remembered.attempt) {
+        session.send(&Msg::Ack {
+            note: "reject".into(),
+        })?;
+        return Ok(());
+    }
+    let attempt = remembered.attempt.clone();
+    let Some(mut state) = store.load_attempt(&attempt)? else {
+        // Nothing of this attempt is recorded; say so and keep the listener
+        // alive for whatever the worker sends next.
+        session.send(&Msg::Ack {
+            note: "done".into(),
+        })?;
+        return Ok(());
+    };
+    // Reconciliation only acts on attempts the reporting worker owns: the
+    // authenticated worker id must match the recorded owner.
+    if state.worker != worker {
+        session.send(&Msg::Ack {
+            note: "reject".into(),
+        })?;
+        store.event(
+            &attempt,
+            "reconcile-unowned",
+            json!({"reported": worker, "owner": state.worker}),
+        )?;
+        return Ok(());
+    }
+    if state.is_terminal() {
+        // Already recorded and complete; nothing to refetch.
+        session.send(&Msg::Ack {
+            note: "done".into(),
+        })?;
+        return Ok(());
+    }
+    if !remembered.is_terminal() {
+        let pre_run = matches!(remembered.phase.as_str(), "connected" | "bundle");
+        // A greeting never resets a started or uncertain effect: only a
+        // record that never sent the run may fall back to a safe
+        // redispatch, and only on a pre-run report.
+        if pre_run && !state.started && state.phase != "unknown" {
+            // Pre-run: the effect never touched the GPU, so the attempt is
+            // safe to dispatch again. Mark it redispatchable; the owner's
+            // next recover call may restart it.
+            state.phase = "dispatched".into();
+            state.reconciled = true;
+            state.updated_at = now_epoch();
+            store.save_attempt(&state)?;
+            store.event(
+                &attempt,
+                "reconcile-presafe",
+                json!({"worker": worker, "phase": remembered.phase}),
+            )?;
+            session.send(&Msg::Ack {
+                note: "fresh".into(),
+            })?;
+            return Ok(());
+        }
+        // Mid-run, or a record that already owns a started or uncertain
+        // effect: the outcome is unknown and must never be replayed.
+        state.phase = "unknown".into();
+        state.reconciled = true;
+        state.updated_at = now_epoch();
+        store.save_attempt(&state)?;
+        store.event(
+            &attempt,
+            "reconcile-nonterminal",
+            json!({"worker": worker, "phase": remembered.phase}),
+        )?;
+        session.send(&Msg::Ack {
+            note: "escalate".into(),
+        })?;
+        return Ok(());
+    }
+    // Terminal: refetch the durable artifacts so evidence is complete.
+    session.send(&Msg::Ack {
+        note: "refetch".into(),
+    })?;
+    let mut chan = InboundChannel { session };
+    refetch_and_finalize(store, effects, worker, &attempt, &mut state, &mut chan)
+}
+
+// ---------------------------------------------------------------- reconciliation
+
+/// One end of a fleet connection. The controller speaks this protocol over
+/// two transports — a driven session and an inbound listener connection —
+/// and the reconciliation handoff is shared by both.
+trait Channel {
+    /// One logical read: `Ok(Some(msg))` is a frame, `Ok(None)` is end of
+    /// stream, `Err` is fatal.
+    fn recv(&mut self) -> Result<Option<Msg>, String>;
+}
+
+/// A driven session as a channel. Poll timeouts are absorbed here so the
+/// shared code sees a stream, not a tick; a worker that stays silent for
+/// the whole window is treated as gone.
+struct DriveChannel<'a> {
+    drive: &'a mut Drive,
+}
+
+impl Channel for DriveChannel<'_> {
+    fn recv(&mut self) -> Result<Option<Msg>, String> {
+        let quiet = Instant::now();
+        loop {
+            match self.drive.recv_event()? {
+                DriveEvent::Frame(msg) => return Ok(Some(msg)),
+                DriveEvent::Eof => return Ok(None),
+                DriveEvent::Tick => {
+                    if quiet.elapsed() > REFETCH_WINDOW {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+}
+
+/// An inbound listener connection as a channel. The session speaks the
+/// controller's framing: worker frames open under the worker direction.
+struct InboundChannel<'a> {
+    session: &'a mut transport::SealedSession<InboundStream>,
+}
+
+impl Channel for InboundChannel<'_> {
+    fn recv(&mut self) -> Result<Option<Msg>, String> {
+        self.session.recv()
+    }
+}
+
+/// Accept a terminal attempt's durable handoff and finalize the stored
+/// reservation from it. The worker re-transfers every artifact; the
+/// controller verifies the list and the digests, records the evidence and
+/// never executes anything.
+fn refetch_and_finalize(
+    store: &Store,
+    effects: &std::sync::Arc<crate::effect::EffectLedger>,
+    worker: &str,
+    attempt: &str,
+    state: &mut AttemptState,
+    chan: &mut dyn Channel,
+) -> Result<(), String> {
+    let mut received: Vec<ArtifactRef> = vec![];
+    let mut reassembly: Option<(String, Reassembly)> = None;
+    let done = loop {
+        match chan.recv()? {
+            Some(Msg::Artifact {
+                name,
+                sha256,
+                bytes,
+                chunk,
+                chunks,
+                data,
+                ..
+            }) => {
+                use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+                let payload = STANDARD_NO_PAD
+                    .decode(&data)
+                    .map_err(|e| format!("artifact chunk not base64: {e}"))?;
+                if chunk == 0 {
+                    if let Some((open, _)) = &reassembly {
+                        return Err(format!(
+                            "artifact {open} was still open when {name} started"
+                        ));
+                    }
+                    let target = store.blobs_dir(attempt).join(&sha256);
+                    let _ = std::fs::remove_file(&target);
+                    reassembly = Some((
+                        name.clone(),
+                        Reassembly::create(target, &name, &sha256, bytes, chunks)
+                            .map_err(|e| e.to_string())?,
+                    ));
+                }
+                let (open, re) = reassembly
+                    .as_mut()
+                    .ok_or("artifact chunk without an open file")?;
+                if *open != name {
+                    return Err(format!("artifact chunk for {name} while {open} is open"));
+                }
+                re.push(chunk, &payload)?;
+                if chunk + 1 == chunks {
+                    let (name, re) = reassembly.take().expect("open artifact");
+                    re.finish()?;
+                    received.push(ArtifactRef {
+                        name,
+                        sha256,
+                        bytes,
+                    });
+                }
+            }
+            Some(Msg::Done {
+                attempt: done_attempt,
+                outcome,
+                exit_code,
+                gpu_seconds,
+                start_epoch,
+                end_epoch,
+                error,
+                artifacts,
+                ..
+            }) => {
+                if done_attempt != attempt {
+                    return Err("The reconciliation handoff names another attempt.".into());
+                }
+                break Some((
+                    outcome,
+                    exit_code,
+                    gpu_seconds,
+                    start_epoch,
+                    end_epoch,
+                    error,
+                    artifacts,
+                ));
+            }
+            Some(_) => continue,
+            None => return Ok(()),
+        }
+    };
+    let Some((outcome, exit_code, gpu_seconds, start_epoch, end_epoch, error, artifacts)) = done
+    else {
+        return Ok(());
+    };
+    if gpu_seconds > state.gpu_seconds_budget {
+        return Err("The reconciled runtime exceeds the reservation.".into());
+    }
+    if artifacts.len() != received.len() {
+        return Err("The reconciled handoff does not match the transferred artifacts.".into());
+    }
+    for (expected, actual) in artifacts.iter().zip(&received) {
+        if expected != actual {
+            return Err("The reconciled handoff does not match the transferred artifacts.".into());
+        }
+    }
+    store.event(
+        attempt,
+        "reconcile-terminal",
+        json!({"worker": worker, "artifacts": received.len()}),
+    )?;
+    log_lines(
+        store,
+        attempt,
+        vec![format!("JOB-EXIT {}", exit_code.unwrap_or(-1))],
+    )?;
+    state.phase = "terminal".into();
+    state.outcome = Some(outcome.as_str().into());
+    state.exit_code = exit_code;
+    state.gpu_seconds_used = Some(gpu_seconds);
+    if start_epoch.is_some() {
+        state.start_epoch = start_epoch;
+    }
+    if end_epoch.is_some() {
+        state.end_epoch = end_epoch;
+    }
+    state.error = error;
+    state.artifacts = received.clone();
+    state.reconciled = true;
+    state.updated_at = now_epoch();
+    // The job binding comes from the stored reservation.
+    let job = store
+        .load_job(attempt)?
+        .map(|(job, _)| job)
+        .ok_or("The reconciled attempt has no stored job.")?;
+    let job = Job::parse(&job)?;
+    // The report is evidence for every outcome, exactly as finalize does.
+    let mut report = None;
+    if let Some(sha256) = received
+        .iter()
+        .find(|r| r.name == "report.json")
+        .map(|r| &r.sha256)
+    {
+        let bytes = store.load_blob(attempt, sha256)?;
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) => report = Some(value),
+            Err(err) => {
+                if outcome == Outcome::Completed {
+                    return Err(format!("report.json is not valid JSON: {err}"));
+                }
+                store.event(
+                    attempt,
+                    "report-unreadable",
+                    json!({"error": err.to_string()}),
+                )?;
+            }
+        }
+    }
+    if outcome == Outcome::Completed && report.is_none() {
+        return Err("A completed measurement has no report.json.".into());
+    }
+    let evidence = build_evidence(&job, state, &received, report, false, true);
+    store.save_manifest(attempt, &evidence)?;
+    state.manifest_ref = Some(store.manifest_path(attempt).display().to_string());
+    store.save_attempt(state)?;
+    // Record the downstream outcome without executing anything: the effect
+    // was observed on the worker, never replayed by the controller.
+    let _ = effects.reconcile(
+        &key_of(attempt),
+        &state.manifest_ref.clone().unwrap_or_default(),
+    );
+    Ok(())
+}
+
+/// What reading the worker's greeting decided.
+enum Greeting {
+    /// No reconciliation applies: carry on with the bundle.
+    Proceed,
+    /// The worker already owned this attempt's evidence and it was
+    /// refetched and finalized; dispatch returns that evidence.
+    Replayed(Value),
+}
+
+/// Read the worker's greeting before any bundle traffic. A restarted
+/// worker reports what it durably remembers; a worker with nothing to
+/// remember reports an empty state. The acknowledgement decides what
+/// happens next, so a bundle can never cross a reconciliation and a
+/// finished attempt is never run twice.
+fn probe_greeting(
+    store: &Store,
+    effects: &std::sync::Arc<crate::effect::EffectLedger>,
+    job: &Job,
+    drive: &mut Drive,
+    state: &mut AttemptState,
+) -> Result<Greeting, String> {
+    let deadline = Instant::now() + GREETING_WINDOW;
+    let frame = loop {
+        match drive.recv_event()? {
+            DriveEvent::Frame(msg) => break Some(msg),
+            DriveEvent::Eof => break None,
+            DriveEvent::Tick => {
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    let Some(msg) = frame else {
+        // EOF or a silent peer: carry on with the bundle; the driver loop
+        // surfaces any real transport problem.
+        return Ok(Greeting::Proceed);
+    };
+    let Msg::Reconcile { state: remembered } = msg else {
+        // An unexpected first frame: record it and carry on.
+        store.event(
+            &job.id,
+            "unexpected-greeting-frame",
+            json!({"frame": format!("{msg:?}")}),
+        )?;
+        return Ok(Greeting::Proceed);
+    };
+    if remembered.attempt.is_empty() || remembered.attempt != job.id {
+        // Nothing to reconcile for this attempt: an empty report, or
+        // another attempt's report. Acknowledge and carry on.
+        drive.send(&Msg::Ack {
+            note: "done".into(),
+        })?;
+        store.event(
+            &job.id,
+            "greet-nothing-to-reconcile",
+            json!({"attempt": remembered.attempt}),
+        )?;
+        return Ok(Greeting::Proceed);
+    }
+    if remembered.is_terminal() {
+        // A terminal claim is only honoured when the attempt belongs to
+        // the worker being driven: evidence is never reconciled across
+        // workers.
+        let owned = store
+            .load_attempt(&job.id)?
+            .map(|s| s.worker == job.worker)
+            .unwrap_or(false);
+        if !owned {
+            drive.send(&Msg::Ack {
+                note: "reject".into(),
+            })?;
+            state.phase = "unknown".into();
+            state.reconciled = true;
+            state.error = Some("a worker claimed a terminal attempt it does not own".into());
+            state.updated_at = now_epoch();
+            store.save_attempt(state)?;
+            store.event(
+                &job.id,
+                "reconcile-unowned",
+                json!({"worker": job.worker, "claim": remembered.attempt}),
+            )?;
+            return Err(format!(
+                "Worker {} claimed terminal attempt {} that it does not own; escalate. The reservation is retained and it is never replayed.",
+                job.worker, job.id
+            ));
+        }
+        // The worker already finished this attempt and the controller
+        // never recorded the handoff: refetch the durable evidence instead
+        // of running it a second time.
+        drive.send(&Msg::Ack {
+            note: "refetch".into(),
+        })?;
+        let mut chan = DriveChannel { drive };
+        refetch_and_finalize(store, effects, &job.worker, &job.id, state, &mut chan)?;
+        let finalized = store
+            .load_attempt(&job.id)?
+            .ok_or("The refetched attempt vanished from the store.")?;
+        return Ok(Greeting::Replayed(evidence_from_record(store, &finalized)?));
+    }
+    let pre_run = matches!(remembered.phase.as_str(), "connected" | "bundle");
+    // A greeting never resets a started or uncertain effect: only a record
+    // that never sent the run may fall back to a safe fresh dispatch.
+    if pre_run && !state.started && state.phase != "unknown" {
+        // The worker's memory is pre-run and no effect was sent: nothing
+        // touched the GPU, so a fresh dispatch over a new bundle is safe.
+        drive.send(&Msg::Ack {
+            note: "fresh".into(),
+        })?;
+        store.event(
+            &job.id,
+            "reconcile-fresh",
+            json!({"phase": remembered.phase}),
+        )?;
+        return Ok(Greeting::Proceed);
+    }
+    // The worker remembers more than the controller does: it is mid-run,
+    // or its memory contradicts the reservation. Never relaunch it.
+    drive.send(&Msg::Ack {
+        note: "escalate".into(),
+    })?;
+    state.phase = "unknown".into();
+    state.reconciled = true;
+    state.error = Some("the worker remembers an attempt the controller cannot confirm".into());
+    state.updated_at = now_epoch();
+    store.save_attempt(state)?;
+    store.event(
+        &job.id,
+        "reconcile-midrun",
+        json!({"phase": remembered.phase}),
+    )?;
+    Err(format!(
+        "Attempt {} already exists on worker {} with an unknown outcome; escalate to a person. The reservation is retained and it is never replayed.",
+        job.id, job.worker
+    ))
+}
+
+// ---------------------------------------------------------------- registration
+
+/// Register or replace one fleet worker (the owner interface for plan 4.3).
+pub fn register_worker(c: &Controller, spec: &Value) -> Result<Value, String> {
+    let root = fleet_root(c);
+    let mut workers = registry::load(&root)?;
+    let record = registry::parse_record(spec)?;
+    if record.kind == registry::WorkerKind::Ssh {
+        // The profile must exist and be confirmed before registration.
+        let host = record.host.as_deref().expect("An SSH record has a host.");
+        transport::resolve_ssh_profile(&c.dir, host)?;
+    }
+    workers.insert(record.id.clone(), record.clone());
+    registry::save(&root, &workers)?;
+    Ok(registry::registration_view(&root, &record))
+}
+
+/// List registered workers without secrets.
+pub fn list_workers(c: &Controller) -> Result<Value, String> {
+    let root = fleet_root(c);
+    let workers = registry::load(&root)?;
+    let views: Vec<Value> = workers
+        .values()
+        .map(|record| registry::registration_view(&root, record))
+        .collect();
+    Ok(json!(views))
+}
+
+/// Remove one registered worker. Live dispatches are unaffected.
+pub fn remove_worker(c: &Controller, id: &str) -> Result<Value, String> {
+    let root = fleet_root(c);
+    let mut workers = registry::load(&root)?;
+    let removed = workers.remove(id).is_some();
+    if removed {
+        registry::save(&root, &workers)?;
+    }
+    Ok(json!({"id": id, "removed": removed}))
+}
+
+/// Update fleet settings; omitted fields keep their current value.
+pub fn configure(c: &Controller, spec: &Value) -> Result<Value, String> {
+    let root = fleet_root(c);
+    let settings = registry::load_settings(&root)?;
+    let merged = merge_settings(settings, spec)?;
+    merged.validate()?;
+    registry::save_settings(&root, &merged)?;
+    serde_json::to_value(&merged).map_err(|e| e.to_string())
+}
+
+fn merge_settings(current: registry::Settings, spec: &Value) -> Result<registry::Settings, String> {
+    let partial: registry::Settings =
+        serde_json::from_value(spec.clone()).map_err(|e| format!("invalid settings: {e}"))?;
+    let object = spec.as_object().ok_or("Settings must be an object.")?;
+    let mut merged = current;
+    macro_rules! take {
+        ($name:ident) => {
+            if object.contains_key(stringify!($name)) {
+                merged.$name = partial.$name;
+            }
+        };
+    }
+    take!(queue_bin);
+    take!(ssh_bin);
+    take!(worker_binary);
+    take!(inbound_unix);
+    take!(inbound_tcp);
+    take!(heartbeat_seconds);
+    take!(connect_timeout_seconds);
+    take!(reconcile_probe_seconds);
+    take!(chunk_bytes);
+    take!(artifact_max_bytes);
+    take!(file_max_bytes);
+    take!(log_tail_bytes);
+    take!(gpu_wait_seconds);
+    take!(quiet_wait_seconds);
+    take!(hold_margin_seconds);
+    Ok(merged)
+}
+
+/// What an owner needs to wire workers up: the inbound endpoint and the
+/// worker launch shape. Never contains tokens or key material.
+pub fn fleet_info(c: &Controller) -> Result<Value, String> {
+    let root = fleet_root(c);
+    let settings = registry::load_settings(&root)?;
+    Ok(json!({
+        "fleet_root": root.display().to_string(),
+        "inbound_unix": if settings.inbound_unix {
+            json!(format!("unix:{}", root.join("inbound.sock").display()))
+        } else {
+            Value::Null
+        },
+        "inbound_tcp": settings.inbound_tcp,
+        "worker_launch": "entropy-experiment-worker --transport outbound --endpoint <endpoint> --worker-id <id> --token <registered token> --root /arboretum/entropy-fleet",
+    }))
+}

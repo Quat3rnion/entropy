@@ -193,6 +193,26 @@ impl Api {
             ..
         } = *call;
         match operation {
+            ProjectExperiment => {
+                let request = if method == "GET" {
+                    json!({"op":"status"})
+                } else {
+                    let Ok(request) = serde_json::from_str(body) else {
+                        return bad("Expected an experiment request.");
+                    };
+                    request
+                };
+                match self
+                    .controller
+                    .experiment(call.token.unwrap_or_default(), parts[2], request)
+                {
+                    Ok(value) => ok(value),
+                    Err(error) if error.starts_with("Forbidden:") => {
+                        (403, json!({"error": error}).to_string())
+                    }
+                    Err(error) => bad(&error),
+                }
+            }
             GetResources | PutResourceSettings | PutResourceCapacity | DeleteResource
             | CancelResourceTicket => {
                 #[derive(serde::Deserialize)]
@@ -1486,6 +1506,39 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            PostAuthLink => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Issue {
+                    name: String,
+                    role: crate::auth::Role,
+                    reset: bool,
+                }
+                let Ok(issue) = serde_json::from_str::<Issue>(body) else {
+                    return bad("Expected a name, role and reset flag.");
+                };
+                match auth.issue_link(
+                    token.unwrap_or_default(),
+                    &issue.name,
+                    issue.role,
+                    issue.reset,
+                ) {
+                    Ok(link) => ok(json!({"link":link})),
+                    Err(error) => bad(&error),
+                }
+            }
+            PostAuthRedeem => {
+                let data = payload();
+                let (Some(link), Some(password)) =
+                    (data["link"].as_str(), data["password"].as_str())
+                else {
+                    return bad("Expected a link and a new password.");
+                };
+                match auth.redeem_link(link, password) {
+                    Ok(()) => ok(json!({"redeemed":true})),
+                    Err(_) => bad("This link or password is not valid."),
+                }
+            }
             PostAuthLogout => {
                 if let Some(token) = token {
                     if auth.revoke(token).is_err() {
@@ -1890,6 +1943,9 @@ impl Api {
         std::thread::spawn(move || loop {
             if let Err(err) = docs.sweep_docs_jobs() {
                 eprintln!("docs job sweep failed: {err}");
+            }
+            if let Err(err) = docs.sweep_handbooks() {
+                eprintln!("handbook refresh sweep failed: {err}");
             }
             std::thread::sleep(std::time::Duration::from_secs(15));
         });

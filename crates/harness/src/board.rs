@@ -729,6 +729,10 @@ impl Board {
 
     pub fn project(&self, id: &str) -> Result<Project, BoardError> {
         let conn = self.lock()?;
+        Self::project_in(&conn, id)
+    }
+
+    pub(crate) fn project_in(conn: &Connection, id: &str) -> Result<Project, BoardError> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, created_at, directory, git_url, default_branch, instructions
@@ -768,6 +772,13 @@ impl Board {
         id: &str,
     ) -> Result<crate::sandbox::ProjectSettings, BoardError> {
         let conn = self.lock()?;
+        Self::project_settings_in(&conn, id)
+    }
+
+    pub(crate) fn project_settings_in(
+        conn: &rusqlite::Connection,
+        id: &str,
+    ) -> Result<crate::sandbox::ProjectSettings, BoardError> {
         let settings: Option<String> = conn
             .query_row(
                 "SELECT worker_settings FROM projects WHERE id = ?1",
@@ -796,7 +807,7 @@ impl Board {
         .map(|_| ())
     }
 
-    fn read_project_configuration(
+    pub(crate) fn read_project_configuration(
         conn: &Connection,
         id: &str,
     ) -> Result<ProjectConfiguration, BoardError> {

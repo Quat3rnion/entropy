@@ -116,6 +116,17 @@ pub fn document() -> Value {
         if output == "WorkstationSnapshots" {
             operation["description"] = json!("Lists snapshot metadata for this workstation. Requires Admin when sign-in is enabled.");
         }
+        if path == "/api/auth/links" {
+            operation["description"] = json!("A signed-in Owner can issue a single-use account link. Send name, role and reset. Treat the returned link as a secret.");
+        }
+        if path == "/api/auth/redeem" {
+            operation["description"] = json!("Send the single-use link and the new password in the request body. Sign in after redemption.");
+        }
+        if output == "ExperimentStatus" {
+            operation["description"] = json!("Return experiment permissions for the signed-in account. Projects without access appear disabled.");
+        } else if path == "/api/projects/{project}/experiments" {
+            operation["description"] = json!("Requires sign-in. The controller checks project membership and variant ownership for each operation. Supply op and the card ID for card operations. Imported evidence is for replay only.");
+        }
         if path == "/api/auth/users/{name}/role" {
             operation["description"] = json!("Requires a signed-in Owner. Changes the role without changing the password. A lower role revokes the user's sessions; other changes keep them.");
             operation["responses"]["404"] = error_response("User not found.");

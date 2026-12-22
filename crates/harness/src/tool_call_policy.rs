@@ -228,6 +228,7 @@ fn planning_tool(name: &str) -> bool {
                 | "web_search"
                 | "docs_list"
                 | "docs_search"
+                | "handbook_search"
                 | "docs_read"
                 | "plugin_settings"
                 | "provider_models_list"
@@ -292,6 +293,13 @@ pub(crate) fn visible_tools(
             continue;
         };
         let project = run.project().unwrap_or_default();
+        if name == "handbook_search"
+            && !run.wiring().interactions.is_some_and(|ctx| {
+                crate::experiments::handbook::enabled(ctx.controller, project).unwrap_or(false)
+            })
+        {
+            continue;
+        }
         if !run.platform().allows_tool(name)
             || (CHAT_ONLY_TOOLS.contains(&name) && run.kind() != RunKind::Chat)
             || (crate::board_tools::WriteTool::find(name).is_some()

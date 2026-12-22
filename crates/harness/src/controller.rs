@@ -1037,6 +1037,9 @@ impl Controller {
                 && first_task.is_none()
                 && editor.is_none()
         }));
+        let usage_session = attachment_scope(project_id, session_id);
+        let run_context =
+            run_context.with_wiring(RunWiring::chat(self, session_id, kind, &usage_session));
         let schemas = crate::subagents::schemas(self, &run_context, editor, true, true)?;
 
         let (sender, receiver) = std::sync::mpsc::channel::<chat_model::ChatEvent>();
@@ -1206,9 +1209,6 @@ impl Controller {
                 let _ = sender.send(event);
             }
         };
-        let usage_session = attachment_scope(project_id, session_id);
-        let run_context =
-            run_context.with_wiring(RunWiring::chat(self, session_id, kind, &usage_session));
         let task_attachments: Vec<_> = attachments
             .iter()
             .map(|record| record.id.as_str())

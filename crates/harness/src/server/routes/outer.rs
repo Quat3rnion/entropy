@@ -1439,6 +1439,12 @@ group! {
     PostAuthSetup {
         ("POST", "/api/auth/setup", Public, Json("Credentials"), "200", "AuthSession"),
     }
+    PostAuthLink {
+        ("POST", "/api/auth/links", Owner; signed_in; max_body_bytes [4096]),
+    }
+    PostAuthRedeem {
+        ("POST", "/api/auth/redeem", Public; max_body_bytes [8192]),
+    }
     PostAuthLogout {
         ("POST", "/api/auth/logout", Viewer),
     }

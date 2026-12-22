@@ -421,7 +421,7 @@ pub(crate) fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
 /// Build one FTS5 MATCH expression from user text. Every word becomes a
 /// quoted prefix term and all terms must match. Words with no searchable
 /// characters are dropped; an empty query matches nothing and says so.
-fn match_expression(query: &str) -> String {
+pub(crate) fn match_expression(query: &str) -> String {
     let mut terms: Vec<String> = Vec::new();
     for word in query.split_whitespace() {
         let cleaned: String = word

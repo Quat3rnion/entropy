@@ -29,6 +29,7 @@
   import CardAutoRun from './CardAutoRun.svelte';
   import CardBestOf from './CardBestOf.svelte';
   import CardPlan from './CardPlan.svelte';
+  import Experiment from './Experiment.svelte';
   import CardRecipe from './CardRecipe.svelte';
   import CardLiveRun from './CardLiveRun.svelte';
   import CardResourceWait from './CardResourceWait.svelte';
@@ -180,6 +181,11 @@
           <p class="hint" role="status" data-tab-loading>Loading this section...</p>
         {:else if ui.tab === 'overview'}
           <p class="desc">{card.body || 'No description.'}</p>
+          {#if ui.auth.principal?.id && ui.project && ui.selected === card.id}
+            {#key JSON.stringify([ui.project, card.id, ui.auth.principal.id])}
+              <Experiment project={ui.project} card={card.id} actor={ui.auth.principal.id} />
+            {/key}
+          {/if}
           <CardTriageResult {card} events={d.events} onopen={openTriageCard} />
           {#if card.acceptance_checks?.length}
             <h3>Acceptance checks</h3>

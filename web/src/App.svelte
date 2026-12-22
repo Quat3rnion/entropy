@@ -25,6 +25,21 @@
   import WindowControls from './components/WindowControls.svelte';
   import ResizeBands from './components/ResizeBands.svelte';
   import {chatScope} from './lib/chatView.js';
+  import {leaveDrafts} from './lib/unsaved.js';
+  const loadExperiment = () => import('./components/Experiment.svelte');
+  let comparison = $state(new URLSearchParams(location.search).get('experiment'));
+  const comparing = $derived(!!comparison && comparison === ui.selected && ui.view === 'board' && !!ui.project);
+  function closeComparison() {
+    if (!leaveDrafts('card')) return;
+    comparison = null;
+    const url = new URL(location.href);
+    url.searchParams.delete('experiment');
+    history.replaceState(null, '', url);
+    tick().then(() => drawerEl?.focus());
+  }
+  $effect(() => {
+    if (comparison && !comparing) closeComparison();
+  });
   const viewName = $derived(viewLabel(ui.view));
 
   // M7.30: read the sign-in state first. While sign-in is on and nobody is signed in, the sign-in screen replaces the app and nothing
@@ -39,7 +54,7 @@
   // The inspector shows a card of the open project only. Without a project it does not open (SH-2).
   let planLink = $state.raw(null);
   const planDrawer = $derived(ui.view === 'plans' && planLink?.project === ui.project && !!ui.selected);
-  const drawerOpen = $derived(!!ui.selected && !!ui.project && (planDrawer || ['board', 'queue', 'activity'].includes(ui.view)));
+  const drawerOpen = $derived(!comparing && !!ui.selected && !!ui.project && (planDrawer || ['board', 'queue', 'activity'].includes(ui.view)));
   async function inspectGeneratedCard(id, opener) {
     if (selectCard(id, 'overview') === false) return;
     planLink = {project: ui.project, opener};
@@ -149,13 +164,24 @@
       {:else if ui.notice}<p class="note ok"><b>Accepted.</b> {ui.notice} <button class="btn ghost small" onclick={() => (ui.notice = '')}>Dismiss</button></p>{/if}
     </div>
     <div class="stack" id="view-panel">
-      {#if ui.view !== 'settings'}<h1 class="sr" id="page-title">{viewName}{ui.project ? `: ${projectLabel(ui.project)}` : ''}</h1>{/if}
+      {#if ui.view !== 'settings'}<h1 class="sr" id="page-title">{comparing ? 'Experiment comparison' : viewName}{ui.project ? `: ${projectLabel(ui.project)}` : ''}</h1>{/if}
       {#if ui.failure}<div class="note bad fail-banner" role="alert"><p><b>Request failed.</b> {ui.failure}</p><span class="cluster"><ErrorDetails detail={errorDetail(ui.failure)} label="Request details" /><button class="btn ghost small" onclick={() => (ui.failure = '')}>Dismiss</button></span></div>{/if}
       {#if update.newer && !(ui.view === 'settings' && ui.cc === 'updates')}
         <div class="note info between"><span><b>Panel update available:</b> {update.release.version}{update.release.prerelease ? ' (pre-release)' : ''}</span>
           <button class="btn small" onclick={showUpdates}>View update</button></div>
       {/if}
-      {#if ui.view === 'conversations'}<LazyView load={VIEW_LOADERS.conversations} label={viewName} page />
+      {#if comparing}
+        <div class="between">
+          <h2>Experiment comparison{ui.detail?.card?.id === comparison ? ` · ${ui.detail.card.title}` : ''}</h2>
+          <button class="btn small" onclick={closeComparison}>Back to card</button>
+        </div>
+        {#if ui.auth.principal?.id}
+          {#key JSON.stringify([ui.project, comparison, ui.auth.principal.id])}
+            <LazyView load={loadExperiment} label="Experiment" project={ui.project} card={comparison} actor={ui.auth.principal.id}
+              defaultBranch={ui.projects?.find(p => p.id === ui.project)?.default_branch} workspace />
+          {/key}
+        {:else}<p class="note warn">Sign in to use experiments.</p>{/if}
+      {:else if ui.view === 'conversations'}<LazyView load={VIEW_LOADERS.conversations} label={viewName} page />
       {:else if ui.view === 'plans'}<LazyView load={VIEW_LOADERS.plans} label={viewName} {inspectGeneratedCard} />
       {:else if ui.view !== 'chat'}
         {#key ui.view}<LazyView load={VIEW_LOADERS[ui.view] ?? VIEW_LOADERS.settings} label={viewName} />{/key}

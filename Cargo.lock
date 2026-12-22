@@ -3199,6 +3199,7 @@ dependencies = [
  "percent-encoding",
  "regex-lite",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustix",
  "rustls",

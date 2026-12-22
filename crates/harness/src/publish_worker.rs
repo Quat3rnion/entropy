@@ -360,6 +360,20 @@ impl Controller {
         {
             return Err(ForgeError::Read("This attempt has no publishable Git verification evidence. Abandon and run a new attempt.".into()));
         }
+        let experiment = {
+            let conn = self.board.conn_for_events().map_err(board_error)?;
+            crate::experiments::publication_binding(
+                &conn,
+                &card.project_id,
+                &card.id,
+                &row.candidate_revision,
+                &row.checks,
+            )
+            .map_err(ForgeError::Read)?
+        };
+        if experiment.as_deref() != row.checks["experiment_preview"].as_str() {
+            return Err(ForgeError::Read("Experiment approval changed.".into()));
+        }
         if row.secondary.is_some() {
             return self.publish_secondary(card, row);
         }
@@ -368,6 +382,11 @@ impl Controller {
         let forge = forge.as_ref();
         row.poll_at = now + TimeDelta::seconds(5);
         if matches!(row.state, State::Requested | State::Pushing) {
+            if experiment.is_some() && forge.base(&dest)? != row.base_revision {
+                return Err(ForgeError::Read(
+                    "Experiment target moved. Remeasure before publishing.".into(),
+                ));
+            }
             // Reloads after a crash resume lookup and use the same source ref.
             row.state = State::Pushing;
             self.board
@@ -878,6 +897,11 @@ impl Controller {
         sandbox: &Sandbox,
         base: &str,
     ) -> Result<(), ForgeError> {
+        if row.checks.get("experiment_preview").is_some() {
+            return Err(ForgeError::Read(
+                "Experiment target moved. Automatic rebuild is not permitted.".into(),
+            ));
+        }
         if !valid_sha(base) {
             return Err(ForgeError::Read(
                 "The forge returned an invalid target revision.".into(),
