@@ -10,6 +10,7 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::Read;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -301,43 +302,174 @@ pub(crate) fn error_message(err: PluginError) -> String {
 }
 
 pub(crate) fn validate_git_url(url: &str) -> Result<(), PluginError> {
-    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(invalid("invalid Git URL"));
+    parse_git_url(url, false).map(|_| ())
+}
+
+/// A validated Git URL. Git gets `url`, which is built again from the parsed
+/// parts, and never the text that the caller sent.
+pub(crate) struct GitUrl {
+    url: String,
+    /// The host and port of an SSH URL.
+    ssh: Option<(String, u16)>,
+}
+
+/// The one reading of a Git URL for import and clone. Git decodes and splits a
+/// URL in its own way, so each form that two readers could take differently is
+/// refused. `allow_http` admits the plain http form of an import.
+pub(crate) fn parse_git_url(url: &str, allow_http: bool) -> Result<GitUrl, PluginError> {
+    let bad = || invalid("invalid Git URL");
+    if url.len() > 2048
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(bad());
     }
-    if url.starts_with("https://") {
+    let web = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://").filter(|_| allow_http));
+    if let Some(rest) = web {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains(['%', '@']) {
+            return Err(bad());
+        }
         let checked = crate::browser_proxy::parse_web_url(url).map_err(invalid)?;
         if checked.fragment().is_some() || checked.query().is_some() || checked.path() == "/" {
-            return Err(invalid("HTTPS Git URL must name a repository"));
+            return Err(invalid("A Git URL must name a repository"));
         }
-    } else {
-        crate::git_projects::validate_ssh_url(url).map_err(|err| invalid(err.to_string()))?;
-        // Reject ambiguous SCP forms, and options in the host or path.
-        if url.starts_with("git@") {
-            let (host, path) = url[4..]
-                .split_once(':')
-                .ok_or_else(|| invalid("invalid SSH Git URL"))?;
-            if host.is_empty()
-                || host.starts_with('-')
-                || !host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-                || path.is_empty()
-                || path.starts_with('-')
-            {
-                return Err(invalid("invalid SSH Git URL"));
-            }
-        } else {
-            let parsed = url::Url::parse(url).map_err(|_| invalid("invalid SSH Git URL"))?;
-            if parsed.host_str().is_none_or(|h| h.starts_with('-'))
-                || parsed.password().is_some()
-                || parsed.path() == "/"
-                || parsed.path().is_empty()
-            {
-                return Err(invalid("invalid SSH Git URL"));
-            }
-        }
+        return Ok(GitUrl {
+            url: checked.into(),
+            ssh: None,
+        });
     }
-    Ok(())
+    crate::git_projects::validate_ssh_url(url).map_err(|err| invalid(err.to_string()))?;
+    if url.contains('%') || url.matches('@').count() > 1 {
+        return Err(bad());
+    }
+    let name = |text: &str| {
+        !text.is_empty()
+            && !text.starts_with('-')
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    if let Some(rest) = url.strip_prefix("git@") {
+        let (host, path) = rest.split_once(':').ok_or_else(bad)?;
+        if !name(host) || path.is_empty() || path.starts_with('-') {
+            return Err(bad());
+        }
+        return Ok(GitUrl {
+            url: format!("git@{host}:{path}"),
+            ssh: Some((host.into(), 22)),
+        });
+    }
+    let rest = url.strip_prefix("ssh://").ok_or_else(bad)?;
+    let (authority, path) = rest.split_once('/').ok_or_else(bad)?;
+    let (user, address) = match authority.split_once('@') {
+        Some((user, address)) => (Some(user), address),
+        None => (None, authority),
+    };
+    // The port follows the last colon outside an IPv6 literal.
+    let (host, port) = match address.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (host, Some(port)),
+        _ => (address, None),
+    };
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'));
+    let host_ok = literal.map_or_else(
+        || name(host),
+        |literal| literal.parse::<std::net::Ipv6Addr>().is_ok(),
+    );
+    let port = match port {
+        Some(port) if port.bytes().all(|b| b.is_ascii_digit()) => Some(
+            port.parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(bad)?,
+        ),
+        Some(_) => return Err(bad()),
+        None => None,
+    };
+    if !host_ok || user.is_some_and(|user| !name(user)) || path.is_empty() {
+        return Err(bad());
+    }
+    let user = user.map(|user| format!("{user}@")).unwrap_or_default();
+    let explicit = port.map(|port| format!(":{port}")).unwrap_or_default();
+    Ok(GitUrl {
+        url: format!("ssh://{user}{host}{explicit}/{path}"),
+        ssh: Some((host.into(), port.unwrap_or(22))),
+    })
+}
+
+/// Resolve an SSH host one time, apply the destination rules to each address
+/// and return the one that SSH must connect to.
+fn checked_address(
+    destinations: &Destinations,
+    host: &str,
+    port: u16,
+) -> Result<SocketAddr, PluginError> {
+    let endpoint =
+        crate::browser_proxy::parse_web_url(&format!("http://{host}:{port}/")).map_err(invalid)?;
+    let key = crate::browser_proxy::authority(&endpoint);
+    let allowed = destinations
+        .allowlist
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(&key));
+    let name = host.trim_start_matches('[').trim_end_matches(']');
+    let addresses: Vec<_> = (name, port)
+        .to_socket_addrs()
+        .map_err(|_| invalid(format!("could not resolve {key}")))?
+        .collect();
+    for address in &addresses {
+        // An allowed name allows the addresses that it has now.
+        let mut rules = destinations.clone();
+        if allowed {
+            rules.allowlist.push(address.to_string());
+        }
+        rules
+            .check_url(&format!("http://{address}/"))
+            .map_err(invalid)?;
+    }
+    addresses
+        .first()
+        .copied()
+        .ok_or_else(|| invalid(format!("could not resolve {key}")))
+}
+
+/// The SSH command that connects to `address` and checks the host key of
+/// `host`. Command line options win over the SSH configuration file. `host`
+/// comes from `parse_git_url`, so it is safe inside the quotes.
+fn pinned_ssh(host: &str, address: SocketAddr) -> String {
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let port = address.port();
+    // The form that known_hosts uses for this host and port.
+    let alias = if port == 22 {
+        host
+    } else {
+        format!("[{host}]:{port}")
+    };
+    format!(
+        "'{}' -o HostName={} -o 'HostKeyAlias={alias}' -o Port={port} -o ProxyCommand=none -o ControlPath=none",
+        ssh_program(),
+        address.ip()
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static SSH_PROGRAM: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn ssh_program() -> String {
+    #[cfg(test)]
+    if let Some(program) = SSH_PROGRAM.with_borrow(Clone::clone) {
+        return program;
+    }
+    "/usr/bin/ssh".into()
 }
 
 /// The hardened Git environment every controller fetch and clone runs in:
@@ -352,7 +484,7 @@ fn hardened_git(allow: &str) -> Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ALLOW_PROTOCOL", allow)
-        .env("GIT_SSH", "/usr/bin/ssh")
+        .env("GIT_SSH", ssh_program())
         .env("GIT_SSH_VARIANT", "ssh")
         .env("SSH_ASKPASS_REQUIRE", "never");
     if let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") {
@@ -362,7 +494,7 @@ fn hardened_git(allow: &str) -> Command {
 }
 
 pub(crate) fn clone_package(url: &str, work: &Path) -> Result<PathBuf, PluginError> {
-    validate_git_url(url)?;
+    let GitUrl { url, .. } = parse_git_url(url, false)?;
     let root = work.join("checkout");
     let mut command = hardened_git("https:ssh");
     command
@@ -376,7 +508,7 @@ pub(crate) fn clone_package(url: &str, work: &Path) -> Result<PathBuf, PluginErr
             "1",
             "--no-recurse-submodules",
             "--",
-            url,
+            &url,
         ])
         .arg(&root);
     run_build(command, "Git clone")?;
@@ -403,41 +535,26 @@ pub(crate) fn with_egress<T>(destinations: Destinations, work: impl FnOnce() -> 
     work()
 }
 
-/// The host and port of an SSH Git URL, in the form the destination rules read.
-fn ssh_endpoint(url: &str) -> Result<String, PluginError> {
-    let (host, port) = match url.strip_prefix("git@") {
-        Some(rest) => (rest.split_once(':').map(|(host, _)| host.to_owned()), 22),
-        None => {
-            let parsed = url::Url::parse(url).map_err(|_| invalid("invalid SSH Git URL"))?;
-            (
-                parsed.host_str().map(str::to_owned),
-                parsed.port().unwrap_or(22),
-            )
-        }
-    };
-    let host = host
-        .filter(|host| !host.contains('%'))
-        .ok_or_else(|| invalid("invalid SSH Git URL"))?;
-    Ok(format!("http://{host}:{port}/"))
-}
-
-/// Fetch one pinned revision of an already validated Git URL into `work`
+/// Fetch one pinned revision of a Git URL into `work`
 /// without running any package code: init an empty checkout, fetch the
 /// exact commit, and detach onto it. No hooks, no filters, no submodules
 /// and no redirect following run here. The destination is checked before any
 /// connection, and the checkout has a size limit. Returns the checkout root.
 pub(crate) fn fetch_pinned(url: &str, revision: &str, work: &Path) -> Result<PathBuf, PluginError> {
+    let GitUrl { url, ssh } = parse_git_url(url, true)?;
+    let url = url.as_str();
     let destinations = EGRESS.with_borrow(Clone::clone);
     // Web transports go through the proxy, which applies the same rules to
-    // each connection that it opens.
-    let proxy = if url.starts_with("https://") || url.starts_with("http://") {
-        destinations.check_url(url).map_err(invalid)?;
-        Some(Proxy::start(destinations).map_err(io_error)?)
-    } else {
-        destinations
-            .check_url(&ssh_endpoint(url)?)
-            .map_err(invalid)?;
-        None
+    // each connection that it opens. SSH gets the one checked address.
+    let (proxy, ssh_command) = match ssh {
+        None => {
+            destinations.check_url(url).map_err(invalid)?;
+            (Some(Proxy::start(destinations).map_err(io_error)?), None)
+        }
+        Some((host, port)) => {
+            let address = checked_address(&destinations, &host, port)?;
+            (None, Some(pinned_ssh(&host, address)))
+        }
     };
     fs::create_dir_all(work).map_err(io_error)?;
     // The import URL validation accepts the http form a local or test Git
@@ -462,6 +579,9 @@ pub(crate) fn fetch_pinned(url: &str, revision: &str, work: &Path) -> Result<Pat
         fetch.args(["--depth", "1"]);
     }
     fetch.args(["--", url, revision]);
+    if let Some(command) = ssh_command {
+        fetch.env("GIT_SSH_COMMAND", command);
+    }
     run_bounded(fetch, "Git fetch", Some(work))?;
     let mut checkout = hardened_git("https:ssh:http");
     checkout.current_dir(work).args([
@@ -704,5 +824,111 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// Replace SSH on this thread with a program that records its arguments.
+    struct FakeSsh(Scratch);
+
+    impl FakeSsh {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = Scratch::new().unwrap();
+            let program = dir.0.join("ssh");
+            let log = dir.0.join("log");
+            fs::write(
+                &program,
+                format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", log.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            SSH_PROGRAM.set(Some(program.to_str().unwrap().into()));
+            Self(dir)
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(self.0 .0.join("log")).unwrap_or_default()
+        }
+
+        fn fetch(&self, url: &str, allow: &[&str]) -> String {
+            let destinations = Destinations {
+                allowlist: allow.iter().map(|entry| entry.to_string()).collect(),
+                controller: None,
+            };
+            let work = self.0 .0.join(uuid::Uuid::new_v4().to_string());
+            with_egress(destinations, || {
+                fetch_pinned(url, &"a".repeat(40), &work)
+                    .map(|_| ())
+                    .map_err(error_message)
+                    .unwrap_err()
+            })
+        }
+    }
+
+    impl Drop for FakeSsh {
+        fn drop(&mut self) {
+            SSH_PROGRAM.set(None);
+        }
+    }
+
+    #[test]
+    fn a_git_url_that_git_reads_differently_is_refused_without_a_connection() {
+        let ssh = FakeSsh::new();
+        // A public literal address, so that no name is looked up.
+        for url in [
+            "ssh://10.0.0.5%3A2222%2Fx@93.184.216.34/repo.git",
+            "ssh://127.0.0.1%2Fx@93.184.216.34/repo.git",
+            "ssh://git@93.184.216.34%2F/repo.git",
+            "ssh://git@127.0.0.1@93.184.216.34/repo.git",
+            "ssh://-oProxyCommand=x@93.184.216.34/repo.git",
+            "ssh://git@-93.184.216.34/repo.git",
+            "ssh://git@93.184.216.34\\@127.0.0.1/repo.git",
+            "git@93.184.216.34:repo%2Egit",
+            "git@93.184.216.34:a@127.0.0.1:repo.git",
+            "https://93.184.216.34\\@127.0.0.1/repo.git",
+            "https://%39%33.184.216.34/repo.git",
+            "http://@93.184.216.34/repo.git",
+        ] {
+            assert!(validate_git_import(url).is_err(), "{url}");
+            let error = ssh.fetch(url, &[]);
+            assert!(error.contains("Git URL"), "{url}: {error}");
+        }
+        assert_eq!(ssh.log(), "");
+    }
+
+    fn validate_git_import(url: &str) -> Result<(), String> {
+        crate::extension_source::validate_git_import_url(url)
+    }
+
+    #[test]
+    fn ssh_connects_only_to_the_checked_address() {
+        for (url, entry, alias) in [
+            (
+                "ssh://git@localhost:2222/repo.git",
+                "localhost:2222",
+                "HostKeyAlias=[localhost]:2222",
+            ),
+            (
+                "git@localhost:repo.git",
+                "localhost:22",
+                "HostKeyAlias=localhost ",
+            ),
+        ] {
+            let ssh = FakeSsh::new();
+            assert!(ssh.fetch(url, &[]).contains("non-public"), "{url}");
+            assert_eq!(ssh.log(), "");
+            ssh.fetch(url, &[entry]);
+            let log = ssh.log();
+            assert!(
+                log.contains("HostName=127.0.0.1 ") || log.contains("HostName=::1 "),
+                "{url}: {log}"
+            );
+            assert!(log.contains(alias), "{url}: {log}");
+            assert!(log.contains("ProxyCommand=none"), "{url}: {log}");
+        }
     }
 }

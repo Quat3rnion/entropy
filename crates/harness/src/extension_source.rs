@@ -103,23 +103,12 @@ fn is_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-/// Validate a Git import URL with the controller's clone-URL rules. The
-/// https and ssh forms go through `plugin_package::validate_git_url`
-/// unchanged; the plain http form a local or test Git server serves gets
-/// the same structural rules the https branch applies.
+/// Validate a Git import URL with the controller's clone-URL rules. An import
+/// also admits the plain http form that a local or test Git server serves.
 pub(crate) fn validate_git_import_url(url: &str) -> Result<(), String> {
-    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("Invalid Git URL.".into());
-    }
-    if url.starts_with("http://") {
-        let checked =
-            crate::browser_proxy::parse_web_url(url).map_err(|_| "Invalid Git URL.".to_string())?;
-        if checked.fragment().is_some() || checked.query().is_some() || checked.path() == "/" {
-            return Err("A Git URL must name a repository.".into());
-        }
-        return Ok(());
-    }
-    crate::plugin_package::validate_git_url(url).map_err(|err| err.to_string())
+    crate::plugin_package::parse_git_url(url, true)
+        .map(|_| ())
+        .map_err(fetch_error)
 }
 
 /// Validate an archive URL: http or https without embedded credentials,
