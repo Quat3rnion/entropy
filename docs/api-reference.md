@@ -139,6 +139,10 @@ initialization with an unknown result.
 | GET | `/api/tools` | Tool names and input schemas. |
 | GET | `/api/tools/catalogue?project=&profile=` | Tool inventory for the selected project and profile. The inventory does not authorize calls. |
 
+The two `create` routes and the two `PATCH` routes accept a new `model` value
+only if it is empty, `route:<key>`, or `<provider-id>/<model-id>` from the
+provider list. A stored value stays valid until you change it.
+
 ### Board tool catalogue
 
 `board_inspect {card_id?}` lists the run's project cards or reads one card.
@@ -480,7 +484,7 @@ Android's TLS configuration is unchanged.
 | POST | `/api/messages/broadcast` | Broadcast a message. |
 | GET | `/api/transfers/:id/content` | Download a transferred file by `transfer_id`. Viewer. |
 | GET | `/api/transfers/stats` | Controller store totals: `{blobs, bytes, references}`. Viewer. |
-| GET | `/api/runs`, `/api/runs/:id` | Worker runs. |
+| GET | `/api/runs`, `/api/runs/:id` | Worker runs. The list holds every open run and the 200 newest closed runs, newest first. Add `?finished=N` for another number of closed runs, or `?attempt=` to get the newest run of one attempt. |
 | POST | `/api/runs/:id/heartbeat`, `/api/runs/:id/terminal`, `/api/runs/reclaim` | Run lifecycle. |
 | GET | `/api/effects/:key` | Effect ledger. |
 
@@ -684,3 +688,8 @@ must pass `Host` or send `X-Forwarded-Host`, if the browser does not send
 The service does not start on a non-loopback address while sign-in is off. Set
 `ENTROPY_REQUIRE_AUTH=1`, or set `ENTROPY_ALLOW_OPEN_LISTEN=1` to let every
 client that reaches the address control the controller.
+
+The controller runs at most 32 of the panel's repeated reads at the same time,
+for example board, session, transcript, run and usage reads. When all places are
+in use, such a read gets `503` with `Retry-After`. Health, sign-in, streams,
+terminals, uploads, writes and worker or phone control have no such limit.

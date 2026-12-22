@@ -2,7 +2,7 @@
 
 use crate::pricing::{CodexComparison, CodexUsage};
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{params, types::Type, Connection, Params, Row};
+use rusqlite::{params, types::Type, Connection, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::{Add, AddAssign};
@@ -296,6 +296,9 @@ impl UsageLedger {
 #[derive(Debug)]
 struct SqliteUsageLedger {
     conn: Mutex<Connection>,
+    /// A second connection for long reads of a ledger file, so that they do
+    /// not make agent requests wait.
+    reader: Option<Mutex<Connection>>,
 }
 
 impl SqliteUsageLedger {
@@ -305,7 +308,13 @@ impl SqliteUsageLedger {
         // one WAL sync per steady-state commit instead of a rollback journal.
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(ledger_error)?;
-        Self::initialize(conn)
+        let mut ledger = Self::initialize(conn)?;
+        let reader = Connection::open(path).map_err(ledger_error)?;
+        reader
+            .execute_batch("PRAGMA query_only=ON;")
+            .map_err(ledger_error)?;
+        ledger.reader = Some(Mutex::new(reader));
+        Ok(ledger)
     }
 
     fn open_in_memory() -> Result<Self, String> {
@@ -378,6 +387,8 @@ impl SqliteUsageLedger {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS usage_records_time ON usage_records (recorded_at);
              CREATE INDEX IF NOT EXISTS usage_records_parent ON usage_records (parent_session_id);
+             CREATE INDEX IF NOT EXISTS usage_records_project
+                 ON usage_records (project_id, recorded_at);
              CREATE TABLE IF NOT EXISTS usage_tool_counts (
                  record_id TEXT NOT NULL REFERENCES usage_records(id) ON DELETE CASCADE,
                  tool TEXT NOT NULL, calls INTEGER NOT NULL, errors INTEGER NOT NULL,
@@ -390,7 +401,15 @@ impl SqliteUsageLedger {
             .map_err(ledger_error)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            reader: None,
         })
+    }
+
+    fn read_lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
+        match &self.reader {
+            Some(reader) => Ok(reader.lock().unwrap_or_else(|err| err.into_inner())),
+            None => self.lock(),
+        }
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
@@ -661,21 +680,9 @@ impl SqliteUsageLedger {
         sink: StatsPageSink,
     ) -> Result<(), String> {
         let page = page_size.min(1 << 20);
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn
-            .prepare(
-                "SELECT id, session_id, attempt_id, agent, model, input_tokens, output_tokens,
-                    cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at,
-                    project_id, provider_id, model_id, kind, card_id, reasoning_tokens,
-                    tool_calls, tool_errors, requests, errors, ttft_ms, parent_session_id, estimated, phase
-             FROM usage_records
-             WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR provider_id = ?2)
-               AND (?3 IS NULL OR COALESCE(model_id, model) = ?3)
-               AND (?4 IS NULL OR kind = ?4)
-               AND (?5 IS NULL OR recorded_at >= ?5) AND recorded_at < ?6
-               AND (?7 IS NULL OR phase = ?7)
-             ORDER BY recorded_at, id",
-            )
+            .prepare(&stats_sql(project.is_some()))
             .map_err(ledger_error)?;
         // Bound the scan by UTC dates, then compare parsed timestamps for
         // exact inclusive endpoints, including old rows with less precision.
@@ -804,11 +811,11 @@ impl SqliteUsageLedger {
         comparison: Option<&CodexComparison<'_>>,
     ) -> Result<(UsageSummary, Option<f64>), String> {
         match selection {
-            UsageSelection::All => self.summary("", [], comparison),
-            UsageSelection::Agent(agent) => self.summary("WHERE agent = ?1", [agent], comparison),
+            UsageSelection::All => self.summary("", &[], comparison),
+            UsageSelection::Agent(agent) => self.summary("WHERE agent = ?1", &[agent], comparison),
             UsageSelection::Session("chat") => self.summary(
                 "WHERE session_id = 'chat' OR session_id GLOB 'chat:*'",
-                [],
+                &[],
                 comparison,
             ),
             UsageSelection::Session(session_id) => self.summary(
@@ -819,7 +826,7 @@ impl SqliteUsageLedger {
                         SELECT u.session_id FROM usage_records u JOIN family f ON u.parent_session_id = f.id
                     ) SELECT id FROM family
                 )",
-                [session_id],
+                &[session_id],
                 comparison,
             ),
         }
@@ -877,10 +884,16 @@ impl SqliteUsageLedger {
     fn summary(
         &self,
         filter: &str,
-        bindings: impl Params,
+        bindings: &[&str],
         comparison: Option<&CodexComparison<'_>>,
     ) -> Result<(UsageSummary, Option<f64>), String> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
+        if comparison.is_none() {
+            // A counter that SQLite cannot add goes to the row loop below.
+            if let Ok(summary) = summed(&conn, filter, bindings) {
+                return Ok((summary, None));
+            }
+        }
         let extra = if comparison.is_some() {
             ", id, attempt_id, provider_id, model_id, requests, errors"
         } else {
@@ -892,7 +905,9 @@ impl SqliteUsageLedger {
                         cost, latency_ms, estimated{extra} FROM usage_records {filter}"
             ))
             .map_err(ledger_error)?;
-        let mut rows = stmt.query(bindings).map_err(ledger_error)?;
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(bindings))
+            .map_err(ledger_error)?;
         let mut total = UsageSample {
             cost: Some(0.0),
             ..UsageSample::default()
@@ -957,6 +972,58 @@ impl SqliteUsageLedger {
     }
 }
 
+/// The totals with SQLite sums. Cost is still added row by row in the same
+/// order as before: SQLite adds REAL values with a different rounding.
+fn summed(conn: &Connection, filter: &str, bindings: &[&str]) -> Result<UsageSummary, String> {
+    // One snapshot for both statements.
+    let tx = conn.unchecked_transaction().map_err(ledger_error)?;
+    let params = || rusqlite::params_from_iter(bindings);
+    let (mut summary, priced) = tx
+        .query_row(
+            &format!(
+                "SELECT COUNT(*), COUNT(cost), COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
+                        COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(latency_ms), 0),
+                        COALESCE(MAX(estimated), 0)
+                 FROM usage_records {filter}"
+            ),
+            params(),
+            |row| {
+                Ok((
+                    UsageSummary {
+                        records: unsigned(row, 0)? as _,
+                        input_tokens: unsigned(row, 2)?,
+                        output_tokens: unsigned(row, 3)?,
+                        cache_read_tokens: unsigned(row, 4)?,
+                        cache_write_tokens: unsigned(row, 5)?,
+                        latency_ms: unsigned(row, 6)?,
+                        estimated: row.get(7)?,
+                        cost: None,
+                    },
+                    unsigned(row, 1)?,
+                ))
+            },
+        )
+        .map_err(ledger_error)?;
+    if priced > 0 && priced == summary.records as u64 {
+        let mut stmt = tx
+            .prepare(&format!("SELECT cost FROM usage_records {filter}"))
+            .map_err(ledger_error)?;
+        let mut total = 0.0;
+        for cost in stmt
+            .query_map(params(), |row| row.get::<_, f64>(0))
+            .map_err(ledger_error)?
+        {
+            total += cost.map_err(ledger_error)?;
+        }
+        if !total.is_finite() {
+            return Err("usage ledger: summary cost overflow".into());
+        }
+        summary.cost = Some(total);
+    }
+    Ok(summary)
+}
+
 fn backfill_provider_names(
     providers: &[crate::provider_config::ProviderConfig],
 ) -> Vec<(&str, &str)> {
@@ -972,6 +1039,28 @@ fn backfill_provider_names(
         .collect();
     names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     names
+}
+
+/// The project filter is written out, so that SQLite can use its index.
+fn stats_sql(one_project: bool) -> String {
+    let project = if one_project {
+        "project_id = ?1"
+    } else {
+        "?1 IS NULL"
+    };
+    format!(
+        "SELECT id, session_id, attempt_id, agent, model, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at,
+                    project_id, provider_id, model_id, kind, card_id, reasoning_tokens,
+                    tool_calls, tool_errors, requests, errors, ttft_ms, parent_session_id, estimated, phase
+             FROM usage_records
+             WHERE {project} AND (?2 IS NULL OR provider_id = ?2)
+               AND (?3 IS NULL OR COALESCE(model_id, model) = ?3)
+               AND (?4 IS NULL OR kind = ?4)
+               AND (?5 IS NULL OR recorded_at >= ?5) AND recorded_at < ?6
+               AND (?7 IS NULL OR phase = ?7)
+             ORDER BY recorded_at, id"
+    )
 }
 
 fn read_stats_row(row: &Row<'_>) -> rusqlite::Result<StatsRecord> {
@@ -1070,5 +1159,69 @@ mod poison_tests {
             .query_row("SELECT COUNT(*) FROM poison_probe", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+}
+
+#[cfg(test)]
+mod read_lock_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn project_stats_reads_use_the_project_index() {
+        let ledger = SqliteUsageLedger::open_in_memory().unwrap();
+        let conn = ledger.lock().unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", stats_sql(true));
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let rows = stmt
+            .query_map(
+                params![
+                    "p",
+                    None::<&str>,
+                    None::<&str>,
+                    None::<&str>,
+                    None::<&str>,
+                    "z",
+                    None::<&str>
+                ],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap();
+        let plan: Vec<String> = rows.map(Result::unwrap).collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("usage_records_project")),
+            "{plan:?}"
+        );
+    }
+
+    /// Agents take the write lock before each request. A panel read must not
+    /// hold it, and so must not wait for it.
+    #[test]
+    fn panel_reads_do_not_take_the_write_lock() {
+        let dir = crate::types::scratch_root().join(format!("usage-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = Arc::new(SqliteUsageLedger::open(&dir.join("usage.db")).unwrap());
+        let held = ledger.lock().unwrap();
+        let reader = ledger.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let summary = reader.summary_selected(UsageSelection::All, None);
+            let rows = reader.stats_records(
+                Some("project"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Utc::now(),
+                false,
+            );
+            send.send((summary.is_ok(), rows.is_ok())).ok();
+        });
+        let done = receive.recv_timeout(std::time::Duration::from_secs(30));
+        drop(held);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(done, Ok((true, true)));
     }
 }

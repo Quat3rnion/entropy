@@ -52,6 +52,9 @@ struct Snapshot {
     goals: Vec<crate::goals::Goal>,
     goal_spend: BTreeMap<String, Spend>,
     card_goals: BTreeMap<String, Vec<String>>,
+    /// Stored card limit settings, as saved.
+    card_limits: BTreeMap<String, String>,
+    recipe_limits: BTreeMap<String, f64>,
     now: DateTime<Utc>,
 }
 
@@ -83,7 +86,10 @@ impl Snapshot {
                     .push(goal.id.clone());
             }
         }
+        let (card_limits, recipe_limits) = c.board.all_card_limits().map_err(error)?;
         let mut snapshot = Self {
+            card_limits,
+            recipe_limits,
             limits,
             total: Spend::default(),
             daily: Spend::default(),
@@ -94,7 +100,7 @@ impl Snapshot {
             card_goals,
             now,
         };
-        for (row, cost) in priced_rows(c, project, now)? {
+        for_priced_rows(c, project, now, |row, cost| {
             let requests = row.details.requests;
             snapshot.total.add(cost, requests);
             if row.usage.recorded_at.date_naive() == now.date_naive() {
@@ -128,7 +134,7 @@ impl Snapshot {
                     .or_default()
                     .add(cost, requests);
             }
-        }
+        })?;
         Ok(snapshot)
     }
 
@@ -136,13 +142,8 @@ impl Snapshot {
         self.cards.get(id).copied().unwrap_or_default()
     }
 
-    fn checks(
-        &self,
-        c: &Controller,
-        card: Option<&str>,
-        include_card: bool,
-    ) -> Result<Vec<Check>, String> {
-        self.request_checks(c, card, include_card, None)
+    fn checks(&self, card: Option<&str>, include_card: bool) -> Result<Vec<Check>, String> {
+        self.request_checks(card, include_card, None)
     }
 
     fn goal_check(&self, goal: &crate::goals::Goal) -> Option<Check> {
@@ -156,14 +157,13 @@ impl Snapshot {
 
     fn request_checks(
         &self,
-        c: &Controller,
         card: Option<&str>,
         include_card: bool,
         session: Option<&str>,
     ) -> Result<Vec<Check>, String> {
         let mut checks = Vec::new();
         if let Some(card) = card {
-            if let Some(limit) = c.board.recipe_limit(card).map_err(error)? {
+            if let Some(&limit) = self.recipe_limits.get(card) {
                 checks.push(Check {
                     key: format!("recipe:{card}:{limit}"),
                     label: "Recipe budget",
@@ -172,7 +172,11 @@ impl Snapshot {
                 });
             }
             for id in chain(&self.parents, card).skip(usize::from(!include_card)) {
-                if let Some(limit) = c.board.card_spending(id).map_err(error)?.limit_usd {
+                let saved = match self.card_limits.get(id) {
+                    Some(raw) => serde_json::from_str::<CardLimit>(raw).map_err(error)?,
+                    None => CardLimit::default(),
+                };
+                if let Some(limit) = saved.limit_usd {
                     checks.push(Check {
                         key: format!("card:{id}:{limit}"),
                         label: if id == card {
@@ -239,11 +243,14 @@ impl Snapshot {
     }
 }
 
-fn priced_rows(
+/// Each usage row of the project with its cost, in time order. The rows are
+/// read in pages, so that a large ledger is not held in memory.
+fn for_priced_rows(
     c: &Controller,
     project: &str,
     now: DateTime<Utc>,
-) -> Result<Vec<(crate::usage::StatsRecord, Option<f64>)>, String> {
+    mut visit: impl FnMut(crate::usage::StatsRecord, Option<f64>),
+) -> Result<(), String> {
     let overrides = c.pricing.overrides()?;
     let providers: BTreeMap<_, _> = c
         .providers
@@ -252,28 +259,47 @@ fn priced_rows(
         .into_iter()
         .map(|p| (p.id.clone(), p))
         .collect();
-    let rows = c
-        .usage
-        .stats_records(Some(project), None, None, None, None, None, now, false)?;
     let mut prices = BTreeMap::new();
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let provider_id = row.details.provider_id.clone().unwrap_or_default();
-        let model_id = row
-            .details
-            .model_id
-            .clone()
-            .unwrap_or_else(|| row.usage.model.clone());
-        let provider = providers.get(&provider_id);
-        let price = prices
-            .entry((provider_id.clone(), model_id.clone()))
-            .or_insert_with(|| {
-                c.pricing
-                    .lookup(&overrides, &provider_id, provider, &model_id)
-            });
-        let cost = crate::stats::spending_cost(&row, price, provider);
-        out.push((row, cost));
-    }
+    c.usage.stats_records_stream(
+        Some(project),
+        None,
+        None,
+        None,
+        None,
+        None,
+        now,
+        false,
+        1024,
+        &mut |page| {
+            for row in page {
+                let provider_id = row.details.provider_id.clone().unwrap_or_default();
+                let model_id = row
+                    .details
+                    .model_id
+                    .clone()
+                    .unwrap_or_else(|| row.usage.model.clone());
+                let provider = providers.get(&provider_id);
+                let price = prices
+                    .entry((provider_id.clone(), model_id.clone()))
+                    .or_insert_with(|| {
+                        c.pricing
+                            .lookup(&overrides, &provider_id, provider, &model_id)
+                    });
+                let cost = crate::stats::spending_cost(&row, price, provider);
+                visit(row, cost);
+            }
+            Ok(())
+        },
+    )
+}
+
+fn priced_rows(
+    c: &Controller,
+    project: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<(crate::usage::StatsRecord, Option<f64>)>, String> {
+    let mut out = Vec::new();
+    for_priced_rows(c, project, now, |row, cost| out.push((row, cost)))?;
     Ok(out)
 }
 
@@ -376,7 +402,6 @@ pub(crate) fn goal_views(c: &Controller, project: &str) -> Result<BTreeMap<Strin
             let spend = s.goal_spend.get(&g.id).copied().unwrap_or_default();
             let pause = if g.active() {
                 s.reason(&s.request_checks(
-                    c,
                     None,
                     true,
                     Some(&format!("heartbeat:{}:view", g.id)),
@@ -418,13 +443,8 @@ pub(crate) fn save_project(
     project_view(c, id)
 }
 
-fn card_summary(
-    c: &Controller,
-    s: &Snapshot,
-    id: &str,
-    paused: Option<&SpendingBlock>,
-) -> Result<Value, String> {
-    let checks = s.checks(c, Some(id), true)?;
+fn card_summary(s: &Snapshot, id: &str, paused: Option<&SpendingBlock>) -> Result<Value, String> {
+    let checks = s.checks(Some(id), true)?;
     let warning = checks
         .iter()
         .any(|check| check.reached(0.8) || check.spend.unpriced_calls > 0);
@@ -439,7 +459,7 @@ pub(crate) fn board_view(c: &Controller, project: &str) -> Result<Value, String>
     let blocks = c.board.project_spending_blocks(project).map_err(error)?;
     let mut out = BTreeMap::new();
     for card in c.board.cards(project).map_err(error)? {
-        let item = card_summary(c, &s, &card.id, blocks.get(&card.id))?;
+        let item = card_summary(&s, &card.id, blocks.get(&card.id))?;
         let mut item = item;
         if blocks.contains_key(&card.id) {
             item["paused_attempts_with_edits"] = json!(c
@@ -452,11 +472,11 @@ pub(crate) fn board_view(c: &Controller, project: &str) -> Result<Value, String>
     Ok(json!(out))
 }
 
-fn remaining(c: &Controller, s: &Snapshot, id: &str) -> Result<Option<f64>, String> {
+fn remaining(s: &Snapshot, id: &str) -> Result<Option<f64>, String> {
     if !s.parents.contains_key(id) {
         return Ok(None);
     }
-    Ok(s.checks(c, Some(id), false)?
+    Ok(s.checks(Some(id), false)?
         .iter()
         .map(|check| (check.limit - check.spend.known_usd).max(0.0))
         .reduce(f64::min))
@@ -468,13 +488,13 @@ pub(crate) fn card_view(c: &Controller, card: &crate::board::Card) -> Result<Val
         .board
         .project_spending_blocks(&card.project_id)
         .map_err(error)?;
-    let mut row = card_summary(c, &s, &card.id, blocks.get(&card.id))?;
+    let mut row = card_summary(&s, &card.id, blocks.get(&card.id))?;
     row["limits"] = json!(c.board.card_spending(&card.id).map_err(error)?);
     row["paused_attempts_with_edits"] = json!(c
         .board
         .best_of_paused_edits(&card.project_id, Some(&card.id))
         .map_err(error)?);
-    row["parent_remaining_usd"] = json!(remaining(c, &s, &card.id)?);
+    row["parent_remaining_usd"] = json!(remaining(&s, &card.id)?);
     row["paused_children_with_edits"] = json!(blocks
         .iter()
         .filter(|(id, block)| block.unsaved_child_edits
@@ -495,7 +515,7 @@ pub(crate) fn save_card(
     let s = Snapshot::read(c, &card.project_id, Utc::now())?;
     if limits
         .limit_usd
-        .zip(remaining(c, &s, &card.id)?)
+        .zip(remaining(&s, &card.id)?)
         .is_some_and(|(limit, cap)| limit > cap)
     {
         return Err(
@@ -530,7 +550,7 @@ fn refresh_pauses_in(
             {
                 continue;
             }
-            if s.reason(&s.checks(c, Some(card), true)?).is_none() {
+            if s.reason(&s.checks(Some(card), true)?).is_none() {
                 c.board.resume_spending(card, false).map_err(error)?;
             }
         }
@@ -584,7 +604,7 @@ pub(crate) fn review_precheck(c: &Controller, project: &str, card: &str) -> Resu
         return Ok(true);
     }
     let snapshot = Snapshot::read(c, project, Utc::now())?;
-    let checks = snapshot.request_checks(c, Some(card), true, None)?;
+    let checks = snapshot.request_checks(Some(card), true, None)?;
     Ok(snapshot.reason(&checks).is_none())
 }
 
@@ -599,7 +619,7 @@ pub(crate) fn assess(
         return Ok(None);
     }
     let s = Snapshot::read(c, project, now)?;
-    let checks = s.request_checks(c, card, true, session)?;
+    let checks = s.request_checks(card, true, session)?;
     for check in &checks {
         let details = [
             (

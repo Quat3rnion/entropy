@@ -30,6 +30,7 @@ mod guard;
 mod hosts;
 mod interactions;
 mod knowledge;
+mod load;
 mod lsp;
 mod mcp;
 mod memory;
@@ -177,6 +178,8 @@ pub struct Api {
     terminals: terminals::Sessions,
     editor_requests: crate::editor_chat::Requests,
     provider_sign_ins: Arc<crate::provider_oauth::Attempts>,
+    polled_reads: load::Gate,
+    repo_reads: load::SharedReads<Result<Value, String>>,
     #[cfg(test)]
     connected_forge_fixture:
         Option<Result<crate::forge_instances::ForgeInstances, crate::forge_instances::ConfigError>>,
@@ -209,6 +212,8 @@ impl Api {
             terminals: Default::default(),
             editor_requests: Default::default(),
             provider_sign_ins: Default::default(),
+            polled_reads: load::Gate::new(load::POLLED_READS),
+            repo_reads: Default::default(),
             #[cfg(test)]
             connected_forge_fixture: None,
         }
@@ -533,6 +538,18 @@ impl Api {
                 if definition.scope != scope {
                     return bad("The agent definition does not match the route scope.");
                 }
+                // A stored model value stays valid until an edit changes it.
+                match self.controller.agents.exact_named(&definition.name, &scope) {
+                    Ok(Some(stored)) if stored.definition.model != definition.model => {
+                        if let Err(err) =
+                            self.controller.validate_definition_edit(&definition, true)
+                        {
+                            return bad(&err);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => return bad(&err),
+                }
                 match self.controller.replace_named_agent(&definition) {
                     Ok(true) => ok(json!(definition)),
                     Ok(false) => not_found("No named agent is stored in this exact scope."),
@@ -551,6 +568,9 @@ impl Api {
                     }
                     _ => AgentScope::Global,
                 };
+                if let Err(err) = self.controller.validate_definition_edit(&definition, true) {
+                    return bad(&err);
+                }
                 match self.controller.create_named_agent(&definition) {
                     Ok(agent) => (201, json!(agent).to_string()),
                     Err(err) => bad(&err),
@@ -2485,6 +2505,18 @@ impl Api {
             }
             return;
         }
+        // Panel polls have a limit. Every other request passes without one.
+        let permit = if load::polled(&method, &request_parts) {
+            let Some(permit) = self.polled_reads.enter() else {
+                let text = json!({"error": "The controller is busy. Try again."}).to_string();
+                let _ = request
+                    .respond(json_response(503, text).with_header(http_header("Retry-After", "5")));
+                return;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let (status, text) = self.handle_with_proof(
             &method,
             &path,
@@ -2493,6 +2525,8 @@ impl Api {
             proof.as_deref(),
             Some(transport),
         );
+        // A slow client must not keep the place while it takes the answer.
+        drop(permit);
         if route.trim_matches('/') == "api/export/trajectories" {
             let dry_run = parse_json(&body)["dry_run"] == true;
             let response = Response::from_string(text)
@@ -3021,12 +3055,16 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+const REPO_STATUS_BYTES: u64 = 4 * 1024 * 1024;
+const REPO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Branch and dirty state of a project checkout, read with
 /// `git status -b --porcelain` (no shell, no hooks). `Err` when there is no
 /// directory or Git cannot read it: the caller reports null, not a clean tree.
 fn repo_state(directory: Option<&str>) -> Result<Value, String> {
     let directory = directory.ok_or_else(|| "no directory enrolled".to_string())?;
-    let out = crate::execution::controller_git()
+    let mut command = crate::execution::controller_git();
+    command
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -3037,11 +3075,14 @@ fn repo_state(directory: Option<&str>) -> Result<Value, String> {
             "--porcelain",
         ])
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .current_dir(directory)
-        .output()
+        .current_dir(directory);
+    let out = crate::experiments::process::bounded_output(command, REPO_STATUS_BYTES, REPO_TIMEOUT)
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    if out.stdout.len() as u64 > REPO_STATUS_BYTES {
+        return Err("The repository status is too large.".into());
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut lines = text.lines();
@@ -3063,24 +3104,17 @@ fn repo_state(directory: Option<&str>) -> Result<Value, String> {
 
 /// Summary rows for `GET /api/projects/summary`. Each count is read once per
 /// project; a part that fails is null with its error in `errors`.
-fn projects_summary(controller: &Controller) -> Result<Vec<Value>, String> {
+fn projects_summary(
+    controller: &Controller,
+    repo_reads: &load::SharedReads<Result<Value, String>>,
+) -> Result<Vec<Value>, String> {
     use crate::interactions::{Filter, State};
     let projects = controller.board.projects().map_err(|e| e.to_string())?;
-    // One grouped read of the event log for every project: the newest event
-    // per card.
-    let events = controller.board.all_events().map_err(|e| e.to_string());
-    let mut latest_event: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>> =
-        std::collections::HashMap::new();
-    if let Ok(events) = &events {
-        for event in events {
-            let slot = latest_event
-                .entry(event.card_id.clone())
-                .or_insert(event.at);
-            if event.at > *slot {
-                *slot = event.at;
-            }
-        }
-    }
+    // One read covers the newest card event of every project.
+    let events = controller
+        .board
+        .latest_card_events()
+        .map_err(|e| e.to_string());
     let mut rows = Vec::with_capacity(projects.len());
     // One grouped session read covers every project; a failed read stays
     // visible per row instead of falling back to a full listing.
@@ -3103,10 +3137,10 @@ fn projects_summary(controller: &Controller) -> Result<Vec<Value>, String> {
                     .iter()
                     .filter(|c| c.status == crate::board::CardStatus::Running)
                     .count();
-                let latest = cards
-                    .iter()
-                    .filter_map(|c| latest_event.get(&c.id).copied())
-                    .max();
+                let latest = events
+                    .as_ref()
+                    .ok()
+                    .and_then(|latest| latest.get(&project.id).copied());
                 (Value::Object(counts), json!(running), latest)
             }
             Err(err) => {
@@ -3146,7 +3180,9 @@ fn projects_summary(controller: &Controller) -> Result<Vec<Value>, String> {
                 Value::Null
             }
         };
-        let repo = match repo_state(project.directory.as_deref()) {
+        let directory = project.directory.as_deref();
+        let read = repo_reads.read(directory.unwrap_or_default(), || repo_state(directory));
+        let repo = match read {
             Ok(repo) => repo,
             Err(err) => {
                 if project.directory.is_some() {

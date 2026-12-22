@@ -1046,6 +1046,12 @@ impl SqliteSessionRegistry {
             [],
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS transcript_session ON transcript (session_id, id);
+             CREATE INDEX IF NOT EXISTS injections_session ON injections (session_id);
+             CREATE INDEX IF NOT EXISTS card_sessions_card ON card_sessions (card_id);",
+        )
+        .map_err(|e| SessionError::Io(e.to_string()))?;
         Ok(Self {
             conn: Mutex::new(conn),
             cancels: Mutex::new(HashMap::new()),

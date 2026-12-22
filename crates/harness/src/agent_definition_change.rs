@@ -151,7 +151,7 @@ impl Controller {
         }
     }
 
-    fn validate_definition_edit(
+    pub(crate) fn validate_definition_edit(
         &self,
         next: &AgentDefinition,
         changed_model: bool,

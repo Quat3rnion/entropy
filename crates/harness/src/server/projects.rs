@@ -67,7 +67,7 @@ impl Api {
             }
             // One row per project for the Projects page. The browser does not read
             // cards, sessions and interactions per project. Unknown counts are null.
-            GetProjectsSummary => match projects_summary(&self.controller) {
+            GetProjectsSummary => match projects_summary(&self.controller, &self.repo_reads) {
                 Ok(rows) => ok(json!(rows)),
                 Err(err) => bad(&err),
             },

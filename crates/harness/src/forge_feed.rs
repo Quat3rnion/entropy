@@ -292,9 +292,15 @@ impl Controller {
         // A single controller sweep runs at a time. Event actions are also
         // keyed durably so a restart between databases is safe.
         let _sweep = self.feed_sweep.lock().map_err(|err| err.to_string())?;
+        let projects = self.board.projects().map_err(|err| err.to_string())?;
+        let mut linked = Vec::new();
+        for project in &projects {
+            let links = self.forge.links_for_project(&project.id)?;
+            linked.extend(links.into_iter().map(|link| link.id));
+        }
         for link in self
             .board
-            .published_forge_links()
+            .published_forge_links(&linked)
             .map_err(|err| err.to_string())?
         {
             self.forge.remember_published_link(&link)?;

@@ -2244,6 +2244,68 @@ impl Board {
             .map_err(|e| BoardError::Io(e.to_string()))
     }
 
+    /// The time of the newest card event of each project, in one read that
+    /// takes one indexed row for each card.
+    pub(crate) fn latest_card_events(
+        &self,
+    ) -> Result<std::collections::HashMap<String, DateTime<Utc>>, BoardError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.project_id, MAX((SELECT at FROM events e WHERE e.card_id = c.id
+                                           ORDER BY e.seq DESC LIMIT 1))
+                 FROM cards c GROUP BY c.project_id",
+            )
+            .map_err(board_io)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .map_err(board_io)?;
+        let mut latest = std::collections::HashMap::new();
+        for row in rows {
+            let (project, at) = row.map_err(board_io)?;
+            if let Some(at) = at {
+                let at = at.parse().map_err(|_| BoardError::Corrupt(at.clone()))?;
+                latest.insert(project, at);
+            }
+        }
+        Ok(latest)
+    }
+
+    /// Stored card limits and recipe budgets by card id, in two reads.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn all_card_limits(
+        &self,
+    ) -> Result<
+        (
+            std::collections::BTreeMap<String, String>,
+            std::collections::BTreeMap<String, f64>,
+        ),
+        BoardError,
+    > {
+        let conn = self.lock()?;
+        let cards = conn
+            .prepare("SELECT id, config FROM spending_cards")
+            .map_err(board_io)?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(board_io)?
+            .collect::<Result<_, _>>()
+            .map_err(board_io)?;
+        let recipes = conn
+            .prepare("SELECT card_id, limit_usd FROM recipe_runs WHERE limit_usd IS NOT NULL")
+            .map_err(board_io)?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })
+            .map_err(board_io)?
+            .collect::<Result<_, _>>()
+            .map_err(board_io)?;
+        Ok((cards, recipes))
+    }
+
     pub fn all_events(&self) -> Result<Vec<Event>, BoardError> {
         let conn = self.lock()?;
         let mut stmt = conn

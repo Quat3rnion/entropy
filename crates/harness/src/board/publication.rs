@@ -117,8 +117,11 @@ fn current_attempt(db: &Connection, card: &str, attempt: &str) -> Result<bool, B
 }
 
 impl Board {
+    /// Publications that have no link yet. `linked` holds the stored link ids,
+    /// so that the timer sweep does not read a linked publication again.
     pub(crate) fn published_forge_links(
         &self,
+        linked: &[String],
     ) -> Result<Vec<crate::forge_store::ForgeLink>, BoardError> {
         let db = self.lock()?;
         let mut stmt = db
@@ -126,11 +129,14 @@ impl Board {
                 "SELECT p.card,p.payload,
                (SELECT at FROM events WHERE card_id=p.card AND kind='publish.pr_open'
                 AND json_extract(detail,'$.attempt_id')=p.attempt ORDER BY rowid LIMIT 1)
-             FROM card_publications p WHERE json_extract(p.payload,'$.number') IS NOT NULL",
+             FROM card_publications p WHERE json_extract(p.payload,'$.number') IS NOT NULL
+               AND 'flnk-published-' || p.attempt NOT IN (SELECT value FROM json_each(?1))",
             )
             .map_err(board_io)?;
+        let linked =
+            serde_json::to_string(linked).map_err(|e| BoardError::Corrupt(e.to_string()))?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([linked], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,

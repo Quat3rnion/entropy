@@ -31,6 +31,9 @@ fn object_body(body: &str) -> Result<Value, String> {
     }
 }
 
+/// Closed runs that the run list returns when the request names no number.
+const FINISHED_RUNS: u32 = 200;
+
 impl Api {
     pub(super) fn handle_runs(
         &self,
@@ -38,12 +41,31 @@ impl Api {
         call: &crate::server::routes::Call<'_>,
     ) -> (u16, String) {
         use crate::server::routes::Runs::*;
-        let routes::Call { parts, body, .. } = *call;
+        let routes::Call {
+            parts, path, body, ..
+        } = *call;
         match operation {
-            GetRuns => match self.controller.lifecycle.list() {
-                Ok(runs) => ok(json!(runs)),
-                Err(err) => bad(&err.to_string()),
-            },
+            GetRuns => {
+                let finished = match query_param(path, "finished") {
+                    None => Ok(FINISHED_RUNS),
+                    Some(value) => value.parse(),
+                };
+                let Ok(finished) = finished else {
+                    return bad("finished must be a whole number");
+                };
+                let runs = match query_param_text(path, "attempt") {
+                    Some(attempt) => self
+                        .controller
+                        .lifecycle
+                        .run_for_attempt(&attempt)
+                        .map(|run| run.into_iter().collect()),
+                    None => self.controller.lifecycle.list_recent(finished),
+                };
+                match runs {
+                    Ok(runs) => ok(json!(runs)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             GetRunsRunId => {
                 let run_id = &parts[2];
                 match self.controller.lifecycle.get(run_id) {

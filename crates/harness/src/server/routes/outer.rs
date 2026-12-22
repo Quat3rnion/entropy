@@ -767,7 +767,7 @@ group! {
     Runs, |api, call, op| api.handle_runs(op, call),
     // runs
     GetRuns {
-        ("GET", "/api/runs", Viewer),
+        ("GET", "/api/runs", Viewer; query ["finished", "attempt"]),
     }
     GetRunsRunId {
         ("GET", "/api/runs/{run_id}", Viewer),

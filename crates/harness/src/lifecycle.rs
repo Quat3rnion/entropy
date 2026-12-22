@@ -187,6 +187,14 @@ impl Lifecycle {
                 .map_err(|e| LifecycleError::Io(e.to_string()))?;
             }
         }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS worker_runs_attempt ON worker_runs (attempt_id);
+             CREATE INDEX IF NOT EXISTS worker_runs_card ON worker_runs (card_id);
+             CREATE INDEX IF NOT EXISTS worker_runs_started ON worker_runs (started_at);
+             CREATE INDEX IF NOT EXISTS worker_runs_open ON worker_runs (started_at)
+                 WHERE terminal IS NULL AND state IN ('active','stale');",
+        )
+        .map_err(|e| LifecycleError::Io(e.to_string()))?;
         Ok(())
     }
 
@@ -347,6 +355,25 @@ impl Lifecycle {
             .map_err(|e| LifecycleError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| LifecycleError::Io(e.to_string()))
+    }
+
+    /// Every open run and the newest `finished` closed runs, newest first.
+    pub(crate) fn list_recent(&self, finished: u32) -> Result<Vec<WorkerRun>, LifecycleError> {
+        let conn = self.lock()?;
+        let io = |e: rusqlite::Error| LifecycleError::Io(e.to_string());
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM worker_runs
+                  WHERE terminal IS NULL AND state IN ('active','stale')
+                 UNION ALL
+                 SELECT * FROM (SELECT {RUN_COLUMNS} FROM worker_runs
+                  WHERE terminal IS NOT NULL OR state NOT IN ('active','stale')
+                  ORDER BY started_at DESC LIMIT ?1)
+                 ORDER BY started_at DESC"
+            ))
+            .map_err(io)?;
+        let rows = stmt.query_map([finished], Self::row).map_err(io)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(io)
     }
 
     pub fn run_for_card(&self, card_id: &str) -> Result<Option<WorkerRun>, LifecycleError> {
