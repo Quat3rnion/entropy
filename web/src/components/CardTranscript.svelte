@@ -30,6 +30,8 @@
   import {transcriptItems, runChoices} from '../lib/toolfmt.js';
   import {phaseLabel} from '../lib/phaseModels.js';
   let {card} = $props();
+  // Every poll replaces `card`. The effects depend on this value, so a poll does not repeat the reads or close the restore dialog.
+  const cardId = $derived(card.id);
   const LONG = 8;
   let data = $state(undefined), err = $state(''), absent = $state(false), run = $state(''), sessions = $state(null), open = $state(false), forKey = '';
   let snapshots = $state([]), restore = $state(null), checkpointError = $state('');
@@ -45,7 +47,7 @@
   const hasMessages = $derived(items.some(x => x.role === 'message' || x.call?.messages?.length));
   $effect(() => {
     if (!hasMessages || !ui.project) return;
-    const p = ui.project, id = card.id; let active = true;
+    const p = ui.project, id = cardId; let active = true;
     ui.transcriptRev;
     api(messagesPath({project: p, card: id})).then(r => { if (active) reads = readsById(r); }).catch(() => { if (active) reads = null; });
     return () => { active = false; };
@@ -58,7 +60,7 @@
   const cardTitle = id => cards().find(c => c.id === id)?.title ?? '';
   let token = 0;
   async function load(session = '') {
-    const id = card.id, my = ++token; err = ''; absent = false;
+    const id = cardId, my = ++token; err = ''; absent = false;
     const q = session && rawSafe(session) ? `?session=${session}` : '';
     try {
       const r = await api(`/cards/${enc(id)}/transcript${q}`);
@@ -78,16 +80,18 @@
   }
   // Reload for another card, and after an automatic run (ui.transcriptRev).
   $effect(() => {
-    const k = `${card.id}|${ui.transcriptRev ?? 0}`;
-    if (k !== forKey) { const other = !forKey.startsWith(card.id + '|'); forKey = k; if (other) { data = undefined; sessions = null; run = ''; } load(); }
+    const k = `${cardId}|${ui.transcriptRev ?? 0}`;
+    if (k !== forKey) { const other = !forKey.startsWith(cardId + '|'); forKey = k; if (other) { data = undefined; sessions = null; run = ''; } load(); }
   });
   function pick(v) { if (v && v !== data?.session?.id) load(v); }
   const redo = () => post(`/sessions/${enc(restore.session_id)}/redo`, {}, 120000);
+  // Only another card or another role closes the dialog. A new read keeps the last list until it answers.
+  $effect(() => { cardId; canRestore; snapshots = []; restore = null; checkpointError = ''; });
   $effect(() => {
-    const id = card.id;
+    const id = cardId;
     ui.transcriptRev;
-    let active = true; snapshots = []; restore = null; checkpointError = '';
-    if (canRestore) api(`/checkpoints?card=${enc(id)}`).then(r => { if (active && Array.isArray(r)) snapshots = r; })
+    let active = true;
+    if (canRestore) api(`/checkpoints?card=${enc(id)}`).then(r => { if (active && Array.isArray(r)) { snapshots = r; checkpointError = ''; } })
       .catch(e => { if (active) checkpointError = e.status === 404 ? 'This controller has no checkpoint endpoint.' : e.message; });
     return () => { active = false; };
   });

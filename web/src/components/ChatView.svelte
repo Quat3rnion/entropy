@@ -774,6 +774,8 @@
   }
   /* The session value says what it is ("not recorded", "recorded ...", a goal), and the button name keeps "Session", so a phone drops the key. */
   @media (max-width: 420px) { .c-head :global([data-sess-key]) { display: none; } }
+  /* On a short phone the run badge and the Queue button already say this. The status stays for screen readers. */
+  @media (max-width: 760px) and (max-height: 600px) { .run-note { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } }
   .console :global(.m-foot) { display: flex; justify-content: flex-end; margin-top: var(--s-2); }
   /* 2.10: Jump to latest is part of the composer's divider row, never a float over the transcript. On a phone the
      button reads "Latest" (its name stays "Jump to latest") and unseen output is an accent dot with a spoken status. */
@@ -1170,7 +1172,7 @@
     {:else if modelErr}<p class="note bad slim c-model-err" role="alert" data-model-error>The model choices could not be fully loaded. {modelErr}</p>{/if}
     {#if parentOf}<div class="note info slim cluster c-child" role="status" data-child-session>Subagent session: read-only. Continue in the parent chat.
       <button type="button" class="btn small" data-open-parent onclick={() => selectSession(parentOf)}>Open the parent chat</button></div>{/if}
-    {#if detached}<p class="hint xs" role="status">{recoveryError ? `Could not refresh the run: ${recoveryError} Retrying…` : 'Following the recorded run. Enter queues a message.'}</p>{/if}
+    {#if detached}<p class="hint xs" class:run-note={!recoveryError} role="status">{recoveryError ? `Could not refresh the run: ${recoveryError} Retrying…` : 'Following the recorded run. Enter queues a message.'}</p>{/if}
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
     {#if injectErr}<p class="note bad slim" role="alert" data-inject-error>{injectErr}</p>{/if}
     {#if mini && !reviewerSession}<MiniContext bind:this={miniContext} />{/if}

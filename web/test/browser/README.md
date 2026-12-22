@@ -381,3 +381,11 @@ or when the drawer loses its scroll position or focused element. It proves the w
 `GET /api/board` requests. The `WRITE` test creates a card through the API, marks it ready through the API and asserts only
 that card's row updates. Needs a scratch controller (the read-only pass, and `WITH_WRITES=1` for the WRITE test);
 screenshots go to `SHOT_DIR` when set.
+
+## Card forms and the board poll
+
+`suites/poll-forms.cjs` covers unsaved input in the card inspector against the 5 s poll. Each test types or chooses a value, waits for full
+polls (the board, the card and what the form reads), and then checks the value, the open form and the focus. It covers the review form, the
+restore dialog, the run settings, the schedule form, the owner profile, the Links tab and a card conversation. The review tests also bring
+a new attempt and a new revision while text is typed: the text stays, and nothing can be sent until the operator chooses. The composer test
+checks Steer, Queue and Stop at 360x570 during a followed run. All answers are mocked, so the read-only pass writes nothing.

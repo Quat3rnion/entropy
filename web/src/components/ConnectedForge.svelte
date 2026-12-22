@@ -71,7 +71,9 @@
     } catch (e) { if (gen === generation) error = e.message; }
     finally { if (gen === generation) loading = false; }
   }
-  $effect(() => { void [base, kind, source.repository_key]; untrack(() => load()); return () => { generation++; }; });
+  // The parent can hand over a new source object for the same repository. Only another repository or kind resets the choice.
+  const repositoryKey = $derived(source.repository_key);
+  $effect(() => { void [base, kind, repositoryKey]; untrack(() => load()); return () => { generation++; }; });
 
   async function write(importing) {
     if (blocked || (importing ? importNeed || !linksKnown || (matches.length && !confirming) : linkNeed || !cardId || linked)) return;
@@ -157,7 +159,8 @@
     {#if stale}<div class="note bad" role="alert">The repository changed or the controller did not identify it. Retry the list. If the project now uses another repository, reopen Forge.
       <button class="btn small" disabled={loading} onclick={() => load()}>Retry repository list</button></div>
     {:else if error}<div><button class="btn small" onclick={() => load(next ?? 1)}>Retry loading {label.toLowerCase()}s</button></div>
-    {:else if next}<div><button class="btn small" disabled={loading || saving} onclick={() => load(next)}>{loading ? 'Loading...' : 'Load more'}</button></div>{/if}
+    {:else if listedKey}<div class="cluster">{#if next}<button class="btn small" disabled={loading || saving} onclick={() => load(next)}>{loading ? 'Loading...' : 'Load more'}</button>{/if}
+      <button class="btn small ghost" disabled={loading || saving} onclick={() => load()}>Refresh items</button></div>{/if}
     {#if chosen}
       {#each matches as l (l.id)}
         <button class="btn small linked-card" onclick={() => { ui.view = 'board'; if (ui.view === 'board') selectCard(l.card_id, 'links'); }}>Open linked card: {cards.find(c => c.id === l.card_id)?.title || l.card_id}</button>

@@ -68,3 +68,26 @@ export function withoutEvidence(detail) {
   for (const r of LAZY) out[r] = undefined;
   return out;
 }
+
+// Review text belongs to one candidate: an attempt and its verified revision. A poll sends the same candidate in a new object, so compare
+// the values. A revision that is not known yet does not make another candidate.
+export const sameCandidate = (a, b) => !a || (a.attempt === b.attempt && (!a.revision || !b.revision || a.revision === b.revision));
+
+// The banner over review text that was written for an earlier candidate.
+export function candidateChange(from, to, attempts = []) {
+  const name = id => { const n = attempts.find(a => a.id === id)?.number; return n ? `attempt ${n}` : 'an earlier attempt'; };
+  if (from.attempt !== to.attempt) {
+    const next = attempts.find(a => a.id === to.attempt)?.number;
+    return {title: 'A new attempt is ready for review.', from: name(from.attempt), to: next ? `attempt ${next}` : 'the new attempt'};
+  }
+  return {title: 'The candidate changed.', from: `revision ${String(from.revision).slice(0, 8)}`, to: `revision ${String(to.revision).slice(0, 8)}`};
+}
+
+// What Provision does for this card. Removing a worktree keeps the card's branch, and a later provision checks that branch out again.
+// exists: true or false when the branch list was read, null when it is unknown.
+export function provisionChoice(exists, branch) {
+  const where = 'in a new directory on the controller host.';
+  if (exists) return {label: 'Provision from the existing branch', text: `Provisioning checks out the existing branch ${branch}, with its commits, ${where} The base branch below is not used.`};
+  if (exists === false) return {label: 'Provision worktree', text: `Provisioning creates the branch from the base branch below and checks it out ${where}`};
+  return {label: 'Provision worktree', text: `Provisioning checks out the branch ${branch} ${where} If the branch does not exist, it is created from the base branch below.`};
+}

@@ -67,6 +67,7 @@ names.push('pairing');
 names.push('push');
 names.push('auth-polling');
 names.push('refresh-flash');
+names.push('poll-forms');
 names.push('state-art');
 names.push('acp');
 names.push('runs-guards');

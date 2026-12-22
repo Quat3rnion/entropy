@@ -295,7 +295,7 @@
   const usageNote = $derived(usageScope === 'session' ? 'this session' : 'all sessions');
 </script>
 
-<form class="composer" class:drag={dragOver} onsubmit={e => { e.preventDefault(); send(); }} aria-label="Message composer" ondragover={dragover} ondragleave={() => (dragOver = false)} ondrop={drop}>
+<form class="composer" class:run={streaming && !mini} class:drag={dragOver} onsubmit={e => { e.preventDefault(); send(); }} aria-label="Message composer" ondragover={dragover} ondragleave={() => (dragOver = false)} ondrop={drop}>
   <div class="composer-head" class:has-jump={!!jump}>
     <ChatInputDivider {area} {conversation} controls="message-{uid}" />
     {#if jump}<span class="head-jump">{@render jump()}</span>{/if}
@@ -481,6 +481,18 @@
   /* While a turn streams, the right group holds the meter, Steer, Queue and Stop. On a narrow composer it may shrink and wrap, so Stop stays
      inside the surface. */
   .c-bar-r { flex-shrink: 1; max-width: 100%; justify-content: flex-end; }
+  /* A short phone during a run: the toolbar stays in one row and the composer stays above the footer, so Steer, Queue and Stop are always
+     in view. The model picker gets shorter first. */
+  @media (max-width: 760px) and (max-height: 600px) {
+    .composer.run { position: sticky; bottom: var(--foot-h); padding-bottom: var(--s-1); }
+    .composer.run textarea { padding-block: var(--s-1); }
+    /* One line beside Jump to latest. The tooltip still names the scope. */
+    .composer.run .chat-usage > summary > span:last-child { display: none; }
+    .composer.run .c-bar { flex-wrap: nowrap; align-items: flex-end; gap: var(--s-1); }
+    .composer.run .c-bar-l { flex: 1 1 0; min-width: calc(2 * var(--ctl) + var(--s-1)); gap: var(--s-1); }
+    .composer.run .c-bar-l:not(:has(.skill-chips)) { flex-wrap: nowrap; }
+    .composer.run .c-bar-r { flex: 0 1 auto; gap: var(--s-1); }
+  }
   .command-template { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 

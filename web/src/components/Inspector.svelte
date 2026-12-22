@@ -58,6 +58,8 @@
     return () => { inspector.open = false; };
   });
   const card = $derived(d?.card);
+  // Every poll replaces `card`. Children get these values, not card.id: a prop that reads the object runs their effects again at each poll.
+  const cardId = $derived(card?.id), projectId = $derived(card?.project_id);
   // 3.04: each tab reads its own evidence. Opening a tab reads what it shows when it is not loaded or older than one poll;
   // until the first read of that evidence answers, the tab says it is loading, never "unavailable".
   $effect(() => { const tab = ui.tab; if (ui.selected) untrack(() => refreshDetailFor(tab)); });
@@ -147,7 +149,7 @@
       {#if card}
         <h2 id="insp-title" tabindex="-1" use:focusLinkedTitle>{card.title}</h2>
         <div class="cluster">
-          <StatusMark status={card.status} /><StalledMark id={card.id} />
+          <StatusMark status={card.status} /><StalledMark id={cardId} />
           {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}
           {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={cardBusy} onclick={() => cardAction(a)}>{quickLabel(a)}</button>{/each}
           {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={workflow}>Workflow actions</button>{/if}
@@ -183,7 +185,7 @@
           <p class="desc">{card.body || 'No description.'}</p>
           {#if ui.auth.principal?.id && ui.project && ui.selected === card.id}
             {#key JSON.stringify([ui.project, card.id, ui.auth.principal.id])}
-              <Experiment project={ui.project} card={card.id} actor={ui.auth.principal.id} />
+              <Experiment project={ui.project} card={cardId} actor={ui.auth.principal.id} />
             {/key}
           {/if}
           <CardTriageResult {card} events={d.events} onopen={openTriageCard} />
@@ -205,7 +207,7 @@
                 <CardRunBudget {card} />
                 {#if card.owner_profile}<CardProfile {card} locked={bestOfActive || launching === card.id} />{/if}
                 <h3>Spending limit</h3>
-                <SpendingForm id={card.id} name={card.title} />
+                <SpendingForm id={cardId} name={card.title} />
                 {#if !card.recipe}<CardSchedule {card} />{/if}
               </div>
             </details>
@@ -242,8 +244,8 @@
             <dt>Budget</dt><dd>{d.budget?.status ?? 'Unavailable'}</dd>
           </dl>
           <p class="hint">As the controller reports them.<InfoNote topic="workspace values">Values are what the controller reports. The controller enforces claims and budgets, not this page.</InfoNote></p>
-          <CardWorktree {card} />
-          {#if !card.phone_workspace_notice}{#key card.id}<EnvironmentSelection project={card.project_id} {card} />{/key}{/if}
+          {#key card.id}<CardWorktree {card} />{/key}
+          {#if !card.phone_workspace_notice}{#key card.id}<EnvironmentSelection project={projectId} {card} />{/key}{/if}
         {:else if ui.tab === 'patch'}
           {#if !d.patch}<p class="hint err">Patch unavailable.</p>
           {:else if !d.patch.length}<p class="hint">No recorded changes.</p>
@@ -276,7 +278,7 @@
               {/each}
             </ul>
           {/if}
-          {#key `${card.id}:${d.key}`}<CardBuildLogs cardId={card.id} />{/key}
+          {#key `${card.id}:${d.key}`}<CardBuildLogs {cardId} />{/key}
           <ContractPanel events={d.events} checks={d.checks} />
         {:else if ui.tab === 'activity'}
           {#key card.id}<CardForgeActivity {card} />{/key}
@@ -297,9 +299,9 @@
           <p class="hint">The controller enforces the policy.<InfoNote topic="publishing" data-publish-note>The controller enforces the publication policy and runs every publish step; this tab shows its state. Effect records (idempotency keys) cannot be looked up here: the controller has no endpoint that lists them, and the keys are opaque hashes. They are not typed in by hand.</InfoNote></p>
           <ContractPanel events={d.events} checks={d.checks} compact />
         {:else if ui.tab === 'conversations'}
-          {#key card.id}<ConversationsView project={card.project_id} card={card.id} />{/key}
+          {#key card.id}<ConversationsView project={projectId} card={cardId} />{/key}
         {:else if ui.tab === 'files'}
-          {#key card.id}<TransferredFiles project={card.project_id} card={card.id} />{/key}
+          {#key card.id}<TransferredFiles project={projectId} card={cardId} />{/key}
         {:else if ui.tab === 'knowledge'}
           {#if artifactErr}<div class="note bad cluster between" role="alert" data-artifact-error><p>Artifacts could not be read: {artifactErr}</p>
             <button type="button" class="btn small" onclick={() => artifactRev++}>Retry</button></div>

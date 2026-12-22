@@ -1,6 +1,7 @@
 <script>
   // "Schedule this card": POST /api/cards/:id/schedule {kind}. The project comes from the card on the controller, so this form sends only the repeat. The card is readied and
   // dispatched whenever the schedule runs, and only when the dispatch plan allows it. Existing schedules of the card are listed from GET /api/schedules?project=.
+  import {untrack} from 'svelte';
   import InfoNote from './InfoNote.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
@@ -15,10 +16,13 @@
   const problem = $derived(kindProblem(f));
   const warn = $derived(frequentWarning(f));
   async function load() {
-    const my = ++token; list = null; err = '';
-    try { const r = await api(`/schedules?project=${enc(card.project_id)}`); if (my === token) list = r; } catch (e) { if (my === token) err = e.message; }
+    const my = ++token;
+    try { const r = await api(`/schedules?project=${enc(card.project_id)}`); if (my === token) { list = r; err = ''; } } catch (e) { if (my === token) err = e.message; }
   }
-  $effect(() => { card.id; open = false; actionErr = ''; f = {...blankSchedule()}; load(); });
+  // Every poll replaces `card`. Only another card closes the form; a status change reads the list again, because a schedule can cause it.
+  const cardId = $derived(card.id), status = $derived(card.status);
+  $effect(() => { cardId; open = false; actionErr = err = ''; f = {...blankSchedule()}; list = null; });
+  $effect(() => { cardId; status; untrack(load); });
   async function create() {
     if (problem || ui.busy) return; actionErr = '';
     const ok = await submit(() => post(`/cards/${enc(card.id)}/schedule`, cardSchedulePayload(f)), 'Schedule created for this card.', card.title);
@@ -29,7 +33,7 @@
 <section class="card-sched" aria-labelledby="cs-h-{uid}" data-card-schedule>
   <div class="between"><h3 id="cs-h-{uid}">Schedule {#if list && mine.length}<span class="count" data-cs-count>{mine.length}</span>{/if}</h3>
     <button class="btn small" aria-expanded={open} aria-controls="cs-f-{uid}" onclick={() => (open = !open)} data-schedule-card>{open ? 'Close' : 'Schedule this card'}</button></div>
-  {#if err}<p class="hint err" data-cs-error>Schedules could not be read: {err}</p>
+  {#if err}<p class="hint err" data-cs-error>Schedules could not be read: {err} <button type="button" class="btn small" onclick={load}>Retry</button></p>
   {:else if list && !mine.length && !open}<p class="hint xs">This card has no schedule.</p>
   {:else if mine.length}
     <ul class="plain stack tight" aria-label="Schedules of this card">{#each mine as s (s.id)}<li class="xs" data-cs-schedule={s.id}><b>{kindText(normaliseKind(s.kind))}</b>, <span class="faint">{s.enabled ? 'enabled' : 'disabled'}{#if s.enabled}, next <time datetime={s.next_at} title={clock(s.next_at)}>{relTime(s.next_at, ui.now)}</time>{/if}</span></li>{/each}</ul>
