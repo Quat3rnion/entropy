@@ -1493,7 +1493,7 @@ impl Messaging {
                  WHERE project = ?1 AND worker = ?2
                    AND id < ?3
                    AND id > coalesce((SELECT cursor FROM m4_workers
-                        WHERE project = ?1 AND worker = ?2), 0))",
+                        WHERE project = ?1 AND name = ?2), 0))",
                 params![project, worker_name, id],
                 |row| row.get(0),
             )
@@ -1661,7 +1661,7 @@ impl Messaging {
                  WHERE project = ?1 AND worker = ?2
                    AND id < ?3
                    AND id > coalesce((SELECT cursor FROM m4_workers
-                        WHERE project = ?1 AND worker = ?2), 0))",
+                        WHERE project = ?1 AND name = ?2), 0))",
                 params![project, worker, id],
                 |row| row.get(0),
             )

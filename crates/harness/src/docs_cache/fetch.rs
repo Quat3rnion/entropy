@@ -17,6 +17,11 @@ use url::Url;
 /// Machine-readable entry points, in the design's order.
 const ENTRY_POINTS: [&str; 3] = ["llms.txt", "llms-full.txt", "index.md"];
 
+/// Marks the effect record of a page that was not read.
+const SKIPPED: &str = "skipped: ";
+/// How many failures a job note names.
+const NAMED_FAILURES: usize = 3;
+
 /// What one crawl did, for the job report. Every number is honest.
 pub(crate) struct CrawlResult {
     pub pages_fetched: u64,
@@ -25,6 +30,47 @@ pub(crate) struct CrawlResult {
     pub out_of_scope_links: usize,
     pub canceled: bool,
     pub stopped: Option<String>,
+    pages_unchanged: u64,
+    pages_skipped: u64,
+    skipped: Vec<String>,
+    entry_errors: Vec<String>,
+}
+
+impl CrawlResult {
+    /// Pages failed and none was stored or found current.
+    pub(crate) fn nothing_read(&self) -> bool {
+        self.pages_skipped > 0
+            && self.pages_fetched + self.pages_unchanged + self.pages_skipped_completed == 0
+    }
+
+    pub(crate) fn skip_note(&self) -> Option<String> {
+        (self.pages_skipped > 0).then(|| {
+            format!(
+                "{} page(s) skipped: {}",
+                self.pages_skipped,
+                self.skipped.join("; ")
+            )
+        })
+    }
+
+    pub(crate) fn failure_note(&self) -> String {
+        let mut parts = vec!["no page was stored".to_string()];
+        parts.extend(self.skip_note());
+        parts.extend(self.entry_errors.iter().cloned());
+        parts.join("; ")
+    }
+
+    fn skip(&mut self, url: &Url, reason: &str) {
+        self.pages_skipped += 1;
+        if self.skipped.len() < NAMED_FAILURES {
+            self.skipped.push(failure_line(url, reason));
+        }
+    }
+}
+
+fn failure_line(url: &Url, reason: &str) -> String {
+    let line = format!("{url}: {reason}");
+    line[..line.floor_char_boundary(300)].to_string()
 }
 
 struct Crawl {
@@ -68,6 +114,10 @@ pub(crate) fn crawl_website(
             out_of_scope_links: 0,
             canceled: false,
             stopped: None,
+            pages_unchanged: 0,
+            pages_skipped: 0,
+            skipped: Vec::new(),
+            entry_errors: Vec::new(),
         },
         pages_done: 0,
     };
@@ -94,8 +144,15 @@ impl Crawl {
                 .root
                 .join(name)
                 .map_err(|_| format!("docs crawl: cannot build the {name} URL"))?;
-            let Some(page) = self.fetch_page(ctx, &url, None)? else {
-                continue;
+            // An entry point is optional. A failure matters only when no
+            // page can be read at all.
+            let page = match self.fetch_page(ctx, &url, None) {
+                Ok(Some(page)) => page,
+                Ok(None) => continue,
+                Err(err) => {
+                    self.result.entry_errors.push(failure_line(&url, &err));
+                    continue;
+                }
             };
             for link in extract_links(&page.body, &url) {
                 self.enqueue(link, 1);
@@ -109,7 +166,12 @@ impl Crawl {
     }
 
     fn enqueue(&mut self, url: Url, depth: u32) {
-        let key = normalize(&url);
+        let mut same = url.clone();
+        // An HTTP source and its HTTPS redirect are one page.
+        if self.root.scheme() == "http" && same.scheme() == "https" && same.port().is_none() {
+            let _ = same.set_scheme("http");
+        }
+        let key = normalize(&same);
         if self.seen.insert(key) {
             self.queue.push_back((url, depth));
         }
@@ -137,7 +199,8 @@ impl Crawl {
             if depth > self.limits.max_depth {
                 continue;
             }
-            if self.result.pages_fetched >= self.limits.max_pages {
+            // Skipped pages cost a request, so they count too.
+            if self.result.pages_fetched + self.result.pages_skipped >= self.limits.max_pages {
                 self.result.stopped = Some("stopped at max_pages".to_string());
                 break;
             }
@@ -151,7 +214,14 @@ impl Crawl {
             if let Some(record) = ctx.effects.get(&key).map_err(|err| err.to_string())? {
                 if record.status != EffectStatus::Pending {
                     self.pages_done += 1;
-                    self.result.pages_skipped_completed += 1;
+                    match record
+                        .result_ref
+                        .as_deref()
+                        .and_then(|result| result.strip_prefix(SKIPPED))
+                    {
+                        Some(reason) => self.result.skip(&url, reason),
+                        None => self.result.pages_skipped_completed += 1,
+                    }
                     self.progress(ctx)?;
                     continue;
                 }
@@ -178,23 +248,34 @@ impl Crawl {
         let conditional = self.conditional_for(ctx, url)?;
         let page = match self.fetch_page(ctx, url, conditional) {
             Ok(Some(page)) => page,
-            Ok(None) => {
-                // The page is gone. The outcome is known, so record it and
-                // let a resume skip this URL.
+            // A page that cannot be read is skipped. The record keeps the
+            // reason, so a resume does not ask the server again.
+            failed => {
+                let reason = match failed {
+                    Err(err) => err,
+                    Ok(_) => "docs fetch got HTTP 404".to_string(),
+                };
+                if let Some(stored) = ctx
+                    .store
+                    .page_by_uri(self.version_id, url.as_str())
+                    .map_err(|err| err.to_string())?
+                {
+                    ctx.store
+                        .set_page_check(stored.id, CheckState::Failed, Utc::now())
+                        .map_err(|err| err.to_string())?;
+                }
                 ctx.effects
-                    .complete(&key, "gone")
+                    .complete(&key, &format!("{SKIPPED}{reason}"))
                     .map_err(|err| err.to_string())?;
+                self.result.skip(url, &reason);
                 self.pages_done += 1;
                 self.progress(ctx)?;
                 after_page();
                 return Ok(());
             }
-            // A fetch error leaves the effect pending on purpose: the
-            // outcome is unknown, and a resume re-checks the page with a
-            // conditional request instead of replaying the fetch.
-            Err(err) => return Err(err),
         };
         if page.not_modified {
+            self.result.pages_unchanged += 1;
             // The body stays; only the check time moves.
             if let Some(stored) = ctx
                 .store
@@ -357,7 +438,7 @@ fn host_key(url: &Url) -> String {
 }
 
 /// Scope means: same host and port, under the source path prefix, http or
-/// https only.
+/// https only. A plain HTTP source also covers its HTTPS form.
 fn in_scope(url: &Url, root: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
         return false;
@@ -368,7 +449,11 @@ fn in_scope(url: &Url, root: &Url) -> bool {
     if !host.eq_ignore_ascii_case(root_host) {
         return false;
     }
-    if url.port_or_known_default() != root.port_or_known_default() {
+    let upgraded = root.scheme() == "http"
+        && url.scheme() == "https"
+        && root.port_or_known_default() == Some(80)
+        && url.port_or_known_default() == Some(443);
+    if !upgraded && url.port_or_known_default() != root.port_or_known_default() {
         return false;
     }
     let root_path = root.path().trim_end_matches('/');
@@ -502,5 +587,26 @@ mod tests {
         let normalized = normalize(&url);
         assert!(!normalized.contains('#'));
         assert!(!normalized.contains("x=1"));
+    }
+
+    #[test]
+    fn an_http_root_keeps_its_scope_after_the_https_redirect() {
+        let root = Url::parse("http://example.invalid/docs/").unwrap();
+        let upgraded = Url::parse("https://example.invalid/docs/a.md").unwrap();
+        assert!(in_scope(&upgraded, &root));
+        assert!(!in_scope(
+            &Url::parse("https://example.invalid/other").unwrap(),
+            &root
+        ));
+        assert!(!in_scope(
+            &Url::parse("https://example.invalid:8443/docs/a.md").unwrap(),
+            &root
+        ));
+        // A secure source never drops to plain HTTP.
+        let secure = Url::parse("https://example.invalid/docs/").unwrap();
+        assert!(!in_scope(
+            &Url::parse("http://example.invalid/docs/a.md").unwrap(),
+            &secure
+        ));
     }
 }

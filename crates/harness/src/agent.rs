@@ -3415,7 +3415,19 @@ impl AgentLoop {
                                             },
                                         )
                                     };
-                                    let outcome = execute();
+                                    // A panic ends this call, not the run.
+                                    let mut panicked = false;
+                                    let outcome = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(&mut execute),
+                                    )
+                                    .unwrap_or_else(|_| {
+                                        panicked = true;
+                                        Ok(ToolResult {
+                                            output: "error: the tool stopped with an internal error. Its outcome is unknown. Examine the current state before you continue.".to_string(),
+                                            log_handle: None,
+                                            revision: None,
+                                        })
+                                    });
                                     let executed = match outcome {
                                         Ok(executed) => executed,
                                         Err(crate::tools::ToolError::Interrupted(reason)) => {
@@ -3495,7 +3507,8 @@ impl AgentLoop {
                                             return Err(AgentError::Tool(error.to_string()));
                                         }
                                     };
-                                    if let Some(ledger) = ledger {
+                                    // The record of a panicked call stays pending.
+                                    if let Some(ledger) = ledger.filter(|_| !panicked) {
                                         let reference = executed
                                             .revision
                                             .clone()

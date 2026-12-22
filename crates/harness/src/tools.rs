@@ -1278,7 +1278,10 @@ impl Builtin {
                                 let old_words: Vec<&str> = old.split_whitespace().collect();
                                 !old_words.is_empty()
                                     && old_words.iter().any(|word| {
-                                        line.contains(&word[..word.len().saturating_sub(1).max(1)])
+                                        // Without the last character, if one is left.
+                                        let cut =
+                                            word.char_indices().next_back().map_or(0, |c| c.0);
+                                        line.contains(if cut == 0 { word } else { &word[..cut] })
                                     })
                             })
                             .unwrap_or("");
@@ -3756,7 +3759,8 @@ fn call_ast(
             if output.trim().is_empty() {
                 output = format!("no structural matches for {pattern}");
             } else if output.len() > 32_000 {
-                output = format!("{}\n[truncated at 32000 characters]", &output[..32_000]);
+                let end = output.floor_char_boundary(32_000);
+                output = format!("{}\n[truncated at 32000 characters]", &output[..end]);
             }
             Ok(ToolResult {
                 output: format!("{notice}{output}"),
@@ -3809,7 +3813,8 @@ fn call_ast(
                     "Preview only. Review the diff, then call again with apply: true.\n{output}"
                 );
                 if output.len() > 32_000 {
-                    output = format!("{}\n[truncated]", &output[..32_000]);
+                    let end = output.floor_char_boundary(32_000);
+                    output = format!("{}\n[truncated]", &output[..end]);
                 }
             }
             Ok(ToolResult {
@@ -3970,6 +3975,8 @@ pub struct ToolRegistry {
     grep_files: Arc<crate::grep::Files>,
     model_preview_limit: Arc<AtomicUsize>,
     save_grep: bool,
+    #[cfg(test)]
+    panic_on: Option<&'static str>,
 }
 
 impl ToolRegistry {
@@ -3988,6 +3995,8 @@ impl ToolRegistry {
             grep_files: Default::default(),
             model_preview_limit: Arc::new(AtomicUsize::new(48 * 1024)),
             save_grep: true,
+            #[cfg(test)]
+            panic_on: None,
         }
     }
 
@@ -4092,6 +4101,10 @@ impl ToolRegistry {
     ) -> Result<ToolResult, ToolError> {
         use crate::tool_call_policy as policy;
         policy::registry_gate(name, args, ctx, run)?;
+        #[cfg(test)]
+        if self.panic_on == Some(name) {
+            panic!("injected tool panic");
+        }
         if crate::editor_chat::TOOLS.contains(&name) {
             let run = run.expect("editor run checked by policy");
             return run
@@ -5193,5 +5206,93 @@ mod tests {
         );
         let after = controller.schedules.get(&schedule.id).unwrap().unwrap();
         assert!(after.last_at.is_some(), "the firing path records the run");
+    }
+
+    fn scratch_context(repo: &crate::fixture::DisposableRepo) -> ToolContext<'_> {
+        ToolContext {
+            root: repo.root.clone(),
+            workspace: Arc::new(crate::workspace::Workspace::new(repo.root.clone())),
+            card_id: "card-1".to_string(),
+            owner: "worker".to_string(),
+            services: ToolServices::default(),
+            board: None,
+            journal: Some(Arc::new(crate::journal::Journal::open_in_memory().unwrap())),
+        }
+    }
+
+    #[test]
+    fn a_missed_non_ascii_edit_is_an_error_with_a_hint() {
+        let repo = crate::fixture::DisposableRepo::new("edit-hint");
+        std::fs::write(repo.root.join("a.txt"), "// the caf\u{e9} opens\n").unwrap();
+        for old in [
+            "// caf\u{e9} \u{2192} done",
+            "\u{2014}",
+            "\u{6f22}\u{5b57}",
+            "\u{d6}",
+        ] {
+            let error = ToolRegistry::builtins()
+                .call(
+                    "attributed_edit",
+                    &json!({"path": "a.txt", "old_string": old, "new_string": "x"}),
+                    &scratch_context(&repo),
+                    &ToolEgress {
+                        policy: NetworkPolicy::Offline,
+                    },
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("was not found"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_one_tool_call_is_a_tool_error_and_stays_unrecorded() {
+        use crate::agent::{
+            AgentLoop, InferenceRouter, ModelResponse, ProjectPolicy, RunOptions, ScriptedModel,
+            ToolCall,
+        };
+        let repo = crate::fixture::DisposableRepo::new("tool-panic");
+        std::fs::write(repo.root.join("a.txt"), "one\n").unwrap();
+        let ledger_path = repo.root.join("effects.db");
+        let ledger = crate::effect::EffectLedger::open(&ledger_path).unwrap();
+        let call = |id: &str| {
+            ModelResponse::ToolCalls(vec![ToolCall {
+                id: id.to_string(),
+                name: "read".to_string(),
+                arguments: json!({"path": "a.txt"}),
+            }])
+        };
+        let mut registry = ToolRegistry::builtins();
+        registry.panic_on = Some("read");
+        let loop_ = AgentLoop::new(
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                call("c1"),
+                call("c2"),
+                ModelResponse::Text("done".into()),
+            ]))]),
+            registry,
+        );
+        let steps = loop_
+            .run_with(
+                "read a file",
+                ProjectPolicy::scripted(),
+                &scratch_context(&repo),
+                RunOptions {
+                    effects: Some(&ledger),
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(steps[0].result.output.starts_with("error:"), "{steps:?}");
+        // The second identical call meets the unresolved record.
+        assert!(steps[1].result.output.contains("not replayed"), "{steps:?}");
+        let conn = rusqlite::Connection::open(&ledger_path).unwrap();
+        let statuses: Vec<String> = conn
+            .prepare("SELECT status FROM effect_records")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(statuses, ["pending"]);
     }
 }

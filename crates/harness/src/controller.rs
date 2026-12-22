@@ -905,7 +905,9 @@ impl Controller {
     /// Recover dead docs workers, then run queued documentation jobs. The
     /// server maintenance sweep calls this; tests call it directly.
     pub fn sweep_docs_jobs(&self) -> Result<u32, String> {
-        self.docs.recover_stale_jobs()?;
+        if let Err(err) = self.docs.recover_stale_jobs() {
+            eprintln!("docs job recovery failed: {err}");
+        }
         // Documentation libraries are shared, so a job may fetch any
         // library's source. The egress allowlist is the union of the
         // projects' browser allowlists, the same source web_fetch reads;

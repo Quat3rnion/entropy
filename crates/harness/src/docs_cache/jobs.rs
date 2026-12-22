@@ -342,30 +342,11 @@ impl DocsStore {
         };
         let mut recovered = 0;
         for id in stale {
-            let requeues: i64 = conn
-                .query_row(
-                    "SELECT requeues FROM jobs WHERE id = ?1",
-                    params![id],
-                    |row| row.get(0),
-                )
-                .map_err(error)?;
-            if requeues == 0 {
-                conn.execute(
-                    "UPDATE jobs SET state = 'queued', requeues = requeues + 1,
-                        started_at = NULL, heartbeat_at = NULL, error = ?2
-                     WHERE id = ?1",
-                    params![id, WORKER_LOST],
-                )
-                .map_err(error)?;
-            } else {
-                conn.execute(
-                    "UPDATE jobs SET state = 'failed', finished_at = ?2
-                     WHERE id = ?1",
-                    params![id, WORKER_LOST, timestamp(Utc::now())],
-                )
-                .map_err(error)?;
+            // One broken row must not block the recovery of the others.
+            match recover_job(&conn, &id) {
+                Ok(()) => recovered += 1,
+                Err(err) => eprintln!("docs job {id} was not recovered: {err}"),
             }
-            recovered += 1;
         }
         Ok(recovered)
     }
@@ -391,6 +372,24 @@ impl DocsStore {
         }
         Ok(())
     }
+}
+
+/// Re-queue a job with a lost worker once, then fail it.
+fn recover_job(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<()> {
+    let requeued = conn.execute(
+        "UPDATE jobs SET state = 'queued', requeues = requeues + 1,
+            started_at = NULL, heartbeat_at = NULL, error = ?2
+         WHERE id = ?1 AND requeues = 0",
+        params![id, WORKER_LOST],
+    )?;
+    if requeued == 0 {
+        conn.execute(
+            "UPDATE jobs SET state = 'failed', error = ?2, finished_at = ?3
+             WHERE id = ?1",
+            params![id, WORKER_LOST, timestamp(Utc::now())],
+        )?;
+    }
+    Ok(())
 }
 
 fn optional_ok<T>(result: rusqlite::Result<T>) -> Result<Option<T>, String> {
@@ -473,16 +472,21 @@ impl<'a> JobContext<'a> {
     /// lets tests observe progress between pages; production passes nothing.
     pub fn run_pending_with_hook(&self, after_page: &mut dyn FnMut()) -> Result<u32, String> {
         let mut ran = 0;
+        let mut failure = None;
         loop {
             let Some(job) = self.store.claim_next_job()? else {
                 break;
             };
-            if !self.run_claimed(&job, Some(after_page))? {
-                break;
+            match self.run_claimed(&job, Some(after_page)) {
+                Ok(true) => ran += 1,
+                Ok(false) => break,
+                // This job stays running until the stale sweep closes it.
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
             }
-            ran += 1;
         }
-        Ok(ran)
+        failure.map_or(Ok(ran), Err)
     }
 
     /// Run one claimed job. Returns false when the job went back to the
@@ -610,6 +614,9 @@ impl<'a> JobContext<'a> {
         let crawl = crate::docs_cache::fetch::crawl_website(
             self, job, version_id, &root, &limits, after_page,
         )?;
+        if !crawl.canceled && crawl.nothing_read() {
+            return Err(error(crawl.failure_note()));
+        }
         if crawl.canceled {
             self.store
                 .set_job_state(&job.id, JobState::Canceled, None)?;
@@ -621,14 +628,21 @@ impl<'a> JobContext<'a> {
             if self.cancellation_requested(&job.id)? {
                 self.store
                     .set_job_state(&job.id, JobState::Canceled, None)?;
-            } else if let Some(stopped) = crawl.stopped.as_deref() {
-                // Done, but honest about the limit that ended the crawl.
-                self.store
-                    .set_job_state(&job.id, JobState::Done, Some(stopped))?;
             } else {
+                // Done, but honest about a limit or about skipped pages.
+                if crawl.stopped.is_none() {
+                    self.store
+                        .set_version_state(version_id, VersionState::Indexed, Utc::now())?;
+                }
+                let note: Vec<String> = crawl
+                    .stopped
+                    .clone()
+                    .into_iter()
+                    .chain(crawl.skip_note())
+                    .collect();
+                let note = (!note.is_empty()).then(|| note.join("; "));
                 self.store
-                    .set_version_state(version_id, VersionState::Indexed, Utc::now())?;
-                self.store.set_job_state(&job.id, JobState::Done, None)?;
+                    .set_job_state(&job.id, JobState::Done, note.as_deref())?;
             }
         }
         Ok(JobOutcome {

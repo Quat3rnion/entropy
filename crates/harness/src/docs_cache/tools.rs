@@ -4,7 +4,7 @@
 //! is untrusted data: every result carries the framing, and page text passes
 //! through secret masking before it reaches a model.
 
-use crate::docs_cache::jobs::JobKind;
+use crate::docs_cache::jobs::{JobKind, JobState};
 use crate::docs_cache::search;
 use crate::docs_cache::store::DocsStore;
 use crate::secret_store::SecretStore;
@@ -83,6 +83,22 @@ pub(crate) fn docs_list(
             masked(&report.library.name, secrets),
             report.library.kind.key()
         ));
+        let jobs = docs
+            .jobs(Some(&report.library.name))
+            .map_err(ToolError::Workspace)?;
+        if let Some(job) = jobs.last() {
+            if job.error.is_some() || job.state != JobState::Done {
+                out.push_str(&format!(
+                    "   last {} job: {}{}\n",
+                    job.kind.key(),
+                    job.state.key(),
+                    job.error
+                        .as_deref()
+                        .map(|note| format!(", {}", masked(note, secrets)))
+                        .unwrap_or_default(),
+                ));
+            }
+        }
         if report.versions.is_empty() {
             out.push_str("   no versions indexed yet\n");
             continue;
