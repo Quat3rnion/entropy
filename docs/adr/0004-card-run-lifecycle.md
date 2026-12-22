@@ -90,8 +90,9 @@ At controller start, all of these must be true:
   exclusive lock therefore shows that no controller process or instance
   that could own the attempt is alive, and recovery ends before any sweep
   or request starts.
-- The host is Linux or Android, and the lifecycle row records that the
-  attempt was confined. Commands then run in a sandbox that ends with the
+- One of two proofs holds. The first: the host is Linux or Android, and
+  the lifecycle row records that the attempt was confined. The second is
+  the "Service proof" below. For the first proof, commands run in a sandbox that ends with the
   controller. The reservation records this from the project sandbox mode.
   Commands read that mode each time they run, so a change to another mode
   while the attempt is open clears the record for good. A row without the
@@ -99,7 +100,7 @@ At controller start, all of these must be true:
 - The attempt has an open card run lifecycle row.
 
 If one condition is false, the attempt stays open and the operator receives
-one notification. The controller does not touch a card when a session of
+one notification. It names why the service proof did not hold. The controller does not touch a card when a session of
 the attempt is Stopped by the operator, or when the card is not Running. A
 queued or parked model phase has no open attempt.
 
@@ -140,3 +141,46 @@ existing transactional enqueue. The handoff records the attempt's
 publication key in that same approval transaction. The publisher owns
 its forge seam, downstream effect keys, and recovery rules. Successful
 verification is not approval.
+
+## Service proof
+
+A run without sandbox confinement never passes the confinement test, so a
+restart cannot free its capacity slot. The service proof is a second test.
+The controller computes it one time at start, while it holds the state lock
+alone and before recovery starts a Git command. All of these must be true:
+
+1. The host is Linux with a unified cgroup v2 hierarchy, and the controller
+   runs in the control group of a systemd `.service` unit.
+2. Each controller instance that held the state directory since the last
+   reset recorded the same control group path. Each open records it, also a
+   quiet CLI open, and an open fails when it cannot. The record is
+   `controller-instances` in the state directory. A missing, damaged or
+   different entry gives no proof. A new record starts with an unknown
+   entry, so the first start after this change gives no proof.
+3. The control group and its child groups contain only the controller.
+4. No other process has its working directory inside a watched directory.
+   The watched directories are the scratch root and, for each open attempt
+   of a Running card, its recorded card worktree and the project's enrolled
+   directory. An automatic run with a recorded worktree does not add the
+   enrolled directory. A process of another user is not visible to this
+   test.
+
+The automatic child, split-base, rework and verification checkouts are all
+under the scratch root.
+
+An external (ACP) agent that a card run starts is a child of the controller
+in the Required sandbox. It is in the service control group, so condition 3
+covers it. The same applies to each command without sandbox. A Docker worker
+container is outside the group. The controller removes its recorded
+containers each time it opens, before it computes the proof.
+
+After a completed recovery, the controller replaces the record with its own
+entry. It does this only if the proof held or no attempt stays open. If not,
+the next start could accept a proof for an attempt that an instance in
+another control group ran.
+
+These can still escape the proof: a command that starts its own unit or
+moves to another one and works outside the watched directories, a container
+that a command starts itself, and work that an already running daemon does
+(for example a terminal multiplexer). A controller binary that is older than
+this record adds no entry. After a downgrade, delete the record.

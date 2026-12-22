@@ -6,6 +6,7 @@ use crate::board::review::automation::Admission;
 use crate::fixture::DisposableRepo;
 use crate::profiles::ProfileConfig;
 use crate::sessions::SessionStatus;
+use std::path::Path;
 
 struct Fixture {
     c: Arc<Controller>,
@@ -1376,4 +1377,355 @@ fn a_panic_in_one_project_does_not_end_the_work_sweep() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.c.sweep_auto_work()));
     *PANIC_PROJECT.lock().unwrap() = None;
     result.expect("the sweep thread must survive").unwrap();
+}
+
+const SERVICE: &str = "/system.slice/entropy.service";
+const SESSION: &str = "/user.slice/session-3.scope";
+
+/// A fake `/proc` and cgroup tree for one controller process.
+struct FakeHost(std::path::PathBuf);
+
+impl Drop for FakeHost {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl FakeHost {
+    fn new() -> Self {
+        Self(Controller::scratch("fake-host"))
+    }
+
+    fn run<R>(&self, group: &str, open: impl FnOnce() -> R) -> R {
+        let proc_root = self.0.join(group.rsplit('/').next().unwrap());
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        std::fs::write(proc_root.join("self/cgroup"), format!("0::{group}\n")).unwrap();
+        for (pid, cwd) in self.processes() {
+            std::fs::create_dir_all(proc_root.join(pid.to_string())).unwrap();
+            let _ = std::fs::remove_file(proc_root.join(pid.to_string()).join("cwd"));
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(cwd, proc_root.join(pid.to_string()).join("cwd")).unwrap();
+        }
+        let dir = self.0.join("cgroup").join(group.trim_start_matches('/'));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.procs"), "100\n").unwrap();
+        let host = crate::card_run_lifecycle::Host {
+            proc_root,
+            cgroup_root: self.0.join("cgroup"),
+            pid: 100,
+        };
+        crate::card_run_lifecycle::with_test_host(&host, open)
+    }
+
+    /// The other processes that the next open sees.
+    fn processes(&self) -> Vec<(u32, std::path::PathBuf)> {
+        std::fs::read_to_string(self.0.join("processes"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| (200, line.into()))
+            .collect()
+    }
+
+    fn work_in(&self, directory: &Path) {
+        std::fs::create_dir_all(&self.0).unwrap();
+        std::fs::write(self.0.join("processes"), directory.to_str().unwrap()).unwrap();
+    }
+
+    fn end_processes(&self) {
+        std::fs::remove_file(self.0.join("processes")).unwrap();
+        for group in [SERVICE, SESSION] {
+            let proc_root = self.0.join(group.rsplit('/').next().unwrap());
+            let _ = std::fs::remove_dir_all(proc_root.join("200"));
+        }
+    }
+}
+
+fn sandbox_off(c: &Controller, project: &str) {
+    let mut settings = c.board.project_settings(project).unwrap();
+    settings.sandbox.mode = crate::sandbox::Mode::Off;
+    c.board.set_project_settings(project, &settings).unwrap();
+}
+
+/// A fixture whose instances all ran in the service, with one stranded
+/// attempt of a run without sandbox.
+fn unconfined_stranded(host: &FakeHost) -> (Fixture, String, String) {
+    let f = host.run(SERVICE, Fixture::new);
+    sandbox_off(&f.c, &f.project);
+    let card = ready_card(&f.c, &f.project, "Unconfined");
+    let attempt = reserve(&f.c, &f.project, &card);
+    (f, card, attempt)
+}
+
+fn left_open_body(c: &Controller, card: &str) -> String {
+    assert_eq!(c.board.card(card).unwrap().status, CardStatus::Running);
+    assert_eq!(notes(c, card, "Running card needs a release"), 1);
+    c.notifications
+        .list(false)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.card_id.as_deref() == Some(card) && n.title == "Running card needs a release")
+        .unwrap()
+        .body
+}
+
+fn record(c: &Controller) -> String {
+    std::fs::read_to_string(c.dir.join("controller-instances")).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_service_proof_settles_an_unconfined_attempt_after_a_restart() {
+    let host = FakeHost::new();
+    let (f, card, attempt) = unconfined_stranded(&host);
+    let c = host.run(SERVICE, || reopen(f.c));
+    assert_outcome_unknown(
+        &c,
+        &card,
+        &attempt,
+        "The controller stopped while this attempt was running.",
+    );
+    assert_eq!(c.board.active_dispatch_slots(&f.project).unwrap(), 0);
+    assert_eq!(notes(&c, &card, "Running card needs a release"), 0);
+    let c = host.run(SERVICE, || reopen(c));
+    assert_eq!(c.board.attempts(&card).unwrap().len(), 1);
+    assert_eq!(notes(&c, &card, "Attempt outcome unknown"), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_record_gives_no_proof_and_the_notification_says_why() {
+    let host = FakeHost::new();
+    let (f, card, _) = unconfined_stranded(&host);
+    std::fs::remove_file(f.c.dir.join("controller-instances")).unwrap();
+    let c = host.run(SERVICE, || reopen(f.c));
+    let body = left_open_body(&c, &card);
+    assert!(
+        body.contains("An earlier controller instance has no recorded service.")
+            && body.contains("release the card"),
+        "{body}"
+    );
+    let c = host.run(SERVICE, || reopen(c));
+    left_open_body(&c, &card);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_in_the_card_directory_blocks_the_proof() {
+    for in_worktree in [true, false] {
+        let host = FakeHost::new();
+        let (f, card, _) = unconfined_stranded(&host);
+        let worktree = f.c.card_worktree(&card).unwrap()["path"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .unwrap();
+        // A manual run can also work in the project directory.
+        let used = if in_worktree {
+            worktree
+        } else {
+            f.repo.root.clone()
+        };
+        host.work_in(&used);
+        let c = host.run(SERVICE, || reopen(f.c));
+        let body = left_open_body(&c, &card);
+        let named = used.canonicalize().unwrap();
+        assert!(
+            body.contains(&format!(
+                "Another process is working in {}",
+                named.display()
+            )),
+            "{body}"
+        );
+        // A refusal keeps the record, so the next start can still prove it.
+        host.end_processes();
+        let c = host.run(SERVICE, || reopen(c));
+        assert_eq!(c.board.card(&card).unwrap().status, CardStatus::Blocked);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_instance_from_another_group_blocks_the_proof_until_the_attempt_is_released() {
+    let host = FakeHost::new();
+    let (f, card, _) = unconfined_stranded(&host);
+    let cli = host.run(SESSION, || Controller::open_quiet(&f.c.dir, 1).unwrap());
+    drop(cli);
+    let c = host.run(SERVICE, || reopen(f.c));
+    let body = left_open_body(&c, &card);
+    assert!(
+        body.contains("An earlier controller ran in a different service or session"),
+        "{body}"
+    );
+    assert!(record(&c).contains(SESSION));
+    let c = host.run(SERVICE, || reopen(c));
+    left_open_body(&c, &card);
+    assert!(record(&c).contains(SESSION));
+    // With no open attempt, the next recovery drops the other instance.
+    c.release_card(&card).unwrap();
+    let c = host.run(SERVICE, || reopen(c));
+    assert!(!record(&c).contains(SESSION));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_confined_attempt_is_settled_without_the_service_proof() {
+    let host = FakeHost::new();
+    let f = host.run(SESSION, Fixture::new);
+    let card = ready_card(&f.c, &f.project, "Confined");
+    let attempt = reserve(&f.c, &f.project, &card);
+    let c = host.run(SESSION, || reopen(f.c));
+    assert_outcome_unknown(
+        &c,
+        &card,
+        &attempt,
+        "The controller stopped while this attempt was running.",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_service_proof_leaves_stopped_sessions_and_recipes() {
+    let host = FakeHost::new();
+    let (f, control, _) = unconfined_stranded(&host);
+    let mut left = Vec::new();
+    for name in ["Stopped", "Recipe"] {
+        let project = f.c.board.create_project(name).unwrap().id;
+        sandbox_off(&f.c, &project);
+        let card = ready_card(&f.c, &project, name);
+        let session =
+            f.c.sessions
+                .create_card_profile("worker", &f.c.board.card(&card).unwrap())
+                .unwrap();
+        let attempt = reserve(&f.c, &project, &card);
+        if name == "Stopped" {
+            f.c.board.record_run_session(&attempt, &session.id).unwrap();
+            f.c.sessions.stop(&session.id, None).unwrap();
+        } else {
+            f.c.board
+                .conn_for_events()
+                .unwrap()
+                .execute(
+                    "UPDATE cards SET payload=json_set(payload,'$.recipe',json(?2)) WHERE id=?1",
+                    [
+                        card.as_str(),
+                        r#"{"name":"r","version":1,"hash":"h","parameters":{}}"#,
+                    ],
+                )
+                .unwrap();
+            assert!(f.c.board.card(&card).unwrap().recipe.is_some());
+        }
+        left.push((card, attempt));
+    }
+    let c = host.run(SERVICE, || reopen(f.c));
+    assert_eq!(c.board.card(&control).unwrap().status, CardStatus::Blocked);
+    for (card, attempt) in left {
+        assert_eq!(c.board.card(&card).unwrap().status, CardStatus::Running);
+        assert!(c
+            .board
+            .attempts(&card)
+            .unwrap()
+            .iter()
+            .any(|a| a.id == attempt && a.finished_at.is_none()));
+        assert_eq!(notes(&c, &card, "Running card needs a release"), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_quiet_open_records_its_instance_and_never_recovers() {
+    let host = FakeHost::new();
+    let (f, card, _) = unconfined_stranded(&host);
+    let dir = f.c.dir.clone();
+    drop(f.c);
+    let c = host.run(SESSION, || Controller::open_quiet(&dir, 1).unwrap());
+    assert_eq!(c.board.card(&card).unwrap().status, CardStatus::Running);
+    assert_eq!(notes(&c, &card, "Running card needs a release"), 0);
+    assert!(record(&c).contains(SESSION) && record(&c).contains(SERVICE));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_handles_on_one_directory_record_one_entry() {
+    let host = FakeHost::new();
+    let (f, card, _) = unconfined_stranded(&host);
+    let second = host.run(SERVICE, || Controller::open_fixture(&f.c.dir, 1).unwrap());
+    assert_eq!(
+        second.board.card(&card).unwrap().status,
+        CardStatus::Running
+    );
+    assert_eq!(record(&second).matches(SERVICE).count(), 1);
+}
+
+/// The enrolled checkout stays behind after a merge. The merged ref holds the
+/// prerequisite, so the dependent split card must not wait.
+#[test]
+fn dependent_split_starts_from_the_merged_base_when_the_checkout_is_behind() {
+    use crate::board::auto_triage::ApplyResult;
+    use crate::board::review::Reviewer;
+    let f = Fixture::new();
+    f.repo.git_ok(&["branch", "-M", "main"]);
+    let source =
+        f.c.board
+            .create_triage_card(&f.project, "Split", "", 1)
+            .unwrap();
+    let claim = f.c.board.claim_auto_triage(&source).unwrap().unwrap();
+    let decision = Decision::parse(r#"{"kind":"split","specification":{"goal":"Update","approach":"Two parts","acceptance_checks":["app.rs exists"]},"children":[{"title":"First edit","goal":"Update add","acceptance_checks":["New value"]},{"title":"Uses first","goal":"Adjust value","acceptance_checks":["Adjusted value"],"depends_on":[1]}]}"#).unwrap();
+    let ApplyResult::Split { card_ids } = f.c.board.apply_auto_triage(&claim, &decision).unwrap()
+    else {
+        panic!("split not applied")
+    };
+    let [first, dependent] = <[String; 2]>::try_from(card_ids).unwrap();
+    f.c.auto_sweep_project(&f.project, &f.settings, &Fixture::policy())
+        .unwrap();
+    let admission =
+        f.c.board
+            .autonomous_review_admission(&first)
+            .unwrap()
+            .unwrap();
+    f.c.board
+        .approve_review(
+            &first,
+            "Approved and merged on the forge.",
+            Some(&admission.attempt_id),
+            None,
+            Reviewer {
+                id: "operator",
+                name: "Operator",
+            },
+        )
+        .unwrap();
+    f.c.board
+        .set_project_location(
+            &f.project,
+            f.repo.root.to_str().unwrap(),
+            Some("git@github.com:example/split.git"),
+            Some("main"),
+        )
+        .unwrap();
+    let merged = admission.candidate_revision;
+    f.repo
+        .git_ok(&["update-ref", "refs/entropy/merged/main", &merged]);
+    assert_ne!(f.repo.head(), merged, "the checkout must stay behind");
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(|| {
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "dependent-edit".into(),
+                    name: "attributed_edit".into(),
+                    arguments: json!({"path":"app.rs","old_string":"a + b + 1","new_string":"a + b + 2"}),
+                }]),
+                ModelResponse::Text("Adjusted the merged implementation.".into()),
+            ]))])
+        })),
+        ..Default::default()
+    };
+    let report =
+        f.c.auto_sweep_project_report(&f.project, &f.settings, &policy)
+            .unwrap();
+    let outcome = report
+        .outcomes
+        .iter()
+        .find(|row| row.card_id == dependent)
+        .unwrap();
+    assert_eq!(outcome.status, "review", "{outcome:?}");
+    assert_eq!(outcome.checks["base_revision"], merged);
 }

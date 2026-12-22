@@ -256,10 +256,18 @@ model request, tool effect, or paid call again for that work.
 | Blocked: "The automatic worker stopped while this attempt was running." | The automatic worker or rework returned an error or panicked. | Inspect the attempt, then **Unblock**. |
 | Blocked: "The card run stopped while this attempt was running." | A manual Run, an automatic run of the card, a dispatch worker or a resumed model phase returned an error or panicked. | Inspect the attempt, then **Unblock**. |
 | Running, with the notification "Running card needs a release" | An external (ACP) agent run panicked, or failed without the Required sandbox. | Make sure that the agent process ended, then release the card. |
-| Running, with the notification "Running card needs a release" | The controller restarted and cannot prove that the worker ended: an external worker, assembly, an older attempt, or a run that could use commands outside the sandbox. | Make sure that the worker ended, then release the card. |
+| Running, with the notification "Running card needs a release" | The controller restarted and cannot prove that the worker ended: an external worker, an older attempt, or a run that could use commands outside the sandbox without the service proof. The notification gives the reason. | Make sure that the worker ended, then release the card. |
 | Triage, "The controller stopped during automatic triage." | The triage request may have run. | Specify the card manually. |
 | Review, result "needs operator": "The controller stopped during the automatic review." | The review request may have run. | Review the card yourself, or select **Retry review**. |
 | Blocked, "... Unblock this card to make the rework eligible again." | A requested rework could not start. No rework was used. You receive a notification. | Correct the cause, then **Unblock**. |
+
+A run that can use commands outside the sandbox is settled after a restart
+only when the service proof holds. The controller must run as a systemd
+service, every controller and CLI process since the last recovery must have
+run in that service, and no other process can be in the service or work in
+the card's directories. A CLI command from a terminal on the same state
+directory stops the proof until no attempt stays open at a later start. See
+[ADR 0004](adr/0004-card-run-lifecycle.md#service-proof).
 
 A run that waits (for a model, the operator, the forge, child cards or a
 spending grant) did not fail and is not settled.

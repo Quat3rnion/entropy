@@ -2039,7 +2039,12 @@ mod tests {
         drop(entry);
         let log = root.join("log");
         let size = || std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while size() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fake server wrote no log within 5 seconds"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 

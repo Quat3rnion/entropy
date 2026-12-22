@@ -2109,11 +2109,16 @@ fn run_card_inner(
             .ok()
             .and_then(|path| path.as_deref())
             .and_then(|repo| {
+                // After a merge the enrolled checkout can stay behind. The
+                // recorded target branch then holds the prerequisites.
+                let chosen = override_
+                    .as_ref()
+                    .and_then(|row| row.base_branch.clone())
+                    .filter(|branch| !branch.trim().is_empty())
+                    .or_else(|| crate::forge::merged_base::card_base(&project, repo));
                 super::split_base::prove(
                     repo,
-                    override_
-                        .as_ref()
-                        .and_then(|row| row.base_branch.as_deref()),
+                    chosen.as_deref(),
                     resumed
                         .as_ref()
                         .and_then(|phase| phase.split_base_revision.as_deref()),

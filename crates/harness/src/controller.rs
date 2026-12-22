@@ -351,6 +351,11 @@ impl Controller {
     ) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let (state_lock, alone) = lock_state(dir, !quiet)?;
+        // Every instance is recorded before it can start a command. An
+        // unrecorded one would be invisible to the service proof.
+        let host = crate::card_run_lifecycle::Host::current();
+        crate::card_run_lifecycle::record_instance(dir, &host)
+            .map_err(|e| format!("Could not record the controller instance: {e}"))?;
         let phone = platform.app_private();
         let roots = if phone {
             crate::platform::private_dir(dir, "scratch", true)?;
@@ -549,6 +554,9 @@ impl Controller {
             .bind_child_cards(controller.board.clone(), controller.usage.clone());
         controller.board.bind_child_sessions(&controller.sessions);
         if !quiet {
+            // Computed before recovery starts a Git command.
+            let proof =
+                alone.then(|| crate::card_run_lifecycle::prove_at_start(&controller, &host));
             crate::card_run_lifecycle::reconcile(&controller)?;
             controller.reconcile_orphan_sessions();
             crate::goals::recover(&controller.schedules)?;
@@ -559,8 +567,9 @@ impl Controller {
                 crate::hosts::recover(&controller)?;
             }
             // Before this function returns no sweep or request has started.
-            if alone {
-                controller.recover_stopped_work()?;
+            if let Some(proof) = &proof {
+                controller.recover_stopped_work(proof)?;
+                crate::card_run_lifecycle::settle_record(&controller, &host, proof);
             }
             controller.pricing.refresh_if_stale();
         }

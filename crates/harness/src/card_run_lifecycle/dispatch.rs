@@ -935,7 +935,10 @@ impl Controller {
     /// Settle the one-time claims and attempts that a stopped controller left.
     /// The caller holds the state directory alone: no thread or process of an
     /// earlier controller exists, and none of this one has started.
-    pub(crate) fn recover_stopped_work(&self) -> Result<(), String> {
+    pub(crate) fn recover_stopped_work(
+        &self,
+        proof: &Result<super::service_proof::Proof, super::service_proof::Reason>,
+    ) -> Result<(), String> {
         for card in self
             .board
             .settle_orphaned_triage_claims()
@@ -986,7 +989,7 @@ impl Controller {
         for project in self.board.projects().map_err(|e| e.to_string())? {
             for card in self.board.cards(&project.id).map_err(|e| e.to_string())? {
                 if card.status == CardStatus::Running {
-                    if let Err(error) = self.recover_running_card(&card) {
+                    if let Err(error) = self.recover_running_card(&card, proof) {
                         eprintln!("Could not recover running card {}: {error}", card.id);
                     }
                 }
@@ -995,7 +998,11 @@ impl Controller {
         Ok(())
     }
 
-    fn recover_running_card(&self, card: &crate::board::Card) -> Result<(), String> {
+    fn recover_running_card(
+        &self,
+        card: &crate::board::Card,
+        proof: &Result<super::service_proof::Proof, super::service_proof::Reason>,
+    ) -> Result<(), String> {
         let err = |e: crate::board::BoardError| e.to_string();
         // Recipes and best-of runs keep their own recovery rules.
         if card.recipe.is_some() || self.board.best_of_active(&card.id).map_err(err)? {
@@ -1011,27 +1018,43 @@ impl Controller {
             {
                 continue;
             }
-            // External workers, assembly and older attempts have no tracked
-            // state: nothing proves that their worker ended. A confined
-            // command ends with its controller.
+            // External workers and older attempts have no tracked state:
+            // nothing proves that their worker ended. A confined command ends
+            // with its controller. The service proof covers the others, also
+            // an ACP agent, which is a child in the service control group.
             let tracked = self
                 .board
                 .has_open_tracked_attempt(&attempt.id)
                 .map_err(err)?;
             let confined = self.board.run_confined(&attempt.id).map_err(err)?;
-            let why = if !tracked {
-                "The controller cannot prove that its worker stopped after a restart"
-            } else if confined.is_none() {
-                "The controller has no record of how this run was confined, so it cannot prove that its commands stopped"
-            } else if confined == Some(false) {
-                "This run could run commands outside the sandbox, so the controller cannot prove that they stopped"
-            } else if !cfg!(any(target_os = "linux", target_os = "android")) {
-                "This platform cannot prove that the worker commands stopped"
-            } else {
+            if !tracked {
+                self.report_left_open(
+                    &attempt,
+                    "The controller cannot prove that its worker stopped after a restart",
+                )?;
+                continue;
+            }
+            let ends_with_controller =
+                confined == Some(true) && cfg!(any(target_os = "linux", target_os = "android"));
+            let proven = || -> Result<bool, String> {
+                let Ok(proof) = proof else { return Ok(false) };
+                let used = super::service_proof::attempt_directories(self, card, &attempt)?;
+                Ok(!used.is_empty() && used.iter().all(|directory| proof.covers(directory)))
+            };
+            if ends_with_controller || proven()? {
                 self.settle_attempt(&attempt, STOPPED_CONTROLLER, None)?;
                 continue;
+            }
+            let why = match confined {
+                None => "The controller has no record of how this run was confined, so it cannot prove that its commands stopped",
+                Some(false) => "This run could run commands outside the sandbox, so the controller cannot prove that they stopped",
+                Some(true) => "This platform cannot prove that the worker commands stopped",
             };
-            self.report_left_open(&attempt, why)?;
+            let why = match proof {
+                Err(reason) => format!("{reason} {why}"),
+                Ok(_) => why.to_owned(),
+            };
+            self.report_left_open(&attempt, &why)?;
         }
         Ok(())
     }

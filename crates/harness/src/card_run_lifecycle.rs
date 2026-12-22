@@ -4,6 +4,10 @@ mod admission;
 mod dispatch;
 mod execute;
 mod handoff;
+mod service_proof;
+#[cfg(test)]
+pub(crate) use service_proof::with_test_host;
+pub(crate) use service_proof::{prove_at_start, record_instance, settle_record, Host};
 pub(crate) mod split_base;
 mod state;
 
