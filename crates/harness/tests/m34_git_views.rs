@@ -433,3 +433,91 @@ fn worktree_override_defaults_to_main_and_validates_the_branch() {
     let (status, body) = api.handle("GET", &format!("/api/git/overview?project={project}"), "");
     assert_eq!(status, 200, "{body}");
 }
+
+#[test]
+fn timeline_accepts_only_branch_names_and_object_ids_from_a_viewer() {
+    use harness::auth::Role;
+    let repo = repo_with_merge("m34-timeline-arguments");
+    let controller = Arc::new(
+        Controller::open_fixture(&Controller::scratch("m34-timeline-arguments"), 1).unwrap(),
+    );
+    let project = project_with_repo(&controller, &repo);
+    let auth = &controller.auth;
+    auth.setup_owner("owner", "test").unwrap().unwrap();
+    auth.set_password("viewer", Role::Viewer, "test").unwrap();
+    let viewer = auth.authenticate("viewer", "test").unwrap().unwrap().token;
+    auth.set_required(true).unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/api/git/timeline?project={project}",
+        server.server_addr()
+    );
+    let api = Arc::new(Api::new(controller.clone()));
+    std::thread::spawn(move || api.serve_bound(server).unwrap());
+    let http = reqwest::blocking::Client::new();
+    let get = |query: &str| {
+        let response = http
+            .get(format!("{url}&{query}"))
+            .bearer_auth(&viewer)
+            .send()
+            .unwrap();
+        (response.status().as_u16(), response.text().unwrap())
+    };
+
+    let kept = repo.root.join("kept.db");
+    std::fs::write(&kept, "kept").unwrap();
+    let option = format!("--output={}", kept.display());
+    let encoded = option.replace('-', "%2D").replace('/', "%2F");
+    for value in [option.as_str(), encoded.as_str()] {
+        for query in [format!("branch={value}"), format!("since={value}")] {
+            let (status, body) = get(&query);
+            assert_eq!(status, 400, "{query}: {body}");
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept", "{query}");
+        }
+    }
+    let long = format!("branch={}", "a".repeat(300));
+    for query in [
+        long.as_str(),
+        "branch=HEAD~1",
+        "branch=topic..HEAD",
+        "branch=HEAD@%7B1%7D",
+        "branch=@%7B-1%7D",
+        "branch=%20",
+        "branch=topic%0A",
+        "branch=topic%00",
+        // A path in the checkout is not a branch.
+        "branch=app.rs",
+        "since=%09",
+        "since=topic",
+        "since=HEAD",
+    ] {
+        assert_eq!(get(query).0, 400, "{query}");
+    }
+
+    for name in ["feature/one", "c++", "feature.txt"] {
+        assert!(repo.git(&["branch", name, "topic"]).status.success());
+    }
+    let remote = ["update-ref", "refs/remotes/origin/topic", "topic"];
+    assert!(repo.git(&remote).status.success());
+    for query in [
+        "branch=topic",
+        "branch=feature/one",
+        "branch=feature%2Fone",
+        "branch=c%2B%2B",
+        // This branch has the name of a file in the checkout.
+        "branch=feature.txt",
+        "branch=origin/topic",
+    ] {
+        let (status, body) = get(query);
+        assert_eq!(status, 200, "{query}: {body}");
+        assert_eq!(parsed(&body)["commits"][0]["subject"], "topic change");
+    }
+    for cursor in [repo.head(), repo.head()[..8].to_string()] {
+        let (status, body) = get(&format!("since={cursor}"));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(parsed(&body)["commits"][0]["subject"], "baseline");
+        let (status, body) = get(&format!("since={cursor}&first_parent=0"));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(parsed(&body)["commits"][0]["subject"], "topic change");
+    }
+}

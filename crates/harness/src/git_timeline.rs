@@ -51,6 +51,51 @@ fn run(directory: &Path, args: &[&str]) -> Result<String, GitViewError> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+fn safe_branch(name: &str) -> Result<(), GitViewError> {
+    if name.trim().is_empty()
+        || name.len() > 200
+        || name.starts_with('-')
+        || name.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '~' | '^'
+                        | ':'
+                        | '?'
+                        | '*'
+                        | '['
+                        | '\\'
+                        | ';'
+                        | '&'
+                        | '|'
+                        | '$'
+                        | '`'
+                        | '\''
+                        | '"'
+                )
+        })
+        || name.ends_with(".lock")
+        || name.contains("..")
+        || name.contains("@{")
+    {
+        return Err(GitViewError::Invalid(format!(
+            "'{name}' is not a valid branch name"
+        )));
+    }
+    Ok(())
+}
+
+/// Accept a full or abbreviated object ID only. Revision expressions, branch
+/// names and options are refused.
+fn object_id(value: &str) -> Result<(), GitViewError> {
+    if !(4..=64).contains(&value.len()) || !value.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(GitViewError::Invalid(
+            "a commit must be named by its object ID".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// A ref decoration parsed from `log --decorate`: branch names and tags that
 /// point at a commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +231,14 @@ pub fn timeline(
     since: Option<&str>,
 ) -> Result<Timeline, GitViewError> {
     let limit = limit.clamp(1, 200);
+    let branch = branch.filter(|value| !value.is_empty());
+    if let Some(branch) = branch {
+        safe_branch(branch)?;
+    }
+    let since = since.filter(|value| !value.is_empty());
+    if let Some(since) = since {
+        object_id(since)?;
+    }
     let mut args: Vec<&str> = vec![
         "log",
         "--pretty=tformat:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s%x00",
@@ -197,9 +250,6 @@ pub fn timeline(
     } else {
         "--all"
     });
-    if let Some(branch) = branch.filter(|value| !value.trim().is_empty()) {
-        args.push(branch);
-    }
     // Stable topological order makes --skip pagination deterministic.
     args.push("--topo-order");
     // The cursor is exclusive: skip everything at or before it.
@@ -208,7 +258,7 @@ pub fn timeline(
     // Position of the cursor in the same ordering the log uses:
     // total commits minus the cursor's own ancestor chain gives the number
     // of newer commits, which is exactly what --skip must pass over.
-    let skip = match since.filter(|value| !value.trim().is_empty()) {
+    let skip = match since {
         Some(since) => {
             let mut total_args = vec!["rev-list", "--count"];
             let mut cursor_args = vec!["rev-list", "--count"];
@@ -220,7 +270,9 @@ pub fn timeline(
             }
             let head = "HEAD".to_string();
             total_args.push(&head);
+            cursor_args.push("--end-of-options");
             cursor_args.push(since);
+            cursor_args.push("--");
             let total = run(directory, &total_args)?
                 .trim()
                 .parse::<usize>()
@@ -243,6 +295,11 @@ pub fn timeline(
     }
     args.push("-n");
     args.push(&limit_str);
+    if let Some(branch) = branch {
+        args.push("--end-of-options");
+        args.push(branch);
+        args.push("--");
+    }
     let raw = run(directory, &args)?;
     let rows = parse_log(&raw);
     let has_more = rows.len() > limit;
@@ -415,9 +472,7 @@ pub fn stashes(directory: &Path) -> Result<Vec<StashRow>, GitViewError> {
 /// Per-file stats and a bounded patch for one commit, both against the first
 /// parent for merges.
 pub fn commit_diff(directory: &Path, sha: &str) -> Result<(Value, String), GitViewError> {
-    if !sha.chars().all(|c| c.is_ascii_alphanumeric()) || sha.len() < 4 || sha.len() > 64 {
-        return Err(GitViewError::Invalid("sha must be a git object id".into()));
-    }
+    object_id(sha)?;
     let raw = run(
         directory,
         &[
@@ -518,41 +573,8 @@ pub fn file_history(
 /// Explicit, non-destructive writes. Every command here keeps work or is
 /// reversible through git itself; nothing resets, cleans or force-updates.
 pub mod write {
-    use super::{run, GitViewError};
+    use super::{run, safe_branch, GitViewError};
     use std::path::Path;
-
-    fn safe_branch(name: &str) -> Result<(), GitViewError> {
-        if name.trim().is_empty()
-            || name.len() > 200
-            || name.starts_with('-')
-            || name.chars().any(|c| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '~' | '^'
-                            | ':'
-                            | '?'
-                            | '*'
-                            | '['
-                            | '\\'
-                            | ';'
-                            | '&'
-                            | '|'
-                            | '$'
-                            | '`'
-                            | '\''
-                            | '"'
-                    )
-            })
-            || name.ends_with(".lock")
-            || name.contains("..")
-        {
-            return Err(GitViewError::Invalid(format!(
-                "'{name}' is not a valid branch name"
-            )));
-        }
-        Ok(())
-    }
 
     /// Create a branch at the current HEAD without checking it out.
     pub fn create_branch(directory: &Path, name: &str) -> Result<(), GitViewError> {

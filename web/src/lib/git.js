@@ -1,5 +1,5 @@
 // Local git views (M7.18). Pure functions: no fetch, no DOM. The controller runs git; this page only reads its answers.
-// Query values go out RAW: the controller does not percent-decode, so only values made of safe characters are sent.
+// Query values are percent-encoded; the controller decodes branch, since and path, where a bare + is a space.
 
 export const NO_DIRECTORY = 'the project has no enrolled directory';
 export const UNAVAILABLE_NOTE = 'Reset, clean, rebase and force-push are intentionally not available here: they can discard work. Run them in a terminal on the controller host if you must.';
@@ -9,10 +9,10 @@ export const MAX_LIMIT = 200;
 
 export const rawSafe = v => /^[A-Za-z0-9._~/@:+-]+$/.test(String(v ?? ''));
 export const shaSafe = v => /^[0-9a-fA-F]{4,64}$/.test(String(v ?? ''));
-// A path is sent only when every character passes the controller's parser unchanged; spaces and % would be mangled.
+// File history is offered for relative paths made of these characters only.
 export const pathSafe = v => { const s = String(v ?? ''); return !!s && !s.startsWith('/') && !s.includes('..') && /^[A-Za-z0-9._~/@:+-]+$/.test(s); };
 export function gitQuery(params) {
-  const p = []; for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') p.push(`${k}=${v}`); return p.length ? '?' + p.join('&') : '';
+  const p = []; for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') p.push(`${k}=${encodeURIComponent(v).replaceAll('%2F', '/')}`); return p.length ? '?' + p.join('&') : '';
 }
 // The project list says whether a directory is enrolled. When it says none, the page does not ask git (every git route would answer 400);
 // `undefined` means the list is not loaded, so the page asks the controller.

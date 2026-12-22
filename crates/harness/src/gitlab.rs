@@ -1221,6 +1221,7 @@ pub fn diff_against(
             "--no-ext-diff",
             "--no-textconv",
             "--name-only",
+            "--end-of-options",
             base,
         ])
         .current_dir(directory)
@@ -1235,7 +1236,15 @@ pub fn diff_against(
             continue;
         }
         let patch = crate::execution::controller_git()
-            .args(["diff", "--no-ext-diff", "--no-textconv", base, "--", name])
+            .args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--end-of-options",
+                base,
+                "--",
+                name,
+            ])
             .current_dir(directory)
             .output()
             .map_err(|e| e.to_string())?;

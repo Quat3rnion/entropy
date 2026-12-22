@@ -2,8 +2,9 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {gitQuery, rawSafe, shaSafe, pathSafe, isNoDirectory, enrolledDirectory, branchNameProblem, statusView, refLabel, refKind, layoutGraph, cursorExact, mergeCommits, commitView, diffKind, splitPatch, groupBranches, cardOfBranch, branchOptions, stashRef, withPositions, indexMismatch, overridePayload, dirtyRefusal, commitStat, patchPaths, DIFF_FOLD, foldDiff} from '../src/lib/git.js';
 
-test('queries go out raw and skip empty values; unsafe values are detected', () => {
+test('queries are encoded and skip empty values; unsafe values are detected', () => {
   assert.equal(gitQuery({project: 'p', limit: 40, since: '', first_parent: 1, branch: 'feature/x'}), '?project=p&limit=40&first_parent=1&branch=feature/x');
+  assert.equal(gitQuery({project: 'p', branch: 'feature/c++'}), '?project=p&branch=feature/c%2B%2B');
   assert.ok(rawSafe('feature/x')); assert.ok(!rawSafe('a b')); assert.ok(shaSafe('abc1234')); assert.ok(!shaSafe('xyz1')); assert.ok(pathSafe('src/a.rs')); assert.ok(!pathSafe('my file.txt')); assert.ok(!pathSafe('../x'));
   assert.ok(isNoDirectory('/git/overview?project=p: the project has no enrolled directory (400)')); assert.equal(enrolledDirectory([{id: 'p', directory: null}], 'p'), ''); assert.equal(enrolledDirectory([{id: 'p', directory: '/x'}], 'p'), '/x'); assert.equal(enrolledDirectory([], 'p'), undefined);
 });

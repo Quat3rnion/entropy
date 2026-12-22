@@ -44,9 +44,9 @@ impl Api {
                 let limit = query_param(path, "limit")
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(40);
-                let since = query_param(path, "since");
+                let since = query_param_text(path, "since");
                 let first_parent = query_param(path, "first_parent").as_deref() != Some("0");
-                let branch = query_param(path, "branch");
+                let branch = query_param_text(path, "branch");
                 match crate::git_timeline::timeline(
                     &directory,
                     branch.as_deref(),
@@ -93,7 +93,7 @@ impl Api {
                     .unwrap_or(30);
                 match crate::git_timeline::file_history(
                     &directory,
-                    &query_param(path, "path").unwrap_or_default(),
+                    &query_param_text(path, "path").unwrap_or_default(),
                     limit,
                 ) {
                     Ok(rows) => ok(json!(rows)),
