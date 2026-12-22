@@ -41,21 +41,32 @@ fn main() -> Result<(), String> {
     } else {
         None
     };
-    let store = Store::open(&required_path("ENTROPY_RELAY_DB")?, &key)
-        .map_err(|_| "Cannot open relay database.")?;
+    let database = required_path("ENTROPY_RELAY_DB")?;
+    let store = Store::open(&database, &key).map_err(|_| "Cannot open relay database.")?;
     let relay = RelayHttp::with_transports(store, fcm, push, RelayConfig::default());
-    let server = tiny_http::Server::http(address).map_err(|_| "Cannot bind relay listener.")?;
-    eprintln!("Relay listening on {}", server.server_addr());
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                for request in server.incoming_requests() {
-                    if relay.handle(request).is_err() {
-                        eprintln!("Relay response failed.");
-                    }
-                }
-            });
-        }
-    });
-    Ok(())
+    serve(address, relay, database)
+}
+
+#[cfg(unix)]
+fn serve(address: SocketAddr, relay: RelayHttp, database: PathBuf) -> Result<(), String> {
+    let listener =
+        std::net::TcpListener::bind(address).map_err(|_| "Cannot bind relay listener.")?;
+    let bound = listener
+        .local_addr()
+        .map_err(|_| "Cannot bind relay listener.")?;
+    eprintln!("Relay listening on {bound}");
+    let mut socket_dir = database.into_os_string();
+    socket_dir.push(".ipc");
+    entropy_push_relay::guard::serve(listener, Arc::new(relay), socket_dir.as_ref()).map_err(
+        |error| {
+            format!(
+                "Cannot open the private relay socket. Use a short ENTROPY_RELAY_DB path: {error}"
+            )
+        },
+    )
+}
+
+#[cfg(not(unix))]
+fn serve(_: SocketAddr, _: RelayHttp, _: PathBuf) -> Result<(), String> {
+    Err("The relay needs a Unix host.".into())
 }

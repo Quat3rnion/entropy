@@ -842,10 +842,7 @@ struct RevokedResponse {
 // Install endpoints use explicit one-time proofs or capabilities, never
 // ambient browser credentials. Controller-only wake requests do not use CORS.
 fn install_endpoint(request: &tiny_http::Request) -> bool {
-    matches!(
-        request.url().split('?').next(),
-        Some("/v1/enroll" | "/v1/enroll/complete" | "/v1/revoke")
-    )
+    RelayHttp::is_install_path(request.url())
 }
 
 fn respond_json(
@@ -962,14 +959,35 @@ impl RelayHttp {
             .send(&target.token, data)
     }
 
+    pub(crate) fn is_install_path(url: &str) -> bool {
+        matches!(
+            url.split('?').next(),
+            Some("/v1/enroll" | "/v1/enroll/complete" | "/v1/revoke")
+        )
+    }
+
+    pub(crate) fn max_body_bytes(&self) -> usize {
+        self.config.max_body_bytes
+    }
+
+    /// Serve one request. An unread body is not bounded here: a network
+    /// listener must go through the guard.
     pub fn handle(&self, request: tiny_http::Request) -> std::io::Result<()> {
-        let request = request;
         let source = request
             .remote_addr()
             .map(|addr| addr.ip().to_string())
             .unwrap_or_else(|| "unknown".to_string());
+        self.handle_from(request, &source)
+    }
+
+    /// Serve one request and count it against `source`.
+    pub(crate) fn handle_from(
+        &self,
+        request: tiny_http::Request,
+        source: &str,
+    ) -> std::io::Result<()> {
         let now = now_secs();
-        if let Err(retry_after) = self.rate.allow(&source, now.max(0) as u64) {
+        if let Err(retry_after) = self.rate.allow(source, now.max(0) as u64) {
             return respond_json(
                 request,
                 429,
