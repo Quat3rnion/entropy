@@ -1350,6 +1350,7 @@ mod tests {
         assert!(replay(&root, id).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn import_rejects_symlinked_members_and_ancestors() {
         // A symlinked member whose content still matches SHA256SUMS.

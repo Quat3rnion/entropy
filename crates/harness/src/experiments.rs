@@ -975,7 +975,7 @@ impl Controller {
                     Some(contract) => Some(contract.edit_paths.as_slice()),
                     None => None,
                 };
-                agents::workspace::check_patch(patch, approved)?;
+                check_patch(patch, approved)?;
                 if !exp.variants.contains_key(name) && exp.variants.len() >= VARIANTS_MAX {
                     return Err("This experiment has the most variants it can hold.".into());
                 }
@@ -1072,6 +1072,15 @@ pub(crate) struct GitFacts {
     /// Whether the candidate is exactly the winner's patch on the baseline.
     tree: Result<(), String>,
     refreshed: Result<Value, String>,
+}
+
+#[cfg(target_os = "linux")]
+use agents::workspace::check_patch;
+
+/// Variants are applied and measured on a Linux controller only.
+#[cfg(not(target_os = "linux"))]
+fn check_patch(_patch: &str, _approved: Option<&[String]>) -> Result<(), String> {
+    Err("Experiment variants need a Linux controller.".into())
 }
 
 #[cfg(target_os = "linux")]
