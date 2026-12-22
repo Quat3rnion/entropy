@@ -513,6 +513,15 @@ impl Drop for Page {
     }
 }
 
+/// Chromium puts Unix sockets below its profile, and a socket path is short.
+/// A long temporary directory gives way to `/tmp`.
+fn profile_parent(temp: PathBuf) -> PathBuf {
+    if cfg!(unix) && temp.as_os_str().len() > 12 && Path::new("/tmp").is_dir() {
+        return PathBuf::from("/tmp");
+    }
+    temp
+}
+
 impl Page {
     fn launch(
         binary: &Path,
@@ -522,13 +531,7 @@ impl Page {
     ) -> Result<Self, String> {
         let binary = binary.canonicalize().map_err(|_| MISSING)?;
         let proxy = Proxy::start(destinations).map_err(|err| format!("browser proxy: {err}"))?;
-        // Chromium creates sockets and temp files underneath the scratch
-        // directory; keep the path short even when the controller state is
-        // deeply nested. Windows uses the system temp directory.
-        #[cfg(unix)]
-        let scratch = Path::new("/arboretum");
-        #[cfg(not(unix))]
-        let scratch = std::env::temp_dir();
+        let scratch = profile_parent(std::env::temp_dir());
         if !scratch.is_dir() {
             return Err(format!(
                 "Chromium scratch directory {} is unavailable",
@@ -961,5 +964,19 @@ impl Page {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod profile_parent_tests {
+    use super::profile_parent;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_long_temporary_directory_gives_way_to_tmp() {
+        let long = PathBuf::from("/var/lib/entropy/scratch");
+        assert_eq!(profile_parent(long), PathBuf::from("/tmp"));
+        let short = PathBuf::from("/run/t");
+        assert_eq!(profile_parent(short.clone()), short);
     }
 }

@@ -731,7 +731,13 @@ services.
 
 - `ENTROPY_STATE_DIR` defaults to `/var/lib/entropy`. The service user must
   be able to write to it. The image uses UID/GID `10001`. Desktop and phone
-  launchers set their own paths.
+  launchers set their own paths. The controller keeps worktrees and other
+  scratch files in `scratch/` and cloned projects in `projects/`, both
+  below this directory.
+- `TMPDIR` replaces the `scratch/` directory. If you set it, use a private
+  directory that the system does not clean: it can hold work that is not
+  committed. The controller does not start if it cannot write to the
+  scratch directory. Cloned projects do not use `TMPDIR`.
 - `ENTROPY_LISTEN` defaults to `127.0.0.1:8080`. The image listens on
   `0.0.0.0:8080` inside the container. Desktop and phone local launchers
   use `127.0.0.1:0`; the OS selects the port.
@@ -741,7 +747,12 @@ services.
   their bundled panel path.
 - `ENTROPY_REQUIRE_AUTH=1` forces sign-in. The image sets it. On a standalone
   controller, sign-in is off by default unless it was enabled in state.
-  Use a trusted HTTPS reverse proxy for remote access.
+  Turn sign-in on before you use a reverse proxy. The proxy should pass the
+  `Host` header (nginx: `proxy_set_header Host $http_host;`). Use a trusted
+  HTTPS reverse proxy for remote access.
+- While sign-in is off, the controller listens only on a loopback address.
+  `ENTROPY_ALLOW_OPEN_LISTEN=1` allows another address. Then every client
+  that reaches the address controls the controller.
 - `ENTROPY_SECRET_KEY` is optional. It must encode 32 bytes in hex or
   Base64. If unset, the controller generates `secret.key` in the state
   directory. Back up the key privately; changing it can make credentials

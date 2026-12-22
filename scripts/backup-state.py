@@ -69,6 +69,9 @@ def snapshot(source, dest, links=None, skip=(), worker_data=False, overlay=False
                 # Transferred files are opaque, including SQLite contents.
                 # Staging files are not yet associated with durable messages.
                 snapshot(path, target, links, skip={"staging"}, worker_data=True)
+            elif state_root and path.name == "projects":
+                # Cloned repositories are copied file for file.
+                snapshot(path, target, links, worker_data=True)
             else:
                 snapshot(path, target, links, worker_data=worker_data, overlay=overlay)
         elif stat.S_ISREG(mode) and not worker_data and is_database(path):
@@ -188,7 +191,7 @@ def inventory(root):
 
 
 def is_worker_data(path):
-    return Path(path).parts[:2] == ("state", "workstations")
+    return Path(path).parts[:2] in (("state", "workstations"), ("state", "projects"))
 
 
 def check_databases(root, files):
@@ -214,7 +217,9 @@ def create(state, logs, dest, version):
     target = Path(tempfile.mkdtemp(prefix=started.strftime("%Y%m%dT%H%M%S-"), dir=dest))
     print(f"Backing up {state} to {target}", flush=True)
     # Older builds could leave grep artifacts in state after a crash.
-    snapshot(state, target / "state", skip={"workstations", "tool-results"}, state_root=True)
+    # Scratch holds temporary files and worktrees.
+    snapshot(state, target / "state", skip={"workstations", "tool-results", "scratch"},
+             state_root=True)
     snapshot_workstations(state, target / "state" / "workstations")
     if logs.is_dir():
         snapshot(logs, target / "logs")

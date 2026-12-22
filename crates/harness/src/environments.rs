@@ -271,7 +271,9 @@ fn err(error: impl std::fmt::Display) -> String {
 }
 
 impl Store {
-    pub(crate) fn open(state: &Path) -> Result<Self> {
+    /// `recover` removes what an earlier controller left. Set it only when no
+    /// other controller uses the state.
+    pub(crate) fn open(state: &Path, recover: bool) -> Result<Self> {
         let dir = state.join("environments");
         #[cfg(target_os = "linux")]
         crate::workstation::private_dir(&dir).map_err(err)?;
@@ -315,7 +317,9 @@ impl Store {
             dir,
             owner,
         };
-        store.recover()?;
+        if recover {
+            store.recover()?;
+        }
         Ok(store)
     }
 
@@ -892,7 +896,7 @@ mod tests {
         let state =
             crate::types::scratch_root().join(format!("m614-gate-state-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&state).unwrap();
-        let store = Arc::new(Store::open(&state).unwrap());
+        let store = Arc::new(Store::open(&state, true).unwrap());
         // The checkout must not overlap the controller state directory.
         let root = crate::types::scratch_root()
             .join(format!("m614-gate-checkout-{}", uuid::Uuid::new_v4()));

@@ -30,6 +30,11 @@ src="$scratch/src-state"
 mkdir -p "$src"
 sqlite3 "$src/board.db" "CREATE TABLE probe (n); INSERT INTO probe VALUES (42);"
 echo 'scratch attachment' > "$src/note"
+# Scratch is not state. A cloned project is copied file for file.
+mkdir -p "$src/scratch/wt-1" "$src/projects/prj-1"
+echo 'temporary' > "$src/scratch/wt-1/file"
+echo 'tracked' > "$src/projects/prj-1/notes-journal"
+echo 'not a database' > "$src/projects/prj-1/sample.db"
 ENTROPY_STATE_DIR="$src" ENTROPY_LOG_DIR="$scratch/src-logs" \
   "$ROOT/scripts/backup.sh" "$scratch/backups" > "$scratch/backup.log" 2>&1 ||
   fail "Fixture backup failed. See $scratch/backup.log."
@@ -44,6 +49,10 @@ fi
 [ "$(sqlite3 -batch -readonly "$fresh/board.db" 'SELECT n FROM probe;')" = 42 ] ||
   fail "Restored database lost its rows."
 [ "$(cat "$fresh/note")" = "scratch attachment" ] || fail "Restored file is wrong."
+[ ! -e "$fresh/scratch" ] || fail "Backup included the scratch directory."
+[ "$(cat "$fresh/projects/prj-1/notes-journal")" = tracked ] &&
+  [ "$(cat "$fresh/projects/prj-1/sample.db")" = 'not a database' ] ||
+  fail "Backup changed a cloned project."
 grep -qi 'reconcile' "$scratch/fresh.log" || fail "Restore output lost the reconciliation notice."
 echo "Fresh-target restore kept the data and printed the reconciliation notice."
 

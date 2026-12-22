@@ -246,8 +246,10 @@ fn operator_can_reply_in_the_project_but_cannot_link_a_foreign_message() {
         .multipart(reqwest::blocking::multipart::Form::new().text("metadata", metadata.to_string()))
         .send()
         .unwrap();
-    assert_eq!(response.status(), 201);
-    let posted: Value = response.json().unwrap();
+    let status = response.status();
+    let body = response.text().unwrap();
+    assert_eq!(status, 201, "{body}");
+    let posted: Value = serde_json::from_str(&body).unwrap();
     let thread = get(
         &api,
         &format!("/api/messages?project={project}&thread={root}"),

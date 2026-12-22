@@ -28,8 +28,9 @@ Steps:
 
 ### Edit files and use the host terminal
 
-Sign in as an Admin or Owner. If sign-in is off, connect directly to the
-controller on loopback. Do not use this mode on a shared host. Other local
+Sign in as an Admin or Owner. If sign-in is off, a session does not give
+access to the editor or the terminal. Connect directly to the controller on
+loopback. Do not use this mode on a shared host. Other local
 users can also get shell access.
 
 In **Files**, select a text file. The preview masks secrets and can show

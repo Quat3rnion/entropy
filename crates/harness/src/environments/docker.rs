@@ -989,7 +989,7 @@ mod tests {
         let state = repo
             .root
             .with_file_name(format!("docker-store-{}", uuid::Uuid::new_v4()));
-        let store = crate::environments::Store::open(&state).unwrap();
+        let store = crate::environments::Store::open(&state, true).unwrap();
         let file = root.join("src/kept.rs");
         let spec = format!(
             "src={},dst={},bind-recursive=disabled",
@@ -1043,7 +1043,7 @@ mod tests {
         let state = repo
             .root
             .with_file_name(format!("docker-store-{}", uuid::Uuid::new_v4()));
-        let store = crate::environments::Store::open(&state).unwrap();
+        let store = crate::environments::Store::open(&state, true).unwrap();
         let start = std::time::Instant::now();
         super::check_host_mount(&store, &root).unwrap();
         let small = start.elapsed();

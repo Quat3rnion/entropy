@@ -4,7 +4,7 @@ set -euo pipefail
 
 STATE="${ENTROPY_STATE_DIR:-/var/lib/entropy}"
 LOGS="${ENTROPY_LOG_DIR:-/var/log/entropy}"
-DEST="${1:-/arboretum/entropy-backup}"
+DEST="${1:-/var/backups/entropy}"
 SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 PREFIX="${PREFIX:-/opt/entropy}"
 

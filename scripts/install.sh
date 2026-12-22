@@ -41,7 +41,7 @@ else
   case "$BACKEND" in
     surreal-embedded|surreal-external) features+=(--features harness/surrealdb) ;;
   esac
-  TMPDIR="${TMPDIR:-/arboretum}" cargo build --locked --release -p entropy-server -p entropy-cli -p harness \
+  cargo build --locked --release -p entropy-server -p entropy-cli -p harness \
     --bin entropy-server --bin entropy-cli --bin entropy-experiment-worker "${features[@]}"
   SERVER="${CARGO_TARGET_DIR:-target}/release/entropy-server"
   CLI="${CARGO_TARGET_DIR:-target}/release/entropy-cli"
@@ -88,8 +88,14 @@ if [ "${ENTROPY_SKIP_SYSTEM:-0}" != "1" ]; then
   chown -R "$USER":"$USER" "$STATE"
 fi
 
-if [ "${ENTROPY_SKIP_SYSTEM:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
-  cat > /etc/systemd/system/entropy.service <<UNIT
+# Write the unit one time only. An operator can edit it, for example to force
+# sign-in, and an upgrade must not remove such a setting.
+write_unit() {
+  if [ -e "$1" ]; then
+    echo "service unit kept: $1"
+    return
+  fi
+  cat > "$1" <<UNIT
 [Unit]
 Description=Entropy controller
 After=network.target
@@ -99,14 +105,22 @@ Type=simple
 User=$USER
 Environment=ENTROPY_STATE_DIR=$STATE
 Environment=ENTROPY_LISTEN=127.0.0.1:8080
+# Operator settings. This file is optional, and it overrides the lines above.
+EnvironmentFile=-/etc/entropy/entropy.env
 ExecStart=$PREFIX/bin/entropy-server
 Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target
 UNIT
-  systemctl daemon-reload
   echo "service unit written; enable with: systemctl enable --now entropy"
+}
+
+if [ -n "${ENTROPY_UNIT_FILE:-}" ]; then
+  write_unit "$ENTROPY_UNIT_FILE"
+elif [ "${ENTROPY_SKIP_SYSTEM:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
+  write_unit /etc/systemd/system/entropy.service
+  systemctl daemon-reload
 fi
 
 echo "install complete; first start: $PREFIX/bin/entropy-server"

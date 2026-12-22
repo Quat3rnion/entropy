@@ -5,7 +5,6 @@
 //! credentials from the controller secret store, not from project records.
 
 use crate::board::{Board, BoardError, Project};
-use crate::types::scratch_root;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
@@ -1795,7 +1794,8 @@ pub fn locate_recording_origin(
         .map_err(|err| GitProjectError::Git(err.to_string()))
 }
 
-/// Clone an SSH remote into managed scratch space and bind it to a new project.
+/// Clone an SSH remote into the controller state directory and bind it to a
+/// new project. A failure leaves no project and no checkout.
 pub fn clone(board: &Board, name: &str, url: &str) -> Result<Project, GitProjectError> {
     validate_ssh_url(url)?;
     if name.trim().is_empty() {
@@ -1806,17 +1806,60 @@ pub fn clone(board: &Board, name: &str, url: &str) -> Result<Project, GitProject
     let project = board
         .create_project(name)
         .map_err(|err| GitProjectError::Git(err.to_string()))?;
-    let root = scratch_root().join("projects").join(&project.id);
-    std::fs::create_dir_all(root.parent().unwrap())
-        .map_err(|e| GitProjectError::Git(e.to_string()))?;
-    let target = root.to_string_lossy().to_string();
-    if let Err(err) = run_git(&["clone", "--depth", "1", url, &target], None) {
-        let _ = std::fs::remove_dir_all(&root);
+    clone_into(board, &project.id, url).inspect_err(|_| {
         let _ = board.delete_project(&project.id);
-        return Err(err);
+    })
+}
+
+fn clone_into(board: &Board, id: &str, url: &str) -> Result<Project, GitProjectError> {
+    let failed = |err: &dyn std::fmt::Display| GitProjectError::Git(err.to_string());
+    // The board database is in the state directory.
+    let database = board
+        .conn_for_events()
+        .map_err(|err| failed(&err))?
+        .path()
+        .map(PathBuf::from);
+    let projects = database
+        .as_deref()
+        .and_then(Path::parent)
+        .ok_or_else(|| failed(&"The board has no state directory."))?
+        .join("projects");
+    match crate::owner_only::create_dir(&projects, false) {
+        Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(failed(&err)),
+        _ => {}
     }
-    let branch = default_branch(&root);
-    board
-        .set_project_location(&project.id, &target, Some(url.trim()), branch.as_deref())
-        .map_err(|err| GitProjectError::Git(err.to_string()))
+    let root = projects.join(id);
+    clone_checkout(&root, url)
+        .and_then(|()| {
+            let branch = default_branch(&root);
+            board
+                .set_project_location(
+                    id,
+                    &root.to_string_lossy(),
+                    Some(url.trim()),
+                    branch.as_deref(),
+                )
+                .map_err(|err| failed(&err))
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&root);
+        })
+}
+
+/// The HTTP request waits for the clone, so it has a time limit.
+const CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn clone_checkout(root: &Path, url: &str) -> Result<(), GitProjectError> {
+    let mut command = std::process::Command::new("git");
+    command
+        .args(["clone", "--quiet", "--depth", "1", url])
+        .arg(root);
+    let out = crate::experiments::process::bounded_output(command, 64 * 1024, CLONE_TIMEOUT)
+        .map_err(|err| GitProjectError::Git(format!("git clone: {err}")))?;
+    if !out.status.success() {
+        return Err(GitProjectError::Git(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(())
 }

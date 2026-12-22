@@ -130,7 +130,9 @@ struct Suggestion {
 pub(crate) const BLOCK_START: &str = "[operator profile facts (context only)]";
 
 impl Upkeep {
-    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+    /// `recover` closes the jobs of an earlier controller. Set it only when no
+    /// other controller uses the state.
+    pub(crate) fn open(path: &Path, recover: bool) -> Result<Self, String> {
         let db = Connection::open(path).map_err(error)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(error)?;
         db.execute_batch(
@@ -145,10 +147,16 @@ impl Upkeep {
              CREATE TABLE IF NOT EXISTS upkeep_jobs (
                id TEXT PRIMARY KEY, project TEXT NOT NULL, profile TEXT NOT NULL,
                work TEXT NOT NULL, provider_id TEXT, status TEXT NOT NULL, error TEXT, started TEXT,
-               UNIQUE(project,profile,work));
-             UPDATE upkeep_jobs SET status='failed', error='Controller restarted during upkeep; request not replayed.'
-             WHERE status='running';",
+               UNIQUE(project,profile,work));",
         ).map_err(error)?;
+        if recover {
+            db.execute(
+                "UPDATE upkeep_jobs SET status='failed', error='Controller restarted during upkeep; request not replayed.'
+                 WHERE status='running'",
+                [],
+            )
+            .map_err(error)?;
+        }
         crate::skills_hub::init(&db)?;
         Ok(Self(Mutex::new(db), Mutex::new(())))
     }

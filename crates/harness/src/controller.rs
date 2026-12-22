@@ -350,6 +350,8 @@ impl Controller {
         quiet: bool,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        // A test fixture must not set the default of its whole process.
+        crate::types::prepare_scratch_root(dir, !fixture && !cfg!(test))?;
         let (state_lock, alone) = lock_state(dir, !quiet)?;
         // Every instance is recorded before it can start a command. An
         // unrecorded one would be invisible to the service proof.
@@ -461,7 +463,7 @@ impl Controller {
             providers,
             secrets,
             docs: Arc::new(crate::docs_cache::DocsStore::open(dir).map_err(|e| e.to_string())?),
-            environments: Arc::new(crate::environments::Store::open(dir)?),
+            environments: Arc::new(crate::environments::Store::open(dir, alone)?),
             hosts,
             workspace_roots,
             resources,
@@ -477,7 +479,7 @@ impl Controller {
                 ScheduleStore::open(&dir.join("schedules.db")).map_err(|e| e.to_string())?,
             ),
             permissions: Arc::new(
-                PermissionStore::open(&dir.join("permissions.db"))
+                PermissionStore::open_shared(&dir.join("permissions.db"), alone)
                     .map_err(|e| e.to_string())?
                     .with_event_log(event_log.clone()),
             ),
@@ -497,7 +499,7 @@ impl Controller {
             )
             .map_err(|e| e.to_string())?,
             profiles: crate::profiles::ProfileStore::open(&dir.join("profiles.db"))?,
-            upkeep: crate::user_model::Upkeep::open(&dir.join("upkeep.db"))?,
+            upkeep: crate::user_model::Upkeep::open(&dir.join("upkeep.db"), alone)?,
             gate: Arc::new(
                 crate::concurrency::ConcurrencyGate::open(&dir.join("concurrency.db"))
                     .map_err(|e| e.to_string())?,
@@ -557,13 +559,17 @@ impl Controller {
             // Computed before recovery starts a Git command.
             let proof =
                 alone.then(|| crate::card_run_lifecycle::prove_at_start(&controller, &host));
-            crate::card_run_lifecycle::reconcile(&controller)?;
-            controller.reconcile_orphan_sessions();
-            crate::goals::recover(&controller.schedules)?;
-            crate::best_of::recover(&controller)?;
+            // Only the sole owner of the state may recover: another live
+            // controller owns its running sessions and heartbeats.
+            if alone {
+                crate::card_run_lifecycle::reconcile(&controller)?;
+                controller.reconcile_orphan_sessions();
+                crate::goals::recover(&controller.schedules)?;
+                crate::best_of::recover(&controller)?;
+            }
             if phone {
                 controller.phone_runs.activity(Some(true));
-            } else {
+            } else if alone {
                 crate::hosts::recover(&controller)?;
             }
             // Before this function returns no sweep or request has started.

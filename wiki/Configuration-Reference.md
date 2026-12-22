@@ -18,10 +18,12 @@ This page lists operator-facing environment variables and profile defaults. Set 
 | `ENTROPY_BUILD_COMMANDS` | Unset; the builtin build command list is used. A comma-separated list of command prefixes that take a build slot. It applies only until the settings are saved in Control Center. See [Resource Guard](Resource-Guard). |
 | `ENTROPY_WEB_DIR` | Unset; the controller serves the API only. Set a panel directory to serve the web UI. |
 | `ENTROPY_REQUIRE_AUTH` | Unset; sign-in is off on a new standalone controller. Set to `1` to require sign-in. |
+| `ENTROPY_ALLOW_OPEN_LISTEN` | Unset. While sign-in is off, the controller listens only on a loopback address. `ENTROPY_ALLOW_OPEN_LISTEN=1` allows another address. Then every client that reaches the address controls the controller. |
+| `TMPDIR` | Unset; the controller uses `scratch/` in the state directory (mode `0700`) for worktrees and temporary files. The controller does not start if it cannot write there. Cloned projects are in `projects/` in the state directory. |
 | `ENTROPY_SECRET_KEY` | Unset; the controller creates `secret.key`. A supplied key encodes 32 bytes in hex or Base64. |
 | `ENTROPY_STORE_BACKEND` | `sqlite`. Other backends need a source build with the `harness/surrealdb` feature. |
 | `ENTROPY_EVENT_LOG` | Unset; event recording is off. Set to `1` to record new events for all profiles. |
-| `ENTROPY_FS_ROOTS` | Unset; file selection uses `~/Projects` and `/arboretum`. Set colon-separated roots to override them. The Projects page also uses these roots; a root that the controller cannot use is reported with a reason. |
+| `ENTROPY_FS_ROOTS` | Unset; file selection uses `~/Projects`. Set colon-separated roots to override them. The Projects page also uses these roots; a root that the controller cannot use is reported with a reason. |
 | `ENTROPY_BWRAP` | `/usr/bin/bwrap`. Set an executable path to override it. |
 | `ENTROPY_CHROMIUM` | Unset; Entropy searches `PATH` and the Playwright browser cache. |
 | `ENTROPY_DISABLE_WORKSTATION_OVERLAY` | Unset. If set, workstation overlays are disabled and home-only mode is used. |
@@ -50,7 +52,7 @@ The token does not provide Git transport or autonomous publication credentials. 
 
 The installer requires `ENTROPY_SURREAL_URL`, `ENTROPY_SURREAL_NAMESPACE`, and `ENTROPY_SURREAL_DATABASE` only for an external SurrealDB backend.
 
-`TMPDIR` sets the scratch root; if unset, test fixtures and worktrees use `/arboretum/entropy-tests`. The app launchers own `ENTROPY_LOCAL_APP`, `ENTROPY_ANDROID_TOKEN`, `ENTROPY_ANDROID_GIT`, and `ENTROPY_ANDROID_GIT_HOME`. Do not set them manually.
+The app launchers own `ENTROPY_LOCAL_APP`, `ENTROPY_ANDROID_TOKEN`, `ENTROPY_ANDROID_GIT`, and `ENTROPY_ANDROID_GIT_HOME`. Do not set them manually.
 
 ## Messaging credentials
 

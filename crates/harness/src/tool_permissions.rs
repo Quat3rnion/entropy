@@ -900,6 +900,12 @@ pub struct PermissionStore {
 
 impl PermissionStore {
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_shared(path, true)
+    }
+
+    /// `recover` ends the approvals that waited in an earlier controller. Set
+    /// it only when no other controller uses the state.
+    pub(crate) fn open_shared(path: &Path, recover: bool) -> Result<Self, String> {
         let mut conn = Connection::open(path).map_err(db_error)?;
         conn.busy_timeout(Duration::from_secs(30))
             .map_err(db_error)?;
@@ -974,26 +980,28 @@ impl PermissionStore {
                  DROP TABLE tool_approval_requests;",
             ).map_err(db_error)?;
         }
-        // A model call waiting for this exact preview cannot survive restart.
-        let exact_tools: Vec<&str> = crate::agent_change_tool::TOOLS
-            .iter()
-            .chain(crate::extension_change_tool::TOOLS.iter())
-            .copied()
-            .chain(std::iter::once(crate::sandbox_install::NAME))
-            .collect();
-        let placeholders = exact_tools
-            .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(", ");
-        tx.execute(
-            &format!(
-                "UPDATE tool_approval_requests_v2 SET state = 'denied', consumed = 1
-                 WHERE tool IN ({placeholders}) AND consumed = 0 AND state IN ('pending', 'approved')"
-            ),
-            rusqlite::params_from_iter(exact_tools.iter().copied()),
-        )
-        .map_err(db_error)?;
+        if recover {
+            // A model call waiting for this exact preview cannot survive restart.
+            let exact_tools: Vec<&str> = crate::agent_change_tool::TOOLS
+                .iter()
+                .chain(crate::extension_change_tool::TOOLS.iter())
+                .copied()
+                .chain(std::iter::once(crate::sandbox_install::NAME))
+                .collect();
+            let placeholders = exact_tools
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(", ");
+            tx.execute(
+                &format!(
+                    "UPDATE tool_approval_requests_v2 SET state = 'denied', consumed = 1
+                     WHERE tool IN ({placeholders}) AND consumed = 0 AND state IN ('pending', 'approved')"
+                ),
+                rusqlite::params_from_iter(exact_tools.iter().copied()),
+            )
+            .map_err(db_error)?;
+        }
         tx.commit().map_err(db_error)?;
         Ok(Self {
             conn: Mutex::new(conn),

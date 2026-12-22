@@ -986,8 +986,10 @@ fn main() {
     }
 }
 
+/// Open for a command that changes rows. It runs no restart recovery: the
+/// server does that at its start.
 fn open(dir: &PathBuf, capacity: usize) -> harness::controller::Controller {
-    harness::controller::Controller::open(dir, capacity).unwrap_or_else(|err| {
+    harness::controller::Controller::open_quiet(dir, capacity).unwrap_or_else(|err| {
         eprintln!(
             "entropy: cannot open controller state {}: {err}",
             dir.display()

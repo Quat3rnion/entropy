@@ -2,7 +2,7 @@
 # Restore harness state on a fresh instance. Stop the controller first.
 set -euo pipefail
 
-SOURCE="${1:-/arboretum/entropy-backup/latest}"
+SOURCE="${1:-/var/backups/entropy/latest}"
 STATE="${ENTROPY_STATE_DIR:-/var/lib/entropy}"
 LOGS="${ENTROPY_LOG_DIR:-/var/log/entropy}"
 LISTEN="${ENTROPY_LISTEN:-127.0.0.1:8080}"

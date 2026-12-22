@@ -425,10 +425,11 @@ fn a_crashed_worker_is_unknown_and_is_not_started_again() {
     let (hold, changed) = &*f.hold;
     *hold.lock().unwrap() = false;
     changed.notify_all();
+    // Only a controller that is alone on the state recovers.
+    drop(setup_api);
     f.api = Api::new(Arc::new(
         Controller::open_fixture(&dir, f.capacity).unwrap(),
     ));
-    drop(setup_api);
     let state = f.request("GET", "best-of", Value::Null, 200);
     assert_eq!(state["attempts"][0]["status"], "unknown");
     assert_eq!(state["attempts"][1]["status"], "queued");

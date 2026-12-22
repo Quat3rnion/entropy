@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Limit a text excerpt by UTF-8 bytes without splitting a character.
 pub(crate) fn excerpt(text: &str, bytes: usize) -> &str {
@@ -91,19 +92,65 @@ impl fmt::Display for ClaimError {
 
 impl std::error::Error for ClaimError {}
 
-/// Root that all temporary fixtures and worktrees live under.
+static STATE_SCRATCH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Root for worktrees, clones for publication and other temporary files.
 ///
-/// Scratch data must stay under `/arboretum`; tests inherit `TMPDIR` when the
-/// caller sets it, and otherwise use the project's scratch root directly.
+/// `TMPDIR` overrides it. Otherwise it is `scratch/` in the state directory of
+/// the first controller of this process, or a system temporary directory in a
+/// process without a controller.
 pub fn scratch_root() -> PathBuf {
+    tmpdir()
+        .or_else(|| STATE_SCRATCH.get().cloned())
+        .unwrap_or_else(|| std::env::temp_dir().join("entropy-scratch"))
+}
+
+fn tmpdir() -> Option<PathBuf> {
     std::env::var_os("TMPDIR")
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            #[cfg(windows)]
-            return std::env::temp_dir().join("entropy-tests");
-            #[cfg(not(windows))]
-            PathBuf::from("/arboretum/entropy-tests")
-        })
+}
+
+/// Create the scratch root of a controller and check that it is writable.
+/// `set_default` records it for the callers that have no state directory.
+pub(crate) fn prepare_scratch_root(state: &Path, set_default: bool) -> Result<(), String> {
+    let chosen = tmpdir();
+    let own = chosen.is_none();
+    let root = match chosen {
+        Some(dir) => dir,
+        None => std::path::absolute(state)
+            .map_err(|err| format!("Cannot resolve the state directory: {err}"))?
+            .join("scratch"),
+    };
+    usable_directory(&root, own).map_err(|err| {
+        format!(
+            "Cannot use the scratch directory {}: {err}. Make it writable, or set TMPDIR.",
+            root.display()
+        )
+    })?;
+    if own && set_default {
+        let _ = STATE_SCRATCH.set(root);
+    }
+    Ok(())
+}
+
+fn usable_directory(root: &Path, private: bool) -> std::io::Result<()> {
+    if private {
+        match crate::owner_only::create_dir(root, false) {
+            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
+            _ => {}
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+        }
+    } else {
+        std::fs::create_dir_all(root)?;
+    }
+    let probe = root.join(format!(".probe-{}", uuid::Uuid::new_v4()));
+    std::fs::File::create_new(&probe)?;
+    std::fs::remove_file(probe)
 }
 
 /// Read a file and compute its content revision.

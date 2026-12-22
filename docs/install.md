@@ -12,7 +12,12 @@ PREFIX=/opt/entropy ENTROPY_STATE_DIR=/var/lib/entropy ./scripts/install.sh
 
 The script builds release binaries, installs `entropy`, `entropy-server` and
 `entropy-experiment-worker`, builds and installs the panel, creates the state directory, and writes a
-systemd unit. Start with:
+systemd unit. If the unit exists, the script keeps it. Put your settings, for
+example `ENTROPY_REQUIRE_AUTH=1`, in `/etc/entropy/entropy.env`, one
+`NAME=value` on each line. The unit reads this file, and the script does not
+change it. A unit from release 0.4.2 or earlier does not read the file: add
+`EnvironmentFile=-/etc/entropy/entropy.env` to its `[Service]` section. Start
+with:
 
 ```sh
 systemctl enable --now entropy
@@ -20,6 +25,10 @@ systemctl enable --now entropy
 
 Or run `ENTROPY_STATE_DIR=/var/lib/entropy ENTROPY_LISTEN=127.0.0.1:8080
 /opt/entropy/bin/entropy-server` directly.
+
+While sign-in is off, `/api` accepts only a loopback `Host` and same-origin
+browser requests. A client that sends a request body must send
+`Content-Type: application/json`.
 
 Set `ENTROPY_WEB_DIR=/opt/entropy/web` to serve the installed panel on the
 same port. Without this variable, the listener serves only `/api`. An
@@ -155,6 +164,9 @@ instead, give only its mapped service user access to write to it. A project
 checkout is separate storage. Mount it only if the controller must work on
 it. See
 [Bind-mounted state and project checkouts](#bind-mounted-state-and-project-checkouts).
+
+Turn sign-in on before you use a reverse proxy. The proxy should pass the
+`Host` header (nginx: `proxy_set_header Host $http_host;`).
 
 With rootless Podman:
 
@@ -329,6 +341,12 @@ not open a pull request or merge the branch. Connect to a separate
 controller to use shell, checks, browser, Docker or SSH tools.
 
 ## First start and project setup
+
+The controller keeps worktrees and other scratch files in `scratch/` in the
+state directory, and cloned projects in `projects/`. `TMPDIR` replaces the
+`scratch/` directory. A project keeps the directory that it has: an upgrade
+does not move or delete earlier clones. Do not delete an earlier scratch
+directory while a project or a card uses it.
 
 1. Start the controller. It creates its SQLite schema on open; there is no
    separate migration step for the first start.
@@ -576,9 +594,16 @@ Restore the matching copies together before you start the controller. Do
 not roll a SurrealDB installation back to a release that only knows SQLite.
 Deleting a memory row does not erase copies in snapshots or backups.
 
+The backup does not include `scratch/` in the state directory. It holds
+temporary files and worktrees. Commit work in a card worktree before you
+rely on a backup. The backup includes the cloned projects in `projects/`
+as ordinary files. Stop the controller to get a consistent copy of them.
+If you set `TMPDIR` to a directory in the state directory with a different
+name, the backup includes it.
+
 Install the `sqlite3` command and Python 3.9 or later. Run
 `./scripts/backup.sh [destination]` on the controller host. The default
-destination is `/arboretum/entropy-backup`. Set `ENTROPY_STATE_DIR` and
+destination is `/var/backups/entropy`. Set `ENTROPY_STATE_DIR` and
 `ENTROPY_LOG_DIR` if the state and log paths differ from `/var/lib/entropy`
 and `/var/log/entropy`, respectively.
 
@@ -606,7 +631,7 @@ is deleted. Keep backups private because they can contain secrets.
    a target that already holds files, so unrelated old state cannot survive
    a restore. Run `./scripts/restore.sh <backup-directory>`. You can also
    pass a `latest` pointer file. With no argument, the script uses
-   `/arboretum/entropy-backup/latest`.
+   `/var/backups/entropy/latest`.
 3. The script requires `MANIFEST.json`. It checks all file sizes, checksums,
    and database integrity before it copies files, and a failed check leaves
    the target directory untouched. Backups from earlier

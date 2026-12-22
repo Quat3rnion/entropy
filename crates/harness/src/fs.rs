@@ -79,7 +79,7 @@ impl FileExplorer {
     }
 
     /// Default picker roots: explicit configuration wins, otherwise the
-    /// projects folder and the scratch area. Never the whole filesystem.
+    /// projects folder of the account. Never the whole filesystem.
     pub fn default_roots() -> Vec<PathBuf> {
         let configured = std::env::var("ENTROPY_FS_ROOTS")
             .unwrap_or_default()
@@ -90,11 +90,11 @@ impl FileExplorer {
         if !configured.is_empty() {
             return configured;
         }
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/quaternion".to_string());
-        vec![
-            PathBuf::from(home).join("Projects"),
-            PathBuf::from("/arboretum"),
-        ]
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join("Projects"))
+            .into_iter()
+            .collect()
     }
 
     fn contained(&self, root: &Path, target: &Path) -> Result<PathBuf, FsError> {

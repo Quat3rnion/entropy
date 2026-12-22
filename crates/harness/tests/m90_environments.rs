@@ -745,6 +745,8 @@ fn restart_reaps_containers_after_controller_dies() {
     assert!(f
         .objects(&["container", "ls", "-a", "--format", "{{.Names}}"])
         .contains(&name));
+    // Only a controller that is alone on the state recovers.
+    drop(f.api.take());
     let _restart = Controller::open_fixture(&state, 1).unwrap();
     assert!(f
         .objects(&["container", "ls", "-a", "--format", "{{.Names}}"])

@@ -41,6 +41,22 @@ run_lane
   exit 1
 }
 
+# The first install writes the service unit. An upgrade keeps the file, with
+# the settings that an operator added.
+unit="$scratch/entropy.service"
+ENTROPY_UNIT_FILE="$unit" run_lane >/dev/null
+grep -qx 'EnvironmentFile=-/etc/entropy/entropy.env' "$unit" || {
+  echo 'Expected the unit to read the operator settings file.' >&2
+  exit 1
+}
+echo 'Environment=ENTROPY_REQUIRE_AUTH=1' >> "$unit"
+cp "$unit" "$scratch/unit.before"
+ENTROPY_UNIT_FILE="$unit" run_lane > "$scratch/upgrade"
+cmp -s "$unit" "$scratch/unit.before" && grep -q 'service unit kept' "$scratch/upgrade" || {
+  echo 'Expected an upgrade to keep an edited service unit.' >&2
+  exit 1
+}
+
 # A tree without a panel fails instead of installing silently without one.
 rm -rf "$tree/web/dist"
 if run_lane > "$scratch/reject" 2>&1; then
