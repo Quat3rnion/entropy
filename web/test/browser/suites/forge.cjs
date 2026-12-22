@@ -69,7 +69,7 @@ const credOps = [`GET ${cred}`, `PUT ${cred}`, `POST ${cred}/remove`];
 async function panelAuth(t, role, required = true) {
   await fake(t.page).json('GET /api/projects/{project}/forge/gitlab/legacy-token',
     {present: false, state: null, stale: false, identity: null, created_at: null, updated_at: null});
-  const hints = require('../../fixtures/controller-route-hints.json').roles[role].hints;
+  const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles[role].hints;
   await fake(t.page).json('GET /api/auth/state', {required, has_users: true, env_forced: false, principal: {id: role, name: role, role}, route_hints: hints});
 }
 const CONFIGURED = {gitlab_project: '42', token_var: 'GITLAB_TOKEN', account: 'ana', default_branch: 'main'};

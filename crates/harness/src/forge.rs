@@ -7,6 +7,7 @@ pub(crate) mod gitea_api;
 pub(crate) mod github_access;
 pub(crate) mod github_client;
 pub(crate) mod gitlab_access;
+pub(crate) mod merged_base;
 #[cfg(test)]
 mod outcome_tests;
 mod outcomes;
@@ -55,6 +56,10 @@ pub(crate) enum LegacyTokenOp<'a> {
 pub struct Target {
     pub project_id: String,
     pub branch: String,
+    /// The explicit port of an SSH origin. Git pushes and fetches use it;
+    /// the web and API host never does. Rows stored without it have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
 }
 
 impl Target {
@@ -63,6 +68,7 @@ impl Target {
         Self {
             project_id: project_id.into(),
             branch: branch.into(),
+            ssh_port: None,
         }
     }
 }

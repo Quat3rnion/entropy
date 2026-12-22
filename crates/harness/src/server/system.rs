@@ -29,7 +29,9 @@ impl Api {
                 }
                 ok(health)
             }
-            GetOpenapiJson => (200, include_str!("openapi.json").into()),
+            // The canonical contract, generated from the route catalogue once
+            // and cached; no saved artifact is embedded at build time.
+            GetOpenapiJson => (200, crate::server::openapi::served().into()),
             PostExportTrajectories => match serde_json::from_str(body) {
                 Ok(filters) => match trajectories::export(&self.controller, filters) {
                     Ok(payload) => (200, payload),

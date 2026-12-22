@@ -12,59 +12,82 @@ impl Controller {
             return Ok(());
         }
         for project in self.board.projects().map_err(|err| err.to_string())? {
-            self.board
-                .settle_auto_triage_trackers(&project.id)
-                .map_err(|err| err.to_string())?;
-            if !self
-                .board
-                .project_settings(&project.id)
-                .map_err(|err| err.to_string())?
-                .auto_triage_enabled()
-            {
-                continue;
-            }
-            for card in self
-                .board
-                .cards(&project.id)
-                .map_err(|err| err.to_string())?
-                .into_iter()
-                .filter(|card| card.status == CardStatus::Triage)
-            {
-                let Some(claim) = self
-                    .board
-                    .claim_auto_triage(&card)
-                    .map_err(|err| err.to_string())?
-                else {
-                    continue;
-                };
-                let failure = match inference::plan(self, &claim) {
-                    Ok(decision) => {
-                        self.board
-                            .apply_auto_triage(&claim, &decision)
-                            .map_err(|err| err.to_string())?;
-                        return Ok(());
-                    }
-                    Err(PlanError::Busy) => {
-                        // The adapter has not sent a request. No other outcome
-                        // can release this durable claim for another attempt.
-                        self.board
-                            .defer_auto_triage(&claim)
-                            .map_err(|err| err.to_string())?;
-                        break;
-                    }
-                    Err(PlanError::Denied(reason)) => Failure::Denied(reason),
-                    Err(PlanError::Unavailable(reason)) => Failure::Unavailable(reason),
-                    Err(PlanError::InvalidDecision(reason)) => Failure::InvalidDecision(reason),
-                    Err(PlanError::Uncertain) => Failure::Interrupted,
-                };
-                self.board
-                    .fail_auto_triage(&claim, failure)
-                    .map_err(|err| err.to_string())?;
-                // Do not turn a burst of new cards into an inference burst.
-                return Ok(());
+            match self.triage_project(&project.id) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => self.report_triage_error(&project.id, &error),
             }
         }
         Ok(())
+    }
+
+    fn report_triage_error(&self, project: &str, error: &str) {
+        eprintln!("Automatic triage in project {project} failed: {error}");
+        self.notify_project_once(
+            project,
+            &format!("Automatic triage in this project failed: {error}"),
+        );
+    }
+
+    /// Returns true after one model request, so the pass should end.
+    fn triage_project(&self, project_id: &str) -> Result<bool, String> {
+        self.board
+            .settle_auto_triage_trackers(project_id)
+            .map_err(|err| err.to_string())?;
+        if !self
+            .board
+            .project_settings(project_id)
+            .map_err(|err| err.to_string())?
+            .auto_triage_enabled()
+        {
+            return Ok(false);
+        }
+        for card in self
+            .board
+            .cards(project_id)
+            .map_err(|err| err.to_string())?
+            .into_iter()
+            .filter(|card| card.status == CardStatus::Triage)
+        {
+            let Some(claim) = self
+                .board
+                .claim_auto_triage(&card)
+                .map_err(|err| err.to_string())?
+            else {
+                continue;
+            };
+            let planned = match inference::plan(self, &claim) {
+                Err(PlanError::Busy) => {
+                    // The adapter has not sent a request. No other outcome
+                    // can release this durable claim for another attempt.
+                    self.board
+                        .defer_auto_triage(&claim)
+                        .map_err(|err| err.to_string())?;
+                    break;
+                }
+                planned => planned,
+            };
+            // A request may have been sent: whatever fails now, this pass
+            // ends here.
+            let recorded = match planned {
+                Ok(decision) => self.board.apply_auto_triage(&claim, &decision),
+                Err(error) => self.board.fail_auto_triage(
+                    &claim,
+                    match error {
+                        PlanError::Denied(reason) => Failure::Denied(reason),
+                        PlanError::Unavailable(reason) => Failure::Unavailable(reason),
+                        PlanError::InvalidDecision(reason) => Failure::InvalidDecision(reason),
+                        PlanError::Uncertain | PlanError::Busy => Failure::Interrupted,
+                    },
+                ),
+            };
+            if let Err(error) = recorded {
+                self.report_triage_error(project_id, &error.to_string());
+            }
+            // Do not turn a burst of new cards into an inference burst.
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -272,5 +295,173 @@ mod tests {
             .all(|event| !event.kind.starts_with("auto_triage.")));
         controller.sweep_auto_triage().unwrap();
         assert!(server.try_recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn startup_settles_an_orphaned_triage_claim_once() {
+        let dir = Controller::scratch("auto-triage-orphan");
+        let c = Controller::open_fixture(&dir, 1).unwrap();
+        let project = c.board.create_project("Orphan").unwrap().id;
+        let card = c
+            .board
+            .create_triage_card(&project, "Show total", "Show the count", 0)
+            .unwrap();
+        drop(c.board.claim_auto_triage(&card).unwrap().unwrap());
+        drop(c);
+        let failed = |c: &Controller| {
+            c.board
+                .events(&card.id)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == "auto_triage.failed")
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..2 {
+            let c = Controller::open_fixture(&dir, 1).unwrap();
+            let events = failed(&c);
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(
+                events[0].detail,
+                "The controller stopped during automatic triage. The request may have run. It was not retried. Specify this card manually."
+            );
+            assert_eq!(c.board.card(&card.id).unwrap().status, CardStatus::Triage);
+            let notes = c.notifications.list(false).unwrap();
+            assert_eq!(
+                notes
+                    .iter()
+                    .filter(|n| n.card_id.as_deref() == Some(card.id.as_str())
+                        && n.body.contains("Show total")
+                        && n.body.contains("Specify"))
+                    .count(),
+                1,
+                "{notes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_failing_project_does_not_stop_triage_for_the_next() {
+        let c = Controller::open_fixture(&Controller::scratch("auto-triage-isolation"), 1).unwrap();
+        c.board.create_project("Broken").unwrap();
+        c.board.create_project("Healthy").unwrap();
+        let projects = c.board.projects().unwrap();
+        let (broken, healthy) = (&projects[0].id, &projects[1].id);
+        let mut cards = Vec::new();
+        for project in [broken, healthy] {
+            c.board
+                .set_project_settings(
+                    project,
+                    &ProjectSettings {
+                        auto_triage: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            cards.push(
+                c.board
+                    .create_triage_card(project, "Show total", "Show the count", 0)
+                    .unwrap(),
+            );
+        }
+        drop(c.board.claim_auto_triage(&cards[0]).unwrap().unwrap());
+        c.board
+            .conn_for_events()
+            .unwrap()
+            .execute(
+                "UPDATE auto_triage_claims SET result='not json' WHERE card_id=?1",
+                [&cards[0].id],
+            )
+            .unwrap();
+        c.sweep_auto_triage().unwrap();
+        c.sweep_auto_triage().unwrap();
+        // The healthy project reached its claim.
+        assert!(c
+            .board
+            .events(&cards[1].id)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "auto_triage.claimed"));
+        let notes = c.notifications.list(false).unwrap();
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|n| n
+                    .body
+                    .starts_with("Automatic triage in this project failed"))
+                .count(),
+            1,
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_failure_after_the_request_ends_the_pass() {
+        let c = Controller::open_fixture(&Controller::scratch("auto-triage-one"), 1).unwrap();
+        c.board.create_project("First").unwrap();
+        c.board.create_project("Second").unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider = c
+            .providers
+            .create(
+                "Triage fixture",
+                ProviderKind::Local,
+                "fixture",
+                Some(&format!("http://{}/v1", server.server_addr())),
+                AuthSource::None,
+            )
+            .unwrap();
+        c.routes
+            .upsert(&ModelRoute {
+                key: "orchestrator".into(),
+                project_id: None,
+                primary: ModelTarget {
+                    provider_id: provider.id,
+                    model: "fixture".into(),
+                },
+                fallbacks: vec![],
+            })
+            .unwrap();
+        for project in c.board.projects().unwrap() {
+            c.board
+                .set_project_settings(
+                    &project.id,
+                    &ProjectSettings {
+                        auto_triage: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            c.board
+                .create_triage_card(&project.id, "Show total", "Show the count", 0)
+                .unwrap();
+        }
+        c.board
+            .conn_for_events()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER lost BEFORE INSERT ON card_specs
+                 BEGIN SELECT RAISE(ABORT,'injected'); END;",
+            )
+            .unwrap();
+        std::thread::scope(|scope| {
+            let mock = scope.spawn(|| {
+                let mut requests = 0;
+                while let Some(request) = server.recv_timeout(Duration::from_secs(2)).unwrap() {
+                    requests += 1;
+                    let plan = json!({"kind": "single", "specification": {
+                        "goal": "Show total", "approach": "Sum rows", "acceptance_checks": ["Zero when empty"]
+                    }});
+                    request
+                        .respond(Response::from_string(
+                            json!({"choices": [{"message": {"content": plan.to_string()}, "finish_reason": "stop"}]})
+                                .to_string(),
+                        ))
+                        .unwrap();
+                }
+                requests
+            });
+            c.sweep_auto_triage().unwrap();
+            assert_eq!(mock.join().unwrap(), 1);
+        });
     }
 }

@@ -242,9 +242,10 @@ npm ci --ignore-scripts
 npm run generate
 ```
 
-Update both generated files when you change a route or its schema.
-If you change a role or a card transition, refresh the panel's test fixtures:
+Keep generated documents and types out of Git. To check a role or a card
+transition and generate test inputs in `target/entropy-contracts/`, run
+this command from the repository root:
 
 ```sh
-ENTROPY_UPDATE_PANEL_FIXTURES=1 cargo test -p harness --lib -- hint
+npm --prefix web run contracts
 ```

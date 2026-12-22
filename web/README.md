@@ -9,7 +9,9 @@ npm test
 npm run build
 ```
 
-Set `ENTROPY_CONTROLLER` to the address of the running controller. Vite forwards `/api` requests to this address (default `http://127.0.0.1:8080`). For production, serve `dist/` and reverse proxy `/api/` to the controller on the same origin. Restrict access to trusted operators.
+The unit and browser tests use Cargo to generate controller contracts. Before you run individual test files with Node, run `npm run contracts`. The generated files go to `../target/entropy-contracts/`.
+
+Set `ENTROPY_CONTROLLER` to the address of the running controller. Vite forwards `/api` requests to this address (default `http://127.0.0.1:8080`). For production, serve `../target/entropy-web/` and reverse proxy `/api/` to the controller on the same origin. Restrict access to trusted operators.
 
 ## Web Push
 

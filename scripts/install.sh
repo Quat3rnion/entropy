@@ -31,6 +31,7 @@ esac
 
 cd "$ROOT"
 if [ -x "$ROOT/bin/entropy-server" ] && [ -x "$ROOT/bin/entropy" ]; then
+  panel="$ROOT/web/dist"
   SERVER="$ROOT/bin/entropy-server"
   CLI="$ROOT/bin/entropy"
 else
@@ -42,7 +43,15 @@ else
   TMPDIR="${TMPDIR:-/arboretum}" cargo build --locked --release -p entropy-server -p entropy-cli "${features[@]}"
   SERVER="${CARGO_TARGET_DIR:-target}/release/entropy-server"
   CLI="${CARGO_TARGET_DIR:-target}/release/entropy-cli"
+  echo "building the web panel"
+  npm --prefix web ci --ignore-scripts
+  npm --prefix web run build
+  panel="$ROOT/target/entropy-web"
 fi
+[ -s "$panel/index.html" ] || {
+  echo "The web panel is missing at $panel." >&2
+  exit 1
+}
 
 case "$BACKEND" in
   surreal-external)
@@ -66,9 +75,7 @@ if [ -s "$ROOT/VERSION" ]; then
 elif ! git describe --always --dirty > "$PREFIX/VERSION" 2>/dev/null; then
   printf 'unknown\n' > "$PREFIX/VERSION"
 fi
-if [ -d "$ROOT/web/dist" ]; then
-  cp -a "$ROOT/web/dist/." "$PREFIX/web/"
-fi
+cp -a "$panel/." "$PREFIX/web/"
 
 if [ "${ENTROPY_SKIP_SYSTEM:-0}" != "1" ]; then
   if command -v useradd >/dev/null 2>&1 && ! id "$USER" >/dev/null 2>&1; then

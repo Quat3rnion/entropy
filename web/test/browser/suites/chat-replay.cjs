@@ -56,7 +56,7 @@ module.exports = suite('chat-replay', [
     const {page} = t, F = controller(page, 'chat-replay'), id = 'ses-acp', at = '2026-12-01T10:00:00Z';
     const sessions = [], transcript = [], prompts = [], agent = 'external';
     const chat = H.fakeChat(t, {sessions, transcript: {[id]: transcript}});
-    const hints = require('../../fixtures/controller-route-hints.json').roles.operator.hints;
+    const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles.operator.hints;
     const models = '/api/projects/{project}/acp/models';
     await F.json('GET /api/board/meta', {project: t.data.projectId, total: 0, cards: {}});
     await F.json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
@@ -137,7 +137,7 @@ module.exports = suite('chat-replay', [
     const chat = H.fakeChat(t, {sessions: [session, H.SESS('ses-other', 'Other chat')], transcript: {
       [id]: [{at: session.created_at, role: 'acp_session', text: '{"load_session":true}'}]
     }});
-    const hints = require('../../fixtures/controller-route-hints.json').roles.operator.hints;
+    const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles.operator.hints;
     await F.json('GET /api/board/meta', {project: t.data.projectId, total: 0, cards: {}});
     await F.json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
       principal: {id: 'op', name: 'Operator', role: 'operator'}, route_hints: hints});

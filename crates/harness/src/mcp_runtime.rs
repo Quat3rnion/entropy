@@ -108,10 +108,19 @@ struct StdioTransport {
     /// Reader-thread outcomes: a line, a bounded-read failure, or channel
     /// close when the server reaches end of output.
     lines: Receiver<Result<String, String>>,
+    /// An unconfined server's session, with the helpers it started. A
+    /// confined server's helpers end with its `--die-with-parent` launcher.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    session: Option<crate::resource_guard::process::Group>,
 }
 
 impl Drop for StdioTransport {
     fn drop(&mut self) {
+        // Before the reap below, while the leader still owns the session.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(session) = self.session.take() {
+            crate::sandbox::stop_group(session, Duration::from_secs(5));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -365,6 +374,11 @@ fn open_transport(
             .map_err(|e| format!("could not start '{command}': {e}"))?;
         (child, None)
     };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let session = unconfined
+        .is_some()
+        .then(|| crate::resource_guard::process::Group::observe(child.id()).ok())
+        .flatten();
     let stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -397,6 +411,8 @@ fn open_transport(
             child,
             stdin,
             lines: rx,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            session,
         }),
         unconfined,
     ))
@@ -521,5 +537,47 @@ pub(crate) fn call_tool_in(
         Err(err) => Err(notice
             .map(|why| format!("unconfined: {why}\n{err}"))
             .unwrap_or(err)),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod session_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn dropping_an_unconfined_server_ends_its_helpers() {
+        let root = crate::types::scratch_root().join(format!("mcp-drop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let server = root.join("server.sh");
+        std::fs::write(
+            &server,
+            "#!/bin/bash\nset -m\n(while [ -d \"$PWD\" ]; do echo x >> log; sleep 0.02; done) </dev/null >/dev/null 2>&1 &\ncat >/dev/null\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut sandbox = crate::sandbox::Sandbox::default();
+        sandbox.settings.sandbox.mode = crate::sandbox::Mode::Off;
+        let (transport, unconfined) = open_transport(
+            &json!({"command": server.to_str().unwrap()}),
+            Some((&sandbox, &root)),
+            None,
+        )
+        .unwrap();
+        assert!(unconfined.is_some());
+        let size = || {
+            std::fs::metadata(root.join("log"))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+        while size() == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(transport);
+        let stopped = size();
+        std::thread::sleep(Duration::from_millis(200));
+        let after = size();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(after, stopped, "the helper still writes");
     }
 }

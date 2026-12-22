@@ -78,6 +78,19 @@ fn catalogue_lists_project_plugin_and_marked_capability_with_sources() {
     };
     let rows = catalogue(&project);
     let rows = rows.as_array().unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let install = rows
+            .iter()
+            .find(|row| row["name"] == "request_install")
+            .expect("the operator must be able to grant sandbox install requests");
+        assert_eq!(install["source"]["kind"], "builtin");
+        assert_eq!(install["input_schema"]["additionalProperties"], false);
+        assert_eq!(
+            install["input_schema"]["required"],
+            json!(["source", "name", "version", "reason"])
+        );
+    }
     assert!(rows
         .iter()
         .any(|row| row["name"] == "read" && row["source"]["kind"] == "builtin"));

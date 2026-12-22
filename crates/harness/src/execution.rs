@@ -208,6 +208,105 @@ impl Drop for WorktreeGuard {
     }
 }
 
+/// Remove a directory that the controller owns. Symbolic links are removed,
+/// never followed. A missing directory is not an error.
+pub(crate) fn remove_private_dir(root: &Path) -> std::io::Result<()> {
+    // Only a real directory: never the target of a link.
+    match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return std::fs::remove_file(root),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    if std::fs::remove_dir_all(root).is_ok() {
+        return Ok(());
+    }
+    // A test can leave read-only directories. Restore owner access and retry.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(dir) = directories.pop() {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    directories.push(entry.path());
+                }
+            }
+        }
+    }
+    match std::fs::remove_dir_all(root) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Removes the `target` directory of a card worktree when the attempt ends.
+/// The worktree, its branch and its source files stay. Removal is best-effort.
+pub(crate) struct CardBuildOutput(Option<PathBuf>);
+
+impl CardBuildOutput {
+    /// Arm only for a linked worktree that the controller recorded for this
+    /// card (`recorded`) and that is not the enrolled project checkout.
+    pub(crate) fn new(directory: &Path, recorded: Option<&str>, enrolled: &Path) -> Self {
+        let owned = recorded.is_some_and(|path| Path::new(path) == directory)
+            && directory
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("wt-"))
+            && directory
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+            && directory
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_file())
+            && matches!(
+                (directory.canonicalize(), enrolled.canonicalize()),
+                (Ok(tree), Ok(project)) if tree != project
+            );
+        Self(owned.then(|| directory.to_path_buf()))
+    }
+
+    /// The run waits and resumes in this worktree: keep its build output.
+    pub(crate) fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CardBuildOutput {
+    fn drop(&mut self) {
+        let Some(worktree) = self.0.take() else {
+            return;
+        };
+        let target = worktree.join("target");
+        if !target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        // A project can track files under this name. Those are source.
+        let tracked = controller_git()
+            .current_dir(&worktree)
+            .args(["ls-files", "-z", "--", "target"])
+            .output();
+        let result = match tracked {
+            Ok(out) if out.status.success() && out.stdout.is_empty() => {
+                remove_private_dir(&target).map_err(|error| error.to_string())
+            }
+            Ok(out) if out.status.success() => return,
+            Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = result {
+            eprintln!(
+                "Could not remove the card build output {}: {error}",
+                target.display()
+            );
+        }
+    }
+}
+
 /// How a child process is contained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Isolation {

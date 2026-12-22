@@ -360,25 +360,26 @@ fn assert_snapshot_holds_across_pages(embedded: bool) {
             )
             .unwrap();
     }
+    // Either side can win the race to open the snapshot. Give each insert
+    // a distinct bit so the report must contain a prefix of the commits.
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let writer_start = Arc::clone(&start);
     let (done, writer_done) = std::sync::mpsc::channel();
     let controller = Arc::clone(&api.controller);
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let writer = harness::server::Api::new(controller);
+        writer_start.wait();
         for j in 0..5 {
-            writer
-                .controller
+            controller
                 .usage
                 .record_with_details(
                     &UsageRecord {
                         id: format!("request-writer-{j}"),
                         session_id: "session-writer".into(),
                         attempt_id: format!("attempt-writer-{j}"),
-                        agent: "worker".into(),
+                        agent: "writer".into(),
                         model: "openai:priced".into(),
                         sample: UsageSample {
-                            input_tokens: 10,
-                            output_tokens: 1,
+                            input_tokens: 1 << j,
                             ..Default::default()
                         },
                         recorded_at: base - chrono::Duration::days(1),
@@ -393,13 +394,28 @@ fn assert_snapshot_holds_across_pages(embedded: bool) {
         }
         done.send(()).unwrap();
     });
+    start.wait();
     let (code, body) = api.handle("GET", "/api/stats?range=all", "");
     assert_eq!(code, 200, "{body}");
     let stats: Value = serde_json::from_str(&body).unwrap();
+    let agents = stats["by_agent"].as_array().unwrap();
+    let seeded = agents.iter().find(|a| a["agent"] == "worker").unwrap();
+    assert_eq!(
+        seeded["requests"],
+        json!(count),
+        "lost or repeated seed rows"
+    );
+    assert_eq!(seeded["tokens"], json!(count * 11));
+    let mut committed = 0;
+    if let Some(writer) = agents.iter().find(|a| a["agent"] == "writer") {
+        committed = writer["requests"].as_u64().unwrap();
+        assert!((1..=5).contains(&committed));
+        assert_eq!(writer["tokens"], json!((1_u64 << committed) - 1));
+    }
     assert_eq!(
         stats["totals"]["requests"],
-        json!(count),
-        "the report must count every seeded row exactly once"
+        json!(count as u64 + committed),
+        "the report must count every seeded row and the same writer prefix"
     );
     assert_eq!(
         writer_done.recv_timeout(std::time::Duration::from_secs(120)),

@@ -11,7 +11,7 @@ Stop if a command fails or a result does not agree with the expected result.
 
 1. Merge the event-log memory and lane F changes. Check that the
    repository does not track `target/` or `web/node_modules/`.
-   Check that `web/dist/` is tracked. Review
+   Build the panel from source. Keep `target/entropy-web/` out of Git. Review
    [the redacted history scan](evidence/R1-secret-scan.md) and rescan the
    final refs before the mirror push. Stop for a real credential; do not
    push or rewrite history without an operator decision.

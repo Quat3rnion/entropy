@@ -14,7 +14,7 @@ function platforms() {
   return Object.entries(fields).map(([name, names]) => ({...platform, platform: name, credentials: names.map(name => ({name, stored: false}))}));
 }
 async function signIn(t, role, supported = true) {
-  const hints = require('../../fixtures/controller-route-hints.json').roles[role].hints.filter(h => supported || h.path !== credentialRoute);
+  const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles[role].hints.filter(h => supported || h.path !== credentialRoute);
   await fake(t.page).json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
     principal: {id: role, name: role, role}, route_hints: hints});
 }
@@ -109,7 +109,7 @@ module.exports = suite('m798', [
     },
   })),
   {name: 'messaging credentials: CC-2 an Owner signed in while sign-in is off can add a token, as the controller allows', fn: async t => {
-    const hints = require('../../fixtures/controller-route-hints.json').roles.owner.hints;
+    const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles.owner.hints;
     await fake(t.page).json('GET /api/auth/state', {required: false, has_users: true, env_forced: false, principal: {id: 'owner', name: 'owner', role: 'owner'}, route_hints: hints});
     await fake(t.page).json('GET /api/messaging', {platforms: [platform]});
     const panel = await open(t);

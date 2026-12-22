@@ -26,7 +26,7 @@ pub(crate) struct AutoSweepProjectReport {
 }
 
 /// The message a panicking worker left, bounded to what the payload carries.
-fn panic_evidence(payload: &(dyn std::any::Any + Send)) -> String {
+pub(super) fn panic_evidence(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(text) = payload.downcast_ref::<&'static str>() {
         (*text).to_string()
     } else if let Some(text) = payload.downcast_ref::<String>() {
@@ -76,6 +76,30 @@ fn settle_worker_end(
     }
 }
 
+/// The attempt that one card run reserved, and whether the run's end settled
+/// it. Every reservation of a single-agent run sets `attempt` as soon as its
+/// claim commits.
+#[derive(Default)]
+pub(super) struct RunClaim {
+    pub(super) attempt: std::cell::OnceCell<String>,
+    pub(super) settled: Cell<bool>,
+}
+
+/// Why the return of a run cannot prove that its agent process ended. An ACP
+/// agent is a separate process: an unwind does not end it, and only the
+/// sandbox ends its descendants.
+pub(super) fn unproven_stop(acp: bool, panicked: bool, confined: bool) -> Option<&'static str> {
+    if !acp {
+        None
+    } else if panicked {
+        Some("The external agent process was not ended")
+    } else if !confined || !cfg!(any(target_os = "linux", target_os = "android")) {
+        Some("The controller cannot prove that the external agent processes stopped")
+    } else {
+        None
+    }
+}
+
 pub(crate) struct AdmissionRefusal {
     pub(crate) reason: String,
     pub(crate) temporary: bool,
@@ -119,6 +143,10 @@ enum SweepStep {
     },
 }
 
+const STOPPED_CONTROLLER: &str = "The controller stopped while this attempt was running. Its result is unknown and nothing was run again. Inspect the kept edits, then unblock the card to start a new attempt.";
+const STOPPED_RUN: &str = "The card run stopped while this attempt was running. Its result is unknown and nothing was run again. Inspect the kept edits, then unblock the card to start a new attempt.";
+const STOPPED_WORKER: &str = "The automatic worker stopped while this attempt was running. Its result is unknown and nothing was run again. Inspect the kept edits, then unblock the card to start a new attempt.";
+
 /// True when the operator holds the card back from automatic dispatch.
 fn on_hold(events: &[crate::board::Event]) -> bool {
     events
@@ -136,6 +164,10 @@ fn on_hold(events: &[crate::board::Event]) -> bool {
 /// Test seam: the sweep of this project fails with an error.
 #[cfg(test)]
 pub(crate) static FAIL_PROJECT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Test seam: the sweep of this project panics.
+#[cfg(test)]
+pub(crate) static PANIC_PROJECT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// True when the operator asked for changes after the latest review.
 fn human_asked_for_changes(events: &[crate::board::Event]) -> bool {
@@ -449,6 +481,10 @@ impl Controller {
         if FAIL_PROJECT.lock().unwrap().as_deref() == Some(project_id) {
             return Err("injected sweep failure".into());
         }
+        #[cfg(test)]
+        if PANIC_PROJECT.lock().unwrap().as_deref() == Some(project_id) {
+            panic!("injected sweep panic");
+        }
         if self
             .board
             .project_settings(project_id)
@@ -639,12 +675,23 @@ impl Controller {
                 taken: false,
             });
         }
-        let taken = Cell::new(false);
-        let result = super::execute::run_card_autonomous(self, &card.id, policy, settings, &taken);
-        let claimed = taken.get();
+        let taken = RunClaim::default();
+        // A panic must not unwind through the sweep and strand the attempt.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::execute::run_card_autonomous(self, &card.id, policy, settings, &taken)
+        }))
+        .unwrap_or_else(|payload| Err(panic_evidence(payload.as_ref())));
+        let claimed = taken.attempt.get().is_some();
         let outcome = match result {
             Ok(outcome) => self.apply_retry_limit(&card.id, max_attempts, outcome)?,
-            Err(_) => {
+            Err(error) => {
+                // The run boundary already settled the reserved attempt.
+                let settled = taken.settled.get();
+                eprintln!(
+                    "Automatic worker for card {} failed: {}",
+                    card.id,
+                    crate::traces::TraceStore::redact(&error)
+                );
                 let reason = if claimed {
                     "The automatic worker stopped after reservation. Inspect the attempt before retrying it."
                 } else {
@@ -654,6 +701,7 @@ impl Controller {
                     .board
                     .record_auto_dispatch_failure(&card.id, claimed, reason)
                     .map_err(err)?
+                    && !settled
                 {
                     let _ = self.notifications.append(
                         NotificationKind::Warning,
@@ -685,6 +733,330 @@ impl Controller {
             outcome: Some(outcome),
             taken: claimed,
         })
+    }
+
+    /// Stop a rework that cannot start, and tell the operator when that
+    /// blocks its card.
+    pub(super) fn stop_rework(
+        &self,
+        admission: &Admission,
+        snapshot: &Snapshot,
+        reason: &'static str,
+    ) -> Result<(), String> {
+        if !self
+            .board
+            .stop_review_rework(admission, snapshot, reason)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
+        let card = self
+            .board
+            .card(&admission.card_id)
+            .map_err(|e| e.to_string())?;
+        let _ = self.notifications.append(
+            NotificationKind::Blocked,
+            "Rework did not start",
+            &format!(
+                "\"{}\": {reason} Unblock this card to make the rework eligible again.",
+                card.title
+            ),
+            Some(&card.id),
+            None,
+        );
+        Ok(())
+    }
+
+    /// Settle exactly the attempt that the failed run reserved. True when
+    /// the operator was told; false when the run already recorded its outcome
+    /// or the card moved on. `unproven` leaves the attempt open.
+    pub(super) fn settle_failed_worker(
+        &self,
+        card_id: &str,
+        attempt_id: &str,
+        error: &str,
+        automatic: bool,
+        unproven: Option<&str>,
+    ) -> Result<bool, String> {
+        let error = crate::traces::TraceStore::redact(error);
+        let Some(attempt) = self
+            .board
+            .attempts(card_id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == attempt_id && a.finished_at.is_none())
+        else {
+            return Ok(false);
+        };
+        if !self
+            .board
+            .has_open_tracked_attempt(&attempt.id)
+            .map_err(|e| e.to_string())?
+            || self.board.card(card_id).map_err(|e| e.to_string())?.status != CardStatus::Running
+            || self.stopped_by_operator(&attempt)?
+        {
+            return Ok(false);
+        }
+        if let Some(why) = unproven {
+            self.report_left_open(&attempt, why)?;
+            return Ok(true);
+        }
+        // A cached language server outlives the worker and can write.
+        let servers_stopped = crate::lsp::stop_idle_servers();
+        if !servers_stopped || crate::sandbox::stragglers_alive() {
+            self.report_left_open(&attempt, "Some processes of the failed worker did not stop")?;
+            return Ok(true);
+        }
+        let reason = if automatic {
+            STOPPED_WORKER
+        } else {
+            STOPPED_RUN
+        };
+        self.settle_attempt(&attempt, reason, Some(&error))
+    }
+
+    /// Tell the operator once that this attempt stays open. The marker follows
+    /// the notification, so a failure cannot hide the card for good.
+    fn report_left_open(&self, attempt: &crate::board::Attempt, why: &str) -> Result<(), String> {
+        let err = |e: crate::board::BoardError| e.to_string();
+        if self
+            .board
+            .unresolved_attempt_reported(&attempt.card_id, &attempt.id)
+            .map_err(err)?
+        {
+            return Ok(());
+        }
+        let card = self.board.card(&attempt.card_id).map_err(err)?;
+        self.notifications.append(
+            NotificationKind::Warning,
+            "Running card needs a release",
+            &format!(
+                "\"{}\" is still Running. {why}, so the attempt stays open. Inspect it, then release the card.",
+                card.title
+            ),
+            Some(&card.id),
+            None,
+        )?;
+        self.board
+            .record_unresolved_attempt(&card.id, &attempt.id)
+            .map_err(err)
+    }
+
+    /// The sessions that the run of this attempt recorded, and their
+    /// subagents. A reviewer or a child card's session is never one of them.
+    fn attempt_sessions(
+        &self,
+        attempt: &crate::board::Attempt,
+    ) -> Result<Vec<crate::sessions::Session>, String> {
+        let err = |e: crate::board::BoardError| e.to_string();
+        let mut ids = self
+            .board
+            .autonomous_run_sessions(&attempt.id)
+            .map_err(err)?;
+        ids.extend(self.board.run_session(&attempt.id).map_err(err)?);
+        Ok(self
+            .sessions
+            .list(None)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|s| {
+                s.card_id.as_deref() == Some(attempt.card_id.as_str())
+                    && (ids.contains(&s.id)
+                        || s.parent_id.as_ref().is_some_and(|p| ids.contains(p)))
+            })
+            .collect())
+    }
+
+    fn stopped_by_operator(&self, attempt: &crate::board::Attempt) -> Result<bool, String> {
+        Ok(self
+            .attempt_sessions(attempt)?
+            .iter()
+            .any(|s| s.status == crate::sessions::SessionStatus::Stopped))
+    }
+
+    /// The caller has proved that the worker of this attempt cannot write.
+    fn settle_attempt(
+        &self,
+        attempt: &crate::board::Attempt,
+        reason: &str,
+        error: Option<&str>,
+    ) -> Result<bool, String> {
+        use crate::sessions::SessionStatus;
+        let sessions = self.attempt_sessions(attempt)?;
+        let session = sessions.iter().find(|s| s.parent_id.is_none());
+        if !self
+            .board
+            .settle_unknown_attempt(attempt, session.map(|s| s.id.as_str()), reason, error)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
+        }
+        super::reconcile(self)?;
+        if let Some(worker) = self
+            .lifecycle
+            .run_for_attempt(&attempt.id)
+            .map_err(|e| e.to_string())?
+        {
+            if self
+                .lifecycle
+                .needs_terminal(&worker.id)
+                .map_err(|e| e.to_string())?
+            {
+                self.lifecycle
+                    .terminal(&worker.id, crate::lifecycle::TerminalKind::Blocked)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        self.resources.end_card(&attempt.card_id)?;
+        for session in sessions {
+            if matches!(
+                session.status,
+                SessionStatus::Running | SessionStatus::Waiting
+            ) {
+                self.sessions
+                    .set_status(&session.id, SessionStatus::Unknown)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let card = self
+            .board
+            .card(&attempt.card_id)
+            .map_err(|e| e.to_string())?;
+        let _ = self.notifications.append(
+            NotificationKind::Blocked,
+            "Attempt outcome unknown",
+            &format!("\"{}\": {reason}", card.title),
+            Some(&card.id),
+            None,
+        );
+        Ok(true)
+    }
+
+    /// Settle the one-time claims and attempts that a stopped controller left.
+    /// The caller holds the state directory alone: no thread or process of an
+    /// earlier controller exists, and none of this one has started.
+    pub(crate) fn recover_stopped_work(
+        &self,
+        proof: &Result<super::service_proof::Proof, super::service_proof::Reason>,
+    ) -> Result<(), String> {
+        for card in self
+            .board
+            .settle_orphaned_triage_claims()
+            .map_err(|e| e.to_string())?
+        {
+            let _ = self.notifications.append(
+                NotificationKind::Failed,
+                "Automatic triage stopped",
+                &format!(
+                    "The controller stopped during automatic triage of \"{}\". Specify this card manually.",
+                    card.title
+                ),
+                Some(&card.id),
+                None,
+            );
+        }
+        for (card_id, session, manual) in self
+            .board
+            .settle_orphaned_reviews()
+            .map_err(|e| e.to_string())?
+        {
+            use crate::sessions::SessionStatus;
+            if self
+                .sessions
+                .get(&session)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|s| {
+                    matches!(s.status, SessionStatus::Running | SessionStatus::Waiting)
+                })
+            {
+                self.sessions
+                    .set_status(&session, SessionStatus::Unknown)
+                    .map_err(|e| e.to_string())?;
+            }
+            let card = self.board.card(&card_id).map_err(|e| e.to_string())?;
+            let review = if manual { "manual" } else { "automatic" };
+            let _ = self.notifications.append(
+                NotificationKind::Failed,
+                "Automatic review stopped",
+                &format!(
+                    "The controller stopped during the {review} review of \"{}\". Review this card manually.",
+                    card.title
+                ),
+                Some(&card.id),
+                None,
+            );
+        }
+        for project in self.board.projects().map_err(|e| e.to_string())? {
+            for card in self.board.cards(&project.id).map_err(|e| e.to_string())? {
+                if card.status == CardStatus::Running {
+                    if let Err(error) = self.recover_running_card(&card, proof) {
+                        eprintln!("Could not recover running card {}: {error}", card.id);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn recover_running_card(
+        &self,
+        card: &crate::board::Card,
+        proof: &Result<super::service_proof::Proof, super::service_proof::Reason>,
+    ) -> Result<(), String> {
+        let err = |e: crate::board::BoardError| e.to_string();
+        // Recipes and best-of runs keep their own recovery rules.
+        if card.recipe.is_some() || self.board.best_of_active(&card.id).map_err(err)? {
+            return Ok(());
+        }
+        for attempt in self.board.attempts(&card.id).map_err(err)? {
+            if attempt.finished_at.is_some()
+                || self
+                    .board
+                    .best_of_known(&card.id, &attempt.id)
+                    .map_err(err)?
+                || self.stopped_by_operator(&attempt)?
+            {
+                continue;
+            }
+            // External workers and older attempts have no tracked state:
+            // nothing proves that their worker ended. A confined command ends
+            // with its controller. The service proof covers the others, also
+            // an ACP agent, which is a child in the service control group.
+            let tracked = self
+                .board
+                .has_open_tracked_attempt(&attempt.id)
+                .map_err(err)?;
+            let confined = self.board.run_confined(&attempt.id).map_err(err)?;
+            if !tracked {
+                self.report_left_open(
+                    &attempt,
+                    "The controller cannot prove that its worker stopped after a restart",
+                )?;
+                continue;
+            }
+            let ends_with_controller =
+                confined == Some(true) && cfg!(any(target_os = "linux", target_os = "android"));
+            let proven = || -> Result<bool, String> {
+                let Ok(proof) = proof else { return Ok(false) };
+                let used = super::service_proof::attempt_directories(self, card, &attempt)?;
+                Ok(!used.is_empty() && used.iter().all(|directory| proof.covers(directory)))
+            };
+            if ends_with_controller || proven()? {
+                self.settle_attempt(&attempt, STOPPED_CONTROLLER, None)?;
+                continue;
+            }
+            let why = match confined {
+                None => "The controller has no record of how this run was confined, so it cannot prove that its commands stopped",
+                Some(false) => "This run could run commands outside the sandbox, so the controller cannot prove that they stopped",
+                Some(true) => "This platform cannot prove that the worker commands stopped",
+            };
+            let why = match proof {
+                Err(reason) => format!("{reason} {why}"),
+                Ok(_) => why.to_owned(),
+            };
+            self.report_left_open(&attempt, &why)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn resume_delegated_parent(
@@ -1112,11 +1484,19 @@ impl Controller {
         project_id: &str,
         tracked: &str,
         unattended: bool,
+        claim: &std::cell::OnceCell<String>,
     ) -> Result<(TickReport, Option<String>), String> {
         let mut claimed = None;
         let (report, _) =
             self.tick_with(project_id, Some(tracked), unattended, |card, attempt| {
-                if !self.reserve_agent_card(project_id, card, attempt, None, unattended)? {
+                if !self.reserve_agent_card(
+                    project_id,
+                    card,
+                    attempt,
+                    None,
+                    unattended,
+                    Some(claim),
+                )? {
                     return Err(AdmissionRefusal::waiting("no longer eligible"));
                 }
                 claimed = Some(attempt.to_owned());
@@ -1280,6 +1660,7 @@ impl Controller {
         attempt: &str,
         model_phase: Option<&str>,
         unattended: bool,
+        claimed: Option<&std::cell::OnceCell<String>>,
     ) -> Result<bool, String> {
         let Some(attempt) = self
             .dispatcher
@@ -1295,9 +1676,28 @@ impl Controller {
         else {
             return Ok(false);
         };
+        if let Some(claimed) = claimed {
+            let _ = claimed.set(attempt.id.clone());
+        }
+        self.record_resumed_session(&attempt.id, model_phase)?;
         super::reconcile(self)?;
         self.record_reservation(card, &attempt)?;
         Ok(true)
+    }
+
+    fn record_resumed_session(
+        &self,
+        attempt: &str,
+        model_phase: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(handoff) =
+            model_phase.and_then(|intent| serde_json::from_str::<PhaseHandoff>(intent).ok())
+        {
+            self.board
+                .record_run_session(attempt, &handoff.session_id)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub(super) fn reserve_assembly_card(
@@ -1326,7 +1726,7 @@ impl Controller {
         settings: &ProjectSettings,
         binding: &Pending,
         continuation: Option<(&str, &str)>,
-        claimed: Option<&Cell<bool>>,
+        claimed: Option<&std::cell::OnceCell<String>>,
         split_base: Option<&super::split_base::SplitBase>,
     ) -> Result<bool, String> {
         self.reconcile_before_dispatch(|_| ("unchanged".to_string(), false))?;
@@ -1348,8 +1748,9 @@ impl Controller {
             return Ok(false);
         };
         if let Some(claimed) = claimed {
-            claimed.set(true);
+            let _ = claimed.set(attempt.id.clone());
         }
+        self.record_resumed_session(&attempt.id, model_phase)?;
         super::reconcile(self)?;
         self.record_reservation(card, &attempt)?;
         Ok(true)
@@ -1363,6 +1764,7 @@ impl Controller {
         reviewer: &crate::sessions::Session,
         settings: &ProjectSettings,
         binding: &Pending,
+        claimed: Option<&std::cell::OnceCell<String>>,
     ) -> Result<bool, String> {
         let Some(attempt) = self
             .dispatcher
@@ -1379,6 +1781,9 @@ impl Controller {
         else {
             return Ok(false);
         };
+        if let Some(claimed) = claimed {
+            let _ = claimed.set(attempt.id.clone());
+        }
         super::reconcile(self)?;
         self.record_reservation(&admission.card_id, &attempt)?;
         Ok(true)
@@ -1508,7 +1913,9 @@ mod tests {
             .reserve_card(&project, &auto.id, "attempt-generic-stale-plan")
             .unwrap());
         assert!(c.board.attempts(&auto.id).unwrap().is_empty());
-        let (_, explicit) = c.tick_for(&project, &auto.id, false).unwrap();
+        let (_, explicit) = c
+            .tick_for(&project, &auto.id, false, &Default::default())
+            .unwrap();
         assert!(explicit.is_some());
     }
 
@@ -1788,7 +2195,8 @@ mod tests {
                 &preview,
                 &reviewer,
                 &settings,
-                &pending
+                &pending,
+                None
             )
             .unwrap());
         assert!(c

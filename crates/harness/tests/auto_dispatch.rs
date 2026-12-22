@@ -439,8 +439,15 @@ fn two_ready_cards_on_one_checkout_run_one_at_a_time_in_priority_order() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     gate.release();
     f.wait_until(&first, |status| status != CardStatus::Running);
-    f.sweep();
-    f.wait_until(&later, |status| status != CardStatus::Ready);
+    // The board records the terminal status before the worker drops its
+    // checkout guard. Drive the server's periodic sweeps until admission.
+    f.wait_until(&later, |status| {
+        if status == CardStatus::Ready {
+            f.sweep();
+            return false;
+        }
+        true
+    });
     assert_eq!(f.api.controller.board.attempts(&later).unwrap().len(), 1);
 }
 

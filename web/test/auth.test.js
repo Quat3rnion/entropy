@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs';
 import {needOf, needText, authReduce, initialAuth, gateOf, roleOf, principalOf, isSignInRoute, signInProblem, setupProblem, credentials} from '../src/lib/auth.js';
 import {api, post, probe, onUnauthorized} from '../src/lib/api.js';
 
-const {roles} = JSON.parse(readFileSync(new URL('./fixtures/controller-route-hints.json', import.meta.url)));
+const {roles} = JSON.parse(readFileSync(new URL('../../target/entropy-contracts/controller-route-hints.json', import.meta.url)));
 
 test('first matching route hint agrees with the controller for each role and concrete path', () => {
   for (const [role, {hints, cases}] of Object.entries(roles)) {

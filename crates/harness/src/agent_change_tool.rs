@@ -16,6 +16,10 @@ pub(crate) const EDIT: &str = "agent_edit";
 pub(crate) const DELETE: &str = "agent_delete";
 pub(crate) const TOOLS: [&str; 2] = [EDIT, DELETE];
 
+/// The batch rule for install proposals, in this domain's words: the agent
+/// loop refuses a batched exact call so the operator reviews one proposal.
+pub(crate) const INSTALL_BATCH_REFUSED: &str = "Other calls in this turn were handled normally; this install proposal did not run. Send just one request_install call with no other tool calls in your next model turn so the operator can review that exact proposal.";
+
 pub(crate) fn is_tool(tool: &str) -> bool {
     TOOLS.contains(&tool)
 }
@@ -23,6 +27,7 @@ pub(crate) fn is_tool(tool: &str) -> bool {
 pub(crate) fn exact_approval(tool: &str) -> bool {
     is_tool(tool)
         || tool == crate::chat_agent_create::NAME
+        || tool == crate::sandbox_install::NAME
         || crate::extension_change_tool::is_tool(tool)
 }
 
@@ -144,6 +149,9 @@ pub(crate) fn approval_role(tool: &str, preview: Option<&Value>) -> Result<Role,
     if crate::extension_change_tool::is_tool(tool) {
         return crate::extension_change_tool::approval_role(tool, preview);
     }
+    if tool == crate::sandbox_install::NAME {
+        return install_approval_role(preview);
+    }
     let invalid = || "The approval does not have a valid exact preview.".to_string();
     let preview = preview.and_then(Value::as_object).ok_or_else(invalid)?;
     let field = |key: &str| preview.get(key).unwrap_or(&Value::Null);
@@ -219,6 +227,67 @@ pub(crate) fn approval_role(tool: &str, preview: Option<&Value>) -> Result<Role,
         return Ok(Role::Operator);
     }
     Err(invalid())
+}
+
+/// The install preview `sandbox_install::prepare` stages: one exact package on
+/// one named workstation, resolved to the bytes that will run. A missing,
+/// widened, unpinned or redacted preview cannot be approved; a valid one needs
+/// a signed-in Operator, the same as agent-definition changes. The shape stays
+/// in lockstep with the panel review in `web/src/lib/agentChangeReview.js`.
+fn install_approval_role(preview: Option<&Value>) -> Result<Role, String> {
+    let invalid = || "The approval does not have a valid exact preview.".to_string();
+    let preview = preview.and_then(Value::as_object).ok_or_else(invalid)?;
+    let field = |key: &str| preview.get(key).unwrap_or(&Value::Null);
+    let keys = [
+        "kind",
+        "source",
+        "name",
+        "version",
+        "reason",
+        "project",
+        "agent",
+        "workstation",
+        "resolved",
+    ];
+    let nonblank = |key: &str| {
+        field(key)
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    let coordinates_match = ["source", "name", "version"].iter().all(|key| {
+        field("resolved")
+            .get(*key)
+            .is_some_and(|value| value == field(key))
+    });
+    if preview.len() != keys.len()
+        || !keys.iter().all(|key| preview.contains_key(*key))
+        || field("kind").as_str() != Some(crate::sandbox_install::NAME)
+        || !matches!(
+            field("source").as_str(),
+            Some("npm" | "pypi" | "crates.io" | "playwright" | "catalog")
+        )
+        || ![
+            "name",
+            "version",
+            "reason",
+            "project",
+            "agent",
+            "workstation",
+        ]
+        .iter()
+        .all(|key| nonblank(key))
+        || !field("resolved")
+            .as_object()
+            .is_some_and(|resolved| !resolved.is_empty())
+        || !coordinates_match
+        || serde_json::to_string(preview)
+            .map_err(|_| invalid())?
+            .to_ascii_lowercase()
+            .contains("[redacted")
+    {
+        return Err(invalid());
+    }
+    Ok(Role::Operator)
 }
 
 fn present_phase<'de, D: serde::Deserializer<'de>>(

@@ -11,7 +11,7 @@ async function mock(t, role, state, edits = false) {
   const path = `**/api/cards/${card.id}`;
   const calls = [];
   const verified = [
-    {id:'attempt-a', status:'verified', model:'model-a', checks:{regression:'passed', base:'passed'}, patch:patch('model-a'),
+    {id:'attempt-a', status:'verified', model:'model-a', checks:{regression:'passed', base:'passed', shared_tree:'failed'}, patch:patch('model-a'),
       spend:{known_usd:0.25, priced_calls:2, unpriced_calls:0}, duration_ms:1250},
     {id:'attempt-b', status:'verified', model:'model-b', checks:{regression:'passed'}, patch:patch('model-b'),
       spend:{known_usd:0, priced_calls:0, unpriced_calls:3}, duration_ms:3200},
@@ -76,7 +76,10 @@ module.exports = suite('m787', [
     const second = dialog().getByRole('article', {name:'Attempt 2'});
     await first.getByText('$0.25', {exact:true}).waitFor();
     await second.getByText('3 calls unpriced', {exact:true}).waitFor();
-    await second.getByText(/Base: not_run/).waitFor();
+    await first.getByText('Regression: passed. Base: passed. Shared tree: failed.', {exact:true}).waitFor();
+    assert.equal(await first.locator('[data-shared-tree-hint]').count(), 1);
+    await second.getByText('Regression: passed. Base: not_run. Shared tree: not_run.', {exact:true}).waitFor();
+    assert.equal(await second.locator('[data-shared-tree-hint]').count(), 0);
     assert.match(await first.locator('pre.udiff').innerText(), /\+model-a/);
     assert.match(await second.locator('pre.udiff').innerText(), /\+model-b/);
     const [a,b] = await Promise.all([first.boundingBox(), second.boundingBox()]);

@@ -1,7 +1,9 @@
 # Browser test battery
 
 Playwright (`playwright-core`) tests that drive headless Chromium against the built UI.
-Run from `web/`.
+Run from `web/`. The runner uses Cargo to generate the route catalogue and
+workflow fixtures in `../target/entropy-contracts/`. The scratch script
+builds the panel in `../target/entropy-web/` unless you set `SKIP_BUILD=1`.
 
 ```
 npm run test:browser                                   # BASE_URL, default http://127.0.0.1:18091/
@@ -20,7 +22,7 @@ API and must only target a scratch controller.
 ## Shared fake controller
 
 Suites do not call `page.route` for `/api`. They register fixtures through `fake-controller.cjs` by operation: the method and
-path template of the controller's route catalogue (`crates/harness/src/server/openapi.json`).
+path template of the controller's route catalogue (`target/entropy-contracts/openapi.json`).
 
 ```
 const {controller} = require('../fake-controller.cjs');
@@ -346,6 +348,14 @@ the echo confirmation before success, the keyboard path, the override note, the 
 state, a rejected save, and unsaved edits surviving a board poll. The `WRITE` test uses the real scratch controller: it
 switches a project from required/none to off/host through the UI, reads the settings back to prove persistence, and checks
 the read-only row on the Projects page shows the same posture.
+
+## Automatic retry
+
+`suites/auto-retry.cjs` covers the Automatic retry control in Control Center → Project workflow and the card history labels of
+`auto_retry.unblocked` and the `publish.base_*` events. The settings routes are a stateful mock that also sends the controller-owned
+`auto_retry_mark`, so the pass writes nothing. It checks the default (off), the note while auto-dispatch is off, one PATCH that holds only
+`auto_retry`, a refused save (the control returns to the saved value), the viewer and operator gating, and an older controller without
+the field.
 
 ## Pairing code (t_d49d563f)
 

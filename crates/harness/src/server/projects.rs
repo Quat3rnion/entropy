@@ -292,6 +292,27 @@ impl Api {
                     None => false,
                     _ => return bad("create_agents_md must be a boolean"),
                 };
+                match payload.get("record_origin") {
+                    Some(Value::Bool(true)) => {
+                        if create_agents_md
+                            || payload.get("initialize_git") == Some(&Value::Bool(true))
+                        {
+                            return bad(
+                                "record_origin applies only to an existing Git checkout without other options",
+                            );
+                        }
+                        return match crate::git_projects::locate_recording_origin(
+                            &self.controller.board,
+                            project_id,
+                            directory,
+                        ) {
+                            Ok(project) => ok(json!(project)),
+                            Err(err) => bad(&err.to_string()),
+                        };
+                    }
+                    None | Some(Value::Bool(false)) => {}
+                    _ => return bad("record_origin must be a boolean"),
+                }
                 match payload.get("initialize_git") {
                     Some(Value::Bool(true)) => {
                         return match self.controller.initialize_project_folder(
@@ -402,6 +423,9 @@ impl Api {
                     if payload.contains_key("auto_review_binding") {
                         return bad("auto_review_binding is set by the controller.");
                     }
+                    if payload.contains_key("auto_retry_mark") {
+                        return bad("auto_retry_mark is set by the controller.");
+                    }
                     let reviewer = match payload.get("auto_review_profile") {
                         None | Some(Value::Null) => None,
                         Some(Value::String(id)) => Some(id.to_owned()),
@@ -415,6 +439,11 @@ impl Api {
                                 project_id,
                                 mode,
                                 |instructions, settings, fmt| {
+                                    let mut payload = payload;
+                                    // A replacement keeps the saved choice.
+                                    payload
+                                        .entry("auto_retry")
+                                        .or_insert_with(|| json!(settings.auto_retry));
                                     apply_project_settings(
                                         instructions,
                                         settings,
@@ -459,6 +488,7 @@ impl Api {
                     "plan_mode": settings.plan_mode,
                     "auto_triage": settings.auto_triage,
                     "auto_dispatch": settings.auto_dispatch,
+                    "auto_retry": settings.auto_retry,
                     "session_naming_enabled": settings.session_naming_enabled,
                     "max_turns": settings.max_turns,
                     "unlimited_run_budget": settings.unlimited_run_budget,

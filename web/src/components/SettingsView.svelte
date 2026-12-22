@@ -26,6 +26,7 @@
   import ProjectPlanMode from './ProjectPlanMode.svelte';
   import ProjectAutoTriage from './ProjectAutoTriage.svelte';
   import ProjectAutoDispatch from './ProjectAutoDispatch.svelte';
+  import ProjectAutoRetry from './ProjectAutoRetry.svelte';
   import ProjectReviewer from './ProjectReviewer.svelte';
   import ProjectSandbox from './ProjectSandbox.svelte';
   import EnvironmentsPanel from './EnvironmentsPanel.svelte';
@@ -317,6 +318,7 @@
       {#key ui.project}
         <ProjectAutoTriage project={ui.project} />
         <ProjectAutoDispatch project={ui.project} />
+        <ProjectAutoRetry project={ui.project} />
         <ProjectSandbox project={ui.project} />
         <ProjectReviewer project={ui.project} />
       {/key}

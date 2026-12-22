@@ -11,7 +11,7 @@ use std::sync::Mutex;
 mod commands;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod process;
-pub(crate) use commands::{Permit, Scope, HOLD_TIMEOUT};
+pub(crate) use commands::{Permit, Scope, HOLD_TIMEOUT, STOPPED};
 
 const MAX_SECONDS: u64 = 86_400;
 const STALE_MS: i64 = 60_000;
@@ -407,11 +407,20 @@ impl Store {
         Ok(store)
     }
 
+    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        // A transaction rolls back when a panic drops it, so a poisoned
+        // connection stays usable.
+        Ok(self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     fn change<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>, i64) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut db = self.db.lock().map_err(error)?;
+        let mut db = self.lock()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(error)?;
@@ -562,7 +571,7 @@ impl Store {
         if !waited_tool(tool) || dispatch.is_empty() {
             return None;
         }
-        let db = self.db.lock().ok()?;
+        let db = self.lock().ok()?;
         // A formatter in the same call has its own ticket, tagged `:fmt:<n>`.
         let mut statement = db
             .prepare(&format!(
@@ -1422,5 +1431,42 @@ mod review_tests {
         drop(conn);
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    fn poison(run: impl FnOnce() + Send) {
+        std::thread::scope(|scope| assert!(scope.spawn(run).join().is_err()));
+    }
+
+    #[test]
+    fn a_panic_under_the_store_lock_leaves_the_store_usable() {
+        let dir = crate::controller::Controller::scratch("resource-poison");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE poison_probe(x)")
+            .unwrap();
+        poison(|| {
+            let mut conn = store.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO poison_probe VALUES (1)", [])
+                .unwrap();
+            panic!("injected panic");
+        });
+        store.capacity("build", 2).unwrap();
+        store.snapshot().unwrap();
+        let rows: i64 = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM poison_probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 }

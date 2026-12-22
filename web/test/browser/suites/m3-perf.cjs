@@ -1,7 +1,7 @@
 // M3 (audit 10caff9, t_1ad3b6e4): the reproducible baseline for "Reduce measured main-thread stalls and
 // request volume". Opt-in measurement suite: every test reports SKIP unless M3_MEASURE=1, so the default
 // battery stays untouched. Run it against a seeded scratch controller (scratch.sh with SKIP_BUILD=1 uses the
-// tracked web/dist, which is what the baseline must measure):
+// existing panel build in target/entropy-web):
 //   TMPDIR=/arboretum SUITES=m3-perf M3_MEASURE=1 M3_REPORT=<file.jsonl> test/browser/scratch.sh
 // Each measurement is one JSON line on stdout ("# m3 {...}") and appended to M3_REPORT when it is set.
 // The numbers are a baseline, not assertions: the assertions only catch a broken measurement (no rows, wrong

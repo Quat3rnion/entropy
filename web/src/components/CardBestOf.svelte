@@ -3,6 +3,7 @@
   import {api, enc, post} from '../lib/api.js';
   import {need, refreshBoard, refreshDetail, submit, ui} from '../lib/store.svelte.js';
   import {attemptChoices, attemptCost, bindingOptions, newBatchId, sharedBudget} from '../lib/best-of.js';
+  import {candidateChecks, sharedTreeHint} from '../lib/checks.js';
   import {redactText} from '../lib/format.js';
   import Combo from './Combo.svelte';
   import Dialog from './Dialog.svelte';
@@ -167,7 +168,8 @@
               <dt>Cost</dt><dd>{attemptCost(a.spend)}</dd>
               <dt>Duration</dt><dd>{a.duration_ms == null ? 'Not recorded' : `${(a.duration_ms / 1000).toFixed(1)} s`}</dd>
             </dl>
-            <p class="hint">Regression: {a.checks?.regression ?? 'not_run'}. Base: {a.checks?.base ?? 'not_run'}.</p>
+            <p class="hint">{candidateChecks(a.checks).map(c => `${c.label}: ${c.state}.`).join(' ')}</p>
+            {#if sharedTreeHint(a.checks)}<p class="hint" data-shared-tree-hint>{sharedTreeHint(a.checks)}</p>{/if}
             {#if a.error}<p class="note warn wrap-any">{redactText(a.error)}</p>{/if}
             {#if a.patch != null}<GitDiff patch={a.patch} truncated={a.truncated} />
             {:else}<p class="hint">No diff recorded.</p>{/if}

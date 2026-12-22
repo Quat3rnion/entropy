@@ -528,6 +528,15 @@ pub struct ProjectSettings {
     /// The background sweep starts every Ready card while capacity allows.
     /// On by default, also for projects saved before this setting existed.
     pub auto_dispatch: bool,
+    /// Retry a card automatically when the code knows its run failed for a
+    /// cause that another attempt can correct. Off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_retry: bool,
+    /// Controller-owned: the board event sequence at which `auto_retry` was
+    /// last turned on. Earlier blocks are not retried.
+    #[doc(hidden)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_retry_mark: Option<i64>,
     /// New untitled operator chats get a title from the configured naming
     /// model. Opt-out: on by default, also for projects saved before this
     /// setting existed.
@@ -570,6 +579,8 @@ impl Default for ProjectSettings {
             plan_mode: false,
             auto_triage: true,
             auto_dispatch: true,
+            auto_retry: false,
+            auto_retry_mark: None,
             session_naming_enabled: true,
             unlimited_run_budget: false,
             max_turns: Self::DEFAULT_MAX_TURNS,
@@ -696,6 +707,9 @@ pub(crate) struct Sandbox {
     /// per-agent rules and grants key on this name; `None` applies only
     /// the project-level rules and no grants.
     pub agent: Option<String>,
+    /// The private temporary directory of one verification check. A host
+    /// command gets it as `TMPDIR`; a confined command has its own `/tmp`.
+    pub check_tmp: Option<PathBuf>,
 }
 
 pub(crate) struct WorkerOutput {
@@ -1131,6 +1145,8 @@ pub(crate) fn reserved_env(name: &str) -> bool {
                 | "HOME"
                 | "TMPDIR"
                 | "CARGO_HOME"
+                | "CARGO_INSTALL_ROOT"
+                | "CARGO_NET_OFFLINE"
                 | "CARGO_TARGET_DIR"
                 | "RUSTUP_HOME"
                 | "RUSTUP_TOOLCHAIN"
@@ -1273,7 +1289,10 @@ impl Sandbox {
     pub(crate) fn seed_target(&self, root: &Path, name: &str) -> Result<(), String> {
         if let Some(inputs) = &self.verification_inputs {
             let seed = inputs.join("target");
-            if self.trusted_worktree(root) && seed.is_dir() {
+            if (name == "target" || self.settings.sandbox.mode == Mode::Off)
+                && self.pinned_build_tree(root)
+                && seed.is_dir()
+            {
                 // Worker commands reuse their own private build. A verifier
                 // checkout must never accept a pre-existing target instead.
                 if name == "target" && root.join(name).symlink_metadata().is_ok_and(|m| m.is_dir())
@@ -1300,7 +1319,7 @@ impl Sandbox {
         let Some(inputs) = &self.verification_inputs else {
             return Ok(());
         };
-        if !self.trusted_worktree(root) {
+        if !self.pinned_build_tree(root) {
             return Ok(());
         }
         let seed = inputs.join("web/node_modules");
@@ -1340,11 +1359,16 @@ impl Sandbox {
     // Never grant host execution to the enrolled checkout itself. Check the
     // reverse link too: a candidate can write a plausible .git file.
     pub(crate) fn trusted_worktree(&self, root: &Path) -> bool {
+        self.settings.sandbox.mode == Mode::Off && self.pinned_build_tree(root)
+    }
+
+    // A private copy of the operator's dependency inputs does not require
+    // permission to execute on the host. Keep all other pin checks intact.
+    fn pinned_build_tree(&self, root: &Path) -> bool {
         let Some(pinned) = &self.trusted_checkout else {
             return false;
         };
         if !cfg!(target_os = "linux")
-            || self.settings.sandbox.mode != Mode::Off
             || !self.settings.sandbox.workspace.is_trusted_local()
             || self.settings.network_forbidden()
             || self.settings.plan_mode
@@ -1925,7 +1949,20 @@ impl Sandbox {
                 Ok((child, plan))
             }
             SpawnDecision::Unconfined { root, reason } => {
-                let child = Self::unconfined_command(&root, program, args, "target")
+                let mut command = Self::unconfined_command(&root, program, args, "target");
+                // Its own session, so that the owner of a server can end the
+                // processes that the server starts.
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                unsafe {
+                    use std::os::unix::process::CommandExt;
+                    command.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let child = command
                     .envs(secrets.iter().copied())
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -2156,8 +2193,12 @@ impl Sandbox {
             } else {
                 Self::unconfined_command(&root, program, args, target)
             };
-        if trusted {
+        if let Some(tmp) = &self.check_tmp {
+            command.env("TMPDIR", tmp);
+        } else if trusted {
             command.env("TMPDIR", crate::types::scratch_root());
+        }
+        if trusted {
             if let Some(inputs) = &self.verification_inputs {
                 command.env("ENTROPY_WEB_MODULES", inputs.join("web/node_modules"));
                 command
@@ -2167,24 +2208,7 @@ impl Sandbox {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if permit.is_some() {
-            use std::os::unix::process::CommandExt;
-            let parent = std::process::id() as libc::pid_t;
-            // This stops the group leader if the controller dies. Commands
-            // run in a PID namespace on the normal confined path.
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::setsid() < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::getppid() != parent {
-                        return Err(std::io::Error::other("controller exited"));
-                    }
-                    Ok(())
-                });
-            }
+            supervise_group(&mut command);
         }
         let (output, interrupted) = command_output(
             command.envs(secrets.iter().copied()),
@@ -2810,12 +2834,33 @@ impl Sandbox {
             .arg("CARGO_TARGET_DIR")
             .arg(root.join(target));
         if let Some(workstation) = workstation {
+            // Offline builds use the mounted cache, but installed tools must
+            // still go to the agent's writable, persistent home.
             let cargo_home = workstation.home_mount().join(".cargo");
-            plan.env.insert(
-                "CARGO_HOME".to_string(),
-                cargo_home.to_string_lossy().into_owned(),
-            );
-            command.arg("--setenv").arg("CARGO_HOME").arg(cargo_home);
+            let key = if network {
+                "CARGO_HOME"
+            } else {
+                "CARGO_INSTALL_ROOT"
+            };
+            plan.env
+                .insert(key.into(), cargo_home.to_string_lossy().into_owned());
+            command.arg("--setenv").arg(key).arg(cargo_home);
+        }
+        if !network {
+            // Keep the mounted registry and git cache visible. The persistent
+            // home may have no index and cannot fetch one without a network.
+            plan.env.insert("CARGO_NET_OFFLINE".into(), "true".into());
+            command.args(["--setenv", "CARGO_NET_OFFLINE", "true"]);
+        }
+        if target == "target" && self.verification_inputs.is_some() && self.pinned_build_tree(root)
+        {
+            for (name, value) in [
+                ("CARGO_PROFILE_TEST_DEBUG", "0"),
+                ("CARGO_INCREMENTAL", "0"),
+            ] {
+                plan.env.insert(name.into(), value.into());
+                command.args(["--setenv", name, value]);
+            }
         }
         // The home variables above point at the sandbox's copies of the
         // controller's configured toolchain paths, never at its real home.
@@ -3332,6 +3377,125 @@ impl Invocation {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn supervise_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id() as libc::pid_t;
+    // Stop the group leader if the controller dies before group registration.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::other("controller exited"));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn install_output(
+    command: &mut Command,
+    cancellation: Option<&crate::subagents::Cancellation>,
+    permit: &crate::resource_guard::Permit,
+) -> Result<Output, String> {
+    supervise_group(command);
+    let (output, interrupted) = command_output(command, cancellation, Some(permit), true)
+        .map_err(|e| format!("Installer failed: {e}"))?;
+    if let Some(reason) = interrupted.or_else(|| permit.stop_reason()) {
+        return Err(reason.to_owned());
+    }
+    Ok(output)
+}
+
+/// Test seam: end the collection of the next command on this thread, once its
+/// output pipes are closed, with a panic (true) or an error (false).
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+thread_local! {
+    static COLLECT_FAULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Process groups that did not empty when they were stopped. Settlement must
+/// not close an attempt while one of them has a member.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static STRAGGLERS: std::sync::Mutex<Vec<crate::resource_guard::process::Group>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Stop a group within `limit`; remember it when it does not empty.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn stop_group(
+    group: crate::resource_guard::process::Group,
+    limit: std::time::Duration,
+) -> bool {
+    if group.stop_within(limit).is_ok() {
+        return true;
+    }
+    STRAGGLERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(group);
+    false
+}
+
+/// True while a process that could not be stopped is still alive.
+pub(crate) fn stragglers_alive() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut groups = STRAGGLERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        groups.retain(|group| !group.is_empty().unwrap_or(false));
+        !groups.is_empty()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    false
+}
+
+/// A spawned command. Every way out of its collection that did not reap it,
+/// an error or a panic, ends its process group and reaps it. A confined
+/// command's launcher runs with `--die-with-parent`, so its death ends the
+/// processes inside. Windows uses its Job object instead.
+#[cfg(not(windows))]
+struct Spawned {
+    child: Child,
+    collected: bool,
+}
+
+#[cfg(not(windows))]
+impl std::ops::Deref for Spawned {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+#[cfg(not(windows))]
+impl std::ops::DerefMut for Spawned {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        if self.collected {
+            return;
+        }
+        // The unreaped leader still owns the group ID. Wait for the members
+        // to end; failures are ignored because a drop must not panic.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Ok(group) = crate::resource_guard::process::Group::observe(self.child.id()) {
+            stop_group(group, std::time::Duration::from_secs(30));
+        }
+        signal_command(&self.child, true);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn command_output(
     cmd: &mut Command,
     cancellation: Option<&crate::subagents::Cancellation>,
@@ -3414,6 +3578,11 @@ fn command_output(
             crate::windows_exec::write_script(&mut child, &script.text);
         }
     }
+    #[cfg(not(windows))]
+    let mut child = Spawned {
+        child,
+        collected: false,
+    };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let group = if let Some(permit) = permit {
         let prepare = || {
@@ -3432,6 +3601,11 @@ fn command_output(
             Err(err) => {
                 signal_command(&child, true);
                 let _ = child.wait();
+                // `wait_stopped` can have reaped the child: do not signal again.
+                #[cfg(not(windows))]
+                {
+                    child.collected = true;
+                }
                 return Err(err);
             }
         }
@@ -3452,6 +3626,9 @@ fn command_output(
         let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         use std::io::Read;
         std::thread::scope(|scope| {
+            // Owned here, so that a way out ends the command before the scope
+            // waits for the pipe readers.
+            let mut child = child;
             let output = scope.spawn(move || {
                 let mut buf = Vec::new();
                 stdout.read_to_end(&mut buf).map(|_| buf)
@@ -3463,6 +3640,13 @@ fn command_output(
             let mut terminating = None;
             let mut resource_checked = std::time::Instant::now();
             let status = loop {
+                #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+                if output.is_finished() && errors.is_finished() {
+                    if let Some(panic) = COLLECT_FAULT.take() {
+                        assert!(!panic, "injected collection panic");
+                        return Err(std::io::Error::other("injected collection error"));
+                    }
+                }
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 if terminating.is_none() && exited_unreaped(&child)? {
                     // Kill background descendants in this group before releasing
@@ -3540,6 +3724,7 @@ fn command_output(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             };
+            child.collected = true;
             #[cfg(windows)]
             if let Some(job) = &mut job {
                 // Closing the last job handle ends any descendant still alive, so
@@ -3653,6 +3838,64 @@ mod tests {
             assert_eq!(out.stdout, b"out");
             assert_eq!(out.stderr, b"err");
         }
+    }
+
+    /// Live members of the process group `leader`.
+    #[cfg(target_os = "linux")]
+    fn group_members(leader: i32) -> Vec<i32> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| {
+                let pid: i32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let mut parts = stat.rsplit_once(") ")?.1.split_whitespace();
+                let live = !matches!(parts.next()?, "Z" | "X");
+                (live && parts.nth(1)?.parse() == Ok(leader)).then_some(pid)
+            })
+            .collect()
+    }
+
+    /// A shell that closes its pipes and keeps a background writer alive.
+    #[cfg(target_os = "linux")]
+    fn abandoned_writer(panic: bool) {
+        let dir = crate::types::scratch_root().join(format!("reap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo $$ > leader; (while :; do echo x >> log; sleep 0.02; done) >/dev/null 2>&1 & exec >/dev/null 2>&1; wait",
+        ])
+        .current_dir(&dir);
+        super::COLLECT_FAULT.set(Some(panic));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::command_output(&mut cmd, None, None, true)
+        }));
+        assert!(match &result {
+            Err(_) => panic,
+            Ok(result) => !panic && result.is_err(),
+        });
+        let leader = std::fs::read_to_string(dir.join("leader"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let left = group_members(leader);
+        // Clean up before the assertion, so that a failure leaves nothing.
+        unsafe { libc::kill(-leader, libc::SIGKILL) };
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(left.is_empty(), "still alive: {left:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_collection_error_leaves_no_live_process_of_the_command() {
+        abandoned_writer(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_collection_panic_leaves_no_live_process_of_the_command() {
+        abandoned_writer(true);
     }
 
     fn sandbox_with(workspace: WorkspaceMode, mode: Mode) -> Sandbox {
@@ -4827,6 +5070,27 @@ mod web_seed_tests {
             worktree,
             sandbox,
         }
+    }
+
+    #[test]
+    fn confined_worker_gets_private_dependencies_without_host_execution() {
+        let mut fixture = fixture();
+        fixture.sandbox.settings.sandbox.mode = Mode::Required;
+        fixture.inputs.write("target/debug/deps/fixture", "cached");
+        let root = &fixture.worktree;
+        assert!(!fixture.sandbox.trusted_worktree(root));
+        fixture.sandbox.seed_target(root, "target").unwrap();
+        fixture.seed().unwrap();
+        let private = root.join("target/debug/deps/fixture");
+        assert_eq!(std::fs::read_to_string(&private).unwrap(), "cached");
+        std::fs::write(&private, "worker").unwrap();
+        fixture.sandbox.seed_target(root, "target").unwrap();
+        assert_eq!(std::fs::read_to_string(&private).unwrap(), "worker");
+        assert_eq!(fixture.inputs.read("target/debug/deps/fixture"), "cached");
+        assert!(root.join("web/node_modules/pkg/index.js").is_file());
+        assert!(!fixture.sandbox.trusted_worktree(root));
+        fixture.sandbox.seed_target(root, ".verify-target").unwrap();
+        assert!(!root.join(".verify-target").exists());
     }
 
     #[test]

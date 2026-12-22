@@ -4,6 +4,10 @@ mod admission;
 mod dispatch;
 mod execute;
 mod handoff;
+mod service_proof;
+#[cfg(test)]
+pub(crate) use service_proof::with_test_host;
+pub(crate) use service_proof::{prove_at_start, record_instance, settle_record, Host};
 pub(crate) mod split_base;
 mod state;
 
@@ -17,7 +21,10 @@ pub(crate) use execute::{
 };
 pub use execute::{run_card, CardRunOutcome, CardRunPolicy};
 pub(crate) use handoff::handoff_publication;
-pub(crate) use state::{close_in, initialize, project_dispatch_failure_in, start_in, Exit};
+pub(crate) use state::{
+    close_in, confined_in, initialize, initialize_run_record, open_in, project_dispatch_failure_in,
+    project_unknown_in, record_session_in, session_in, start_in, weaken_in, Exit,
+};
 
 pub(crate) fn reconcile(controller: &crate::controller::Controller) -> Result<(), String> {
     state::reconcile(

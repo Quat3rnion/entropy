@@ -2,7 +2,6 @@
 """Check wiki Markdown against the source catalogues without building Entropy."""
 
 import argparse
-import json
 from pathlib import Path
 import re
 import sys
@@ -74,7 +73,15 @@ def catalogues():
     for name in ("install", "backup", "restore"):
         env.update(re.findall(rf"\$\{{({ENV})(?=[:}}])", text(ROOT / f"scripts/{name}.sh")))
 
-    paths = json.loads(text(HARNESS / "server/openapi.json"))["paths"]
+    # Read the route macros directly. Native launch controls are not panel APIs.
+    server = HARNESS / "server"
+    sources = [server / "routes.rs", *sorted((server / "routes").glob("*.rs"))]
+    paths = {
+        path for source in sources
+        for path in re.findall(
+            r'"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)",\s*"(/api/[^"\s]+)",(?!\s*NativeLaunchCredential)',
+            text(source).split("#[cfg(test)]", 1)[0])
+    }
     routes = [
         re.compile("/".join(r"[^/]+" if part.startswith("{") else re.escape(part)
                             for part in path.split("/")))
@@ -84,6 +91,7 @@ def catalogues():
     # tools. schemas() uses Builtin::name, including delegated board tool names.
     tools = rust_names(text(HARNESS / "tools.rs"), "pub fn name(self)")
     tools |= rust_names(text(HARNESS / "board_tools.rs"), "pub fn name(self)")
+    tools.update(re.findall(r'const NAME: &str = "(\w+)"', text(HARNESS / "sandbox_install.rs")))
     editor = text(HARNESS / "editor_chat.rs").split("const TOOLS:", 1)[1]
     tools.update(re.findall(r'"(\w+)"', editor.split("=", 1)[1].split(";", 1)[0]))
     tools.update(re.findall(r'const TOOL: &str = "(\w+)"', text(HARNESS / "goals/heartbeat.rs")))

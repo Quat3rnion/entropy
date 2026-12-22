@@ -9,7 +9,7 @@ const origin = 'https://github.com';
 
 async function fixture(t, role, required = true) {
   const fake = controller(t.page, 'github-connection');
-  const hints = require('../../fixtures/controller-route-hints.json').roles[role].hints;
+  const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles[role].hints;
   await fake.json('GET /api/auth/state', {required, has_users: true, env_forced: false, principal: {id: role, name: role, role}, route_hints: hints});
   await fake.json('GET /api/projects/{project}/forge/source', {github: 'example/app', connected: null});
   return fake;

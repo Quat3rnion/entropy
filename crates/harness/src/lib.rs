@@ -22,6 +22,8 @@ pub mod boards;
 pub mod browser;
 mod browser_proxy;
 pub mod budget;
+#[cfg(test)]
+mod card_flow_tests;
 pub mod card_run;
 mod card_run_lifecycle;
 mod chat_agent_create;
@@ -39,6 +41,8 @@ mod codex_version;
 pub mod command;
 pub mod compaction;
 pub mod concurrency;
+#[cfg(test)]
+mod contract_output;
 pub mod controller;
 mod custom_commands;
 pub mod delegation;
@@ -199,6 +203,7 @@ mod run_context;
 mod run_services;
 mod run_wiring;
 pub mod sandbox;
+mod sandbox_install;
 #[cfg(test)]
 mod scale611_tests;
 pub mod scheduler;

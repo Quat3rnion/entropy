@@ -53,7 +53,7 @@ async function fanOut(t, parent = 'ses-m773p') {
   await nest(t, 'c-grep', 'tool_call', {id: 'g1', name: 'grep', arguments: {pattern: 'TODO'}});
 }
 
-// The controller answers an injection with the stored Injection (crates/harness/src/server/openapi.json, schema Injection).
+// The controller answers an injection with the stored Injection (target/entropy-contracts/openapi.json, schema Injection).
 const injected = r => { const b = r.request().postDataJSON() ?? {}; return {id: 'inj-m773', session_id: r.params.session, kind: b.kind ?? 'stop', text: b.text ?? '', state: 'delivered', created_at: '2026-12-01T10:00:00Z'}; };
 
 module.exports = suite('m773', [

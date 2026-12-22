@@ -11,7 +11,7 @@ PREFIX=/opt/entropy ENTROPY_STATE_DIR=/var/lib/entropy ./scripts/install.sh
 ```
 
 The script builds release binaries, installs `entropy` and `entropy-server`,
-copies `web/dist` when present, creates the state directory, and writes a
+builds and installs the panel, creates the state directory, and writes a
 systemd unit. Start with:
 
 ```sh
@@ -350,6 +350,75 @@ local adapter runs without outbound access. A local-only project refuses any
 hosted fallback; an offline project refuses all hosted inference and network
 tools. Tool egress is configured independently from inference routing.
 
+## One-time sandbox installs on Linux
+
+Use `request_install` when an agent needs a tool in its persistent project
+workstation. Add an explicit project-specific Allow rule for `request_install`
+to the agent's ordered permission policy. A default Allow is not enough. The
+agent, profile and parent policies must all permit the request. Even with
+an Allow rule, a signed-in Operator, Admin or Owner must approve the exact
+proposal once. The normal approval window applies. An expired proposal
+cannot start an installation.
+
+The controller uses `/usr/bin/python3` with a clean environment. It stages
+files outside the checkout, checks the result and moves the directory into
+the workstation home without replacing an existing directory. The tool
+returns the install path. It does not update the system `PATH`. Public
+downloads are unavailable for offline and local-only projects.
+
+Public registries require Python 3.11 or later. Review the exact top-level
+package and version. Dependencies are resolved at install time, not listed
+in the approval. Do not approve a package if you do not trust its dependencies.
+
+- `npm` verifies registry integrity hashes and does not run lifecycle scripts.
+  Packages that require post-install steps or missing peer dependencies may not work.
+- `pypi` accepts compatible wheels only. It checks SHA-256 and does not
+  build source distributions. Use the returned Python library path or the
+  console scripts under `bin/`.
+- `crates.io` requires a Rust toolchain, bubblewrap, and a CLI crate with
+  a published `Cargo.lock`. Only checksummed crates.io dependencies are
+  accepted. Cargo and build scripts run without network access, with
+  read-only sources and up to 2 GiB of private build space. An install
+  that needs more space or an unsupported dependency fails.
+
+The registry helpers have local fixture tests:
+`python3 scripts/test-install-registries.py` and
+`python3 scripts/test-install-bundles.py`. To test a real Chromium download
+and browser launch in a scratch workstation, set `ENTROPY_TEST_INPUTS` to
+the trusted inputs directory and run `cargo test --locked -p harness --test
+m106_extension_skill_tools sandbox_install_browser_smoke -- --ignored`.
+
+For a local bundle, use source `catalog`. Under the controller state
+directory, put the tar archive in
+`bundles/<project>/archives/catalog/`. Create
+`bundles/<project>/catalogs/catalog.json`. For example:
+
+```json
+{
+  "catalog": "catalog",
+  "entries": {
+    "formatter": {
+      "1.0.0": {
+        "archive": "formatter.tar.gz",
+        "sha256": "<replace with the 64 lowercase hex digits from sha256sum>"
+      }
+    }
+  }
+}
+```
+
+Keep these files outside worker mounts. Only the controller administrator
+should be able to change them. The controller verifies the hash of the bytes
+it extracts. Use regular files and directories, not hard links or devices.
+The archive limit is 512 MiB. The extracted limit is 2 GiB and 100,000
+entries. The workstation quota also applies.
+
+For the pinned Linux x64 Playwright browser, select source `playwright`,
+name `chromium-headless-shell` and revision `1208`. The controller checks
+the project's trusted `web/node_modules/playwright-core/browsers.json` in
+the verification inputs below. It gets Chrome for Testing 145.0.7632.6 from
+the official source. The host must provide the browser's shared libraries.
+
 ## Optional verification inputs for trusted local projects
 
 On Linux, the controller can use a read-only compiler cache and run web
@@ -415,7 +484,15 @@ cargo clean -p harness -p entropy-cli -p entropy-server -p entropy-client \
 
 Copy the remaining directory to the inputs directory. Never seed from a
 worker or a candidate. Refresh it after dependency or toolchain changes.
-Workers get private copies. Each default verification uses a separate
+Workers in pinned linked worktrees get private copies, including workers
+that run in the Linux sandbox. This does not give them host access. When
+the sandbox blocks network access, Cargo uses the controller's read-only
+registry and Git caches in offline mode. Populate the caches on the host
+with `cargo fetch --locked` before using new dependencies. Keep the supplied
+`CARGO_HOME`, `CARGO_TARGET_DIR` and `TMPDIR` in worker commands. Cargo
+installs still go to the agent's persistent workstation home.
+
+Each default verification uses a separate
 `.verify-target` and runs the tests again. The web checks use the same
 pinned dependencies and run before Rust for eligible web-only changes.
 
@@ -424,6 +501,15 @@ verification inputs directory. Only the default Cargo check in a trusted
 linked worktree requests a 30-minute build hold. The controller rejects the
 request if its maximum is lower. Remove the file to use the default hold.
 Worker commands and web checks keep their normal limits.
+
+Specialist workers always run in a sandbox. If your tests must start their
+own sandbox, you can let the independent verifier run the default Cargo
+suite on the host. This gives candidate code the controller user's access.
+Only for a trusted project with the checkout pin and settings above, create
+an empty `trusted-specialist-verification` file in its private verification
+inputs directory. This also applies to the web checks that precede Cargo.
+It does not change worker commands or enable custom verification commands
+on the host. Remove the file to withdraw this permission for future runs.
 
 ### Structured automatic triage
 
@@ -435,20 +521,27 @@ output budget for reasoning and the decision. The controller
 still validates the decision. It does not retry a rejected schema request
 without the schema. Remove the entry to disable it for future cards.
 
-### Automatic worker connection recovery
+### Automatic worker and reviewer connection recovery
 
 For local OpenAI-compatible workers, map a project ID to a provider ID in
 `worker-connection-recovery.json` in the controller state directory. Example:
 `{"prj-example":"prv-example"}`. Remove the entry to disable it for new runs.
 
-For that pair, automatic workers keep reconnecting after a confirmed unsent
+For that pair, automatic workers and automatic reviewers keep reconnecting after a confirmed unsent
 connection failure. There is no reconnect count or time limit. The delay
 increases from one second to a maximum of ten seconds between attempts.
 The normal run limits still apply.
 The worker releases the provider slot during backoff and rechecks permission,
 credentials, cancellation and spending before sending. It does not retry a
 timeout, an uncertain send or a provider response. This does not restart a
-blocked card or change chat, triage or review requests.
+blocked card or resume a review that already stopped for an operator.
+
+An automatic review keeps the same claim, candidate and model. It releases
+the provider slot between attempts and checks the candidate, session,
+permissions, credentials and spending again before sending. Remove the
+project entry to stop further automatic review reconnects. A controller
+restart does not replay a claimed review. Manual reviews remain one-shot.
+Chat and triage keep their existing retry policies.
 
 ## Stop, rollback and restore
 

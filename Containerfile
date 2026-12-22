@@ -24,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     groupadd --gid 10001 entropy && \
     useradd --uid 10001 --gid entropy --home-dir /var/lib/entropy --no-create-home entropy && \
     install -d -m 0700 -o entropy -g entropy /var/lib/entropy
-COPY --from=panel /src/web/dist /opt/entropy/web
+COPY --from=panel /src/target/entropy-web /opt/entropy/web
 COPY --from=controller /entropy-server /usr/local/bin/entropy-server
 COPY LICENSE /usr/share/doc/entropy/LICENSE
 COPY THIRD_PARTY_NOTICES.md /usr/share/doc/entropy/THIRD_PARTY_NOTICES.md

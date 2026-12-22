@@ -2,8 +2,11 @@ use super::*;
 use crate::agent::{InferenceRouter, ModelResponse, ScriptedModel, ToolCall};
 use crate::agents::{AgentDefinition, AgentScope};
 use crate::auto_triage::decision::Decision;
+use crate::board::review::automation::Admission;
 use crate::fixture::DisposableRepo;
 use crate::profiles::ProfileConfig;
+use crate::sessions::SessionStatus;
+use std::path::Path;
 
 struct Fixture {
     c: Arc<Controller>,
@@ -81,6 +84,88 @@ impl Fixture {
             ..Default::default()
         }
     }
+}
+
+fn partial_handoff(finish: bool) {
+    let f = Fixture::new();
+    let card =
+        f.c.board
+            .create_triage_card(&f.project, "Implement the counter and its display", "", 1)
+            .unwrap();
+    let claim = f.c.board.claim_auto_triage(&card).unwrap().unwrap();
+    let decision = Decision::parse(r#"{"kind":"single","specification":{"goal":"Implement the counter and display","approach":"Update both files","acceptance_checks":["Increment the counter","Display the counter"]}}"#).unwrap();
+    f.c.board.apply_auto_triage(&claim, &decision).unwrap();
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            let mut replies = vec![
+                ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "counter".into(),
+                    name: "attributed_edit".into(),
+                    arguments: json!({"path":"app.rs","old_string":"a + b","new_string":"a + b + 1"}),
+                }]),
+                ModelResponse::Text(
+                    "Implemented the core. **Not run / follow-up slice**: display.".into(),
+                ),
+            ];
+            if finish {
+                replies.push(ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "display".into(),
+                    name: "attributed_edit".into(),
+                    arguments: json!({"path":"display.rs","after":"fn display(n: i32) { println!(\"{n}\"); }\n"}),
+                }]));
+                replies.push(ModelResponse::Text("IMPLEMENTED 1: app.rs increments the counter.\nIMPLEMENTED 2: display.rs prints the count.".into()));
+            } else {
+                replies.push(ModelResponse::Text(
+                    "IMPLEMENTED 1: app.rs increments the counter.".into(),
+                ));
+            }
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(replies))])
+        })),
+        ..Default::default()
+    };
+    let result =
+        f.c.auto_sweep_project(&f.project, &f.settings, &policy)
+            .unwrap()
+            .remove(0);
+    assert_eq!(f.c.board.attempts(&card.id).unwrap().len(), 1);
+    if !finish {
+        assert_eq!(result.status, "blocked", "{result:?}");
+        assert!(result.error.unwrap().contains("every acceptance check"));
+        assert!(f
+            .c
+            .board
+            .autonomous_review_admission(&card.id)
+            .unwrap()
+            .is_none());
+        return;
+    }
+    assert_eq!(result.status, "review", "{result:?}");
+    let admission =
+        f.c.board
+            .autonomous_review_admission(&card.id)
+            .unwrap()
+            .unwrap();
+    assert!(
+        crate::verifier::git(
+            &f.repo.root,
+            &[
+                "show",
+                &format!("{}:display.rs", admission.candidate_revision)
+            ]
+        )
+        .is_ok(),
+        "partial candidate reached review"
+    );
+}
+
+#[test]
+fn partial_handoff_continues_the_same_attempt_before_verification() {
+    partial_handoff(true);
+}
+
+#[test]
+fn partial_handoff_without_progress_stops_before_verification() {
+    partial_handoff(false);
 }
 
 #[test]
@@ -685,4 +770,962 @@ fn a_panicked_worker_before_reservation_reports_a_waiting_refusal() {
             .all(|n| n.card_id.as_deref() != Some("card-settle-before")),
         "a pre-reservation panic is a refusal, not a persisted failure"
     );
+}
+
+// Recovery of work that a stopped controller or a failed worker left behind.
+
+fn reopen(c: Arc<Controller>) -> Arc<Controller> {
+    let dir = c.dir.clone();
+    assert_eq!(Arc::strong_count(&c), 1, "the old controller must be gone");
+    drop(c);
+    Arc::new(Controller::open_fixture(&dir, 1).unwrap())
+}
+
+fn ready_card(c: &Controller, project: &str, title: &str) -> String {
+    let card = c.board.create_card(project, title, "", 1, &[]).unwrap();
+    c.board.ready(&card.id).unwrap();
+    card.id
+}
+
+fn reserve(c: &Controller, project: &str, card: &str) -> String {
+    let attempt = format!("attempt-{}", uuid::Uuid::new_v4());
+    assert!(c
+        .reserve_agent_card(project, card, &attempt, None, false, None)
+        .unwrap());
+    attempt
+}
+
+fn notes(c: &Controller, card: &str, title: &str) -> usize {
+    c.notifications
+        .list(false)
+        .unwrap()
+        .iter()
+        .filter(|n| n.title == title && n.card_id.as_deref() == Some(card))
+        .count()
+}
+
+fn assert_outcome_unknown(c: &Controller, card: &str, attempt: &str, reason: &str) {
+    assert_eq!(c.board.card(card).unwrap().status, CardStatus::Blocked);
+    let attempts = c.board.attempts(card).unwrap();
+    assert!(attempts
+        .iter()
+        .any(|a| a.id == attempt && a.finished_at.is_some()));
+    let blocks = c.board.blocks(card).unwrap();
+    assert!(
+        blocks.iter().any(|b| b.reason.contains(reason)),
+        "{blocks:?}"
+    );
+    let events = c.board.events(card).unwrap();
+    for kind in ["attempt.run_outcome", "attempt.released"] {
+        assert_eq!(
+            events.iter().filter(|e| e.kind == kind).count(),
+            1,
+            "{kind}"
+        );
+    }
+    let worker = c.lifecycle.run_for_attempt(attempt).unwrap().unwrap();
+    assert!(!c.lifecycle.needs_terminal(&worker.id).unwrap());
+    assert_eq!(consecutive_failures(&c.board, card).unwrap(), 1);
+    assert_eq!(notes(c, card, "Attempt outcome unknown"), 1);
+}
+
+#[test]
+fn startup_blocks_a_stranded_attempt_and_unblock_starts_a_new_one() {
+    let f = Fixture::new();
+    let card = ready_card(&f.c, &f.project, "Stranded");
+    let other = ready_card(&f.c, &f.project, "Waiting");
+    let attempt = reserve(&f.c, &f.project, &card);
+    let session =
+        f.c.sessions
+            .create_card_profile("worker", &f.c.board.card(&card).unwrap())
+            .unwrap();
+    assert_eq!(f.c.board.active_dispatch_slots(&f.project).unwrap(), 1);
+
+    // A second controller on the same state must not settle live work.
+    let second = Controller::open_fixture(&f.c.dir, 1).unwrap();
+    assert_eq!(
+        second.board.card(&card).unwrap().status,
+        CardStatus::Running
+    );
+    drop(second);
+
+    let c = reopen(f.c);
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        assert_eq!(c.board.card(&card).unwrap().status, CardStatus::Running);
+        assert_eq!(notes(&c, &card, "Running card needs a release"), 1);
+        return;
+    }
+    assert_outcome_unknown(
+        &c,
+        &card,
+        &attempt,
+        "The controller stopped while this attempt was running.",
+    );
+    assert_eq!(
+        c.sessions.get(&session.id).unwrap().unwrap().status,
+        SessionStatus::Unknown
+    );
+    assert_eq!(c.board.active_dispatch_slots(&f.project).unwrap(), 0);
+    let events = c.board.events(&card).unwrap().len();
+    let c = reopen(c);
+    assert_eq!(c.board.events(&card).unwrap().len(), events);
+    assert_eq!(notes(&c, &card, "Attempt outcome unknown"), 1);
+    assert_eq!(c.board.attempts(&card).unwrap().len(), 1);
+
+    let next = reserve(&c, &f.project, &other);
+    c.board.release_attempt_and_hold(&next).unwrap();
+    c.board.unblock_card(&card).unwrap();
+    let again = reserve(&c, &f.project, &card);
+    assert_ne!(again, attempt);
+}
+
+#[test]
+fn startup_leaves_parked_stopped_and_unproven_attempts() {
+    let f = Fixture::new();
+    let parked = ready_card(&f.c, &f.project, "Parked");
+    let attempt = reserve(&f.c, &f.project, &parked);
+    assert!(f.c.board.release_for_model_phase(&attempt, "{}").unwrap());
+    // A resumed phase reuses a session that is older than its attempt.
+    let stopped = ready_card(&f.c, &f.project, "Stopped");
+    let session =
+        f.c.sessions
+            .create_card_profile("worker", &f.c.board.card(&stopped).unwrap())
+            .unwrap();
+    let attempt = reserve(&f.c, &f.project, &stopped);
+    f.c.board.record_run_session(&attempt, &session.id).unwrap();
+    f.c.sessions.stop(&session.id, None).unwrap();
+    let external = {
+        let project = f.c.board.create_project("External").unwrap().id;
+        let card = ready_card(&f.c, &project, "External");
+        assert_eq!(
+            f.c.tick_external(&project).unwrap().reserved,
+            [card.clone()]
+        );
+        card
+    };
+    let unconfined = {
+        let project = f.c.board.create_project("Unconfined").unwrap().id;
+        let mut settings = ProjectSettings::default();
+        settings.sandbox.mode = crate::sandbox::Mode::Off;
+        f.c.board.set_project_settings(&project, &settings).unwrap();
+        let card = ready_card(&f.c, &project, "Unconfined");
+        reserve(&f.c, &project, &card);
+        card
+    };
+    let before = |c: &Controller, card: &str| {
+        (
+            c.board.card(card).unwrap().status,
+            c.board.attempts(card).unwrap(),
+        )
+    };
+    let cards = [parked, stopped, external, unconfined];
+    let state: Vec<_> = cards.iter().map(|card| before(&f.c, card)).collect();
+    let c = reopen(reopen(f.c));
+    for (card, state) in cards.iter().zip(state) {
+        assert_eq!(before(&c, card), state);
+    }
+    for (card, expected) in cards.iter().zip([0, 0, 1, 1]) {
+        assert_eq!(notes(&c, card, "Running card needs a release"), expected);
+    }
+    let body = c
+        .notifications
+        .list(false)
+        .unwrap()
+        .into_iter()
+        .find(|n| {
+            n.card_id.as_deref() == Some(cards[3].as_str())
+                && n.title == "Running card needs a release"
+        })
+        .unwrap()
+        .body;
+    assert!(
+        body.contains("could run commands outside the sandbox")
+            && body.contains("release the card"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_durable_handoff_is_never_settled_as_unknown() {
+    let f = Fixture::new();
+    let mut parked = Vec::new();
+    for wait in ["model", "operator", "children", "spending"] {
+        let card = ready_card(&f.c, &f.project, wait);
+        let id = reserve(&f.c, &f.project, &card);
+        let board = &f.c.board;
+        assert!(match wait {
+            "model" => board.release_for_model_phase(&id, "{}"),
+            "operator" => board.release_for_interaction(&id, "Answer the question."),
+            "children" => board.park_for_children(&id),
+            _ => board.release_for_spending_with_checkout(&id, "Spending limit.", None),
+        }
+        .unwrap());
+        let attempt = board.attempts(&card).unwrap().remove(0);
+        assert!(attempt.finished_at.is_some(), "{wait}");
+        assert_eq!(
+            board.card(&card).unwrap().status,
+            CardStatus::Blocked,
+            "{wait}"
+        );
+        assert!(!board
+            .settle_unknown_attempt(&attempt, None, "unknown", None)
+            .unwrap());
+        parked.push((card, board.events(&attempt.card_id).unwrap().len()));
+    }
+    let c = reopen(f.c);
+    for (card, events) in parked {
+        assert_eq!(c.board.events(&card).unwrap().len(), events);
+    }
+}
+
+#[test]
+fn a_stopped_rework_sends_one_notification_with_one_action() {
+    let f = Fixture::new();
+    let card = f.triaged("Rework me", 1);
+    f.c.auto_sweep_project(&f.project, &f.settings, &Fixture::policy())
+        .unwrap();
+    let admission =
+        f.c.board
+            .autonomous_review_admission(&card.id)
+            .unwrap()
+            .unwrap();
+    let session =
+        f.c.sessions
+            .create_auto_review(
+                &admission.reviewer.agent_name,
+                &f.project,
+                "Review the candidate",
+                &admission.reviewer.profile_id,
+            )
+            .unwrap();
+    let claim =
+        f.c.board
+            .claim_auto_review(&admission, &session)
+            .unwrap()
+            .unwrap();
+    f.c.sessions
+        .set_status(&session.id, SessionStatus::Completed)
+        .unwrap();
+    let session = f.c.sessions.get(&session.id).unwrap().unwrap();
+    f.c.board
+        .apply_auto_review(
+            claim,
+            &admission,
+            &session,
+            r#"{"decision":"request_changes","rationale":"Wrong.","findings":["app.rs:1 is wrong."]}"#,
+        )
+        .unwrap();
+    std::fs::rename(&f.repo.root, f.repo.root.with_extension("moved")).unwrap();
+    for _ in 0..2 {
+        assert!(f
+            .c
+            .run_autonomous_review_rework(&admission)
+            .unwrap()
+            .is_none());
+    }
+    std::fs::rename(f.repo.root.with_extension("moved"), &f.repo.root).unwrap();
+    assert_eq!(
+        f.c.board.card(&card.id).unwrap().status,
+        CardStatus::Blocked
+    );
+    assert_eq!(notes(&f.c, &card.id, "Rework did not start"), 1);
+    let block = f.c.board.blocks(&card.id).unwrap().pop().unwrap();
+    assert!(!block.reason.to_lowercase().contains("manual"), "{block:?}");
+    assert!(block
+        .reason
+        .ends_with("Unblock this card to make the rework eligible again."));
+}
+
+fn failed_worker(inject: impl Fn(&Controller) + Send + Sync + 'static) {
+    let f = Fixture::new();
+    let card = f.triaged("Interrupted", 1);
+    let c = f.c.clone();
+    let inject = Arc::new(inject);
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            inject(&c);
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                ModelResponse::Text("Done.".into()),
+            ]))])
+        })),
+        ..Default::default()
+    };
+    let outcome =
+        f.c.auto_sweep_project(&f.project, &f.settings, &policy)
+            .unwrap()
+            .remove(0);
+    assert_eq!(outcome.status, "worker_interrupted", "{outcome:?}");
+    assert_eq!(outcome.card_state, CardStatus::Blocked, "{outcome:?}");
+    let attempt = f.c.board.attempts(&card.id).unwrap().remove(0);
+    assert_outcome_unknown(
+        &f.c,
+        &card.id,
+        &attempt.id,
+        "The automatic worker stopped while this attempt was running.",
+    );
+    assert_eq!(
+        notes(&f.c, &card.id, "Automatic dispatch needs attention"),
+        0
+    );
+    assert_eq!(f.c.board.active_dispatch_slots(&f.project).unwrap(), 0);
+    let worker = f.c.lifecycle.run_for_card(&card.id).unwrap().unwrap();
+    assert_eq!(worker.attempt_id, attempt.id);
+}
+
+#[test]
+fn a_worker_panic_after_reservation_releases_the_attempt() {
+    failed_worker(|_| panic!("injected worker panic"));
+}
+
+#[test]
+fn a_worker_error_after_reservation_releases_the_attempt() {
+    failed_worker(|c| {
+        // The run cannot record its own outcome, so it returns an error.
+        c.board
+            .conn_for_events()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER IF NOT EXISTS injected BEFORE INSERT ON events
+                 WHEN NEW.kind='attempt.run_outcome' AND NEW.detail NOT LIKE '%\"outcome\":\"unknown\"%'
+                 BEGIN SELECT RAISE(ABORT,'injected outcome failure'); END;",
+            )
+            .unwrap();
+    });
+}
+
+#[test]
+fn startup_settles_an_orphaned_review_claim_without_a_second_request() {
+    let f = Fixture::new();
+    let card = f.triaged("Review me", 1);
+    f.c.auto_sweep_project(&f.project, &f.settings, &Fixture::policy())
+        .unwrap();
+    assert_eq!(f.c.board.card(&card.id).unwrap().status, CardStatus::Review);
+    let admission =
+        f.c.board
+            .autonomous_review_admission(&card.id)
+            .unwrap()
+            .unwrap();
+    let session =
+        f.c.sessions
+            .create_auto_review(
+                &admission.reviewer.agent_name,
+                &f.project,
+                "Review the candidate",
+                &admission.reviewer.profile_id,
+            )
+            .unwrap();
+    let claim = f.c.board.claim_auto_review(&admission, &session).unwrap();
+    assert!(claim.is_some());
+    drop(claim);
+
+    let c = reopen(f.c);
+    let finished = |c: &Controller| {
+        c.board
+            .events(&card.id)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "auto_review.finished")
+            .collect::<Vec<_>>()
+    };
+    let events = finished(&c);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].detail.contains("needs_operator"), "{events:?}");
+    assert!(events[0]
+        .detail
+        .contains("The controller stopped during the automatic review."));
+    assert_eq!(c.board.card(&card.id).unwrap().status, CardStatus::Review);
+    assert_eq!(
+        c.sessions.get(&session.id).unwrap().unwrap().status,
+        SessionStatus::Unknown
+    );
+    assert_eq!(notes(&c, &card.id, "Automatic review stopped"), 1);
+    // The operator can still ask for a new review of the same candidate.
+    let mut manual = admission.clone();
+    manual.manual = true;
+    manual.implementer_session.clear();
+    assert!(matches!(
+        c.board
+            .manual_review_gate(&manual, Some(&session.id))
+            .unwrap(),
+        crate::board::review::automation::ManualPreflight::Ready(_)
+    ));
+    let c = reopen(c);
+    c.sweep_auto_review().unwrap();
+    assert_eq!(finished(&c).len(), 1);
+    assert_eq!(notes(&c, &card.id, "Automatic review stopped"), 1);
+    let claims = c
+        .board
+        .events(&card.id)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "auto_review.claimed")
+        .count();
+    assert_eq!(claims, 1);
+}
+
+#[test]
+fn a_released_workers_error_does_not_settle_its_successor() {
+    let f = Fixture::new();
+    let card = f.triaged("Released", 1);
+    let c = f.c.clone();
+    let project = f.project.clone();
+    let id = card.id.clone();
+    let successor = Arc::new(std::sync::OnceLock::new());
+    let seen = successor.clone();
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            // The operator releases this worker and another takes the card.
+            c.release_card(&id).unwrap();
+            seen.set(reserve(&c, &project, &id)).unwrap();
+            panic!("the released worker fails late");
+        })),
+        ..Default::default()
+    };
+    f.c.auto_sweep_project(&f.project, &f.settings, &policy)
+        .unwrap();
+    assert_eq!(
+        f.c.board.card(&card.id).unwrap().status,
+        CardStatus::Running
+    );
+    let next = successor.get().unwrap();
+    assert!(f
+        .c
+        .board
+        .attempts(&card.id)
+        .unwrap()
+        .iter()
+        .any(|a| &a.id == next && a.finished_at.is_none()));
+}
+
+#[test]
+fn startup_trusts_the_recorded_confinement_not_the_current_setting() {
+    use crate::sandbox::Mode;
+    let f = Fixture::new();
+    let mode = |project: &str, mode: Mode| {
+        let mut settings = f.c.board.project_settings(project).unwrap();
+        settings.sandbox.mode = mode;
+        f.c.board.set_project_settings(project, &settings).unwrap();
+    };
+    let cards: Vec<String> = ["unconfined", "weakened", "older"]
+        .into_iter()
+        .map(|name| {
+            let project = f.c.board.create_project(name).unwrap().id;
+            if name == "unconfined" {
+                mode(&project, Mode::Off);
+            }
+            let card = ready_card(&f.c, &project, name);
+            let attempt = reserve(&f.c, &project, &card);
+            match name {
+                "unconfined" => mode(&project, Mode::Required),
+                "weakened" => {
+                    mode(&project, Mode::Off);
+                    mode(&project, Mode::Required);
+                }
+                _ => {
+                    // A row written before the record existed.
+                    let _ = f.c.board.conn_for_events().unwrap().execute(
+                        "UPDATE card_run_states SET confined=NULL WHERE attempt_id=?1",
+                        [&attempt],
+                    );
+                }
+            }
+            card
+        })
+        .collect();
+    let c = reopen(f.c);
+    for card in cards {
+        assert_eq!(c.board.card(&card).unwrap().status, CardStatus::Running);
+        assert_eq!(notes(&c, &card, "Running card needs a release"), 1);
+    }
+}
+
+#[test]
+fn a_lost_left_open_notification_is_sent_again() {
+    let f = Fixture::new();
+    let card = ready_card(&f.c, &f.project, "External");
+    assert_eq!(
+        f.c.tick_external(&f.project).unwrap().reserved,
+        [card.clone()]
+    );
+    let db = rusqlite::Connection::open(f.c.dir.join("notifications.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER lost BEFORE INSERT ON notifications
+         BEGIN SELECT RAISE(ABORT,'injected'); END;",
+    )
+    .unwrap();
+    let c = reopen(f.c);
+    assert_eq!(notes(&c, &card, "Running card needs a release"), 0);
+    db.execute_batch("DROP TRIGGER lost").unwrap();
+    let c = reopen(reopen(c));
+    assert_eq!(notes(&c, &card, "Running card needs a release"), 1);
+}
+
+/// A triaged card whose reviewer requested changes.
+fn rework_pending(f: &Fixture) -> (crate::board::Card, Admission) {
+    let card = f.triaged("Rework me", 1);
+    f.c.auto_sweep_project(&f.project, &f.settings, &Fixture::policy())
+        .unwrap();
+    let admission =
+        f.c.board
+            .autonomous_review_admission(&card.id)
+            .unwrap()
+            .unwrap();
+    let session =
+        f.c.sessions
+            .create_auto_review(
+                &admission.reviewer.agent_name,
+                &f.project,
+                "Review the candidate",
+                &admission.reviewer.profile_id,
+            )
+            .unwrap();
+    let claim =
+        f.c.board
+            .claim_auto_review(&admission, &session)
+            .unwrap()
+            .unwrap();
+    f.c.sessions
+        .set_status(&session.id, SessionStatus::Completed)
+        .unwrap();
+    let session = f.c.sessions.get(&session.id).unwrap().unwrap();
+    f.c.board
+        .apply_auto_review(
+            claim,
+            &admission,
+            &session,
+            r#"{"decision":"request_changes","rationale":"Wrong.","findings":["app.rs:1 is wrong."]}"#,
+        )
+        .unwrap();
+    (card, admission)
+}
+
+#[test]
+fn a_panicked_rework_worker_is_settled() {
+    let f = Fixture::new();
+    let (card, admission) = rework_pending(&f);
+    let c = f.c.clone();
+    let id = card.id.clone();
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            assert_ne!(
+                c.board.card(&id).unwrap().status,
+                CardStatus::Running,
+                "injected rework panic"
+            );
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![]))])
+        })),
+        ..Default::default()
+    };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.c.run_autonomous_review_rework_using(&admission, &policy)
+    }))
+    .expect("the panic must not leave the rework path")
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.status, "worker_interrupted");
+    let attempts = f.c.board.attempts(&card.id).unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|a| a.finished_at.is_some()));
+    assert_eq!(
+        f.c.board.card(&card.id).unwrap().status,
+        CardStatus::Blocked
+    );
+}
+
+#[test]
+fn a_rework_worker_error_after_reservation_releases_the_attempt() {
+    let f = Fixture::new();
+    let (card, admission) = rework_pending(&f);
+    let c = f.c.clone();
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            // The run cannot record its own outcome, so it returns an error.
+            c.board
+                .conn_for_events()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER IF NOT EXISTS injected BEFORE INSERT ON events
+                     WHEN NEW.kind='attempt.run_outcome' AND NEW.detail NOT LIKE '%\"outcome\":\"unknown\"%'
+                     BEGIN SELECT RAISE(ABORT,'injected outcome failure'); END;",
+                )
+                .unwrap();
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![]))])
+        })),
+        ..Default::default()
+    };
+    let outcome =
+        f.c.run_autonomous_review_rework_using(&admission, &policy)
+            .unwrap()
+            .unwrap();
+    assert_eq!(outcome.status, "worker_interrupted", "{outcome:?}");
+    let attempts = f.c.board.attempts(&card.id).unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|a| a.finished_at.is_some()));
+    assert_eq!(
+        f.c.board.card(&card.id).unwrap().status,
+        CardStatus::Blocked
+    );
+    assert_eq!(notes(&f.c, &card.id, "Attempt outcome unknown"), 1);
+    assert_eq!(f.c.board.active_dispatch_slots(&f.project).unwrap(), 0);
+}
+
+#[test]
+fn a_panic_in_one_project_does_not_end_the_work_sweep() {
+    let f = Fixture::new();
+    f.c.board.create_project("Next").unwrap();
+    *PANIC_PROJECT.lock().unwrap() = Some(f.project.clone());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.c.sweep_auto_work()));
+    *PANIC_PROJECT.lock().unwrap() = None;
+    result.expect("the sweep thread must survive").unwrap();
+}
+
+const SERVICE: &str = "/system.slice/entropy.service";
+const SESSION: &str = "/user.slice/session-3.scope";
+
+/// A fake `/proc` and cgroup tree for one controller process.
+struct FakeHost(std::path::PathBuf);
+
+impl Drop for FakeHost {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl FakeHost {
+    fn new() -> Self {
+        Self(Controller::scratch("fake-host"))
+    }
+
+    fn run<R>(&self, group: &str, open: impl FnOnce() -> R) -> R {
+        let proc_root = self.0.join(group.rsplit('/').next().unwrap());
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        std::fs::write(proc_root.join("self/cgroup"), format!("0::{group}\n")).unwrap();
+        for (pid, cwd) in self.processes() {
+            std::fs::create_dir_all(proc_root.join(pid.to_string())).unwrap();
+            let _ = std::fs::remove_file(proc_root.join(pid.to_string()).join("cwd"));
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(cwd, proc_root.join(pid.to_string()).join("cwd")).unwrap();
+        }
+        let dir = self.0.join("cgroup").join(group.trim_start_matches('/'));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.procs"), "100\n").unwrap();
+        let host = crate::card_run_lifecycle::Host {
+            proc_root,
+            cgroup_root: self.0.join("cgroup"),
+            pid: 100,
+        };
+        crate::card_run_lifecycle::with_test_host(&host, open)
+    }
+
+    /// The other processes that the next open sees.
+    fn processes(&self) -> Vec<(u32, std::path::PathBuf)> {
+        std::fs::read_to_string(self.0.join("processes"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| (200, line.into()))
+            .collect()
+    }
+
+    fn work_in(&self, directory: &Path) {
+        std::fs::create_dir_all(&self.0).unwrap();
+        std::fs::write(self.0.join("processes"), directory.to_str().unwrap()).unwrap();
+    }
+
+    fn end_processes(&self) {
+        std::fs::remove_file(self.0.join("processes")).unwrap();
+        for group in [SERVICE, SESSION] {
+            let proc_root = self.0.join(group.rsplit('/').next().unwrap());
+            let _ = std::fs::remove_dir_all(proc_root.join("200"));
+        }
+    }
+}
+
+fn sandbox_off(c: &Controller, project: &str) {
+    let mut settings = c.board.project_settings(project).unwrap();
+    settings.sandbox.mode = crate::sandbox::Mode::Off;
+    c.board.set_project_settings(project, &settings).unwrap();
+}
+
+/// A fixture whose instances all ran in the service, with one stranded
+/// attempt of a run without sandbox.
+fn unconfined_stranded(host: &FakeHost) -> (Fixture, String, String) {
+    let f = host.run(SERVICE, Fixture::new);
+    sandbox_off(&f.c, &f.project);
+    let card = ready_card(&f.c, &f.project, "Unconfined");
+    let attempt = reserve(&f.c, &f.project, &card);
+    (f, card, attempt)
+}
+
+fn left_open_body(c: &Controller, card: &str) -> String {
+    assert_eq!(c.board.card(card).unwrap().status, CardStatus::Running);
+    assert_eq!(notes(c, card, "Running card needs a release"), 1);
+    c.notifications
+        .list(false)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.card_id.as_deref() == Some(card) && n.title == "Running card needs a release")
+        .unwrap()
+        .body
+}
+
+fn record(c: &Controller) -> String {
+    std::fs::read_to_string(c.dir.join("controller-instances")).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_service_proof_settles_an_unconfined_attempt_after_a_restart() {
+    let host = FakeHost::new();
+    let (f, card, attempt) = unconfined_stranded(&host);
+    let c = host.run(SERVICE, || reopen(f.c));
+    assert_outcome_unknown(
+        &c,
+        &card,
+        &attempt,
+        "The controller stopped while this attempt was running.",
+    );
+    assert_eq!(c.board.active_dispatch_slots(&f.project).unwrap(), 0);
+    assert_eq!(notes(&c, &card, "Running card needs a release"), 0);
+    let c = host.run(SERVICE, || reopen(c));
+    assert_eq!(c.board.attempts(&card).unwrap().len(), 1);
+    assert_eq!(notes(&c, &card, "Attempt outcome unknown"), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_record_gives_no_proof_and_the_notification_says_why() {
+    let host = FakeHost::new();
+    let (f, card, _) = unconfined_stranded(&host);
+    std::fs::remove_file(f.c.dir.join("controller-instances")).unwrap();
+    let c = host.run(SERVICE, || reopen(f.c));
+    let body = left_open_body(&c, &card);
+    assert!(
+        body.contains("An earlier controller instance has no recorded service.")
+            && body.contains("release the card"),
+        "{body}"
+    );
+    let c = host.run(SERVICE, || reopen(c));
+    left_open_body(&c, &card);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_in_the_card_directory_blocks_the_proof() {
+    for in_worktree in [true, false] {
+        let host = FakeHost::new();
+        let (f, card, _) = unconfined_stranded(&host);
+        let worktree = f.c.card_worktree(&card).unwrap()["path"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .unwrap();
+        // A manual run can also work in the project directory.
+        let used = if in_worktree {
+            worktree
+        } else {
+            f.repo.root.clone()
+        };
+        host.work_in(&used);
+        let c = host.run(SERVICE, || reopen(f.c));
+        let body = left_open_body(&c, &card);
+        let named = used.canonicalize().unwrap();
+        assert!(
+            body.contains(&format!(
+                "Another process is working in {}",
+                named.display()
+            )),
+            "{body}"
+        );
+        // A refusal keeps the record, so the next start can still prove it.
+        host.end_processes();
+        let c = host.run(SERVICE, || reopen(c));
+        assert_eq!(c.board.card(&card).unwrap().status, CardStatus::Blocked);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_instance_from_another_group_blocks_the_proof_until_the_attempt_is_released() {
+    let host = FakeHost::new();
+    let (f, card, _) = unconfined_stranded(&host);
+    let cli = host.run(SESSION, || Controller::open_quiet(&f.c.dir, 1).unwrap());
+    drop(cli);
+    let c = host.run(SERVICE, || reopen(f.c));
+    let body = left_open_body(&c, &card);
+    assert!(
+        body.contains("An earlier controller ran in a different service or session"),
+        "{body}"
+    );
+    assert!(record(&c).contains(SESSION));
+    let c = host.run(SERVICE, || reopen(c));
+    left_open_body(&c, &card);
+    assert!(record(&c).contains(SESSION));
+    // With no open attempt, the next recovery drops the other instance.
+    c.release_card(&card).unwrap();
+    let c = host.run(SERVICE, || reopen(c));
+    assert!(!record(&c).contains(SESSION));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_confined_attempt_is_settled_without_the_service_proof() {
+    let host = FakeHost::new();
+    let f = host.run(SESSION, Fixture::new);
+    let card = ready_card(&f.c, &f.project, "Confined");
+    let attempt = reserve(&f.c, &f.project, &card);
+    let c = host.run(SESSION, || reopen(f.c));
+    assert_outcome_unknown(
+        &c,
+        &card,
+        &attempt,
+        "The controller stopped while this attempt was running.",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_service_proof_leaves_stopped_sessions_and_recipes() {
+    let host = FakeHost::new();
+    let (f, control, _) = unconfined_stranded(&host);
+    let mut left = Vec::new();
+    for name in ["Stopped", "Recipe"] {
+        let project = f.c.board.create_project(name).unwrap().id;
+        sandbox_off(&f.c, &project);
+        let card = ready_card(&f.c, &project, name);
+        let session =
+            f.c.sessions
+                .create_card_profile("worker", &f.c.board.card(&card).unwrap())
+                .unwrap();
+        let attempt = reserve(&f.c, &project, &card);
+        if name == "Stopped" {
+            f.c.board.record_run_session(&attempt, &session.id).unwrap();
+            f.c.sessions.stop(&session.id, None).unwrap();
+        } else {
+            f.c.board
+                .conn_for_events()
+                .unwrap()
+                .execute(
+                    "UPDATE cards SET payload=json_set(payload,'$.recipe',json(?2)) WHERE id=?1",
+                    [
+                        card.as_str(),
+                        r#"{"name":"r","version":1,"hash":"h","parameters":{}}"#,
+                    ],
+                )
+                .unwrap();
+            assert!(f.c.board.card(&card).unwrap().recipe.is_some());
+        }
+        left.push((card, attempt));
+    }
+    let c = host.run(SERVICE, || reopen(f.c));
+    assert_eq!(c.board.card(&control).unwrap().status, CardStatus::Blocked);
+    for (card, attempt) in left {
+        assert_eq!(c.board.card(&card).unwrap().status, CardStatus::Running);
+        assert!(c
+            .board
+            .attempts(&card)
+            .unwrap()
+            .iter()
+            .any(|a| a.id == attempt && a.finished_at.is_none()));
+        assert_eq!(notes(&c, &card, "Running card needs a release"), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_quiet_open_records_its_instance_and_never_recovers() {
+    let host = FakeHost::new();
+    let (f, card, _) = unconfined_stranded(&host);
+    let dir = f.c.dir.clone();
+    drop(f.c);
+    let c = host.run(SESSION, || Controller::open_quiet(&dir, 1).unwrap());
+    assert_eq!(c.board.card(&card).unwrap().status, CardStatus::Running);
+    assert_eq!(notes(&c, &card, "Running card needs a release"), 0);
+    assert!(record(&c).contains(SESSION) && record(&c).contains(SERVICE));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_handles_on_one_directory_record_one_entry() {
+    let host = FakeHost::new();
+    let (f, card, _) = unconfined_stranded(&host);
+    let second = host.run(SERVICE, || Controller::open_fixture(&f.c.dir, 1).unwrap());
+    assert_eq!(
+        second.board.card(&card).unwrap().status,
+        CardStatus::Running
+    );
+    assert_eq!(record(&second).matches(SERVICE).count(), 1);
+}
+
+/// The enrolled checkout stays behind after a merge. The merged ref holds the
+/// prerequisite, so the dependent split card must not wait.
+#[test]
+fn dependent_split_starts_from_the_merged_base_when_the_checkout_is_behind() {
+    use crate::board::auto_triage::ApplyResult;
+    use crate::board::review::Reviewer;
+    let f = Fixture::new();
+    f.repo.git_ok(&["branch", "-M", "main"]);
+    let source =
+        f.c.board
+            .create_triage_card(&f.project, "Split", "", 1)
+            .unwrap();
+    let claim = f.c.board.claim_auto_triage(&source).unwrap().unwrap();
+    let decision = Decision::parse(r#"{"kind":"split","specification":{"goal":"Update","approach":"Two parts","acceptance_checks":["app.rs exists"]},"children":[{"title":"First edit","goal":"Update add","acceptance_checks":["New value"]},{"title":"Uses first","goal":"Adjust value","acceptance_checks":["Adjusted value"],"depends_on":[1]}]}"#).unwrap();
+    let ApplyResult::Split { card_ids } = f.c.board.apply_auto_triage(&claim, &decision).unwrap()
+    else {
+        panic!("split not applied")
+    };
+    let [first, dependent] = <[String; 2]>::try_from(card_ids).unwrap();
+    f.c.auto_sweep_project(&f.project, &f.settings, &Fixture::policy())
+        .unwrap();
+    let admission =
+        f.c.board
+            .autonomous_review_admission(&first)
+            .unwrap()
+            .unwrap();
+    f.c.board
+        .approve_review(
+            &first,
+            "Approved and merged on the forge.",
+            Some(&admission.attempt_id),
+            None,
+            Reviewer {
+                id: "operator",
+                name: "Operator",
+            },
+        )
+        .unwrap();
+    f.c.board
+        .set_project_location(
+            &f.project,
+            f.repo.root.to_str().unwrap(),
+            Some("git@github.com:example/split.git"),
+            Some("main"),
+        )
+        .unwrap();
+    let merged = admission.candidate_revision;
+    f.repo
+        .git_ok(&["update-ref", "refs/entropy/merged/main", &merged]);
+    assert_ne!(f.repo.head(), merged, "the checkout must stay behind");
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(|| {
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                ModelResponse::ToolCalls(vec![ToolCall {
+                    id: "dependent-edit".into(),
+                    name: "attributed_edit".into(),
+                    arguments: json!({"path":"app.rs","old_string":"a + b + 1","new_string":"a + b + 2"}),
+                }]),
+                ModelResponse::Text("Adjusted the merged implementation.".into()),
+            ]))])
+        })),
+        ..Default::default()
+    };
+    let report =
+        f.c.auto_sweep_project_report(&f.project, &f.settings, &policy)
+            .unwrap();
+    let outcome = report
+        .outcomes
+        .iter()
+        .find(|row| row.card_id == dependent)
+        .unwrap();
+    assert_eq!(outcome.status, "review", "{outcome:?}");
+    assert_eq!(outcome.checks["base_revision"], merged);
 }

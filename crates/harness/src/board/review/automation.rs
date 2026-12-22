@@ -221,12 +221,13 @@ const MANUAL_LOCKED_COMMAND: &str = "cargo test --locked --quiet";
 
 fn finish(
     db: &Connection,
-    claim: &Claim,
+    admission: &Admission,
+    session_id: &str,
     projection: Projection,
     verdict: Option<&Verdict>,
     reason: &str,
 ) -> Result<(), BoardError> {
-    let kind = if claim.admission.manual {
+    let kind = if admission.manual {
         "manual_review.finished"
     } else {
         "auto_review.finished"
@@ -236,8 +237,8 @@ fn finish(
         "UPDATE auto_review_claims SET verdict=?3, result=?4
          WHERE attempt_id=?1 AND session_id=?2 AND result IS NULL",
         params![
-            claim.admission.attempt_id,
-            claim.session_id,
+            admission.attempt_id,
+            session_id,
             verdict.map(encode).transpose()?,
             result,
         ],
@@ -245,13 +246,13 @@ fn finish(
     .map_err(board_io)?;
     Board::event(
         db,
-        &claim.admission.card_id,
+        &admission.card_id,
         kind,
         &json!({
-            "attempt_id": claim.admission.attempt_id,
-            "candidate_revision": claim.admission.candidate_revision,
-            "reviewer_profile": claim.admission.reviewer.profile_id,
-            "reviewer_session": claim.session_id,
+            "attempt_id": admission.attempt_id,
+            "candidate_revision": admission.candidate_revision,
+            "reviewer_profile": admission.reviewer.profile_id,
+            "reviewer_session": session_id,
             "result": projection,
             "verdict": verdict,
             "reason": reason,
@@ -609,12 +610,20 @@ fn checked_evidence(
     let fence = super::rework::retry_in(db, &sealed.card.id)?
         .filter(|r| r.source == sealed.snapshot.attempt)
         .map(|r| r.first_dispatch);
+    // The block of a rework that never started, and the first unblock after
+    // it, change no evidence.
     let event_seq: i64 = db
         .query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE card_id=?1 AND (?2 IS NULL OR seq<?2) AND (
-            (kind LIKE 'card.%' AND kind!='card.inspected') OR kind LIKE 'review.%'
-            OR kind='completion.contract_set' OR kind='attempt.reserved'
-         )",
+            "SELECT COALESCE(MAX(seq), 0) FROM events e
+             WHERE card_id=?1 AND (?2 IS NULL OR seq<?2) AND (
+                 (kind LIKE 'card.%' AND kind!='card.inspected') OR kind LIKE 'review.%'
+                 OR kind='completion.contract_set' OR kind='attempt.reserved')
+             AND seq NOT IN (SELECT block_seq FROM auto_review_rework_stop_blocks)
+             AND NOT (kind='card.unblocked' AND EXISTS(
+                 SELECT 1 FROM auto_review_rework_stop_blocks b
+                 JOIN events blocked ON blocked.seq=b.block_seq AND blocked.card_id=e.card_id
+                 WHERE e.seq=(SELECT MIN(u.seq) FROM events u WHERE u.card_id=e.card_id
+                     AND u.kind='card.unblocked' AND u.seq>b.block_seq)))",
             params![sealed.card.id, fence],
             |row| row.get(0),
         )
@@ -973,6 +982,63 @@ impl Board {
         )
     }
 
+    /// Settle each review claim that has no result as needing the operator.
+    /// Only call this while no thread or process can still hold a claim.
+    /// Returns the card, the reviewer session and whether it was manual.
+    pub(crate) fn settle_orphaned_reviews(
+        &self,
+    ) -> Result<Vec<(String, String, bool)>, BoardError> {
+        let claims: Vec<(String, String, String)> = {
+            let db = self.lock()?;
+            let mut stmt = db
+                .prepare(
+                    "SELECT session_id, admission, evidence FROM auto_review_claims
+                     WHERE result IS NULL",
+                )
+                .map_err(board_io)?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(board_io)?;
+            rows.collect::<Result<_, _>>().map_err(board_io)?
+        };
+        let mut settled = Vec::new();
+        for (session, admission, evidence) in claims {
+            let result = decode::<Admission>(&admission).and_then(|admission| {
+                let mut db = self.lock()?;
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(board_io)?;
+                let current = matches!(
+                    review_checked(&tx, &admission),
+                    Ok(Some(checked)) if checked.evidence == evidence
+                );
+                finish(
+                    &tx,
+                    &admission,
+                    &session,
+                    if current {
+                        Projection::NeedsOperator
+                    } else {
+                        Projection::Stale
+                    },
+                    None,
+                    if admission.manual {
+                        "The controller stopped during the manual review. The request may have run and was not retried."
+                    } else {
+                        "The controller stopped during the automatic review. The request may have run and was not retried."
+                    },
+                )?;
+                tx.commit().map_err(board_io)?;
+                Ok((admission.card_id, session.clone(), admission.manual))
+            });
+            match result {
+                Ok(row) => settled.push(row),
+                Err(error) => eprintln!("Could not settle review session {session}: {error}"),
+            }
+        }
+        Ok(settled)
+    }
+
     pub(crate) fn finish_failed_review(
         &self,
         claim: Claim,
@@ -992,7 +1058,14 @@ impl Board {
         } else {
             Projection::Stale
         };
-        finish(&tx, &claim, result, None, reason)?;
+        finish(
+            &tx,
+            &claim.admission,
+            &claim.session_id,
+            result,
+            None,
+            reason,
+        )?;
         tx.commit().map_err(board_io)?;
         Ok(result)
     }
@@ -1086,7 +1159,14 @@ impl Board {
                     != expected_policy)
         {
             let reason = "The publication policy changed before the decision was recorded.";
-            finish(&tx, &claim, Projection::Stale, None, reason)?;
+            finish(
+                &tx,
+                &claim.admission,
+                &claim.session_id,
+                Projection::Stale,
+                None,
+                reason,
+            )?;
             tx.commit().map_err(board_io)?;
             return Ok((Projection::Stale, reason));
         }
@@ -1115,7 +1195,8 @@ impl Board {
         };
         finish(
             &tx,
-            &claim,
+            &claim.admission,
+            &claim.session_id,
             projection,
             if projection == Projection::Stale {
                 None
@@ -1294,11 +1375,19 @@ fn project_verdict(
                     "Resolve open human review comments first.",
                 ));
             }
-            let retries: u32 = db.query_row(
-                "SELECT COUNT(*) FROM auto_review_claims WHERE card_id=?1 AND result='\"rework_pending\"'",
-                [&checked.card.id],
-                |row| row.get(0),
-            ).map_err(board_io)?;
+            let retries: u32 = db
+                .query_row(
+                    // A rework that was stopped before it started is not counted.
+                    "SELECT COUNT(*) FROM auto_review_claims c
+                 WHERE c.card_id=?1 AND c.result='\"rework_pending\"'
+                   AND (NOT EXISTS(SELECT 1 FROM auto_review_rework_stopped s
+                                   WHERE s.predecessor=c.attempt_id)
+                        OR EXISTS(SELECT 1 FROM auto_review_rework_consumed r
+                                  WHERE r.predecessor=c.attempt_id))",
+                    [&checked.card.id],
+                    |row| row.get(0),
+                )
+                .map_err(board_io)?;
             if retries >= MAX_REWORK {
                 return Ok((
                     Projection::NeedsOperator,

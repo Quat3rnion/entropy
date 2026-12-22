@@ -7,7 +7,7 @@ const op = suffix => `GET /api/projects/{project}/forge/${suffix}`;
 const cred = '/api/projects/{project}/forge/connected/credential';
 const credOps = [`GET ${cred}`, `PUT ${cred}`, `POST ${cred}/remove`];
 async function signedIn(t, fake, role, supported = true) {
-  const hints = require('../../fixtures/controller-route-hints.json').roles[role].hints.filter(h => !h.path.startsWith(cred));
+  const hints = require('../../../../target/entropy-contracts/controller-route-hints.json').roles[role].hints.filter(h => !h.path.startsWith(cred));
   if (supported) for (const operation of credOps) {
     const [method, path] = operation.split(' ');
     hints.push({method, path, allowed: role === 'admin', ...(role === 'admin' ? {} : {required: 'admin'})});

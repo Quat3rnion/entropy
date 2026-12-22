@@ -110,6 +110,32 @@ jobs:
           else
             python3 scripts/dependency_cooldown.py --cargo-deny "$deny"
           fi
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Set up the Rust build environment
+        # The web and TypeScript checks generate contracts with Cargo now, so
+        # the toolchain, fetched dependencies and a writable TMPDIR must exist
+        # before the first npm step.
+        env:
+          TMPDIR: /arboretum/ci-tmp
+        run: |
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /arboretum/ci-tmp
+          sudo chown "$(id -u):$(id -g)" /arboretum
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap pkg-config libssl-dev sqlite3
+          cargo fetch --locked
+      - name: Free runner disk space
+        run: |
+          # The workspace links about 150 test binaries. Remove preinstalled
+          # toolchains that the tests do not use, so the linker has room.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / /arboretum 2>/dev/null || df -h /
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -128,6 +154,9 @@ jobs:
           /usr/local/bin/ast-grep --version
       - name: Check the web panel
         working-directory: web
+        env:
+          # The panel unit tests generate contracts with Cargo under TMPDIR.
+          TMPDIR: /arboretum/ci-tmp
         run: |
           npm test
           npm run build
@@ -136,43 +165,27 @@ jobs:
           bun-version: '1.4.5'
       - name: Check the TypeScript controller client
         working-directory: clients/ts
+        env:
+          # The client generator runs Cargo under TMPDIR.
+          TMPDIR: /arboretum/ci-tmp
         run: |
           npm test
           npm run build
       - name: Check the plugin SDK process protocol
         working-directory: sdk/plugin-ts
         run: npm test
-      - name: Free runner disk space
-        run: |
-          # The workspace links about 150 test binaries. Remove preinstalled
-          # toolchains that the tests do not use, so the linker has room.
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h / /arboretum 2>/dev/null || df -h /
       - name: Set up Rust tests
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap pkg-config libssl-dev sqlite3
           # Keep this Alpine 3.23 digest in sync with tests/support/docker.rs.
           docker pull alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
           # The sandbox fixtures need user namespaces on this disposable runner.
           if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          sudo install -d -o "$(id -u)" -g "$(id -g)" /arboretum/ci-tmp
-          sudo chown "$(id -u):$(id -g)" /arboretum
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
       - name: Check third-party notices
         env:
           TMPDIR: /arboretum/ci-tmp
         run: |
-          cargo fetch --locked
           inverse="$RUNNER_TEMP/surrealdb-inverse"
           if cargo tree --locked -e normal -p entropy-server -p entropy-cli -p entropy-desktop \
             --features entropy-desktop/native -i surrealdb > "$inverse" 2>&1; then
@@ -265,6 +278,18 @@ jobs:
         run: cargo test --locked -p harness --test windows_ssh
       - name: Install the verified NSIS compiler
         run: bash scripts/ci-install-nsis.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the web panel for the installer stage
+        # The panel is generated output. The skip-build lane stages it from
+        # the fixed build output target/entropy-web, so build it first.
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
       - name: Stage the Windows installer from the test build
         env:
           ENTROPY_WINDOWS_SKIP_BUILD: '1'

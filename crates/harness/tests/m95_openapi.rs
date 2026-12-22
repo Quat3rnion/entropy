@@ -1,13 +1,25 @@
-//! The generated contract is both saved for clients and served by the controller.
+//! The controller contract is generated from the route catalogue: the
+//! controller serves it and the `generate_openapi` example saves the same
+//! bytes for clients. No test reads a saved artifact, so a clean checkout
+//! runs the suite unchanged.
 use serde_json::Value;
 
-const SPEC: &str = include_str!("../src/server/openapi.json");
+/// The canonical wire format of the contract: pretty JSON with one trailing
+/// newline — the bytes the controller serves and the example saves. Computed
+/// here independently so the parity checks pin the format itself.
+fn canonical_wire() -> String {
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&harness::server::openapi_document()).unwrap()
+    )
+}
 
 #[test]
 fn openapi_matches_panel_route_inventory() {
-    use std::collections::BTreeSet;
+    use harness::{auth::Role, controller::Controller, server::Api};
+    use std::{collections::BTreeSet, sync::Arc};
 
-    let spec: Value = serde_json::from_str(SPEC).unwrap();
+    let spec: Value = serde_json::from_str(&canonical_wire()).unwrap();
     let mut operations = BTreeSet::new();
     for (path, item) in spec["paths"].as_object().unwrap() {
         for method in item.as_object().unwrap().keys() {
@@ -19,12 +31,29 @@ fn openapi_matches_panel_route_inventory() {
             }
         }
     }
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../../web/test/fixtures/controller-route-hints.json"
-    ))
-    .unwrap();
-    for (role, data) in fixture["roles"].as_object().unwrap() {
-        let hints: BTreeSet<_> = data["hints"]
+    let controller =
+        Controller::open_fixture(&Controller::scratch("m95-route-inventory"), 1).unwrap();
+    let api = Arc::new(Api::new(Arc::new(controller)));
+    // The hints come from the same session store and role catalogue the HTTP
+    // surface serves, so the inventory stays a real comparison without a
+    // saved fixture.
+    for role in [Role::Viewer, Role::Operator, Role::Admin, Role::Owner] {
+        let name = role.key();
+        api.controller
+            .auth
+            .set_password(name, role, "m95-route-inventory")
+            .unwrap();
+        let session = api
+            .controller
+            .auth
+            .authenticate(name, "m95-route-inventory")
+            .unwrap()
+            .unwrap();
+        let (status, text) =
+            api.handle_with_auth("GET", "/api/auth/state", "", Some(session.token.as_str()));
+        assert_eq!(status, 200);
+        let state: Value = serde_json::from_str(&text).unwrap();
+        let hints: BTreeSet<_> = state["route_hints"]
             .as_array()
             .unwrap()
             .iter()
@@ -36,20 +65,33 @@ fn openapi_matches_panel_route_inventory() {
             })
             .collect();
         if let Some(route) = operations.symmetric_difference(&hints).next() {
-            panic!("OpenAPI and {role} panel routes differ at {route:?}. Check the router, then regenerate web/test/fixtures/controller-route-hints.json with ENTROPY_UPDATE_PANEL_FIXTURES=1 cargo test -p harness --lib panel_role_hints_match_authorization (see AGENTS.md).");
+            panic!("OpenAPI and {role:?} panel routes differ at {route:?}. Check the router, then regenerate the panel contracts with ENTROPY_GENERATE_PANEL=1 cargo test --locked -p harness --lib panel_role_hints_match_authorization workflow_hints_match_the_phase_transitions (see AGENTS.md).");
         }
     }
 }
 
 #[test]
 fn openapi_matches_controller_router() {
-    let generated = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&harness::server::openapi_document()).unwrap()
-    );
-    assert!(
-        generated == SPEC,
-        "OpenAPI contract changed; regenerate OpenAPI"
+    use harness::{controller::Controller, server::Api};
+    use std::sync::Arc;
+
+    let controller =
+        Controller::open_fixture(&Controller::scratch("m95-router-parity"), 1).unwrap();
+    let owner = controller
+        .auth
+        .setup_owner("m95-router", "m95-router-parity")
+        .unwrap()
+        .unwrap();
+    let api = Api::new(Arc::new(controller));
+    // Parity: the router serves exactly the canonical contract bytes. The
+    // socket variant below checks the same document over real HTTP.
+    let (status, served) =
+        api.handle_with_auth("GET", "/api/openapi.json", "", Some(owner.token.as_str()));
+    assert_eq!(status, 200);
+    assert_eq!(
+        served,
+        canonical_wire(),
+        "the router does not serve the canonical contract"
     );
     assert_eq!(
         harness::server::openapi_exclusions().collect::<Vec<_>>(),
@@ -173,5 +215,8 @@ fn controller_serves_the_openapi_document_over_http() {
     let payload: Value = response.json().unwrap();
     assert_eq!(payload["openapi"], "3.1.0");
     assert!(payload["paths"]["/api/chat/stream"]["post"].is_object());
-    assert_eq!(payload, serde_json::from_str::<Value>(SPEC).unwrap());
+    assert_eq!(
+        payload,
+        serde_json::from_str::<Value>(&canonical_wire()).unwrap()
+    );
 }

@@ -6,7 +6,7 @@ const {suite, assert, BASE} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'resources');
 const {json, emptyCardRead} = require('./_shared.cjs');
-const {roles} = require('../../fixtures/controller-route-hints.json');
+const {roles} = require('../../../../target/entropy-contracts/controller-route-hints.json');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen} = H;
 

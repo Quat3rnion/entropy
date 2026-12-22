@@ -264,8 +264,6 @@ fn dispatch_and_recovery_gate() {
              The client disconnected before TICK 2; no duplicate run or side effect occurred.\n",
             dispatched.len()
         );
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/evidence/M2.5-gate.txt");
-        std::fs::write(path, outcome).unwrap();
+        println!("{outcome}");
     }
 }

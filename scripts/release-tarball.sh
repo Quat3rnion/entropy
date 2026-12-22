@@ -20,6 +20,6 @@ install -m 0755 scripts/{install,backup,restore}.sh scripts/backup-state.py "$pa
 install -m 0644 LICENSE THIRD_PARTY_NOTICES.md INSTALL.md "$package/"
 install -m 0644 docs/install.md "$package/docs/"
 install -m 0644 docs/evidence/M8.2-reconcile.md "$package/docs/evidence/"
-cp -a web/dist/. "$package/web/dist/"
+cp -a target/entropy-web/. "$package/web/dist/"
 git describe --tags --always > "$package/VERSION"
 tar -C "$build" -czf "$output/$name.tar.gz" "$name"

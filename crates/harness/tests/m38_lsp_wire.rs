@@ -1333,3 +1333,138 @@ sys.stdin.buffer.read()
         launches.lines().count()
     );
 }
+
+/// A cached server must outlive the thread of the caller that spawned it:
+/// `--die-with-parent` ties the confined server's life to its forking thread
+/// (PR_SET_PDEATHSIG is thread-scoped), so a server forked by a caller thread
+/// is SIGKILLed the moment that caller finishes -- even while another caller
+/// still shares the cached server.
+///
+/// The staging keeps the server in the cache under observation the whole time:
+/// the spawning caller opens the document and waits (its publication is gated
+/// on a file only the test releases), a holder caller attaches to the same
+/// slot and blocks on the server's process lock, so the slot is never idle
+/// and no parallel test's cache pressure can evict it. After the spawning
+/// caller's thread has finished, the test waits for the thread-scoped kill to
+/// land (bounded: with the bug it lands within microseconds, with the fix the
+/// server survives), releases the publication, and lets a final caller reuse
+/// the cached server. The server must have been reused, not replaced.
+#[test]
+fn a_cached_server_outlives_the_thread_of_the_caller_that_spawned_it() {
+    let repo = DisposableRepo::new("m38-lsp-lifetime");
+    let root = repo.path("life");
+    let document = "src/lib.rs";
+    repo.write("life/src/lib.rs", "pub fn a() -> i32 { 1 }\n");
+    let server = fake_server(
+        &root,
+        r#"
+init = receive()
+# Every launch marks itself; the first launch also reports its own pid so
+# the test can watch for the server's death deterministically.
+with open('launches', 'a') as handle:
+    handle.write('launch\n')
+if not os.path.exists('pid'):
+    with open('pid', 'w') as handle:
+        handle.write(str(os.getpid()))
+send(dict(jsonrpc='2.0', id=init['id'], result=dict(capabilities={})))
+receive()
+did = receive()
+uri = did['params']['textDocument']['uri']
+note('opened')
+# The publication is gated on a file only the test releases: both earlier
+# callers must wait honestly (and report pending) for its whole budget.
+while not os.path.exists('go'):
+    time.sleep(0.01)
+progress('rust-analyzer/flycheck/1', 'begin')
+progress('rust-analyzer/flycheck/1', 'end')
+# Version 2 satisfies the version the holder's open recorded, so the final
+# caller sees this publication as the result of its own open.
+publish(uri, [], 2)
+sys.stdin.buffer.read()
+"#,
+    );
+    let settings = LspSettings::open_in_memory().unwrap();
+    use_fake(&settings, "rust", &server);
+
+    std::thread::scope(|scope| {
+        // The spawning caller opens the document and then waits out its budget:
+        // the gated server never publishes, so the call ends pending and its
+        // thread exits while the server stays cached.
+        let spawner = scope
+            .spawn(|| diagnose(&settings, &root, document, None, Duration::from_secs(2)).unwrap());
+
+        // Wait until the server holds the document: the spawner is now inside its
+        // call, owning the server's process lock for the whole wait.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !root.join("log").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            root.join("log").exists(),
+            "the server never received the open"
+        );
+
+        // The holder attaches to the same slot and blocks on the process lock the
+        // spawner holds: it owns a reference to the slot for the whole observation
+        // window, so no parallel test's cache pressure can evict the server from
+        // under this test. Its budget far covers the waits below.
+        let holder = scope
+            .spawn(|| diagnose(&settings, &root, document, None, Duration::from_secs(30)).unwrap());
+
+        // The spawner waits out its budget, finishes pending, and its thread
+        // exits: with the thread-scoped kill the server dies here. The bounded
+        // /proc wait settles which happened while the holder keeps the slot pinned.
+        let spawner_report = spawner.join().unwrap();
+        assert_eq!(
+            spawner_report.status,
+            "pending",
+            "the gated server must not answer the spawning caller: {}",
+            harness::lsp::render_report(&spawner_report)
+        );
+        let pid: u32 = fs::read_to_string(root.join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .expect("the server must report its pid");
+        let server_proc = Path::new("/proc").join(pid.to_string());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while server_proc.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Release the gated publication, then let the final caller reuse the
+        // cached server: with the fix it finds the server alive and reuses it.
+        // With the bug the server is already gone: the holder either finds the
+        // dead slot, evicts it and cold-starts a replacement (the launches count
+        // below catches that), or waits on the dying server and fails its own
+        // status check above.
+        fs::write(root.join("go"), "").unwrap();
+        let final_handle = scope
+            .spawn(|| diagnose(&settings, &root, document, None, Duration::from_secs(10)).unwrap());
+        let final_report = final_handle.join().unwrap();
+        assert_eq!(
+            final_report.status,
+            "ok",
+            "the final caller must get a result from the cached server: {}",
+            harness::lsp::render_report(&final_report)
+        );
+        assert!(final_report.diagnostics.is_empty());
+
+        let holder_report = holder.join().unwrap();
+        assert_eq!(
+            holder_report.status,
+            "ok",
+            "the holder must also get the result from the one cached server: {}",
+            harness::lsp::render_report(&holder_report)
+        );
+    });
+
+    let launches = fs::read_to_string(root.join("launches")).unwrap_or_default();
+    assert_eq!(
+        launches.lines().count(),
+        1,
+        "the cached server must be reused after its spawning caller's thread \
+         exited, not replaced; got {} launches: {launches}",
+        launches.lines().count()
+    );
+}

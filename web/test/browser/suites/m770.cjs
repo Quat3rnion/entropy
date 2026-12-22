@@ -300,7 +300,7 @@ module.exports = suite('m770', [
     await noOverflow(t);
   }},
   {name: 'm770 viewer: reset and snapshot are disabled with the role reason, the list still reads', needs: ['project'], noWaitRows: true, fn: async t => {
-    const {roles} = require('../../fixtures/controller-route-hints.json');
+    const {roles} = require('../../../../target/entropy-contracts/controller-route-hints.json');
     await fake(t.page).route(['GET /api/auth/state'], r => json(r, {...VIEWER, route_hints: roles.viewer.hints}));
     await mockList(t, WS(t.data.projectId));
     await fake(t.page).route(['POST /api/workstations/{project}/{agent}/reset', 'POST /api/workstations/{project}/{agent}/snapshot'], () => { throw new Error('a viewer sent a workstation write'); });

@@ -106,9 +106,7 @@ impl Scope {
         program: &str,
         args: &[S],
     ) -> Result<Option<Permit>, String> {
-        let (settings, _) = self
-            .store
-            .settings_in(&*self.store.db.lock().map_err(super::error)?)?;
+        let (settings, _) = self.store.settings_in(&*self.store.lock()?)?;
         let args: Vec<_> = args.iter().map(|s| s.as_ref().to_string_lossy()).collect();
         let args = std::iter::once(program).chain(args.iter().map(|s| s.as_ref()));
         let build = if let Some(tokens) = &self.inspect {
@@ -363,7 +361,7 @@ impl Permit {
             return Some(reason);
         }
         // A lost store connection cannot authorize continuing a resource hold.
-        let held = self.store.db.lock().ok().and_then(|db| {
+        let held = self.store.lock().ok().and_then(|db| {
             db.prepare_cached("SELECT state='held' FROM tickets WHERE id=?1")
                 .ok()?
                 .query_row([&self.ticket], |r| r.get::<_, bool>(0))

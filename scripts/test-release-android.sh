@@ -27,6 +27,12 @@ if [ -z "${ANDROID_SERIAL:-}" ]; then
   exit
 fi
 : "${ENTROPY_SERVER:?Set to a built entropy-server binary.}"
+# The smoke controller serves the panel built into the fixed output directory.
+panel="$root/target/entropy-web"
+[ -s "$panel/index.html" ] || {
+  echo "Build the panel first: npm --prefix web ci --ignore-scripts && npm --prefix web run build" >&2
+  exit 1
+}
 [[ "$ANDROID_SERIAL" =~ ^emulator-[0-9]+$ ]]
 adb="$ANDROID_HOME/platform-tools/adb"
 scratch="$(mktemp -d "${TMPDIR:-/arboretum}/entropy-android-smoke.XXXXXX")"
@@ -47,7 +53,7 @@ trap cleanup EXIT
 # tripwire sets one).
 mkdir -p "$scratch/state"
 printf '%s' '{"fixture":{"models":{}}}' >"$scratch/state/models-dev.json"
-ENTROPY_STATE_DIR="$scratch/state" ENTROPY_WEB_DIR="$root/web/dist" \
+ENTROPY_STATE_DIR="$scratch/state" ENTROPY_WEB_DIR="$panel" \
   ENTROPY_LISTEN=127.0.0.1:0 ENTROPY_REQUIRE_AUTH=0 ENTROPY_LOCAL_APP=0 \
   ENTROPY_MODELS_DEV_URL="${ENTROPY_MODELS_DEV_URL:-http://127.0.0.1:0}" \
   "$ENTROPY_SERVER" > "$scratch/controller.log" 2>&1 &

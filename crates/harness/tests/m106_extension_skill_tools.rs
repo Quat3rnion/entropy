@@ -12,6 +12,8 @@ use harness::server::Api;
 use harness::tool_permissions::{PermissionSet, Remember};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -137,6 +139,271 @@ fn staged_skills(controller: &Controller, project: &str) -> usize {
         .list(Some(&project), Some(ExtensionKind::Skill))
         .unwrap()
         .len()
+}
+
+#[cfg(target_os = "linux")]
+fn grant_install(controller: &Controller, project: &str) {
+    let policy = serde_json::from_value(json!({
+        "default":"allow", "order":"last_match",
+        "rules":[{"tool":"request_install","project":project,"permission":"allow"}]
+    }))
+    .unwrap();
+    controller.permissions.set("orchestrator", &policy).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_install_approval_publishes_the_reviewed_bundle_in_the_same_session() {
+    let (url, requests, replies) = mock();
+    let (controller, project, session) = fixture(&url, "install-approved");
+    grant_install(&controller, &project);
+    let repo = harness::fixture::DisposableRepo::new("install-checkout");
+    harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+        .unwrap();
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let dir = controller.dir.join("bundles").join(&project);
+    let archive = dir.join("archives/catalog/fixture.tar");
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    fs::create_dir_all(dir.join("catalogs")).unwrap();
+    fs::write(dir.join("fixture.txt"), "approved content").unwrap();
+    assert!(Command::new("tar")
+        .current_dir(&dir)
+        .args(["-cf", "archives/catalog/fixture.tar", "fixture.txt"])
+        .status()
+        .unwrap()
+        .success());
+    let digest = harness::types::revision_of(&fs::read(&archive).unwrap());
+    fs::write(dir.join("catalogs/catalog.json"),json!({"catalog":"catalog","entries":{"fixture":{"1.0":{"archive":"fixture.tar","sha256":digest}}}}).to_string()).unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    let args =
+        json!({"source":"catalog","name":"fixture","version":"1.0","reason":"Read the fixture"});
+    replies
+        .send(vec![
+            calls(vec![call("install", "request_install", &args)]),
+            calls(vec![call(
+                "read-installed",
+                "managed_shell",
+                &json!({"command":"cat \"$HOME\"/.entropy-tool-catalog-fixture-1.0-*/fixture.txt"}),
+            )]),
+            answer(),
+        ])
+        .unwrap();
+    let mut approvals = 0;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Install and read a tool",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval {
+                    request_id,
+                    name,
+                    remember_options,
+                    ..
+                } = event
+                {
+                    assert_eq!(name, "request_install");
+                    assert_eq!(remember_options, [Remember::Once]);
+                    approvals += 1;
+                    let approved = approve(&api, &owner, &request_id);
+                    assert_eq!(approved["resolved"]["sha256"], digest);
+                    assert_eq!(approved["project"], project);
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(approvals, 1);
+    requests.recv().unwrap();
+    let installed = tool_results(&requests.recv().unwrap());
+    assert!(
+        installed
+            .last()
+            .is_some_and(|r| r.contains("Installed fixture 1.0")),
+        "{installed:?}"
+    );
+    let results = tool_results(&requests.recv().unwrap());
+    assert!(
+        results
+            .last()
+            .is_some_and(|r| r.contains("approved content")),
+        "{results:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ENTROPY_TEST_INPUTS, Chrome for Testing download and Linux bubblewrap"]
+fn sandbox_install_browser_smoke() {
+    let inputs = std::path::PathBuf::from(std::env::var_os("ENTROPY_TEST_INPUTS").unwrap());
+    let (url, requests, replies) = mock();
+    let (controller, project, session) = fixture(&url, "install-browser");
+    grant_install(&controller, &project);
+    let repo = harness::fixture::DisposableRepo::new("browser-checkout");
+    harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+        .unwrap();
+    fs::write(
+        controller.dir.join("verification-inputs.json"),
+        json!({(project.clone()):inputs}).to_string(),
+    )
+    .unwrap();
+    assert!(Command::new("cp")
+        .arg("-a")
+        .arg(inputs.join("web/node_modules/playwright-core"))
+        .arg(repo.path("playwright-core"))
+        .status()
+        .unwrap()
+        .success());
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    let args = json!({"source":"playwright","name":"chromium-headless-shell","version":"1208","reason":"Run browser checks"});
+    let command = r#"set -eu
+for root in "$HOME"/.entropy-tool-playwright-*; do
+  PLAYWRIGHT_BROWSERS_PATH="$root" node -e '
+    (async () => {
+      const browser = await require("./playwright-core").chromium.launch();
+      try {
+        const page = await browser.newPage();
+        await page.setContent("<title>workstation browser</title>");
+        console.log(await page.title());
+      } finally { await browser.close(); }
+    })()'
+done"#;
+    replies
+        .send(vec![
+            calls(vec![call("browser", "request_install", &args)]),
+            calls(vec![call(
+                "launch",
+                "managed_shell",
+                &json!({"command":command}),
+            )]),
+            answer(),
+        ])
+        .unwrap();
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Install the browser and run the smoke check",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval {
+                    request_id, name, ..
+                } = event
+                {
+                    assert_eq!(name, "request_install");
+                    let preview = approve(&api, &owner, &request_id);
+                    assert_eq!(preview["resolved"]["browserVersion"], "145.0.7632.6");
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    requests.recv().unwrap();
+    let installed = tool_results(&requests.recv().unwrap());
+    assert!(
+        installed
+            .last()
+            .unwrap()
+            .contains("Installed chromium-headless-shell"),
+        "{installed:?}"
+    );
+    let results = tool_results(&requests.recv().unwrap());
+    let output = results.last().unwrap();
+    assert!(
+        output.starts_with("exit 0 ") && output.contains("workstation browser"),
+        "{output}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_install_denial_returns_to_the_same_model_without_downloading() {
+    let (url, requests, replies) = mock();
+    let (controller, project, session) = fixture(&url, "install-denied");
+    grant_install(&controller, &project);
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    let args = json!({"source":"npm","name":"fixture-tool","version":"1.0.0","reason":"Check the fixture"});
+    replies
+        .send(vec![
+            calls(vec![call("install", "request_install", &args)]),
+            answer(),
+        ])
+        .unwrap();
+    let mut approvals = 0;
+    let result = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Request a sandbox tool",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval {
+                    request_id,
+                    name,
+                    remember_options,
+                    ..
+                } = event
+                {
+                    approvals += 1;
+                    assert_eq!(name, "request_install");
+                    assert_eq!(remember_options, [Remember::Once]);
+                    let (status, body) = api.handle_with_auth(
+                        "GET",
+                        "/api/permissions/pending",
+                        "",
+                        Some(&owner.token),
+                    );
+                    assert_eq!(status, 200, "{body}");
+                    let pending: Value = serde_json::from_str(&body).unwrap();
+                    let preview = &pending[0]["proposal"];
+                    assert_eq!(preview["project"], project);
+                    for key in ["name", "source", "version", "reason"] {
+                        assert_eq!(preview[key], args[key]);
+                    }
+                    let path = format!("/api/permissions/approvals/{request_id}/deny");
+                    let (status, body) =
+                        api.handle_with_auth("POST", &path, "", Some(&owner.token));
+                    assert_eq!(status, 200, "{body}");
+                }
+            },
+        )
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(approvals, 1);
+    let offered = requests.recv().unwrap();
+    assert!(offered["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "request_install"));
+    let results = tool_results(&requests.recv().unwrap());
+    assert!(
+        results
+            .last()
+            .is_some_and(|r| r.to_lowercase().contains("denied")),
+        "{results:?}"
+    );
 }
 
 /// GREEN: an approved exact proposal stages an inert skill. The preview is

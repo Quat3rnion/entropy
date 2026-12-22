@@ -296,6 +296,12 @@ impl Controller {
         self.board
             .save_publication(id, &row, disposition)
             .map_err(|e| e.to_string())?;
+        // The merge is durable now. This runs once: the row is no longer due.
+        if row.state == State::Merged {
+            if let (Some(dest), Some(commit)) = (&row.dest, &row.merge_commit) {
+                self.follow_merge(&card, dest, commit);
+            }
+        }
         if let Some(link) = row.forge_link(&card, Utc::now()) {
             self.forge.remember_published_link(&link)?;
         }

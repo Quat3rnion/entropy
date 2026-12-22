@@ -1,7 +1,7 @@
 // One shared fake controller for the browser suites (architecture D).
 //
 // Suites register fixtures by operation: the method and path template of the controller's route catalogue
-// (crates/harness/src/server/openapi.json, generated from the catalogue). Every fake response is validated
+// (target/entropy-contracts/openapi.json, generated from the catalogue). Every fake response is validated
 // against that operation's response schema before the page sees it:
 //   - an operation that is not in the catalogue fails at registration;
 //   - a status the operation does not declare fails;
@@ -26,7 +26,7 @@ const path = require('node:path');
 const Ajv2020 = require('ajv/dist/2020').default;
 const addFormats = require('ajv-formats').default;
 
-const SPEC_PATH = process.env.ENTROPY_OPENAPI || path.join(__dirname, '../../../crates/harness/src/server/openapi.json');
+const SPEC_PATH = process.env.ENTROPY_OPENAPI || path.join(__dirname, '../../../target/entropy-contracts/openapi.json');
 const METHODS = ['get', 'post', 'put', 'patch', 'delete'];
 
 class ContractError extends Error {}

@@ -24,7 +24,7 @@ npm --prefix web run build
 export ENTROPY_ANDROID_ASSETS="$CARGO_TARGET_DIR/android-assets"
 assets="$ENTROPY_ANDROID_ASSETS/entropy-panel"
 mkdir -p "$assets"
-rsync -a --delete web/dist/ "$assets/"
+rsync -a --delete target/entropy-web/ "$assets/"
 install -m 0644 LICENSE THIRD_PARTY_NOTICES.md "$ENTROPY_ANDROID_ASSETS/"
 native=(aarch64-linux-android x86_64-linux-android)
 profile=release

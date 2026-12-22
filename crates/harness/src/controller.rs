@@ -141,6 +141,7 @@ pub struct Controller {
     pub pricing: Arc<crate::pricing::Pricing>,
     pub(crate) spend_gate: std::sync::Mutex<()>,
     pub(crate) wake_slots: Arc<crate::wake::WakeSlots>,
+    pub(crate) recovering_reviews: std::sync::Mutex<BTreeSet<String>>,
     pub messaging: Arc<Messaging>,
     pub gateway: crate::messaging::gateway::Gateway,
     pub effects: Arc<EffectLedger>,
@@ -209,6 +210,8 @@ pub struct Controller {
     pub(crate) auto_codex: bool,
     pub(crate) storage_health: crate::storage::Health,
     pub memory_catalog: crate::memory::MemoryStore,
+    /// Shared lock on the state directory for the life of this controller.
+    state_lock: std::fs::File,
 }
 
 fn event_recording() -> bool {
@@ -347,6 +350,12 @@ impl Controller {
         quiet: bool,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let (state_lock, alone) = lock_state(dir, !quiet)?;
+        // Every instance is recorded before it can start a command. An
+        // unrecorded one would be invisible to the service proof.
+        let host = crate::card_run_lifecycle::Host::current();
+        crate::card_run_lifecycle::record_instance(dir, &host)
+            .map_err(|e| format!("Could not record the controller instance: {e}"))?;
         let phone = platform.app_private();
         let roots = if phone {
             crate::platform::private_dir(dir, "scratch", true)?;
@@ -419,6 +428,7 @@ impl Controller {
             },
             spend_gate: Default::default(),
             wake_slots: Default::default(),
+            recovering_reviews: Default::default(),
             messaging: Arc::new(Messaging::open_with_transfers(dir)?),
             gateway: crate::messaging::gateway::Gateway::open(dir)?,
             effects: Arc::new(EffectLedger::open_selected(
@@ -533,6 +543,7 @@ impl Controller {
             dir: dir.to_path_buf(),
             auto_codex: !quiet && !fixture,
             storage_health: storage.health,
+            state_lock,
         };
         controller.usage.backfill(
             &controller.sessions,
@@ -543,6 +554,9 @@ impl Controller {
             .bind_child_cards(controller.board.clone(), controller.usage.clone());
         controller.board.bind_child_sessions(&controller.sessions);
         if !quiet {
+            // Computed before recovery starts a Git command.
+            let proof =
+                alone.then(|| crate::card_run_lifecycle::prove_at_start(&controller, &host));
             crate::card_run_lifecycle::reconcile(&controller)?;
             controller.reconcile_orphan_sessions();
             crate::goals::recover(&controller.schedules)?;
@@ -552,7 +566,19 @@ impl Controller {
             } else {
                 crate::hosts::recover(&controller)?;
             }
+            // Before this function returns no sweep or request has started.
+            if let Some(proof) = &proof {
+                controller.recover_stopped_work(proof)?;
+                crate::card_run_lifecycle::settle_record(&controller, &host, proof);
+            }
             controller.pricing.refresh_if_stale();
+        }
+        if alone {
+            controller.state_lock.unlock().map_err(|e| e.to_string())?;
+            controller
+                .state_lock
+                .lock_shared()
+                .map_err(|e| e.to_string())?;
         }
         Ok(controller)
     }
@@ -1919,20 +1945,9 @@ impl Controller {
             .as_ref()
             .and_then(|o| o.base_branch.clone())
             .filter(|branch| !branch.trim().is_empty())
-            .unwrap_or_else(|| {
-                // Prefer main, then master, then HEAD.
-                ["main", "master"]
-                    .into_iter()
-                    .find(|branch| {
-                        crate::execution::controller_git()
-                            .args(["rev-parse", "--verify", "--quiet", branch])
-                            .current_dir(&project_dir)
-                            .output()
-                            .is_ok_and(|out| out.status.success())
-                    })
-                    .unwrap_or("HEAD")
-                    .to_string()
-            });
+            // Then the merged target branch, if it holds all local commits.
+            .or_else(|| crate::forge::merged_base::card_base(&project, &project_dir))
+            .unwrap_or_else(|| Self::local_card_base(&project_dir));
         let guard = crate::execution::WorktreeGuard::create(
             &project_dir,
             &card.project_id,
@@ -1954,6 +1969,21 @@ impl Controller {
             "card_id": card_id, "path": path, "branch": branch,
             "base_branch": base, "existing": false
         }))
+    }
+
+    /// The local base of a card worktree: main, then master, then HEAD.
+    pub(crate) fn local_card_base(project_dir: &Path) -> String {
+        ["main", "master"]
+            .into_iter()
+            .find(|branch| {
+                crate::execution::controller_git()
+                    .args(["rev-parse", "--verify", "--quiet", branch])
+                    .current_dir(project_dir)
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            })
+            .unwrap_or("HEAD")
+            .to_string()
     }
 
     /// Remove a card worktree and its branch after merge or abandonment.
@@ -4271,6 +4301,38 @@ impl Controller {
         }
         Ok(card)
     }
+}
+
+/// Every controller holds a shared lock on its state directory. One that can
+/// take the lock exclusively proves that no other controller, in this process
+/// or another, is alive on that state, and it keeps the lock until recovery
+/// ends.
+fn lock_state(dir: &Path, recover: bool) -> Result<(std::fs::File, bool), String> {
+    let path = dir.join("controller.lock");
+    let file = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    if recover {
+        // A short retry covers a descriptor that a forking thread still holds.
+        for _ in 0..5 {
+            match file.try_lock() {
+                Ok(()) => return Ok((file, true)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
+            }
+        }
+        eprintln!(
+            "Startup recovery was skipped: another process holds {}. Stopped work stays as it is until the next start without it.",
+            path.display()
+        );
+    }
+    file.lock_shared().map_err(|e| e.to_string())?;
+    Ok((file, false))
 }
 
 /// Sessionless chat turns do not share one resource owner. Each turn

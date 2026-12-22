@@ -169,6 +169,25 @@ impl Board {
         Self::autonomous_run_binding_in(&*self.lock()?, attempt_id)
     }
 
+    /// The sessions bound to this attempt and to the attempt it continues.
+    pub(crate) fn autonomous_run_sessions(
+        &self,
+        attempt_id: &str,
+    ) -> Result<Vec<String>, BoardError> {
+        let db = self.lock()?;
+        let mut stmt = db
+            .prepare(
+                "SELECT session_id FROM autonomous_run_bindings
+                 WHERE session_id IS NOT NULL AND (attempt_id=?1 OR attempt_id=(
+                     SELECT continuation_of FROM autonomous_run_bindings WHERE attempt_id=?1))",
+            )
+            .map_err(board_io)?;
+        let rows = stmt
+            .query_map([attempt_id], |row| row.get(0))
+            .map_err(board_io)?;
+        rows.collect::<Result<_, _>>().map_err(board_io)
+    }
+
     pub(crate) fn autonomous_attempt_matches(
         &self,
         project: &str,

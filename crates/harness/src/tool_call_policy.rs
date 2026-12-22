@@ -169,6 +169,9 @@ impl Question<'_> {
                 } else {
                     format!("{} seconds", wait.as_secs())
                 };
+                if self.request.tool == crate::sandbox_install::NAME {
+                    return Err(format!("Install approval expired after {waited}. Nothing was installed. Report the missing dependency; do not repeat this request automatically."));
+                }
                 return Err(format!("The agent change approval expired after {waited}. Nobody decided. Call {} again to create a new approval request.", self.request.tool));
             } else {
                 decision =
@@ -559,6 +562,43 @@ pub(crate) fn check_agent_proposal(
     )
 }
 
+// Check permission before resolving bundle inputs or staging an approval.
+// The full policy checks again after the operator answers. A project grant
+// enables requests only; it never authorizes an installation by itself.
+pub(crate) fn check_install_proposal(
+    run: &RunContext<'_>,
+    ctx: &ToolContext<'_>,
+    args: &Value,
+) -> Result<(), Denial> {
+    let tool = crate::sandbox_install::NAME;
+    preflight(run, tool, args)?;
+    allowlist(run, tool, None)?;
+    let store = run
+        .permissions()
+        .ok_or_else(|| Denial::Rule("Installs require a permission-checked run.".into()))?;
+    if ctx.services.project.as_deref() != run.project() {
+        return Err(Denial::Early(
+            "Install project context does not match.".into(),
+        ));
+    }
+    let check = check_resources(run, ctx, store, tool, args)?;
+    let policy = store.get(run.agent()).map_err(Denial::Rule)?;
+    if check.denied
+        || !run.project().is_some_and(|project| {
+            check
+                .resources
+                .iter()
+                .all(|r| policy.explicitly_allows_agent_change(project, tool, r))
+        })
+    {
+        return Err(Denial::Rule(format!(
+            "tool {tool} is denied for agent {}",
+            run.agent()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn decide<'a>(
     run: &RunContext<'a>,
     ctx: &ToolContext<'_>,
@@ -613,6 +653,22 @@ fn decide_inner<'a>(
             _ => {
                 return Err(Denial::Early(
                     "Extension proposals require a recorded model proposal.".into(),
+                ))
+            }
+        }
+    } else if tool == crate::sandbox_install::NAME {
+        check_install_proposal(run, ctx, args)?;
+        match dispatch {
+            Dispatch::Agent {
+                editor: None,
+                agent_proposal: Some(preview),
+                ..
+            } if preview["kind"] == tool && ctx.services.project.as_deref() == run.project() => {
+                Some(*preview)
+            }
+            _ => {
+                return Err(Denial::Early(
+                    "Install proposals require a recorded model proposal.".into(),
                 ))
             }
         }
@@ -870,7 +926,7 @@ fn decide_inner<'a>(
         resolved
     });
     let mut check = check_resources(run, ctx, store, tool, canonical.as_ref().unwrap_or(args))?;
-    if proposal.is_some() {
+    if proposal.is_some() && tool != crate::sandbox_install::NAME {
         check_agent_change_grant(run, store, tool, &check)?;
     }
     if exact_agent {
@@ -1103,6 +1159,11 @@ pub(crate) fn registry_gate(
     if crate::agent_change_tool::is_tool(name) {
         return Err(ToolError::EgressDenied(
             "Agent changes require an exact approval in a recorded model run.".into(),
+        ));
+    }
+    if name == crate::sandbox_install::NAME {
+        return Err(ToolError::EgressDenied(
+            "Installs require an exact approval in a recorded model run.".into(),
         ));
     }
     if crate::working_context::is_tool(name) {
@@ -1811,6 +1872,154 @@ mod tests {
                 &dispatch,
                 None
             ),
+            Decision::Deny(_)
+        ));
+    }
+
+    fn install_preview() -> Value {
+        json!({
+            "kind": crate::sandbox_install::NAME,
+            "source": "npm", "name": "fixture-tool", "version": "1.0.0",
+            "reason": "Check the fixture", "project": "project", "agent": "worker",
+            "workstation": "worker",
+            "resolved": {"source": "npm", "name": "fixture-tool", "version": "1.0.0"}
+        })
+    }
+
+    /// An install is an exact proposal: without its recorded preview nothing is
+    /// stored, a plan cannot install, and even an explicit Allow still asks one
+    /// operator. An inherited child run keeps the parent's denial.
+    #[test]
+    fn install_proposals_need_a_recorded_preview_and_one_operator() {
+        let (ctx, store) = setup();
+        store
+            .set("worker", &PermissionSet::new(ToolPermission::Allow))
+            .unwrap();
+        let card = |planning| {
+            RunContext::card(
+                RunIdentity {
+                    platform: PlatformCapabilities::linux_for_test(),
+                    ..RunIdentity::of(&ctx, "worker", Some("session"))
+                },
+                Some(&store),
+                planning,
+                &[],
+                &[],
+            )
+        };
+        let run = card(false);
+        let planning = card(true);
+        let egress = ToolEgress {
+            policy: NetworkPolicy::Online,
+        };
+        fn dispatch<'a>(egress: &'a ToolEgress, preview: Option<&'a Value>) -> Dispatch<'a> {
+            Dispatch::Agent {
+                editor: None,
+                plugins: None,
+                notice: None,
+                egress,
+                cancellation: None,
+                agent_proposal: preview,
+            }
+        }
+        let args = json!({"source":"npm","name":"fixture-tool","version":"1.0.0","reason":"Check the fixture"});
+        let preview = install_preview();
+        assert!(
+            check_install_proposal(&run, &ctx, &args).is_err(),
+            "a default Allow must not grant install requests"
+        );
+        let grant = serde_json::from_value(json!({"default":"allow","order":"last_match",
+            "rules":[{"tool":"request_install","project":run.project(),"permission":"allow"}]}))
+        .unwrap();
+        store.set("worker", &grant).unwrap();
+        let call = Call {
+            id: "install-call",
+            tool: crate::sandbox_install::NAME,
+            args: &args,
+        };
+        // Without the recorded preview, or with one of another kind, nothing
+        // runs and nothing is stored.
+        for stale in [None, Some(&json!({"kind":"agent_edit"}))] {
+            assert!(matches!(
+                decide(&run, &ctx, call, &dispatch(&egress, stale), None),
+                Decision::Deny(Denial::Early(_))
+            ));
+        }
+        // A preview of the right kind but the wrong shape is refused by the
+        // store before anything is stored.
+        let widened = json!({"kind":crate::sandbox_install::NAME,"scope":"project"});
+        assert!(matches!(
+            decide(&run, &ctx, call, &dispatch(&egress, Some(&widened)), None),
+            Decision::Deny(Denial::Rule(reason))
+                if reason == "The approval does not have a valid exact preview."
+        ));
+        assert!(store.pending(Some("worker")).unwrap().is_empty());
+        // A plan phase cannot install.
+        assert!(matches!(
+            decide(
+                &planning,
+                &ctx,
+                call,
+                &dispatch(&egress, Some(&preview)),
+                None
+            ),
+            Decision::Deny(Denial::Early(reason)) if reason.starts_with("plan mode: ")
+        ));
+        // Even an explicit Allow cannot run an install without one operator
+        // decision bound to the exact preview.
+        let Decision::Ask(question) =
+            decide(&run, &ctx, call, &dispatch(&egress, Some(&preview)), None)
+        else {
+            panic!("an install under Allow must still ask once");
+        };
+        assert_eq!(question.request.remember_options, [Remember::Once]);
+        assert_eq!(question.request.proposal.as_ref(), Some(&preview));
+        let answer = question
+            .wait(
+                Duration::ZERO,
+                || false,
+                |request| {
+                    store.approve(&request.id).unwrap();
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            decide(
+                &run,
+                &ctx,
+                call,
+                &dispatch(&egress, Some(&preview)),
+                Some(answer)
+            ),
+            Decision::Allow(Allowance { approved: true, .. })
+        ));
+        // A denial rule blocks before any approval, and an inherited child run
+        // keeps the parent's denial even when its own policy allows.
+        store
+            .set("worker", &PermissionSet::new(ToolPermission::Deny))
+            .unwrap();
+        assert!(matches!(
+            decide(&run, &ctx, call, &dispatch(&egress, Some(&preview)), None),
+            Decision::Deny(_)
+        ));
+        store
+            .set("boss", &PermissionSet::new(ToolPermission::Deny))
+            .unwrap();
+        store.set("child", &grant).unwrap();
+        let parent = RunContext::card(
+            RunIdentity {
+                platform: PlatformCapabilities::linux_for_test(),
+                ..RunIdentity::of(&ctx, "boss", Some("parent-session"))
+            },
+            Some(&store),
+            false,
+            &[],
+            &[],
+        );
+        let child = parent.child("child", "child-session", "parent-session", &[], &store);
+        assert!(matches!(
+            decide(&child, &ctx, call, &dispatch(&egress, Some(&preview)), None),
             Decision::Deny(_)
         ));
     }

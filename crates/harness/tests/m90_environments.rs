@@ -209,6 +209,9 @@ impl Drop for Fixture {
             }
             // Parent layers can remain as untagged images after rmi. Match
             // this fixture's exact label, not the daemon's dangling list.
+            // Docker can still be releasing a layer. Fail on leaks, but do
+            // not abort the test process with a second panic during cleanup.
+            let layers_deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let layers =
                     self.objects(&["image", "ls", "-a", "--no-trunc", "--format", "{{.ID}}"]);
@@ -222,7 +225,16 @@ impl Drop for Fixture {
                         .is_ok_and(|out| out.status.success())
                         || done
                 });
-                assert!(removed, "could not remove fixture image layers: {layers:?}");
+                if !removed && Instant::now() >= layers_deadline {
+                    if !std::thread::panicking() {
+                        panic!("could not remove fixture image layers: {layers:?}");
+                    }
+                    eprintln!("could not remove fixture image layers: {layers:?}");
+                    break;
+                }
+                if !removed {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
             }
             for name in docker(&["volume", "ls", "--format", "{{.Name}}"])
                 .lines()
@@ -553,6 +565,32 @@ fn offline_runtime_is_non_root_limited_and_stop_removes_the_container() {
         .is_empty());
 }
 
+fn verifier_reached_ready(f: &Fixture) -> bool {
+    f.running().into_iter().any(|name| {
+        Command::new("docker")
+            .args(["container", "exec", &name, "test", "-f", "/tmp/ready"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    })
+}
+
+// Best-effort stop of a card's session. Used when a run must be abandoned so
+// the worker exits and releases its environment container before the fixture
+// is cleaned up, instead of racing fixture teardown against a live container.
+fn stop_card_session(f: &Fixture, card: &str) {
+    if let Ok(mut sessions) = f.api().controller.sessions.card_sessions(card) {
+        if let Some(session) = sessions.pop() {
+            let _ = f.api().handle(
+                "POST",
+                &format!("/api/sessions/{session}/inject"),
+                &json!({"kind":"stop"}).to_string(),
+            );
+        }
+    }
+}
+
 #[test]
 fn stop_interrupts_the_verifier_before_worker_handoff() {
     if !docker_ready() {
@@ -568,19 +606,26 @@ fn stop_interrupts_the_verifier_before_worker_handoff() {
     let controller = f.api().controller.clone();
     let card_id = card.clone();
     let join = std::thread::spawn(move || run_card(&controller, &card_id, &policy("true", true)));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if f.running().into_iter().any(|name| {
-            Command::new("docker")
-                .args(["container", "exec", &name, "test", "-f", "/tmp/ready"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        }) {
-            break;
+    // Allow slow container preparation, but report an early exit immediately.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !verifier_reached_ready(&f) {
+        if join.is_finished() {
+            panic!(
+                "worker exited before verifier readiness: {:?}",
+                join.join().unwrap()
+            );
         }
-        assert!(Instant::now() < deadline, "verifier did not start");
+        if Instant::now() >= deadline {
+            stop_card_session(&f, &card);
+            let exit_deadline = Instant::now() + Duration::from_secs(30);
+            while !join.is_finished() && Instant::now() < exit_deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!(
+                "verifier readiness timed out; worker stopped: {}",
+                join.is_finished()
+            );
+        }
         std::thread::sleep(Duration::from_millis(60));
     }
     let session = f

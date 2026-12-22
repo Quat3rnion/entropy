@@ -3,15 +3,18 @@ import {toolExact, toolJsonFragment} from './tool-text.js';
 import {isExtensionChange} from './extensionChangeReview.js';
 
 export const isAgentChange = tool => tool === 'agent_edit' || tool === 'agent_delete';
+export const isAgentOrInstall = tool => isAgentChange(tool) || tool === 'request_install';
+export const requiresExactReview = tool => isAgentOrInstall(tool) || isExtensionChange(tool);
 export function approvalBody(tool, verb, remember, reviewedHash) {
   if (verb !== 'approve') return {};
   const body = remember ? {remember} : {};
-  // Agent definitions and extension proposals are exact-approval requests: the
+  // Agent definitions, installs and extension proposals require exact approval: the
   // controller requires the reviewed hash to match the pending preview, and the
   // decision applies once. No new decision logic; this formats the existing route.
-  if (isAgentChange(tool) || isExtensionChange(tool)) {
+  if (requiresExactReview(tool)) {
     if (!hash(reviewedHash)) throw new Error('Review the exact proposal before approval.');
     if (remember && remember !== 'once') throw new Error('An exact change can only be approved once.');
+    if (tool === 'request_install') body.remember = 'once';
     body.reviewed_hash = reviewedHash;
   }
   return body;
@@ -43,6 +46,25 @@ function policyState(v) {
     && PERMISSIONS.includes(p.default) && Array.isArray(p.rules) && p.rules.every(r => policyRule(r, p.order));
 }
 const proposalKeys = ['kind', 'scope', 'project_id', 'name', 'before_revision', 'before', 'after'];
+const installKeys = ['kind', 'source', 'name', 'version', 'reason', 'project', 'agent', 'workstation', 'resolved'];
+const installSources = ['playwright', 'catalog', 'npm', 'pypi', 'crates.io'];
+
+export function exactAgentOrInstallReview(row, id, tool, {decided = false} = {}) {
+  if (tool !== 'request_install') return exactAgentReview(row, id, tool, {decided});
+  const p = row?.proposal;
+  if (!nonempty(id) || row?.id !== id || row.tool !== tool || !hash(row.arguments_hash)
+    || !(decided ? ['approved', 'denied'].includes(row.state) : row.state === 'pending')
+    || !keys(p, installKeys) || p.kind !== tool || !installSources.includes(p.source)
+    || ![p.name, p.version, p.reason, p.project, p.agent, p.workstation].every(nonempty)
+    || p.project !== row.project || p.agent !== row.agent
+    || !p.resolved || typeof p.resolved !== 'object' || Array.isArray(p.resolved) || !Object.keys(p.resolved).length) return null;
+  const registry = ['npm', 'pypi', 'crates.io'].includes(p.source);
+  if (registry && ['source', 'name', 'version'].some(key => p.resolved[key] !== p[key])) return null;
+  const text = toolJsonFragment(JSON.stringify(p, null, 2));
+  return /\[redacted/i.test(text) ? null : {text, hash: row.arguments_hash, name: toolExact(p.name),
+    version: toolExact(p.version), source: p.source, reason: toolExact(p.reason), registry,
+    agent: toolExact(p.agent), workstation: toolExact(p.workstation), project: toolExact(p.project)};
+}
 
 // Only the pending request contains an operator preview. A stream tool call or a
 // partially populated object is never a substitute, even if it includes a hash.

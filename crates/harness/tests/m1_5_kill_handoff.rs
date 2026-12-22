@@ -110,8 +110,7 @@ fn dead_owner_hands_off_without_a_stale_write() {
         new_diff,
         repo.human_diff()
     );
-    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/evidence/M1.5-gate.md");
-    std::fs::write(out, evidence).unwrap();
+    println!("{evidence}");
 
     repo.git_ok(&[
         "worktree",

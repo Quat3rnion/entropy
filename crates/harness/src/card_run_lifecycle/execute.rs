@@ -7,6 +7,7 @@
 //! the card on done, review or blocked with the evidence recorded. Every
 //! transition is the same one a worker via the CLI would take.
 
+use super::dispatch::RunClaim;
 use super::state::{Claimed, Projection, Run, Stage};
 use super::{CheckoutGuard, CHECKOUT_BUSY};
 use crate::agent::{AgentLoop, ProjectPolicy, RunOptions};
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 mod intent;
@@ -337,6 +338,8 @@ struct RunEvidence {
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     block_kind: Option<crate::board::BlockKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_class: Option<crate::board::auto_retry::RetryClass>,
     files_changed: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     focus_paths: Vec<String>,
@@ -1221,7 +1224,8 @@ pub(crate) fn run_card_background(
 
 #[derive(Clone, Copy)]
 enum StartSignal<'a> {
-    Autonomous(&'a std::cell::Cell<bool>),
+    /// The claim of an autonomous or rework run, for its caller.
+    Autonomous(&'a RunClaim),
     Dispatch {
         attempt: &'a str,
         reserved: &'a dyn Fn(),
@@ -1338,7 +1342,7 @@ pub(super) fn run_card_autonomous(
     card_id: &str,
     run: &CardRunPolicy,
     settings: &ProjectSettings,
-    claimed: &std::cell::Cell<bool>,
+    claimed: &RunClaim,
 ) -> Result<CardRunOutcome, String> {
     run_card_stream(
         controller,
@@ -1395,11 +1399,7 @@ impl crate::controller::Controller {
         {
             return Ok(None);
         }
-        let stop = |reason| {
-            self.board
-                .stop_review_rework(admission, &snapshot, reason)
-                .map_err(err)
-        };
+        let stop = |reason| self.stop_rework(admission, &snapshot, reason);
         if self.on_phone() || self.platform.remote_worker_refusal().is_some() {
             stop("This platform cannot verify an isolated automatic rework.")?;
             return Ok(None);
@@ -1416,7 +1416,7 @@ impl crate::controller::Controller {
             .project_settings(&admission.project_id)
             .map_err(err)?;
         if !settings.auto_dispatch && !settings.auto_triage {
-            stop("Project automation is disabled. Review this candidate manually.")?;
+            stop("Project automation is disabled.")?;
             return Ok(None);
         }
         let card = self.board.card(&admission.card_id).map_err(err)?;
@@ -1434,7 +1434,7 @@ impl crate::controller::Controller {
             |plan| plan.state != PlanState::Approved,
         );
         if needs_plan {
-            stop("The card needs a new approved plan. Review it manually.")?;
+            stop("The card needs a new approved plan.")?;
             return Ok(None);
         }
         let project = self.board.project(&admission.project_id).map_err(err)?;
@@ -1467,7 +1467,7 @@ impl crate::controller::Controller {
         let checkout = match opened {
             Ok(checkout) => checkout,
             Err(_) => {
-                stop("The verified predecessor could not be opened exactly. Review it manually.")?;
+                stop("The verified predecessor could not be opened exactly.")?;
                 return Ok(None);
             }
         };
@@ -1476,16 +1476,34 @@ impl crate::controller::Controller {
             snapshot,
             checkout,
         };
-        let outcome = run_card_stream(
-            self,
-            &admission.card_id,
-            run,
-            None,
-            Some(&settings),
-            Some(&rework),
-            true,
-            None,
-        )?;
+        let claimed = RunClaim::default();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_card_stream(
+                self,
+                &admission.card_id,
+                run,
+                None,
+                Some(&settings),
+                Some(&rework),
+                true,
+                Some(StartSignal::Autonomous(&claimed)),
+            )
+        }))
+        .unwrap_or_else(|payload| Err(super::dispatch::panic_evidence(payload.as_ref())));
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if !claimed.settled.get() {
+                    return Err(error);
+                }
+                let card = self.board.card(&admission.card_id).map_err(err)?;
+                return Ok(Some(CardRunOutcome {
+                    status: "worker_interrupted".into(),
+                    error: Some("The automatic rework worker stopped after reservation.".into()),
+                    ..waiting_for_model(&card)
+                }));
+            }
+        };
         Ok((!matches!(
             outcome.status.as_str(),
             "rework_not_started" | "already_running" | "waiting_on_model"
@@ -1529,11 +1547,49 @@ fn cancel_queued_phase(
         .sessions
         .set_status(&queued.handoff.session_id, SessionStatus::Failed)
         .map_err(|err| err.to_string())?;
+    // A queued phase keeps its worktree output. This cancellation ends it.
+    let enrolled = controller
+        .board
+        .project(&card.project_id)
+        .map_err(|error| error.to_string())
+        .and_then(|project| controller.workspace_root(&project));
+    if let (Ok(Some((path, ..))), Ok(Some(enrolled))) =
+        (controller.forge.worktree_get(&card.id), enrolled)
+    {
+        drop(card_build_output(
+            controller,
+            &card.id,
+            Path::new(&path),
+            &enrolled,
+            true,
+        ));
+    }
     Ok(CardRunOutcome {
         status: "blocked".into(),
         error: Some(reason.into()),
         ..waiting_for_model(card)
     })
+}
+
+/// The build output guard of a card worktree. It is inert unless `directory`
+/// is the worktree that the controller recorded for this card. Cleanup is
+/// best-effort, so a lookup error never changes the run.
+fn card_build_output(
+    controller: &crate::controller::Controller,
+    card_id: &str,
+    directory: &Path,
+    enrolled: &Path,
+    card_worktree: bool,
+) -> crate::execution::CardBuildOutput {
+    let recorded = card_worktree
+        .then(|| controller.forge.worktree_get(card_id))
+        .and_then(|row| {
+            row.map_err(|error| eprintln!("Could not read the card worktree: {error}"))
+                .ok()
+                .flatten()
+        })
+        .map(|row| row.0);
+    crate::execution::CardBuildOutput::new(directory, recorded.as_deref(), enrolled)
 }
 
 fn editor_goal(goal: &str, focus: &BTreeSet<String>, plan: &Draft) -> (String, BTreeSet<String>) {
@@ -1610,6 +1666,29 @@ fn run_card_stream(
         let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
         return Ok(waiting_for_model(&card));
     }
+    let local_claim = RunClaim::default();
+    let claim = match signal {
+        Some(StartSignal::Autonomous(claim)) => claim,
+        _ => &local_claim,
+    };
+    let acp = run.acp.is_some();
+    let automatic = autonomous_settings.is_some();
+    // The one boundary for every single-agent run: the worker function has
+    // returned or unwound here, so settle the exact attempt it reserved.
+    let settle = |error: &str, panicked: bool| {
+        let Some(attempt) = claim.attempt.get().filter(|_| !claim.settled.get()) else {
+            return;
+        };
+        let confined = acp && controller.board.run_confined(attempt).ok().flatten() == Some(true);
+        let unproven = super::dispatch::unproven_stop(acp, panicked, confined);
+        match controller.settle_failed_worker(card_id, attempt, error, automatic, unproven) {
+            Ok(settled) => claim.settled.set(settled),
+            Err(failure) => eprintln!(
+                "Could not settle the attempt of card {card_id}: {}",
+                crate::traces::TraceStore::redact(&failure)
+            ),
+        }
+    };
     let execute = || {
         if !dispatched
             && autonomous_settings.is_none()
@@ -1636,14 +1715,23 @@ fn run_card_stream(
                 rework,
                 unattended,
                 signal,
+                claim,
             )
         }
     };
-    let result = if dispatched {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute))
-            .unwrap_or_else(|_| Err("The admitted card worker panicked.".into()))
-    } else {
-        execute()
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute)) {
+        Ok(result) => result,
+        Err(_) if dispatched => Err("The admitted card worker panicked.".into()),
+        Err(payload) => {
+            let error = crate::traces::TraceStore::redact(&super::dispatch::panic_evidence(
+                payload.as_ref(),
+            ));
+            settle(&error, true);
+            if !claim.settled.get() {
+                std::panic::resume_unwind(payload);
+            }
+            Err(error)
+        }
     };
     let result = match (result, signal) {
         (
@@ -1659,6 +1747,24 @@ fn run_card_stream(
             error,
         ),
         (result, _) => result,
+    };
+    // A dispatch failure that could not be recorded leaves the attempt open.
+    let result = match result {
+        Err(error) => {
+            settle(&error, false);
+            match controller.board.card(card_id) {
+                // The dispatcher has no caller for the error: report the
+                // settled run, not a second missing receipt.
+                Ok(card) if dispatched && claim.settled.get() => Ok(CardRunOutcome {
+                    status: "worker_interrupted".into(),
+                    card_state: card.status.clone(),
+                    error: Some(error),
+                    ..waiting_for_model(&card)
+                }),
+                _ => Err(error),
+            }
+        }
+        result => result,
     };
     let reconcile = super::reconcile(controller);
     let result = result.and_then(|outcome| reconcile.map(|()| outcome));
@@ -1695,6 +1801,7 @@ pub(crate) fn run_sibling(
         None,
         false,
         None,
+        &RunClaim::default(),
     )
 }
 
@@ -1709,6 +1816,7 @@ fn run_card_inner(
     rework: Option<&ReworkRun<'_>>,
     unattended: bool,
     signal: Option<StartSignal<'_>>,
+    claim: &RunClaim,
 ) -> Result<CardRunOutcome, String> {
     let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
     if matches!(signal, Some(StartSignal::Dispatch { .. })) && card.status != CardStatus::Ready {
@@ -1728,14 +1836,6 @@ fn run_card_inner(
         .is_some_and(|p| p != &card.owner_profile)
     {
         return Err("The scheduled card is not owned by this profile.".into());
-    }
-    let specialist = Arc::new(
-        controller
-            .profiles
-            .get(&card.project_id, &card.owner_profile)?,
-    );
-    if specialist.archived && queued.is_none() {
-        return Err("The owner profile is archived. Select another profile.".into());
     }
     if card.recipe.is_some() {
         return Err("Use the recipe runner for this card.".into());
@@ -1785,6 +1885,32 @@ fn run_card_inner(
         .board
         .child_assignment(card_id)
         .map_err(|e| e.to_string())?;
+    let card = if !comparing
+        && queued.is_none()
+        && rework.is_none()
+        && assignment.is_none()
+        && run.expected_profile.is_none()
+        && run.agent.is_none()
+        && run.acp.is_none()
+        && !matches!(
+            signal,
+            Some(StartSignal::Dispatch {
+                queue_head: Some(_),
+                ..
+            })
+        ) {
+        controller.route_specialist(card, !run.offline)?
+    } else {
+        card
+    };
+    let specialist = Arc::new(
+        controller
+            .profiles
+            .get(&card.project_id, &card.owner_profile)?,
+    );
+    if specialist.archived && queued.is_none() {
+        return Err("The owner profile is archived. Select another profile.".into());
+    }
     let ((selected, worker_profile), _agent_use) =
         controller.agents.pin_agent_use(&card.project_id, || {
             let specialist_agent = specialist
@@ -1983,11 +2109,16 @@ fn run_card_inner(
             .ok()
             .and_then(|path| path.as_deref())
             .and_then(|repo| {
+                // After a merge the enrolled checkout can stay behind. The
+                // recorded target branch then holds the prerequisites.
+                let chosen = override_
+                    .as_ref()
+                    .and_then(|row| row.base_branch.clone())
+                    .filter(|branch| !branch.trim().is_empty())
+                    .or_else(|| crate::forge::merged_base::card_base(&project, repo));
                 super::split_base::prove(
                     repo,
-                    override_
-                        .as_ref()
-                        .and_then(|row| row.base_branch.as_deref()),
+                    chosen.as_deref(),
                     resumed
                         .as_ref()
                         .and_then(|phase| phase.split_base_revision.as_deref()),
@@ -2002,6 +2133,7 @@ fn run_card_inner(
     let directory = workspace?
         .filter(|path| path.is_dir())
         .ok_or_else(|| "the project has no enrolled directory".to_string())?;
+    let enrolled = directory.clone();
 
     let trusted_checkout =
         crate::sandbox::trusted_checkout(&controller.dir, &card.project_id, &directory);
@@ -2051,6 +2183,7 @@ fn run_card_inner(
     policy.local_only |= settings.local_only;
     settings.offline |= policy.offline;
     settings.local_only |= policy.local_only;
+    let project_mode = settings.sandbox.mode;
     specialist.restrict_sandbox(&mut settings);
     let mut dispatch_provider = None;
     if let Some(StartSignal::Dispatch { queue_head, .. }) = signal.filter(|_| !assembling) {
@@ -2235,6 +2368,7 @@ fn run_card_inner(
                 }
                 controller.reserve_review_rework(
                     &attempt, rework.admission, &rework.snapshot, &reviewer, settings, &binding,
+                    Some(&claim.attempt),
                 )?
             } else {
                 controller.reserve_autonomous_card(
@@ -2245,10 +2379,7 @@ fn run_card_inner(
                     settings,
                     &binding,
                     continuation,
-                    match signal {
-                        Some(StartSignal::Autonomous(claimed)) => Some(claimed),
-                        _ => None,
-                    },
+                    Some(&claim.attempt),
                     split_base.as_ref(),
                 )?
             };
@@ -2263,10 +2394,7 @@ fn run_card_inner(
                     return cancel_queued_phase(controller, &card, queued, reason);
                 }
                 if let Some(rework) = rework {
-                    controller
-                        .board
-                        .stop_review_rework(rework.admission, &rework.snapshot, reason)
-                        .map_err(|e| e.to_string())?;
+                    controller.stop_rework(rework.admission, &rework.snapshot, reason)?;
                 }
                 Some(reason.to_string())
             }
@@ -2288,6 +2416,7 @@ fn run_card_inner(
             &attempt,
             Some(&queued.intent),
             unattended,
+            Some(&claim.attempt),
         )? {
             return Ok(waiting_for_model(&card));
         }
@@ -2333,6 +2462,7 @@ fn run_card_inner(
                 attempt,
                 None,
                 dispatch_unattended,
+                Some(&claim.attempt),
             )
         };
         let claimed = match claimed {
@@ -2381,6 +2511,7 @@ fn run_card_inner(
                     &attempt,
                     None,
                     unattended,
+                    Some(&claim.attempt),
                 )?
             };
             if claimed {
@@ -2388,7 +2519,8 @@ fn run_card_inner(
             }
             (!claimed).then(|| "capacity full or card not eligible".to_string())
         } else {
-            let (tick, claimed) = controller.tick_for(&card.project_id, card_id, unattended)?;
+            let (tick, claimed) =
+                controller.tick_for(&card.project_id, card_id, unattended, &claim.attempt)?;
             attempt_id = claimed;
             (!tick.reserved.iter().any(|id| id == card_id)).then(|| {
                 tick.waiting
@@ -2399,6 +2531,16 @@ fn run_card_inner(
         }
     };
     if let Some(reason) = wait {
+        // The claim can commit and its records then fail. No worker started.
+        if let Some(attempt) = claim.attempt.get() {
+            claim.settled.set(controller.settle_failed_worker(
+                card_id,
+                attempt,
+                &reason,
+                autonomous_settings.is_some(),
+                None,
+            )?);
+        }
         return Ok(CardRunOutcome {
             card_id: card.id.clone(),
             status: if rework.is_some() {
@@ -2526,6 +2668,14 @@ fn run_card_inner(
     } else {
         directory
     };
+    // Dropped when the attempt ends. A return that waits keeps the output.
+    let mut build_output = card_build_output(
+        controller,
+        card_id,
+        &directory,
+        &enrolled,
+        wants_worktree && !comparing,
+    );
     // The worker can commit in its worktree. Resolve HEAD before any model
     // tools run so verification never treats that commit as its own baseline.
     let base = if base.is_none()
@@ -2704,6 +2854,10 @@ fn run_card_inner(
             error,
         );
     }
+    controller
+        .board
+        .record_run_session(&worker.attempt_id, &session.id)
+        .map_err(|error| error.to_string())?;
     if autonomous_binding.is_some()
         && !controller
             .board
@@ -2792,6 +2946,12 @@ fn run_card_inner(
             return before_model_failure(controller, &card, &worker, &error);
         }
     };
+    if project_mode != crate::sandbox::Mode::Required {
+        controller
+            .board
+            .weaken_run_confinement(&worker.attempt_id)
+            .map_err(|error| error.to_string())?;
+    }
     if let Some(setup) = setup {
         setup.observed().map_err(|error| error.to_string())?;
     }
@@ -3299,6 +3459,7 @@ fn run_card_inner(
             );
             if !read_only && implementation {
                 wiring.no_change = Some(&no_change);
+                wiring.acceptance_checks = &fields.acceptance_checks;
             }
             let context = phase_context(read_only).with_wiring(wiring);
             let (loop_, policy) = match model_loop(phase.as_ref(), &context) {
@@ -3502,6 +3663,7 @@ fn run_card_inner(
                     .map_err(|err| err.to_string())?;
             }
             observer(ChatEvent::SessionEnded);
+            build_output.keep();
             return Ok(waiting_for_model(&card));
         }
     };
@@ -3651,6 +3813,7 @@ fn run_card_inner(
             Some(card_id),
             Some(&session.id),
         );
+        build_output.keep();
         return Ok(spending_paused(card_id, reason, instructions));
     }
     if let Some(steps) = steps.as_ref().ok().filter(|_| planning) {
@@ -3700,6 +3863,7 @@ fn run_card_inner(
             .board
             .park_for_children(&worker.attempt_id)
             .map_err(|e| e.to_string())?;
+        build_output.keep();
         return waiting_for_children(&controller.board, card_id, instructions);
     }
     let steps = match steps {
@@ -3713,6 +3877,7 @@ fn run_card_inner(
             if released {
                 controller.interactions.mark_delivered(&answers)?;
             }
+            build_output.keep();
             return Ok(CardRunOutcome {
                 card_id: card.id,
                 status: "waiting_on_forge".into(),
@@ -3759,6 +3924,7 @@ fn run_card_inner(
                 }
                 controller.interactions.mark_delivered(&answers)?;
             }
+            build_output.keep();
             return Ok(CardRunOutcome {
                 card_id: card.id,
                 status: "waiting_for_operator".into(),
@@ -3777,9 +3943,12 @@ fn run_card_inner(
         Err(err) => {
             let _handoff = begin(Stage::Handoff)?;
             evidence.error = Some(bounded(&err.to_string()));
+            evidence.retry_class =
+                crate::board::auto_retry::turn_limit_class(&err, run_meter.as_ref());
             let incomplete = matches!(
                 err,
                 crate::agent::AgentError::NoEdits
+                    | crate::agent::AgentError::IncompleteHandoff
                     | crate::agent::AgentError::MissingEditor
                     | crate::agent::AgentError::DeniedWriteLoop(_)
             );
@@ -3940,6 +4109,7 @@ fn run_card_inner(
         resources: Some(verify_scope),
         ..Default::default()
     };
+    let sandbox = crate::verifier::card_verifier(sandbox, project_mode);
     if docker_handoff || base.is_some() {
         controller
             .lifecycle
@@ -4079,6 +4249,46 @@ fn spending_paused(card_id: &str, reason: String, instructions: Vec<String>) -> 
     }
 }
 
+fn outcome_name(outcome: Option<&crate::verifier::CheckOutcome>) -> &'static str {
+    match outcome {
+        Some(crate::verifier::CheckOutcome::Passed) => "passed",
+        Some(crate::verifier::CheckOutcome::Failed) => "failed",
+        _ => "not_run",
+    }
+}
+
+/// The check record that is stored, shown and sent to the reviewer.
+fn verification_checks(
+    verification: &Result<
+        (
+            crate::verifier::Verification,
+            crate::verifier::FailedExcerpts,
+            Option<crate::verifier::CandidatePatch>,
+        ),
+        String,
+    >,
+    sandbox: &crate::sandbox::Sandbox,
+) -> serde_json::Value {
+    let mut checks = json!({
+        "regression": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.candidate)),
+        "base": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.base)),
+        "shared_tree": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.shared_tree)),
+        "candidate_revision": verification.as_ref().ok().map(|(v, _, _)| v.candidate_revision.clone()).unwrap_or_default(),
+        "base_revision": verification.as_ref().ok().map(|(v, _, _)| &v.base_revision),
+        "command": sandbox.settings.verification_command(),
+        "environment": sandbox.environment.as_ref().map(|env| env.identity()),
+        "sandbox_notices": verification.as_ref().ok().map(|(v, _, _)| &v.sandbox_notices),
+    });
+    if let Ok((_, output, _)) = &verification {
+        if let Some((web, rust)) = output.web_checks {
+            checks["base_command"] = json!(crate::verifier::WEB_CHECK);
+            checks["web_candidate"] = json!(outcome_name(Some(&web)));
+            checks["rust_candidate"] = json!(outcome_name(Some(&rust)));
+        }
+    }
+    checks
+}
+
 fn verified_outcome(
     controller: &crate::controller::Controller,
     card: &Card,
@@ -4105,28 +4315,7 @@ fn verified_outcome(
             let _ = controller.board.record_sandbox_event(&card.id, notice);
         }
     }
-    let outcome_name = |outcome: Option<&crate::verifier::CheckOutcome>| match outcome {
-        Some(crate::verifier::CheckOutcome::Passed) => "passed",
-        Some(crate::verifier::CheckOutcome::Failed) => "failed",
-        _ => "not_run",
-    };
-    let mut checks = json!({
-        "regression": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.candidate)),
-        "base": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.base)),
-        "candidate_revision": verification.as_ref().ok().map(|(v, _, _)| v.candidate_revision.clone()).unwrap_or_default(),
-        "base_revision": verification.as_ref().ok().map(|(v, _, _)| &v.base_revision),
-        "command": sandbox.settings.verification_command(),
-        "environment": sandbox.environment.as_ref().map(|env| env.identity()),
-        "sandbox_notices": verification.as_ref().ok().map(|(v, _, _)| &v.sandbox_notices),
-    });
-    if let Ok((_, output, _)) = &verification {
-        if let Some((web, rust)) = output.web_checks {
-            checks["base_command"] = json!(crate::verifier::WEB_CHECK);
-            checks["web_candidate"] = json!(outcome_name(Some(&web)));
-            checks["rust_candidate"] = json!(outcome_name(Some(&rust)));
-            checks["shared_tree"] = json!("not_run");
-        }
-    }
+    let mut checks = verification_checks(&verification, sandbox);
     if controller.on_phone() {
         checks["notice"] = json!(crate::platform::PHONE_WORKSPACE_NOTICE);
     }
@@ -4182,6 +4371,11 @@ fn verified_outcome(
         {
             // A test can print arbitrary text. Preserve its failure even
             // when the log suggests an infrastructure problem.
+            evidence.retry_class = crate::board::auto_retry::verification_class(
+                result.candidate,
+                &result.sandbox_notices,
+                &output.candidate,
+            );
             evidence.error = Some(
                 if result
                     .sandbox_notices
@@ -4495,6 +4689,9 @@ fn assemble_children(
         .map_err(|e| e.to_string())?;
     Ok(outcome)
 }
+#[cfg(test)]
+#[path = "execute/settlement_tests.rs"]
+mod settlement_tests;
 #[cfg(test)]
 mod restart_tests {
     use super::*;
@@ -4890,7 +5087,7 @@ mod restart_tests {
                     &card.id,
                     &CardRunPolicy::default(),
                     &settings,
-                    &std::cell::Cell::new(false),
+                    &RunClaim::default(),
                 )
             };
             finished.store(true, Ordering::Release);
@@ -5073,8 +5270,23 @@ mod restart_tests {
                 .last_heartbeat,
             reserved,
         );
-        let outcome = run_card(&controller, &card.id, &Default::default()).unwrap();
-        assert_eq!(outcome.status, "already_running");
+        // Startup closes the attempt that no worker can still hold. Only
+        // Linux and Android can prove that.
+        let recovers = cfg!(any(target_os = "linux", target_os = "android"));
+        assert_eq!(
+            controller.board.card(&card.id).unwrap().status,
+            if recovers {
+                crate::board::CardStatus::Blocked
+            } else {
+                crate::board::CardStatus::Running
+            }
+        );
+        assert_eq!(
+            controller.board.attempts(&card.id).unwrap()[0]
+                .finished_at
+                .is_some(),
+            recovers
+        );
         assert!(controller.forge.worktree_get(&card.id).unwrap().is_none());
         drop(controller);
         std::fs::remove_dir_all(dir).unwrap();
@@ -5138,5 +5350,80 @@ mod restart_tests {
                 "brief misses {text}: {summary}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod check_record_tests {
+    use super::*;
+    use crate::verifier::{CheckOutcome, FailedExcerpts, Verification};
+
+    fn verified(
+        web_checks: Option<(CheckOutcome, CheckOutcome)>,
+        shared_tree: CheckOutcome,
+    ) -> Result<
+        (
+            Verification,
+            FailedExcerpts,
+            Option<crate::verifier::CandidatePatch>,
+        ),
+        String,
+    > {
+        Ok((
+            Verification {
+                card_id: "card".into(),
+                base_revision: "base".into(),
+                candidate_revision: "candidate".into(),
+                regression_command: "true".into(),
+                base: CheckOutcome::Passed,
+                candidate: CheckOutcome::Passed,
+                shared_tree,
+                dirty_false_positive: false,
+                sandbox_notices: Vec::new(),
+            },
+            FailedExcerpts {
+                web_checks,
+                ..Default::default()
+            },
+            None,
+        ))
+    }
+
+    #[test]
+    fn web_only_and_failed_setup_record_a_shared_tree_that_did_not_run() {
+        let sandbox = crate::sandbox::Sandbox::default();
+        let web = Some((CheckOutcome::Passed, CheckOutcome::Passed));
+        let checks = verification_checks(&verified(web, CheckOutcome::NotRun), &sandbox);
+        assert_eq!(checks["shared_tree"], "not_run");
+        let checks = verification_checks(&Err("no checkout".into()), &sandbox);
+        assert_eq!(checks["shared_tree"], "not_run");
+        let checks = verification_checks(&verified(None, CheckOutcome::Failed), &sandbox);
+        assert_eq!(checks["shared_tree"], "failed");
+    }
+
+    #[test]
+    fn a_rework_records_a_shared_tree_that_did_not_run() {
+        let repo = crate::fixture::DisposableRepo::new("rework-checks");
+        let base = repo.head();
+        repo.write("app.rs", "predecessor\n");
+        repo.git_ok(&["commit", "-am", "predecessor"]);
+        let ws = repo.workspace();
+        ws.apply_command_output("card", "app.rs", "worker", "final\n")
+            .unwrap();
+        let mut sandbox = crate::sandbox::Sandbox::default();
+        sandbox.settings.sandbox.mode = crate::sandbox::Mode::Off;
+        let result = crate::verifier::verify_rework(
+            &repo,
+            "card",
+            &ws.deltas_for("card"),
+            "true",
+            &sandbox,
+            &base,
+            &repo.head(),
+            None,
+        );
+        let checks = verification_checks(&result, &sandbox);
+        assert_eq!(checks["regression"], "passed", "{checks}");
+        assert_eq!(checks["shared_tree"], "not_run");
     }
 }

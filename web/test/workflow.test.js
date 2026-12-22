@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readFileSync} from 'node:fs';
-const cards = JSON.parse(readFileSync(new URL('./fixtures/controller-card-moves.json', import.meta.url)));
+const cards = JSON.parse(readFileSync(new URL('../../target/entropy-contracts/controller-card-moves.json', import.meta.url)));
 import {STATUSES, STATUS_HELP, filterCards, statusActions, blockHistory, activeBlock, nextBlock, unblockTarget, contractFrom, contractRows,
   parentsOf, childrenOf, openParentsOf, descendantsOf, ancestorsOf, parentChoices, childChoices, completionMetadata, missingChecks, closesDependency} from '../src/lib/format.js';
 import {checkState} from '../src/lib/checks.js';

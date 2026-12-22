@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {runForAttempt, moveRefusalText, eventSummary, queueDecision, quickLabel, autoRunOffered} from '../src/lib/boardText.js';
+import {runForAttempt, moveRefusalText, eventLabel, eventSummary, queueDecision, quickLabel, autoRunOffered} from '../src/lib/boardText.js';
 import {phaseOf, PHASE_LABEL, feedRows, groupEvents} from '../src/lib/format.js';
 
 test('runForAttempt: finds the run by attempt_id, not by run id', () => {
@@ -98,4 +98,34 @@ test('clearedFilters: resets every filter; the board also hides archived cards a
   const f = {status: ['ready'], owner: 'x', priority: 'high', search: 'q', showArchived: true};
   assert.deepEqual(clearedFilters(f, true), {status: [], owner: 'all', priority: 'all', search: '', showArchived: false});
   assert.deepEqual(clearedFilters(f, false), {status: [], owner: 'all', priority: 'all', search: '', showArchived: true});
+});
+
+test('eventSummary: an automatic retry names its count and cause', () => {
+  const retry = over => eventSummary({kind: 'auto_retry.unblocked', detail: JSON.stringify({attempt_id: 'attempt-1', retry_class: 'checks_failed', retry: 1, limit: 3, block_seq: 123, ...over})});
+  assert.equal(retry(), 'Automatic retry 1 (attempt limit 3): checks failed');
+  assert.equal(retry({retry_class: 'turn_limit', retry: 2}), 'Automatic retry 2 (attempt limit 3): turn limit');
+  assert.equal(PHASE_LABEL.auto_retry, 'Automatic retry');
+  // Unknown or malformed details keep the generic summary: the recorded text.
+  for (const over of [{retry_class: 'verification_unfinished'}, {retry_class: 'toString'}, {retry_class: null}, {retry: '1'}, {retry: 0}, {limit: undefined}]) {
+    const detail = JSON.stringify({attempt_id: 'attempt-1', retry_class: 'checks_failed', retry: 1, limit: 3, block_seq: 123, ...over});
+    assert.equal(retry(over), detail);
+  }
+  assert.equal(eventSummary({kind: 'auto_retry.unblocked', detail: '{"retry":'}), '{"retry":');
+  assert.equal(eventSummary({kind: 'auto_retry.unblocked', detail: null}), '');
+  for (const detail of [null, undefined, '', 'null', '{', '[]']) assert.equal(eventLabel({kind: 'auto_retry.unblocked', detail}), undefined);
+  assert.equal(eventLabel({kind: 'card.blocked', detail: '{"kind":"needs_input","reason":"x"}'}), undefined);
+});
+
+test('eventSummary: the local branch after a merge, with a redacted and bounded reason', () => {
+  const base = (kind, over) => eventSummary({kind: `publish.${kind}`, detail: JSON.stringify({branch: 'main', ref: 'refs/entropy/merged/main', merge_commit: 'a'.repeat(40), ...over})});
+  assert.equal(base('base_updated', {local_branch: 'fast_forwarded'}), 'Local branch moved to the merged commit');
+  assert.equal(base('base_updated', {local_branch: 'already_current'}), 'Local branch was already at the merged commit');
+  assert.match(base('base_updated', {local_branch: 'other'}), /^\{"branch":"main"/);
+  assert.equal(base('base_kept', {reason: 'A card run is using the enrolled checkout.', new_cards_start_from: 'main'}), 'Local branch left as it was: A card run is using the enrolled checkout.');
+  assert.equal(base('base_fetch_failed', {reason: 'fatal:\n  token=sk-abcdefghijklmnop refused'}), 'Merged branch could not be fetched: fatal: token=[redacted] refused');
+  assert.equal(eventSummary({kind: 'publish.base_fetch_failed', detail: '{"reason":"The project has no enrolled directory."}'}), 'Merged branch could not be fetched: The project has no enrolled directory.');
+  const long = base('base_kept', {reason: 'x'.repeat(236) + ' ghp_abcdefghijklmnop'});
+  assert.ok(long.length <= 'Local branch left as it was: '.length + 240 && long.endsWith('…'));
+  assert.doesNotMatch(long, /ghp_/);
+  assert.match(base('base_kept', {}), /^\{"branch":"main"/, 'a missing reason is not invented');
 });

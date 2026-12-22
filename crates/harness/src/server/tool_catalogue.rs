@@ -39,6 +39,9 @@ pub(crate) fn catalogue(
             .filter_map(crate::tools::schema)
             .chain(std::iter::once(crate::goals::heartbeat_tool_schema()))
             .chain(crate::agent_change_tool::TOOLS.map(crate::agent_change_tool::schema))
+            .chain(
+                crate::sandbox_install::available(c.platform).then(crate::sandbox_install::schema),
+            )
             .chain(crate::extension_change_tool::TOOLS.map(crate::extension_change_tool::schema)),
     ) {
         let name = schema["name"].as_str().unwrap_or_default();

@@ -684,6 +684,7 @@
     "unlimited_run_budget":{"type":"boolean","description":"Whether card runs ignore their turn, time and run cost limits. Defaults to false."},
     "auto_triage":{"type":"boolean","description":"Whether automatic triage is enabled. Defaults to true unless this project has saved false."},
     "auto_dispatch":{"type":"boolean","description":"Whether the background sweep starts every Ready card while capacity allows. Defaults to true, also for projects saved before this setting existed."},
+    "auto_retry":{"type":"boolean","description":"Whether a card is retried automatically after a failed check or the project model turn limit, up to its attempt limit. Applies only to blocks recorded after it was turned on, and only while auto_dispatch is on. Defaults to false."},
     "session_naming_enabled":{"type":"boolean","description":"Whether new untitled operator chats are named by the configured naming model. Defaults to true, also for projects saved before this setting existed."},
     "max_turns":{"type":"integer","minimum":1,"maximum":10000,"description":"Model turns one card run may use. Defaults to 200. Chat has no turn limit."},
     "max_minutes":{"type":["integer","null"],"minimum":0,"maximum":10080,"description":"Minutes one card run may take. Null or 0 means no time limit."},
@@ -694,6 +695,7 @@
     "unlimited_run_budget":{"type":"boolean","description":"Whether card runs ignore their saved limits. Omit to keep the current mode."},
     "auto_triage":{"type":"boolean","description":"Set to true to enable automatic triage or false to disable it. Omit to keep the current value."},
     "auto_dispatch":{"type":"boolean","description":"Set to true to start Ready cards automatically or false to start them only by hand. Omit to keep the current value."},
+    "auto_retry":{"type":"boolean","description":"Set to true to retry failed cards automatically within their attempt limit. Omit to keep the current value."},
     "session_naming_enabled":{"type":"boolean","description":"Set to false to opt this project out of automatic chat naming. Omit to keep the current value."},
     "max_turns":{"type":"integer","minimum":1,"maximum":10000,"description":"Model turns one card run may use. Omit to keep the current value."},
     "max_minutes":{"type":["integer","null"],"minimum":0,"maximum":10080,"description":"Minutes one card run may take. Null or 0 clears the limit. Omit to keep the current value."},
@@ -704,13 +706,14 @@
     "unlimited_run_budget":{"type":"boolean","description":"Whether card runs ignore their saved limits. Omit to keep the current mode."},
     "auto_triage":{"type":"boolean","description":"Set to true to enable automatic triage or false to disable it. Omit to keep the saved value."},
     "auto_dispatch":{"type":"boolean","description":"Set to true to start Ready cards automatically or false to start them only by hand. Omit to keep the saved value."},
+    "auto_retry":{"type":"boolean","description":"Set to true to retry failed cards automatically within their attempt limit. Omit to keep the saved value."},
     "session_naming_enabled":{"type":"boolean","description":"Set to false to opt this project out of automatic chat naming. Omit to keep the saved value."},
     "max_turns":{"type":"integer","minimum":1,"maximum":10000,"description":"Model turns one card run may use. Omit to keep the saved value."},
     "max_minutes":{"type":["integer","null"],"minimum":0,"maximum":10080,"description":"Minutes one card run may take. Null or 0 clears the limit. Omit to keep the saved value."},
     "max_cost_usd":{"type":["number","null"],"minimum":0,"maximum":1000000,"description":"Recorded USD one card run may spend. Null or 0 clears the limit. Omit to keep the saved value."},
     "auto_review_profile":{"type":["string","null"],"description":"Select an active specialist in this project with a named agent, or select the same ID again after the profile or agent changes. Set to null to clear the selection. Omit to keep the saved selection."}
   }},
-  "ProjectLocation": {"type":"object","required":["directory"],"properties":{"directory":{"type":"string"},"initialize_git":{"type":"boolean","description":"Initialize a plain folder inside the controller browse roots before enrollment. Omit or set to false to enroll an existing checkout."},"create_agents_md":{"type":"boolean","description":"Create AGENTS.md if absent at the exact checkout root inside the controller browse roots. Each parent must be owned by the controller user or root and must not be group- or world-writable. A plain folder also requires initialize_git. Existing entries are not changed. Omit or set to false for no guidance write."}}},
+  "ProjectLocation": {"type":"object","required":["directory"],"properties":{"directory":{"type":"string"},"initialize_git":{"type":"boolean","description":"Initialize a plain folder inside the controller browse roots before enrollment. Omit or set to false to enroll an existing checkout."},"create_agents_md":{"type":"boolean","description":"Create AGENTS.md if absent at the exact checkout root inside the controller browse roots. Each parent must be owned by the controller user or root and must not be group- or world-writable. A plain folder also requires initialize_git. Existing entries are not changed. Omit or set to false for no guidance write."},"record_origin":{"type":"boolean","description":"Store the one origin URL of this checkout as the project's git_url. The checkout must have one valid GitHub or GitLab origin that Git configuration does not rewrite. Repeat this request for an enrolled project; its default branch does not change. Cannot be combined with initialize_git or create_agents_md."}}},
   "ProjectGitRemotes": {"type":"object","required":["remotes"],"properties":{
     "remotes":{"type":"array","items":{"$ref":"#/components/schemas/ProjectGitRemote"}}
   }},

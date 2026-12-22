@@ -187,6 +187,10 @@ If rework fails with a transient block, correct the cause and select
 **Unblock**. When the card returns to **Ready**, automatic dispatch can start
 one new attempt from the same verified candidate with the original feedback.
 The failed-attempt limit still applies.
+If a rework cannot start, the card becomes **Blocked** with the reason, and
+you receive a notification.
+Correct the cause and select **Unblock**. A rework that did not start does
+not count toward the automatic rework limit.
 Open review comments or the automatic rework limit can require an operator
 instead. Check
 **Adversarial review records** for the result before you take further action.
@@ -214,6 +218,85 @@ In a patch-only project, a prerequisite can reach Done before its patch
 lands. A dependent child waits until Entropy can verify the prerequisite
 change in the Git base for that child. Entropy does not apply the patch
 for you.
+
+## Automatic retry of blocked cards
+
+A project can retry some failed cards without you. The setting is
+`auto_retry` in the project settings API. It is off by default, and it works
+only while **Auto-dispatch** is on. It applies to failures that occur after
+you turn it on.
+
+Entropy retries a card only when a check ran to the end and failed, or when
+the worker reached the project model turn limit. It waits 2 minutes after the
+first failure and 10 minutes after the second. Later waits are 30 minutes.
+The new attempt receives the error and the check output of the earlier ones.
+
+The attempt limit of the card (3 by default) stops the series. With the
+default limit, a card gets at most two automatic retries. You get one
+notification, **Automatic retry**, when a series starts. If all attempts
+fail, you get the **Circuit breaker** notification and the card stays
+**Blocked**.
+
+Entropy never retries a request or tool effect whose result is unknown. It
+also leaves provider errors, denied writes, permission errors, spending
+pauses, rework, your own blocks, cards on hold and stopped sessions for you.
+
+## Routing cards to specialists
+
+Every card has one owner profile. New cards get the General profile. A
+specialist profile can take ownership of matching cards instead. This opt-in
+is per profile. It is off by default.
+
+To set it up, open **Control Center > Profiles** and edit the specialist:
+
+1. Select a named default agent. Do not select the orchestrator.
+2. Describe the tasks this specialist handles. The controller uses this
+   description when rules do not give one clear match.
+3. Turn on **Assign cards automatically**.
+4. Add rules for work with clear markers. Rules are optional.
+
+Enter one rule per line. You can add up to 32 rules, and each rule can be up
+to 120 bytes.
+
+- A plain rule matches a whole phrase in the card title, body, spec, or
+  acceptance checks. Entropy ignores case.
+- `label:support` requires that exact label on the card.
+- `project:Loom` requires that exact project name.
+- `path:web/src/` matches a path prefix in the card text.
+
+One matching rule is enough. Entropy joins rules with OR.
+
+To require a specialist, check **Require a specialist for matching cards**
+for that profile. A card that matches a required rule must go to that
+specialist. If the controller cannot run the specialist, it holds the card.
+
+When the controller dispatches a card, it selects an owner in this order:
+
+1. Exactly one required rule matches: the card goes to that specialist.
+2. Exactly one optional rule matches: the card goes to that specialist.
+3. Otherwise, the configured triage model reads the card and the profile
+   descriptions. It selects one specialist. If the choice is unclear, the
+   card goes to General.
+
+Routing never overrides an explicit owner selection, even for General. The
+project's automatic reviewer never receives cards through routing.
+
+For example, in the Loom project an operator configures two specialists:
+
+- Frontend has a named frontend agent and the optional rule UI.
+- Accelerator has a named kernel agent and the required rule loom kernel.
+
+Then:
+
+- A card titled "Improve the UI layout" matches one optional rule. It goes
+  to the frontend specialist.
+- A card titled "Build the Loom kernel" matches one required rule. It goes
+  to the kernel specialist and never falls back to General.
+- A card titled "Fix the UI" also matches the UI rule. But the operator set
+  its owner to General by hand. Routing leaves the card with General.
+
+Routing gives one card to one specialist. Automatic triage splits work only
+into independent specialties. Coupled steps stay on one card.
 
 ## Two plan workflows
 

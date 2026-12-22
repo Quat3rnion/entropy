@@ -688,12 +688,13 @@ fn publish_change(dest: &Destination, number: u64) -> (ScopedToken, Change) {
     (token, change)
 }
 
-fn push_repo(dest: &Destination) -> String {
-    let scheme = match dest.kind {
-        ForgeKind::GitHub => "https://",
-        ForgeKind::GitLab => "ssh://git@",
+pub(crate) fn push_repo(dest: &Destination) -> String {
+    let (scheme, port) = match dest.kind {
+        ForgeKind::GitHub => ("https://", None),
+        ForgeKind::GitLab => ("ssh://git@", dest.target.ssh_port),
     };
-    format!("{scheme}{}/{}.git", dest.host, dest.target.project_id)
+    let port = port.map(|port| format!(":{port}")).unwrap_or_default();
+    format!("{scheme}{}{port}/{}.git", dest.host, dest.target.project_id)
 }
 
 struct Bare(std::path::PathBuf);
@@ -877,7 +878,13 @@ pub(crate) fn secondary_git(
     }
 }
 
-fn fetch_publish_base(dest: &Destination, repo: &std::path::Path) -> Result<(), ForgeError> {
+/// Fetch the target branch through a clean scratch repository and return its
+/// tip. `keep_fetch_head` leaves the operator's `FETCH_HEAD` as it is.
+fn fetch_publish_base(
+    dest: &Destination,
+    repo: &std::path::Path,
+    keep_fetch_head: bool,
+) -> Result<String, ForgeError> {
     let bare = Bare::new()?;
     let target = format!("refs/heads/{}:refs/heads/base", dest.target.branch);
     bare.git(
@@ -890,32 +897,38 @@ fn fetch_publish_base(dest: &Destination, repo: &std::path::Path) -> Result<(), 
             &target,
         ],
     )?;
+    let tip = bare
+        .git(dest.kind, &["rev-parse", "--verify", "refs/heads/base"])?
+        .trim()
+        .to_owned();
     let repo = repo
         .to_str()
         .ok_or_else(|| ForgeError::Read("Repository path is not UTF-8.".into()))?;
     let source = url::Url::from_directory_path(&bare.0)
         .map_err(|_| ForgeError::Read("Invalid publisher scratch path.".into()))?;
-    run(
-        "git",
-        &[
-            "-C",
-            repo,
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.file.allow=always",
-            "fetch",
-            "--no-tags",
-            "--no-recurse-submodules",
-            source.as_str(),
-            "refs/heads/base",
-        ],
-        call_timeout(),
-    )
-    .map_err(read_error)?;
-    Ok(())
+    let mut args = vec![
+        "-C",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.file.allow=always",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+    ];
+    if keep_fetch_head {
+        args.push("--no-write-fetch-head");
+    }
+    args.extend([source.as_str(), "refs/heads/base"]);
+    run("git", &args, call_timeout()).map_err(read_error)?;
+    Ok(tip)
 }
 
 fn push_publish_candidate(
@@ -1035,7 +1048,15 @@ impl PublishForge for GlabCli {
     }
 
     fn fetch_base(&self, dest: &Destination, repo: &std::path::Path) -> Result<(), ForgeError> {
-        fetch_publish_base(dest, repo)
+        fetch_publish_base(dest, repo, false).map(drop)
+    }
+
+    fn fetch_target(
+        &self,
+        dest: &Destination,
+        repo: &std::path::Path,
+    ) -> Result<String, ForgeError> {
+        fetch_publish_base(dest, repo, true)
     }
 
     fn push(
@@ -1242,7 +1263,15 @@ impl PublishForge for GhCli {
     }
 
     fn fetch_base(&self, dest: &Destination, repo: &std::path::Path) -> Result<(), ForgeError> {
-        fetch_publish_base(dest, repo)
+        fetch_publish_base(dest, repo, false).map(drop)
+    }
+
+    fn fetch_target(
+        &self,
+        dest: &Destination,
+        repo: &std::path::Path,
+    ) -> Result<String, ForgeError> {
+        fetch_publish_base(dest, repo, true)
     }
 
     fn push(

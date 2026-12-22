@@ -1,1 +1,0 @@
-function e(e,t){let n=t?.text;return e?.kind===`file`&&typeof n==`string`&&!n.includes(`\0`)&&(t.truncated||!n.includes(`�`))}function t(e){let t=new TextEncoder().encode(e),n=[];for(let e=0;e<t.length;e+=4096)n.push(btoa(String.fromCharCode(...t.subarray(e,e+4096))));return n}var n=e=>Uint8Array.from(atob(e),e=>e.charCodeAt(0));export{t as n,n as r,e as t};

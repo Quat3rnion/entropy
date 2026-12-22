@@ -8,7 +8,7 @@ const {suite, assert, BASE} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'prov-settings');
 const {json} = require('./_shared.cjs');
-const {roles} = require('../../fixtures/controller-route-hints.json');
+const {roles} = require('../../../../target/entropy-contracts/controller-route-hints.json');
 
 const cc = async (t, name) => { await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name, exact: true}).click(); await t.page.waitForTimeout(300); };
 const card = (t, id) => t.page.locator(`[data-provider="${id}"]`);

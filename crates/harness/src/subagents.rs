@@ -215,6 +215,9 @@ pub(crate) fn schemas(
     if crate::chat_agent_create::supports(run) {
         schemas.push(crate::chat_agent_create::schema());
     }
+    if editor.is_none() && crate::sandbox_install::supports(run) {
+        schemas.push(crate::sandbox_install::schema());
+    }
     for name in crate::agent_change_tool::TOOLS {
         if crate::agent_change_tool::supports(run, name)? {
             schemas.push(crate::agent_change_tool::schema(name));

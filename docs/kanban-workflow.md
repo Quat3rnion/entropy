@@ -59,6 +59,12 @@ check. For a patch-only project, an approved candidate can go directly to
 Done. For a forge-backed project, the existing publication workflow still
 checks the exact candidate and any required approvals or checks before Done.
 
+After a merge, the controller fetches the target branch into
+`refs/entropy/merged/<branch>` in the enrolled checkout. It moves the local
+default branch only as a clean fast-forward, and records what it did, or why it
+left the branch alone, in a `publish.base_*` card event. New card worktrees
+start from that ref when it contains all commits of the local default branch.
+
 ## Dependencies
 
 - `link(parent, child)` records the edge, emits `dependency_wait` and demotes a
@@ -75,6 +81,8 @@ Kinds: `dependency`, `needs_input`, `capability`, `transient`.
 - A dependency block with an open parent waits in `todo` and auto-resumes when
   the parent completes. Without an open parent it is stored as `needs_input`.
 - Other kinds move the card to `blocked` for a human.
+- A rework that cannot start blocks its card. Unblock makes the same rework
+  eligible again. It does not count toward the two automatic reworks.
 - Unblock restores the source phase: review for review-origin work, `todo`
   while a parent is open, otherwise `ready`.
 - Same-cause block/unblock/re-block recurrence limit is 2, after which the card
@@ -133,6 +141,41 @@ that keep auto-dispatch off. With auto-dispatch on, the new sweep also starts
 those cards; the attempt claim is atomic, so a card never starts twice. The
 override sweep stays in place and keeps working.
 
+## Automatic retry
+
+`ProjectSettings.auto_retry` is off by default. Change it with `PATCH
+/api/projects/{id}/settings`. It works only while `auto_dispatch` is on. It
+applies to blocks that the controller records after the setting was last
+turned on.
+
+The run that fails records the cause in its outcome (`retry_class`), only
+where the code knows it. Block reason text never decides.
+
+| `retry_class` | Cause | Retried |
+| --- | --- | --- |
+| `checks_failed` | Verification ran to the end and the candidate failed its check. | Yes |
+| `turn_limit` | The worker reached the project model turn limit. A card turn limit does not count. | Yes |
+| `verification_unfinished` | The resource hold time limit, a full disk or the resource guard stopped the check. | No. The controller cannot yet check the kept edits again without a model request. |
+
+The work sweep unblocks the card when the card is Blocked by the block of its
+latest attempt, the wait has passed, and the consecutive failed runs are
+below the attempt limit of the card (`auto_max_attempts`, 3 by default). The
+wait is 2 minutes after the first failure, 10 minutes after the second and 30
+minutes after each later one. The retry is the same operation as
+**Unblock**, and writes the event `auto_retry.unblocked`. It sends no model
+request. Auto-dispatch then starts a new attempt, which receives the error,
+the changed files and bounded check output of the earlier attempts.
+
+The first retry of a series sends one notification, "Automatic retry". At the
+attempt limit, the circuit breaker blocks the card and sends its
+notification. While the retry applies, a repeated failure does not move the
+card to Triage.
+
+The controller never retries a provider error, an unknown outcome, a
+denied-write loop, a permission or workspace error, a spending pause, a forge
+wait, a rework, an operator block, a card on hold, or an attempt with a
+session that the operator stopped. An operator can always unblock a card.
+
 ## Run budget
 
 Each project saves a run budget for card runs in `ProjectSettings`:
@@ -177,6 +220,13 @@ only the selected card. With auto-dispatch on, the background sweep also
 starts Ready cards. The autonomous dispatcher runs the reviewer flow for work
 admitted by automatic triage and review.
 
+When an implementation card has more than one acceptance check, the worker
+must describe the evidence for each check in order. Each line starts with
+`IMPLEMENTED 1:`, `IMPLEMENTED 2:`, and so on. If the handoff is incomplete,
+the worker continues in the same attempt. A second incomplete handoff without
+another edit blocks the attempt before verification. These statements are
+not test results and do not replace independent verification or review.
+
 Only one controller run at a time can use a shared checkout. Use separate
 card worktrees for parallel runs. Projects on different folders of the same
 Git worktree share this limit. If another card left unpublished edits in
@@ -194,6 +244,41 @@ Workers send heartbeats and end with one terminal handoff: complete, request
 review, or block. The controller reports a run that stops sending heartbeats as
 stalled. It does not use a stalled heartbeat to infer an effect's result or
 replay an unknown effect. Inspect the attempt before you release it.
+
+## Stopped work
+
+The controller settles work that stopped without a result. It never sends a
+model request, tool effect, or paid call again for that work.
+
+| What you see | What happened | How to continue |
+| --- | --- | --- |
+| Blocked: "The controller stopped while this attempt was running." | The controller restarted during a card run. | Inspect the kept edits, then **Unblock**. A new attempt starts. |
+| Blocked: "The automatic worker stopped while this attempt was running." | The automatic worker or rework returned an error or panicked. | Inspect the attempt, then **Unblock**. |
+| Blocked: "The card run stopped while this attempt was running." | A manual Run, an automatic run of the card, a dispatch worker or a resumed model phase returned an error or panicked. | Inspect the attempt, then **Unblock**. |
+| Running, with the notification "Running card needs a release" | An external (ACP) agent run panicked, or failed without the Required sandbox. | Make sure that the agent process ended, then release the card. |
+| Running, with the notification "Running card needs a release" | The controller restarted and cannot prove that the worker ended: an external worker, an older attempt, or a run that could use commands outside the sandbox without the service proof. The notification gives the reason. | Make sure that the worker ended, then release the card. |
+| Triage, "The controller stopped during automatic triage." | The triage request may have run. | Specify the card manually. |
+| Review, result "needs operator": "The controller stopped during the automatic review." | The review request may have run. | Review the card yourself, or select **Retry review**. |
+| Blocked, "... Unblock this card to make the rework eligible again." | A requested rework could not start. No rework was used. You receive a notification. | Correct the cause, then **Unblock**. |
+
+A run that can use commands outside the sandbox is settled after a restart
+only when the service proof holds. The controller must run as a systemd
+service, every controller and CLI process since the last recovery must have
+run in that service, and no other process can be in the service or work in
+the card's directories. A CLI command from a terminal on the same state
+directory stops the proof until no attempt stays open at a later start. See
+[ADR 0004](adr/0004-card-run-lifecycle.md#service-proof).
+
+A run that waits (for a model, the operator, the forge, child cards or a
+spending grant) did not fail and is not settled.
+
+A background sweep that panics does not stop. You receive the notification
+"Background sweep failed" once for that sweep, and it runs again at its next
+interval.
+
+Recovery at start runs only when no other controller or CLI process has the
+state directory open. If one does, the controller prints one line that names
+`controller.lock`. Restart the controller after the other process exits.
 
 ## Review and completion
 

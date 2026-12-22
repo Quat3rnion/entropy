@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Entry point of `npm run test:browser`. See README.md in this folder.
+require('../contracts.cjs');
 const {runAll} = require('./lib.cjs');
 const names = ['stacking', 'picker', 'ids', 'evidence', 'views', 'a11y', 'enrollment', 'workflow', 'explorer', 'markdown', 'navigation', 'management', 'orchestrator', 'console', 'uploads', 'routing', 'memory', 'settings', 'alignment', 'catalog', 'coherence', 'forge', 'git', 'lsp', 'capabilities', 'concurrency', 'm722', 'm723', 'm724', 'm725', 'm726', 'm727', 'm728', 'm729', 'm730', 'm731', 'm732', 'm733', 'm765', 'm766', 'egg', 'm770', 'm772', 'm773', 'm775', 'm734', 'm735', 'm736', 'm737', 'm738', 'm739'];
 names.push('m779');
@@ -55,6 +56,7 @@ names.push('titlebar');
 names.push('resources');
 names.push('run-budget');
 names.push('auto-dispatch');
+names.push('auto-retry');
 names.push('sandbox-mode');
 names.push('settings-drafts');
 names.push('mcp-secrets');

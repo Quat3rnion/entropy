@@ -310,6 +310,19 @@ fn transient_delay(error: &ChatModelError, retry: u32, policy: RetryPolicy) -> O
     }
 }
 
+pub(crate) fn local_recovery_pinned(
+    state: &std::path::Path,
+    project: &str,
+    provider: &ProviderConfig,
+) -> bool {
+    provider.kind == ProviderKind::Local
+        && provider.protocol == ProviderProtocol::OpenAI
+        && std::fs::read(state.join("worker-connection-recovery.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
+            .is_some_and(|pins| pins.get(project) == Some(&provider.id))
+}
+
 fn reconnect_delay(error: &ChatModelError, output: bool, retries: u32) -> Option<Duration> {
     if output || !matches!(error, ChatModelError::NotSent) {
         return None;
@@ -518,7 +531,11 @@ impl<'a> RequestIo<'a> {
 /// A single bounded text-only model request with no callbacks or follow-up.
 /// The optional cancellation token guards the retry backoff only: a stopped
 /// run ends the turn during the wait instead of sleeping through it.
-pub(crate) struct ModelOnlyTurn(RequestIo<'static>, Option<crate::subagents::Cancellation>);
+pub(crate) struct ModelOnlyTurn {
+    io: RequestIo<'static>,
+    cancellation: Option<crate::subagents::Cancellation>,
+    pub(crate) reconnect_unsent: bool,
+}
 
 #[derive(Debug)]
 pub(crate) enum ModelOnlyRequestError {
@@ -637,7 +654,7 @@ pub(crate) fn validate_model_only_target(
 
 impl ModelOnlyTurn {
     pub(crate) fn with_json_schema(mut self, schema: Value) -> Self {
-        self.0.response_format = Some(json!({
+        self.io.response_format = Some(json!({
             "type":"json_schema",
             "json_schema":{"name":"triage_decision","strict":true,"schema":schema}
         }));
@@ -666,7 +683,11 @@ impl ModelOnlyTurn {
         }
         let io = RequestIo::build(None, client, Some(256 * 1024))
             .map_err(|_| ModelOnlyRequestError::Unavailable)?;
-        Ok(Self(io, cancellation.cloned()))
+        Ok(Self {
+            io,
+            cancellation: cancellation.cloned(),
+            reconnect_unsent: false,
+        })
     }
 
     /// Return usage but no text for a reply containing unrequested tools or
@@ -704,7 +725,7 @@ impl ModelOnlyTurn {
             // provider-output signal has nothing to guard here.
             let mut provider_output = false;
             match converse_with(
-                &self.0,
+                &self.io,
                 provider,
                 secret,
                 &messages,
@@ -713,14 +734,18 @@ impl ModelOnlyTurn {
                 &mut provider_output,
             ) {
                 Ok(turn) => break turn,
-                Err(error @ ChatModelError::NotSent) => {
+                Err(error @ ChatModelError::NotSent) if !provider_output => {
                     settle_unsent().map_err(|_| ModelOnlyRequestError::Accounting)?;
-                    let delay = transient_delay(&error, retries, RetryPolicy::of(provider))
-                        .ok_or(ModelOnlyRequestError::NotSent)?;
+                    let delay = if self.reconnect_unsent {
+                        reconnect_delay(&error, provider_output, retries)
+                    } else {
+                        transient_delay(&error, retries, RetryPolicy::of(provider))
+                    }
+                    .ok_or(ModelOnlyRequestError::NotSent)?;
                     drop(permit);
                     // The backoff yields to cancellation: a stop ends the
                     // turn here instead of sleeping through and re-sending.
-                    wait_for_retry(delay, self.1.as_ref())
+                    wait_for_retry(delay, self.cancellation.as_ref())
                         .map_err(|_| ModelOnlyRequestError::RetryDenied)?;
                     permit = wait_provider_slot(gate, Some(queue), provider, || {
                         send_allowed(true).then_some(()).ok_or_else(|| {
@@ -735,20 +760,20 @@ impl ModelOnlyTurn {
                         AgentError::SpendingPaused(_) => ModelOnlyRequestError::SpendingPaused,
                         _ => ModelOnlyRequestError::Accounting,
                     })?;
-                    retries += 1;
+                    retries = retries.saturating_add(1);
                 }
                 Err(error) if error.rejected_before_inference() => {
                     settle_unsent().map_err(|_| ModelOnlyRequestError::Accounting)?;
                     return Err(ModelOnlyRequestError::Rejected(error));
                 }
                 Err(error) => {
-                    let sample = self.0.partial_usage.take().map(|partial| {
+                    let sample = self.io.partial_usage.take().map(|partial| {
                         let mut sample = UsageSample::default();
                         accumulate(&mut sample, &partial, provider.protocol, true);
                         sample
                     });
                     return Err(ModelOnlyRequestError::Uncertain(
-                        if self.0.stream_limit_hit.get() {
+                        if self.io.stream_limit_hit.get() {
                             ModelOnlyFailure::StreamTooLarge
                         } else {
                             failure_category(&error)
@@ -758,7 +783,7 @@ impl ModelOnlyTurn {
                 }
             }
         };
-        let text_only = !self.0.unexpected_output.get() && turn.tool_calls.is_empty();
+        let text_only = !self.io.unexpected_output.get() && turn.tool_calls.is_empty();
         let mut sample = UsageSample::default();
         accumulate(&mut sample, &turn.sample, provider.protocol, true);
         Ok(ModelOnlyReply {
@@ -2862,16 +2887,8 @@ impl ProviderAdapter {
 
     pub(crate) fn with_worker_recovery(mut self, state: &std::path::Path, project: &str) -> Self {
         let provider = &self.active.get_mut().expect("new adapter").provider;
-        self.connection_recovery = self.fixed_target.is_some()
-            && provider.kind == ProviderKind::Local
-            && provider.protocol == ProviderProtocol::OpenAI
-            && std::fs::read(state.join("worker-connection-recovery.json"))
-                .ok()
-                .and_then(|bytes| {
-                    serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&bytes)
-                        .ok()
-                })
-                .is_some_and(|pins| pins.get(project) == Some(&provider.id));
+        self.connection_recovery =
+            self.fixed_target.is_some() && local_recovery_pinned(state, project, provider);
         self
     }
 

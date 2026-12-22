@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readFileSync} from 'node:fs';
-const moveCards = JSON.parse(readFileSync(new URL('./fixtures/controller-card-moves.json', import.meta.url)));
+const moveCards = JSON.parse(readFileSync(new URL('../../target/entropy-contracts/controller-card-moves.json', import.meta.url)));
 import {moveTarget} from '../src/lib/boardText.js';
 import {DEFAULT_SECTIONS, buildColumns, nextSectionPosition, sectionOptions, graphLayout, fitScale, encPath, unsafePath, joinPath, parentPath,
   humanSize, treeRows, crumbsOf, pickerCrumbs, looksBinary, maskedCount, STATUSES} from '../src/lib/format.js';
