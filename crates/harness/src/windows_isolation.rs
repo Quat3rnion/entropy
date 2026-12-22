@@ -19,25 +19,33 @@
 //! JOB_LIST proc-thread attribute, so the whole tree is inside the job
 //! before the first command runs and closing the job ends it.
 
-use std::io::{Read, Write};
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use uuid::Uuid;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, LocalFree, HANDLE, STILL_ACTIVE, TRUE},
-    Security::Authorization::{
-        ConvertStringSidToSidW, GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
-    },
+    Security::Authorization::{ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
     Security::{
-        AddAccessAllowedAceEx, AddAccessDeniedAceEx, GetLengthSid, InitializeAcl, ACL,
-        ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PSID,
-        SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+        AddAccessAllowedAceEx, AddAccessDeniedAceEx, GetLengthSid, GetSecurityDescriptorControl,
+        InitializeAcl, InitializeSecurityDescriptor, SetKernelObjectSecurity,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, ACL, ACL_REVISION,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PSID,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ,
+        SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
     },
-    Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE},
+    Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        READ_CONTROL, WRITE_DAC,
+    },
+    System::SystemServices::SECURITY_DESCRIPTOR_REVISION,
     System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
         InitializeProcThreadAttributeList, OpenProcess, TerminateProcess,
@@ -177,106 +185,158 @@ impl GrantItem {
     }
 }
 
-/// Read a path's DACL and strip every ACE naming `sid`, keeping all other
-/// entries and their order. An emptied DACL stays present and empty: a null
-/// DACL would mean full access, the opposite of fail closed.
-fn revoke_aces(path: &Path, sid: &[u8]) -> std::io::Result<()> {
-    let name = wide(&path.to_string_lossy());
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            name.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut dacl,
-            std::ptr::null_mut(),
-            &mut descriptor,
-        )
+/// One DACL change at a time: each is a read, edit and write of one object,
+/// and concurrent runs share paths.
+static DACL_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The descriptor `GetNamedSecurityInfoW` allocates, freed on drop. The DACL
+/// pointer points into it.
+struct Descriptor {
+    raw: *mut std::ffi::c_void,
+    dacl: *mut ACL,
+}
+
+impl Descriptor {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let name = wide(&path.to_string_lossy());
+        let mut descriptor = Self {
+            raw: std::ptr::null_mut(),
+            dacl: std::ptr::null_mut(),
+        };
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor.dacl,
+                std::ptr::null_mut(),
+                &mut descriptor.raw,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(descriptor)
+    }
+
+    /// The inheritance state of the DACL, which a write must keep.
+    fn control(&self) -> std::io::Result<u16> {
+        let (mut control, mut revision) = (0u16, 0u32);
+        if unsafe { GetSecurityDescriptorControl(self.raw, &mut control, &mut revision) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(control)
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                LocalFree(self.raw);
+            }
+        }
+    }
+}
+
+/// Replace the DACL of this one object. Unlike `SetNamedSecurityInfoW` this
+/// does not push inheritable entries to existing children, so an entry on the
+/// workspace root never reaches `.git`.
+fn set_dacl(path: &Path, acl: *const ACL, control: u16) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let pointer = std::ptr::from_mut(&mut descriptor).cast::<std::ffi::c_void>();
+    let mut keep = control & (SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED);
+    if keep & SE_DACL_AUTO_INHERITED != 0 {
+        // Without the request bit the kernel drops the auto-inherited state.
+        keep |= SE_DACL_AUTO_INHERIT_REQ;
+    }
+    let written = unsafe {
+        InitializeSecurityDescriptor(pointer, SECURITY_DESCRIPTOR_REVISION) != 0
+            && SetSecurityDescriptorDacl(pointer, TRUE, acl, 0) != 0
+            && SetSecurityDescriptorControl(
+                pointer,
+                SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED,
+                keep,
+            ) != 0
+            && SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION, pointer)
+                != 0
     };
-    if status != 0 {
-        return Err(std::io::Error::from_raw_os_error(status as i32));
+    if !written {
+        return Err(std::io::Error::last_os_error());
     }
-    if dacl.is_null() {
-        return Ok(());
-    }
-    // Rebuild the ACL without the entries naming our SID.
-    let acl = unsafe { &*dacl };
-    let total = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), acl.AclSize as usize) };
+    Ok(())
+}
+
+/// The ACL without the entries naming `sid`, all others kept in order, or
+/// `None` when it names the SID nowhere.
+fn without_sid(total: &[u8], sid: &[u8]) -> Option<Vec<u8>> {
     let mut kept: Vec<u8> = Vec::with_capacity(total.len());
-    kept.extend_from_slice(&total[..8]);
+    kept.extend_from_slice(total.get(..8)?);
     let mut offset = 8usize;
     let mut count = 0u16;
+    let mut removed = false;
     while offset + 8 <= total.len() {
         let ace_size = u16::from_le_bytes([total[offset + 2], total[offset + 3]]) as usize;
         if ace_size < 8 || offset + ace_size > total.len() {
             break;
         }
         let ace = &total[offset..offset + ace_size];
-        // The SID starts after the 4-byte ACE header and the 4-byte mask.
-        let sid_offset = 8;
-        if sid_offset + 2 > ace.len() {
-            break;
-        }
-        // The authoritative length is inside the SID itself: revision,
-        // subauthority count, 6 authority bytes, then count u32 subauths.
-        let sid_ptr = ace[sid_offset..].as_ptr();
-        let subauthorities = unsafe { *sid_ptr.add(1) } as usize;
-        let sid_end = unsafe { sid_ptr.add(8 + subauthorities * 4) };
-        let ace_sid_len = sid_end as usize - sid_ptr as usize;
-        let entry_sid = &ace[sid_offset..sid_offset + ace_sid_len];
-        if entry_sid != sid {
+        // The SID follows the 4-byte header and the 4-byte mask. Its own
+        // second byte counts the 4-byte subauthorities after 8 fixed bytes.
+        let entry_sid = ace
+            .get(9)
+            .and_then(|count| ace.get(8..16 + usize::from(*count) * 4));
+        if entry_sid == Some(sid) {
+            removed = true;
+        } else {
             kept.extend_from_slice(ace);
             count += 1;
         }
         offset += ace_size;
     }
-    // Fix the ACL header: AclSize at bytes 2-3 and AceCount at bytes 4-5.
-    let new_size = kept.len() as u16;
-    kept[2] = new_size as u8;
-    kept[3] = (new_size >> 8) as u8;
-    kept[4] = count as u8;
-    kept[5] = (count >> 8) as u8;
-    let status = unsafe {
-        SetNamedSecurityInfoW(
-            name.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            kept.as_ptr().cast::<ACL>(),
-            std::ptr::null_mut(),
-        )
-    };
-    if status != 0 {
-        return Err(std::io::Error::from_raw_os_error(status as i32));
+    if !removed {
+        return None;
     }
-    Ok(())
+    // Fix the ACL header: AclSize at bytes 2-3 and AceCount at bytes 4-5.
+    let size = kept.len() as u16;
+    kept[2..4].copy_from_slice(&size.to_le_bytes());
+    kept[4..6].copy_from_slice(&count.to_le_bytes());
+    Some(kept)
+}
+
+/// Strip every ACE naming `sid` from a path's DACL. A path without one is not
+/// written. An emptied DACL stays present and empty: a null DACL would mean
+/// full access, the opposite of fail closed.
+fn revoke_aces(path: &Path, sid: &[u8]) -> std::io::Result<()> {
+    let _guard = lock(&DACL_LOCK);
+    let descriptor = Descriptor::read(path)?;
+    let dacl = descriptor.dacl;
+    if dacl.is_null() {
+        return Ok(());
+    }
+    let total = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), (*dacl).AclSize as usize) };
+    let Some(kept) = without_sid(total, sid) else {
+        return Ok(());
+    };
+    set_dacl(path, kept.as_ptr().cast(), descriptor.control()?)
 }
 
 /// Append one ACE for the container SID to the path's existing DACL, keeping
 /// every other entry. The copy is padded so the append always fits.
 fn append_ace(path: &Path, sid: &[u8], decision: Decision) -> std::io::Result<()> {
-    let name = wide(&path.to_string_lossy());
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            name.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut dacl,
-            std::ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != 0 {
-        return Err(std::io::Error::from_raw_os_error(status as i32));
-    }
+    let _guard = lock(&DACL_LOCK);
+    let descriptor = Descriptor::read(path)?;
+    let dacl = descriptor.dacl;
     let mut buffer: Vec<u8> = if dacl.is_null() {
         vec![0; 64]
     } else {
@@ -308,7 +368,7 @@ fn append_ace(path: &Path, sid: &[u8], decision: Decision) -> std::io::Result<()
                 }
             }
         } else {
-            let size = unsafe { (*dacl).AclSize } as usize;
+            let size = (*dacl).AclSize as usize;
             std::ptr::copy_nonoverlapping(dacl.cast::<u8>(), acl.cast::<u8>(), size);
             (*acl).AclSize = buffer.len() as u16;
         }
@@ -338,97 +398,122 @@ fn append_ace(path: &Path, sid: &[u8], decision: Decision) -> std::io::Result<()
             return Err(std::io::Error::last_os_error());
         }
     }
-    let status = unsafe {
-        SetNamedSecurityInfoW(
-            name.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            buffer.as_ptr().cast::<ACL>(),
-            std::ptr::null_mut(),
-        )
-    };
-    if status != 0 {
-        return Err(std::io::Error::from_raw_os_error(status as i32));
+    set_dacl(path, buffer.as_ptr().cast(), descriptor.control()?)
+}
+
+/// Whether a walk leaves `path` without this grant: the skipped subtree, and
+/// for a write grant the Git metadata directly below the granted path.
+fn excluded(item: &GrantItem, path: &Path) -> bool {
+    if item
+        .skip
+        .as_ref()
+        .is_some_and(|skip| path.starts_with(skip))
+    {
+        return true;
+    }
+    item.decision == (Decision::Allow { write: true })
+        && path.parent() == Some(item.path.as_path())
+        && path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+}
+
+/// The entries of a directory that are not links. A junction or symlink is
+/// never followed: an ACL call on it would change its target, which can be
+/// `.git` or lie outside the workspace.
+fn walk_entries(dir: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
+    Ok(std::fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|entry| {
+            let kind = entry.file_type().ok()?;
+            (!kind.is_symlink()).then(|| (entry.path(), kind.is_dir()))
+        })
+        .collect())
+}
+
+/// Grant one path, walking per the item's mode and leaving out the excluded
+/// entries.
+fn apply_grant(item: &GrantItem, sid: &[u8]) -> std::io::Result<()> {
+    append_ace(&item.path, sid, item.decision)?;
+    if item.walk == Walk::None || !item.path.is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![item.path.clone()];
+    while let Some(dir) = stack.pop() {
+        for (path, is_dir) in walk_entries(&dir)? {
+            if excluded(item, &path) {
+                continue;
+            }
+            append_ace(&path, sid, item.decision)?;
+            if is_dir && item.walk == Walk::Full {
+                stack.push(path);
+            }
+        }
     }
     Ok(())
 }
 
-/// Grant one path, walking per the item's mode and skipping the excluded
-/// subtree.
-fn apply_grant(item: &GrantItem, sid: &[u8]) -> std::io::Result<()> {
-    match item.walk {
-        Walk::None => append_ace(&item.path, sid, item.decision),
-        Walk::Top => {
-            append_ace(&item.path, sid, item.decision)?;
-            if !item.path.is_dir() {
-                return Ok(());
+/// Revoke what one grant item added: the walked entries first, then the path
+/// itself. Best effort per path; a missing path is already clean.
+fn revoke_grant(item: &GrantItem, sid: &[u8]) {
+    if item.walk != Walk::None {
+        revoke_below(&item.path, sid, item.walk == Walk::Full);
+    }
+    let _ = revoke_aces(&item.path, sid);
+}
+
+fn revoke_below(root: &Path, sid: &[u8], recurse: bool) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for (path, is_dir) in walk_entries(&dir).unwrap_or_default() {
+            let _ = revoke_aces(&path, sid);
+            if is_dir && recurse {
+                stack.push(path);
             }
-            for entry in std::fs::read_dir(&item.path)?.flatten() {
-                if item.skip.as_ref().is_some_and(|skip| entry.path() == *skip) {
-                    continue;
-                }
-                append_ace(&entry.path(), sid, item.decision)?;
-            }
-            Ok(())
-        }
-        Walk::Full => {
-            append_ace(&item.path, sid, item.decision)?;
-            if !item.path.is_dir() {
-                return Ok(());
-            }
-            let mut stack = vec![item.path.clone()];
-            while let Some(dir) = stack.pop() {
-                for entry in std::fs::read_dir(&dir)?.flatten() {
-                    let path = entry.path();
-                    if item
-                        .skip
-                        .as_ref()
-                        .is_some_and(|skip| path == *skip || path.starts_with(skip))
-                    {
-                        continue;
-                    }
-                    append_ace(&path, sid, item.decision)?;
-                    if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                        stack.push(path);
-                    }
-                }
-            }
-            Ok(())
         }
     }
 }
 
-/// Revoke everything one grant item added: the walked entries first, then
-/// the path itself. Best effort per path; a missing path is already clean.
-fn revoke_grant(item: &GrantItem, sid: &[u8]) {
-    match item.walk {
-        Walk::None => {
-            let _ = revoke_aces(&item.path, sid);
+/// Empty `.git` directories that hold the name while writable runs work in a
+/// directory that is not a repository, with the number of runs on each.
+static GIT_PLACEHOLDERS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+/// The `.git` path a writable grant must keep out of reach.
+fn protected_git(item: &GrantItem) -> Option<&Path> {
+    item.skip.as_deref().filter(|skip| {
+        item.decision == (Decision::Allow { write: true })
+            && skip.file_name().is_some_and(|name| name == ".git")
+    })
+}
+
+/// A worker with write access to the root could create `.git` when there is
+/// none. Create it first, so that it exists without the container entry. This
+/// must run before the root grant. `true` means this run holds a placeholder.
+fn hold_git(git: &Path) -> std::io::Result<bool> {
+    let mut placeholders = lock(&GIT_PLACEHOLDERS);
+    if let Some(runs) = placeholders.get_mut(git) {
+        *runs += 1;
+        return Ok(true);
+    }
+    match std::fs::create_dir(git) {
+        Ok(()) => {
+            placeholders.insert(git.to_path_buf(), 1);
+            Ok(true)
         }
-        Walk::Top => {
-            if let Ok(entries) = std::fs::read_dir(&item.path) {
-                for entry in entries.flatten() {
-                    let _ = revoke_aces(&entry.path(), sid);
-                }
-            }
-            let _ = revoke_aces(&item.path, sid);
-        }
-        Walk::Full => {
-            let mut stack = vec![item.path.clone()];
-            while let Some(dir) = stack.pop() {
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        let _ = revoke_aces(&path, sid);
-                        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                            stack.push(path);
-                        }
-                    }
-                }
-            }
-            let _ = revoke_aces(&item.path, sid);
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// The last run removes the placeholder. `remove_dir` keeps a directory that
+/// somebody has filled in the meantime.
+fn release_git(git: &Path) {
+    let mut placeholders = lock(&GIT_PLACEHOLDERS);
+    if let Some(runs) = placeholders.get_mut(git) {
+        *runs -= 1;
+        if *runs == 0 {
+            placeholders.remove(git);
+            let _ = std::fs::remove_dir(git);
         }
     }
 }
@@ -463,13 +548,78 @@ fn quote_arg(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::quote_arg;
+    use super::{excluded, hold_git, protected_git, quote_arg, release_git, without_sid};
+    use super::{GrantItem, Walk};
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_write_grant_never_reaches_git_metadata() {
+        let root = PathBuf::from("C:\\work");
+        let writable = GrantItem::allow(root.clone(), true, Walk::Full);
+        assert!(excluded(&writable, &root.join(".git")));
+        assert!(excluded(&writable, &root.join(".GIT")));
+        assert!(!excluded(&writable, &root.join(".github")));
+        assert!(!excluded(&writable, &root.join("src")));
+        let mut skipping = GrantItem::allow(root.clone(), false, Walk::Full);
+        assert!(!excluded(&skipping, &root.join(".git")));
+        assert_eq!(protected_git(&skipping), None);
+        skipping.skip = Some(root.join(".git"));
+        assert!(excluded(&skipping, &root.join(".git").join("config")));
+        assert_eq!(protected_git(&skipping), None);
+        skipping.decision = super::Decision::Allow { write: true };
+        assert_eq!(protected_git(&skipping), Some(root.join(".git").as_path()));
+    }
+
+    #[test]
+    fn the_git_placeholder_lasts_as_long_as_the_last_run() {
+        let root = std::env::temp_dir().join(format!("entropy-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = root.join(".git");
+        assert!(hold_git(&git).unwrap());
+        assert!(hold_git(&git).unwrap());
+        release_git(&git);
+        assert!(git.is_dir());
+        release_git(&git);
+        assert!(!git.exists());
+        // An existing entry is not a placeholder and stays.
+        std::fs::write(&git, "gitdir: elsewhere").unwrap();
+        assert!(!hold_git(&git).unwrap());
+        release_git(&git);
+        assert!(git.is_file());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn removing_a_sid_restores_the_earlier_acl_bytes() {
+        fn ace(last: u32) -> Vec<u8> {
+            // Header, mask, then a SID with one subauthority.
+            let mut ace = vec![0, 0, 20, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 5];
+            ace.extend_from_slice(&last.to_le_bytes());
+            ace
+        }
+        fn acl(aces: &[Vec<u8>]) -> Vec<u8> {
+            let size = 8 + aces.iter().map(Vec::len).sum::<usize>();
+            let mut acl = vec![2, 0, size as u8, 0, aces.len() as u8, 0, 0, 0];
+            aces.iter().for_each(|ace| acl.extend_from_slice(ace));
+            acl
+        }
+        let ours = ace(2)[8..].to_vec();
+        let before = acl(&[ace(1), ace(3)]);
+        let mut during = acl(&[ace(1), ace(3), ace(2)]);
+        // An appended ACL can carry unused room.
+        during.resize(during.len() + 64, 0);
+        during[2] = during.len() as u8;
+        assert_eq!(without_sid(&during, &ours), Some(before.clone()));
+        assert_eq!(without_sid(&before, &ours), None);
+    }
 
     #[test]
     fn quoting_follows_the_windows_command_line_rules() {
         assert_eq!(quote_arg("plain"), "plain");
         assert_eq!(quote_arg("with space"), "\"with space\"");
-        assert_eq!(quote_arg("trailing\\"), "\"trailing\\\\\"");
+        // A final backslash is doubled only before a closing quote.
+        assert_eq!(quote_arg("trailing\\"), "trailing\\");
+        assert_eq!(quote_arg("a b\\"), "\"a b\\\\\"");
         assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
         assert_eq!(quote_arg(""), "\"\"");
     }
@@ -480,6 +630,7 @@ mod tests {
 struct Cleanup {
     profile: Profile,
     grants: Vec<GrantItem>,
+    placeholders: Vec<PathBuf>,
     private: Option<PathBuf>,
 }
 
@@ -487,6 +638,9 @@ impl Cleanup {
     fn finish(&mut self) {
         for item in &self.grants {
             revoke_grant(item, &self.profile.sid);
+        }
+        for git in &self.placeholders {
+            release_git(git);
         }
         if let Some(dir) = &self.private {
             let _ = std::fs::remove_dir_all(dir);
@@ -719,36 +873,37 @@ impl ConfinedWorker {
         let mut cleanup = Cleanup {
             profile,
             grants: Vec::new(),
+            placeholders: Vec::new(),
             private: self.private.clone(),
         };
         // The private root is created first; the root grant below passes the
         // entry on to the directories created inside it after the grants.
         if let Some(dir) = &self.private {
             std::fs::create_dir_all(dir).map_err(|err| {
-                cleanup_snapshot(&mut cleanup);
+                cleanup.finish();
                 format!("create {}: {err}", dir.display())
             })?;
+        }
+        for git in self.grants.iter().filter_map(protected_git) {
+            let held = hold_git(git).map_err(|err| {
+                cleanup.finish();
+                format!("protect {}: {err}", git.display())
+            })?;
+            if held {
+                cleanup.placeholders.push(git.to_path_buf());
+            }
         }
         for item in &self.grants {
             // A mask strips the allows below it before it denies.
             if item.decision == Decision::Mask {
-                let mut stack = vec![item.path.clone()];
-                while let Some(dir) = stack.pop() {
-                    if let Ok(entries) = std::fs::read_dir(&dir) {
-                        for entry in entries.flatten() {
-                            let _ = revoke_aces(&entry.path(), &cleanup.profile.sid);
-                            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                                stack.push(entry.path());
-                            }
-                        }
-                    }
-                }
+                revoke_below(&item.path, &cleanup.profile.sid, true);
             }
+            // Recorded first: a grant that fails part way is revoked too.
+            cleanup.grants.push(item.clone());
             apply_grant(item, &cleanup.profile.sid).map_err(|err| {
-                cleanup_snapshot(&mut cleanup);
+                cleanup.finish();
                 format!("grant {}: {err}", item.path.display())
             })?;
-            cleanup.grants.push(item.clone());
         }
         // The private subdirectories are created after the root grant, so
         // they inherit the container's access entry.
@@ -759,14 +914,14 @@ impl ConfinedWorker {
                 dir.join("home/AppData/Local"),
             ] {
                 std::fs::create_dir_all(&sub).map_err(|err| {
-                    cleanup_snapshot(&mut cleanup);
+                    cleanup.finish();
                     format!("create {}: {err}", sub.display())
                 })?;
             }
         }
         let sid = cleanup.profile.sid.clone();
         let mut job = Job::create().map_err(|err| {
-            cleanup_snapshot(&mut cleanup);
+            cleanup.finish();
             format!("create job object: {err}")
         })?;
         // Three inherited pipes stand in for the std handles.
@@ -784,7 +939,7 @@ impl ConfinedWorker {
                 let err = std::io::Error::last_os_error();
                 close_pipes(&pipes);
                 job.close();
-                cleanup_snapshot(&mut cleanup);
+                cleanup.finish();
                 return Err(format!("create pipe {}: {err}", index));
             }
         }
@@ -812,7 +967,7 @@ impl ConfinedWorker {
             let err = std::io::Error::last_os_error();
             close_pipes(&pipes);
             job.close();
-            cleanup_snapshot(&mut cleanup);
+            cleanup.finish();
             return Err(format!("initialize attribute list: {err}"));
         }
         let mut capabilities: Vec<SID_AND_ATTRIBUTES> = Vec::new();
@@ -821,7 +976,7 @@ impl ConfinedWorker {
             if client.is_empty() {
                 close_pipes(&pipes);
                 job.close();
-                cleanup_snapshot(&mut cleanup);
+                cleanup.finish();
                 return Err("the INTERNET_CLIENT capability SID could not be parsed".into());
             }
             capabilities.push(SID_AND_ATTRIBUTES {
@@ -851,7 +1006,7 @@ impl ConfinedWorker {
             let err = std::io::Error::last_os_error();
             close_pipes(&pipes);
             job.close();
-            cleanup_snapshot(&mut cleanup);
+            cleanup.finish();
             return Err(format!("set security capabilities: {err}"));
         }
         // PROC_THREAD_ATTRIBUTE_JOB_LIST takes a plain array of job handles:
@@ -873,7 +1028,7 @@ impl ConfinedWorker {
             let err = std::io::Error::last_os_error();
             close_pipes(&pipes);
             job.close();
-            cleanup_snapshot(&mut cleanup);
+            cleanup.finish();
             return Err(format!("set job list: {err}"));
         }
         // The explicit inherited-handle list: with bInheritHandles the child
@@ -896,7 +1051,7 @@ impl ConfinedWorker {
             let err = std::io::Error::last_os_error();
             close_pipes(&pipes);
             job.close();
-            cleanup_snapshot(&mut cleanup);
+            cleanup.finish();
             return Err(format!("set handle list: {err}"));
         }
         let mut startup = STARTUPINFOEXW::default();
@@ -963,7 +1118,7 @@ impl ConfinedWorker {
                 CloseHandle(stderr_read);
             }
             job.close();
-            cleanup_snapshot(&mut cleanup);
+            cleanup.finish();
             return Err(format!("cannot start confined worker: {err}"));
         }
         let stdin = unsafe { std::fs::File::from_raw_handle(stdin_write) };
@@ -985,19 +1140,6 @@ impl ConfinedWorker {
             network_notice: self.network_notice,
         })
     }
-}
-
-/// Revoke what a failed launch already applied, then delete the profile.
-fn cleanup_snapshot(cleanup: &mut Cleanup) {
-    let grants = std::mem::take(&mut cleanup.grants);
-    let private = cleanup.private.take();
-    for item in &grants {
-        revoke_grant(item, &cleanup.profile.sid);
-    }
-    if let Some(dir) = &private {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    cleanup.profile.delete();
 }
 
 /// Close every pipe handle that exists. A failed `CreatePipe` leaves its
@@ -1092,14 +1234,8 @@ fn collect_confined(
     let mut timed_out = false;
     let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     std::thread::scope(|scope| {
-        let output = scope.spawn(move || {
-            let mut buf = Vec::new();
-            stdout.read_to_end(&mut buf).map(|_| buf)
-        });
-        let errors = scope.spawn(move || {
-            let mut buf = Vec::new();
-            stderr.read_to_end(&mut buf).map(|_| buf)
-        });
+        let output = scope.spawn(move || crate::windows_exec::bounded(&mut stdout));
+        let errors = scope.spawn(move || crate::windows_exec::bounded(&mut stderr));
         let mut terminating = None;
         let mut resource_checked = std::time::Instant::now();
         let status = loop {

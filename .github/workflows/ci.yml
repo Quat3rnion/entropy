@@ -312,7 +312,9 @@ jobs:
         timeout-minutes: 10
         env:
           ENTROPY_TEST_INTERNET_ENDPOINT: github.com:443
-        run: cargo test --locked -p harness --test windows_isolation -- --nocapture
+        run: |
+          cargo test --locked -p harness --lib windows_isolation:: -- --nocapture
+          cargo test --locked -p harness --test windows_isolation --no-fail-fast -- --nocapture
       - name: Test Windows WSL2 capability and worker policy
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         timeout-minutes: 10

@@ -410,3 +410,214 @@ fn closing_the_job_ends_the_confined_tree() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// The inheritance state and the raw bytes of a path's DACL.
+fn dacl_bytes(path: &Path) -> (u16, Vec<u8>) {
+    let name: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert_eq!(status, 0, "read the DACL of {}", path.display());
+    let (mut control, mut revision) = (0u16, 0u32);
+    let ok = unsafe {
+        windows_sys::Win32::Security::GetSecurityDescriptorControl(
+            descriptor,
+            &mut control,
+            &mut revision,
+        )
+    };
+    assert_ne!(ok, 0, "read the control bits of {}", path.display());
+    let size = unsafe { (*dacl).AclSize } as usize;
+    let bytes = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), size) }.to_vec();
+    unsafe {
+        windows_sys::Win32::Foundation::LocalFree(descriptor);
+    }
+    (control, bytes)
+}
+
+fn dacls(paths: &[PathBuf]) -> Vec<(u16, Vec<u8>)> {
+    paths.iter().map(|path| dacl_bytes(path)).collect()
+}
+
+/// A directory with the shape of a plain clone.
+fn plain_clone(name: &str) -> PathBuf {
+    let root = temp_root(name);
+    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+    std::fs::write(root.join("normal.txt"), "original").unwrap();
+    root
+}
+
+#[test]
+fn a_writable_run_cannot_change_git_metadata() {
+    let root = plain_clone("git");
+    let git = root.join(".git");
+    let link = root.join("link");
+    let junction = std::process::Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&git)
+        .status()
+        .unwrap();
+    assert!(junction.success());
+    let kept = [
+        root.clone(),
+        git.clone(),
+        git.join("config"),
+        root.join("normal.txt"),
+    ];
+    let before = dacls(&kept);
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         try {{ Set-Content -LiteralPath '{hook}' -Value 'x'; exit 1 }} catch {{}}; \
+         try {{ Add-Content -LiteralPath '{config}' -Value 'x'; exit 2 }} catch {{}}; \
+         try {{ Add-Content -LiteralPath '{linked}' -Value 'x'; exit 3 }} catch {{}}; \
+         try {{ Remove-Item -LiteralPath '{git}' -Recurse -Force; exit 4 }} catch {{}}; \
+         try {{ Rename-Item -LiteralPath '{git}' -NewName 'moved'; exit 5 }} catch {{}}; \
+         if ((Get-Content -LiteralPath '{head}' -Raw) -notlike 'ref:*') {{ exit 6 }}; \
+         Set-Content -LiteralPath '{normal}' -Value 'changed' -NoNewline; \
+         Set-Content -LiteralPath '{new}' -Value 'new' -NoNewline; \
+         if ((Get-Content -LiteralPath '{new}' -Raw) -ne 'new') {{ exit 7 }}; \
+         exit 0",
+        hook = wide(&git.join("hooks").join("x")),
+        config = wide(&git.join("config")),
+        linked = wide(&link.join("config")),
+        git = wide(&git),
+        head = wide(&git.join("HEAD")),
+        normal = wide(&root.join("normal.txt")),
+        new = wide(&root.join("new.txt")),
+    );
+    assert_eq!(
+        confined_script(&root, &script, harness::sandbox::Network::None),
+        0
+    );
+    assert!(!git.join("hooks").join("x").exists());
+    assert_eq!(
+        std::fs::read_to_string(git.join("config")).unwrap(),
+        "[core]\n"
+    );
+    assert!(git.join("HEAD").is_file());
+    assert!(!root.join("moved").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("normal.txt")).unwrap(),
+        "changed"
+    );
+    assert_eq!(before, dacls(&kept), "cleanup did not restore the DACLs");
+    // The file the worker created keeps no AppContainer entry: authority 15
+    // with the eight subauthorities of a container SID.
+    assert!(!dacl_signature(&root.join("new.txt"))
+        .iter()
+        .any(|(_, _, _, sid)| sid[1] >= 8 && sid[7] == 15));
+    std::fs::remove_dir(&link).unwrap();
+}
+
+#[test]
+fn a_writable_run_cannot_change_a_linked_worktree_git_file() {
+    let root = temp_root("git-file");
+    let git = root.join(".git");
+    std::fs::write(&git, "gitdir: C:/nowhere\n").unwrap();
+    let kept = [root.clone(), git.clone()];
+    let before = dacls(&kept);
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         try {{ Set-Content -LiteralPath '{git}' -Value 'x'; exit 1 }} catch {{}}; \
+         try {{ Remove-Item -LiteralPath '{git}' -Force; exit 2 }} catch {{}}; \
+         if ((Get-Content -LiteralPath '{git}' -Raw) -notlike 'gitdir:*') {{ exit 3 }}; \
+         Set-Content -LiteralPath '{new}' -Value 'new'; exit 0",
+        git = wide(&git),
+        new = wide(&root.join("new.txt")),
+    );
+    assert_eq!(
+        confined_script(&root, &script, harness::sandbox::Network::None),
+        0
+    );
+    assert_eq!(
+        std::fs::read_to_string(&git).unwrap(),
+        "gitdir: C:/nowhere\n"
+    );
+    assert_eq!(before, dacls(&kept), "cleanup did not restore the DACLs");
+}
+
+#[test]
+fn a_writable_run_cannot_create_git_metadata() {
+    let root = temp_root("git-new");
+    let git = root.join(".git");
+    let before = dacls(std::slice::from_ref(&root));
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         try {{ Set-Content -LiteralPath '{config}' -Value 'x'; exit 1 }} catch {{}}; \
+         try {{ New-Item -ItemType Directory -Path '{hooks}' | Out-Null; exit 2 }} catch {{}}; \
+         exit 0",
+        config = wide(&git.join("config")),
+        hooks = wide(&git.join("hooks")),
+    );
+    assert_eq!(
+        confined_script(&root, &script, harness::sandbox::Network::None),
+        0
+    );
+    assert!(!git.exists(), "the empty placeholder stays after the run");
+    assert_eq!(before, dacls(std::slice::from_ref(&root)));
+}
+
+#[test]
+fn the_end_of_a_concurrent_run_does_not_open_git_metadata() {
+    let root = plain_clone("git-concurrent");
+    let config = root.join(".git").join("config");
+    let kept = [root.clone(), root.join(".git"), config.clone()];
+    let before = dacls(&kept);
+    let slow = format!(
+        "Start-Sleep -Seconds 8; $ErrorActionPreference = 'Stop'; \
+         try {{ Add-Content -LiteralPath '{}' -Value 'x'; exit 1 }} catch {{ exit 0 }}",
+        wide(&config)
+    );
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| confined_script(&root, &slow, harness::sandbox::Network::None));
+        assert_eq!(
+            confined_script(&root, "exit 0", harness::sandbox::Network::None),
+            0
+        );
+        assert_eq!(slow.join().expect("the slow run"), 0);
+    });
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "[core]\n");
+    assert_eq!(before, dacls(&kept), "cleanup did not restore the DACLs");
+}
+
+#[test]
+fn an_output_flood_is_bounded() {
+    let root = temp_root("flood");
+    let script = "$s = 'x' * 1048575; \
+         1..12 | ForEach-Object { [Console]::Out.Write($s + \"`n\"); \
+         [Console]::Error.Write($s + \"`n\") }; exit 0";
+    let (output, unconfined) = run_confined(
+        &root,
+        "sh",
+        &["-c", script],
+        harness::sandbox::Network::None,
+        false,
+        None,
+    )
+    .expect("the confined flood run");
+    assert!(unconfined.is_none());
+    assert_eq!(output.status.code(), Some(0));
+    let marker: &[u8] = b"\n\xff[output truncated: ";
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(stream.len() < 8 * 1024 * 1024 + 100);
+        assert!(stream.windows(marker.len()).any(|part| part == marker));
+    }
+}

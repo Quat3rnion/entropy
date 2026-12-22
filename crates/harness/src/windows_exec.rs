@@ -244,6 +244,63 @@ pub fn run_unconfined(
     Ok((out.output, out.unconfined, out.interrupted))
 }
 
+/// What one output stream keeps from its start and from its end.
+const STREAM_HALF: usize = 4 * 1024 * 1024;
+
+/// The start of the marker of a cut stream. The first byte after the newline
+/// is not valid UTF-8, so a strict parser cannot accept a cut stream.
+const TRUNCATED: &[u8] = b"\n\xff[output truncated: ";
+
+/// Read a stream to its end, keeping a bounded head and tail. The rest is
+/// drained, so the writer does not block.
+pub(crate) fn bounded(reader: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    Read::take(&mut *reader, STREAM_HALF as u64).read_to_end(&mut head)?;
+    let mut tail = std::collections::VecDeque::new();
+    let mut omitted = 0;
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        tail.extend(&chunk[..read]);
+        if tail.len() > STREAM_HALF {
+            let excess = tail.len() - STREAM_HALF;
+            tail.drain(..excess);
+            omitted += excess;
+        }
+    }
+    let mut tail = Vec::from(tail);
+    if omitted == 0 {
+        head.append(&mut tail);
+        return Ok(head);
+    }
+    // Cut at line ends where possible, so that no line appears in part and
+    // the redaction of a secret sees the whole value.
+    if let Some(end) = head.iter().rposition(|byte| *byte == b'\n') {
+        if head.len() - end <= chunk.len() {
+            omitted += head.len() - end - 1;
+            head.truncate(end + 1);
+        }
+    }
+    if let Some(start) = tail
+        .iter()
+        .take(chunk.len())
+        .position(|byte| *byte == b'\n')
+    {
+        omitted += start + 1;
+        tail.drain(..=start);
+    }
+    head.extend_from_slice(TRUNCATED);
+    head.extend_from_slice(format!("{omitted} bytes omitted]\n").as_bytes());
+    head.append(&mut tail);
+    Ok(head)
+}
+
 /// Run an already-spawned worker to completion while watching for stop,
 /// cancel, timeout and the resource guard. Closing the job ends the whole
 /// tree, so the reader threads see their pipes close. `deadline` is the
@@ -259,16 +316,9 @@ pub(crate) fn collect(
     let mut reason = None;
     let mut timed_out = false;
     let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    use std::io::Read;
     std::thread::scope(|scope| {
-        let output = scope.spawn(move || {
-            let mut buf = Vec::new();
-            stdout.read_to_end(&mut buf).map(|_| buf)
-        });
-        let errors = scope.spawn(move || {
-            let mut buf = Vec::new();
-            stderr.read_to_end(&mut buf).map(|_| buf)
-        });
+        let output = scope.spawn(move || bounded(&mut stdout));
+        let errors = scope.spawn(move || bounded(&mut stderr));
         let mut terminating = None;
         let mut resource_checked = Instant::now();
         let status = loop {
@@ -392,4 +442,22 @@ pub fn spawn_script(root: &Path, script: &str) -> std::io::Result<(Child, Job)> 
     }
     write_script(&mut child, script);
     Ok((child, job))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bounded, STREAM_HALF, TRUNCATED};
+    use std::io::Read;
+
+    #[test]
+    fn a_flood_keeps_only_the_head_and_the_tail() {
+        let mut flood = (&b"first\n"[..])
+            .chain(std::io::repeat(b'x').take(3 * STREAM_HALF as u64))
+            .chain(&b"\nlast"[..]);
+        let kept = bounded(&mut flood).unwrap();
+        assert!(kept.len() < 2 * STREAM_HALF + 100);
+        assert!(kept.starts_with(b"first\n") && kept.ends_with(b"\nlast"));
+        assert!(kept.windows(TRUNCATED.len()).any(|part| part == TRUNCATED));
+        assert_eq!(bounded(&mut &b"short"[..]).unwrap(), b"short");
+    }
 }
