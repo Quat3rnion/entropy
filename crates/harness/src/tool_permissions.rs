@@ -156,6 +156,12 @@ impl PermissionResource {
     fn is_empty(&self) -> bool {
         self.fields().iter().all(Option::is_none)
     }
+
+    /// True when a remembered approval can be bound to this resource. A
+    /// resource runner must name the command: its own name covers any command.
+    fn can_be_remembered(&self, tool: &str) -> bool {
+        !self.is_empty() && (tool != "resource_run" || self.command.is_some())
+    }
 }
 
 /// Whole-value wildcards: '*' crosses path separators; '?' is one character.
@@ -195,6 +201,14 @@ impl LegacyRule {
 }
 
 impl OrderedRule {
+    /// A saved grant of a shape that can no longer be remembered.
+    fn is_stale_grant(&self) -> bool {
+        self.literal
+            && self.permission == ToolPermission::Allow
+            && self.resource.name.is_some()
+            && !self.resource.can_be_remembered(&self.tool)
+    }
+
     fn matches_tool(&self, project: Option<&str>, tool: &str) -> bool {
         (self.project.is_none() || self.project.as_deref() == project)
             && if self.literal {
@@ -244,7 +258,7 @@ impl PermissionSet {
         tool: &str,
         resource: &PermissionResource,
     ) -> bool {
-        resource.name.is_some() && self.rules.iter().any(|rule| matches!(rule,
+        resource.name.is_some() && resource.command.is_some() && self.rules.iter().any(|rule| matches!(rule,
             ToolRule::Ordered(rule) if rule.literal && rule.tool == tool && rule.project.as_deref() == project
             && rule.permission == ToolPermission::Allow && rule.resource == *resource))
     }
@@ -332,7 +346,9 @@ impl PermissionSet {
     ) -> Option<ToolPermission> {
         let ordered = |rule: &ToolRule| {
             matches!(rule, ToolRule::Ordered(r)
-            if r.matches_tool(project, tool) && r.resource.matches(resource, r.literal, normalized_command))
+            if !r.is_stale_grant()
+                && r.matches_tool(project, tool)
+                && r.resource.matches(resource, r.literal, normalized_command))
         };
         if self.order() == RuleOrder::LastMatch {
             return self.rules.iter().rev().find_map(|rule| match rule {
@@ -1432,6 +1448,9 @@ impl PermissionStore {
             )
             .map_err(db_error)?;
         for resource in resources {
+            if !resource.can_be_remembered(tool) {
+                return Ok(false);
+            }
             let resource = serde_json::to_string(resource).map_err(|err| err.to_string())?;
             if !stmt
                 .query_row(params![project, session, agent, tool, resource], |row| {
@@ -1670,10 +1689,13 @@ fn read_approval(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
         .map(|json| serde_json::from_str(&json))
         .transpose()
         .map_err(|err| rusqlite::Error::FromSqlConversionFailure(11, Type::Text, Box::new(err)))?;
+    let tool: String = row.get(2)?;
     let mut remember_options = vec![Remember::Once];
     if !row.get::<_, bool>(10)?
         && !resources.is_empty()
-        && resources.iter().all(|resource| !resource.is_empty())
+        && resources
+            .iter()
+            .all(|resource| resource.can_be_remembered(&tool))
         && project.is_some()
     {
         if session.is_some() {
@@ -1684,7 +1706,7 @@ fn read_approval(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
     Ok(ApprovalRequest {
         id: row.get(0)?,
         agent: row.get(1)?,
-        tool: row.get(2)?,
+        tool,
         arguments_hash: row.get(3)?,
         proposal,
         state,
@@ -1741,6 +1763,99 @@ mod platform_tests {
                 "remembered scope must not match {other:?}"
             );
         }
+    }
+
+    fn policy_context() -> ToolContext<'static> {
+        let root = crate::types::scratch_root();
+        std::fs::create_dir_all(&root).unwrap();
+        ToolContext {
+            workspace: std::sync::Arc::new(Workspace::new(root.clone())),
+            root,
+            card_id: "fixture".into(),
+            owner: "fixture".into(),
+            services: ToolServices {
+                project: Some("p".into()),
+                ..Default::default()
+            },
+            board: None,
+            journal: None,
+        }
+    }
+
+    const OPAQUE: &str = "cargo build 2>&1 | tail -5";
+
+    #[test]
+    fn a_command_that_cannot_be_analysed_is_approved_once_only() {
+        let store = PermissionStore::open_in_memory().unwrap();
+        let ask = PermissionSet::new(ToolPermission::Ask);
+        store.set("worker", &ask).unwrap();
+        let ctx = policy_context();
+        let scope = ApprovalScope {
+            project: Some("p"),
+            session: Some("s"),
+            profile: None,
+            card: None,
+            caller: "chat",
+        };
+        for tool in ["resource_run", "managed_shell"] {
+            let args = serde_json::json!({"command":OPAQUE,"resource":"build"});
+            let check = ToolCheck::evaluate(&ask, tool, &args, &ctx).unwrap();
+            let request = store
+                .request_inner("worker", tool, tool, Some(&scope), &check.ask, false)
+                .unwrap();
+            assert_eq!(request.remember_options, [Remember::Once], "{tool}");
+            for remember in [Remember::Session, Remember::Project] {
+                assert!(store.approve_with(&request.id, remember).is_err(), "{tool}");
+            }
+        }
+        assert_eq!(store.get("worker").unwrap(), ask);
+    }
+
+    #[test]
+    fn a_remembered_grant_without_a_command_no_longer_matches() {
+        let store = PermissionStore::open_in_memory().unwrap();
+        let ctx = policy_context();
+        let grant = PermissionResource {
+            name: Some("build:shared".into()),
+            ..Default::default()
+        };
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO tool_session_grants VALUES ('p','s','worker','resource_run',?1)",
+                [serde_json::to_string(&grant).unwrap()],
+            )
+            .unwrap();
+        let scope = ApprovalScope {
+            project: Some("p"),
+            session: Some("s"),
+            profile: None,
+            card: None,
+            caller: "chat",
+        };
+        assert!(!store
+            .session_allows(
+                &scope,
+                "worker",
+                "resource_run",
+                std::slice::from_ref(&grant)
+            )
+            .unwrap());
+        let mut set = PermissionSet::new(ToolPermission::Ask);
+        set.rules.push(ToolRule::Ordered(OrderedRule {
+            tool: "resource_run".into(),
+            permission: ToolPermission::Allow,
+            project: Some("p".into()),
+            literal: true,
+            resource: grant.clone(),
+        }));
+        for command in [OPAQUE, "rm -rf target"] {
+            let args = serde_json::json!({"command":command,"resource":"build"});
+            let check = ToolCheck::evaluate(&set, "resource_run", &args, &ctx).unwrap();
+            assert!(!check.ask.is_empty(), "{command}");
+        }
+        assert!(!set.literal_command_grant(Some("p"), "resource_run", &grant));
     }
 
     #[test]

@@ -1579,6 +1579,35 @@ fn a_pinned_git_import_stages_an_inert_skill() {
     plain_site.stop();
 }
 
+/// A pinned Git source larger than the import limit is refused.
+#[test]
+fn an_oversize_git_import_is_refused() {
+    let content = skill_md(
+        "summaries",
+        "Review the diff.",
+        "Review the diff carefully.",
+    );
+    let filler = "0".repeat(70 * 1024 * 1024);
+    let (repo, sha) = git_repo(&[("SKILL.md", content.as_str()), ("filler", filler.as_str())]);
+    let site = FileSite::start(vec![("/repo.git".to_string(), repo)]);
+    let controller = Controller::open_fixture(&Controller::scratch("m106-import-size"), 1).unwrap();
+    let project = controller.board.create_project("Imports").unwrap().id;
+    let error = controller
+        .prepare_skill_import(
+            "summaries",
+            &ExtensionScope::Project(project.clone()),
+            RemoteSource::Git {
+                url: site.url("/repo.git"),
+                revision: sha,
+            },
+            &loopback(site.port),
+        )
+        .unwrap_err();
+    assert!(error.contains("size limit"), "{error}");
+    assert_eq!(staged_skills(&controller, &project), 0);
+    site.stop();
+}
+
 /// RED: an oversize source and a redirect to another host are refused; a
 /// same-host redirect is followed; a source host the project does not allow
 /// is denied as non-public.
@@ -1962,6 +1991,7 @@ fn a_pinned_plugin_import_stages_an_inert_record() {
     let (controller, project, session) = fixture(&url, "m106-plugin-import");
     let (repo, sha, _manifest) = plugin_repo(&project);
     let site = FileSite::start(vec![("/repo.git".to_string(), repo)]);
+    allow_site(&controller, &project, &site);
     let owner = controller
         .auth
         .setup_owner("owner", "fixture-password")
@@ -2111,6 +2141,7 @@ fn a_plugin_import_fails_closed_when_the_pinned_commit_disappears() {
     let (controller, project, session) = fixture(&url, "m106-plugin-failclosed");
     let (repo, sha, _manifest) = plugin_repo(&project);
     let site = FileSite::start(vec![("/repo.git".to_string(), repo.clone())]);
+    allow_site(&controller, &project, &site);
     let owner = controller
         .auth
         .setup_owner("owner", "fixture-password")

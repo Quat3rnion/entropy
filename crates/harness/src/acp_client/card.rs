@@ -285,7 +285,86 @@ pub(crate) fn run_acp_phase(
 /// a path restored to clean is still seen.
 struct TurnSnapshot {
     head: Option<String>,
-    paths: BTreeMap<String, Option<String>>,
+    paths: BTreeMap<String, Option<Seen>>,
+}
+
+/// The largest file that attribution reads, and the largest sum for one pass.
+const FILE_LIMIT: u64 = 8 * 1024 * 1024;
+const TOTAL_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// One dirty path at snapshot time.
+#[derive(PartialEq, Eq)]
+enum Seen {
+    Content(String),
+    /// A link, a special file, an unreadable file or a file over the limit.
+    /// Its metadata is compared; it is never read.
+    Opaque(String),
+}
+
+fn stamp(path: &Path, meta: &std::fs::Metadata) -> String {
+    let stamp = format!(
+        "{:?} {} {:?} {:?}",
+        meta.file_type(),
+        meta.len(),
+        meta.modified().ok(),
+        std::fs::read_link(path).ok()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{stamp} {} {} {} {}",
+            meta.ino(),
+            meta.mode(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    stamp
+}
+
+/// The state of one path, without following links. None for a missing path or
+/// a directory.
+fn observe(checkout: &Path, rel: &str, budget: &mut u64) -> Result<Option<Seen>, String> {
+    let path = checkout.join(rel);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Ok(None);
+    };
+    if meta.is_dir() {
+        return Ok(None);
+    }
+    if meta.is_file() && meta.len() <= FILE_LIMIT {
+        if let Ok(file) = open_anchored(checkout, Path::new(rel)) {
+            if file.metadata().is_ok_and(|meta| meta.is_file()) {
+                let bytes = read_limited(file, rel)?;
+                *budget = budget
+                    .checked_sub(bytes.len() as u64)
+                    .ok_or_else(too_much)?;
+                return Ok(Some(Seen::Content(revision_of(&bytes))));
+            }
+        }
+    }
+    Ok(Some(Seen::Opaque(stamp(&path, &meta))))
+}
+
+fn too_much() -> String {
+    "the changed files in the checkout are larger than 64 MiB together; attribution is not possible"
+        .into()
+}
+
+fn read_limited(file: std::fs::File, rel: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("read '{rel}': {err}"))?;
+    if bytes.len() as u64 > FILE_LIMIT {
+        return Err(format!(
+            "'{rel}' is too large to attribute (the limit is 8 MiB)"
+        ));
+    }
+    Ok(bytes)
 }
 
 fn snapshot(checkout: &Path, sandbox: &crate::sandbox::Sandbox) -> Result<TurnSnapshot, String> {
@@ -297,25 +376,25 @@ fn snapshot(checkout: &Path, sandbox: &crate::sandbox::Sandbox) -> Result<TurnSn
     )
     .ok_or("Git status failed; the checkout state cannot be verified")?;
     let mut paths = BTreeMap::new();
+    let mut budget = TOTAL_LIMIT;
     let mut fields = status.split('\0').filter(|field| !field.is_empty());
     while let Some(entry) = fields.next() {
         if entry.len() < 4 {
             continue;
         }
         let (status, path) = entry.split_at(3);
-        let mut record = |paths: &mut BTreeMap<String, Option<String>>, path: &str| {
-            let revision = std::fs::read(checkout.join(path))
-                .ok()
-                .map(|bytes| revision_of(&bytes));
-            paths.insert(path.to_string(), revision);
+        let mut record = |paths: &mut BTreeMap<String, Option<Seen>>, path: &str| {
+            let seen = observe(checkout, path, &mut budget)?;
+            paths.insert(path.to_string(), seen);
+            Ok::<_, String>(())
         };
-        record(&mut paths, path);
+        record(&mut paths, path)?;
         // Rename or copy: the next NUL field is the destination. Both sides
         // are changed paths; the source deletion fails closed below unless
         // the delta model can represent it.
         if status.starts_with('R') || status.starts_with('C') {
             if let Some(destination) = fields.next() {
-                record(&mut paths, destination);
+                record(&mut paths, destination)?;
             }
         }
     }
@@ -350,7 +429,21 @@ fn open_anchored(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        std::fs::File::open(root.join(rel))
+        let mut path = root.to_path_buf();
+        for part in rel.components() {
+            path.push(part);
+            if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
+                return Err(std::io::Error::other("the path is a symlink"));
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        options.open(path)
     }
 }
 
@@ -360,7 +453,6 @@ fn open_anchored(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
 /// is refused instead of corrupted. A missing file reports the deletion; a
 /// symlink reports the alias, never a followed target.
 fn read_anchored(root: &Path, rel: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     if rel.is_empty()
         || rel.contains('\0')
         || Path::new(rel).is_absolute()
@@ -383,10 +475,7 @@ fn read_anchored(root: &Path, rel: &str) -> Result<Vec<u8>, String> {
             return Err(format!("'{rel}' has hardlink aliases"));
         }
     }
-    let mut bytes = Vec::new();
-    file.take(u64::MAX)
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("read '{rel}': {err}"))?;
+    let bytes = read_limited(file, rel)?;
     std::str::from_utf8(&bytes)
         .map_err(|_| format!("'{rel}' is not valid UTF-8; binary changes are not representable"))?;
     Ok(bytes)
@@ -486,20 +575,20 @@ fn attribute(
         .cloned()
         .chain(after.paths.keys().cloned())
         .collect();
-    let mut deltas = Vec::new();
+    let mut deltas: Vec<Delta> = Vec::new();
+    let mut budget = TOTAL_LIMIT;
     while let Some(path) = paths.iter().next().cloned() {
         paths.remove(&path);
         if let Some(Some(previous)) = before.paths.get(&path) {
-            // Preexisting dirt: compare exact bytes before attributing.
-            match std::fs::read(checkout.join(&path)) {
-                Ok(bytes) if revision_of(&bytes) == *previous => continue, // untouched
-                Ok(_) => {}
-                Err(_) => {
-                    return Err(format!(
-                        "ACP turn changed '{path}' but it is missing from the checkout"
-                    ))
-                }
+            // Preexisting dirt: compare before attributing.
+            if observe(checkout, &path, &mut budget)?.as_ref() == Some(previous) {
+                continue; // untouched
             }
+            let Seen::Content(previous) = previous else {
+                return Err(format!(
+                    "ACP turn changed '{path}', which was not a readable regular file within the size limit before the turn"
+                ));
+            };
             let bytes = read_anchored(checkout, &path)
                 .map_err(|reason| format!("ACP turn changed '{path}' but {reason}"))?;
             deltas.push(delta_of(card, agent_name, &path, previous.clone(), &bytes));
@@ -514,5 +603,48 @@ fn attribute(
         };
         deltas.push(delta_of(card, agent_name, &path, base_revision, &bytes));
     }
+    if deltas.iter().map(|d| d.after.len() as u64).sum::<u64>() > TOTAL_LIMIT {
+        return Err(too_much());
+    }
     Ok(deltas)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_does_not_read_through_a_symlink() {
+        let root = crate::types::scratch_root().join(format!("acp-snap-{}", uuid::Uuid::new_v4()));
+        let checkout = root.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&checkout)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        // A reader that follows the link blocks on the pipe.
+        assert!(std::process::Command::new("mkfifo")
+            .arg(root.join("pipe"))
+            .status()
+            .unwrap()
+            .success());
+        std::os::unix::fs::symlink(root.join("pipe"), checkout.join("link")).unwrap();
+        let mut sandbox = crate::sandbox::Sandbox::default();
+        sandbox.settings.sandbox.mode = crate::sandbox::Mode::Off;
+        sandbox.assert_root(&checkout).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(snapshot(&checkout, &sandbox).map(|s| s.paths.len()));
+        });
+        let paths = receive
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the snapshot blocked");
+        assert_eq!(paths.unwrap(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

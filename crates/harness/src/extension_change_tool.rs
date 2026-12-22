@@ -12,6 +12,7 @@
 
 use crate::agents::{AgentDefinition, AgentScope};
 use crate::auth::Role;
+use crate::browser_proxy::Destinations;
 use crate::effect::effect_key;
 use crate::extension_catalog::ExtensionScope;
 use crate::extension_lifecycle::{
@@ -349,6 +350,24 @@ pub(crate) struct Proposal {
     pub preview: Value,
 }
 
+/// A remote import reaches the network before its approval, so the project
+/// policy applies before each fetch.
+fn import_egress(
+    controller: &crate::controller::Controller,
+    project: &str,
+) -> Result<Destinations, String> {
+    let settings = controller
+        .board
+        .project_settings(project)
+        .map_err(|err| err.to_string())?;
+    if settings.network_forbidden() || settings.plan_mode {
+        return Err("Project policy forbids network access. Nothing was fetched.".into());
+    }
+    controller
+        .browser
+        .destinations(&settings.sandbox.browser_allowlist)
+}
+
 /// The tool-layer scope rule: the recorded orchestrator may propose either
 /// scope; a project agent only its own. `check_actor` enforces it against
 /// the recorded run, never a caller's claim.
@@ -435,18 +454,12 @@ pub(crate) fn prepare(
             // touches the network or an approval exists.
             let source = crate::extension_source::parse_remote_source(&input.source)?;
             let project = run.project().ok_or("No current project.")?;
-            // The fetch runs under the same egress allowlist web_fetch reads.
-            let allowlist = controller
-                .board
-                .project_settings(project)
-                .map_err(|err| err.to_string())?
-                .sandbox
-                .browser_allowlist;
+            let destinations = import_egress(controller, project)?;
             PreparedExtensionChange::Skill(controller.prepare_skill_import(
                 &input.name,
                 &scope,
                 source,
-                &allowlist,
+                &destinations.allowlist,
             )?)
         }
         Request::Remove(input) => {
@@ -483,11 +496,11 @@ pub(crate) fn prepare(
                     )
                 }
             };
-            PreparedExtensionChange::Plugin(controller.prepare_plugin_import(
-                &input.name,
-                &scope,
-                &url,
-                &revision,
+            let project = run.project().ok_or("No current project.")?;
+            let destinations = import_egress(controller, project)?;
+            PreparedExtensionChange::Plugin(crate::plugin_package::with_egress(
+                destinations,
+                || controller.prepare_plugin_import(&input.name, &scope, &url, &revision),
             )?)
         }
         Request::PluginRemove(input) => {
@@ -817,6 +830,20 @@ pub(crate) fn execute(
     crate::agent_change_tool::check_actor(run, interaction, actor, &agent_scope(scope))
         .map_err(ToolError::EgressDenied)?;
     let controller = interaction.controller;
+    // The commit fetches a remote source again, under the current policy.
+    let remote = proposal.preview["source"]["kind"]
+        .as_str()
+        .is_some_and(|kind| kind.starts_with("remote_"));
+    let destinations = if remote {
+        import_egress(
+            controller,
+            run.project()
+                .ok_or_else(|| ToolError::EgressDenied("No current project.".into()))?,
+        )
+        .map_err(ToolError::EgressDenied)?
+    } else {
+        Destinations::default()
+    };
     let key = effect_key(&[
         match &proposal.change {
             PreparedExtensionChange::Skill(_) => "extension.skill.change",
@@ -874,9 +901,10 @@ pub(crate) fn execute(
             }
         }
         PreparedExtensionChange::Plugin(change) => {
-            let result = controller
-                .execute_plugin_change(change, true)
-                .map_err(ToolError::Workspace)?;
+            let result = crate::plugin_package::with_egress(destinations, || {
+                controller.execute_plugin_change(change, true)
+            })
+            .map_err(ToolError::Workspace)?;
             match result {
                 PluginChangeResult::Staged(record) => json!({
                     "name":record.manifest.id, "scope":scope_label, "operation":"plugin_add",
@@ -1398,6 +1426,89 @@ mod tests {
                     .unwrap()
                     .len()
             }
+        }
+
+        /// A loopback server that counts connections and answers each one
+        /// with `body`.
+        fn counting_server(body: String) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = hits.clone();
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream.read(&mut [0; 4096]);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            (port, hits)
+        }
+
+        fn project_policy(life: &Lifetime, port: u16, allow: bool, offline: bool) {
+            let board = &life.controller.board;
+            let mut settings = board.project_settings(&life.project).unwrap();
+            settings.sandbox.browser_allowlist = if allow {
+                vec![format!("127.0.0.1:{port}")]
+            } else {
+                Vec::new()
+            };
+            settings.offline = offline;
+            board
+                .set_project_settings(&life.project, &settings)
+                .unwrap();
+        }
+
+        #[test]
+        fn a_git_import_does_not_connect_against_the_project_policy() {
+            let life = Lifetime::open("extension-import-egress");
+            let (port, hits) = counting_server(String::new());
+            for (allow, offline, expected) in [
+                (false, false, "non-public"),
+                (true, true, "forbids network"),
+            ] {
+                project_policy(&life, port, allow, offline);
+                for url in [
+                    format!("http://127.0.0.1:{port}/x.git"),
+                    format!("https://127.0.0.1:{port}/x.git"),
+                    format!("ssh://git@127.0.0.1:{port}/x.git"),
+                ] {
+                    for tool in [IMPORT, PLUGIN_IMPORT] {
+                        let args = json!({"name":"summaries","scope":"project",
+                            "source":{"kind":"git","url":url,"revision":"a".repeat(40)}});
+                        let error =
+                            prepare(tool, &args, &life.run(), Some(life.interaction()), None)
+                                .unwrap_err();
+                        assert!(error.contains(expected), "{tool} {url}: {error}");
+                    }
+                }
+            }
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn an_approved_import_does_not_fetch_after_the_project_goes_offline() {
+            let life = Lifetime::open("extension-import-offline-commit");
+            let body = "---\nname: summaries\ndescription: Summaries\n---\nReview the diff.\n";
+            let (port, hits) = counting_server(body.into());
+            project_policy(&life, port, true, false);
+            let proposal = life.prepare(
+                IMPORT,
+                &json!({"name":"summaries","scope":"project","source":{"kind":"archive",
+                    "url":format!("http://127.0.0.1:{port}/SKILL.md"),
+                    "sha256":crate::types::revision_of(body.as_bytes())}}),
+            );
+            let fetched = hits.load(std::sync::atomic::Ordering::SeqCst);
+            project_policy(&life, port, true, true);
+            let error = life.execute(&proposal, CALL_SITE).unwrap_err();
+            assert!(error.to_string().contains("forbids network"), "{error}");
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), fetched);
+            assert_eq!(life.staged(ExtensionKind::Skill), 0);
         }
 
         /// The clean path: an approved change commits once, the tool result

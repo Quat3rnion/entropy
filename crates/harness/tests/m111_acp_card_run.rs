@@ -41,6 +41,7 @@ for line in sys.stdin:
     d=pathlib.Path('newdir/deep'); d.mkdir(parents=True)
     (d/'file.txt').write_text('nested new file\n')
    elif SCENARIO=='binary': pathlib.Path('bin.dat').write_bytes(bytes([0xff,0xfe,0x00,0x01]))
+   elif SCENARIO=='oversize': pathlib.Path('big.txt').write_text('a' * (9 * 1024 * 1024))
    elif SCENARIO=='git-fail':
     import os; os.chmod('.', 0o400)
   except BaseException:
@@ -191,6 +192,24 @@ fn acp_card_run_fails_closed_on_a_symlink_escape() {
     assert!(
         error.contains("symlink"),
         "the unsafe alias is reported: {error}"
+    );
+    drop(fx.controller);
+    std::fs::remove_dir_all(&fx.state).unwrap();
+}
+
+#[test]
+fn acp_card_run_refuses_an_oversize_file() {
+    let fx = fixture("oversize", "oversize");
+    let card_id = card(&fx, "oversize file");
+    let outcome = fx
+        .controller
+        .auto_run_card_with(&card_id, 3, Some(target(&fx, None)))
+        .unwrap();
+    assert_eq!(outcome.status, "failed", "{outcome:?}");
+    let error = outcome.error.unwrap_or_default();
+    assert!(
+        error.contains("big.txt") && error.contains("too large"),
+        "the limit is reported: {error}"
     );
     drop(fx.controller);
     std::fs::remove_dir_all(&fx.state).unwrap();

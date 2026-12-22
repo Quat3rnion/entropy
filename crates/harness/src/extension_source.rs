@@ -7,8 +7,9 @@
 //! reviewed content digest, and the commit re-fetches and fails closed on
 //! any change. Fetching runs no code from the source: Git is fetched and
 //! checked out without hooks, filters or submodules, and an archive URL is
-//! read as bounded raw bytes behind the same destination checks, redirect
-//! policy and size caps as the other controller web reads.
+//! read as bounded raw bytes. Both kinds pass the same destination checks as
+//! the other controller web reads, follow no redirect to another host and
+//! have a size cap.
 
 use crate::browser_proxy::Destinations;
 use serde::{Deserialize, Serialize};
@@ -147,7 +148,10 @@ pub(crate) fn fetch_skill_md(
 ) -> Result<String, String> {
     match source {
         RemoteSource::Git { url, revision } => {
-            crate::plugin_package::fetch_pinned(url, revision, work).map_err(fetch_error)?;
+            crate::plugin_package::with_egress(destinations, || {
+                crate::plugin_package::fetch_pinned(url, revision, work)
+            })
+            .map_err(fetch_error)?;
             read_skill_md(work)
         }
         RemoteSource::Archive { url, sha256 } => {

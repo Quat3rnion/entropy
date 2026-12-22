@@ -1,11 +1,13 @@
 //! Snapshot a package without executing it in the controller's environment.
 
+use crate::browser_proxy::{Destinations, Proxy};
 use crate::plugin_api::{
     PluginError, PluginManifest, PluginRecord, PluginRegistration, PluginStore,
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -381,11 +383,62 @@ pub(crate) fn clone_package(url: &str, work: &Path) -> Result<PathBuf, PluginErr
     Ok(root)
 }
 
+/// The largest checkout, with its Git data, that a pinned import may write.
+const IMPORT_LIMIT: u64 = 64 * 1024 * 1024;
+
+thread_local! {
+    static EGRESS: RefCell<Destinations> = RefCell::default();
+}
+
+/// Run `work` with the destinations that its pinned Git fetches may reach.
+/// Without this call a pinned fetch reaches public hosts only.
+pub(crate) fn with_egress<T>(destinations: Destinations, work: impl FnOnce() -> T) -> T {
+    struct Restore(Destinations);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EGRESS.set(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(EGRESS.replace(destinations));
+    work()
+}
+
+/// The host and port of an SSH Git URL, in the form the destination rules read.
+fn ssh_endpoint(url: &str) -> Result<String, PluginError> {
+    let (host, port) = match url.strip_prefix("git@") {
+        Some(rest) => (rest.split_once(':').map(|(host, _)| host.to_owned()), 22),
+        None => {
+            let parsed = url::Url::parse(url).map_err(|_| invalid("invalid SSH Git URL"))?;
+            (
+                parsed.host_str().map(str::to_owned),
+                parsed.port().unwrap_or(22),
+            )
+        }
+    };
+    let host = host
+        .filter(|host| !host.contains('%'))
+        .ok_or_else(|| invalid("invalid SSH Git URL"))?;
+    Ok(format!("http://{host}:{port}/"))
+}
+
 /// Fetch one pinned revision of an already validated Git URL into `work`
 /// without running any package code: init an empty checkout, fetch the
 /// exact commit, and detach onto it. No hooks, no filters, no submodules
-/// and no redirect following run here. Returns the checkout root.
+/// and no redirect following run here. The destination is checked before any
+/// connection, and the checkout has a size limit. Returns the checkout root.
 pub(crate) fn fetch_pinned(url: &str, revision: &str, work: &Path) -> Result<PathBuf, PluginError> {
+    let destinations = EGRESS.with_borrow(Clone::clone);
+    // Web transports go through the proxy, which applies the same rules to
+    // each connection that it opens.
+    let proxy = if url.starts_with("https://") || url.starts_with("http://") {
+        destinations.check_url(url).map_err(invalid)?;
+        Some(Proxy::start(destinations).map_err(io_error)?)
+    } else {
+        destinations
+            .check_url(&ssh_endpoint(url)?)
+            .map_err(invalid)?;
+        None
+    };
     fs::create_dir_all(work).map_err(io_error)?;
     // The import URL validation accepts the http form a local or test Git
     // server serves, so the transport allow list covers it as well.
@@ -399,13 +452,17 @@ pub(crate) fn fetch_pinned(url: &str, revision: &str, work: &Path) -> Result<Pat
         "core.hooksPath=/dev/null",
         "-c",
         "http.followRedirects=false",
-        "fetch",
-        "--no-recurse-submodules",
-        "--",
-        url,
-        revision,
     ]);
-    run_build(fetch, "Git fetch")?;
+    if let Some(proxy) = &proxy {
+        fetch.args(["-c", &format!("http.proxy=http://{}", proxy.address())]);
+    }
+    fetch.args(["fetch", "--no-recurse-submodules"]);
+    // A plain file server cannot serve a shallow fetch.
+    if !url.starts_with("http://") {
+        fetch.args(["--depth", "1"]);
+    }
+    fetch.args(["--", url, revision]);
+    run_bounded(fetch, "Git fetch", Some(work))?;
     let mut checkout = hardened_git("https:ssh:http");
     checkout.current_dir(work).args([
         "-c",
@@ -415,7 +472,7 @@ pub(crate) fn fetch_pinned(url: &str, revision: &str, work: &Path) -> Result<Pat
         "--detach",
         "FETCH_HEAD",
     ]);
-    run_build(checkout, "Git checkout")?;
+    run_bounded(checkout, "Git checkout", Some(work))?;
     Ok(work.to_path_buf())
 }
 
@@ -495,7 +552,25 @@ fn build_ts(
     read(output, "plugin.wasm", ARTIFACT_LIMIT)
 }
 
-fn run_build(mut command: Command, label: &str) -> Result<(), PluginError> {
+/// Disk use under `path`, counting each entry as at least one block.
+fn tree_size(path: &Path) -> u64 {
+    fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => 4096 + tree_size(&entry.path()),
+            Ok(meta) => meta.len().max(4096),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+fn run_build(command: Command, label: &str) -> Result<(), PluginError> {
+    run_bounded(command, label, None)
+}
+
+fn run_bounded(mut command: Command, label: &str, quota: Option<&Path>) -> Result<(), PluginError> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -509,11 +584,20 @@ fn run_build(mut command: Command, label: &str) -> Result<(), PluginError> {
         .spawn()
         .map_err(|err| invalid(format!("{label}: {err}")))?;
     let deadline = Instant::now() + BUILD_TIMEOUT;
+    let oversize = || quota.is_some_and(|root| tree_size(root) > IMPORT_LIMIT);
+    let too_large = || invalid(format!("{label}: the source exceeds the import size limit"));
+    let mut polls = 0u32;
     loop {
+        polls = polls.wrapping_add(1);
+        let over = polls % 10 == 0 && oversize();
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) if status.success() => {
+                return if oversize() { Err(too_large()) } else { Ok(()) }
+            }
             Ok(Some(status)) => return Err(invalid(format!("{label} failed ({status})"))),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if !over && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
             _ => {
                 #[cfg(target_os = "linux")]
                 // Kill helper processes too (Git may have started SSH).
@@ -522,7 +606,11 @@ fn run_build(mut command: Command, label: &str) -> Result<(), PluginError> {
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(invalid(format!("{label} timed out")));
+                return Err(if over {
+                    too_large()
+                } else {
+                    invalid(format!("{label} timed out"))
+                });
             }
         }
     }
