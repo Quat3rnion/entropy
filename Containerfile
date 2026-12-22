@@ -10,6 +10,7 @@ FROM rust:1.99.1-trixie AS controller
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
+COPY third_party/ third_party/
 COPY sdk/ sdk/
 ARG CARGO_BUILD_JOBS=2
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

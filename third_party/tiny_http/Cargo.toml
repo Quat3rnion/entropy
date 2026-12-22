@@ -1,0 +1,26 @@
+[package]
+name = "tiny_http"
+version = "0.12.0"
+edition = "2018"
+description = "Low level HTTP server library, with the Entropy patches (see README.md)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tiny-http/tiny-http"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ascii = "1.0"
+chunked_transfer = "1"
+httpdate = "1.0.2"
+log = "0.4.4"
+
+# The TLS features of the original crate are not available in this copy.
+[lints.rust]
+unexpected_cfgs = { level = "allow" }
+dead_code = "allow"
+unused_imports = "allow"
+
+# Its own workspace, so that Cargo does not look for one above it.
+[workspace]

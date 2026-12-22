@@ -5,6 +5,8 @@
 !THIRD_PARTY_NOTICES.md
 !crates/
 !crates/**
+!third_party/
+!third_party/**
 !sdk/
 !sdk/**
 sdk/plugin-ts/node_modules

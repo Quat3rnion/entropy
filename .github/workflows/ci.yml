@@ -6,6 +6,7 @@ on:
     paths:
       - 'Cargo.*'
       - 'crates/**'
+      - 'third_party/**'
       - 'sdk/**'
       - 'clients/**'
       - 'web/**'
@@ -29,6 +30,7 @@ on:
     paths:
       - 'Cargo.*'
       - 'crates/**'
+      - 'third_party/**'
       - 'sdk/**'
       - 'clients/**'
       - 'web/**'

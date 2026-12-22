@@ -40,7 +40,7 @@ The groups below list the applicable licence terms for the locked Linux and
 Android release builds. Build-only and test-only dependencies are excluded.
 EOF
   jq -sr '
-    [.[] | .licenses[] | {id, text, used_by: [.used_by[].crate | select(.source != null) |
+    [.[] | .licenses[] | {id, text, used_by: [.used_by[].crate | select(.source != null or .name == "tiny_http") |
         "\(.name) \(.version)"]} | select(.used_by | length > 0)]
     | map(.text |= (gsub("\r\n"; "\n") | sub("[ \t\n]+$"; "")))
     | group_by([.id, .text])

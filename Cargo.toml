@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/harness", "crates/cli", "crates/server", "crates/client", "crates/plugin-sdk-rust", "crates/desktop", "crates/push-relay"]
+exclude = ["third_party"]
 
 [workspace.package]
 edition = "2021"
@@ -27,5 +28,6 @@ rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "limits", "seri
 # Direct dependency for the push-relay FCM adapter; already locked for the rustls TLS stack.
 ring = "0.17.14"
 clap = { version = "4.6.10", features = ["derive"] }
-tiny_http = "0.12.0"
+# A patched copy; see third_party/tiny_http/README.md.
+tiny_http = { version = "0.12.0", path = "third_party/tiny_http" }
 harness = { path = "crates/harness", default-features = false }

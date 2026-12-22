@@ -2365,7 +2365,28 @@ impl Api {
             };
             body = text;
         } else {
-            let _ = request.as_reader().read_to_string(&mut body);
+            // The handler refuses a caller without access. Until then, that
+            // caller must not make the controller hold a large body.
+            let known = entry.is_some_and(|entry| !entry.allows_anonymous(&route))
+                && self
+                    .authorize_route(entry, &route, token.as_deref())
+                    .is_ok();
+            let max = if known {
+                MAX_BODY_BYTES
+            } else {
+                MAX_ANONYMOUS_BODY_BYTES
+            };
+            let mut bytes = Vec::new();
+            let _ = request
+                .as_reader()
+                .take(max as u64 + 1)
+                .read_to_end(&mut bytes);
+            if bytes.len() > max {
+                let (status, text) = body_too_large();
+                let _ = request.respond(json_response(status, text));
+                return;
+            }
+            body = String::from_utf8(bytes).unwrap_or_default();
         }
         if let Some(Socket::RunStream) = lane {
             let card = parts[2];
@@ -3178,6 +3199,10 @@ fn bad(message: &str) -> (u16, String) {
 fn conflict(message: &str) -> (u16, String) {
     (409, json!({"error": message}).to_string())
 }
+
+/// The largest body of a route that declares no limit of its own.
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ANONYMOUS_BODY_BYTES: usize = 256 * 1024;
 
 fn body_too_large() -> (u16, String) {
     (

@@ -190,7 +190,7 @@ def prove_security_fixes(deny, versions, rules):
         for ref in sorted({rule["reference"] for rule in active}):
             with tempfile.TemporaryDirectory(prefix="entropy-cooldown-") as scratch:
                 archive = subprocess.Popen(
-                    ["git", "archive", ref, "Cargo.toml", "Cargo.lock", "crates", "clients/ts/src", "sdk"],
+                    ["git", "archive", ref, "Cargo.toml", "Cargo.lock", "crates", "clients/ts/src", "sdk", "third_party"],
                     stdout=subprocess.PIPE,
                 )
                 with archive.stdout, tarfile.open(fileobj=archive.stdout, mode="r|") as source:
