@@ -349,6 +349,12 @@ state, a rejected save, and unsaved edits surviving a board poll. The `WRITE` te
 switches a project from required/none to off/host through the UI, reads the settings back to prove persistence, and checks
 the read-only row on the Projects page shows the same posture.
 
+## Workspace checkout (opt-in)
+
+`SUITES=checkout WITH_WRITES=1 test/browser/scratch.sh` runs `suites/checkout.cjs`: it saves files and opens real host terminals in the
+fixture checkout. The controller allows these only to a signed-in administrator or a direct loopback page, so for this suite
+`scratch.sh` makes the controller serve the built panel itself.
+
 ## Automatic retry
 
 `suites/auto-retry.cjs` covers the Automatic retry control in Control Center → Project workflow and the card history labels of

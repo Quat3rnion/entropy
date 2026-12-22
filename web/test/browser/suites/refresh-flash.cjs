@@ -230,7 +230,8 @@ module.exports = suite('refresh-flash', [
       try { const k = 'entropy.operator.v2'; localStorage.setItem(k, JSON.stringify({...JSON.parse(localStorage.getItem(k) ?? '{}'), grouped: false})); } catch { /* keep defaults */ }
     });
     const title = `refresh-flash canary ${Date.now()}`;
-    const card = await api('POST', `/projects/${t.data.projectId}/cards`, {title, body: 'A canary for the refresh-flash suite.', priority: 0});
+    // Top priority: earlier write tests leave more than 30 cards, and the list then renders only the rows in view.
+    const card = await api('POST', `/projects/${t.data.projectId}/cards`, {title, body: 'A canary for the refresh-flash suite.', priority: 1000});
     await t.open();
     const row = t.page.locator('table.data tbody tr', {hasText: title}).first();
     await row.waitFor({timeout: 15000});

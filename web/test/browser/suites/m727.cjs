@@ -114,14 +114,22 @@ module.exports = suite('m727', [
     const [a, b] = cards; let reads = 0;
     await fake(t.page).route(['GET /api/projects/{project}/context'], r => { reads++; return json(r, {chat: null, cards: {[a.id]: SNAP(240000, 262144, {scope: 'card', scope_id: a.id})}}); });
     await fake(t.page).route(['GET /api/context'], r => json(r, null), {url: /\/api\/context\?card=/});
-    await t.open(); const tileA = t.page.locator(`.k-card[data-card="${a.id}"]`), tileB = t.page.locator(`.k-card[data-card="${b.id}"]`); await tileA.locator('[data-context-meter]').waitFor();
+    await t.open(); const tileA = t.page.locator(`.k-card[data-card="${a.id}"]`), tileB = t.page.locator(`.k-card[data-card="${b.id}"]`);
+    // Only the columns in view render their cards, so bring each column into view before reading it.
+    const meters = [];
+    for (const status of new Set(cards.map(c => c.status))) {
+      await t.revealColumn(status); const column = t.page.locator(`.k-col[data-status="${status}"]`); await column.locator('.k-card').first().waitFor();
+      meters.push(...await column.locator('.k-card:has([data-context-meter])').evaluateAll(es => es.map(e => e.dataset.card)));
+    }
+    assert.deepEqual(meters, [a.id], 'only the measured card carries a meter');
+    await t.revealColumn(a.status); await tileA.locator('[data-context-meter]').waitFor();
     assert.equal(await tileA.locator('[data-context-meter]').getAttribute('data-tone'), 'bad'); assert.equal((await tileA.locator('.cm-l').innerText()).trim(), '92%');
-    assert.equal(await tileB.locator('[data-context-meter]').count(), 0, 'an unmeasured card shows a meter'); assert.equal(await t.page.locator('.k-card [data-context-meter]').count(), 1);
+
     assert.ok(reads >= 1 && reads <= 2, 'context reads per board load: ' + reads); await noOverflow(t); await t.shot(`m727-board-${t.vpName}.png`);
     await tileA.click(); const insp = t.page.getByRole('complementary', {name: 'Card inspector'}); await insp.waitFor(); const row = insp.locator('[data-card-context]'); await row.locator('[data-context-meter]').waitFor();
     assert.equal((await row.locator('[data-context-label]').innerText()).trim(), '240k / 262k \u00b7 92%'); await row.getByRole('button').click(); await t.page.locator('[data-context-pop]').first().waitFor({state: 'visible'});
     assert.match(await t.page.locator('[data-context-pop][data-open=true]').innerText(), /Card context[\s\S]*240,000[\s\S]*Measured/); await t.shot(`m727-inspector-${t.vpName}.png`); await t.page.keyboard.press('Escape');
-    await t.page.getByRole('button', {name: 'Close inspector'}).click(); await tileB.click(); await insp.locator('[data-card-context]').waitFor(); await t.page.waitForTimeout(200);
+    await t.page.getByRole('button', {name: 'Close inspector'}).click(); await t.revealColumn(b.status); await tileB.waitFor(); assert.equal(await tileB.locator('[data-context-meter]').count(), 0, 'an unmeasured card shows a meter'); await tileB.click(); await insp.locator('[data-card-context]').waitFor(); await t.page.waitForTimeout(200);
     assert.equal((await insp.locator('[data-card-context]').innerText()).trim(), 'not measured'); await noOverflow(t);
     await t.page.getByRole('button', {name: 'Close inspector'}).click(); await t.page.getByRole('group', {name: 'Board layout'}).getByRole('button', {name: 'List'}).click();
     const rowA = t.page.locator('table.data tbody tr').filter({has: t.page.getByRole('button', {name: a.title, exact: true})}); await rowA.locator('[data-context-meter]').waitFor();

@@ -54,6 +54,7 @@ module.exports = suite('m778', [
     await fake(t.page).route(['GET /api/cards/{card}'], async r => json(r, parked(await (await r.fetch()).json())), {url: new RegExp(`/api/cards/${id}$`)});
     await t.open({view: 'board'});
     await t.page.getByRole('button', {name: 'Kanban', exact: true}).click();
+    await t.revealColumn('blocked');
     const tile = t.page.locator(`[data-card="${id}"]`);
     const badge = tile.locator('..').locator('[data-forge-wait]');
     assert.equal(await badge.getAttribute('href'), PR);

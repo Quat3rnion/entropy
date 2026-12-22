@@ -508,7 +508,7 @@ const SUITE = suite('orchestrator', [
     await send(t, `@read ${JSON.stringify({path: missing})}`);
     const tool = conv(t).locator('.msg[data-role=tool]'); await tool.waitFor(); assert.match(await tool.innerText(), /@read[\s\S]*failed/); assert.equal(await tool.getAttribute('data-ok'), 'false');
     await tool.locator('.tcall summary').click();
-    assert.match(await tool.locator('[data-tool-result]').innerText(), new RegExp(`^tool error: read ${missing}: No such file`));
+    assert.match(await tool.locator('[data-tool-result]').innerText(), new RegExp(`^bad arguments: file not found: ${missing}\\. Use glob to locate the file\\.$`));
     await t.shot('ch-real.png');
     assert.equal(sess.goal, 'Operator chat'); assert.equal(sess.agent, 'orchestrator'); const tr = (await call('GET', `/sessions/${sess.id}/transcript`)).body;
     assert.ok(tr.some(m => m.role === 'user' && m.text === 'hello controller')); assert.ok(tr.some(m => m.role === 'system' && m.text === 'goal: ship the release'), 'the goal was not recorded as a system message'); assert.ok(tr.filter(m => m.role === 'user').length >= 6);

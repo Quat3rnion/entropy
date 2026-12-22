@@ -324,6 +324,8 @@
     registration = modelId = acpError = '';
     acpOpen = blocked = false;
     pendingRestore = ''; restoring = ''; restoreNote = '';
+    // Drop the old transcript now: the follow effect runs before the new one loads.
+    if (id !== sid) history = null;
     sid = id; follow = true;
     rememberChat(scope, ui.reopenChat ? id : '');
   }
@@ -1012,8 +1014,7 @@
               {/if}
               {#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} answered={nextInput[i]} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>{#if restoreAt.has(i)}{@render restoreButton(m.turn)}{/if}</div>{' '}
           {/if}
-        </li>
-        {#if i === partialAfter}
+        </li>{#if i === partialAfter}
           <li class="chat-note"><p class="hint xs">Partial reply</p><p class="pre-wrap">{redactText(partial)}</p></li>
         {/if}
       {/each}

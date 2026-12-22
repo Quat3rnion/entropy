@@ -161,7 +161,8 @@ module.exports = suite('routing', [
       models: ['gpt-a', 'gpt-b', 'capability:vision:gpt-a', 'codex-auto-review'], context_windows: {'gpt-a': 128000, 'gpt-b': 64000}};
     const routes = fakeRoutes(t); authFake(t, [provider]);
     const chat = chatWith(t, b => answer(`Reply to ${b.input}`, b.model), {sessions: [session],
-      transcript: {[session.id]: [{role: 'user', text: 'Earlier input', at: session.created_at}]}});
+      // An answered input: the panel follows a running session whose last input has none, and then offers no Send.
+      transcript: {[session.id]: [{role: 'user', text: 'Earlier input', at: session.created_at}, {role: 'assistant', text: 'Earlier answer', at: session.created_at}]}});
     await chatOpen(t); await pick(t, 'Record in session', /Recorded General chat/);
     await conv(t).getByText('Earlier input', {exact: true}).waitFor();
     const combo = await openCombo(t, 'Model for this chat');

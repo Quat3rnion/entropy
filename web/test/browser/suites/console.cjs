@@ -25,7 +25,8 @@ const RESP = {
 module.exports = suite('console', [
   {name: 'composer divider resizes the draft without losing the conversation or toolbar', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     const s = SESS('ses-divider', 'Divider review');
-    const rows = Array.from({length: 36}, (_, i) => ({at: s.created_at, role: 'user', text: `Review note ${i}`}));
+    // The last input has an answer: the panel follows a running session whose last input has none, and then shows the run controls.
+    const rows = [...Array.from({length: 36}, (_, i) => ({at: s.created_at, role: 'user', text: `Review note ${i}`})), {at: s.created_at, role: 'assistant', text: 'Notes received.'}];
     const st = fakeChat(t, {sessions: [s], transcript: {[s.id]: rows}});
     await chatOpen(t); await H.pick(t, 'Record in session', /Divider review/);
     const chat = conv(t), box = composer(t), handle = t.page.getByRole('separator', {name: 'Message input height'});
@@ -212,7 +213,7 @@ module.exports = suite('console', [
     await chatOpen(t); const sess = await H.startRecorded(t); await t.page.getByRole('button', {name: /^Session: Operator chat/}).waitFor(); assert.match(await t.page.locator('[data-context=session]').innerText(), /^session/);
     const file = 'README.md', want = (await getJson(`${BASE}api/fs/read?project=${encodeURIComponent(t.data.projectId)}&path=README.md`)).text.trim();
     await send(t, `@read {"path":"${file}"}`); const good = conv(t).locator('.msg[data-role=tool]').first(); await good.waitFor(); assert.equal(await good.getAttribute('data-ok'), 'true'); assert.equal(await good.locator('[data-tool-status]').innerText(), 'succeeded'); await good.locator('.tcall summary').click(); assert.ok((await good.locator('[data-tool-result]').innerText()).includes(want.split('\n')[0]), 'the output is not the file content');
-    await send(t, '@read {"path":"missing-browser-fixture.md"}'); const bad = conv(t).locator('.msg[data-role=tool]').nth(1); await bad.waitFor(); assert.equal(await bad.getAttribute('data-ok'), 'false'); await bad.locator('.tcall summary').click(); assert.match(await bad.locator('[data-tool-result]').innerText(), /No such file/);
+    await send(t, '@read {"path":"missing-browser-fixture.md"}'); const bad = conv(t).locator('.msg[data-role=tool]').nth(1); await bad.waitFor(); assert.equal(await bad.getAttribute('data-ok'), 'false'); await bad.locator('.tcall summary').click(); assert.match(await bad.locator('[data-tool-result]').innerText(), /file not found: missing-browser-fixture\.md\. Use glob to locate the file\./);
     assert.deepEqual(await conv(t).locator('.msg[data-role=tool] [data-tool-status]').allInnerTexts().then(x => x.map(s => s.trim())), ['succeeded', 'failed']); await send(t, '@read {"path":"/etc/hostname"} then secret API_TOKEN=hunter2hunter2'); await conv(t).locator('.msg[data-role=tool]').nth(2).waitFor();
     const tr = (await call('GET', `/sessions/${sess.id}/transcript`)).body; assert.ok(tr.some(m => m.role === 'system' && /^controller handled \d+ chat actions$/.test(m.text)), 'no handled-actions entry in the transcript');
     assert.ok(!(await conv(t).innerText()).includes('hunter2hunter2'), 'a secret is shown'); await t.page.locator('[data-speed]').waitFor(); await t.shot('co-real.png');

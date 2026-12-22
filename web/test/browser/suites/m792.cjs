@@ -78,6 +78,7 @@ module.exports = suite('m792', [
   {name: 'm792 board badge, grouped activity, mark read and notification', viewports: ['desktop', 'mobile'], needs: ['cards'], boardMode: 'kanban', fn: async t => {
     const {card, calls} = await mock(t);
     await t.open();
+    await t.revealColumn(card.status);
     const badge = t.page.locator('[data-forge-unread="1"]');
     await badge.waitFor();
     await t.page.locator(`[data-card="${card.id}"]`).click();
@@ -94,6 +95,10 @@ module.exports = suite('m792', [
     await badge.waitFor({state: 'hidden'});
     assert.deepEqual(calls, [['read', 'POST']]);
     await t.page.getByRole('button', {name: 'Close inspector'}).click();
+    // The open inspector can scroll the column out of view, so look again with the card rendered.
+    await t.revealColumn(card.status);
+    await t.page.locator(`[data-card="${card.id}"]`).waitFor();
+    assert.equal(await badge.count(), 0);
     await openSettings(t, 'Notifications', true);
     await t.page.getByText('Forge: Changes requested', {exact: true}).waitFor();
   }},

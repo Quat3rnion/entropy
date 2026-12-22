@@ -82,6 +82,10 @@ module.exports = suite('chat-restore', [
     await t.page.getByRole('button', {name: 'Confirm discard', exact: true}).press('Enter');
     await value(''); await t.page.reload(); await value('');
     await H.pick(t, 'Record in session', /Second discussion/); await value('another draft');
+    // The session before this one ends with an unanswered input. That must not make this idle session follow a run.
+    await t.page.getByRole('button', {name: 'Send', exact: true}).waitFor({timeout: 3000});
+    assert.equal(await t.page.getByText('Following the recorded run.', {exact: false}).count(), 0);
+    await t.shot(`draft-idle-session-${t.vpName}.png`);
     await area.press('Enter'); await value(''); assert.equal(st.calls.length, 1);
     await t.page.reload(); await H.conv(t).getByText('The transcript is empty.').waitFor(); await value('');
     await area.fill('leave this session');

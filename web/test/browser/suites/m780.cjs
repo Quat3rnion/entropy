@@ -55,6 +55,7 @@ module.exports = suite('m780', [
     const {card, pub} = await mock(t, 'waiting_on_checks');
     pub.check_details = [{name: 'CI test', status: 'running', url: `${url}/checks`}];
     await t.open();
+    await t.revealColumn('review');
     const badge = t.page.getByRole('link', {name: 'PR #17 · merging', exact: true});
     await badge.waitFor();
     assert.equal(await badge.getAttribute('href'), url);
@@ -67,6 +68,9 @@ module.exports = suite('m780', [
     await region.getByText('Waiting for review', {exact: true}).waitFor();
     pub.state = 'merged'; pub.merge_commit = 'b'.repeat(40);
     await region.getByText(pub.merge_commit, {exact: true}).waitFor();
+    // The card must still render, or an unrendered column would hide the badge too.
+    await t.revealColumn('review');
+    await t.page.locator(`[data-card="${card.id}"]`).waitFor();
     await badge.waitFor({state: 'hidden'});
   }},
   {name: 'm780 failed publish shows its reason and requires two-step retry or abandon', needs: ['cards'], fn: async t => {

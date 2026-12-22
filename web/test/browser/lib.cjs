@@ -88,6 +88,8 @@ async function blockWrites(ctx, writes = []) {
 
 class Skip extends Error { constructor(why) { super(why); this.skip = true; } }
 const results = [];
+const FILLED = '.k-col:not([aria-label$=", 0 cards"])';
+
 async function runTest(browser, data, def, vpName) {
   const vp = VIEWPORTS[vpName] ?? VIEWPORTS.desktop;
   const name = vpName ? `${def.name} [${vpName}]` : def.name;
@@ -122,12 +124,24 @@ async function runTest(browser, data, def, vpName) {
       await page.locator('.topbar').waitFor();
       await page.evaluate(() => document.fonts.ready); // a late font swap changes the header height; sticky offsets follow one frame later
       await page.waitForTimeout(120);
-      if (data.cards.length && project === data.projectId && !def.noWaitRows) await page.locator({kanban: '.k-card', graph: '.graph .node'}[def.boardMode] ?? 'table.data tbody tr').first().waitFor({timeout: 15000});
+      if (data.cards.length && project === data.projectId && !def.noWaitRows) {
+        // A Kanban column renders no rows while it is scrolled out of view, so bring a column with cards into view first.
+        if (def.boardMode === 'kanban') {
+          await page.locator(FILLED).first().waitFor({state: 'attached', timeout: 15000});
+          await page.evaluate(filled => {
+            const board = document.querySelector('.kanban').getBoundingClientRect(), cols = [...document.querySelectorAll(filled)];
+            if (!cols.some(c => { const b = c.getBoundingClientRect(); return b.left < board.right && b.right > board.left; }))
+              cols[0].scrollIntoView({block: 'nearest', inline: 'nearest'});
+          }, FILLED);
+        }
+        await page.locator({kanban: '.k-card', graph: '.graph .node'}[def.boardMode] ?? 'table.data tbody tr').first().waitFor({timeout: 15000});
+      }
       else await page.waitForLoadState('networkidle').catch(() => {});
       if (view && view !== 'board') await t.go(view);
     },
     async shot(file) { if (SHOT_DIR) { fs.mkdirSync(SHOT_DIR, {recursive: true}); await page.screenshot({path: path.join(SHOT_DIR, file)}); } },
     combo: name => page.getByRole('combobox', {name, exact: true}),
+    revealColumn: status => page.locator(`.k-col[data-status="${status}"]`).scrollIntoViewIfNeeded(),
     async inspect(name) {
       const drawer = page.getByRole('complementary', {name: 'Card inspector'});
       const groups = {Overview: ['Details', 'Links'], Execution: ['Attempts', 'Workflow'], Changes: ['Workspace', 'Files', 'Patch'], Review: ['Checks', 'Publish'], Activity: ['History', 'Conversations', 'Knowledge']};

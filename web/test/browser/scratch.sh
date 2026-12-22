@@ -7,11 +7,15 @@
 #   SERVE_ONLY=1  start and seed the stack, run no tests, and wait (for manual poking)
 #   WITH_WRITES=1  also run the WRITE tests (second pass, ALLOW_WRITES=1, scratch controller only)
 #   CONTROLLER_PORT=18090  WEB_PORT=18091  SCRATCH_DIR=...  SHOT_DIR=...  SUITES=...  GREP=...
+#   SUITES with `checkout`: the controller serves the panel itself (no `vite preview`), because it allows host file edits and
+#   terminals only to a direct loopback page.
 set -euo pipefail
 WEB="$(cd "$(dirname "$0")/../.." && pwd)"
 SCRATCH_DIR="${SCRATCH_DIR:-/arboretum/entropy-zindex/scratch}"
 BIN="${ENTROPY_BIN:-$WEB/../target/release/entropy-server}"
 CPORT="${CONTROLLER_PORT:-18090}"; WPORT="${WEB_PORT:-18091}"
+PANEL=""
+case ",${SUITES:-}," in *,checkout,*) WPORT="$CPORT"; PANEL="$WEB/../target/entropy-web" ;; esac
 [ -x "$BIN" ] || { echo "controller binary not found: $BIN (set ENTROPY_BIN)" >&2; exit 2; }
 case "$SCRATCH_DIR" in /tmp/*) echo "refusing to use /tmp" >&2; exit 2;; esac
 rm -rf "$SCRATCH_DIR"; mkdir -p "$SCRATCH_DIR/state" "$SCRATCH_DIR/tmp"
@@ -58,6 +62,7 @@ G switch -q "$DEF"; GD 22 merge -q --no-ff -m "Merge branch feature/merged" feat
 for n in $(seq 23 34); do printf 'step %s\n' "$n" >> "$CHECKOUT/CHANGES.md"; G add CHANGES.md; GD "$n" commit -q -m "Change log step $n"; done
 G switch -q -c feature/unmerged; printf 'wip\n' > "$CHECKOUT/docs/wip.md"; G add -A; GD 40 commit -q -m "Work in progress"; G switch -q "$DEF"
 G switch -q -c feature/old "$DEF~3"; G switch -q "$DEF"
+[ -z "$PANEL" ] || export ENTROPY_WEB_DIR="$PANEL"
 PIDS=()
 cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
@@ -67,10 +72,12 @@ cd "$WEB"
 ENTROPY_GITLAB_API="${ENTROPY_GITLAB_API:-http://127.0.0.1:${GITLAB_MOCK_PORT:-18094}/api/v4}" ENTROPY_GITLAB_WEB="${ENTROPY_GITLAB_WEB:-http://127.0.0.1:${GITLAB_MOCK_PORT:-18094}}" ENTROPY_SCRATCH_GITLAB_TOKEN=scratch-secret-token GITLAB_TOKEN= \
   TMPDIR="$SCRATCH_DIR/tmp" ENTROPY_STATE_DIR="$SCRATCH_DIR/state" ENTROPY_FS_ROOTS="$FS_ROOT" ENTROPY_LISTEN="127.0.0.1:$CPORT" ENTROPY_CAPACITY="${ENTROPY_CAPACITY:-12}" \
   ENTROPY_MODELS_DEV_URL="http://127.0.0.1:0" "$BIN" >"$SCRATCH_DIR/controller.log" 2>&1 & PIDS+=($!)
-ENTROPY_CONTROLLER="http://127.0.0.1:$CPORT" node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port "$WPORT" --strictPort --bypass-lock >"$SCRATCH_DIR/preview.log" 2>&1 & PIDS+=($!)
+if [ -z "$PANEL" ]; then
+  ENTROPY_CONTROLLER="http://127.0.0.1:$CPORT" node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port "$WPORT" --strictPort --bypass-lock >"$SCRATCH_DIR/preview.log" 2>&1 & PIDS+=($!)
+fi
 for _ in $(seq 1 120); do
   curl -fs "http://127.0.0.1:$WPORT/api/health" >/dev/null 2>&1 && break
-  kill -0 "${PIDS[0]}" "${PIDS[1]}" 2>/dev/null || break
+  kill -0 "${PIDS[@]}" 2>/dev/null || break
   sleep 0.5
 done
 curl -fs "http://127.0.0.1:$WPORT/api/health" >/dev/null || { echo "scratch stack did not start; see $SCRATCH_DIR/*.log" >&2; exit 2; }
@@ -84,6 +91,6 @@ code=$?
 # Pass 2 (WITH_WRITES=1): only the tests named WRITE, which create their own cards on this scratch controller.
 if [ "${WITH_WRITES:-0}" = 1 ]; then
   echo; echo "# pass 2: write tests (ALLOW_WRITES=1)"
-  ALLOW_WRITES=1 GREP=WRITE REPORT="${REPORT_WRITES:-}" BASE_URL="http://127.0.0.1:$WPORT/" node test/browser/run.cjs || code=1
+  ALLOW_WRITES=1 SCRATCH_FIXTURES=1 GREP=WRITE REPORT="${REPORT_WRITES:-}" BASE_URL="http://127.0.0.1:$WPORT/" node test/browser/run.cjs || code=1
 fi
 exit $code
