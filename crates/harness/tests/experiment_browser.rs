@@ -105,7 +105,11 @@ esac
             .join("verifiers")
             .join(&worker),
     );
-    fs::create_dir_all(verifier.0.parent().unwrap()).unwrap();
+    // The worker root has mode 0700.
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .recursive(true)
+        .create(verifier.0.parent().unwrap())
+        .unwrap();
     let source = r#"#!/bin/sh
 echo '{"valid":true,"control":false,"session_pass":true,"timings":{"target":{"ratio":0.8,"passed":true,"ranges_separated":true},"guard":{"ratio":1.0}},"guards":{"guard":{"ratio":1.0,"passed":true}}}' > "$2/report.json"
 "#;

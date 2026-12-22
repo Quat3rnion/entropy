@@ -77,6 +77,14 @@ const CHATTER_MAX: u32 = 64;
 /// Connections that have not proved a token, per listener, and the time for
 /// each proof step.
 const UNAUTHENTICATED_MAX: usize = 8;
+/// Authenticated connections that one worker can hold at a time.
+const WORKER_CONNECTIONS_MAX: usize = 2;
+/// The first sealed frame. A reconciliation can name 256 long files.
+const FIRST_FRAME_MAX: u64 = 512 * 1024;
+/// One reconciliation, from the first frame to the last.
+const RECONCILE_WINDOW: Duration = Duration::from_secs(600);
+/// Frames of one reconciliation that transfer no artifact.
+const RECONCILE_OTHER_MAX: u32 = 64;
 const PROOF_WINDOW: Duration = Duration::from_secs(10);
 
 /// Worker text for a log or a record: no control characters, bounded.
@@ -108,12 +116,22 @@ struct Receiver<'a> {
 impl<'a> Receiver<'a> {
     fn new(store: &'a Store, attempt: &'a str) -> Result<Self, String> {
         let settings = registry::load_settings(store.root())?;
+        // What the attempt already holds counts, whoever sent it.
+        let total = match std::fs::read_dir(store.blobs_dir(attempt)) {
+            Ok(entries) => entries
+                .flatten()
+                .filter_map(|entry| entry.metadata().ok())
+                .map(|meta| meta.len())
+                .sum(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => return Err(format!("cannot read the blobs: {err}")),
+        };
         Ok(Self {
             store,
             attempt,
             file_max: settings.file_max_bytes,
             total_max: settings.artifact_max_bytes,
-            total: 0,
+            total,
             open: None,
             received: vec![],
         })
@@ -459,6 +477,15 @@ pub fn dispatch(
 
     // Serialize comparisons per GPU: one live dispatch per worker.
     let _lock = lock_worker(&root, &record.id)?;
+    // With no queue, only this record shows that a verifier can still run.
+    if queue == "none" {
+        if let Some(other) = open_run(&store, &record.id, &job.id)? {
+            return Err(format!(
+                "Attempt {other} on worker {} has no result and can still run. Reconcile it first.",
+                record.id
+            ));
+        }
+    }
 
     // Stage the bundle durably: the exact job with its verifier binding.
     let bundle = stage_bundle(&store, &job, &verifier_digest)?;
@@ -653,6 +680,58 @@ fn stage_bundle(store: &Store, job: &Job, verifier_digest: &str) -> Result<Bundl
     })
 }
 
+/// An attempt of this worker whose run was sent and has no result.
+fn open_run(store: &Store, worker: &str, except: &str) -> Result<Option<String>, String> {
+    let entries = match std::fs::read_dir(store.attempts_dir()) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot read the attempts: {err}")),
+    };
+    for entry in entries {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        let Some(name) = name.to_str().filter(|name| safe_id(name)) else {
+            continue;
+        };
+        if name == except {
+            continue;
+        }
+        if let Some(state) = store.load_attempt(name)? {
+            if state.worker == worker && state.started && !state.is_terminal() {
+                return Ok(Some(name.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Close the record of an attempt that the controller ends without a handoff.
+/// A later connection finds it terminal and sends nothing for it.
+pub(super) fn close_record(c: &Controller, job: &Value, reason: &str) -> Result<(), String> {
+    let job = Job::parse(job)?;
+    let store = Store::open(&c.dir);
+    let Some(mut state) = store.load_attempt(&job.id)? else {
+        return Ok(());
+    };
+    if state.is_terminal() {
+        return Ok(());
+    }
+    store.event(&job.id, "closed", json!({"reason": reason}))?;
+    state.phase = "terminal".into();
+    state.outcome = Some(Outcome::Canceled.as_str().into());
+    state.reconciled = true;
+    state.error = Some(reason.into());
+    state.updated_at = now_epoch();
+    let evidence = build_evidence(&job, &state, &[], None, false, true);
+    store.save_manifest(&job.id, &evidence)?;
+    state.manifest_ref = Some(store.manifest_path(&job.id).display().to_string());
+    store.save_attempt(&state)?;
+    let _ = c.effects.reconcile(
+        &key_of(&job.id),
+        &state.manifest_ref.clone().unwrap_or_default(),
+    );
+    Ok(())
+}
+
 /// One non-blocking per-worker lock: comparisons serialize per GPU.
 fn lock_worker(root: &std::path::Path, worker: &str) -> Result<Option<std::fs::File>, String> {
     let dir = root.join("locks");
@@ -810,6 +889,8 @@ fn drive_attempt(
         baseline: job.baseline.clone(),
         gpu_seconds: job.gpu_seconds,
         deadline: overall_deadline,
+        file_max: settings.file_max_bytes,
+        total_max: settings.artifact_max_bytes,
     })?;
     store.event(
         &job.id,
@@ -1444,11 +1525,21 @@ fn handshake(
     let hello: Msg = protocol::decode(&hello_line)?;
     let (worker, nonce, proof) = match hello {
         Msg::Hello {
+            protocol: version,
             worker,
             nonce,
             proof,
-            ..
-        } => (worker, nonce, proof),
+        } => {
+            if version != protocol::PROTOCOL {
+                return Err(format!(
+                    "Worker {} speaks protocol {version}, the controller speaks {}. Install \
+                     the worker of this release.",
+                    clean(&worker, 128),
+                    protocol::PROTOCOL
+                ));
+            }
+            (worker, nonce, proof)
+        }
         other => return Err(format!("The handshake began with {other:?}.")),
     };
     if worker != record.id {
@@ -1486,22 +1577,6 @@ pub(super) fn acknowledged(record: &WorkerRecord) -> Result<(), String> {
     Ok(())
 }
 
-/// A Unix socket path has at most 107 bytes. A long state directory puts the
-/// socket in the user's runtime directory instead.
-fn socket_path(scratch: &std::path::Path, name: &str) -> Result<PathBuf, String> {
-    let direct = scratch.join(name);
-    if direct.as_os_str().len() <= 100 {
-        return Ok(direct);
-    }
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    // SAFETY: geteuid has no preconditions.
-    let dir = base.join(format!("entropy-fleet-{}", unsafe { libc::geteuid() }));
-    private::owned_dir(&dir)?;
-    Ok(dir.join(name))
-}
-
 /// Spawn a local worker as a child of the controller on a private socket.
 fn spawn_local(
     state_dir: &std::path::Path,
@@ -1526,10 +1601,10 @@ fn spawn_local(
     // The private socket is named by a stable digest of the attempt id.
     private::owned_dir(&scratch)?;
     let short = artifacts::sha256_hex(job.id.as_bytes());
-    let sock = socket_path(&scratch, &format!("local-{}.sock", &short[..16]))?;
+    let sock = scratch.join(format!("local-{}.sock", &short[..16]));
     let _ = std::fs::remove_file(&sock);
-    let listener = std::os::unix::net::UnixListener::bind(&sock)
-        .map_err(|e| format!("cannot bind {}: {e}", sock.display()))?;
+    let listener =
+        transport::bind_unix(&sock).map_err(|e| format!("cannot bind {}: {e}", sock.display()))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let mut command = std::process::Command::new(binary);
     command
@@ -1549,8 +1624,11 @@ fn spawn_local(
             command.env(name, value);
         }
     }
-    // The secret never rides in argv: `ps` must not leak it.
-    command.env(worker::TOKEN_ENV, &token);
+    // The secret goes on a pipe: it is not in argv, which `ps` shows, and not
+    // in the environment, which `/proc` shows.
+    command
+        .args(["--token-from", "stdin"])
+        .stdin(std::process::Stdio::piped());
     command.arg("--queue").arg(queue);
     #[cfg(unix)]
     unsafe {
@@ -1570,6 +1648,11 @@ fn spawn_local(
     let mut child = command
         .spawn()
         .map_err(|e| format!("could not spawn the local worker: {e}"))?;
+    if let Some(mut pipe) = child.stdin.take() {
+        use std::io::Write as _;
+        // A worker that exits at once is found by the accept below.
+        let _ = writeln!(pipe, "{token}");
+    }
     // Accept within the connect window.
     let deadline = Instant::now() + Duration::from_secs(settings.connect_timeout_seconds);
     let stream = loop {
@@ -1596,8 +1679,15 @@ fn spawn_local(
     let _ = std::fs::remove_file(&sock);
     // The local worker speaks the outbound protocol: it announces itself
     // before the sealed session starts.
-    let mut line_reader = std::io::BufReader::new(stream.dup()?);
-    let hello_line = transport::read_line(&mut line_reader)?
+    let InboundStream::Unix(unix) = &stream else {
+        return Err("A local worker uses a Unix socket.".into());
+    };
+    unix.set_nonblocking(false)
+        .and_then(|()| unix.set_read_timeout(Some(PROOF_WINDOW)))
+        .map_err(|e| format!("cannot limit the connection: {e}"))?;
+    use std::io::Read as _;
+    let mut greeting = Until(stream.dup()?, Instant::now() + PROOF_WINDOW).take(4096);
+    let hello_line = transport::read_line(&mut greeting)?
         .ok_or("The local worker closed during the handshake.")?;
     let (session, _read_half, _keys) = handshake(stream, hello_line, record)?;
     // Reap the child in the background: it exits right after its handoff,
@@ -1664,6 +1754,7 @@ fn spawn_ssh(
         &job.id,
         &configured,
         Some(std::path::Path::new(queue)),
+        &digest,
     );
     let session = transport::SshSession::spawn(&profile, settings, &known_hosts, &command)?;
     Ok(Drive::Ssh(session))
@@ -1736,6 +1827,7 @@ pub fn serve_inbound(c: &Controller) -> Result<std::thread::JoinHandle<()>, Stri
     let dir = c.dir.clone();
     let effects = c.effects.clone();
     let notifications = c.notifications.clone();
+    eprintln!("entropy fleet inbound: listening on {}", inbound.endpoint());
     Ok(std::thread::spawn(move || {
         let store = Store::open(&dir);
         // Each listener has its own slots, so one cannot use up the other's.
@@ -1770,14 +1862,40 @@ struct Slot(std::sync::Arc<AtomicUsize>);
 
 impl Slot {
     fn take(counter: &std::sync::Arc<AtomicUsize>) -> Option<Self> {
+        Self::take_below(counter, UNAUTHENTICATED_MAX)
+    }
+
+    fn take_below(counter: &std::sync::Arc<AtomicUsize>, max: usize) -> Option<Self> {
         let slot = Self(counter.clone());
-        (counter.fetch_add(1, Ordering::SeqCst) < UNAUTHENTICATED_MAX).then_some(slot)
+        (counter.fetch_add(1, Ordering::SeqCst) < max).then_some(slot)
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Limits the lines that failed connections write.
+#[derive(Default)]
+struct Limiter {
+    last: Option<Instant>,
+    skipped: u64,
+}
+
+impl Limiter {
+    /// `Some(skipped)` when a line may be written now: one in ten seconds.
+    fn allow(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(10))
+        {
+            self.skipped += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.skipped))
     }
 }
 
@@ -1790,12 +1908,19 @@ fn serve<T: Send>(
     handle: impl Fn(T) -> Result<(), String> + Sync,
 ) {
     let notified = AtomicBool::new(false);
+    let lines = std::sync::Mutex::new(Limiter::default());
     let report = |failure: String| {
         let text = crate::traces::TraceStore::redact(&format!(
             "An experiment worker connection failed: {}",
             clean(&failure, LOG_LINE_MAX)
         ));
-        eprintln!("entropy fleet inbound: {text}");
+        let allowed = lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allow(Instant::now());
+        if let Some(skipped) = allowed {
+            eprintln!("entropy fleet inbound: {text} ({skipped} earlier lines left out)");
+        }
         if !notified.swap(true, Ordering::SeqCst)
             && notifications
                 .append(
@@ -1825,13 +1950,17 @@ fn serve<T: Send>(
         match catch_unwind(AssertUnwindSafe(&mut accept)) {
             Ok(None) => break,
             Ok(Some(Ok(connection))) => {
-                scope.spawn(
-                    move || match catch_unwind(AssertUnwindSafe(|| handle(connection))) {
+                let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    match catch_unwind(AssertUnwindSafe(|| handle(connection))) {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => report(err),
                         Err(panic) => report(panicked(panic)),
-                    },
-                );
+                    }
+                });
+                // The connection closes with the closure that did not start.
+                if let Err(err) = spawned {
+                    report(format!("cannot start a connection thread: {err}"));
+                }
             }
             Ok(Some(Err(err))) => {
                 report(err);
@@ -1884,9 +2013,13 @@ fn handle_connection(
     // A greeting can be a replay. Only the first sealed frame proves that the
     // peer holds the token for this connection.
     let _ = session.set_read_timeout(PROOF_WINDOW);
-    session.prove(&mut Until(read_half, Instant::now() + PROOF_WINDOW).take(64 * 1024))?;
+    let closer = read_half.dup()?;
+    session.prove(&mut Until(read_half, Instant::now() + PROOF_WINDOW).take(FIRST_FRAME_MAX))?;
     let _ = session.set_read_timeout(RECV_POLL);
     drop(slot);
+    let turn = worker_turn(&root, &worker);
+    let _held = Slot::take_below(&turn.connections, WORKER_CONNECTIONS_MAX)
+        .ok_or_else(|| format!("Worker {worker} holds too many connections."))?;
     // A parked dispatch gets its session; everyone else reconciles. A
     // dispatch may still be parking when an eager worker connects, so
     // give the parked registry a fair window before the worker is
@@ -1910,14 +2043,45 @@ fn handle_connection(
         let _ = sender.send(session);
         return Ok(());
     }
-    // A reconciling worker can be slow; bound the wait. One reconciliation
-    // at a time writes the attempt records.
-    static RECONCILING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = RECONCILING
+    // A reconciling worker can be slow; bound the wait. One reconciliation at
+    // a time writes the records of one worker's attempts, and the socket
+    // closes when the window ends.
+    let _one = turn
+        .reconciling
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = session.set_read_timeout(Duration::from_secs(30));
-    reconcile_connection(store, effects, &worker, &mut session)
+    let (finished, wait) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                if wait.recv_timeout(RECONCILE_WINDOW) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    closer.shutdown();
+                }
+            })
+            .map_err(|e| format!("cannot limit the reconciliation: {e}"))?;
+        let result = reconcile_connection(store, effects, &worker, &mut session);
+        drop(finished);
+        result
+    })
+}
+
+/// What one worker's authenticated connections share.
+#[derive(Default)]
+struct WorkerTurn {
+    connections: std::sync::Arc<AtomicUsize>,
+    reconciling: std::sync::Mutex<()>,
+}
+
+fn worker_turn(root: &std::path::Path, worker: &str) -> std::sync::Arc<WorkerTurn> {
+    type Turns = BTreeMap<(PathBuf, String), std::sync::Arc<WorkerTurn>>;
+    static TURNS: std::sync::Mutex<Turns> = std::sync::Mutex::new(BTreeMap::new());
+    TURNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry((root.to_path_buf(), worker.to_string()))
+        .or_default()
+        .clone()
 }
 
 /// Record a restarted worker's reconciliation: re-transfer its durable
@@ -2017,12 +2181,27 @@ fn reconcile_connection(
         })?;
         return Ok(());
     }
+    // No run was sent for this attempt, so no result of it can exist.
+    if !state.started {
+        session.send(&Msg::Ack {
+            note: "reject".into(),
+        })?;
+        store.event(
+            &attempt,
+            "reconcile-never-started",
+            json!({"worker": worker}),
+        )?;
+        return Ok(());
+    }
     // Terminal: refetch the durable artifacts so evidence is complete.
     session.send(&Msg::Ack {
         note: "refetch".into(),
     })?;
     let mut chan = InboundChannel { session };
-    refetch_and_finalize(store, effects, worker, &attempt, &mut state, &mut chan)
+    let until = Instant::now() + RECONCILE_WINDOW;
+    refetch_and_finalize(
+        store, effects, worker, &attempt, &mut state, &mut chan, until,
+    )
 }
 
 // ---------------------------------------------------------------- reconciliation
@@ -2084,10 +2263,28 @@ fn refetch_and_finalize(
     attempt: &str,
     state: &mut AttemptState,
     chan: &mut dyn Channel,
+    until: Instant,
 ) -> Result<(), String> {
+    // A refetch sends every file again. Entries come from the directory
+    // listing: no worker text is in a path.
+    match std::fs::read_dir(store.blobs_dir(attempt)) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry.map_err(|e| e.to_string())?.path();
+                std::fs::remove_file(path).map_err(|e| format!("cannot clear the blobs: {e}"))?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("cannot read the blobs: {err}")),
+    }
     let mut receiver = Receiver::new(store, attempt)?;
+    let mut other = 0u32;
     let done = loop {
-        match chan.recv()? {
+        let frame = chan.recv()?;
+        if Instant::now() >= until {
+            return Err("The reconciliation took too long.".into());
+        }
+        match frame {
             Some(Msg::Artifact {
                 name,
                 sha256,
@@ -2128,7 +2325,12 @@ fn refetch_and_finalize(
                     artifacts,
                 ));
             }
-            Some(_) => continue,
+            Some(_) => {
+                other += 1;
+                if other > RECONCILE_OTHER_MAX {
+                    return Err("The reconciliation sent too many other frames.".into());
+                }
+            }
             None => return Ok(()),
         }
     };
@@ -2305,6 +2507,20 @@ fn probe_greeting(
                 job.worker, job.id
             ));
         }
+        if !state.started {
+            drive.send(&Msg::Ack {
+                note: "reject".into(),
+            })?;
+            store.event(
+                &job.id,
+                "reconcile-never-started",
+                json!({"worker": job.worker}),
+            )?;
+            return Err(format!(
+                "Worker {} claims a result for attempt {}, which was never run.",
+                job.worker, job.id
+            ));
+        }
         // The worker already finished this attempt and the controller
         // never recorded the handoff: refetch the durable evidence instead
         // of running it a second time.
@@ -2312,7 +2528,16 @@ fn probe_greeting(
             note: "refetch".into(),
         })?;
         let mut chan = DriveChannel { drive };
-        refetch_and_finalize(store, effects, &job.worker, &job.id, state, &mut chan)?;
+        let until = Instant::now() + RECONCILE_WINDOW;
+        refetch_and_finalize(
+            store,
+            effects,
+            &job.worker,
+            &job.id,
+            state,
+            &mut chan,
+            until,
+        )?;
         let finalized = store
             .load_attempt(&job.id)?
             .ok_or("The refetched attempt vanished from the store.")?;
@@ -2449,7 +2674,7 @@ pub fn fleet_info(c: &Controller) -> Result<Value, String> {
     Ok(json!({
         "fleet_root": root.display().to_string(),
         "inbound_unix": if settings.inbound_unix {
-            json!(format!("unix:{}", root.join("inbound.sock").display()))
+            json!(transport::inbound_endpoint(&root))
         } else {
             Value::Null
         },
@@ -2496,8 +2721,9 @@ mod listener_tests {
 
     #[test]
     fn a_listener_that_cannot_bind_does_not_stop_the_controller() {
-        // A Unix socket path has at most 107 bytes.
-        let c = Controller::open_fixture(&Controller::scratch(&"long".repeat(30)), 1).unwrap();
+        let c = Controller::open_fixture(&Controller::scratch("fleet-unbound"), 1).unwrap();
+        // A directory in the way of the socket: it cannot be removed or bound.
+        std::fs::create_dir_all(c.dir.join("experiments/fleet/inbound.sock/x")).unwrap();
         let project = c.board.create_project("GPU").unwrap();
         let owner = c
             .auth
@@ -2565,6 +2791,7 @@ mod security_tests {
             "a1",
             &mut state("a1"),
             &mut Frames(frames.into_iter()),
+            Instant::now() + Duration::from_secs(60),
         )
     }
 
@@ -2724,7 +2951,6 @@ mod security_tests {
             .local_addr()
             .unwrap()
             .port();
-        // A short directory: the socket path has at most 107 bytes.
         let c = listener("sil", "silent-w", Some(port));
         let path = fleet_root(&c).join("inbound.sock");
         assert_eq!(
@@ -2739,9 +2965,9 @@ mod security_tests {
                 & 0o777,
             0o700
         );
-        let mut silent = UnixStream::connect(&path).unwrap();
+        let mut silent = transport::connect_unix(&path).unwrap();
         let start = Instant::now();
-        let mut worker = UnixStream::connect(&path).unwrap();
+        let mut worker = transport::connect_unix(&path).unwrap();
         assert!(
             hello(&mut worker, "silent-w").is_some(),
             "the listener is blocked"
@@ -2760,12 +2986,269 @@ mod security_tests {
         let c = listener("rep", "replay-w", None);
         let (sender, receiver) = mpsc::channel();
         parked().lock().unwrap().insert("replay-w".into(), sender);
-        let mut replayed = UnixStream::connect(fleet_root(&c).join("inbound.sock")).unwrap();
+        let mut replayed = transport::connect_unix(&fleet_root(&c).join("inbound.sock")).unwrap();
         assert!(hello(&mut replayed, "replay-w").is_some());
         assert!(
             receiver.recv_timeout(Duration::from_secs(2)).is_err(),
             "a replayed greeting took the dispatch"
         );
         parked().lock().unwrap().remove("replay-w");
+    }
+
+    #[test]
+    fn a_refetch_starts_from_an_empty_blob_directory() {
+        let c = Controller::open_fixture(&Controller::scratch("fleet-refill"), 1).unwrap();
+        let store = Store::open(&c.dir);
+        let blobs = store.blobs_dir("a1");
+        std::fs::create_dir_all(&blobs).unwrap();
+        for name in ["left-behind", "other.part"] {
+            std::fs::write(blobs.join(name), vec![0u8; 100]).unwrap();
+        }
+        assert_eq!(Receiver::new(&store, "a1").unwrap().total, 200);
+        refetch(&c, vec![artifact("x", &artifacts::sha256_hex(b"z"), b"z")]).unwrap();
+        assert!(!blobs.join("left-behind").exists());
+        assert!(!blobs.join("other.part").exists());
+    }
+
+    fn done() -> Msg {
+        Msg::Done {
+            attempt: "a1".into(),
+            outcome: Outcome::Failed,
+            exit_code: Some(1),
+            gpu_seconds: 1,
+            start_epoch: None,
+            end_epoch: None,
+            error: None,
+            artifacts: vec![],
+            leases: vec![],
+        }
+    }
+
+    #[test]
+    fn a_reconciliation_has_a_frame_count_and_a_deadline() {
+        let c = Controller::open_fixture(&Controller::scratch("fleet-bounds"), 1).unwrap();
+        let mut frames: Vec<Msg> = (0..1000)
+            .map(|_| Msg::Unknown { kind: "x".into() })
+            .collect();
+        frames.push(done());
+        assert!(refetch(&c, frames).is_err(), "any number of frames");
+        let store = Store::open(&c.dir);
+        let late = refetch_and_finalize(
+            &store,
+            &c.effects,
+            "w1",
+            "a1",
+            &mut state("a1"),
+            &mut Frames(vec![done()].into_iter()),
+            Instant::now() - Duration::from_secs(1),
+        );
+        assert!(late.is_err(), "no deadline");
+    }
+
+    #[test]
+    fn failed_connections_cannot_flood_the_log() {
+        let mut limiter = Limiter::default();
+        let start = Instant::now();
+        assert_eq!(limiter.allow(start), Some(0));
+        for _ in 0..50 {
+            assert_eq!(limiter.allow(start), None);
+        }
+        assert_eq!(limiter.allow(start + Duration::from_secs(11)), Some(50));
+    }
+
+    /// An authenticated connection of an outbound worker.
+    fn sealed(
+        c: &Controller,
+        id: &str,
+    ) -> Option<(transport::FrameReader, transport::FrameWriter)> {
+        let mut stream = transport::connect_unix(&fleet_root(c).join("inbound.sock")).unwrap();
+        let nonce = protocol::session_nonce();
+        let token = "fixture-credential-private";
+        transport::write_line(
+            &mut stream,
+            &Msg::Hello {
+                protocol: protocol::PROTOCOL,
+                worker: id.into(),
+                proof: protocol::auth_proof(token, id, &nonce),
+                nonce: nonce.clone(),
+            },
+        )
+        .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let line = transport::read_line(&mut stream).ok()??;
+        let Ok(Msg::Ready { nonce: server }) = protocol::decode(&line) else {
+            return None;
+        };
+        let keys = protocol::SessionKeys::derive(token, nonce.as_bytes(), server.as_bytes());
+        Some((
+            transport::FrameReader::sealed(Box::new(stream.try_clone().unwrap()), keys.clone()),
+            transport::FrameWriter::sealed(Box::new(stream), keys),
+        ))
+    }
+
+    fn ack(reader: &mut transport::FrameReader) -> Option<String> {
+        match reader.recv() {
+            Ok(Some(Msg::Ack { note })) => Some(note),
+            _ => None,
+        }
+    }
+
+    fn claim(attempt: &str, artifacts: Vec<ArtifactRef>) -> Msg {
+        Msg::Reconcile {
+            state: protocol::Reconciled {
+                attempt: attempt.into(),
+                phase: "terminal".into(),
+                outcome: Some(Outcome::Failed),
+                artifacts,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_terminal_claim_for_an_attempt_that_never_started_is_refused() {
+        let c = listener("never", "never-w", None);
+        let store = Store::open(&c.dir);
+        let mut unstarted = state("a1");
+        unstarted.worker = "never-w".into();
+        unstarted.started = false;
+        unstarted.phase = "dispatched".into();
+        std::fs::create_dir_all(store.attempt_dir("a1")).unwrap();
+        store.save_attempt(&unstarted).unwrap();
+        let (mut reader, mut writer) = sealed(&c, "never-w").unwrap();
+        writer.send(&claim("a1", vec![])).unwrap();
+        assert_eq!(ack(&mut reader).as_deref(), Some("reject"));
+    }
+
+    #[test]
+    fn the_first_sealed_frame_holds_a_full_reconciliation() {
+        let c = listener("wide", "wide-w", None);
+        let (mut reader, mut writer) = sealed(&c, "wide-w").unwrap();
+        let files = (0..256)
+            .map(|n| ArtifactRef {
+                name: format!("{n:03}{}", "n".repeat(197)),
+                sha256: "a".repeat(64),
+                bytes: u64::MAX,
+            })
+            .collect();
+        writer.send(&claim("unrecorded", files)).unwrap();
+        assert_eq!(ack(&mut reader).as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn one_worker_cannot_hold_any_number_of_connections() {
+        let c = listener("many", "many-w", None);
+        let open = || {
+            let (reader, mut writer) = sealed(&c, "many-w").unwrap();
+            writer.send(&claim("unrecorded", vec![])).unwrap();
+            (reader, writer)
+        };
+        let _first = open();
+        let _second = open();
+        let start = Instant::now();
+        let mut third = open();
+        assert_eq!(ack(&mut third.0), None, "a third connection is served");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn another_protocol_version_is_refused() {
+        let c = listener("ver", "ver-w", None);
+        let mut stream = transport::connect_unix(&fleet_root(&c).join("inbound.sock")).unwrap();
+        let nonce = protocol::session_nonce();
+        transport::write_line(
+            &mut stream,
+            &Msg::Hello {
+                protocol: protocol::PROTOCOL + 1,
+                worker: "ver-w".into(),
+                proof: protocol::auth_proof("fixture-credential-private", "ver-w", &nonce),
+                nonce,
+            },
+        )
+        .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let reply = transport::read_line(&mut stream).ok().flatten();
+        assert!(
+            !reply.is_some_and(|line| matches!(protocol::decode(&line), Ok(Msg::Ready { .. }))),
+            "accepted"
+        );
+    }
+
+    #[test]
+    fn without_a_queue_a_started_attempt_blocks_the_next_dispatch() {
+        let c = Controller::open_fixture(&Controller::scratch("fleet-overlap"), 1).unwrap();
+        let project = c.board.create_project("GPU").unwrap();
+        let owner = c
+            .auth
+            .setup_owner("owner", "fixture-pass")
+            .unwrap()
+            .unwrap();
+        c.experiment_fleet(
+            &owner.token,
+            json!({"op":"register","project":project.id,"worker":{"id":"w1","kind":"outbound","queue":"none",
+                "token":"fixture-credential-private","verifiers":{"loom":"a".repeat(64)}}}),
+        )
+        .unwrap();
+        let store = Store::open(&c.dir);
+        let mut running = state("a1");
+        running.kind = "outbound".into();
+        std::fs::create_dir_all(store.attempt_dir("a1")).unwrap();
+        store.save_attempt(&running).unwrap();
+        let job = json!({"id":"a2","project":"p","card":"c","variant":"v","revision":"r","patch":"",
+            "contract":{"worker":"w1","workload":"w","baseline":"b","verifier":"loom",
+                "gpu_seconds":1,"deadline":now_epoch() + 600}});
+        let error = dispatch(&c, &job, &mut || Ok(())).unwrap_err();
+        assert!(error.contains("a1"), "{error}");
+    }
+
+    #[test]
+    fn registration_and_status_print_the_socket_path() {
+        let c = listener(&"deep".repeat(30), "deep-w", None);
+        let view = list_workers(&c).unwrap();
+        assert_eq!(
+            view[0]["endpoint"],
+            format!("unix:{}", fleet_root(&c).join("inbound.sock").display()),
+            "{view}"
+        );
+    }
+
+    #[test]
+    fn a_local_worker_that_stays_silent_does_not_hang_the_dispatch() {
+        use std::os::unix::fs::PermissionsExt;
+        let c = Controller::open_fixture(&Controller::scratch("fleet-mute"), 1).unwrap();
+        let binary = c.dir.join("mute-worker");
+        std::fs::write(
+            &binary,
+            "#!/usr/bin/env python3\nimport os, socket, sys, time\n\
+             a = sys.argv\np = a[a.index('--endpoint') + 1][5:]\n\
+             d = os.open(os.path.dirname(p), os.O_PATH)\ns = socket.socket(socket.AF_UNIX)\n\
+             s.connect('/proc/self/fd/%d/%s' % (d, os.path.basename(p)))\ntime.sleep(60)\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        register_worker(
+            &c,
+            &json!({"id":"mute","kind":"local","unconfined_local":true,"queue":"none",
+                "token":"fixture-credential-private","binary":binary,
+                "verifiers":{"loom":"a".repeat(64)}}),
+        )
+        .unwrap();
+        let job = json!({"id":"a1","project":"p","card":"c","variant":"v","revision":"r","patch":"",
+            "contract":{"worker":"mute","workload":"w","baseline":"b","verifier":"loom",
+                "gpu_seconds":1,"deadline":now_epoch() + 600}});
+        let dir = c.dir.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _keep = dir;
+            let _ = sender.send(dispatch(&c, &job, &mut || Ok(())).map(|_| ()));
+        });
+        let result = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the dispatch hangs on the greeting");
+        assert!(result.is_err());
     }
 }

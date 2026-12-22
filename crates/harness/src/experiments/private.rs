@@ -16,8 +16,33 @@ pub(crate) fn dir_all(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-/// A directory that this user owns and that nobody else can write. A shared
-/// parent can hold a directory that another user made first.
+/// Call `op` with a path to `socket` that fits in a Unix socket address, which
+/// holds 107 bytes. A longer path goes through an open handle of its directory,
+/// so the socket stays where it is, with the directory's own protection.
+#[cfg(target_os = "linux")]
+pub(crate) fn with_socket_path<T>(
+    socket: &Path,
+    op: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    if socket.as_os_str().len() <= 107 {
+        return op(socket);
+    }
+    let (Some(directory), Some(name)) = (socket.parent(), socket.file_name()) else {
+        return op(socket);
+    };
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(directory)?;
+    let short = std::path::PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+    // The handle stays open until `op` returns.
+    op(&short.join(name))
+}
+
+/// A directory that this user owns and that nobody else can enter or write. A
+/// shared parent can hold a directory that another user made first.
 pub(crate) fn owned_dir(path: &Path) -> Result<(), String> {
     dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
     #[cfg(unix)]
@@ -27,9 +52,9 @@ pub(crate) fn owned_dir(path: &Path) -> Result<(), String> {
             std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         // SAFETY: geteuid has no preconditions.
         let user = unsafe { libc::geteuid() };
-        if !meta.is_dir() || meta.uid() != user || meta.mode() & 0o022 != 0 {
+        if !meta.is_dir() || meta.uid() != user || meta.mode() & 0o077 != 0 {
             return Err(format!(
-                "{} is not a directory that only the current user can write.",
+                "{} must be a directory of the current user with mode 0700 (chmod 700).",
                 path.display()
             ));
         }
@@ -72,5 +97,16 @@ mod tests {
         );
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(owned_dir(&dir).is_err());
+    }
+
+    #[test]
+    fn a_directory_that_others_can_enter_is_refused() {
+        for mode in [0o750, 0o705, 0o710] {
+            let dir =
+                crate::types::scratch_root().join(format!("entered-{}", uuid::Uuid::new_v4()));
+            owned_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(owned_dir(&dir).is_err(), "{mode:o}");
+        }
     }
 }

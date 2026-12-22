@@ -173,8 +173,9 @@ impl Workspace {
             edit_paths.push(path.to_string());
         }
 
-        // The private copy lives in the controller state.
-        let scratch = c.dir.join("experiments/scratch");
+        // The private copy lives in the controller state, outside the root of
+        // the local worker: the shell must not write beside its states.
+        let scratch = c.dir.join("experiments/agent-workspaces");
         crate::experiments::private::owned_dir(&scratch)?;
         let root = scratch.join(format!("agent-workspace-{}", uuid::Uuid::new_v4()));
         crate::experiments::private::dir_all(&root).map_err(|e| e.to_string())?;
@@ -1618,6 +1619,13 @@ mod tests {
         // the controller state.
         assert!(
             ws.root().starts_with(&controller.dir),
+            "{}",
+            ws.root().display()
+        );
+        // The sandboxed shell cannot write where a worker keeps its states.
+        let worker_root = crate::experiments::fleet::transport::controller_scratch(&controller.dir);
+        assert!(
+            !ws.root().starts_with(&worker_root),
             "{}",
             ws.root().display()
         );

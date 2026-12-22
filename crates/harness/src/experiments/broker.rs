@@ -207,6 +207,18 @@ fn connect(
     deadline: Instant,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<UnixStream, String> {
+    crate::experiments::private::with_socket_path(socket, |short| {
+        Ok(connect_short(short, deadline, cancelled))
+    })
+    .map_err(|_| "The experiment broker could not be reached.".to_string())?
+}
+
+/// `socket` fits in a socket address.
+fn connect_short(
+    socket: &Path,
+    deadline: Instant,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<UnixStream, String> {
     use std::os::unix::ffi::OsStrExt;
     let path = socket.as_os_str().as_bytes();
     if path.len() > SOCK_PATH_MAX {
@@ -515,7 +527,25 @@ fn read_line(
 
 #[cfg(test)]
 mod tests {
+    use super::connect;
     use super::turn;
+
+    #[test]
+    fn the_gateway_socket_of_a_long_state_directory_is_reachable() {
+        let dir = crate::types::scratch_root()
+            .join(format!("gateway-{}", uuid::Uuid::new_v4()))
+            .join("d".repeat(120));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The gateway binds through a handle of the directory.
+        let handle = std::fs::File::open(&dir).unwrap();
+        let short = format!(
+            "/proc/self/fd/{}/bridge.sock",
+            std::os::fd::AsRawFd::as_raw_fd(&handle)
+        );
+        let _gateway = std::os::unix::net::UnixListener::bind(short).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        connect(&dir.join("bridge.sock"), deadline, &mut || false).unwrap();
+    }
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};

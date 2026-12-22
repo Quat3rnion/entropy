@@ -281,6 +281,7 @@ pub(super) fn reserve(
 
 #[cfg(target_os = "linux")]
 pub(super) fn cancel(
+    c: &Controller,
     conn: &Connection,
     card: &str,
     id: &str,
@@ -291,7 +292,97 @@ pub(super) fn cancel(
     if n != 1 {
         return Err(DENIED.into());
     }
+    // With no live dispatch, nothing else ends an attempt that never started.
+    let idle: bool = conn
+        .query_row(
+            "SELECT state='unknown' OR heartbeat<?2-60 FROM experiment_attempts WHERE id=?1",
+            params![id, now()],
+            |r| r.get(0),
+        )
+        .map_err(db)?;
+    if idle {
+        close_unstarted(c, conn, id)?;
+    }
     Ok(json!({"id":id,"cancel_requested":true}))
+}
+
+/// Close a cancelled attempt whose run was never sent to a worker.
+#[cfg(target_os = "linux")]
+fn close_unstarted(c: &Controller, conn: &Connection, id: &str) -> Result<bool, String> {
+    let store = fleet::artifacts::Store::open(&c.dir);
+    if store.load_attempt(id)?.is_some_and(|state| state.started) {
+        return Ok(false);
+    }
+    let job: Option<String> = conn
+        .query_row(
+            "SELECT job FROM experiment_attempts WHERE id=?1 AND cancel=1 AND result IS NULL",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db)?;
+    let Some(job) = job else {
+        return Ok(false);
+    };
+    let job: Value = serde_json::from_str(&job).map_err(db)?;
+    fleet::close_record(c, &job, "Cancelled before the run.")?;
+    let result = json!({"attempt_id":id,"cancelled":true,"never_started":true,"gpu_seconds":0});
+    conn.execute(
+        "UPDATE experiment_attempts SET state='cancelled',result=?2,charge=0,generation=generation+1
+            WHERE id=?1 AND result IS NULL",
+        params![id, result.to_string()],
+    )
+    .map_err(db)?;
+    Ok(true)
+}
+
+/// The owner closes an attempt that no dispatch will finish. The controller
+/// cannot know whether the verifier still runs on the worker, so the owner
+/// states it. The charge stays, the result can never win, and nothing runs
+/// again.
+#[cfg(target_os = "linux")]
+pub(super) fn reconcile(
+    c: &Controller,
+    conn: &Connection,
+    card: &str,
+    actor: &Principal,
+    request: &Value,
+) -> Result<Value, String> {
+    if actor.role != Role::Owner {
+        return Err(DENIED.into());
+    }
+    let id = field(request, "id")?;
+    let evidence = field(request, "evidence")?;
+    if evidence.len() > 4096 {
+        return Err("Reconciliation note too long.".into());
+    }
+    if request["verifier_stopped"] != true {
+        return Err(
+            "The controller does not know whether the verifier still runs on the worker. \
+                    Check the worker, then send verifier_stopped: true."
+                .into(),
+        );
+    }
+    let (job, charge): (String, i64) = conn
+        .query_row(
+            "SELECT job,charge FROM experiment_attempts WHERE id=?1 AND card=?2 AND result IS NULL
+                AND (state='unknown' OR heartbeat<?3-60)",
+            params![id, card, now()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| "Only an unknown or disconnected attempt can be reconciled.")?;
+    let job: Value = serde_json::from_str(&job).map_err(db)?;
+    fleet::close_record(c, &job, "The owner reconciled this attempt.")?;
+    let note = crate::traces::TraceStore::redact(evidence);
+    let result = json!({"attempt_id":id,"cancelled":true,"reconciled":true,"gpu_seconds":charge,
+        "reconciled_by":actor.id,"evidence":note});
+    conn.execute(
+        "UPDATE experiment_attempts SET state='cancelled',cancel=1,result=?2,generation=generation+1
+            WHERE id=?1 AND result IS NULL",
+        params![id, result.to_string()],
+    )
+    .map_err(db)?;
+    Ok(json!({"id":id,"state":"cancelled","evidence":note}))
 }
 
 #[cfg(target_os = "linux")]
@@ -389,7 +480,11 @@ fn drive(
             if n != 1 {
                 return Err("Attempt already finalized or superseded.".into());
             }
-            "unknown"
+            if close_unstarted(c, &tx, id)? {
+                "cancelled"
+            } else {
+                "unknown"
+            }
         }
     };
     audit(&tx, card, actor, state, json!({"id":id}))?;
@@ -827,5 +922,292 @@ mod tests {
         assert!(!fleet::needs_network(&c, "localframe"));
         assert!(fleet::needs_network(&c, "frame"));
         assert!(fleet::needs_network(&c, "absent"));
+    }
+
+    struct Lab {
+        c: Controller,
+        project: String,
+        card: String,
+        owner: String,
+        principal: crate::auth::Principal,
+        revision: Value,
+    }
+
+    impl Lab {
+        fn new(name: &str) -> Self {
+            let c = Controller::open_fixture(&Controller::scratch(name), 1).unwrap();
+            let project = c.board.create_project("kernels").unwrap().id;
+            let card = c
+                .board
+                .create_card(&project, "norm", "", 0, &[])
+                .unwrap()
+                .id;
+            let owner = c
+                .auth
+                .setup_owner("owner", "fixture-password")
+                .unwrap()
+                .unwrap();
+            let mut lab = Lab {
+                c,
+                project,
+                card,
+                owner: owner.token,
+                principal: owner.principal,
+                revision: Value::Null,
+            };
+            lab.call(json!({"op":"enable","enabled":true})).unwrap();
+            lab.call(json!({"op":"create","card":lab.card,"hypothesis":"latency"}))
+                .unwrap();
+            lab.revision = lab
+                .call(json!({"op":"variant","name":"v","card":lab.card,"patch":"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"}))
+                .unwrap()["revision"]
+                .clone();
+            enroll(&lab.c, &lab.owner, &lab.project, "frame", "a");
+            lab.call(json!({"op":"approve","card":lab.card,"contract":{
+                "baseline":"a".repeat(40),"worker":"frame","workload":"rmsnorm","verifier":"loom",
+                "edit_paths":["x"],"model":"fixture","tools":["measure"],"gpu_seconds":10,
+                "max_gpu_seconds":100,"max_attempts":9,"deadline":now()+3600,"model_budget_micros":1
+            }}))
+            .unwrap();
+            lab
+        }
+
+        fn call(&self, request: Value) -> Result<Value, String> {
+            self.c.experiment(&self.owner, &self.project, request)
+        }
+
+        fn reserve(&self, key: &str) -> Result<Reservation, String> {
+            let mut conn = self.c.board.conn_for_events().unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let exp = read(&tx, &self.project, &self.card).unwrap().unwrap();
+            let reservation = reserve(
+                &self.c,
+                &tx,
+                &self.principal,
+                &self.project,
+                &exp,
+                &json!({"op":"run","card":self.card,"variant":"v","revision":self.revision,"key":key}),
+            )?;
+            tx.commit().map_err(db)?;
+            Ok(reservation)
+        }
+
+        fn lose(&self, reservation: &Reservation) {
+            assert!(drive(
+                &self.c,
+                &self.principal,
+                reservation,
+                |_| Err("lost".into())
+            )
+            .is_err());
+        }
+
+        /// The fleet record of an attempt whose run was sent to the worker.
+        fn sent(&self, reservation: &Reservation) {
+            let store = fleet::artifacts::Store::open(&self.c.dir);
+            let id = reservation.job["id"].as_str().unwrap();
+            let state = serde_json::from_value(json!({
+                "attempt":id,"job_digest":"d","worker":"frame","kind":"outbound","effect_key":"k",
+                "phase":"unknown","started":true,"created_at":1,"updated_at":1,"last_beat":null,
+                "last_beat_seq":null,"bundle_digest":null,"verifier":null,"verifier_digest":null,
+                "gpu_seconds_budget":10,"gpu_seconds_used":null,"start_epoch":null,"end_epoch":null,
+                "outcome":null,"exit_code":null,"error":null,"cancel_requested":null,"leases":[],
+                "artifacts":[],"manifest_ref":null,"reconciled":false
+            }))
+            .unwrap();
+            std::fs::create_dir_all(store.attempt_dir(id)).unwrap();
+            store.save_attempt(&state).unwrap();
+        }
+
+        fn attempt(&self, index: usize) -> Value {
+            self.call(json!({"op":"inspect","card":self.card})).unwrap()["attempts"][index].clone()
+        }
+    }
+
+    #[test]
+    fn the_owner_closes_an_attempt_whose_outcome_is_unknown() {
+        let lab = Lab::new("experiment-close");
+        let reservation = lab.reserve("one").unwrap();
+        let id = reservation.job["id"].clone();
+        let close = json!({"op":"attempt_reconcile","card":lab.card,"id":id,
+            "evidence":"The host was restarted.","verifier_stopped":true});
+        assert!(
+            lab.call(close.clone()).is_err(),
+            "a live attempt was closed"
+        );
+        lab.sent(&reservation);
+        lab.lose(&reservation);
+        assert!(lab.call(json!({"op":"detach","card":lab.card})).is_err());
+        let mut unconfirmed = close.clone();
+        unconfirmed["verifier_stopped"] = json!(false);
+        let error = lab.call(unconfirmed).unwrap_err();
+        assert!(error.contains("verifier_stopped"), "{error}");
+        lab.c
+            .auth
+            .set_password("helper", Role::Admin, "fixture-helper")
+            .unwrap();
+        let helper = lab
+            .c
+            .auth
+            .authenticate("helper", "fixture-helper")
+            .unwrap()
+            .unwrap();
+        lab.call(json!({"op":"grant","principal":helper.principal.id,"role":"owner"}))
+            .unwrap();
+        assert!(lab
+            .c
+            .experiment(&helper.token, &lab.project, close.clone())
+            .is_err());
+        lab.call(close.clone()).unwrap();
+        let attempt = lab.attempt(0);
+        assert_eq!(attempt["state"], "cancelled");
+        assert_eq!(attempt["result"]["cancelled"], true);
+        assert_eq!(attempt["result"]["reconciled"], true);
+        assert_eq!(attempt["gpu_seconds"], 10, "the charge stays");
+        assert!(lab.call(close).is_err(), "closed twice");
+        // The worker is free, and a closed attempt does not block a negative result.
+        let next = lab.reserve("two").unwrap();
+        drive(&lab.c, &lab.principal, &next, |_| {
+            Ok(json!({"gpu_seconds":1,"valid":true,"session_pass":false}))
+        })
+        .unwrap();
+        lab.call(json!({"op":"negative","card":lab.card,"summary":"No gain"}))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_controller_restart_leaves_an_attempt_that_the_owner_can_close() {
+        let lab = Lab::new("experiment-restart");
+        let reservation = lab.reserve("one").unwrap();
+        lab.sent(&reservation);
+        lab.c
+            .board
+            .conn_for_events()
+            .unwrap()
+            .execute("UPDATE experiment_attempts SET heartbeat=?1", [now() - 120])
+            .unwrap();
+        lab.call(
+            json!({"op":"attempt_reconcile","card":lab.card,"id":reservation.job["id"],
+            "evidence":"checked","verifier_stopped":true}),
+        )
+        .unwrap();
+        lab.call(json!({"op":"detach","card":lab.card})).unwrap();
+    }
+
+    #[test]
+    fn cancel_closes_an_attempt_that_never_started() {
+        let lab = Lab::new("experiment-unstarted");
+        let lost = lab.reserve("one").unwrap();
+        lab.lose(&lost);
+        lab.call(json!({"op":"cancel","card":lab.card,"id":lost.job["id"]}))
+            .unwrap();
+        let attempt = lab.attempt(0);
+        assert_eq!(attempt["state"], "cancelled");
+        assert_eq!(attempt["gpu_seconds"], 0);
+        // A cancel during the dispatch closes it when the dispatch ends.
+        let live = lab.reserve("two").unwrap();
+        lab.call(json!({"op":"cancel","card":lab.card,"id":live.job["id"]}))
+            .unwrap();
+        assert!(drive(&lab.c, &lab.principal, &live, |heartbeat| {
+            heartbeat()?;
+            Ok(json!({}))
+        })
+        .is_err());
+        assert_eq!(lab.attempt(1)["state"], "cancelled");
+        // A sent run stays open: the worker may still measure.
+        let sent = lab.reserve("three").unwrap();
+        lab.sent(&sent);
+        lab.lose(&sent);
+        lab.call(json!({"op":"cancel","card":lab.card,"id":sent.job["id"]}))
+            .unwrap();
+        assert_eq!(lab.attempt(2)["state"], "unknown");
+    }
+
+    #[test]
+    fn a_contributor_cannot_fill_the_record_against_the_owner() {
+        let lab = Lab::new("experiment-headroom");
+        let line = "y".repeat(1000);
+        let body: String = (0..250).map(|_| format!("+{line}\n")).collect();
+        let mut parent = lab.revision.clone();
+        let mut refused = String::new();
+        for turn in 0..20 {
+            let patch = format!("--- a/x\n+++ b/x\n@@ -1 +1,251 @@\n-a\n+{turn}\n{body}");
+            match lab.call(
+                json!({"op":"variant","name":"v","card":lab.card,"parent":parent,"patch":patch}),
+            ) {
+                Ok(v) => parent = v["revision"].clone(),
+                Err(error) => {
+                    refused = error;
+                    break;
+                }
+            }
+        }
+        assert!(refused.contains("full"), "{refused:?}");
+        let size: i64 = lab
+            .c
+            .board
+            .conn_for_events()
+            .unwrap()
+            .query_row("SELECT length(payload) FROM experiments", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            size <= 3 * 1024 * 1024,
+            "no room is left for the owner: {size}"
+        );
+    }
+
+    #[test]
+    fn a_variant_name_is_a_short_safe_id() {
+        let lab = Lab::new("experiment-names");
+        let patch = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        for name in ["a b", "../x", "<script>", "-", &"n".repeat(65)] {
+            if name == "-" {
+                continue;
+            }
+            assert!(
+                lab.call(json!({"op":"variant","name":name,"card":lab.card,"patch":patch}))
+                    .is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hypothesis_cannot_start_on_a_card_that_is_past_its_work() {
+        let lab = Lab::new("experiment-late");
+        let execute = |sql: &str, id: &str| {
+            lab.c
+                .board
+                .conn_for_events()
+                .unwrap()
+                .execute(sql, [id])
+                .unwrap();
+        };
+        for status in ["review", "done", "canceled", "archived", "published"] {
+            let card = lab
+                .c
+                .board
+                .create_card(&lab.project, status, "", 0, &[])
+                .unwrap()
+                .id;
+            if status == "published" {
+                execute(
+                    "INSERT INTO card_publications VALUES(?1,'a',0,'2026-01-01T00:00:00Z','{}')",
+                    &card,
+                );
+            } else {
+                execute(
+                    &format!("UPDATE cards SET status='{status}' WHERE id=?1"),
+                    &card,
+                );
+            }
+            assert!(
+                lab.call(json!({"op":"create","card":card,"hypothesis":"late"}))
+                    .is_err(),
+                "{status}"
+            );
+        }
     }
 }

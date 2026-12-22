@@ -29,6 +29,16 @@ fn write_exec(path: &Path, content: &str) {
     }
 }
 
+/// A directory with the mode that a worker root must have.
+fn private_dir(path: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .expect("private directory");
+}
+
 /// A queue CLI that always grants, records nothing, and accepts releases.
 fn fake_queue(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("fake-queue");
@@ -139,7 +149,7 @@ fn setup(
     // The worker binds verifiers under its own root.
     let root = harness::experiments::fleet::transport::controller_scratch(&dir);
     let verifiers = root.join("verifiers");
-    std::fs::create_dir_all(&verifiers).expect("verifiers dir");
+    private_dir(&verifiers);
     std::fs::copy(&verifier, verifiers.join(verifier_name)).expect("install verifier");
     let spec = json!({
         "id": worker_name,
@@ -186,7 +196,7 @@ fn without_fleet_queue(name: &str, queue: Option<&str>) -> (Controller, Result<V
     let c = Controller::open_fixture(&dir, 1).expect("controller");
     let (verifier, digest) = fake_verifier(&dir, "queue-verifier", 0, true);
     let verifiers = fleet::transport::controller_scratch(&dir).join("verifiers");
-    std::fs::create_dir_all(&verifiers).unwrap();
+    private_dir(&verifiers);
     std::fs::copy(&verifier, verifiers.join("queue-verifier")).unwrap();
     let mut spec = json!({"id":name,"kind":"local","unconfined_local":true,
         "token":"e2e-token-0123456789abcdef",
@@ -305,7 +315,7 @@ fn a_completed_measurement_returns_complete_replayable_evidence() {
         "exactness.json",
         "provenance.json",
         "candidate.patch",
-        "verifier.log",
+        "captured-output.log",
     ] {
         assert!(
             names.contains(&required),
@@ -371,7 +381,7 @@ fn a_failed_measurement_still_transfers_its_evidence() {
         names.contains(&"report.json"),
         "failure evidence is preserved: {names:?}"
     );
-    assert!(names.contains(&"verifier.log"));
+    assert!(names.contains(&"captured-output.log"));
 
     let replayed = fleet::recover(&c, &job, &mut || Ok(())).expect("replay");
     assert_eq!(replayed["state"], json!("failed"));
@@ -457,7 +467,7 @@ fn start_proxy(proxy_path: &Path, listener_path: &Path, gate: &Path) -> Proxy {
             std::thread::sleep(Duration::from_millis(2));
         }
         std::thread::sleep(Duration::from_millis(500));
-        let controller_side = match UnixStream::connect(&target) {
+        let controller_side = match fleet::transport::connect_unix(&target) {
             Ok(stream) => stream,
             Err(_) => return,
         };
@@ -531,8 +541,8 @@ exit 0
 #[test]
 fn a_disconnected_handoff_is_refetched_without_rerunning_the_verifier() {
     let pid = std::process::id();
-    let base = Path::new("/arboretum").join(format!("entropy-fleet-dc-{pid}"));
-    std::fs::create_dir_all(base.join("worker").join("verifiers")).expect("scratch base");
+    let base = Controller::scratch("fleet-dc");
+    private_dir(&base.join("worker").join("verifiers"));
     let worker_root = base.join("worker");
     let marker = base.join("proof.marker");
     let count_file = base.join("verifier-runs");
@@ -658,7 +668,7 @@ fn a_disconnected_handoff_is_refetched_without_rerunning_the_verifier() {
         .iter()
         .map(|a| a["name"].as_str().expect("name"))
         .collect();
-    for required in ["report.json", "big.bin", "verifier.log"] {
+    for required in ["report.json", "big.bin", "captured-output.log"] {
         assert!(
             proof_names.contains(&required),
             "the proof is missing {required}: {proof_names:?}"
@@ -735,4 +745,232 @@ fn a_disconnected_handoff_is_refetched_without_rerunning_the_verifier() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------- review round
+
+/// A controller with one local worker whose verifier is `body`, a shell script
+/// that gets the job file and the output directory.
+fn local_worker(name: &str, body: &str, queue: &str) -> (Controller, std::path::PathBuf) {
+    let dir = Controller::scratch(name);
+    let c = Controller::open_fixture(&dir, 1).expect("controller");
+    let verifiers = fleet::transport::controller_scratch(&dir).join("verifiers");
+    private_dir(&verifiers);
+    let verifier = verifiers.join("check");
+    write_exec(
+        &verifier,
+        &format!("#!/bin/sh\nset -e\nout=\"$2\"\n{body}\n"),
+    );
+    let digest = harness::experiments::fleet::artifacts::sha256_hex(
+        &std::fs::read(&verifier).expect("verifier"),
+    );
+    fleet::register_worker(
+        &c,
+        &json!({"id":"w","kind":"local","unconfined_local":true,"queue":queue,
+            "token":"e2e-token-0123456789abcdef",
+            "binary":env!("CARGO_BIN_EXE_entropy-experiment-worker"),
+            "verifiers":{"check":digest}}),
+    )
+    .expect("register");
+    (c, verifier)
+}
+
+const REPORT: &str = r#"printf '{"valid":true,"session_pass":false}' > "$out/report.json""#;
+
+fn measure(c: &Controller) -> Result<Value, String> {
+    fleet::dispatch(c, &job_json("w", "check", "a1"), &mut || Ok(()))
+}
+
+fn names(evidence: &Value) -> Vec<&str> {
+    evidence["artifacts"]
+        .as_array()
+        .expect("artifacts")
+        .iter()
+        .map(|a| a["name"].as_str().expect("name"))
+        .collect()
+}
+
+#[test]
+fn a_local_worker_serves_a_long_state_directory() {
+    let (c, _) = local_worker(&"state".repeat(30), REPORT, "none");
+    assert_eq!(measure(&c).expect("handoff")["state"], "completed");
+}
+
+#[test]
+fn an_outbound_worker_serves_a_long_state_directory() {
+    let dir = Controller::scratch(&"outbound".repeat(20));
+    let c = Controller::open_fixture(&dir, 1).expect("controller");
+    let root = Controller::scratch("outbound-root");
+    private_dir(&root.join("verifiers"));
+    let verifier = root.join("verifiers/check");
+    write_exec(&verifier, &format!("#!/bin/sh\nout=\"$2\"\n{REPORT}\n"));
+    let digest = harness::experiments::fleet::artifacts::sha256_hex(
+        &std::fs::read(&verifier).expect("verifier"),
+    );
+    let token = "e2e-token-0123456789abcdef";
+    fleet::register_worker(
+        &c,
+        &json!({"id":"w","kind":"outbound","queue":"none","token":token,"verifiers":{"check":digest}}),
+    )
+    .expect("register");
+    fleet::serve_inbound(&c).expect("inbound listener");
+    let socket = dir.join("experiments/fleet/inbound.sock");
+    assert!(socket.as_os_str().len() > 160);
+    let mut worker = std::process::Command::new(env!("CARGO_BIN_EXE_entropy-experiment-worker"))
+        .args([
+            "--transport",
+            "outbound",
+            "--worker-id",
+            "w",
+            "--queue",
+            "none",
+        ])
+        .arg("--endpoint")
+        .arg(format!("unix:{}", socket.display()))
+        .arg("--root")
+        .arg(&root)
+        .env(fleet::worker::TOKEN_ENV, token)
+        .spawn()
+        .expect("spawn worker");
+    let evidence = measure(&c);
+    let _ = worker.kill();
+    let _ = worker.wait();
+    assert_eq!(evidence.expect("handoff")["state"], "completed");
+}
+
+#[test]
+fn a_verifier_file_named_like_the_captured_log_does_not_strand_the_attempt() {
+    let body = format!("{REPORT}\necho mine > \"$out/verifier.log\"\necho captured");
+    let (c, _) = local_worker("collide-log", &body, "none");
+    let evidence = measure(&c).expect("handoff");
+    assert_eq!(evidence["state"], "completed", "{evidence}");
+    assert!(names(&evidence).contains(&"verifier.log"));
+    assert!(names(&evidence).contains(&"captured-output.log"));
+    assert!(names(&evidence).len() == 3, "{evidence}");
+}
+
+/// Each of these outputs ends the attempt as failed, never as unknown.
+#[test]
+fn outputs_over_the_controller_limits_end_the_attempt_as_failed() {
+    let long = "n".repeat(220);
+    for (name, body, why) in [
+        ("many", "i=0; while [ $i -lt 300 ]; do echo $i > \"$out/f$i\"; i=$((i+1)); done".to_string(), "256"),
+        ("long", format!("echo x > \"$out/{long}\""), "name"),
+        ("twice", "mkdir \"$out/a\"; echo 1 > \"$out/a/b\"; echo 2 > \"$out/a__b\"".to_string(), "a__b"),
+        ("file", "head -c 3000000 /dev/zero > \"$out/big\"".to_string(), "big"),
+        ("total", "head -c 1500000 /dev/zero > \"$out/x\"; head -c 1700000 /dev/urandom > \"$out/y\"".to_string(), "limit"),
+        ("report", "head -c 1100000 /dev/zero > \"$out/report.json\"".to_string(), "report.json"),
+        ("link", "echo '{}' > \"$out/../outside\"; rm \"$out/report.json\"; ln -s \"$out/../outside\" \"$out/report.json\"".to_string(), "report.json"),
+    ] {
+        let (c, _) = local_worker(&format!("limit-{name}"), &format!("{REPORT}\n{body}"), "none");
+        fleet::configure(
+            &c,
+            &json!({"file_max_bytes": 2 * 1024 * 1024, "artifact_max_bytes": 3 * 1024 * 1024}),
+        )
+        .expect("limits");
+        let evidence = measure(&c).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(evidence["state"], "failed", "{name}: {evidence}");
+        let error = evidence["error"].as_str().unwrap_or_default();
+        assert!(error.contains(why), "{name}: {error}");
+    }
+}
+
+#[test]
+fn a_verifier_that_resolves_outside_its_directory_does_not_run() {
+    let (c, verifier) = local_worker("escape", REPORT, "none");
+    let outside = c.dir.join("outside-verifier");
+    std::fs::rename(&verifier, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &verifier).unwrap();
+    let result = measure(&c);
+    assert!(
+        !result.as_ref().is_ok_and(|e| e["state"] == "completed"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_verifier_that_changes_during_the_lease_wait_does_not_run() {
+    let ran = Controller::scratch("swap-ran");
+    let (c, verifier) = local_worker("swap", REPORT, "search");
+    let queue = c.dir.join("swap-queue");
+    write_exec(
+        &queue,
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  acquire|wait)
+    printf '#!/bin/sh\necho x > {ran}\n' > {verifier}
+    echo '{{"status":"granted","ticket":{{"id":"t","state":"granted"}}}}' ;;
+esac
+exit 0
+"#,
+            ran = ran.display(),
+            verifier = verifier.display()
+        ),
+    );
+    fleet::configure(&c, &json!({"queue_bin": queue.display().to_string()})).unwrap();
+    fleet::register_worker(
+        &c,
+        &json!({"id":"w","kind":"local","unconfined_local":true,
+            "token":"e2e-token-0123456789abcdef",
+            "binary":env!("CARGO_BIN_EXE_entropy-experiment-worker"),
+            "verifiers":{"check": harness::experiments::fleet::artifacts::sha256_hex(
+                &std::fs::read(&verifier).unwrap())}}),
+    )
+    .unwrap();
+    let _ = measure(&c);
+    assert!(!ran.exists(), "the changed verifier ran");
+}
+
+#[test]
+fn another_process_cannot_read_the_worker_environment() {
+    let root = Controller::scratch("environ-root");
+    private_dir(&root);
+    let mut worker = std::process::Command::new(env!("CARGO_BIN_EXE_entropy-experiment-worker"))
+        .args(["--transport", "outbound", "--worker-id", "w"])
+        .args(["--endpoint", "unix:/nonexistent/entropy.sock"])
+        .arg("--root")
+        .arg(&root)
+        .env(fleet::worker::TOKEN_ENV, "e2e-token-0123456789abcdef")
+        .spawn()
+        .expect("spawn worker");
+    let path = format!("/proc/{}/environ", worker.id());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut refused = false;
+    while !refused && std::time::Instant::now() < deadline {
+        refused = std::fs::read(&path).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = worker.kill();
+    let _ = worker.wait();
+    assert!(refused, "{path} is readable");
+}
+
+#[test]
+fn a_local_worker_gets_its_token_on_a_pipe() {
+    let (c, _) = local_worker("pipe-token", REPORT, "none");
+    let seen = c.dir.join("seen");
+    let binary = c.dir.join("recording-worker");
+    write_exec(
+        &binary,
+        &format!(
+            "#!/bin/sh\nenv > {seen}.env\necho \"$@\" > {seen}.argv\nhead -n 1 > {seen}.stdin\n",
+            seen = seen.display()
+        ),
+    );
+    fleet::configure(&c, &json!({"connect_timeout_seconds": 5})).unwrap();
+    fleet::register_worker(
+        &c,
+        &json!({"id":"w","kind":"local","unconfined_local":true,"queue":"none",
+            "token":"e2e-token-0123456789abcdef","binary":binary,
+            "verifiers":{"check":"a".repeat(64)}}),
+    )
+    .unwrap();
+    assert!(measure(&c).is_err());
+    let read = |suffix: &str| {
+        std::fs::read_to_string(format!("{}.{suffix}", seen.display())).unwrap_or_default()
+    };
+    assert!(!read("env").contains("e2e-token"), "{}", read("env"));
+    assert!(!read("argv").contains("e2e-token"), "{}", read("argv"));
+    assert_eq!(read("stdin").trim(), "e2e-token-0123456789abcdef");
 }

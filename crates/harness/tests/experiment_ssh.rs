@@ -150,7 +150,11 @@ SetEnv PATH={path}:/usr/bin:/bin XDG_CONFIG_HOME={path}
     let name = format!("loopback-{}", uuid::Uuid::new_v4());
     // The worker host is this machine: keep its directory inside the fixture.
     let scratch = dir.join("remote");
-    fs::create_dir_all(scratch.join("verifiers")).unwrap();
+    // The worker root has mode 0700.
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .recursive(true)
+        .create(scratch.join("verifiers"))
+        .unwrap();
     let script = scratch.join("verifiers").join(&name);
     let source =
         "#!/bin/sh\nset -eu\necho '{\"valid\":true,\"session_pass\":false}' > \"$2/report.json\"\n";

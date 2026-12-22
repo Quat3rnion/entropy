@@ -101,7 +101,11 @@ esac
     let name = format!("fixture-{}", uuid::Uuid::new_v4());
     let scratch = transport::controller_scratch(&dir);
     let script = scratch.join("verifiers").join(&name);
-    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    // The worker root has mode 0700.
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .recursive(true)
+        .create(script.parent().unwrap())
+        .unwrap();
     let source = r#"#!/bin/sh
 set -eu
 head -c 300000 /dev/zero > "$2/trace"

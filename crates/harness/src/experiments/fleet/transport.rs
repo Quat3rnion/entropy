@@ -136,6 +136,12 @@ pub fn resolve_ssh_profile(state_dir: &Path, host_id: &str) -> Result<SshProfile
         serde_json::from_str(&data).map_err(|_| "The host profile record is corrupt.")?;
     let address = text_field(&host, "address")?;
     let user = text_field(&host, "user")?;
+    // The host store checks these. An edited record must not become an option.
+    for value in [&address, &user] {
+        if value.starts_with('-') || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("The SSH profile has an unsafe user or address.".into());
+        }
+    }
     let port = host["port"].as_u64().unwrap_or(22);
     if !(1..=65535).contains(&port) {
         return Err("The host profile port is out of range.".into());
@@ -259,6 +265,7 @@ pub fn ssh_launch_args(
         &profile.key_path,
         profile.port,
     ));
+    args.push("--".to_string());
     args.push(profile.destination());
     args.push(remote_command.to_string());
     args
@@ -272,6 +279,7 @@ pub fn worker_launch_command(
     attempt: &str,
     root: &str,
     queue_bin: Option<&Path>,
+    digest: &str,
 ) -> String {
     let mut parts = vec![
         shquote(remote_binary),
@@ -289,7 +297,14 @@ pub fn worker_launch_command(
         parts.push("--queue".into());
         parts.push(shquote(&queue.display().to_string()));
     }
-    parts.join(" ")
+    // The check and the start run in one shell, so that no second session
+    // can see another file.
+    bash_remote(&format!(
+        "[ \"$(sha256sum {} | cut -c1-64)\" = {} ] || exit 71; exec {}",
+        shquote(remote_binary),
+        shquote(digest),
+        parts.join(" ")
+    ))
 }
 
 /// Deploy one content-addressed worker binary to an SSH host, verifying the
@@ -707,11 +722,33 @@ impl FrameWriter {
 
 // ---------------------------------------------------------------- inbound
 
+/// The endpoint of the controller listener, for `--endpoint`. The path can be
+/// longer than a socket address holds: the worker handles that.
+pub fn inbound_endpoint(root: &Path) -> String {
+    format!("unix:{}", root.join("inbound.sock").display())
+}
+
+/// Bind a Unix socket at a path of any length.
+pub fn bind_unix(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+    crate::experiments::private::with_socket_path(path, |short| {
+        std::os::unix::net::UnixListener::bind(short)
+    })
+}
+
+/// Connect to a Unix socket at a path of any length.
+pub fn connect_unix(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    crate::experiments::private::with_socket_path(path, |short| {
+        std::os::unix::net::UnixStream::connect(short)
+    })
+}
+
 /// The controller's outbound listener: one private Unix socket, optionally
 /// one TCP address for remote workers.
 pub struct Inbound {
     listener: std::os::unix::net::UnixListener,
     tcp: Option<std::net::TcpListener>,
+    /// The listener that the next `accept` polls first.
+    tcp_first: std::sync::atomic::AtomicBool,
     pub unix_path: PathBuf,
 }
 
@@ -729,7 +766,7 @@ impl Inbound {
             .map_err(|e| format!("{}: {e}", root.display()))?;
         mode(root, 0o700)?;
         let _ = std::fs::remove_file(&unix_path);
-        let listener = std::os::unix::net::UnixListener::bind(&unix_path)
+        let listener = bind_unix(&unix_path)
             .map_err(|e| format!("cannot bind {}: {e}", unix_path.display()))?;
         mode(&unix_path, 0o600)?;
         let tcp = match &settings.inbound_tcp {
@@ -749,6 +786,7 @@ impl Inbound {
         Ok(Self {
             listener,
             tcp,
+            tcp_first: Default::default(),
             unix_path,
         })
     }
@@ -768,28 +806,38 @@ impl Inbound {
                 .map_err(|e| format!("inbound accept failed: {e}"))?;
             return Ok((InboundStream::Unix(stream), self.endpoint()));
         }
+        // Take turns, so that one busy listener cannot starve the other.
+        let mut tcp_first = !self
+            .tcp_first
+            .fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
         loop {
-            if let Some(tcp) = &self.tcp {
-                match tcp.accept() {
-                    Ok((stream, addr)) => {
-                        stream
-                            .set_nonblocking(false)
-                            .map_err(|e| format!("inbound TCP accept failed: {e}"))?;
-                        return Ok((InboundStream::Tcp(stream), format!("tcp:{addr}")));
+            for _ in 0..2 {
+                if tcp_first {
+                    if let Some(tcp) = &self.tcp {
+                        match tcp.accept() {
+                            Ok((stream, addr)) => {
+                                stream
+                                    .set_nonblocking(false)
+                                    .map_err(|e| format!("inbound TCP accept failed: {e}"))?;
+                                return Ok((InboundStream::Tcp(stream), format!("tcp:{addr}")));
+                            }
+                            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                            Err(err) => return Err(format!("inbound TCP accept failed: {err}")),
+                        }
                     }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-                    Err(err) => return Err(format!("inbound TCP accept failed: {err}")),
+                } else {
+                    match self.listener.accept() {
+                        Ok((stream, _)) => {
+                            stream
+                                .set_nonblocking(false)
+                                .map_err(|e| format!("inbound accept failed: {e}"))?;
+                            return Ok((InboundStream::Unix(stream), self.endpoint()));
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                        Err(err) => return Err(format!("inbound accept failed: {err}")),
+                    }
                 }
-            }
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    stream
-                        .set_nonblocking(false)
-                        .map_err(|e| format!("inbound accept failed: {e}"))?;
-                    return Ok((InboundStream::Unix(stream), self.endpoint()));
-                }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-                Err(err) => return Err(format!("inbound accept failed: {err}")),
+                tcp_first = !tcp_first;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -827,6 +875,14 @@ impl Write for InboundStream {
 }
 
 impl InboundStream {
+    /// Close both directions. A blocked read returns.
+    pub fn shutdown(&self) {
+        let _ = match self {
+            Self::Unix(s) => s.shutdown(std::net::Shutdown::Both),
+            Self::Tcp(s) => s.shutdown(std::net::Shutdown::Both),
+        };
+    }
+
     pub fn set_write_timeout(&self, duration: Duration) -> std::io::Result<()> {
         match self {
             Self::Unix(s) => s.set_write_timeout(Some(duration)),
@@ -879,8 +935,8 @@ impl InboundStream {
 /// `tcp://host:port`.
 pub fn connect_endpoint(endpoint: &str) -> Result<InboundStream, String> {
     if let Some(path) = endpoint.strip_prefix("unix:") {
-        let stream = std::os::unix::net::UnixStream::connect(path)
-            .map_err(|e| format!("cannot connect to {path}: {e}"))?;
+        let stream =
+            connect_unix(Path::new(path)).map_err(|e| format!("cannot connect to {path}: {e}"))?;
         return Ok(InboundStream::Unix(stream));
     }
     if let Some(address) = endpoint.strip_prefix("tcp://") {
@@ -896,6 +952,87 @@ pub fn connect_endpoint(endpoint: &str) -> Result<InboundStream, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_connections_cannot_starve_the_unix_socket() {
+        let root = crate::types::scratch_root().join(format!("fair-{}", uuid::Uuid::new_v4()));
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let settings = Settings {
+            inbound_tcp: Some(format!("127.0.0.1:{port}")),
+            ..Default::default()
+        };
+        let inbound = Inbound::bind(&root, &settings).unwrap();
+        let _tcp: Vec<_> = (0..4)
+            .map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        let _unix = connect_endpoint(&inbound.endpoint()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let labels: Vec<String> = (0..2).map(|_| inbound.accept().unwrap().1).collect();
+        assert!(labels.iter().any(|l| l.starts_with("unix:")), "{labels:?}");
+    }
+
+    #[test]
+    fn ssh_ends_its_options_before_the_destination() {
+        let mut p = profile();
+        p.user = "operator".into();
+        let args = ssh_launch_args(&p, &Settings::default(), Path::new("/k"), "true");
+        let destination = args.iter().position(|a| *a == p.destination()).unwrap();
+        assert_eq!(args[destination - 1], "--", "{args:?}");
+    }
+
+    #[test]
+    fn a_stored_profile_with_an_option_like_login_is_refused() {
+        let dir = crate::types::scratch_root().join(format!("profile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("ssh-keys")).unwrap();
+        let key = dir.join("ssh-keys/k");
+        std::fs::write(&key, "key").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let db = rusqlite::Connection::open(dir.join("hosts.db")).unwrap();
+        db.execute_batch("CREATE TABLE hosts(id TEXT PRIMARY KEY, data TEXT)")
+            .unwrap();
+        for (user, address) in [
+            ("-oProxyCommand=x", "host"),
+            ("a b", "host"),
+            ("u", "-v"),
+            ("u", "h -v"),
+        ] {
+            let data = serde_json::json!({"address":address,"user":user,"key_ref":"k",
+                "pin":{"fingerprint":"SHA256:x","key":"ssh-ed25519 AAAA"}});
+            db.execute("REPLACE INTO hosts VALUES('h',?1)", [data.to_string()])
+                .unwrap();
+            assert!(resolve_ssh_profile(&dir, "h").is_err(), "{user} {address}");
+        }
+    }
+
+    #[test]
+    fn the_remote_digest_check_and_the_start_are_one_command() {
+        let dir = crate::types::scratch_root().join(format!("launch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ran = dir.join("ran");
+        let binary = dir.join("worker");
+        std::fs::write(&binary, format!("#!/bin/sh\necho x > {}\n", ran.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |digest: &str| {
+            let command =
+                worker_launch_command(&binary.display().to_string(), "a1", "", None, digest);
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(command)
+                .status()
+                .unwrap()
+        };
+        assert!(!run(&"0".repeat(64)).success());
+        assert!(!ran.exists(), "a changed binary ran");
+        let digest = super::super::artifacts::sha256_hex(&std::fs::read(&binary).unwrap());
+        assert!(run(&digest).success());
+        assert!(ran.exists());
+    }
 
     fn profile() -> SshProfile {
         SshProfile {
@@ -987,14 +1124,11 @@ mod tests {
             "attempt-1",
             "/arboretum/entropy-fleet/attempt-1",
             None,
+            "",
         );
-        assert!(
-            cmd.starts_with("'/arboretum/entropy-fleet/workers/abc' --transport ssh"),
-            "{cmd}"
-        );
-        assert!(cmd.contains("'attempt-1'"), "{cmd}");
-        assert!(!cmd.contains(';'), "{cmd}");
-        assert!(!cmd.contains('|'), "{cmd}");
+        assert!(cmd.starts_with("/bin/sh -c '"), "{cmd}");
+        assert!(cmd.contains("--transport ssh"), "{cmd}");
+        assert!(cmd.contains("attempt-1"), "{cmd}");
     }
 
     #[test]

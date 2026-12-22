@@ -94,7 +94,20 @@ pub const TOKEN_ENV: &str = "ENTROPY_FLEET_TOKEN";
 /// Parse worker argv: typed flags only, no shell. The shared secret is
 /// read from the environment, never from argv.
 pub fn options_from_argv(argv: &[String]) -> Result<Options, String> {
-    let options = options_from_argv_with_env(argv, |key| std::env::var(key).ok());
+    // The controller gives a local worker its secret on a pipe.
+    let piped = argv
+        .windows(2)
+        .any(|pair| pair[0] == "--token-from" && pair[1] == "stdin")
+        .then(|| {
+            let mut line = String::new();
+            // An unreadable pipe leaves an empty token, which is refused.
+            let _ = std::io::stdin().read_line(&mut line);
+            line.trim().to_string()
+        });
+    let options = options_from_argv_with_env(argv, |key| match &piped {
+        Some(token) if key == TOKEN_ENV => Some(token.clone()),
+        _ => std::env::var(key).ok(),
+    });
     // No child of the worker sees the secret. The worker calls this before it
     // starts a thread.
     std::env::remove_var(TOKEN_ENV);
@@ -133,6 +146,8 @@ fn options_from_argv_with_env(
                 other => return Err(format!("unknown transport {other}")),
             },
             "--endpoint" => endpoint = Some(value.clone()),
+            "--token-from" if value == "stdin" => {}
+            "--token-from" => return Err("--token-from takes stdin".into()),
             "--worker-id" => worker_id = Some(value.clone()),
             "--attempt" => attempt = Some(value.clone()),
             "--root" => root = Some(PathBuf::from(value)),
@@ -256,7 +271,10 @@ impl WorkerState {
 
     fn load(root: &Path, attempt: &str) -> Option<WorkerState> {
         let text = std::fs::read_to_string(Self::path(root, attempt)).ok()?;
-        serde_json::from_str(&text).ok()
+        // A state counts only under the name of its own attempt.
+        serde_json::from_str::<WorkerState>(&text)
+            .ok()
+            .filter(|state| state.attempt == attempt && super::safe_id(attempt))
     }
 
     fn save(&self, root: &Path) -> Result<(), String> {
@@ -533,6 +551,8 @@ fn run_inner(options: &Options) -> Result<i32, String> {
                 baseline,
                 gpu_seconds,
                 deadline,
+                file_max,
+                total_max,
             } => {
                 let current = attempt.clone().ok_or("Run before any bundle")?;
                 if current != id {
@@ -549,6 +569,7 @@ fn run_inner(options: &Options) -> Result<i32, String> {
                     &baseline,
                     gpu_seconds,
                     deadline,
+                    (file_max, total_max),
                 )?;
                 return Ok(code);
             }
@@ -786,6 +807,8 @@ fn execute(
     _baseline: &str,
     gpu_seconds: u64,
     deadline: u64,
+    // The controller's file and total limits.
+    limits: (u64, u64),
 ) -> Result<i32, String> {
     let job_dir = options.root.join(attempt);
     let job_file = job_dir.join("bundle").join("JOB.json");
@@ -819,27 +842,16 @@ fn execute(
             .map_err(|e| e.to_string())?;
     }
 
-    // Bind the verifier program to its registered digest. Fail closed.
-    let verifier_path = options.root.join("verifiers").join(verifier);
-    let meta = std::fs::metadata(&verifier_path)
-        .map_err(|_| format!("verifier {verifier} is not installed on this worker"))?;
-    if !meta.is_file() {
-        return Err(format!("verifier {verifier} is not a regular file"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return Err(format!("verifier {verifier} is not executable"));
-        }
-    }
-    let actual = registry_sha256(&verifier_path)?;
-    if actual != digest {
+    // Bind the verifier program to its registered digest. Fail closed, with a
+    // fault: nothing has run, so the attempt ends as failed.
+    let verifiers = options.root.join("verifiers");
+    let verifier_path = verifiers.join(verifier);
+    if let Err(message) = bind_verifier(&verifiers, verifier, digest) {
         let _ = send(
             writer,
             &Msg::Fault {
                 attempt: Some(attempt.into()),
-                message: format!("verifier digest mismatch: expected {digest}, got {actual}"),
+                message,
             },
         );
         return Ok(EXIT_BINDING);
@@ -989,6 +1001,18 @@ fn execute(
             );
             Ok(())
         });
+    }
+    // The wait for a lease can be long: look at the file again before it runs.
+    if let Err(message) = bind_verifier(&verifiers, verifier, digest) {
+        release_held(queue.as_ref(), writer, &mut held, attempt);
+        let _ = send(
+            writer,
+            &Msg::Fault {
+                attempt: Some(attempt.into()),
+                message,
+            },
+        );
+        return Ok(EXIT_BINDING);
     }
     let mut child = command
         .spawn()
@@ -1180,17 +1204,23 @@ fn execute(
     // truth is recorded even when the handoff cannot be delivered.
     let report_path = out_dir.join("report.json");
     let mut report_ok = false;
-    if report_path.is_file()
-        && std::fs::metadata(&report_path).is_ok_and(|m| m.len() <= super::REPORT_MAX)
+    if std::fs::symlink_metadata(&report_path)
+        .is_ok_and(|m| m.is_file() && m.len() <= super::REPORT_MAX)
     {
         let bytes = std::fs::read(&report_path).map_err(|e| e.to_string())?;
         report_ok = serde_json::from_slice::<serde_json::Value>(&bytes).is_ok();
     }
+    // Outputs that the controller would refuse end the attempt as failed
+    // here: a refused upload would leave its outcome unknown.
+    let (plan, refused) = match artifact_plan(&out_dir, &log_path, limits) {
+        Ok(plan) => (plan, None),
+        Err(reason) => (vec![], Some(reason)),
+    };
     let (outcome, code) = if timed_out {
         (Outcome::Timeout, EXIT_TIMEOUT)
     } else if canceled {
         (Outcome::Canceled, EXIT_CANCELED)
-    } else if exit_code == 0 && !report_ok {
+    } else if exit_code == 0 && (!report_ok || refused.is_some()) {
         // A measurement without its report is incomplete evidence.
         (Outcome::Failed, EXIT_INTERNAL)
     } else if exit_code != 0 {
@@ -1202,13 +1232,15 @@ fn execute(
     // The terminal proof goes to disk before a single byte is sent: the
     // evidence survives a transport that dies mid-transfer, and a
     // restarted worker can refetch it by attempt id.
-    let plan = artifact_plan(&out_dir, &log_path)?;
     state.phase = "terminal".into();
     state.outcome = Some(outcome.as_str().into());
     state.exit_code = Some(exit_code);
     state.gpu_seconds = Some(used);
     if outcome == Outcome::Failed && exit_code == 0 {
         state.error = Some("the verifier produced no valid report.json".into());
+    }
+    if refused.is_some() {
+        state.error = refused;
     }
     if disconnected {
         state.error = Some("the controller disconnected before the handoff".into());
@@ -1255,23 +1287,67 @@ fn execute(
     Ok(code)
 }
 
-/// The durable evidence of one finished attempt, in transfer order: the
-/// report first, then every accompanying file, then the captured log.
-/// Each entry carries its digest, computed once, so the terminal proof
-/// can be recorded before anything is sent.
-fn artifact_plan(out_dir: &Path, log_path: &Path) -> Result<Vec<(PathBuf, ArtifactRef)>, String> {
-    let mut plan: Vec<(PathBuf, ArtifactRef)> = vec![];
-    let report_path = out_dir.join("report.json");
-    if report_path.is_file() {
-        plan.push((
-            report_path.clone(),
-            artifact_ref(&report_path, "report.json")?,
+/// The registered verifier: a regular executable file inside the verifiers
+/// directory, with the registered digest.
+fn bind_verifier(verifiers: &Path, verifier: &str, digest: &str) -> Result<(), String> {
+    let missing = |_| format!("verifier {verifier} is not installed on this worker");
+    let directory = verifiers.canonicalize().map_err(missing)?;
+    let path = verifiers.join(verifier).canonicalize().map_err(missing)?;
+    if !path.starts_with(&directory) {
+        return Err(format!(
+            "verifier {verifier} is outside the verifiers directory"
         ));
+    }
+    let meta = std::fs::metadata(&path).map_err(missing)?;
+    if !meta.is_file() {
+        return Err(format!("verifier {verifier} is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!("verifier {verifier} is not executable"));
+        }
+    }
+    let actual = registry_sha256(&path)?;
+    if actual != digest {
+        return Err(format!(
+            "verifier digest mismatch: expected {digest}, got {actual}"
+        ));
+    }
+    Ok(())
+}
+
+/// The name of the captured stdout and stderr among the artifacts.
+const CAPTURE: &str = "captured-output.log";
+
+/// The durable evidence of one finished attempt, in transfer order: the
+/// report first, then every accompanying file, then the captured log. It
+/// applies the controller's limits, and each entry carries its digest, so the
+/// terminal proof can be recorded before anything is sent.
+fn artifact_plan(
+    out_dir: &Path,
+    log_path: &Path,
+    (file_max, total_max): (u64, u64),
+) -> Result<Vec<(PathBuf, ArtifactRef)>, String> {
+    let report_path = out_dir.join("report.json");
+    let mut files: Vec<(PathBuf, String)> = vec![];
+    match std::fs::symlink_metadata(&report_path) {
+        Ok(meta) if !meta.is_file() => return Err("report.json is not a regular file".into()),
+        Ok(meta) if meta.len() > super::REPORT_MAX => {
+            return Err("report.json exceeds 1 MiB".into())
+        }
+        Ok(_) => files.push((report_path.clone(), "report.json".into())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("report.json: {err}")),
     }
     let mut tree: Vec<PathBuf> = vec![];
     collect_files(out_dir, &mut tree)?;
     tree.sort();
-    for path in &tree {
+    for path in tree {
+        if path == report_path {
+            continue; // already first
+        }
         let name = path
             .strip_prefix(out_dir)
             .map_err(|e| e.to_string())?
@@ -1279,28 +1355,46 @@ fn artifact_plan(out_dir: &Path, log_path: &Path) -> Result<Vec<(PathBuf, Artifa
             // A name is one component: a nested file keeps its path in it.
             .replace(['\\', '/'], "__")
             .replace(char::is_control, "_");
-        if name == "report.json" {
-            continue; // already first
-        }
-        plan.push((path.clone(), artifact_ref(path, &name)?));
+        files.push((path, name));
     }
     if log_path.is_file() {
-        plan.push((
-            log_path.to_path_buf(),
-            artifact_ref(log_path, "verifier.log")?,
+        files.push((log_path.to_path_buf(), CAPTURE.into()));
+    }
+    if files.len() > super::MAX_ARTIFACTS {
+        return Err(format!(
+            "the verifier left more than {} artifacts",
+            super::MAX_ARTIFACTS
         ));
     }
+    let mut names = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    let mut plan = vec![];
+    for (path, name) in files {
+        if !protocol::component(&name) {
+            return Err(format!("an artifact name is longer than 200 bytes: {name}"));
+        }
+        if !names.insert(name.clone()) {
+            return Err(format!("two outputs have the artifact name {name}"));
+        }
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("{name}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{name} is not a regular file"));
+        }
+        if meta.len() > file_max {
+            return Err(format!("artifact {name} exceeds the file limit"));
+        }
+        total = total.saturating_add(meta.len());
+        if total > total_max {
+            return Err("the artifacts exceed the attempt limit".into());
+        }
+        let reference = ArtifactRef {
+            sha256: registry_sha256(&path)?,
+            bytes: meta.len(),
+            name,
+        };
+        plan.push((path, reference));
+    }
     Ok(plan)
-}
-
-/// One artifact's honest reference: name, digest and size, measured once.
-fn artifact_ref(path: &Path, name: &str) -> Result<ArtifactRef, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?;
-    Ok(ArtifactRef {
-        name: name.to_string(),
-        sha256: registry_sha256(path)?,
-        bytes: meta.len(),
-    })
 }
 
 #[cfg(unix)]
@@ -1392,6 +1486,26 @@ fn registry_sha256(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_state_recorded_under_its_own_name_is_remembered() {
+        let root = crate::types::scratch_root().join(format!("latest-{}", uuid::Uuid::new_v4()));
+        for (dir, attempt, at) in [("a1", "a1", 1), ("workspace", "a2", 9)] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            let state = WorkerState {
+                attempt: attempt.into(),
+                phase: "terminal".into(),
+                updated_at: at,
+                ..Default::default()
+            };
+            std::fs::write(
+                root.join(dir).join("state.json"),
+                serde_json::to_vec(&state).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(latest_state(&root).unwrap().attempt, "a1");
+    }
 
     #[test]
     fn an_explicit_root_needs_no_default() {

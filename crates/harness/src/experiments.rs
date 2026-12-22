@@ -91,6 +91,15 @@ struct Snapshot {
     patch: String,
 }
 
+/// Add one revision of a variant.
+fn add_revision(variant: &mut Variant, revision: String, patch: String) -> Result<(), String> {
+    if variant.snapshots.len() >= SNAPSHOTS_MAX {
+        return Err("This variant has the most revisions it can hold.".into());
+    }
+    variant.snapshots.push(Snapshot { revision, patch });
+    Ok(())
+}
+
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value[key]
         .as_str()
@@ -153,6 +162,8 @@ const COMMENTS_MAX: usize = 200;
 const VARIANTS_MAX: usize = 16;
 const SNAPSHOTS_MAX: usize = 32;
 const RECORD_MAX: usize = 4 * 1024 * 1024;
+/// Comments and variants stop here, so that the owner's operations still fit.
+const SHARED_MAX: usize = 3 * 1024 * 1024;
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     let text = field(value, key)?;
@@ -257,6 +268,14 @@ fn read(conn: &Connection, project: &str, card: &str) -> Result<Option<Experimen
         .map_err(|_| "Card not found in project.")?;
     raw.map(|s| serde_json::from_str(&s).map_err(db))
         .transpose()
+}
+
+/// Save after a change that a contributor or an agent makes.
+fn save_shared(conn: &Connection, card: &str, experiment: &Experiment) -> Result<(), String> {
+    if serde_json::to_string(experiment).map_err(db)?.len() > SHARED_MAX {
+        return Err("The experiment record is full for comments and variants (3 MiB).".into());
+    }
+    save(conn, card, experiment)
 }
 
 fn save(conn: &Connection, card: &str, experiment: &Experiment) -> Result<(), String> {
@@ -670,6 +689,18 @@ impl Controller {
             if existing.is_some() {
                 return Err("Card already has a hypothesis.".into());
             }
+            let late: bool = tx
+                .query_row(
+                    "SELECT status IN ('review','done','canceled','archived')
+                        OR EXISTS(SELECT 1 FROM card_publications WHERE card=?1)
+                        FROM cards WHERE id=?1 AND project_id=?2",
+                    params![card, project],
+                    |r| r.get(0),
+                )
+                .map_err(db)?;
+            if late {
+                return Err("This card is in review, published or closed.".into());
+            }
             Experiment {
                 hypothesis: text(&request, "hypothesis")?.into(),
                 ..Default::default()
@@ -818,7 +849,7 @@ impl Controller {
                 }
             }
             #[cfg(not(target_os = "linux"))]
-            "artifact" | "approve" | "run" | "recover" | "cancel" => {
+            "artifact" | "approve" | "run" | "recover" | "cancel" | "attempt_reconcile" => {
                 return Err("Live experiments require a Linux controller.".into())
             }
             #[cfg(target_os = "linux")]
@@ -866,7 +897,10 @@ impl Controller {
                 let current: Vec<_> = attempts
                     .iter()
                     .filter(|r| {
-                        if r["policy_pin"].as_str() != exp.policy_pin.as_deref() {
+                        // An attempt that the owner closed measured nothing.
+                        if r["result"]["reconciled"] == true
+                            || r["policy_pin"].as_str() != exp.policy_pin.as_deref()
+                        {
                             return false;
                         }
                         let mut approved = r["contract"].clone();
@@ -923,6 +957,16 @@ impl Controller {
             }
             "variant" => {
                 let name = field(&request, "name")?;
+                if name.len() > 64
+                    || matches!(name, "." | "..")
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                {
+                    return Err(
+                        "A variant name has at most 64 letters, digits, '.', '_' or '-'.".into(),
+                    );
+                }
                 let patch = field(&request, "patch")?;
                 if patch.len() > PATCH_MAX {
                     return Err("The patch is larger than 256 KiB.".into());
@@ -934,13 +978,6 @@ impl Controller {
                 agents::workspace::check_patch(patch, approved)?;
                 if !exp.variants.contains_key(name) && exp.variants.len() >= VARIANTS_MAX {
                     return Err("This experiment has the most variants it can hold.".into());
-                }
-                if exp
-                    .variants
-                    .get(name)
-                    .is_some_and(|v| v.snapshots.len() >= SNAPSHOTS_MAX)
-                {
-                    return Err("This variant has the most revisions it can hold.".into());
                 }
                 let v = exp.variants.entry(name.into()).or_insert_with(|| Variant {
                     author: actor.id.clone(),
@@ -956,10 +993,7 @@ impl Controller {
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect();
-                v.snapshots.push(Snapshot {
-                    revision: revision.clone(),
-                    patch: patch.into(),
-                });
+                add_revision(v, revision.clone(), patch.into())?;
                 json!({"name":name,"revision":revision})
             }
             "replay" | "archive" => {
@@ -997,10 +1031,16 @@ impl Controller {
                 return runs::execute(self, &actor, job, op == "recover");
             }
             #[cfg(target_os = "linux")]
-            "cancel" => runs::cancel(&tx, card, field(&request, "id")?, &actor)?,
+            "cancel" => runs::cancel(self, &tx, card, field(&request, "id")?, &actor)?,
+            #[cfg(target_os = "linux")]
+            "attempt_reconcile" => runs::reconcile(self, &tx, card, &actor, &request)?,
             _ => return Err("Unknown experiment operation.".into()),
         };
-        save(&tx, card, &exp)?;
+        if matches!(op, "comment" | "variant") {
+            save_shared(&tx, card, &exp)?;
+        } else {
+            save(&tx, card, &exp)?;
+        }
         audit(&tx, card, &actor, op, detail.clone())?;
         tx.commit().map_err(db)?;
         Ok(detail)

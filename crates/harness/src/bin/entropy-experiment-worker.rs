@@ -27,6 +27,13 @@
 /// The real worker. Linux only, see the module note.
 #[cfg(target_os = "linux")]
 fn main() {
+    // First: no other process of this user can then read the memory or the
+    // environment, which holds the token of an outbound worker.
+    // SAFETY: PR_SET_DUMPABLE takes integers only.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        eprintln!("entropy-experiment-worker: cannot protect the process memory");
+        std::process::exit(harness::experiments::fleet::worker::EXIT_INTERNAL);
+    }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let code = match harness::experiments::fleet::worker::options_from_argv(&argv) {
         Ok(options) => harness::experiments::fleet::worker::run(options),

@@ -472,6 +472,9 @@ pub fn registration_view(root: &Path, record: &WorkerRecord) -> Value {
     if record.kind == WorkerKind::Local {
         view["unconfined_local"] = json!(record.unconfined_local);
     }
+    if record.kind == WorkerKind::Outbound {
+        view["endpoint"] = json!(super::transport::inbound_endpoint(root));
+    }
     if let Some(scratch) = &record.scratch {
         view["scratch"] = json!(scratch);
     }

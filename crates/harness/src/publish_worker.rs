@@ -381,9 +381,11 @@ impl Controller {
             &row.candidate_revision,
         )
         .and_then(|git| {
-            let conn = self.board.conn_for_events().map_err(|e| e.to_string())?;
+            let mut conn = self.board.conn_for_events().map_err(|e| e.to_string())?;
+            // One view of the records for all the checks.
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
             crate::experiments::publication_binding(
-                &conn,
+                &tx,
                 &card.project_id,
                 &card.id,
                 &row.candidate_revision,

@@ -128,6 +128,30 @@ fn verify_issuer(c: &Controller, grant: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// What a model is shown of one artifact: redacted text in bounded pages, or
+/// the description of a binary file. `offset` counts in the redacted text, so
+/// that no page can start inside a secret.
+fn artifact_view(blob: &[u8], offset: usize) -> Value {
+    let mut view = json!({"bytes":blob.len(),"sha256":fleet::artifacts::sha256_hex(blob)});
+    if blob.contains(&0) {
+        view["binary"] = json!(true);
+        return view;
+    }
+    let text = crate::traces::TraceStore::redact(&String::from_utf8_lossy(blob));
+    let mut start = offset.min(text.len());
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    view["offset"] = json!(start);
+    view["output"] = json!(&text[start..]);
+    let mut view = host_shell::model_output(view);
+    if view["truncated"] == true {
+        let shown = view["output"].as_str().map_or(0, str::len);
+        view["next_offset"] = json!(start + shown);
+    }
+    view
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +205,38 @@ mod tests {
         assert!(verify_issuer(&c, &grant).is_err());
         c.auth.remove_principal("issuer").unwrap();
         assert!(verify_issuer(&c, &grant).is_err());
+    }
+
+    #[test]
+    fn a_model_sees_redacted_bounded_artifact_text() {
+        let secret = "sk-test-abcdefghijklmnop1234567890";
+        let text = format!("token={secret}\n{}", "x".repeat(100_000));
+        let view = artifact_view(text.as_bytes(), 0);
+        assert!(!view.to_string().contains(secret), "{view}");
+        assert!(view.get("data").is_none());
+        assert!(view["output"].as_str().unwrap().len() <= 32 * 1024);
+        assert_eq!(view["truncated"], true);
+        // A later page is cut from the redacted text.
+        let next = view["next_offset"].as_u64().unwrap() as usize;
+        assert!(artifact_view(text.as_bytes(), next)["output"]
+            .as_str()
+            .unwrap()
+            .starts_with('x'));
+        let binary = artifact_view(&[0, 159, 146, 150], 0);
+        assert_eq!(binary["binary"], true);
+        assert!(binary.get("output").is_none() && binary.get("data").is_none());
+    }
+
+    #[test]
+    fn a_checkpoint_cannot_pass_the_revision_limit() {
+        let mut variant = super::super::Variant {
+            author: "a".into(),
+            snapshots: vec![],
+        };
+        for n in 0..32 {
+            super::super::add_revision(&mut variant, n.to_string(), "p".into()).unwrap();
+        }
+        assert!(super::super::add_revision(&mut variant, "33".into(), "p".into()).is_err());
     }
 }
 
@@ -273,11 +329,8 @@ impl Session<'_> {
         {
             return Err("Stale agent variant.".into());
         }
-        variant.snapshots.push(Snapshot {
-            revision: revision.clone(),
-            patch,
-        });
-        save(&tx, &task.card, &exp)?;
+        add_revision(variant, revision.clone(), patch)?;
+        save_shared(&tx, &task.card, &exp)?;
         audit(
             &tx,
             &task.card,
@@ -518,11 +571,22 @@ impl Session<'_> {
                 request["snapshot"] = json!(t.snapshot);
             }
             "artifact" => {
-                for key in ["id", "name", "offset"] {
+                for key in ["id", "name"] {
                     if let Some(value) = action.get(key) {
                         request[key] = value.clone();
                     }
                 }
+                // The operation checks access and integrity. The model sees
+                // redacted text, never the raw bytes.
+                request["offset"] = json!(0);
+                let found = self.c.experiment(self.token, &t.project, request)?;
+                let blob = fleet::artifacts::Store::open(&self.c.dir)
+                    .load_blob(field(action, "id")?, field(&found, "sha256")?)?;
+                let offset = action["offset"].as_u64().unwrap_or(0);
+                return Ok(artifact_view(
+                    &blob,
+                    usize::try_from(offset).unwrap_or(usize::MAX),
+                ));
             }
             "measure" => {
                 self.checkpoint(copy)?;

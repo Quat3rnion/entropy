@@ -85,8 +85,12 @@ impl Experiment {
                 "token":"fixture-credential-private","verifiers":{"loom":"a".repeat(64)}}}),
         )
         .unwrap();
+        // A hypothesis starts before the card reaches review.
+        let status = |sql: &str| board_sql(&c, sql, &[&card]);
+        status("UPDATE cards SET status='ready' WHERE id=?1");
         this.call(json!({"op":"create","card":card,"hypothesis":"Raise the value"}))
             .unwrap();
+        status("UPDATE cards SET status='review' WHERE id=?1");
         this.call(json!({"op":"variant","card":card,"name":"one","patch":PATCH}))
             .unwrap();
         let contract = json!({"baseline":this.flow.base,"worker":"w1","workload":"fixture",

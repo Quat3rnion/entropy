@@ -29,15 +29,24 @@ Replay checks the stored files and recomputes the results without executing the 
 
 To remove a hypothesis from a card, the project owner uses `{"op":"detach","card":"<card>"}`. A card with a winner or a run in progress cannot be detached. When a project turns experiments off, its records stay, but they do not block the approval or publication of a card. They apply again when the project turns experiments on.
 
-The controller limits each record: 4 KiB for a hypothesis, comment or summary, 200 comments, 16 variants, 32 revisions for each variant, 256 KiB for a patch and 4 MiB for the whole record. A patch can change only files that exist. To add a comment, you need the Operator role and a contributor or owner grant.
+The controller limits each record: 4 KiB for a hypothesis, comment or summary, 200 comments, 16 variants, 32 revisions for each variant, 256 KiB for a patch and 4 MiB for the whole record. A patch can change only files that exist. A variant name has at most 64 letters, digits, dots, underscores or hyphens. Comments and variants stop at 3 MiB, so that the owner can still approve and finish. To add a comment, you need the Operator role and a contributor or owner grant.
+
+### Close an attempt that has no result
+
+An attempt can end with an unknown outcome, for example after a controller restart or a lost connection. Entropy does not run it again. While it has no result, the card, its worker and the project stay locked.
+
+- If the run was never sent to the worker, `{"op":"cancel","card":"<card>","id":"<attempt>"}` closes it.
+- If the run was sent, the controller does not know whether the verifier still runs. Stop it on the worker or confirm that it ended. Then a controller Owner sends `{"op":"attempt_reconcile","card":"<card>","id":"<attempt>","evidence":"<what you checked>","verifier_stopped":true}`. The attempt is cancelled, its GPU time stays charged and its result cannot win.
+
+A verifier can leave at most 256 files. Each name has at most 200 bytes, `report.json` at most 1 MiB, and each file and the total have the fleet limits. Symbolic links are not artifacts. An output over a limit ends the attempt as failed.
 
 ### Worker trust
 
 The verifier is a program that you install and register by its SHA-256. It builds and runs the code of a variant. Treat that code as not trusted. The verifier is the only boundary around it: Entropy does not put the verifier in a sandbox.
 
-- A local worker runs on the controller host, as the controller user. The verifier and the code that it measures can read the controller's state, which includes secrets. The controller Owner must accept this at registration with `"unconfined_local": true`. A local worker that was registered without this value does not start until the Owner registers it again. Put its verifiers in `<state-dir>/experiments/scratch/verifiers`.
+- A local worker runs on the controller host, as the controller user. The verifier and the code that it measures can read the controller's state, which includes secrets. The controller Owner must accept this at registration with `"unconfined_local": true`. A local worker that was registered without this value does not start until the Owner registers it again. Put its verifiers in `<state-dir>/experiments/scratch/verifiers`. Create these directories with `install -d -m 700`: a worker refuses a root directory that other users can enter or write. The same applies to the directory of an SSH or outbound worker. A verifier must be a file inside the verifiers directory, not a link to another directory.
 - An SSH worker runs as the SSH user of the pinned host. The code can read what that user can read. Use an account that has no access to the controller. Its default directory is `.local/state/entropy-fleet` in the home of that user. Set `"scratch"` in the worker record to use a different absolute path.
-- An outbound worker runs as the user who starts it. Start it under an account that has no access to the controller. Give it the registered token in its environment, not as an argument. The worker help of the fleet command names the variable.
+- An outbound worker runs as the user who starts it. Start it under an account that has no access to the controller. Give it the registered token in its environment, not as an argument. The worker help of the fleet command names the variable. The endpoint value in the registration and list output is the value for `--endpoint`. It is `unix:<state-dir>/experiments/fleet/inbound.sock`, and a long state directory path needs no other setting. A TCP endpoint is for a trusted network only.
 
 The controller does not pass its environment to a worker, a help program or an SSH client.
 

@@ -131,6 +131,11 @@ pub enum Msg {
         baseline: String,
         gpu_seconds: u64,
         deadline: u64,
+        /// The controller's artifact limits. The worker applies them itself.
+        #[serde(default)]
+        file_max: u64,
+        #[serde(default)]
+        total_max: u64,
     },
     /// Abort the job, release the leases and hand off terminally.
     Cancel { attempt: String, reason: String },
@@ -340,6 +345,7 @@ pub(super) fn validate(msg: &Msg) -> Result<(), String> {
             Ok(())
         }
         Msg::Hello { worker, .. } if !id(worker) => refuse("worker id"),
+        Msg::Run { verifier, .. } if !id(verifier) => refuse("verifier name"),
         Msg::BundleDone { attempt, .. }
         | Msg::Run { attempt, .. }
         | Msg::Cancel { attempt, .. }
@@ -576,6 +582,15 @@ pub fn secrets_equal(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_cannot_name_a_verifier_outside_its_directory() {
+        for verifier in ["../sh", "/bin/sh", "a/b", "..", ""] {
+            let line = serde_json::json!({"type":"run","attempt":"a1","verifier":verifier,
+                "digest":"a".repeat(64),"workload":"w","baseline":"b","gpu_seconds":1,"deadline":2});
+            assert!(decode(&line.to_string()).is_err(), "{verifier:?}");
+        }
+    }
     use serde_json::json;
 
     #[test]
@@ -637,6 +652,8 @@ mod tests {
                 baseline: "3".repeat(40),
                 gpu_seconds: 10,
                 deadline: 1893456000,
+                file_max: 1,
+                total_max: 2,
             },
             Msg::Cancel {
                 attempt: "a1".into(),
@@ -873,6 +890,8 @@ mod tests {
             baseline: "b".into(),
             gpu_seconds: 1,
             deadline: 2,
+            file_max: 1,
+            total_max: 2,
         }
         .from_worker());
         assert!(Msg::Beat {

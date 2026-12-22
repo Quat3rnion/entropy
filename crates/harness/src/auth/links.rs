@@ -62,7 +62,25 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<(), String> {
              WHERE kind = 'reset' AND target_name = NEW.name;
          END;",
     )
-    .map_err(storage_error)
+    .map_err(storage_error)?;
+    // A table from before links had ids.
+    let has_id: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('auth_links') WHERE name='id')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    if !has_id {
+        db.execute_batch(
+            "BEGIN;
+             ALTER TABLE auth_links ADD COLUMN id TEXT NOT NULL DEFAULT '';
+             UPDATE auth_links SET id = lower(hex(randomblob(16)));
+             COMMIT;",
+        )
+        .map_err(storage_error)?;
+    }
+    Ok(())
 }
 
 /// What an owner can see of a pending link: never its secret or hash.
@@ -469,6 +487,30 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_table_without_ids_is_upgraded() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE auth_principals(name TEXT PRIMARY KEY, role TEXT);
+             CREATE TABLE auth_links (token_hash BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL,
+                 target_name TEXT NOT NULL, role TEXT NOT NULL, expires_at TEXT NOT NULL,
+                 bound_hash TEXT);
+             INSERT INTO auth_links VALUES (x'01','invite','a','viewer','2999-01-01T00:00:00Z',NULL);
+             INSERT INTO auth_links VALUES (x'02','invite','b','viewer','2999-01-01T00:00:00Z',NULL);",
+        )
+        .unwrap();
+        ensure_schema(&db).unwrap();
+        ensure_schema(&db).unwrap();
+        let ids: i64 = db
+            .query_row(
+                "SELECT count(DISTINCT id) FROM auth_links WHERE id <> ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ids, 2);
+    }
     use crate::auth::Session;
     use sha2::{Digest, Sha256};
     use std::{fs, path::PathBuf};
