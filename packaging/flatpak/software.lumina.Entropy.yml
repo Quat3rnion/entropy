@@ -21,12 +21,13 @@ modules:
   - name: entropy
     buildsystem: simple
     build-commands:
-      - cargo build --locked --offline --release -p entropy-server
+      - cargo build --locked --offline --release -p entropy-server -p harness --bin entropy-server --bin entropy-experiment-worker
       - cargo build --locked --offline --release -p entropy-desktop --features native
       - cd web && npm ci --offline --cache ../npm-cache --ignore-scripts
       - npm --prefix web run build
       - install -Dm755 target/release/entropy-desktop /app/bin/entropy-desktop
       - install -Dm755 target/release/entropy-server /app/bin/entropy-server
+      - install -Dm755 target/release/entropy-experiment-worker /app/bin/entropy-experiment-worker
       - install -Dm644 LICENSE /app/share/licenses/Entropy/LICENSE
       - install -Dm644 THIRD_PARTY_NOTICES.md /app/share/licenses/Entropy/THIRD_PARTY_NOTICES.md
       - mkdir -p /app/lib/Entropy/controller

@@ -65,24 +65,40 @@ pub struct LegacyBindingRow {
 
 pub struct SecretStore {
     cipher: Aes256Gcm,
+    external_key: bool,
     named: PathBuf,
 }
 
 impl SecretStore {
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let key = match std::env::var("ENTROPY_SECRET_KEY") {
-            Ok(value) => decode_env_key(&value)?,
-            Err(std::env::VarError::NotPresent) => {
-                open_key_file(dir).map_err(|err| format!("Cannot load secret.key: {err}"))?
-            }
+        let (key, external_key) = match std::env::var("ENTROPY_SECRET_KEY") {
+            Ok(value) => (decode_env_key(&value)?, true),
+            Err(std::env::VarError::NotPresent) => (
+                open_key_file(dir).map_err(|err| format!("Cannot load secret.key: {err}"))?,
+                false,
+            ),
             Err(std::env::VarError::NotUnicode(_)) => {
                 return Err("ENTROPY_SECRET_KEY must be hex or Base64".into());
             }
         };
         Ok(Self {
             cipher: Aes256Gcm::new(&key),
+            external_key,
             named: dir.join("secrets.db"),
         })
+    }
+
+    pub(crate) fn external_key(&self) -> bool {
+        self.external_key
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_external(dir: &Path) -> Self {
+        Self {
+            cipher: Aes256Gcm::new_from_slice(&[0x42; KEY_LEN]).unwrap(),
+            external_key: true,
+            named: dir.join("secrets.db"),
+        }
     }
 
     fn named_connection(&self) -> Result<rusqlite::Connection, String> {

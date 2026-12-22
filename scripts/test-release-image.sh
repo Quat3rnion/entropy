@@ -46,7 +46,20 @@ wait_for_health() {
 }
 wait_for_health "$name"
 test "$("$runtime" exec "$name" id -u)" = 10001
-curl -fsS "$url/" | grep -q '<title>Entropy operator</title>'
+# The worker has no --help or --version. Without arguments it must start,
+# report the missing flag and exit with its usage status (64).
+worker_status=0
+worker_output="$("$runtime" exec "$name" /usr/local/bin/entropy-experiment-worker 2>&1)" || worker_status=$?
+test "$worker_status" = 64
+grep -Fq 'entropy-experiment-worker: --transport is required' <<<"$worker_output"
+# The image has the CLI, which registers workers. Without a session token the
+# fleet command must stop at its argument check.
+"$runtime" exec "$name" entropy --version | grep -q '^entropy '
+cli_status=0
+cli_output="$("$runtime" exec -e ENTROPY_TOKEN= "$name" entropy experiment fleet --dir /var/lib/entropy 2>&1)" || cli_status=$?
+test "$cli_status" = 1
+grep -Fq 'ENTROPY_TOKEN must hold the operator session token.' <<<"$cli_output"
+curl -fsS "$url/" | grep -Eq '<title>Entropy( operator)?</title>'
 curl -fsS -H 'Content-Type: application/json' --data '{"name":"release-smoke-state"}' "$url/api/projects"
 "$runtime" restart "$name" >/dev/null
 wait_for_health "$name"

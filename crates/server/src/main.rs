@@ -159,6 +159,8 @@ fn run(
     ])?;
     let controller = Controller::open_for_platform(&dir, capacity, platform)
         .map_err(|err| format!("Cannot open controller state {}: {err}", dir.display()))?;
+    #[cfg(target_os = "linux")]
+    controller.start_experiment_listener()?;
     let pricing = controller.pricing.clone();
     // Advertise the controller where the server starts listening. An mDNS
     // failure is a warning, never a stop: the controller serves on without

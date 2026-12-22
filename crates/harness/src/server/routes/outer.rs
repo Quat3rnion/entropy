@@ -1439,6 +1439,18 @@ group! {
     PostAuthSetup {
         ("POST", "/api/auth/setup", Public, Json("Credentials"), "200", "AuthSession"),
     }
+    PostAuthLink {
+        ("POST", "/api/auth/links", Owner; signed_in; max_body_bytes [4096]),
+    }
+    PostAuthRedeem {
+        ("POST", "/api/auth/redeem", Public; max_body_bytes [8192]),
+    }
+    GetAuthLinks {
+        ("GET", "/api/auth/links", Owner, NoBody, "200", "AccountLinkList"; signed_in),
+    }
+    DeleteAuthLink {
+        ("DELETE", "/api/auth/links/{id}", Owner; signed_in),
+    }
     PostAuthLogout {
         ("POST", "/api/auth/logout", Viewer),
     }

@@ -36,7 +36,7 @@ done
 helpers=("$lib"/webkit2gtk-4.1/WebKit*Process "$lib"/*/webkit2gtk-4.1/WebKit*Process)
 [[ ${helpers[*]} == *WebKitWebProcess* && ${helpers[*]} == *WebKitNetworkProcess* ]]
 python3 "$root/scripts/appimage-libs.py" "$app"
-for bin in "$app"/usr/bin/entropy-{desktop,server} "${helpers[@]}"; do
+for bin in "$app"/usr/bin/entropy-{desktop,server,experiment-worker} "${helpers[@]}"; do
   [[ -f $bin && ! -L $bin ]]
   mv "$bin" "$bin.real"
   install -m755 "$work/launcher" "$bin"

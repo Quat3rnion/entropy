@@ -23,6 +23,11 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tiny_http::{Response, Server};
 
+// The experiment publication tests reuse this module's forge fixture.
+#[cfg(target_os = "linux")]
+#[path = "experiments/publication_tests.rs"]
+mod experiment_publication;
+
 const FIXTURE_ENV: &str = "CARD_FLOW_FIXTURE";
 const ORIGIN: &str = "ssh://git@git.space.home:2222/Quaternion/entropy.git";
 const BEFORE: &str = "pub const VALUE: u32 = 7;\n";

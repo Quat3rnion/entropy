@@ -10,22 +10,51 @@ use tiny_http::{Header, Response, Server};
 
 const FIXTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+// Setup and SQLite commits can take longer than a provider request. Keep
+// the listener alive until the test drops it, even on a failed chat.
+struct Requests {
+    server: std::sync::Arc<Server>,
+    recorded: mpsc::Receiver<Value>,
+}
+
+impl Requests {
+    fn recv(&self) -> Result<Value, mpsc::RecvTimeoutError> {
+        self.recorded.recv_timeout(FIXTURE_TIMEOUT)
+    }
+}
+
+impl Drop for Requests {
+    fn drop(&mut self) {
+        self.server.unblock();
+    }
+}
+
 /// Answer one request with `reply`, recording the request body.
-fn model(reply: Value) -> (String, mpsc::Receiver<Value>) {
-    let server = Server::http("127.0.0.1:0").unwrap();
+fn model(reply: Value) -> (String, Requests) {
+    model_turns(vec![reply])
+}
+
+fn model_turns(replies: Vec<Value>) -> (String, Requests) {
+    let server = std::sync::Arc::new(Server::http("127.0.0.1:0").unwrap());
     let url = format!("http://{}", server.server_addr());
     let (sender, receiver) = mpsc::channel();
+    let requests = Requests {
+        server: server.clone(),
+        recorded: receiver,
+    };
     std::thread::spawn(move || {
-        let Ok(Some(mut request)) = server.recv_timeout(FIXTURE_TIMEOUT) else {
-            return;
-        };
-        let _ = sender.send(serde_json::from_reader(request.as_reader()).unwrap());
-        let _ = request.respond(
-            Response::from_string(reply.to_string())
-                .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
-        );
+        for reply in replies {
+            let Ok(mut request) = server.recv() else {
+                return;
+            };
+            let _ = sender.send(serde_json::from_reader(request.as_reader()).unwrap());
+            let _ = request.respond(
+                Response::from_string(reply.to_string())
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+            );
+        }
     });
-    (url, receiver)
+    (url, requests)
 }
 
 fn answer() -> Value {
@@ -165,6 +194,49 @@ fn golden_tool_names() -> Vec<String> {
     GOLDEN.iter().map(|name| (*name).to_string()).collect()
 }
 
+#[test]
+fn handbook_search_is_advertised_only_after_experiment_opt_in() {
+    let call = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+        {"id":"call-1","type":"function","function":{"name":"handbook_search","arguments":json!({"target":"gfx1151","query":"LDS"}).to_string()}}
+    ]}}],"usage":{"prompt_tokens":10,"completion_tokens":3}});
+    let (url, requests) = model_turns(vec![call, answer()]);
+    let (controller, project, session) = fixture(&url, "handbook-tools");
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    controller
+        .experiment(
+            &owner.token,
+            &project,
+            json!({"op":"enable","enabled":true}),
+        )
+        .unwrap();
+    let controller = std::sync::Arc::new(controller);
+    chat(
+        &controller,
+        &project,
+        &session,
+        "What does LDS mean on gfx1151?",
+    );
+    assert!(tool_names(&requests.recv().unwrap())
+        .iter()
+        .any(|name| name == "handbook_search"));
+    let second = requests.recv().unwrap();
+    let result = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    for term in ["gfx1151", "LDS", "revision", "source", "snapshot"] {
+        assert!(result.contains(term), "{result}");
+    }
+}
+
 /// The default chat's visible tool set: the 56 tools of the 2026-12-07
 /// audit, the 13 controller-state read tools of t_ae5abd2c, the 5 local
 /// documentation cache tools of t_133241ca, the 4 skill lifecycle
@@ -264,29 +336,11 @@ fn chat_can_execute_a_state_read_tool() {
     let call = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
         {"id":"call-1","type":"function","function":{"name":"settings_show","arguments":"{}"}}
     ]}}],"usage":{"prompt_tokens":10,"completion_tokens":3}});
-    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", server.server_addr());
-    let (sender, receiver): (mpsc::Sender<Value>, mpsc::Receiver<Value>) = mpsc::channel();
-    std::thread::spawn(move || {
-        for reply in [call, answer()] {
-            let Ok(Some(mut request)) = server.recv_timeout(FIXTURE_TIMEOUT) else {
-                return;
-            };
-            let parsed: Value = serde_json::from_reader(request.as_reader()).unwrap();
-            let _ = sender.send(parsed);
-            let _ = request.respond(
-                Response::from_string(reply.to_string())
-                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
-            );
-        }
-    });
+    let (base, requests) = model_turns(vec![call, answer()]);
     let (controller, project, session) = fixture(&base, "chat-execute-tool");
     let controller = std::sync::Arc::new(controller);
     chat(&controller, &project, &session, "Show the project settings");
-    let mut seen = Vec::new();
-    while let Ok(request) = receiver.recv_timeout(std::time::Duration::from_millis(300)) {
-        seen.push(request);
-    }
+    let seen: Vec<_> = requests.recorded.try_iter().collect();
     assert_eq!(seen.len(), 2, "expected one tool turn and one answer turn");
     let messages = seen[1]["messages"].as_array().cloned().unwrap_or_default();
     let tool_result = messages.iter().any(|message| {

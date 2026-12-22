@@ -17,6 +17,7 @@ const FIX: &str = "pub fn add() -> i32 { 1 } // FIXED\n";
 const REGRESSION: &str = "grep -q FIXED app.rs";
 
 mod acp;
+mod experiments;
 #[cfg(test)]
 mod m100_tui;
 mod tui;
@@ -316,6 +317,11 @@ enum Cmd {
         body: String,
         #[arg(long, value_delimiter = ',')]
         recipients: Vec<String>,
+    },
+    /// Run authenticated experiment operations against local state.
+    Experiment {
+        #[command(subcommand)]
+        action: experiments::Action,
     },
     /// Fix a reproducible bug end-to-end and print the evidence bundle.
     Bugfix {
@@ -966,6 +972,7 @@ fn main() {
                 }
             }
         }
+        Cmd::Experiment { action } => experiments::run(action),
         Cmd::Bugfix {
             dir,
             adapter,

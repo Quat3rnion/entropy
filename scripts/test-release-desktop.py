@@ -40,6 +40,18 @@ def check_runtime(process):
     return found == {"entropy-desktop", "entropy-server", "WebKitWebProcess", "WebKitNetworkProcess"}
 
 
+def check_worker(command, env=None, lib=None):
+    """The worker has no --help; without arguments it must start and exit 64."""
+    env = dict(os.environ if env is None else env)
+    if lib:
+        env["LD_DEBUG"] = "libs"
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 64, (result.returncode, result.stderr)
+    assert "entropy-experiment-worker: --transport is required" in result.stderr, result.stderr
+    if lib:
+        assert f"calling init: {lib}/libc.so.6" in result.stderr, result.stderr
+
+
 def until(check, seconds=30):
     timeout = time.monotonic() + seconds
     while time.monotonic() < timeout:
@@ -110,6 +122,16 @@ def main():
             env = {**os.environ, **data_env}
             env["ENTROPY_BWRAP"] = scratch + "/missing-bwrap"
         log = Path(scratch) / "desktop.log"
+        if args.flatpak:
+            check_worker(["flatpak", "run", "--user", "--command=entropy-experiment-worker",
+                          "software.lumina.Entropy"])
+            print("The Flatpak experiment worker starts.")
+        elif args.appimage:
+            subprocess.run([command[0], "--appimage-extract"], cwd=scratch, check=True,
+                           stdout=subprocess.DEVNULL, timeout=120)
+            usr = Path(scratch).resolve() / "squashfs-root" / "usr"
+            check_worker([str(usr / "bin" / "entropy-experiment-worker")], lib=usr / "lib")
+            print("The AppImage experiment worker starts with the bundled loader and libc.")
 
         def start(options):
             with log.open("w") as out:

@@ -1,0 +1,162 @@
+[
+  {
+    "target": "gfx1151",
+    "kind": "vendor",
+    "title": "ISA scope: RDNA3.5 identity and instruction reference",
+    "body": "gfx1151 is the LLVM target for RDNA3.5 Ryzen APUs. The Ryzen AI Max 300 series, including the Ryzen AI Max+ 395 with Radeon 8060S, uses it. The Gorgon Halo 400 series (Radeon 8065S) also maps to gfx1151.\n\nAMD's primary instruction source is the RDNA3.5 Instruction Set Architecture Reference Guide, document 70649. It defines program state, scalar and vector ALU instructions, scalar, vector and flat memory operations, data-share operations, and microcode encodings.\n\nVerify every instruction question against this guide. Do not guess encodings from other RDNA generations; field legality varies by generation.",
+    "source": "https://docs.amd.com/v/u/en-US/rdna35_instruction_set_architecture ; PDF mirror https://gpuopen.com/download/rdna35_instruction_set_architecture.pdf ; ROCm GPU hardware specifications https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html",
+    "revision": "AMD ISA guide document 70649, dated 2024-07-23; ROCm docs 7.2.3 page dated 2026-02-20; both read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "vendor",
+    "title": "Wave operations: wave32, wave64 and the EXEC mask",
+    "body": "AMD hardware runs waves of 32 or 64 work-items. Both widths are valid on gfx1151; check which lane count your compiler produces before you reason about lane mapping.\n\nEvery wave carries an EXEC mask. Active lanes execute vector instructions. Dormant lanes treat them as NOPs. Scalar ALU instructions and vector compares can write the mask.\n\nVector compares return per-lane result bits to SGPRs. A work-group is a set of waves that share LDS and can synchronize with barriers. All waves of a work-group run on the same WGP.\n\nThe project's Loom rdna3 family builds wave32 kernels; do not mix wave64 assumptions into that code.",
+    "source": "RDNA3.5 ISA Reference Guide (70649), chapters 1-3; ROCm GPU hardware specifications (wavefront size column); loom-kb family.json (rdna3)",
+    "revision": "ISA guide 70649 dated 2024-07-23; ROCm docs 7.2.3 dated 2026-02-20; family.json sha256 8b1dd5e547a93c6f1bf9258f5a61b7afff20b8a0bd75cae56258075df700a725; all read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "vendor",
+    "title": "Registers: VGPR and SGPR files",
+    "body": "For the 40-CU Radeon 8060S (Ryzen AI Max+ PRO 395), AMD publishes a 768 KiB VGPR file and a 32 KiB SGPR file per device, with GFXIP version 11.5. Smaller gfx1151 SKUs (16 to 32 CUs) publish a 512 KiB VGPR file.\n\nThe ISA guide defines the scalar and vector register state and their encodings. Read the guide for register-class rules instead of importing rules from other families.\n\nCompiler-reported per-kernel VGPR and SGPR counts describe static allocation. They are not measured register pressure. Spill behavior needs disassembly or timing evidence.",
+    "source": "ROCm GPU hardware specifications, AMD Ryzen APUs table https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html ; RDNA3.5 ISA Reference Guide (70649)",
+    "revision": "ROCm docs 7.2.3 page dated 2026-02-20; ISA guide dated 2024-07-23; read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "vendor",
+    "title": "LDS and data share: banks, atomics, per-workgroup limit",
+    "body": "Each WGP has 128 KiB of LDS. It is organized as 64 banks of 512 entries of 4 bytes. It contains 64 integer atomic units for fast unordered atomics.\n\nA single work-group may allocate up to 64 KiB of LDS. The 64 KiB figure in project notes is this per-workgroup cap, not the WGP total.\n\nA 4 KiB GDS serves all WGPs. It provides 128 bytes per cycle of access and 2 integer atomic units. It supports append/consume circuits for compaction patterns.\n\nLDS sizing limits kernel design: large staging tiles reduce resident workgroups. Check the per-workgroup cap before you raise LDS per group.",
+    "source": "RDNA3.5 ISA Reference Guide (70649), sections 1.2.2.1 LDS and 1.2.2.2 GDS",
+    "revision": "ISA guide 70649 dated 2024-07-23; read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "vendor",
+    "title": "Cache hierarchy for the Radeon 8060S",
+    "body": "AMD publishes this hierarchy for the 40-CU gfx1151 part (Radeon 8060S): 32 KiB L0 vector cache and 16 KiB L0 scalar cache per CU, 32 KiB L0 instruction cache, 256 KiB graphics L1, 2 MiB L2, and 32 MiB Infinity Cache.\n\nThe 2 MiB L2 is small next to model weights. The 32 MiB Infinity Cache is the larger on-die fabric for this APU. Smaller gfx1151 SKUs publish no Infinity Cache row.\n\nTreat cache sizes as fixed design facts. The vendor pages give no hit-rate or eviction data, so measure traffic effects instead of assuming reuse.",
+    "source": "ROCm GPU hardware specifications, AMD Ryzen APUs table https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html",
+    "revision": "ROCm docs 7.2.3 page dated 2026-02-20; read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "vendor",
+    "title": "Memory topology: shared LPDDR, GPUVM, no dedicated VRAM",
+    "body": "gfx1151 APUs list VRAM as \"Dynamic + carveout\". The GPU and CPU share system LPDDR memory. There is no dedicated VRAM pool to allocate from.\n\nROCm documentation states that RDNA3.5 Ryzen APUs (gfx1150, gfx1151, gfx1152) handle memory access through GPU virtual memory (GPUVM).\n\nPer the ISA guide, the memory controller has direct access to device memory and to host-specified system memory, and it performs DMA functions for reads and writes.\n\nConsequences: host and device buffers share one RAM budget, and a kernel that allocates device memory competes with the host. State which side a buffer lives on.",
+    "source": "ROCm GPU hardware specifications (VRAM column); ROCm RDNA architecture / GPUVM note https://rocm.docs.amd.com/en/latest/reference/gpu-arch/rdna.html ; RDNA3.5 ISA Reference Guide (70649) section 1.2",
+    "revision": "ROCm docs 7.2.3 page dated 2026-02-20; RDNA page read 2026-12-17; ISA guide dated 2024-07-23"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "measured",
+    "title": "Matrix instructions: WMMA operands and accumulators, no FP8/FP4",
+    "body": "Project-verified capability record for RDNA3.5 WMMA: F16/BF16 operands with F16/BF16/FP32 accumulate, and IU8/IU4 operands with INT32 accumulate. There is no native FP8 or FP4 WMMA on RDNA3.5.\n\nhrx-system issue #3542 records an accumulator register-allocation inefficiency. It is not a missing capability.\n\nProject measurements use a 44 TFLOP/s BF16 WMMA reference. This matches the measured 85 W sustained rate of 43.8 TFLOP/s (see the WMMA ceiling entry). Do not treat 44 TFLOP/s as a vendor spec.\n\nThese facts come from the halo-infer-loom design record, not from an AMD document. The ISA guide is the authority for instruction encodings.",
+    "source": "halo-infer-loom/DESIGN.md (\"GFX1151 facts inherited from halo-infer\"; matrix reference usage)",
+    "revision": "DESIGN.md sha256 c80fa0da3f0987f3787c0fd62277ffa7e623ed18026ceb88a9c35a4c40993d86 (working tree over commit 0100cf37fd5c5207f4bd8feb5bab083540c6a755), read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "measured",
+    "title": "Frame machine and firmware profile (recorded 2026-12-16)",
+    "body": "frame is an AMD Ryzen AI Max+ 395 desktop (DMI product: Desktop, AMD Ryzen AI Max 300 Series) with Radeon 8060S. PCI ID 1002:1586, subsystem F111:000A, slot 0000:c3:00.0. VBIOS 113-STRXLGEN-001. Board BIOS 03.06, dated 2026-07-13. CPU microcode 0xb700037.\n\nKernel 7.3.4-arch1-2, boot id e8e025d5-673b-4f36-b982-45d5b80b28d0. KFD topology node 1 reports gfx_target_version 110501, fw_version 36 and sdma_fw_version 18. Firmware ships in package linux-firmware-amdgpu 20261124-1.\n\nRe-record this profile after any kernel, firmware or VBIOS change before quoting it.",
+    "source": "Tailor proof: frame.txt",
+    "revision": "frame.txt sha256 9212fde4f680037df0f48f6c53ca0ac484e999ebbc3349869deac48fcc7fe40a, captured 2026-12-16T23:12Z"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "measured",
+    "title": "Memory bandwidth measured on frame (stream read and HSA copy)",
+    "body": "A 512 MiB Loom streaming-read kernel (stream_read, eight 128-bit loads per lane, sum verified on CPU) measured 202.31 GB/s median and 200.61-206.29 GB/s range on frame (ticket gpu-f072d1e8; an earlier run under gpu-2a440045 gave 200.57 GB/s median).\n\nA 512 MiB HSA DMA copy measured 27.99 GB/s host to device and 19.21 GB/s device to host (ticket gpu-126906f4). That is a copy path, not the GPU compute read rate.\n\nA different DevLab Strix Halo runner measured 228 GB/s streaming read (loom-benchmark, run 44388427539). Do not mix machines. The 256 GB/s LPDDR5X figure is theoretical peak, not sustained.",
+    "source": "halo-infer-loom/DESIGN.md (\"Memory-throughput target\"); loom-kb device/rdna3/strix-halo/device.json roofline note",
+    "revision": "DESIGN.md sha256 c80fa0da3f0987f3787c0fd62277ffa7e623ed18026ceb88a9c35a4c40993d86; device.json sha256 d7213597f3275096ed0c59c409ce7d989a57bb0274468b3513a942fd0ae03301; read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "measured",
+    "title": "Sustained WMMA ceiling is power-limited (85 W vs 123 W)",
+    "body": "Sustained WMMA throughput on Strix Halo depends on the platform power limit, not the kernel. At the 85 W BIOS balanced limit, register-only random-f16 WMMA holds 43.8 TFLOP/s (DevLab run 44642983266; a local machine gave 42.6 at 2.29 GHz).\n\nAt the 123 W BIOS performance mode (GMKtec NucBox EVO-X2), the same test reaches 48.4 TFLOP/s at 2.59 GHz (measured 2026-11-19/20).\n\nConstant or zero operands run faster (52-57 TOPS) because the clock stays high. Feed compute benchmarks real weights and random activations.\n\nThe 59 TFLOP/s spec-sheet peak (40 CUs x 512 x 2.9 GHz) is never sustained. These runs were not on frame; re-measure before quoting a number for a specific machine.",
+    "source": "loom-kb device/rdna3/strix-halo/prefill.md (WMMA peak re-measured); device.json roofline power_modes",
+    "revision": "prefill.md sha256 9947de53bb5bfdc9a3fc649b6b278897580475ef5aa7dccb0adfedc795315390; device.json sha256 d7213597f3275096ed0c59c409ce7d989a57bb0274468b3513a942fd0ae03301; read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "measured",
+    "title": "Occupancy: HIP reports residency limits, not achieved occupancy",
+    "body": "On the gfx1151 stack used by the project, the HIP occupancy API reports active workgroup limits per multiprocessor. These are residency upper bounds, not measured occupancy.\n\nObserved limits varied widely by kernel: 4 workgroups per multiprocessor for 128-thread kernels using 27 KiB LDS, 64 for small 32-thread kernels with no LDS, and 12-16 for the large WMMA attention roots. Residency did not always track throughput: a dual-output projection with a higher reported limit still lost timing trials.\n\nTreat any reported limit as a bound. Confirm residency effects with paired timing, and never quote a residency number as achieved occupancy.",
+    "source": "halo-infer-loom/DESIGN.md (repeated residency-limit notes across kernel trials)",
+    "revision": "DESIGN.md sha256 c80fa0da3f0987f3787c0fd62277ffa7e623ed18026ceb88a9c35a4c40993d86 (working tree over commit 0100cf37), read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "measured",
+    "title": "RMSNorm kernel timing on frame (standalone proof, Dec 2026)",
+    "body": "Scope: weighted 1x2304 FP32 RMSNorm, BF16 rounding off, epsilon 1e-6, one group of 32 lanes, on frame device 30758, same boot, driver and HSA runtime.\n\nTimed as medians of trial medians in ns, around one synchronous HSA launch per call: baseline 7759.5 (7735-7775) and 7805 (7795-7815); candidate 5795.5 (5780-5801) and 5846 (5831-5851). Reduction: 25.31% and 25.10% across two confirmation sessions.\n\nAll 16 paired ratios were below 0.97. Both orders won. The worst confirmation guard slowdown was 0.5061% or less (2x2304). All bitwise checks passed.\n\nThis is a single-kernel result on one machine. It is not end-to-end inference throughput.",
+    "source": "Tailor proof: REPORT.md",
+    "revision": "REPORT.md sha256 c5fb8da1c342b9643707c084d54d5ef096c5cd04e1da5f49c82dd59608e9606e; baseline source 0100cf37fd5c5207f4bd8feb5bab083540c6a755; candidate patch sha256 8bb5a057d088bcd50002ec50af0243569cde73b047727f510faf6c19fd1a31fc"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "measured",
+    "title": "Drivers, provisioning and ROCm toolchain on frame",
+    "body": "Frame reported DRIVER=amdgpu on kernel 7.3.4-arch1-2 with linux-firmware-amdgpu 20261124-1. The worker reported ROCm 10.2.0 for the A/A run. The host inventory recorded rustc 1.99.1 (58cf8f9c3, LLVM 23.1.1).\n\nRead the KFD topology properties to identify the GPU. A failed modinfo lookup alone cannot identify the active driver or establish how it was built.",
+    "source": "Tailor proof: frame.txt and aa3/worker.log",
+    "revision": "frame.txt sha256 9212fde4f680037df0f48f6c53ca0ac484e999ebbc3349869deac48fcc7fe40a; aa3/worker.log sha256 d67e215cf2b54934d23bddf9095a4a56d77bbb4537f02fbfe720938501f5be1d"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "measured",
+    "title": "Loom SDK compatibility on frame (hrx-loom 0.3.0)",
+    "body": "hrx-loom 0.3.0 is installed at /arboretum/halo-infer-loom/.venv on frame. Recorded hashes: loom-compile 778ba60e59e28174f48ba0b3a364f1799d0ac4d67f05686a26949f9a5477dfc5, libloomc.so ca096ab447d6933337cd2591175516f32569fc282b1eccb331c619b2538ec61e. loom-compile has no --version flag; it exits with a FLAGS ERROR.\n\nA Loom SAXPY compiled through loomc ran on gfx1151 through one HSA queue, and all 257 values matched (hardware-verified dispatch).\n\nRecorded SDK limits, mostly from 0.1.0/0.2.0, so re-check each against 0.3.0: SSA encoding ids are 16 bits (ENCODING/004 past about 65,536 module values); loom-compile offers no assembly listing; kernel tests need a GPU (no CPU backend); scalar.expf requires <afn> on amdgpu; development builds do not share the released export ABI.",
+    "source": "Tailor proof: frame.txt; loom-kb topic/sdk.md; DESIGN.md (verified implementation facts)",
+    "revision": "frame.txt sha256 9212fde4f680037df0f48f6c53ca0ac484e999ebbc3349869deac48fcc7fe40a; sdk.md sha256 c5727e98bf27a6f2b25985612913d9c618f541301d7541d9a17a0bb6cba66a45; read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "procedure",
+    "title": "Confirm the GPU target and lease the GPU before any work",
+    "body": "1. Read /sys/class/kfd/kfd/topology/nodes/<n>/properties for every KFD node.\n2. Confirm gfx_target_version. On frame, node 1 reported 110501. Record fw_version and engine_clock with it.\n3. Confirm the device with the PCI ID and VBIOS strings from the same capture, not with the module name.\n4. Acquire the GPU through the resource queue. On frame, gpu has capacity 1.\n5. Record the lease ticket with every result you produce.\n6. Keep scratch, fixtures and artifacts under /arboretum.\n\nDo not run GPU work outside an authorized window, and do not rerun GPU work after a window ends without new authorization.",
+    "source": "Tailor proof: frame.txt (resource-queue status, KFD properties); halo-infer-loom/DESIGN.md (verification constraints)",
+    "revision": "frame.txt sha256 9212fde4f680037df0f48f6c53ca0ac484e999ebbc3349869deac48fcc7fe40a; DESIGN.md sha256 c80fa0da3f0987f3787c0fd62277ffa7e623ed18026ceb88a9c35a4c40993d86; read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "procedure",
+    "title": "Profiling and ISA inspection on gfx1151",
+    "body": "1. Time engine launches with the project's HALO_HSA_PROFILE=1 mode. It reports call counts and microseconds per labeled launch.\n2. Take rocprofv2 traces of steady decode for kernel and gap timing.\n3. Inspect compiled roots by disassembling the HSACO with ROCm's llvm-objdump. loom-compile offers no asm listing.\n4. Use HIP occupancy calls only for residency limits. They are upper bounds, not achieved occupancy.\n5. Count logical traffic (for example, packed weight bytes per visit) separately from time. Never present a bytes-over-time proxy as a DRAM-counter measurement.\n6. Check static ISA facts (WMMA counts, VGPR/SGPR/LDS, scratch) before timing any kernel change, and record the counts with the trial.",
+    "source": "halo-infer-loom/DESIGN.md (HALO_HSA_PROFILE, rocprofv2, ISA gates); loom-kb topic/sdk.md (tools limits, llvm-objdump workaround)",
+    "revision": "DESIGN.md sha256 c80fa0da3f0987f3787c0fd62277ffa7e623ed18026ceb88a9c35a4c40993d86; sdk.md sha256 c5727e98bf27a6f2b25985612913d9c618f541301d7541d9a17a0bb6cba66a45; read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "procedure",
+    "title": "Paired timing protocol for kernel comparisons",
+    "body": "The accepted protocol, from the December 2026 standalone proof:\n\n1. Use a fresh native timing control in each session. Run arms in AB/BA order with separate worker processes.\n2. Include embedded checks per arm (4) and two seeded input sets per shape.\n3. Run 8 paired samples per shape. Each arm gets 100 warmups and 501 individual samples per trial.\n4. Report medians of trial medians, with ranges. Apply a one-sided sign test at the decision threshold; with 8 pairs the minimum probability is 1/256 per session.\n5. Time each synchronous launch with CLOCK_MONOTONIC. Calls inside one trial are not independent trials.\n6. Keep qualification and attribution windows separate; do not pool timings across windows or machines.\n\nTiming is relative, not absolute calibration.",
+    "source": "Tailor proof: REPORT.md",
+    "revision": "REPORT.md sha256 c5fb8da1c342b9643707c084d54d5ef096c5cd04e1da5f49c82dd59608e9606e"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "procedure",
+    "title": "OS tuning notes for frame (clocks, NTP, counters)",
+    "body": "Recorded state on frame, 2026-12-16: clocksource is tsc (tsc, hpet and acpi_pm available). There are no /dev/ptp* or /dev/pps* devices and no /sys/class/ptp. rtc_cmos max user frequency is 64 Hz.\n\nNTP sync (2.arch.pool.ntp.org) showed offset -780 us, jitter 3.982 ms and precision 1 us at capture. Do not rely on NTP alignment for sub-millisecond timing. Use CLOCK_MONOTONIC around launches and paired windows.\n\nCPU IBS counters exist (ibs_fetch, ibs_op). No GPU counter stack was verified on frame. Keep kernel and userspace loads low during timing windows; the proof rejected contention cases on record.",
+    "source": "Tailor proof: frame.txt (clocksource, timedatectl, event sources); REPORT.md (contention rejection)",
+    "revision": "frame.txt sha256 9212fde4f680037df0f48f6c53ca0ac484e999ebbc3349869deac48fcc7fe40a; REPORT.md sha256 c5fb8da1c342b9643707c084d54d5ef096c5cd04e1da5f49c82dd59608e9606e"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "measured",
+    "title": "Known limitations and correctness gaps",
+    "body": "Hardware and platform: no FP8/FP4 WMMA on RDNA3.5; 64 KiB LDS cap per workgroup; sustained WMMA is capped by the 85 W platform limit (43.8 TFLOP/s measured); frame sustained read is about 202 GB/s, below the 256 GB/s theoretical peak; physical DRAM counters were unavailable, so all bandwidth percentages in project records are proxies.\n\nCorrectness, measured on frame with Q8_0: drift grows with prompt length. Long fixtures failed the two-fixture gate (max_abs 1.038-1.155, rel_rms 0.031-0.033) on both sides of the sliding-window wrap. The capital fixture keeps a CPU-oracle tolerance miss (about 0.65 max_abs, 0.023 rel_rms). The project BPE counts 1450 tokens for a 1448-token reference prompt.\n\nExpectations from tuned ports on Strix Halo: dense decode reached about 0.9 of the bandwidth roofline; end-to-end prefill reached about 0.25-0.33 of WMMA peak.",
+    "source": "halo-infer-loom/DESIGN.md (verified implementation facts; held-out validation); loom-kb device/rdna3/strix-halo/roofline.md; loom-kb device/rdna3/strix-halo/prefill.md",
+    "revision": "DESIGN.md sha256 c80fa0da3f0987f3787c0fd62277ffa7e623ed18026ceb88a9c35a4c40993d86; roofline.md sha256 189a280640037cd008eeea0131d704bd5cdb5d9b0a56defa331b42757d9886a1; prefill.md sha256 9947de53bb5bfdc9a3fc649b6b278897580475ef5aa7dccb0adfedc795315390; read 2026-12-17"
+  },
+  {
+    "target": "gfx1151",
+    "kind": "procedure",
+    "title": "Troubleshooting common gfx1151 and Loom failures",
+    "body": "- ENCODING/004 or \"source value %N has no target remap\": the module passed 65,536 SSA values and a 16-bit encoding id wrapped. Reorder encodings first (encodings_first) or split encoding kernels into library files under about 60,000 values. Only device-compiled kernels fail, so one GPU family can register while another does not.\n- \"modinfo amdgpu\" error: check DRIVER in the device uevent and read the KFD topology properties before diagnosing a missing driver.\n- loom-compile FLAGS ERROR on --version: the flag does not exist. Read the installed package METADATA for the version.\n- GPU contention: the resource queue rejects overlapping leases. Keep the rejection evidence; do not rerun inside a window you do not hold.\n- A control that did not qualify (for example aa3 in the December 2026 proof) must not be quoted as a result. SDK teardown failures are preserved separately (aa1/aa2).",
+    "source": "loom-kb topic/sdk.md (ENCODING/004, tools limits); Tailor proof: frame.txt (modinfo); REPORT.md (refusal, aa1/aa2, aa3)",
+    "revision": "sdk.md sha256 c5727e98bf27a6f2b25985612913d9c618f541301d7541d9a17a0bb6cba66a45; frame.txt sha256 9212fde4f680037df0f48f6c53ca0ac484e999ebbc3349869deac48fcc7fe40a; REPORT.md sha256 c5fb8da1c342b9643707c084d54d5ef096c5cd04e1da5f49c82dd59608e9606e"
+  }
+]

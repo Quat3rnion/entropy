@@ -371,7 +371,49 @@ impl Controller {
         {
             return Err(ForgeError::Read("This attempt has no publishable Git verification evidence. Abandon and run a new attempt.".into()));
         }
+        // Once the merge request is open, the sealed candidate is on the forge
+        // and the local target branch can move with other merges.
+        let opened = row.number.is_some();
+        let bound = crate::experiments::publication_git(
+            &self.board,
+            &card.project_id,
+            &card.id,
+            &row.candidate_revision,
+        )
+        .and_then(|git| {
+            let mut conn = self.board.conn_for_events().map_err(|e| e.to_string())?;
+            // One view of the records for all the checks.
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            crate::experiments::publication_binding(
+                &tx,
+                &card.project_id,
+                &card.id,
+                &row.candidate_revision,
+                &row.checks,
+                git.as_ref(),
+                !opened,
+            )
+        });
+        if matches!(&bound, Err(error) if error == crate::experiments::CHANGED) {
+            // Look again in the next pass. Nothing was sent.
+            row.poll_at = now + TimeDelta::seconds(5);
+            return Ok(None);
+        }
+        // A project that turned experiments off keeps no experiment check.
+        let checked = self
+            .board
+            .conn_for_events()
+            .map_err(|e| e.to_string())
+            .and_then(|conn| crate::experiments::project_enabled(&conn, &card.project_id));
+        let approved = bound.and_then(|pin| {
+            if checked? == false || pin.as_deref() == row.checks["experiment_preview"].as_str() {
+                Ok(pin.is_some())
+            } else {
+                Err("Experiment approval changed.".into())
+            }
+        });
         if row.secondary.is_some() {
+            approved.map_err(ForgeError::Read)?;
             return self.publish_secondary(card, row);
         }
         let (dest, sandbox) = self.publish_context(card, row)?;
@@ -379,6 +421,12 @@ impl Controller {
         let forge = forge.as_ref();
         row.poll_at = now + TimeDelta::seconds(5);
         if matches!(row.state, State::Requested | State::Pushing) {
+            let experiment = approved.map_err(ForgeError::Read)?;
+            if experiment && !opened && forge.base(&dest)? != row.base_revision {
+                return Err(ForgeError::Read(
+                    "Experiment target moved. Remeasure before publishing.".into(),
+                ));
+            }
             // Reloads after a crash resume lookup and use the same source ref.
             row.state = State::Pushing;
             self.board
@@ -394,6 +442,10 @@ impl Controller {
             return Err(ForgeError::Read(format!(
                 "PR #{number} no longer points to the verified candidate."
             )));
+        }
+        // A merge or close that the forge already did is recorded as it is.
+        if status.terminal_outcome().is_none() {
+            approved.map_err(ForgeError::Read)?;
         }
         if let Some(outcome) = status.terminal_outcome() {
             let disposition = card_change(CardContext::Publication, &outcome);
@@ -889,6 +941,20 @@ impl Controller {
         sandbox: &Sandbox,
         base: &str,
     ) -> Result<(), ForgeError> {
+        if row.checks.get("experiment_preview").is_some()
+            && self
+                .board
+                .conn_for_events()
+                .map_err(board_error)
+                .and_then(|conn| {
+                    crate::experiments::project_enabled(&conn, &card.project_id)
+                        .map_err(ForgeError::Read)
+                })?
+        {
+            return Err(ForgeError::Read(
+                "Experiment target moved. Automatic rebuild is not permitted.".into(),
+            ));
+        }
         if !valid_sha(base) {
             return Err(ForgeError::Read(
                 "The forge returned an invalid target revision.".into(),

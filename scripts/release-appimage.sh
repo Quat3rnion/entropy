@@ -11,9 +11,11 @@ input=crates/desktop/bundle-input
 test ! -e "$input"
 mkdir "$input"
 trap 'rm -rf "$root/$input"' EXIT
-cargo build --locked --release -p entropy-server
+cargo build --locked --release -p entropy-server -p harness \
+  --bin entropy-server --bin entropy-experiment-worker
 triple="$(rustc --print host-tuple)"
 install -s "$CARGO_TARGET_DIR/release/entropy-server" "$input/entropy-server-$triple"
+install -s "$CARGO_TARGET_DIR/release/entropy-experiment-worker" "$input/entropy-experiment-worker-$triple"
 npm --prefix web ci --ignore-scripts
 npm --prefix web run build
 cd crates/desktop

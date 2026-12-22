@@ -248,6 +248,32 @@ impl Api {
             ..
         } = *call;
         match operation {
+            // The card inspector reads this on every card. A 401 ends the panel's
+            // sign-in state, so with sign-in off a request without a session gets
+            // a disabled status. With sign-in on, the route gate answers 401.
+            ProjectExperiment if method == "GET" && call.token.is_none() => ok(json!({
+                "enabled":false,"role":null,"can_enable":false,"can_edit":false,"can_approve":false
+            })),
+            ProjectExperiment => {
+                let request = if method == "GET" {
+                    json!({"op":"status"})
+                } else {
+                    let Ok(request) = serde_json::from_str(body) else {
+                        return bad("Expected an experiment request.");
+                    };
+                    request
+                };
+                match self
+                    .controller
+                    .experiment(call.token.unwrap_or_default(), parts[2], request)
+                {
+                    Ok(value) => ok(value),
+                    Err(error) if error.starts_with("Forbidden:") => {
+                        (403, json!({"error": error}).to_string())
+                    }
+                    Err(error) => bad(&error),
+                }
+            }
             GetResources | PutResourceSettings | PutResourceCapacity | DeleteResource
             | CancelResourceTicket => {
                 #[derive(serde::Deserialize)]
@@ -1541,6 +1567,51 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            PostAuthLink => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Issue {
+                    name: String,
+                    role: crate::auth::Role,
+                    reset: bool,
+                }
+                let Ok(issue) = serde_json::from_str::<Issue>(body) else {
+                    return bad("Expected a name, role and reset flag.");
+                };
+                match self.controller.issue_account_link(
+                    token.unwrap_or_default(),
+                    &issue.name,
+                    issue.role,
+                    issue.reset,
+                ) {
+                    Ok(link) => ok(json!({"link":link})),
+                    Err(error) => bad(&error),
+                }
+            }
+            PostAuthRedeem => {
+                let data = payload();
+                let (Some(link), Some(password)) =
+                    (data["link"].as_str(), data["password"].as_str())
+                else {
+                    return bad("Expected a link and a new password.");
+                };
+                match self.controller.redeem_account_link(link, password) {
+                    Ok(()) => ok(json!({"redeemed":true})),
+                    Err(_) => bad("This link or password is not valid."),
+                }
+            }
+            GetAuthLinks => match auth.pending_links(token.unwrap_or_default()) {
+                Ok(links) => ok(json!(links)),
+                Err(error) => bad(&error),
+            },
+            DeleteAuthLink => match self
+                .controller
+                .revoke_account_link(token.unwrap_or_default(), parts[3])
+            {
+                Ok(true) => ok(json!({"revoked":true})),
+                Ok(false) => not_found("Link not found."),
+                Err(error) => bad(&error),
+            },
             PostAuthLogout => {
                 if let Some(token) = token {
                     if auth.revoke(token).is_err() {
@@ -1971,6 +2042,9 @@ impl Api {
             timer.pass(&docs, || {
                 if let Err(err) = docs.sweep_docs_jobs() {
                     eprintln!("docs job sweep failed: {err}");
+                }
+                if let Err(err) = docs.sweep_handbooks() {
+                    eprintln!("handbook refresh sweep failed: {err}");
                 }
             });
             std::thread::sleep(std::time::Duration::from_secs(15));

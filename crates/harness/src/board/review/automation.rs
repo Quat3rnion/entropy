@@ -1146,6 +1146,14 @@ impl Board {
                 None
             }
         };
+        // Git for an experiment card runs before the lock.
+        let git = match &verdict {
+            Ok(verdict) if verdict.decision == Decision::Approve => {
+                crate::experiments::review_git(self, &claim.admission.card_id)
+                    .map_err(BoardError::ReviewConflict)?
+            }
+            _ => None,
+        };
         let mut db = self.lock()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1189,9 +1197,14 @@ impl Board {
                 Projection::NeedsOperator,
                 "The reviewer did not return a valid verdict.",
             ),
-            (Some(checked), Ok(verdict)) => {
-                project_verdict(&tx, checked.sealed, &claim, verdict, destination)?
-            }
+            (Some(checked), Ok(verdict)) => project_verdict(
+                &tx,
+                checked.sealed,
+                &claim,
+                verdict,
+                destination,
+                git.as_ref(),
+            )?,
         };
         finish(
             &tx,
@@ -1359,6 +1372,7 @@ fn project_verdict(
     claim: &Claim,
     verdict: &Verdict,
     destination: Option<crate::forge::Destination>,
+    git: Option<&crate::experiments::GitFacts>,
 ) -> Result<(Projection, &'static str), BoardError> {
     match verdict.decision {
         Decision::NeedsInput => Ok((
@@ -1432,6 +1446,23 @@ fn project_verdict(
                     "Project policy prohibits forge publication.",
                 ));
             }
+            // A refusal here must settle the claim, not leave it without a result.
+            if crate::experiments::publication_binding(
+                db,
+                &checked.card.project_id,
+                &checked.card.id,
+                &checked.snapshot.revision,
+                &checked.snapshot.checks,
+                git,
+                true,
+            )
+            .is_err()
+            {
+                return Ok((
+                    Projection::NeedsOperator,
+                    "The experiment does not permit publication of this candidate.",
+                ));
+            }
             let note = &verdict.rationale;
             let source = if claim.admission.manual {
                 "Manual"
@@ -1456,6 +1487,7 @@ fn project_verdict(
                 &checked.snapshot,
                 destination,
                 None,
+                git,
             )?;
             Ok((
                 if policy == Policy::PatchOnly {

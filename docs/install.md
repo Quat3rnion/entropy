@@ -10,8 +10,8 @@ and npm. The Linux runtime needs Git and uses embedded SQLite by default.
 PREFIX=/opt/entropy ENTROPY_STATE_DIR=/var/lib/entropy ./scripts/install.sh
 ```
 
-The script builds release binaries, installs `entropy` and `entropy-server`,
-builds and installs the panel, creates the state directory, and writes a
+The script builds release binaries, installs `entropy`, `entropy-server` and
+`entropy-experiment-worker`, builds and installs the panel, creates the state directory, and writes a
 systemd unit. Start with:
 
 ```sh
@@ -31,6 +31,22 @@ any project workspaces.
 To install a tagged Linux tarball, extract it and run
 `bash scripts/install.sh` from the extracted directory. The script uses
 the supplied binaries and does not build them again.
+
+### Experiment worker
+
+The installer puts `entropy-experiment-worker` and the `entropy` CLI in
+`$PREFIX/bin`. The tarball and the container image contain both. The AppImage
+and the Flatpak contain the worker but not the CLI. The Android and Windows
+packages contain neither.
+
+Register a worker with `entropy experiment fleet --dir <state-dir>`, with an
+Owner session token in `ENTROPY_TOKEN` and a JSON request on standard input.
+A local worker needs `"unconfined_local":true`. On a host without a
+`resource-queue` program, set `"queue":"none"`. Scratch files for a local
+worker are in `<state-dir>/experiments/scratch`. An SSH host needs the same
+CPU architecture and glibc 2.39 or later. See
+[Experiment worker](../INSTALL.md#experiment-worker) for the requests and the
+limits of each package.
 
 ### Select repository map parsers
 

@@ -14,7 +14,8 @@ mkdir -p "$tree/scripts" "$tree/bin" "$tree/web/dist"
 cp scripts/install.sh "$tree/scripts/install.sh"
 printf 'fake-server\n' > "$tree/bin/entropy-server"
 printf 'fake-cli\n' > "$tree/bin/entropy"
-chmod 0755 "$tree/bin/entropy-server" "$tree/bin/entropy"
+printf 'fake-worker\n' > "$tree/bin/entropy-experiment-worker"
+chmod 0755 "$tree/bin/entropy-server" "$tree/bin/entropy" "$tree/bin/entropy-experiment-worker"
 printf '<!doctype html>\n' > "$tree/web/dist/index.html"
 
 run_lane() {
@@ -28,6 +29,11 @@ run_lane() {
 run_lane
 [ -x "$scratch/prefix/bin/entropy-server" ] && [ -x "$scratch/prefix/bin/entropy" ] || {
   echo 'Expected the prebuilt binaries in PREFIX/bin.' >&2
+  exit 1
+}
+[ -x "$scratch/prefix/bin/entropy-experiment-worker" ] &&
+  cmp -s "$tree/bin/entropy-experiment-worker" "$scratch/prefix/bin/entropy-experiment-worker" || {
+  echo 'Expected the prebuilt experiment worker in PREFIX/bin.' >&2
   exit 1
 }
 [ -s "$scratch/prefix/web/index.html" ] || {
