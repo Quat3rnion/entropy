@@ -9,7 +9,8 @@ ACP. It sends diagnostics to standard error.
 
 Install `entropy-cli` on the machine that runs Zed. Start the controller and
 configure a provider and an `orchestrator` model route. Enroll the project.
-If sign-in is on, use a session token with the Operator role or higher.
+If sign-in is on, use a session token with the Operator role or higher. A token
+ends after 30 days without use; then sign in again.
 
 Add a [custom external agent](https://zed.dev/docs/ai/external-agents#custom-agents)
 to your Zed settings:

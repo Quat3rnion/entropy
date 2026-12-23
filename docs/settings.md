@@ -26,6 +26,7 @@ Entropy does not resend a request that may have run.
 | Agents | Orchestrator singleton, global and project definitions, and model routes with ordered fallbacks. |
 | Tool permissions | Per-agent default, ordered rules and approval decisions. |
 | Providers | Provider fields, auth source, protocol, test, discovered models and enabled state. |
+| Forge activity | Project setting. Polling, and who can guide a run: accounts with write access (default), listed people, or anyone. The panel warns about anyone. See [who can guide a run](git-and-gitlab.md#forge-activity-and-who-can-guide-a-run). |
 | Extensions | Catalog, trust and install, enable/disable, configuration and removal. Editing config does not change trust. |
 | Schedules | Card and prompt targets, interval and daily cadence, run now, run all due, enable and delete. Agents' schedules appear here. |
 | Notifications | List and mark read. This is an action surface, not configuration. |

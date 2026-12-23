@@ -40,7 +40,7 @@ This page lists operator-facing environment variables and profile defaults. Set 
 
 The installer uses `PREFIX=/opt/entropy`, `ENTROPY_USER=entropy`, and `ENTROPY_SKIP_SYSTEM=0` by default. `ENTROPY_LOG_DIR` defaults to `/var/log/entropy`; `ENTROPY_BIN` defaults to `$PREFIX/bin/entropy-server` for backup scripts.
 
-The CLI uses `ENTROPY_URL=http://127.0.0.1:8080` by default. `ENTROPY_TOKEN` and `ENTROPY_SESSION_COOKIE` are optional; the token takes precedence. ACP supports `ENTROPY_ACP_PROJECT`, `ENTROPY_ACP_PROFILE`, and `ENTROPY_ACP_PROVIDER`; the profile defaults to `general`.
+The CLI uses `ENTROPY_URL=http://127.0.0.1:8080` by default. `ENTROPY_TOKEN` and `ENTROPY_SESSION_COOKIE` are optional; the token takes precedence. A sign-in token ends after 30 days without use. ACP supports `ENTROPY_ACP_PROJECT`, `ENTROPY_ACP_PROFILE`, and `ENTROPY_ACP_PROVIDER`; the profile defaults to `general`.
 
 For provider credentials, select the host environment variable in the provider settings.
 

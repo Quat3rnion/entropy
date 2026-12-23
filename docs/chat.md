@@ -41,6 +41,14 @@ model, or a saved route. The next message uses that choice in the current
 chat. This does not change the provider default or a saved route, or resend
 an earlier message. A profile with its own model keeps that binding.
 
+Text that you type before a chat session exists stays in the browser tab, and
+goes with the session that you then start. **New chat** keeps the saved draft
+of a session. Only **Discard draft** deletes it.
+
+Text that the agent writes next to tool calls stays in its history. The
+transcript records it with the role `assistant_progress`, and Chat shows it in
+its place among the tool calls.
+
 Drag the divider above the message box up to make more room for your draft.
 Drag it down to make more room for the conversation. With the divider in
 focus, use the Up and Down arrow keys. Press Enter to reset its height.

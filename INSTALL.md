@@ -1,4 +1,4 @@
-# Install Entropy v0.5.0
+# Install Entropy v0.5.1
 
 Use Linux x86-64 for the container, AppImage, Flatpak, or tarball. The
 GitHub tarball requires glibc 2.39 or later. The AppImage includes its own
@@ -37,7 +37,7 @@ Compare the key line in `entropy-tag-check/.github/allowed_signers` with
 [the SSH signing key](SECURITY.md#ssh-tag-key). Stop if they do not match.
 
 ```sh
-export TAG=v0.5.0
+export TAG=v0.5.1
 git -C entropy-tag-check -c gpg.ssh.allowedSignersFile=.github/allowed_signers \
   verify-tag "refs/tags/$TAG"
 ```
@@ -64,7 +64,7 @@ installer. For the container, use the separate Cosign steps. Check the tag first
    release. Set `ASSET` to the exact name from the procedure you select.
 
    ```sh
-   export TAG=v0.5.0
+   export TAG=v0.5.1
    export REPO=Quat3rnion/entropy
    mkdir -p "$HOME/entropy-downloads/$TAG"
    cd "$HOME/entropy-downloads/$TAG"
@@ -270,7 +270,7 @@ a directory below `$DATA`.
    the exact digest from the notes and record that it was not signed:
 
    ```sh
-   export TAG=v0.5.0
+   export TAG=v0.5.1
    notes="$(gh release view "$TAG" --repo Quat3rnion/entropy --json body --jq .body)" &&
      grep -Fxq 'Container image signature: unsigned (private rehearsal).' <<< "$notes" &&
      ref="$(sed -n 's/^Container image digest: \([^ ]*\)[.]$/\1/p' <<< "$notes")" &&
@@ -285,7 +285,7 @@ a directory below `$DATA`.
    controller.
 
    ```sh
-   export TAG=v0.5.0
+   export TAG=v0.5.1
    image=ghcr.io/quat3rnion/entropy
    cosign verify \
      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -500,7 +500,7 @@ services.
    `entropy-experiment-worker`, the web panel and the scripts.
 
    Expected: the installer says `install complete` and the CLI prints
-   `entropy 0.5.0`. Keep the extracted directory for the backup scripts.
+   `entropy 0.5.1`. Keep the extracted directory for the backup scripts.
 
 3. Start the service in the foreground. Use a different free loopback port
    in `ENTROPY_LISTEN` if `8080` is in use.
@@ -575,7 +575,7 @@ services.
    ```
 
    Expected: the verifier prints the signing certificate. Compare its
-   SHA-256 digest with the fingerprint in the [GitHub release notes](https://github.com/Quat3rnion/entropy/releases/tag/v0.5.0).
+   SHA-256 digest with the fingerprint in the [GitHub release notes](https://github.com/Quat3rnion/entropy/releases/tag/v0.5.1).
    Stop if the signature is not valid or the fingerprints do not agree.
    Then install the app on the one connected device.
 
@@ -686,6 +686,7 @@ services.
    Until an owner exists, the first caller can create it.
    Open the web panel or use the open application. On a new controller,
    the operator must select a name and password and create the first owner.
+   The password needs at least 12 characters.
    If the panel opens with sign-in off, use **Control Center > Access**
    to create the owner, then select **Turn sign-in on** and confirm.
    If the controller already has an owner, sign in with an existing
@@ -783,9 +784,11 @@ services.
   controller links in publication output. `ENTROPY_PLUGIN_JCO` is an
   optional absolute path for JavaScript plugin packaging.
 - `ENTROPY_GITLAB_API`, `ENTROPY_GITLAB_WEB`, and `ENTROPY_FORGE_CALL_TIMEOUT_MS`
-  override forge connection defaults. Use project-scoped credentials.
+  set forge connections. The GitLab variables have no default: set both to use
+  a token from the controller environment. Use project-scoped credentials.
 - `ENTROPY_URL`, `ENTROPY_TOKEN`, and `ENTROPY_SESSION_COOKIE` configure
-  CLI connections. Keep the token and cookie private. `ENTROPY_ACP_PROJECT`,
+  CLI connections. Keep the token and cookie private. A token ends after 30
+  days without use; then sign in again. `ENTROPY_ACP_PROJECT`,
   `ENTROPY_ACP_PROFILE`, and `ENTROPY_ACP_PROVIDER` select the enrolled
   project, agent profile, and provider for an ACP editor session. `PREFIX`,
   `ENTROPY_USER`, and `ENTROPY_SKIP_SYSTEM` are installer options.

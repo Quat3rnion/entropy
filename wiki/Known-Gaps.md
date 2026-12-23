@@ -18,3 +18,5 @@ The M8.4 release gate remains open. Use the release only for evaluation, keep a 
 See the complete [v0.1.0 release notes](https://github.com/Quat3rnion/entropy/blob/main/docs/release-notes/v0.1.0.md) and its [qualification plan](https://github.com/Quat3rnion/entropy/blob/main/docs/plan.md).
 
 For the limits of the experiment workflow, see the [v0.5.0 release notes](https://github.com/Quat3rnion/entropy/blob/main/docs/release-notes/v0.5.0.md).
+
+For the limits of the current pre-release, see the [v0.5.1 release notes](https://github.com/Quat3rnion/entropy/blob/main/docs/release-notes/v0.5.1.md#known-limits).

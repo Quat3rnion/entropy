@@ -52,7 +52,7 @@ or when you need the controller to enforce HTTPS and refuse redirects.
 The controller reads events of linked GitHub and GitLab items. Every event
 shows in the card activity. The project's mode selects which events can also
 queue text for a running agent or return a card to Ready. Other events notify
-the operator.
+the operator. Set the mode in the panel under **Forge activity**.
 
 | Mode | Events that can guide a run |
 | --- | --- |
@@ -66,8 +66,9 @@ the operator.
   and reopen events. In `collaborators` mode these events only notify.
 - Events of the account that the controller uses to read the forge are not
   shown, so that Entropy does not answer itself.
-- The feed does not read Gitea or Forgejo. For a forge that does not state
-  author access, use `listed`.
+- The feed reads GitHub and GitLab only. It does not read Gitea or Forgejo.
+- A GitHub organization member or collaborator can have read-only access. To
+  name the exact people, use `listed`.
 - A project that had the allowlist off now uses `collaborators`. A project
   that had it on uses `listed`.
 

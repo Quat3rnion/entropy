@@ -451,6 +451,15 @@ local adapter runs without outbound access. A local-only project refuses any
 hosted fallback; an offline project refuses all hosted inference and network
 tools. Tool egress is configured independently from inference routing.
 
+## Workstation overlay limit
+
+A workstation overlay holds at most 100,000 entries. The agent gets a warning
+at 80,000. If the merge of a run takes the overlay over this limit or over the
+workstation quota, the controller refuses the merge. It does not keep the
+installs of that run, and later runs work. If the overlay is already over a
+limit, runs cannot start. An Admin or Owner must then reset the overlay on the
+**Workstations** page.
+
 ## One-time sandbox installs on Linux
 
 Use `request_install` when an agent needs a tool in its persistent project

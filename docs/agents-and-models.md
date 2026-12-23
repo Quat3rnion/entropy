@@ -21,6 +21,16 @@ project.
 A project agent is available only in the selected project. The create
 actions do not replace existing definitions or change the orchestrator.
 
+An edit in the panel names the definition that you opened. If another person
+changed it, the controller refuses the save. Your text stays, and you choose
+what to keep. For the API field `before_revision`, see the
+[API reference](api-reference.md).
+
+An external (ACP) agent gets only the environment variables that its record
+names in `env_names`. Entropy masks their values in transcripts and streams.
+It does not mask a value shorter than 8 characters or the path of an existing
+folder.
+
 API:
 
 | Method | Path | Purpose |
@@ -111,6 +121,11 @@ tool and resource matches when the request has a recognized resource and scope.
 A project approval adds an Allow rule to the agent's policy for that project.
 Remove or reorder the rule in Tool permissions. These decisions do not replace
 the agent's `tool_allow` list or the project's sandbox rules.
+
+Built-in plan roles are not stored agents. They run under the permission rules
+of `worker`, and show as `worker` in traces, usage and approval requests. An
+Ask waits 45 seconds on the Permissions page, then counts as a denial. An extra
+plan role runs under the rules of its own agent.
 
 When board tools are permitted, create, update, comment, link, and ordinary
 moves follow the profile's tool permissions. In the default Allow policy,

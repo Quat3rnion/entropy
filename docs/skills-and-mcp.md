@@ -17,6 +17,11 @@ A skill is stored as a catalog record. `config.instructions` holds a SKILL.md
 document with YAML frontmatter. `name` and `description` are required. An
 operator must trust and enable a skill before it is active.
 
+Before you approve a skill, read its exact source. An unapproved skill and a
+registry preview open on the whole SKILL.md, with the front matter. Hidden and
+direction-changing characters show as marks. The rendered view can leave out
+text, for example link definitions.
+
 An active skill is used in two ways:
 
 - A chat message that names it with `$skill-name` loads its instructions into

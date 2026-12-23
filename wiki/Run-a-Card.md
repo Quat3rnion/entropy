@@ -95,6 +95,10 @@ name `chromium-headless-shell`, and the revision in the project's pinned
 with the returned install root for the browser test. An approved install is not a
 test result. Run the test again.
 
+## Workstation limits
+
+A workstation overlay holds at most 100,000 entries, and the agent gets a warning at 80,000. The controller does not keep the installs of a run that takes the overlay over the limit. If the overlay is already over the limit, an Admin or Owner must reset it on the **Workstations** page.
+
 ## Restore a workstation
 
 On a Linux controller, open **Workstations** in the project. Use **Take snapshot** to save the agent's home and overlay. Use **View snapshots** to see the snapshot IDs, dates, sizes, and scope. When sign-in is on, these actions require Admin or Owner.

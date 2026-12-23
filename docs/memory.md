@@ -27,6 +27,10 @@ An edit preserves creation time, access count and last access, so recall
 history is not rewritten. `retract` keeps the entry for audit but removes it
 from recall and the default graph.
 
+The Memory view saves an edit against the version that you opened. If the entry
+changed, your text stays and you choose which version to keep. If the entry was
+deleted, the view does not create it again.
+
 ## Links
 
 A link is directed and typed. The kinds are `relates_to`, `supports`,
@@ -67,14 +71,16 @@ cannot invent content.
    `max_age_days`, `limit`.
 2. **REM** groups entries that share at least two distinctive tokens and
    proposes links between themes.
-3. **Deep** proposes one consolidation entry per theme. Its body is a verbatim
+3. **Deep** proposes one consolidation entry per theme. A theme has at most 32
+   sources, and long text is shortened to the limits of an entry. Its body is a verbatim
    assembly of source titles and bodies with source ids. Applying a proposal
    creates the entry, adds `derives_from` links, marks sources superseded, and
    stores exact preimages.
 
 Preview is the default. `apply: true` writes the proposals. Every sweep records
 a `DreamRun` with its phase, sources, proposals, created entries, preimages and
-applied flag. An operator can restore a run through `POST
+applied flag. If a write fails, the sweep continues and the run summary names
+the failed writes. An operator can restore a run through `POST
 /api/memory/dreams/:id/restore`, which reapplies preimages and retracts the
 consolidated entries.
 
@@ -106,7 +112,7 @@ preview first.
 | GET | `/api/memory/chain/:id` | Bounded path; optional `to`, `depth`, `nodes`. |
 | GET | `/api/memory/links` | Links for `from`, optional `direction`. |
 | POST | `/api/memory/entries` | Create; the controller assigns the id. |
-| PUT | `/api/memory/entries/:id` | Update. |
+| PUT | `/api/memory/entries/:id` | Update. With the optional `expected_updated_at`: 409 if the entry changed, 404 if it was deleted. |
 | DELETE | `/api/memory/entries/:id` | Delete entry and its links. |
 | POST | `/api/memory/entries/:id/retract` | Retract without deleting. |
 | POST | `/api/memory/links` | Add or strengthen a link. |
